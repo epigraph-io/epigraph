@@ -46,8 +46,13 @@ class ScanText(unittest.TestCase):
         for name in ("user", "runner", "you"):
             self.assertEqual(classes("docs/a.md", HOME + name + "/epigraph"), [], name)
 
-    def test_d1_is_markdown_only(self):
-        self.assertEqual(classes("scripts/x.py", "DEFAULT = '" + HOME + "alice/out.json'"), [])
+    def test_dashed_home_path_is_d1(self):
+        # How an agent session directory spells the checkout it was started in.
+        self.assertEqual(classes("docs/a.md", "BASE=/tmp/s/-" + "home-alice/base"), ["D1"])
+        self.assertEqual(classes("docs/a.js", "'/tmp/s/-" + "Users-bob-Projects-x/y'"), ["D1"])
+        self.assertEqual(classes("docs/a.md", "BASE=/tmp/s/-" + "home-user-x/base"), [])
+        # An option name is not a path component.
+        self.assertEqual(classes("Dockerfile.md", "useradd --" + "home-dir /nonexistent"), [])
 
     def test_d1_uses_the_commit_lint_pattern(self):
         cml = lint._commit_lint()
@@ -110,6 +115,15 @@ class Scan(unittest.TestCase):
         root = self.tree({"docs/ops/r.md": "ok\n  --dir=" + HOME + "alice/wt \\\n"})
         self.assertEqual(lint.scan(root), [("docs/ops/r.md", 2, "D1", "home-directory path /home/<redacted>/")])
         self.assertEqual(lint.main(["lint", "--root", root]), 1)
+
+
+    def test_a_home_path_is_found_in_every_scanned_kind_of_file(self):
+        line = "x " + HOME + "alice/out.json\n"
+        files = {"a/f" + ext: line for ext in lint.TEXT_EXTS}
+        self.assertIn("a/f.py", files)
+        self.assertIn("a/f.js", files)
+        found = lint.scan(self.tree(dict(files, **{"a/f.png": line})))
+        self.assertEqual([(rel, cls) for rel, _, cls, _ in found], [(rel, "D1") for rel in sorted(files)])
 
 
 class LiveRepository(unittest.TestCase):

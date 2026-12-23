@@ -72,6 +72,9 @@ pub struct AtlasShell {
     pub sources_url: String,
     /// `data-timeline-url`: a theme's timeline (`/bff/atlas/timeline`, P3c).
     pub timeline_url: String,
+    /// `data-timeline-sources-url`: the source of each timeline claim
+    /// (`/bff/atlas/timeline/sources`), for one lane per source.
+    pub timeline_sources_url: String,
 }
 
 /// Most maps in the list (the `atlas_maps` v1 schema's cap).
@@ -263,6 +266,7 @@ async fn atlas(State(state): State<AppState>, caller: Caller) -> Result<Html<Str
         claim_leaf_url: links.path(CLAIM_LEAF_PREFIX),
         sources_url: links.bff_atlas_sources(),
         timeline_url: links.bff_atlas_timeline(),
+        timeline_sources_url: links.bff_atlas_timeline_sources(),
     };
     render(&AtlasPage {
         ctx: caller.ctx,

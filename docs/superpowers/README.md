@@ -21,7 +21,6 @@ below uses the same word.
 | `implemented-with-deviations` | In the tree, but it differs from the text in ways a reader would trip on; the row (and usually the spec) lists them. |
 | `superseded` | Replaced by a later spec or decision, named in the row. |
 | `abandoned` | Dropped without a replacement. |
-| `unverified` | Transitional: not yet checked against the tree. Removed from the vocabulary once every row is checked. |
 
 ## How to verify a spec
 
@@ -49,7 +48,9 @@ names a missing file, a status word is outside the vocabulary, or a checked spec
 
 ## Specs
 
-The first eleven and the last eleven rows were checked against `origin/main` at
+Rows up to `2026-05-27-alt-set-lifecycle-design.md`, and those from
+`2026-06-03-plan-2.5-server-side-ingestion-idempotency.md` to
+`2026-11-24-human-identity-visibility-design.md`, were checked against `origin/main` at
 `ad30094c5` on 2026-11-27; the eleven from
 `2026-05-27-alternative-and-dependency-edges-design.md` to
 `2026-06-03-perspective-lens-reads-design.md` at `3a3b2c2e9` on 2026-11-29.
@@ -89,3 +90,4 @@ The first eleven and the last eleven rows were checked against `origin/main` at
 | `2026-11-04-epigraph-explorer-atlas-design.md` | in-progress | `services/explorer/` Atlas routes and `static/atlas.js` | Per its §10 phasing table: P3a in the tree, P3b and P3c partly, P3d not. Its neighbourhood level (§4.2, P3e) is replaced by `2026-11-12-atlas-nested-groups-and-subgraph-view-design.md`. |
 | `2026-11-12-atlas-nested-groups-and-subgraph-view-design.md` | implemented | Atlas waves W1-W12 (plans `2026-11-13-atlas-w*`); `atlas_meaning`, `atlas_links`, `atlas_naming`, `atlas_layout` binaries; `services/explorer/tests/atlas_nested.rs`, `atlas_latency.rs`; `crates/epigraph-api/tests/atlas_latency_gate.rs`; `4e494dfce` | |
 | `2026-11-24-human-identity-visibility-design.md` | implemented-with-deviations | #1088 through staging #1111 (`8dc5c6f43`); migrations 309-344 | §16a of the spec lists the part B deviations. |
+| `2026-12-22-cross-team-change-proposals-design.md` | proposed | none; backlog ec700291 | Awaits an operator ruling on its thirteen open questions (section 10). |

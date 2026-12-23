@@ -1,7 +1,7 @@
 # EpiGraph Explorer — Web UI, BFF, and MCP/API parity
 
 **Date:** 2026-09-15
-**Status:** in-progress (checked against origin/main ad30094c5, 2026-11-27). Phases 1 and 2 are in `services/explorer/`; phase 3 is superseded by the Atlas spec; phase 4 (writes) is not in the tree.
+**Status:** in-progress (checked against origin/main ad30094c5, 2026-11-27). Phases 1 and 2 are in `services/explorer/`; phase 3 is superseded by the Atlas spec; phase 4 (writes: challenge, label, supersede) is in the tree (backlog d1b2a385).
 **Original status:** spec
 **Repo:** `epigraph` (public)
 **Related:** `2026-07-23-mcp-federation-gateway-design.md` (extension point),
@@ -426,7 +426,8 @@ auto-ingest reconciler. Depends on `check_already_ingested` having a route.
 `2026-11-04-epigraph-explorer-atlas-design.md` §10. The auto-ingest reconciler is
 dropped (owner ruling A3).
 
-**Phase 4 — writes.** Challenge, label, supersede from the UI. Only after
+**Phase 4 — writes.** Challenge, label, supersede from the UI, and no other
+write (operator answer 2026-12-22). Only after
 tenancy, because a write surface without ownership enforcement is the one thing
 here that is genuinely unsafe.
 

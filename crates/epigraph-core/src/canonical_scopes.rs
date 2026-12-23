@@ -153,6 +153,9 @@ pub const READ_SCOPES: &[&str] = &[
     "agents:read",
     "groups:read",
     "audit:read",
+    // Deprecated: the task routes were deleted (backlog a9ef44ac), so this and
+    // `tasks:write` grant nothing. Kept so a token request naming them is not
+    // refused.
     "tasks:read",
     "analysis:belief",
     "analysis:gaps",
@@ -170,6 +173,7 @@ pub const WRITE_SCOPES: &[&str] = &[
     "evidence:submit",
     "edges:write",
     "agents:write",
+    // Deprecated, grants nothing: see `tasks:read`.
     "tasks:write",
     "webhooks:write",
     // Gates POST /api/v1/groups. Any read-write principal may create a group;
@@ -186,7 +190,7 @@ pub const WRITE_SCOPES: &[&str] = &[
 ///
 /// This is a **strict subset** of [`READ_SCOPES`] and is deliberately NOT
 /// `read_only_scopes()`: collapsing the two would hand `audit:read` and
-/// `tasks:read` — the security-event log and the task queue — to every client
+/// `tasks:read` — the security-event log and a retired scope — to every client
 /// that can complete a dynamic registration. `public_client_read_scopes_are_a_read_subset`
 /// pins the subset relation; nothing pins equality, and nothing should.
 pub const PUBLIC_CLIENT_READ_SCOPES: &[&str] = &[

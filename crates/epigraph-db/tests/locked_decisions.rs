@@ -281,10 +281,10 @@
 //! only the initial public release, because the registration line itself never
 //! changed and only the enclosing `public`/`protected` block boundary moved.
 //! `routes/mod.rs` is untouched by PR-08 and the anonymous→401 acceptance
-//! criterion is *tested*
-//! (`crates/epigraph-api/tests/structural_features_authz.rs::anonymous_is_401`)
-//! rather than implemented. The rest of PR-08 — nine statements into
-//! `repos/structural.rs` with spliced predicates, an `epsilon` default of 1.0
+//! criterion was *tested* (by an `anonymous_is_401` arm) rather than
+//! implemented. The route, its test file and `repos/structural.rs`, named below
+//! and in PR-22's entry, have since been deleted (backlog a9ef44ac).
+//! The rest of PR-08 — nine statements into `repos/structural.rs` with spliced predicates, an `epsilon` default of 1.0
 //! that is also the unprivileged ceiling, and a `claims:admin` gate on exact
 //! counts — is a read path and a scope check, neither of which is one of the
 //! four decisions.
@@ -2493,6 +2493,14 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // creates them; no tenancy columns, so reached through
     // WORKFLOW_RUN_TABLES below.
     "workflow_runs",
+    // Recorded claims:admin borrows (439, backlog 96c04e99): FORCEd by the
+    // migration that creates them; no tenancy columns, so reached through
+    // ADMIN_BORROW_TABLES below.
+    "admin_borrow_acts",
+    // The experiment entity registry (442, backlog 15fc940e): FORCEd by that
+    // migration; no tenancy columns (maintenance-only, no row has an owner), so
+    // reached through MAINTENANCE_ONLY_TABLES below.
+    "experiment_entities",
 ];
 
 /// The ten non-`tier_a` members 079 FORCEs, named so the arithmetic below is
@@ -2623,12 +2631,22 @@ const SUBMIT_IDEMPOTENCY_TABLES: &[&str] = &["submit_idempotency_records"];
 /// the earlier kinds, and carrying no `visibility` / `owner_group_id` columns,
 /// so they do not join `tier_a`.
 const WORKFLOW_RUN_TABLES: &[&str] = &["workflow_runs"];
+/// The recorded claims:admin borrows (439), FORCEd by the migration that
+/// creates them, none of the earlier kinds, and carrying no `visibility` /
+/// `owner_group_id` columns, so they do not join `tier_a`.
+const ADMIN_BORROW_TABLES: &[&str] = &["admin_borrow_acts"];
 
 /// The external-identity crosswalk (423), FORCEd by the migration that creates
 /// it, none of the earlier kinds, and carrying no `visibility` /
 /// `owner_group_id` columns (a row is readable exactly when its record is; its
 /// `record_group_id` is the unique key's scope), so it does not join `tier_a`.
 const EXTERNAL_IDENTIFIER_TABLES: &[&str] = &["external_identifiers"];
+
+/// The experiment entity registry (001), which migration 442 makes
+/// maintenance-only and FORCEs: no application reader or writer, one
+/// bypass-only policy, and no `visibility` / `owner_group_id` columns (no
+/// owner can be derived for a row), so it does not join `tier_a`.
+const MAINTENANCE_ONLY_TABLES: &[&str] = &["experiment_entities"];
 
 /// **D4, locked.** The FORCEd set is exactly 062's `tier_a` ∪ the control
 /// tables ∪ the privatization tables, and it is exactly what the catalog
@@ -2724,6 +2742,8 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
         .chain(SUBMIT_IDEMPOTENCY_TABLES.iter().map(|s| (*s).to_string()))
         .chain(EXTERNAL_IDENTIFIER_TABLES.iter().map(|s| (*s).to_string()))
         .chain(WORKFLOW_RUN_TABLES.iter().map(|s| (*s).to_string()))
+        .chain(ADMIN_BORROW_TABLES.iter().map(|s| (*s).to_string()))
+        .chain(MAINTENANCE_ONLY_TABLES.iter().map(|s| (*s).to_string()))
         .collect();
     let declared: BTreeSet<String> = FORCE_PROTECTED_SET
         .iter()

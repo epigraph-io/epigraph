@@ -1035,27 +1035,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "method_gap_analysis",
         &["MethodRepository::get_methods_for_capability"],
     ),
-    // write: the stored analysis is computed from viewer-filtered claims and
-    // holds their ids and scores, never their text (backlog e21530f3).
-    (
-        "gaps.rs",
-        "gap_analysis",
-        &["GapRepository::store_gap_analysis"],
-    ),
-    // stamped: ONE caller-stamped write transaction (backlog 07ef644c). The
-    // analysis is read by id from untenanted `gap_analyses`, which stores claim
-    // ids only; each id is resolved with the viewer (`admission_of`) before a
-    // challenge names it, so an unreadable claim is skipped. The challenge and
-    // its event are then written on that transaction, as `submit_challenge`'s.
-    (
-        "gaps.rs",
-        "surface_gaps",
-        &[
-            "ChallengeRepository::create",
-            "EventRepository::publish_or_log_conn",
-            "GapRepository::get_gap_analysis",
-        ],
-    ),
     // stamped: cluster-run metadata (untenanted; the latest run now comes from
     // `ClusterRunRepository::latest`, the lookup `/claims/:id/placement` shares)
     // and the edges among nodes the viewer already read (F-edges-unfiltered owns
@@ -1470,22 +1449,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // not on what the viewer may read. Run on the caller's stamped connection
     // (backlog 1dea9589).
     (
-        "spans.rs",
+        "events.rs",
         "attributed_agent",
         &["AgentRepository::speaks_for"],
-    ),
-    // stamped / write (backlog 1dea9589): the span (`agent_spans` has no
-    // tenancy columns) and a root span's best-effort `attributed_to` edge run
-    // on ONE `AppState::write_as` transaction, so the edge records the
-    // caller's writer group. The attributed agent is the caller or one it
-    // speaks for (`attributed_agent`).
-    (
-        "spans.rs",
-        "create_span",
-        &[
-            "SpanRepository::insert",
-            "belief::create_edge_under_savepoint",
-        ],
     ),
     // no SQL: `validate_packet` runs no tenancy read. `propagate_from` left
     // this list with the in-memory orchestrator registration it ran on

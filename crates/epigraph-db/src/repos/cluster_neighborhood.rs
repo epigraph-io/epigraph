@@ -1,0 +1,137 @@
+//! The writes of the per-theme neighbourhood pass
+//! (`epigraph_jobs::cluster_graph::neighborhood`), which ran them inline until
+//! backlog c6a964f8, and its theme list.
+//!
+//! The pass runs inside the nightly `cluster_graph` job, on the drain timer's
+//! maintenance pool. It writes `graph_neighborhoods`,
+//! `claim_neighborhood_membership` and `neighborhood_edges`; every reader of
+//! those rows filters by its own viewer (see `graph_view.rs`). The pass's two
+//! reads of `claims` and `edges` are NOT here: a repo read of those tables takes
+//! a `Viewer`, and the job's handler holds a bare pool it cannot mint one from.
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// One neighbourhood to write: its `graph_neighborhoods` row and its members.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewNeighborhood {
+    pub id: Uuid,
+    pub label: String,
+    pub mean_betp: Option<f64>,
+    pub dominant_frame_id: Option<Uuid>,
+    /// The member claims; `size` is their count.
+    pub members: Vec<Uuid>,
+}
+
+/// The neighbourhood pass's statements. See the module doc.
+pub struct ClusterNeighborhoodRepository;
+
+impl ClusterNeighborhoodRepository {
+    /// The ids of every theme, or of those in `only` that exist.
+    ///
+    /// # Errors
+    /// The statement's error.
+    pub async fn theme_ids(pool: &PgPool, only: Option<&[Uuid]>) -> Result<Vec<Uuid>, sqlx::Error> {
+        match only {
+            None => {
+                sqlx::query_scalar("SELECT id FROM claim_themes")
+                    .fetch_all(pool)
+                    .await
+            }
+            Some(ids) => {
+                sqlx::query_scalar("SELECT id FROM claim_themes WHERE id = ANY($1)")
+                    .bind(ids)
+                    .fetch_all(pool)
+                    .await
+            }
+        }
+    }
+
+    /// Write one theme's neighbourhoods for run `run_id`, each with one
+    /// membership row per member, in one transaction.
+    ///
+    /// # Errors
+    /// The first failing statement's error; nothing is committed then.
+    pub async fn write_neighborhoods(
+        pool: &PgPool,
+        run_id: Uuid,
+        theme_id: Uuid,
+        neighborhoods: &[NewNeighborhood],
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        for n in neighborhoods {
+            sqlx::query(
+                "INSERT INTO graph_neighborhoods
+                 (id, run_id, theme_id, label, size, mean_betp, dominant_frame_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(n.id)
+            .bind(run_id)
+            .bind(theme_id)
+            .bind(&n.label)
+            .bind(n.members.len() as i32)
+            .bind(n.mean_betp)
+            .bind(n.dominant_frame_id)
+            .execute(&mut *tx)
+            .await?;
+
+            for claim_id in &n.members {
+                sqlx::query(
+                    "INSERT INTO claim_neighborhood_membership (run_id, claim_id, neighborhood_id)
+                     VALUES ($1, $2, $3)",
+                )
+                .bind(run_id)
+                .bind(claim_id)
+                .bind(n.id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await
+    }
+
+    /// Write `neighborhood_edges` for `(run_id, theme_id)`: the summed
+    /// `forward_strength` of every edge between two of the theme's
+    /// neighbourhoods, where that sum is positive.
+    ///
+    /// `LEAST`/`GREATEST` canonicalize the pair so the
+    /// `neighborhood_edges_check` constraint (`neighborhood_a <
+    /// neighborhood_b`) always holds. The lateral join evaluates
+    /// `edge_to_factor_type` once per row, not once per aggregate call.
+    ///
+    /// # Errors
+    /// The statement's error.
+    pub async fn write_neighborhood_edges(
+        pool: &PgPool,
+        run_id: Uuid,
+        theme_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            INSERT INTO neighborhood_edges (run_id, neighborhood_a, neighborhood_b, weight)
+            SELECT $1::uuid                                          AS run_id,
+                   LEAST(ma.neighborhood_id, mb.neighborhood_id)    AS a,
+                   GREATEST(ma.neighborhood_id, mb.neighborhood_id) AS b,
+                   SUM(COALESCE(ft.forward_strength, 0))            AS weight
+            FROM edges e
+            JOIN claim_neighborhood_membership ma
+              ON ma.claim_id = e.source_id AND ma.run_id = $1
+            JOIN claim_neighborhood_membership mb
+              ON mb.claim_id = e.target_id AND mb.run_id = $1
+            JOIN graph_neighborhoods na
+              ON na.id = ma.neighborhood_id AND na.theme_id = $2
+            JOIN graph_neighborhoods nb
+              ON nb.id = mb.neighborhood_id AND nb.theme_id = $2
+            LEFT JOIN LATERAL edge_to_factor_type(e.relationship) ft ON true
+            WHERE ma.neighborhood_id <> mb.neighborhood_id
+            GROUP BY 1, 2, 3
+            HAVING SUM(COALESCE(ft.forward_strength, 0)) > 0
+            "#,
+        )
+        .bind(run_id)
+        .bind(theme_id)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+}

@@ -17,6 +17,8 @@
 //!   self-aborts instead of running for hours.
 
 use crate::JobError;
+use epigraph_db::repos::maintenance_lock;
+use epigraph_db::DbError;
 use sqlx::{Connection, PgConnection, PgPool};
 use std::future::Future;
 use std::time::Duration;
@@ -70,12 +72,13 @@ where
             message: format!("advisory lock: failed to acquire connection: {e}"),
         })?;
 
-    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(lock_key)
-        .fetch_one(&mut *lock_conn)
+    let acquired = maintenance_lock::try_take(&mut lock_conn, lock_key)
         .await
         .map_err(|e| JobError::ProcessingFailed {
-            message: format!("advisory lock: pg_try_advisory_lock({lock_key}) failed: {e}"),
+            message: format!(
+                "advisory lock: pg_try_advisory_lock({lock_key}) failed: {}",
+                statement_error(e)
+            ),
         })?;
 
     if !acquired {
@@ -86,10 +89,7 @@ where
     // Run the body holding the lock, then release unconditionally.
     let result = body.await;
 
-    let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(lock_key)
-        .execute(&mut *lock_conn)
-        .await;
+    let unlocked = maintenance_lock::release(&mut lock_conn, lock_key).await;
 
     if let Err(e) = unlocked {
         // Releasing failed (e.g. the connection died). Detach it from the
@@ -97,7 +97,7 @@ where
         // rather than returning a lock-holding connection to the pool.
         tracing::error!(
             lock_key,
-            error = %e,
+            error = %statement_error(e),
             "failed to release advisory lock; closing connection to force release"
         );
         let raw: PgConnection = lock_conn.detach();
@@ -105,6 +105,15 @@ where
     }
 
     result.map(Some)
+}
+
+/// The database error inside a lock statement's [`DbError`], so a failure reads
+/// as the error itself, without the repo layer's "Query failed" prefix.
+fn statement_error(e: DbError) -> String {
+    match e {
+        DbError::QueryFailed { source } => source.to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Apply the standard per-connection settings for the background job pool.

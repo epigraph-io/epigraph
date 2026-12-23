@@ -12,6 +12,7 @@ use url::form_urlencoded;
 use uuid::Uuid;
 
 use crate::assets;
+use crate::upstream::claim_write::ClaimAction;
 
 /// Cheap to clone (two `Arc<str>`s). Held by [`crate::state::AppState`] and
 /// by every [`crate::auth::PageCtx`].
@@ -123,6 +124,11 @@ impl Links {
 
     pub fn claim_graph(&self, id: Uuid) -> String {
         self.path(&format!("/claim/{id}/graph"))
+    }
+
+    /// One claim action's form, preview and confirmation.
+    pub fn claim_action(&self, id: Uuid, action: ClaimAction) -> String {
+        self.path(&format!("/claim/{id}/{}", action.slug()))
     }
 
     pub fn theme(&self, id: Uuid) -> String {
@@ -306,6 +312,11 @@ impl Links {
     /// `/bff/atlas/timeline` (the client adds `?theme_id=&after=`).
     pub fn bff_atlas_timeline(&self) -> String {
         self.path("/bff/atlas/timeline")
+    }
+
+    /// `/bff/atlas/timeline/sources` (the client adds `?ids=`).
+    pub fn bff_atlas_timeline_sources(&self) -> String {
+        self.path("/bff/atlas/timeline/sources")
     }
 
     // ---- auth, health, static -------------------------------------------

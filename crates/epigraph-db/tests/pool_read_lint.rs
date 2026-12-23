@@ -108,6 +108,14 @@ const POOL_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          VISIBILITY-EXEMPT marker; nothing it reads is returned to a caller.",
     ),
     (
+        "cluster_neighborhood.rs",
+        "write_neighborhood_edges",
+        "WRITE. Inserts one theme's `neighborhood_edges` rows for one nightly run on the \
+         maintenance pool (moved out of epigraph-jobs by backlog c6a964f8); its `FROM edges` is \
+         the `INSERT ... SELECT` that sums edge strength between two neighbourhoods' members, \
+         and returns nothing to a caller.",
+    ),
+    (
         "cluster_run.rs",
         "louvain_claim_nodes",
         "READ, corpus-wide maintenance enumerator: every current claim's id, cached \

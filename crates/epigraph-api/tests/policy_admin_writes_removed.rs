@@ -134,8 +134,7 @@ async fn the_admin_policy_writes_are_not_routed(pool: PgPool) {
     )
     .await;
 
-    // Control: the kept challenge read answers this token, and the policy list
-    // (also kept) still serves the seeded policy.
+    // Control: the kept challenge read answers this token.
     let kept = send(
         &router,
         &token,

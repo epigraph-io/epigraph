@@ -1,7 +1,9 @@
 //! Operator binary: reviewed belief-cache WAVES over evidenced atoms
-//! (cohort v2), and the accepted-vacate path (atom-level belief program,
-//! SPEC §10.3 order of operations, §10.4 gates and drift decomposition, §10.5
-//! residue and vacate path, §10.7 the held apply, §10.8 rollback).
+//! (cohort v2), and the accepted-vacate path (atom-level belief program).
+//!
+//! The order of operations: snapshot S0, a dry run whose drift decomposition is
+//! reviewed, then the wave itself, gated before every batch and recorded so it
+//! can be rolled back.
 //!
 //! Usage:
 //!
@@ -121,7 +123,8 @@ struct Cli {
     #[arg(long, value_parser = parse_role)]
     role: Option<WaveRole>,
     /// With --dry-run --role: the fold the decomposition is for, whatever the
-    /// server's `EPIGRAPH_ATOM_FOLD` is (SPEC §10.3). Default: this process's.
+    /// server's `EPIGRAPH_ATOM_FOLD` is, so a wave can be reviewed before the
+    /// server is switched to it. Default: this process's.
     #[arg(long, requires = "dry_run", requires = "role", value_parser = parse_target_fold)]
     target_fold: Option<AtomFoldMode>,
     /// With --dry-run --role: the compound-source-edges setting the cohort
@@ -142,7 +145,7 @@ struct Cli {
     /// instead of stdout.
     #[arg(long)]
     report: Option<PathBuf>,
-    /// An operator-accepted vacate list (JSON lines, SPEC §10.5).
+    /// An operator-accepted vacate list (JSON lines).
     #[arg(long)]
     accept_vacate: Option<PathBuf>,
     /// The wave file every write is recorded in (mandatory for a real run).
@@ -211,7 +214,7 @@ fn validate(cli: &Cli) -> Result<(), String> {
         if cli.role.is_some() && cli.s0.is_none() {
             return Err(
                 "a wave dry run (--dry-run --role) needs --s0 <snapshot>: the drift \
-                 decomposition is measured from snapshot S0 (SPEC §10.4), not from the \
+                 decomposition is measured from snapshot S0, not from the \
                  served value"
                     .into(),
             );
@@ -221,7 +224,7 @@ fn validate(cli: &Cli) -> Result<(), String> {
     if cli.role.is_none() && cli.accept_vacate.is_none() {
         return Err(
             "a writing run needs --role <standalone|leaf> (a wave) or --accept-vacate \
-             <list> (a vacate batch); the cohort-v1 apply is removed (SPEC §10.7). Use \
+             <list> (a vacate batch); the cohort-v1 apply is removed. Use \
              --dry-run for the cohort-v1 report"
                 .into(),
         );
@@ -229,7 +232,7 @@ fn validate(cli: &Cli) -> Result<(), String> {
     if cli.role.is_some() && cli.accept_vacate.is_some() {
         return Err(
             "a writing run is a wave (--role) or a vacate batch (--accept-vacate), not both: \
-             each is restored from its own wave file (SPEC §10.5, §10.8). Run them \
+             each is restored from its own wave file. Run them \
              separately, each with its own --snapshot"
                 .into(),
         );
@@ -251,10 +254,7 @@ fn validate(cli: &Cli) -> Result<(), String> {
         );
     }
     if !missing.is_empty() {
-        return Err(format!(
-            "a writing run needs {} (SPEC §10.7, §10.4)",
-            missing.join(", ")
-        ));
+        return Err(format!("a writing run needs {}", missing.join(", ")));
     }
     if let Some(wave_file) = &cli.snapshot {
         wave_file_is_fresh(wave_file)?;
@@ -271,7 +271,7 @@ fn validate(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
-/// One wave file holds one run (SPEC §10.8): a run's records are restored
+/// One wave file holds one run: a run's records are restored
 /// together, so a wave file, or its scoped sidecar, that already holds
 /// records is refused. An empty or absent file is fresh.
 fn wave_file_is_fresh(wave_file: &std::path::Path) -> Result<(), String> {
@@ -283,7 +283,7 @@ fn wave_file_is_fresh(wave_file: &std::path::Path) -> Result<(), String> {
             Ok(m) if m.len() > 0 => {
                 return Err(format!(
                     "{} already holds records: one wave file holds one run, so a restore \
-                     undoes exactly that run (SPEC §10.8). Give this run a new --snapshot",
+                     undoes exactly that run. Give this run a new --snapshot",
                     path.display()
                 ))
             }
@@ -307,7 +307,8 @@ async fn main() {
     }
 
     // Before the database: a writing run must show its belief modes match the
-    // API's (SPEC §10.2). A dry run writes nothing and is exempt.
+    // API's, so both fold a claim's cache the same way. A dry run writes
+    // nothing and is exempt.
     let intent = if cli.dry_run {
         RunIntent::WritesNothing
     } else {
@@ -322,7 +323,7 @@ async fn main() {
                     "recompute_betp: refusing a writing {role} wave under atom_fold={fold}: \
                      that fold does not fold {role} caches with the AEF, so the wave would \
                      write the legacy owner fold, which is the frozen cohort-v1 apply. A \
-                     {role} wave runs under {need} (SPEC §10.3), after its dry run is \
+                     {role} wave runs under {need}, after its dry run is \
                      reviewed.",
                     role = role.as_str(),
                     fold = fold_str(settings.fold),
@@ -528,7 +529,7 @@ fn print_drift_summary(lines: &[DriftLine]) {
     }
 }
 
-/// The cohort-v1 report (SPEC §10.7: "dry-run report kept"): #197's arms
+/// The cohort-v1 report (kept as a dry run; its apply is removed): #197's arms
 /// (a) and (b), each claim's cached BetP against what the legacy owner fold
 /// would cache. Writes nothing.
 async fn run_cohort_v1_report(
@@ -791,8 +792,8 @@ async fn run_vacate_batches(
 ) -> Result<(), RunError> {
     let mut counts: std::collections::BTreeMap<&'static str, usize> = Default::default();
     let mut errors = 0usize;
-    // In list order (the list is ordered lowest recall exposure first, SPEC
-    // §10.5), one claim at a time.
+    // In list order (the list is ordered lowest recall exposure first, so
+    // the claims readers see most are vacated last), one claim at a time.
     for (i, batch) in ids.chunks(cli.batch_size.max(1)).enumerate() {
         pace(cli, i).await;
         gate.check(batch.len())

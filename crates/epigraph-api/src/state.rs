@@ -469,7 +469,17 @@ pub struct AppState {
     /// JWT signing configuration for OAuth2 tokens
     ///
     /// Stored once at startup via `Arc` to avoid recreating per request.
+    ///
+    /// Every constructor fills it from the environment
+    /// (`Self::default_jwt_config`); [`Self::with_jwt_config`] replaces it
+    /// with the one the boot gates built.
     pub jwt_config: Arc<crate::oauth::JwtConfig>,
+    /// The MAC key of `POST /api/v1/search/semantic`'s key cursors. Every
+    /// constructor draws one at random, so a cursor walks only on this state
+    /// and its clones; [`Self::with_search_cursor_key`] installs the one the
+    /// boot gates derived, which processes sharing the JWT secret share.
+    #[cfg(feature = "db")]
+    pub search_cursor_key: crate::routes::search::SearchCursorKey,
     /// External identity provider registry. Built once at startup from `providers.toml`.
     /// Empty by default — server still works for agent/service auth and existing tokens,
     /// but external `grant_type=*` requests return 400 unsupported_grant_type.
@@ -919,6 +929,15 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // creates them, on the same precedent; each principal reads and writes
     // only its own runs. Inert on a database below 425.
     "workflow_runs",
+    // Recorded claims:admin borrows (439, backlog 96c04e99), FORCEd by the
+    // migration that creates them, on the same precedent; privileged policies
+    // only, written by its definer and read by the claims trigger. Inert on a
+    // database below 439.
+    "admin_borrow_acts",
+    // The experiment entity registry (442, backlog 15fc940e): maintenance-only,
+    // one bypass-only policy, FORCEd by that migration, on the same precedent.
+    // Apply 442 before or with a binary carrying this name.
+    "experiment_entities",
 ];
 
 /// The role the application is expected to connect as from plan §9.2 step 11d.
@@ -1587,6 +1606,7 @@ impl AppState {
             webhook_store: Arc::new(RwLock::new(HashMap::new())),
             webhook_egress: epigraph_jobs::egress::EgressGuard::system(),
             jwt_config: Self::default_jwt_config(),
+            search_cursor_key: crate::routes::search::SearchCursorKey::random(),
             providers: Arc::new(ProviderRegistry::empty()),
             oauth_redirect_origins: crate::oauth::redirect::RedirectOrigins::default(),
             assertion_v1: crate::oauth::assertion::AssertionV1Policy::Accept,
@@ -2232,6 +2252,7 @@ impl AppState {
             webhook_store: Arc::new(RwLock::new(HashMap::new())),
             webhook_egress: epigraph_jobs::egress::EgressGuard::system(),
             jwt_config: Self::default_jwt_config(),
+            search_cursor_key: crate::routes::search::SearchCursorKey::random(),
             providers: Arc::new(ProviderRegistry::empty()),
             oauth_redirect_origins: crate::oauth::redirect::RedirectOrigins::default(),
             assertion_v1: crate::oauth::assertion::AssertionV1Policy::Accept,
@@ -2250,6 +2271,10 @@ impl AppState {
     /// dev fallback. When `EPIGRAPH_ENV` is set to anything but a known
     /// non-production name the dev fallback is refused; see
     /// [`jwt_config_from_env_values`].
+    ///
+    /// `bin/server.rs` does not serve with this config: it replaces it with
+    /// the one the boot gates built ([`Self::with_jwt_config`]). It stands for
+    /// a library caller that installs none, and for the tests.
     fn default_jwt_config() -> Arc<crate::oauth::JwtConfig> {
         jwt_config_from_lookup(|name| std::env::var(name).ok())
     }
@@ -3044,6 +3069,25 @@ impl AppState {
     #[must_use]
     pub fn with_assertion_v1(mut self, policy: crate::oauth::assertion::AssertionV1Policy) -> Self {
         self.assertion_v1 = policy;
+        self
+    }
+
+    /// Install the JWT config the boot gates built
+    /// (`crate::boot::EnvPosture::jwt_config`), in place of the one the
+    /// constructor read from the environment itself.
+    #[must_use]
+    pub fn with_jwt_config(mut self, config: Arc<crate::oauth::JwtConfig>) -> Self {
+        self.jwt_config = config;
+        self
+    }
+
+    /// Install the search key cursors' MAC key the boot gates derived
+    /// (`crate::boot::EnvPosture::search_cursor_key`); see
+    /// [`Self::search_cursor_key`].
+    #[cfg(feature = "db")]
+    #[must_use]
+    pub fn with_search_cursor_key(mut self, key: crate::routes::search::SearchCursorKey) -> Self {
+        self.search_cursor_key = key;
         self
     }
 

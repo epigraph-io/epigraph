@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+
+{% block title %}{{ heading }} · {{ ctx.product_name() }}{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ ctx.static_url("entities.css") }}">
+<link rel="stylesheet" href="{{ ctx.static_url("claim_write.css") }}">
+<meta name="robots" content="noindex">
+{%- endblock %}
+
+{% block content %}
+<header class="entity-head">
+  <p class="entity-kind"><a href="{{ s.claim_url }}">Claim <span class="mono">{{ s.short }}</span></a> · {{ s.title }}</p>
+  <h1>{{ heading }}</h1>
+</header>
+
+<section class="section" aria-label="Result">
+  {%- match outcome %}
+  {%- when Outcome::Done with { new_claim_url } %}
+  {%- if let Some(u) = new_claim_url %}
+  <p><a href="{{ u }}">Open the new claim</a></p>
+  {%- endif %}
+  <p><a href="{{ s.claim_url }}">Back to the claim</a></p>
+  {%- when Outcome::Refused with (r) %}
+  <div class="notice notice--warn" role="alert">
+    {%- if let Some(n) = r.note %}
+    <p>{{ n }}</p>
+    {%- endif %}
+    <p>EpiGraph refused this ({{ r.status }}{% if let Some(c) = r.code %}, <span class="mono">{{ c }}</span>{% endif %}):</p>
+    <p class="write-reason">{{ r.reason }}</p>
+  </div>
+  {%- if let Some(u) = r.challenge_url %}
+  <p><a href="{{ u }}">Challenge the claim instead</a></p>
+  {%- endif %}
+  <p><a href="{{ s.action_url }}">Start again</a> · <a href="{{ s.claim_url }}">Back to the claim</a></p>
+  {%- when Outcome::Notice with (message) %}
+  <p class="notice notice--warn" role="alert">{{ message }}</p>
+  <p><a href="{{ s.claim_url }}">Open the claim</a> · <a href="{{ s.action_url }}">Start again</a></p>
+  {%- endmatch %}
+  {%- if !sent.is_empty() %}
+  <h2 class="section__title">What you entered</h2>
+  {% include "claim_write/sent.html" %}
+  {%- endif %}
+</section>
+{%- endblock %}

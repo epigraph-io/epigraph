@@ -20,6 +20,9 @@
  *   users never need the canvas.
  * - Deep links: selecting a claim writes #c-<32 hex> with replaceState;
  *   #t-… prototype links are resolved here, through a claim key only.
+ *   #tc-<32 hex> opens a claim in its theme's Timeline and #xc-<32 hex> the
+ *   source of a claim in its theme's Sources; where those views are not
+ *   offered, both open the claim on the map.
  * - Nested levels (backlog W11): below a theme, when the page carries
  *   data-atlas-maps (contract atlas_maps v1: the maps the viewer may pick,
  *   each with its own level URL and each theme's name, count and root level
@@ -33,8 +36,10 @@
  *   offers its sources
  *   (data-sources-url: papers with authors and DOI, agents, web domains)
  *   and its timeline (data-timeline-url: its claims by filing date, with
- *   arcs between linked claims), drawn in the panel as lists and an SVG
- *   lane built with createElementNS. The rules live in atlas_views.js.
+ *   arcs between linked claims, zoomed and panned with buttons, on one lane
+ *   or one per source from data-timeline-sources-url), drawn in the panel as
+ *   lists and SVG lanes built with createElementNS. The rules live in
+ *   atlas_views.js.
  * - Safety: untrusted strings reach the DOM only through textContent or
  *   setAttribute on non-URL attributes. Local URLs from data must pass
  *   localPath; the only external link is a DOI that passes doiHref. No
@@ -47,7 +52,7 @@
   const root = document.getElementById('atlas');
   if (!root) return;
 
-  const HASH_KEY = /^#[ct]-[0-9a-f-]{8,36}$/;
+  const HASH_KEY = /^#(?:c|t|tc|xc)-[0-9a-f-]{8,36}$/;
   const UUID_RE = /^[0-9a-f-]{32,36}$/i;
   const DOI_RE = /^https:\/\/doi\.org\/[A-Za-z0-9\-._~/:;()%]+$/;
 
@@ -139,6 +144,7 @@
     ['atlas', 'data-atlas-url'],
     ['sources', 'data-sources-url'],
     ['timeline', 'data-timeline-url'],
+    ['laneSources', 'data-timeline-sources-url'],
   ]) {
     cfg[key] = localPath(root.getAttribute(attr));
   }
@@ -460,10 +466,14 @@
     requestAnimationFrame(frame);
   }
 
+  /** Kept in front of every notice while a view link falls back to the map. */
+  let noticeLead = '';
+
   function setNotice(text) {
     if (!dom.notice) return;
-    dom.notice.textContent = text || '';
-    dom.notice.hidden = !text;
+    const words = [noticeLead, text].filter(Boolean).join(' ');
+    dom.notice.textContent = words;
+    dom.notice.hidden = !words;
   }
 
   function setCaption(text) {
@@ -607,7 +617,7 @@
     try {
       const body = await getJSON(withQuery(cfg.layout, { after: S.root.next, structure: S.structure ? '1' : null }), signalFor('top'));
       if (body.mode === 'packed') buildPacked(body);
-      showNodePanel(S.root);
+      if (!viewOpen) showNodePanel(S.root);
       redraw();
     } catch (e) {
       if (!isAbort(e)) setPanelStatus(e.message);
@@ -643,7 +653,7 @@
         loadTop(null);
         return;
       }
-      if (S.selected === node) showNodePanel(node);
+      redrawPanel(node);
       redraw();
       return;
     }
@@ -674,7 +684,7 @@
     node.next = body.next && body.next.themes ? body.next.themes : null;
     node.state = 'ok';
     node.error = null;
-    if (S.selected === node) showNodePanel(node);
+    redrawPanel(node);
     redraw();
   }
 
@@ -718,7 +728,7 @@
     } catch (e) {
       node.state = 'error';
       node.error = e.message;
-      if (S.selected === node) showNodePanel(node);
+      redrawPanel(node);
       redraw();
       return;
     }
@@ -744,7 +754,7 @@
     node.next = body.next || null;
     node.state = 'ok';
     node.error = null;
-    if (S.selected === node) showNodePanel(node);
+    redrawPanel(node);
     redraw();
     if (!more) loadRimMarks(node);
   }
@@ -824,7 +834,7 @@
       node.state = 'error';
       node.error = e.message;
     }
-    if (S.selected === node) showClaimPanel(node);
+    redrawPanel(node);
     redraw();
   }
 
@@ -1066,7 +1076,7 @@
       theme.children = [];
       theme.state = 'ok';
       theme.error = null;
-      if (S.selected === theme) showNodePanel(theme);
+      redrawPanel(theme);
       redraw();
       return;
     }
@@ -1080,7 +1090,7 @@
       theme.state = isAbort(e) ? 'idle' : 'error';
       theme.error = e.message;
     }
-    if (S.selected === theme) showNodePanel(theme);
+    redrawPanel(theme);
     redraw();
   }
 
@@ -1096,7 +1106,7 @@
       node.state = isAbort(e) ? 'idle' : 'error';
       node.error = e.message;
     }
-    if (S.selected === node) showNodePanel(node);
+    redrawPanel(node);
     redraw();
   }
 
@@ -2173,6 +2183,12 @@
     }
   }
 
+  /** Name a claim in the Timeline or Sources view in the address bar. */
+  function writeViewHash(view, claimId) {
+    const hash = VIEWS.viewHash(view, claimId);
+    if (hash) history.replaceState(null, '', location.pathname + location.search + hash);
+  }
+
   function select(node, fly) {
     S.selected = node;
     writeHash(node);
@@ -2205,7 +2221,13 @@
     if (dom.panelStatus) dom.panelStatus.textContent = text || '';
   }
 
+  /** True while Links, Sources or Timeline holds the panel, not a node. */
+  let viewOpen = false;
+
+  /** Empty the panel for a new view; the view it held stops loading. */
   function clearPanel(title) {
+    if (aborts.panel) aborts.panel.abort();
+    viewOpen = false;
     if (dom.panelTitle) dom.panelTitle.textContent = title;
     while (dom.panelBody.firstChild) dom.panelBody.removeChild(dom.panelBody.firstChild);
     setPanelStatus('');
@@ -2222,6 +2244,13 @@
     const p = el('p', 'section-unavailable small', reason || 'Not available right now.');
     if (retry) p.appendChild(button('button-quiet atlas__retry', 'Retry', retry));
     container.appendChild(p);
+  }
+
+  /** Show what a load brought to `node`, unless the panel has moved on. */
+  function redrawPanel(node) {
+    if (S.selected !== node || viewOpen) return;
+    if (node.kind === 'claim') showClaimPanel(node);
+    else showNodePanel(node);
   }
 
   function showPanelError(message, retry) {
@@ -2409,6 +2438,8 @@
     }
     if (c.theme && c.theme.label) top.appendChild(el('p', 'small muted', 'Theme: ' + c.theme.label));
 
+    claimViewButtons(node, body);
+
     if (body.provenance) provenanceSection(body.provenance);
 
     const ringS = section('Linked claims');
@@ -2542,6 +2573,7 @@
   async function showLinksPanel(a, b) {
     if (!a || !b || !uuid(a.id) || !uuid(b.id)) return;
     clearPanel('Links between ' + a.label + ' and ' + b.label);
+    viewOpen = true;
     setPanelStatus('Loading links…');
     const signal = signalFor('panel');
     const box = section(null);
@@ -2607,18 +2639,64 @@
     if (cfg.timeline) s.appendChild(button('button-quiet', 'Timeline', () => showTimelinePanel(theme)));
   }
 
+  /** The same claim in the other two views, where its theme offers them. */
+  function claimViewButtons(node, body) {
+    const id = uuid(node.id);
+    const themeId = body.claim.theme ? uuid(body.claim.theme.id) : null;
+    const theme = themeId ? S.themesById.get(themeId) : null;
+    if (NS.on || !VIEWS || !id || !theme) return;
+    if (body.claim.is_current === false || (!cfg.sources && !cfg.timeline)) return;
+    const s = section(null);
+    s.className = 'atlas__section atlas__views';
+    if (cfg.timeline) s.appendChild(button('button-quiet', 'Show in Timeline', () => showTimelinePanel(theme, id)));
+    if (cfg.sources) s.appendChild(button('button-quiet', 'Show in Sources', () => showSourcesPanel(theme, id)));
+  }
+
   function backToTheme(theme) {
     dom.panelBody.appendChild(button('button-quiet atlas__back', '← ' + (theme.label || 'Back to the theme'), () => select(theme, false)));
   }
 
-  /** Who said what in one theme: papers, agents and web sources, paged. */
-  function showSourcesPanel(theme) {
+  /**
+   * Who said what in one theme: papers, agents and web sources, paged. With
+   * a claim, its source is marked, reading up to FIND_PAGES pages for it.
+   */
+  function showSourcesPanel(theme, claimId) {
     clearPanel('Sources · ' + (theme.label || 'Untitled'));
+    viewOpen = true;
     backToTheme(theme);
     setPanelStatus('Loading sources…');
     const signal = signalFor('panel');
     const box = section(null);
     let all = [];
+    let pages = 0;
+    let wanted = null;
+    let retired = false;
+    let here = null;
+    const draw = (next) => {
+      while (box.firstChild) box.removeChild(box.firstChild);
+      here = null;
+      const groups = VIEWS.sourceGroups(all);
+      if (!groups.length) box.appendChild(el('p', 'small muted', 'No sources you can read in this theme.'));
+      for (const g of groups) {
+        box.appendChild(el('h4', 'small', g.title));
+        const ul = el('ul', 'atlas__list');
+        for (const it of g.items) {
+          const li = el('li');
+          li.appendChild(sourceName(it));
+          li.appendChild(el('span', 'small muted', ' · ' + VIEWS.countWords(it.count)));
+          if (it.detail) li.appendChild(el('div', 'small muted', it.detail));
+          if (wanted && it.key === wanted) {
+            here = li;
+            li.className = 'atlas__source--here';
+            li.setAttribute('aria-current', 'true');
+            li.appendChild(el('div', 'small', 'The claim you followed is counted here.'));
+          }
+          ul.appendChild(li);
+        }
+        box.appendChild(ul);
+      }
+      if (next) box.appendChild(button('button-quiet', 'Show more sources', () => load(next)));
+    };
     const load = async (after) => {
       const url = VIEWS.sourcesUrl(cfg.sources, theme.id, after);
       if (!url) return;
@@ -2626,45 +2704,55 @@
         const body = await getJSON(url, signal);
         setPanelStatus('');
         all = all.concat(Array.isArray(body.sources) ? body.sources : []);
-        while (box.firstChild) box.removeChild(box.firstChild);
-        const groups = VIEWS.sourceGroups(all);
-        if (!groups.length) box.appendChild(el('p', 'small muted', 'No sources you can read in this theme.'));
-        for (const g of groups) {
-          box.appendChild(el('h4', 'small', g.title));
-          const ul = el('ul', 'atlas__list');
-          for (const it of g.items) {
-            const li = el('li');
-            if (it.href && it.external && doiHref(it.href)) {
-              const a = el('a', null, it.label);
-              a.setAttribute('href', doiHref(it.href));
-              a.setAttribute('rel', 'noopener noreferrer');
-              a.setAttribute('target', '_blank');
-              li.appendChild(a);
-            } else if (it.href && !it.external) {
-              li.appendChild(link(it.href, it.label));
-            } else {
-              li.appendChild(el('span', null, it.label));
-            }
-            li.appendChild(el('span', 'small muted', ' · ' + VIEWS.countWords(it.count)));
-            if (it.detail) li.appendChild(el('div', 'small muted', it.detail));
-            ul.appendChild(li);
-          }
-          box.appendChild(ul);
+        pages += 1;
+        draw(body.next);
+        if (claimId && !wanted) {
+          setPanelStatus(retired ? 'That claim is no longer current, so it is not counted here.' : 'The source of that claim is not available.');
         }
-        if (body.next) {
-          box.appendChild(button('button-quiet', 'Show more sources', () => load(body.next)));
-        }
+        if (!wanted) return;
+        if (here) here.scrollIntoView({ block: 'nearest' });
+        else if (body.next && pages < FIND_PAGES) await load(body.next);
+        else setPanelStatus('The source of that claim is not among the sources listed so far.');
       } catch (e) {
         if (isAbort(e)) return;
         setPanelStatus('');
-        unavailable(box, e.message, () => showSourcesPanel(theme));
+        unavailable(box, e.message, () => showSourcesPanel(theme, claimId));
       }
     };
-    load(null);
+    const start = async () => {
+      if (claimId) {
+        writeViewHash('sources', claimId);
+        try {
+          const body = await getJSON(cfg.claim + encodeURIComponent(claimId), signal);
+          const prov = body.provenance;
+          // The list counts current claims only.
+          retired = Boolean(body.claim && body.claim.is_current === false);
+          wanted = !retired && prov && prov.status === 'ok' ? VIEWS.overviewSourceKey(prov.data) : null;
+        } catch (e) {
+          if (isAbort(e)) return;
+        }
+      }
+      await load(null);
+    };
+    start();
+  }
+
+  /** A source's name: a DOI link, a link to its agent page, or plain text. */
+  function sourceName(it) {
+    if (it.href && it.external && doiHref(it.href)) {
+      const a = el('a', null, it.label);
+      a.setAttribute('href', doiHref(it.href));
+      a.setAttribute('rel', 'noopener noreferrer');
+      a.setAttribute('target', '_blank');
+      return a;
+    }
+    if (it.href && !it.external) return link(it.href, it.label);
+    return el('span', null, it.label);
   }
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
-  const TL = { width: 560, height: 150, lane: 104, axis: 132 };
+  /** One lane is `lane` high; with lanes per source each is `row` high. */
+  const TL = { width: 560, pad: 18, lane: 104, row: 48, foot: 28, tail: 18 };
 
   function svgEl(tag, attrs, text) {
     const e = document.createElementNS(SVG_NS, tag);
@@ -2679,57 +2767,101 @@
     return colours.muted;
   }
 
-  /** One lane: ticks, arcs from earlier to later claims, then the dots. */
-  function drawTimeline(box, page) {
-    const lay = VIEWS.timelineLayout(page.claims, page.links, { width: TL.width, pad: 18, maxRise: TL.lane - 16, maxTicks: 6 });
+  /**
+   * The lanes of `tl` over the range in view: ticks, lane names pinned to
+   * the left, arcs from earlier to later claims (the selected claim's strong,
+   * the rest dimmed), then the dots. `pick` selects a claim.
+   */
+  function drawTimeline(box, tl, pick) {
+    const bySource = tl.lanes === 'source' ? VIEWS.sourceLanes(tl.page.claims, tl.sources) : null;
+    const rows = bySource ? bySource.lanes : [null];
+    const row = bySource ? TL.row : TL.lane;
+    const laneY = (i) => (i + 1) * row;
+    const floor = laneY(rows.length - 1);
+    const axis = floor + TL.foot;
+    const lay = VIEWS.timelineLayout(tl.page.claims, tl.page.links, {
+      width: TL.width,
+      pad: TL.pad,
+      maxRise: row - 16,
+      maxTicks: 6,
+      range: tl.range,
+      laneOf: bySource ? bySource.laneOf : null,
+    });
     const svg = svgEl('svg', {
       class: 'atlas__timeline',
-      viewBox: '0 0 ' + TL.width + ' ' + TL.height,
+      viewBox: '0 0 ' + TL.width + ' ' + (axis + TL.tail),
       role: 'group',
       'aria-label': 'Claims by filing date',
     });
-    svg.appendChild(svgEl('line', { x1: 0, y1: TL.lane, x2: TL.width, y2: TL.lane, stroke: colours.outline, 'stroke-width': 0.5 }));
+    rows.forEach((lane, i) => {
+      const y = laneY(i);
+      svg.appendChild(svgEl('line', { x1: 0, y1: y, x2: TL.width, y2: y, stroke: colours.outline, 'stroke-width': 0.5 }));
+      if (!lane) return;
+      const words = lane.label.length > 60 ? lane.label.slice(0, 59) + '…' : lane.label;
+      const name = svgEl('text', { x: 2, y: y - row + 14, class: 'atlas__timeline-lane', fill: colours.label }, words);
+      name.appendChild(svgEl('title', null, lane.label));
+      svg.appendChild(name);
+    });
     for (const t of lay.ticks) {
       const x = t.x;
-      svg.appendChild(svgEl('line', { x1: x, y1: TL.lane + 4, x2: x, y2: TL.axis - 10, stroke: colours.muted, 'stroke-width': 0.5 }));
-      svg.appendChild(svgEl('text', { x, y: TL.axis + 4, 'text-anchor': 'middle', class: 'atlas__timeline-tick', fill: colours.muted }, t.label));
+      svg.appendChild(svgEl('line', { x1: x, y1: floor + 4, x2: x, y2: axis - 10, stroke: colours.muted, 'stroke-width': 0.5 }));
+      svg.appendChild(svgEl('text', { x, y: axis + 4, 'text-anchor': 'middle', class: 'atlas__timeline-tick', fill: colours.muted }, t.label));
     }
+    // A nested svg clips, so an arc to a claim outside the range ends at the edge.
+    const arcs = svgEl('svg', { x: 0, y: 0, width: TL.width, height: floor + 2, class: 'atlas__timeline-arcs' });
     for (const a of lay.arcs) {
-      const mid = (a.x1 + a.x2) / 2;
+      const y1 = laneY(a.lane1);
+      const y2 = laneY(a.lane2);
+      const strong = a.from === tl.selected || a.to === tl.selected;
       const path = svgEl('path', {
-        d: 'M ' + a.x1 + ' ' + TL.lane + ' Q ' + mid + ' ' + (TL.lane - 2 * a.rise) + ' ' + a.x2 + ' ' + TL.lane,
+        d: 'M ' + a.x1 + ' ' + y1 + ' Q ' + (a.x1 + a.x2) / 2 + ' ' + (Math.min(y1, y2) - 2 * a.rise) + ' ' + a.x2 + ' ' + y2,
         fill: 'none',
         stroke: toneColour(a.tone),
-        'stroke-width': 1.2,
-        'stroke-opacity': 0.75,
+        'stroke-width': strong ? 2 : 1.2,
+        'stroke-opacity': strong ? 1 : tl.selected ? 0.25 : 0.75,
       });
       path.appendChild(svgEl('title', null, a.relationship));
-      svg.appendChild(path);
+      arcs.appendChild(path);
     }
+    svg.appendChild(arcs);
+    let selectedDot = null;
     for (const d of lay.dots) {
+      const chosen = d.id === tl.selected;
       const dot = svgEl('circle', {
         cx: d.x,
-        cy: TL.lane,
-        r: 4.5,
+        cy: laneY(d.lane),
+        r: chosen ? 6.5 : 4.5,
         fill: fillFor(d.truth),
-        stroke: colours.outline,
-        'stroke-width': 0.5,
+        stroke: chosen ? colours.accent : colours.outline,
+        'stroke-width': chosen ? 2 : 0.5,
         class: 'atlas__timeline-dot',
         tabindex: 0,
         role: 'button',
+        'aria-pressed': chosen ? 'true' : 'false',
         'aria-label': d.label,
       });
       dot.appendChild(svgEl('title', null, VIEWS.dayLabel(new Date(d.t).toISOString()) + ' · ' + d.label));
-      dot.addEventListener('click', () => followClaim(d.id));
+      dot.addEventListener('click', () => pick(d.id));
       dot.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          followClaim(d.id);
+          pick(d.id);
         }
       });
+      if (chosen) selectedDot = dot;
       svg.appendChild(dot);
     }
     box.appendChild(svg);
+    if (bySource) {
+      const names = el('ul', 'atlas__list small');
+      for (const lane of bySource.lanes) {
+        const li = el('li');
+        li.appendChild(sourceName(lane));
+        li.appendChild(el('span', 'small muted', ' · ' + lane.count + ' of the claims loaded'));
+        names.appendChild(li);
+      }
+      box.appendChild(names);
+    }
     const ul = el('ul', 'atlas__list');
     for (const d of lay.dots) {
       const li = el('li');
@@ -2737,45 +2869,207 @@
       ul.appendChild(li);
     }
     box.appendChild(ul);
+    return selectedDot;
   }
 
-  /** One theme's claims by filing date, with the links among them, paged. */
-  function showTimelinePanel(theme) {
+  /**
+   * One theme's claims by filing date, with the links among them, paged.
+   * With a claim, the view selects and frames it: it is looked for in up to
+   * FIND_PAGES pages from the start, then in as many from its own filing time.
+   */
+  function showTimelinePanel(theme, claimId) {
     clearPanel('Timeline · ' + (theme.label || 'Untitled'));
+    viewOpen = true;
     backToTheme(theme);
     setPanelStatus('Loading the timeline…');
     const signal = signalFor('panel');
+    const controls = section(null);
+    controls.className = 'atlas__section atlas__views';
+    controls.hidden = true;
     const box = section(null);
-    let page = { claims: [], links: [] };
+    const tl = { page: { claims: [], links: [] }, range: null, lanes: 'one', sources: null, selected: null };
+    let from = null;
+    let next = null;
     let truncated = false;
     let pages = 0;
-    const load = async (after) => {
-      const url = VIEWS.timelineUrl(cfg.timeline, theme.id, after);
+    let asking = false;
+
+    const full = () => VIEWS.timeRange(tl.page.claims);
+    const view = () => tl.range || full();
+    const move = (to) => {
+      tl.range = to;
+      draw();
+    };
+    const pick = (id) => {
+      tl.selected = id;
+      tl.range = VIEWS.frameRange(tl.page.claims, tl.page.links, id) || tl.range;
+      writeViewHash('timeline', id);
+      const dot = draw();
+      if (dot) dot.focus();
+    };
+    const draw = () => {
+      while (box.firstChild) box.removeChild(box.firstChild);
+      controls.hidden = !tl.page.claims.length;
+      if (!tl.page.claims.length) {
+        box.appendChild(el('p', 'small muted', 'No current claims you can read in this theme.'));
+        return null;
+      }
+      const v = view();
+      const day = (t) => VIEWS.dayLabel(new Date(t).toISOString());
+      box.appendChild(el('p', 'small muted', day(v.min) + ' to ' + day(v.max)));
+      const chosen = tl.selected ? tl.page.claims.find((c) => c.id === tl.selected) : null;
+      if (chosen) {
+        const p = el('p', 'small', chosen.label + ' ');
+        p.appendChild(button('button-quiet', 'Show on the map', () => followClaim(chosen.id)));
+        box.appendChild(p);
+      }
+      const dot = drawTimeline(box, tl, pick);
+      const notes = [];
+      if (truncated) notes.push('Not every link between these claims is drawn.');
+      if (pages > 1 || next) notes.push('Links are drawn within each page of claims, not between pages.');
+      if (from) notes.push('Starts at the claim you followed; earlier claims are not loaded.');
+      for (const n of notes) box.appendChild(el('p', 'small muted', n));
+      if (from) box.appendChild(button('button-quiet', 'Show from the start', () => showTimelinePanel(theme)));
+      if (next) box.appendChild(button('button-quiet', 'Show later claims', () => more()));
+      if (tl.lanes === 'source' && !asking && VIEWS.sourceLanes(tl.page.claims, tl.sources).lanes.some((l) => l.key === 'unknown')) {
+        box.appendChild(
+          button('button-quiet', 'Look up the missing sources again', () => {
+            // Still null when the first lookup failed: nothing was asked yet.
+            if (tl.sources) tl.sources.tried = new Set(tl.sources.byClaim.keys());
+            askSources();
+          }),
+        );
+      }
+      return dot;
+    };
+    /** Read the next page; the caller draws. */
+    const load = async () => {
+      const url = VIEWS.timelineUrl(cfg.timeline, theme.id, next, from);
       if (!url) return;
+      const body = await getJSON(url, signal);
+      tl.page = VIEWS.mergePages(tl.page, body);
+      next = body.next || null;
+      pages += 1;
+      truncated = truncated || body.links_truncated === true;
+    };
+    const failed = (e) => {
+      if (isAbort(e)) return;
+      setPanelStatus('');
+      unavailable(box, e.message, () => showTimelinePanel(theme, claimId));
+    };
+    const more = async () => {
       try {
-        const body = await getJSON(url, signal);
-        setPanelStatus('');
-        page = VIEWS.mergePages(page, body);
-        pages += 1;
-        truncated = truncated || body.links_truncated === true;
-        while (box.firstChild) box.removeChild(box.firstChild);
-        if (!page.claims.length) {
-          box.appendChild(el('p', 'small muted', 'No current claims you can read in this theme.'));
-          return;
-        }
-        drawTimeline(box, page);
-        const notes = [];
-        if (truncated) notes.push('Not every link between these claims is drawn.');
-        if (pages > 1 || body.next) notes.push('Links are drawn within each page of claims, not between pages.');
-        for (const n of notes) box.appendChild(el('p', 'small muted', n));
-        if (body.next) box.appendChild(button('button-quiet', 'Show later claims', () => load(body.next)));
+        await load();
+        tl.range = null;
+        draw();
+        if (tl.lanes === 'source') await askSources();
       } catch (e) {
-        if (isAbort(e)) return;
-        setPanelStatus('');
-        unavailable(box, e.message, () => showTimelinePanel(theme));
+        failed(e);
       }
     };
-    load(null);
+    /** Ask for the sources of the loaded claims, a bounded batch at a time. */
+    const askSources = async () => {
+      if (asking) return;
+      asking = true;
+      setPanelStatus('Looking up sources…');
+      let trouble = '';
+      try {
+        for (;;) {
+          const ids = VIEWS.laneIdsToAsk(tl.page.claims, tl.sources);
+          if (!ids.length || tl.lanes !== 'source') break;
+          const body = await getJSON(VIEWS.laneSourcesUrl(cfg.laneSources, ids), signal);
+          tl.sources = VIEWS.mergeLaneSources(tl.sources, body, ids);
+          if (body.stopped === true) {
+            trouble = 'The lookup stopped early, so not every source was asked for. Try again in a moment.';
+            break;
+          }
+          if (!(body.claims || []).length) {
+            trouble = 'Some sources could not be looked up.';
+            break;
+          }
+          draw();
+        }
+      } catch (e) {
+        if (isAbort(e)) return;
+        trouble = e.message;
+      } finally {
+        asking = false;
+      }
+      setPanelStatus(trouble);
+      draw();
+    };
+    const has = () => tl.page.claims.some((c) => c.id === claimId);
+    const find = async () => {
+      do await load();
+      while (claimId && !has() && next && pages < FIND_PAGES);
+      if (!claimId || has() || !next) return;
+      let body;
+      try {
+        body = await getJSON(cfg.claim + encodeURIComponent(claimId), signal);
+      } catch (e) {
+        // The pages already read are still worth showing.
+        if (isAbort(e)) throw e;
+        return;
+      }
+      const prov = body.provenance;
+      const at = prov && prov.status === 'ok' ? Date.parse(prov.data.filed_at) : NaN;
+      if (!Number.isFinite(at)) return;
+      // `from` is inclusive. The step back only guards against rounding: a
+      // Date holds milliseconds, and claims are filed to the microsecond.
+      const kept = { page: tl.page, next, pages, truncated };
+      from = new Date(at - 1).toISOString();
+      tl.page = { claims: [], links: [] };
+      next = null;
+      pages = 0;
+      truncated = false;
+      try {
+        await load();
+      } catch (e) {
+        // Nothing replaces the pages already read until the restart answers.
+        tl.page = kept.page;
+        ({ next, pages, truncated } = kept);
+        from = null;
+        throw e;
+      }
+      while (!has() && next && pages < FIND_PAGES) await load();
+    };
+    const start = async () => {
+      try {
+        await find();
+      } catch (e) {
+        if (!isAbort(e) && tl.page.claims.length) draw();
+        failed(e);
+        return;
+      }
+      setPanelStatus('');
+      if (claimId && has()) {
+        pick(claimId);
+        return;
+      }
+      draw();
+      if (claimId) setPanelStatus('That claim is not among the current claims this timeline could load.');
+    };
+
+    for (const [words, to] of [
+      ['Zoom in', () => VIEWS.zoomRange(view(), full(), 2)],
+      ['Zoom out', () => VIEWS.zoomRange(view(), full(), 0.5)],
+      ['Earlier', () => VIEWS.panRange(view(), full(), -0.5)],
+      ['Later', () => VIEWS.panRange(view(), full(), 0.5)],
+      ['Whole range', () => null],
+    ]) {
+      controls.appendChild(button('button-quiet', words, () => move(to())));
+    }
+    if (cfg.laneSources) {
+      const lanes = button('button-quiet', 'One lane per source', () => {
+        tl.lanes = tl.lanes === 'source' ? 'one' : 'source';
+        lanes.setAttribute('aria-pressed', tl.lanes === 'source' ? 'true' : 'false');
+        draw();
+        if (tl.lanes === 'source') askSources();
+      });
+      lanes.setAttribute('aria-pressed', 'false');
+      controls.appendChild(lanes);
+    }
+    start();
   }
 
   /**
@@ -2827,17 +3121,51 @@
     return theme;
   }
 
-  /** resolve → region → theme → up to three claim pages → select. */
-  async function goToResolved(res) {
+  /** The loaded theme a resolve answer places its claim in, or null. */
+  async function resolvedTheme(res) {
     if (S.run && res.run_id && res.run_id !== S.run) {
       // The claim was placed on a newer run than the one pinned: reload
       // the latest top level once (without re-following the hash).
       await loadTop(null, false);
     }
     const themeId = res.theme ? uuid(res.theme.id) : null;
+    return themeId ? ensureTheme(themeId, uuid(res.region_id)) : null;
+  }
+
+  /**
+   * A #tc- or #xc- link: the claim's theme on the map, then the claim in its
+   * Timeline or Sources. A page that does not offer the view (a map list, or
+   * no route) shows the claim on the map instead and says so.
+   */
+  async function goToView(res, view) {
+    const offered = !NS.on && cfg[view];
+    const claimId = uuid(res.claim_id);
+    if (!offered || !claimId) {
+      const lead = 'The ' + (view === 'timeline' ? 'Timeline' : 'Sources') + ' view is not offered on this map, so the link goes to the claim on the map.';
+      noticeLead = lead;
+      setNotice('');
+      try {
+        await goToResolved(res);
+      } finally {
+        if (noticeLead === lead) noticeLead = '';
+      }
+      return;
+    }
+    const theme = await resolvedTheme(res);
+    if (!theme) {
+      setNotice('This claim is not on the map yet.');
+      return;
+    }
+    select(theme, true);
+    if (view === 'timeline') showTimelinePanel(theme, claimId);
+    else showSourcesPanel(theme, claimId);
+  }
+
+  /** resolve → region → theme → up to three claim pages → select. */
+  async function goToResolved(res) {
     const claimId = uuid(res.claim_id);
     if (!claimId) return;
-    const theme = themeId ? await ensureTheme(themeId, uuid(res.region_id)) : null;
+    const theme = await resolvedTheme(res);
     if (!theme) {
       setNotice('This claim is not on the map yet.');
       return;
@@ -2933,6 +3261,7 @@
   }
 
   async function followClaim(id) {
+    noticeLead = '';
     const key = 'c-' + simple(id);
     try {
       const res = await getJSON(cfg.resolve + encodeURIComponent(key), signalFor('resolve'));
@@ -2996,15 +3325,18 @@
   async function followHash() {
     const hash = location.hash;
     if (!HASH_KEY.test(hash)) return;
-    const key = hash.slice(1);
-    if (key.charAt(0) === 't') {
+    noticeLead = '';
+    const view = VIEWS ? VIEWS.parseViewHash(hash) : null;
+    const key = view ? view.key : hash.slice(1);
+    if (key.startsWith('t-')) {
       await followThemeKey(key.slice(2));
       return;
     }
-    if (S.selected && S.selected.key === key) return;
+    if (!view && S.selected && S.selected.key === key) return;
     try {
       const res = await getJSON(cfg.resolve + encodeURIComponent(key), signalFor('resolve'));
-      await goToResolved(res);
+      if (view) await goToView(res, view.view);
+      else await goToResolved(res);
     } catch (e) {
       if (isAbort(e)) return;
       setNotice(

@@ -58,7 +58,6 @@ use Gate::{Exempt, Scope, Via};
 const READ_ONLY_POST: &str =
     "a read shaped as POST: the body is a query, the handler writes nothing and its reads are \
      viewer-filtered";
-const PURE_COMPUTE: &str = "pure computation over the request body: no database read or write";
 const OAUTH: &str =
     "OAuth protocol endpoint: authenticated by the protocol's own client or user credential, \
      before any bearer exists";
@@ -224,8 +223,6 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("experiments::add_method", Scope("claims:write")),
     ("experiments::design_experiment", Exempt(READ_ONLY_POST)),
     ("experiments::hypothesize", Exempt(READ_ONLY_POST)),
-    ("gaps::gap_analysis", Scope("claims:write")),
-    ("gaps::surface_gaps", Scope("claims:write")),
     ("graph_query::execute_graph_query", Exempt(READ_ONLY_POST)),
     ("groups::add_member", Scope("groups:admin")),
     ("groups::create_group", Scope("groups:write")),
@@ -274,20 +271,7 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("rulings_record::record_ruling", Scope("claims:write")),
     ("search::semantic_search", Exempt(READ_ONLY_POST)),
     ("sketch_search::sketch_search", Exempt(READ_ONLY_POST)),
-    ("spans::close_span", Scope("claims:write")),
-    ("spans::create_span", Scope("claims:write")),
-    ("staging::analyze_rejection", Exempt(PURE_COMPUTE)),
-    ("staging::ingest_git", Exempt(PURE_COMPUTE)),
-    ("staging::ingest_json", Exempt(PURE_COMPUTE)),
-    (
-        "staging::merge_staging",
-        Exempt("a stub: counts what a merge would write and writes nothing"),
-    ),
     ("submit::submit_packet", Scope("claims:write")),
-    ("tasks::assign_task", Scope("tasks:write")),
-    ("tasks::complete_task", Scope("tasks:write")),
-    ("tasks::create_task", Scope("tasks:write")),
-    ("tasks::fail_task", Scope("tasks:write")),
     // Migration 263: the definer decides which group and which invitation;
     // the scope says the token class may manage groups at all.
     ("team_groups::accept_invitation", Scope("groups:write")),
@@ -298,7 +282,6 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("versioning::retract_claim", Scope("claims:write")),
     ("versioning::supersede_claim", Scope("claims:write")),
     ("versioning::unmark_duplicate", Scope("claims:write")),
-    ("voids::detect_voids", Exempt(READ_ONLY_POST)),
     ("webhooks::delete_webhook", Scope("webhooks:write")),
     ("webhooks::register_webhook", Scope("webhooks:write")),
     ("workflows::add_step", Scope("claims:write")),

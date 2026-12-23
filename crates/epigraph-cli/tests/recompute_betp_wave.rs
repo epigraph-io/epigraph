@@ -1,11 +1,9 @@
 //! `recompute_betp` cohort v2: reviewed waves over evidenced atoms, with a
 //! mandatory snapshot, a disk gate before every batch, a drift decomposition
-//! from snapshot S0, and an accepted-vacate path (atom-level belief program,
-//! SPEC §10.3 order of operations, §10.4 gates and drift decomposition, §10.5
-//! residue and vacate path, §10.7 the held apply, §10.8 rollback).
+//! from snapshot S0, and an accepted-vacate path (atom-level belief program).
 //!
 //! Every test drives the real binary as a separate process with a cleared
-//! environment, against a fixture `/health` (SPEC §10.2 mode check), exactly
+//! environment, against a fixture `/health` (the mode check), exactly
 //! as an operator runs a wave. Claim caches are compared against sentinels no
 //! fold here can produce, or against what a real run actually left in the
 //! database, never against a value this file computes by the fold's own
@@ -318,8 +316,9 @@ fn evidence_row(frame: Uuid, source: Uuid, support: f64, evidence: Option<Uuid>)
     }
 }
 
-/// The ingest template's shape (SPEC §10.5 residue): `research_validity`, no
-/// combination method, source strength 0.3, 0.9 of the mass on the frame.
+/// The ingest template's shape (the residue a vacate list covers):
+/// `research_validity`, no combination method, source strength 0.3, 0.9 of the
+/// mass on the frame.
 fn template_row(research_validity: Uuid, ingest: Uuid) -> Row<'static> {
     Row {
         frame: research_validity,
@@ -483,7 +482,7 @@ fn dry_wave(db: &str, dir: &Path, role: &str, target: &str, s0: &Path) -> PathBu
 
 // ── (1) the wave cohort ─────────────────────────────────────────────────────
 
-/// SPEC §10.7: the wave cohort is current, non-compound, non-procedural
+/// The wave cohort is current, non-compound, non-procedural
 /// claims with a non-empty AEF input (P1). A claim whose only input is the
 /// ingest template has no AEF input, so it is never in a wave, for either
 /// role; the evidenced claims of the same role are (the control). Each of
@@ -677,7 +676,7 @@ fn vacate_args<'a>(list: &'a str, wave_file: &'a str, dir: &'a str) -> Vec<&'a s
     ]
 }
 
-/// SPEC §10.5: `--accept-vacate` writes an explicit vacuous cache ONLY for the
+/// `--accept-vacate` writes an explicit vacuous cache ONLY for the
 /// listed ids. An unlisted residue claim keeps its cache exactly, and so does
 /// a listed claim that has AEF input (vacating it would erase evidence) and a
 /// listed compound. The listed residue claim IS vacated: the control that
@@ -724,7 +723,7 @@ async fn an_id_not_on_the_accept_list_is_never_vacated(pool: PgPool) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// SPEC §10.5: a vacated atom reads back as `unproven`: its cache is the
+/// A vacated atom reads back as `unproven`: its cache is the
 /// explicit vacuous value (Bel 0, Pl 1, BetP .5, no conflict, no open-world
 /// mass) on `binary_truth`, never NULL, and re-classified, so no column of
 /// the sentinel survives. The accept list is stored with the batch, named by
@@ -835,7 +834,7 @@ fn dry_vacate_verdicts(stdout: &str) -> HashMap<Uuid, String> {
         .collect()
 }
 
-/// SPEC §10.5 vacates residue ATOMS, and an atom is a current claim
+/// The vacate path covers residue ATOMS only, and an atom is a current claim
 /// (`select_wave_cohort` reads `is_current` too). A superseded claim on an
 /// accept list (lists are generated from a class rule, so one can be) is
 /// never vacated: its cache keeps its sentinel and nothing is recorded. The
@@ -989,7 +988,7 @@ async fn a_compound_is_never_written(pool: PgPool) {
 
 // ── (5) the snapshot is mandatory ───────────────────────────────────────────
 
-/// SPEC §10.7: `--snapshot` is mandatory for a real run. Without it the run
+/// `--snapshot` is mandatory for a real run. Without it the run
 /// refuses, names the flag, and writes nothing; the same run with it writes
 /// (the control), and its wave file stamps every record with one `at`. The
 /// cohort-v1 apply (a writing run with no wave) is gone too.
@@ -1079,7 +1078,7 @@ async fn a_real_run_without_snapshot_refuses(pool: PgPool) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// SPEC §10.8 restores a wave, and §10.5 a vacate batch, from the run's own
+/// A wave, and a vacate batch, are each restored from the run's own
 /// wave file. So one wave file holds one run: a real run refuses a wave file
 /// that already holds records (it would mix two runs, and a restore of either
 /// would undo both), and a wave and a vacate batch never share a run. Both
@@ -1187,7 +1186,7 @@ fn component(line: &serde_json::Value, key: &str) -> Option<f64> {
     c[key].as_f64()
 }
 
-/// SPEC §10.4: the dry run's per-atom drift decomposition starts at S0 (the
+/// The dry run's per-atom drift decomposition starts at S0 (the
 /// snapshot), and its components telescope to what the wave then writes. So
 /// for every cohort atom, S0 (from the snapshot file) plus the components
 /// equals the cache a real run under the target fold leaves in `claims`
@@ -1457,11 +1456,12 @@ async fn the_drift_components_sum_to_the_change_the_wave_writes(pool: PgPool) {
 }
 
 /// A wave's dry run is exempt from the mode check, so the setting it reads
-/// for compound-source edges (SPEC §6.3) can differ from the server's that
-/// the apply is checked against; stages (3b) to (4) and the cohort depend on
-/// it. So every report line names the setting it was computed under: the
-/// process's `EPIGRAPH_COMPOUND_SOURCE_EDGES`, `frozen` when unset, unless
-/// `--target-compound-source-edges` names the setting the review is for.
+/// for compound-source edges (fold their rows, or exclude them) can differ
+/// from the server's that the apply is checked against; stages (3b) to (4) and
+/// the cohort depend on it. So every report line names the setting it was
+/// computed under: the process's `EPIGRAPH_COMPOUND_SOURCE_EDGES`, `frozen`
+/// when unset, unless `--target-compound-source-edges` names the setting the
+/// review is for.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_drift_report_names_the_compound_source_edges_setting_it_read(pool: PgPool) {
     let dir = scratch_dir();
@@ -1560,7 +1560,7 @@ async fn assert_sums_to_written(pool: &PgPool, line: &serde_json::Value, s0: f64
     );
 }
 
-/// SPEC §10.4, the components the first drift test does not seed:
+/// The drift components the first drift test does not seed:
 ///
 /// * (1') the α change: nonzero exactly on the atom whose row is in the
 ///   `--alpha-manifest` (its `evidence_type` set after S0), `null` (not
@@ -1779,7 +1779,7 @@ fn gate_args<'a>(wave_file: &'a str, dir: &'a str) -> Vec<&'a str> {
     ]
 }
 
-/// SPEC §10.4 disk gate: checked before every batch, a failure aborts before
+/// The disk gate is checked before every batch, and a failure aborts before
 /// the batch writes (exit 4). A run whose first check fails, on free space or
 /// on the check command, writes nothing and records nothing; the same run
 /// with a passing check writes (the control).
@@ -1875,7 +1875,7 @@ fn passes_once(marker: &Path) -> String {
     format!("test ! -e '{0}' && touch '{0}'", marker.display())
 }
 
-/// SPEC §10.4: the disk gate runs before EVERY batch, not once per run, on the
+/// The disk gate runs before EVERY batch, not once per run, on the
 /// wave path and on the vacate path. With one claim per batch and a check
 /// that passes once, the first batch is written and recorded, the second
 /// check aborts the run (exit 4), and the second claim keeps its cache with
@@ -2008,7 +2008,7 @@ async fn the_disk_gate_is_checked_before_every_batch(pool: PgPool) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// SPEC §10.4: the disk gate is free space AND backup health (`pgbackrest
+/// The disk gate is free space AND backup health (`pgbackrest
 /// check` green, a full backup recent enough for expire to run). Free space
 /// is measured by the tool; backup health only by the operator's check
 /// command. So a real run without `--disk-check-cmd` refuses (exit 2), names
@@ -2188,7 +2188,7 @@ async fn a_claim_whose_write_fails_exits_5_and_the_others_are_written(pool: PgPo
 
 // ── the per-scope rows the wave resyncs ─────────────────────────────────────
 
-/// SPEC §7.2: a wave resyncs the atom's existing `ds_combined_beliefs` rows
+/// A wave resyncs the atom's existing `ds_combined_beliefs` rows
 /// from the atom fold: the global row to the atom's fold, a perspective row
 /// to the fold of that perspective's rows (checked against a TWIN claim that
 /// carries only that perspective's row). Their `before` and `written` are
@@ -2473,7 +2473,7 @@ async fn scoped_full(pool: &PgPool, claim: Uuid) -> Vec<(String, Option<Uuid>, S
     .collect()
 }
 
-/// SPEC §10.8's restore is compare-and-swap for the scoped rows too: a row
+/// The restore is compare-and-swap for the scoped rows too: a row
 /// written after the wave (a later `ScopedBeliefRepository::upsert`, say) is
 /// left as that later write and reported `scoped_superseded_since_wave`,
 /// while the wave's other rows go back. `--claims` limits the scoped restore
@@ -2800,7 +2800,7 @@ fn assert_row_is_fold(row: &ScopedRow, twin: &Cache, what: &str) {
     );
 }
 
-/// SPEC §7.2 per-frame rows: `ds_combined_beliefs` holds one row per (frame,
+/// Per-frame rows: `ds_combined_beliefs` holds one row per (frame,
 /// scope), each the fold of that frame's rows in that scope
 /// (`routes/belief.rs::submit_evidence`). A wave resyncs a row on a
 /// 2-hypothesis frame from the AEF fold of the atom's rows on THAT frame in
@@ -2951,7 +2951,7 @@ async fn scoped_rows_resync_per_frame_and_keep_what_the_aef_does_not_fold(pool: 
 
 // ── a claim whose role changed after the cohort was selected ───────────────
 
-/// A wave writes only claims of its own role (SPEC §10.7: the standalone and
+/// A wave writes only claims of its own role (the standalone and
 /// leaf waves are reviewed and applied separately). A claim selected as a
 /// standalone that is a leaf by the time its write runs (a decomposition
 /// landed in between) is skipped: written neither with the legacy owner fold

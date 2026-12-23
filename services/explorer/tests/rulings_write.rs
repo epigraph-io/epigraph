@@ -23,6 +23,7 @@ use chrono::{Duration, Utc};
 use common::{spawn_with, TestApp, TestResponse};
 use epigraph_explorer::auth::{SessionId, WriteGrant};
 use epigraph_explorer::config::{ENV_CLIENT_ID, ENV_OAUTH_BASE_URL, ENV_RULINGS_GROUP_ID};
+use epigraph_explorer::upstream::claim_write::ClaimAction;
 use serde_json::{json, Value};
 use url::Url;
 use wiremock::matchers::{body_json, header, method, path};
@@ -398,7 +399,7 @@ async fn a_step_up_without_claims_write_is_refused_and_revoked() {
     assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
     assert!(res
         .body
-        .contains("did not grant this account permission to record rulings"));
+        .contains("did not grant this account permission to write"));
     assert!(res.body.contains("Ask again"), "{}", res.body);
     assert!(app.state.sessions.get(&sid).unwrap().write.is_none());
     let revoked = revocations(&app).await;
@@ -955,11 +956,12 @@ fn lines_with(needles: &[&str]) -> Vec<String> {
     out
 }
 
-/// The Explorer reaches exactly these non-GET upstream calls, and only the
-/// ruling route among them writes data. Adding any other write (a new
-/// `Api::post` / `Method::POST|PUT|PATCH|DELETE`, or a new holder of the
-/// write grant's bearer) fails here and must be reviewed against the
-/// 2026-12-07 ruling: the form's handler may call ONLY the ruling route.
+/// The Explorer reaches exactly these non-GET upstream calls. The ones that
+/// write data are the ruling route (operator ruling 2026-12-07) and the three
+/// claim actions challenge, labels and supersede (operator answer
+/// 2026-12-22). Adding any other write (a new `Api::post` /
+/// `Method::POST|PUT|PATCH|DELETE`, or a new holder of the write grant's
+/// bearer) fails here and needs an answer of its own.
 #[test]
 fn no_other_write_route_is_reachable_from_the_explorer() {
     let calls = lines_with(&[
@@ -981,22 +983,27 @@ fn no_other_write_route_is_reachable_from_the_explorer() {
             "auth/oauth.rs: .post(format!(\"{}/oauth/token\", up.base_url()))",
             // Read-semantics POSTs with the READ token.
             "upstream/atlas.rs: self.post(\"/api/v1/claims/batch-get\", &BatchGetBody { ids })",
+            // The writes: the three claim actions (and the ruling, below).
+            "upstream/claim_write.rs: ClaimAction::Label => Method::PATCH,",
+            "upstream/claim_write.rs: ClaimAction::Challenge | ClaimAction::Supersede => Method::POST,",
+            // Read-semantics again.
             "upstream/core.rs: self.post(\"/api/v1/search/semantic\", &body).await",
             "upstream/core.rs: let resp: SemanticSearchResponse = self.post(\"/api/v1/search/semantic\", &body).await?;",
             // `Api::post` itself.
             "upstream/mod.rs: self.send::<T, ()>(Method::POST, path, None, Some(bytes))",
-            // THE write.
+            // The write of an operator ruling.
             "upstream/ruling_write.rs: &Method::POST,",
         ],
         "the set of upstream non-GET calls changed"
     );
 
-    // The write grant's bearer is read in exactly two places: the ruling
-    // POST and its revocation.
+    // The write grant's bearer is read in exactly three places: the ruling
+    // POST, the claim actions' one call, and its revocation.
     assert_eq!(
         lines_with(&[".write_bearer()"]),
         vec![
             "auth/oauth.rs: revoke(state, grant.write_bearer(), \"access_token\").await",
+            "upstream/claim_write.rs: .exchange::<()>(&verb, &path, None, Some(&bytes), Some(grant.write_bearer()))",
             "upstream/ruling_write.rs: Some(grant.write_bearer()),",
         ]
     );
@@ -1005,15 +1012,35 @@ fn no_other_write_route_is_reachable_from_the_explorer() {
         lines_with(&["/ruling\""]),
         vec!["upstream/ruling_write.rs: format!(\"/api/v1/rulings/docket/{item}/ruling\")"]
     );
-    // The Explorer's own POST routes: sign-out, the embed redeem, the form.
+    // The claim actions' upstream paths are built in one place, from the
+    // closed list of slugs, and the pages exist for exactly those slugs.
     assert_eq!(
-        lines_with(&["post(logout)", "post(redeem)", ".post(rule_submit)", "routing::post"])
+        ClaimAction::ALL.map(ClaimAction::slug),
+        ["challenge", "labels", "supersede"]
+    );
+    assert_eq!(
+        lines_with(&["/api/v1/claims/{claim}/"]),
+        vec!["upstream/claim_write.rs: (method, format!(\"/api/v1/claims/{claim}/{}\", action.slug()))"]
+    );
+    assert_eq!(
+        lines_with(&["page(ClaimAction::"]),
+        vec![
+            "pages/claim_write.rs: .route(\"/claim/{id}/challenge\", page(ClaimAction::Challenge))",
+            "pages/claim_write.rs: .route(\"/claim/{id}/labels\", page(ClaimAction::Label))",
+            "pages/claim_write.rs: .route(\"/claim/{id}/supersede\", page(ClaimAction::Supersede))",
+        ]
+    );
+    // The Explorer's own POST routes: sign-out, the embed redeem, the claim
+    // actions, the ruling form.
+    assert_eq!(
+        lines_with(&["post(logout)", "post(redeem)", ".post(", "routing::post"])
             .into_iter()
-            .filter(|l| !l.contains("use axum::routing"))
+            .filter(|l| !l.contains("use axum::routing") && !l.contains("post(format!") && !l.contains("self.post("))
             .collect::<Vec<_>>(),
         vec![
             "auth/mod.rs: .route(\"/auth/logout\", post(logout))",
             "auth/mod.rs: .route(\"/auth/redeem\", post(redeem))",
+            "pages/claim_write.rs: .post(",
             "pages/rulings.rs: .route(\"/rulings/item/{id}/rule\", get(rule_form).post(rule_submit))",
         ]
     );

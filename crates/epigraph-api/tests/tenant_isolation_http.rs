@@ -996,10 +996,9 @@ fn pgvector_literal(v: f32) -> String {
 // spent it on something other than the read that returned data.
 // ─────────────────────────────────────────────────────────────────────────
 
-/// `POST /api/v1/voids/detect`, `GET /api/v1/voids/density`,
-/// `POST /api/v1/gaps/analysis` and `POST /api/v1/experiments/hypothesize` all
-/// now route their probe-vector corpus scan through
-/// `ClaimRepository::semantic_search_flat`.
+/// `POST /api/v1/experiments/hypothesize` routes its probe-vector corpus scan
+/// through `ClaimRepository::semantic_search_flat`. (So did the voids and gaps
+/// routes, deleted under backlog a9ef44ac.)
 ///
 /// This is the exfiltration primitive PR-07's own repo docs call "the single
 /// highest-value" one in the API: an authenticated principal submits an
@@ -1072,48 +1071,6 @@ async fn semantic_search_flat_does_not_rank_a_group_private_claim_for_a_stranger
             .iter()
             .any(|h| h.statement.contains("tenant-private content")),
         "another group's claim content came back in the statement field"
-    );
-}
-
-/// `GET /api/v1/voids/density` returns `claim_count` — how much of the corpus
-/// sits within a similarity radius of an arbitrary caller-supplied point.
-///
-/// A bare `COUNT(*)` there is a cardinality oracle in the sense
-/// `MassFunctionRepository::count_for_claim`'s doc forbids: it reports how much
-/// exists without disclosing any of it. The count must be the reader's count.
-#[sqlx::test(migrations = "../../migrations")]
-async fn embedding_density_stats_does_not_count_a_group_private_claim_for_a_stranger(pool: PgPool) {
-    let (owner, stranger, claim) = private_corpus(&pool, "density").await;
-    let (agent, _g) = fixture::seed_agent_with_group(&pool, "density-pub").await;
-    let public = fixture::seed_public_claim(&pool, agent, "density public content").await;
-
-    let vec_literal = pgvector_literal(1.0);
-    for id in [claim, public] {
-        sqlx::query("UPDATE claims SET embedding = $1::vector WHERE id = $2")
-            .bind(&vec_literal)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .expect("set embedding");
-    }
-
-    let (owner_count, _) =
-        ClaimRepository::embedding_density_stats(&pool, &owner, &vec_literal, 0.99)
-            .await
-            .expect("owner density");
-    let (stranger_count, _) =
-        ClaimRepository::embedding_density_stats(&pool, &stranger, &vec_literal, 0.99)
-            .await
-            .expect("stranger density");
-
-    assert_eq!(
-        owner_count, 2,
-        "the owner sees both its private claim and the public one"
-    );
-    assert_eq!(
-        stranger_count, 1,
-        "the stranger's count must exclude the group-private claim — a count \
-         that includes it is a cardinality oracle even though no text is returned"
     );
 }
 

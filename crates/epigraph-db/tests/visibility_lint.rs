@@ -2401,6 +2401,24 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          of a write the caller just made on the same transaction.",
     ),
     (
+        "security_event.rs",
+        "record_admin_borrow",
+        "WRITE through migration 439's SECURITY DEFINER `epigraph_record_admin_borrow`: one \
+         `security_events` row and one `admin_borrow_acts` record for a `claims:admin` borrow, \
+         after the definer re-checks the token's `oauth_clients` grant and that the session \
+         principal is the registered MCP server agent. There is no read to filter; the record \
+         admits only the act the same borrowed transaction then makes.",
+    ),
+    (
+        "security_event.rs",
+        "audit_admin_borrowed_unmark",
+        "WRITE of one `security_events` row on the MAINTENANCE transaction an un-mark commits \
+         on: the audit of the `claims:admin` borrow its gate rested on. The `system_agents` and \
+         `oauth_clients` reads only decide whether the row is written (registration and grant); \
+         the caller learns that one bit. 439's restrictive policy refuses an application \
+         session.",
+    ),
+    (
         "person_team_group.rs",
         "accept_conn",
         "WRITE through migration 263's principal-bound app-callable definer \
@@ -4441,15 +4459,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "UPDATE claims SET theme_id. A WRITE governed by claims_tenancy's WITH CHECK against the \
          connection's stamp; widened so the assignment and the theme row commit together.",
     ),
-    (
-        "span.rs",
-        "insert",
-        "INSERT INTO `agent_spans` (no visibility or owner_group_id column, so there is no \
-         in-query viewer predicate to splice). Widened so `POST /api/v1/spans` writes the span \
-         and its `agent -attributed_to-> span` edge on ONE transaction stamped with the caller's \
-         viewer (backlog 1dea9589): the edge's writer group is the caller's, and the span is \
-         written on the authority that wrote its edge. SCOPE: executor only; the SQL is unchanged.",
-    ),
     // ── THE THREE WRITES. Every other entry in this register is a READ with
     // nothing to filter; these are the first writes, and the argument is a
     // different one, so it is stated in full rather than borrowed.
@@ -5097,16 +5106,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "get_per_frame_evidence_type_weights",
         "READ of one `frames` row's property by primary key; same argument as \
          `get_intra_evidence_locality_factor`.",
-    ),
-    (
-        "gap.rs",
-        "get_gap_analysis",
-        "READ of one `gap_analyses` row by primary key. The table has no tenancy columns and no \
-         row security, and what it stores is claim ids, gap types and scores, not claim text \
-         (backlog e21530f3). The viewer is spent by the caller instead: \
-         `routes/gaps.rs::surface_gaps` resolves each stored claim id with \
-         `ChallengeRepository::admission_of` on the same stamped transaction before it names \
-         that claim. Generic so it rides that transaction.",
     ),
     (
         "mass_function.rs",
@@ -5816,7 +5815,7 @@ fn no_spliced_statement_binds_the_unconditional_group_array() {
 /// [`epigraph_db::visibility::VISIBILITY_MARKER_PREFIX`] and, since PR-13,
 /// [`epigraph_db::visibility::EDGE_VISIBILITY_MARKER_PREFIX`]. The second exists
 /// because the marker's alias is a text substitution and not a dispatch key —
-/// `e` names `edges` in `repos/structural.rs` and `evidence` in
+/// `e` names `edges` in `repos/atlas_leaf.rs` and `evidence` in
 /// `repos/evidence.rs`, so the `edges` co-ownership fragment cannot be selected
 /// by alias. See `visibility.rs`'s module docs.
 ///

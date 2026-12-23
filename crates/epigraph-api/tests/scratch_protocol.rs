@@ -487,6 +487,132 @@ fn agents_and_relations_over_stdio() {
     s.finish();
 }
 
+/// The names in the graph's roster, sorted.
+fn roster(s: &mut Scratch) -> Vec<String> {
+    let listed = s.ok(json!({"id": "roster", "op": "agents"}));
+    let mut names: Vec<String> = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["display_name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+fn tool_spec(name: &str) -> Value {
+    json!({"id": agent_id(SCOPE, name), "display_name": name, "role": "tool"})
+}
+
+#[test]
+fn put_atoms_stores_the_agents_it_carries_with_the_atoms_that_name_them() {
+    let dir = TempDir::new("inline");
+    let mut s = Scratch::spawn(&dir.graph(), 0);
+    speak(&mut s);
+    let mut spoken = atom(1, 1, "The forecast says rain.");
+    spoken["speaker_agent"] = json!(agent_id(SCOPE, "Forecast (tool)"));
+    let mut about = atom(2, 1, "Dana asked Wren for the forecast.");
+    about["about"] = json!([agent_id(SCOPE, "Wren")]);
+    let request = json!({"id": 1, "op": "put_atoms", "atoms": [spoken, about], "agents": [
+        {"id": agent(), "display_name": "Dana", "role": "user"},
+        tool_spec("Forecast (tool)"),
+        {"id": agent_id(SCOPE, "Wren"), "display_name": "Wren", "role": "participant"}]});
+    assert_eq!(
+        s.ok(request.clone()),
+        json!({"id": 1, "ok": true, "inserted": 2, "existing": 0,
+            "agents_inserted": 2, "agents_existing": 1, "agents_updated": 0})
+    );
+    assert_eq!(roster(&mut s), ["Dana", "Forecast (tool)", "Wren"]);
+    let stored = s.ok(json!({"id": 2, "op": "atom", "atom_id": uuid(1)}));
+    assert_eq!(
+        stored["atom"]["speaker_agent"],
+        json!(agent_id(SCOPE, "Forecast (tool)"))
+    );
+    // A replay of the whole request changes nothing, on disk either.
+    let before = fs::read(dir.graph()).unwrap();
+    assert_eq!(
+        s.ok(request),
+        json!({"id": 1, "ok": true, "inserted": 0, "existing": 2,
+            "agents_inserted": 0, "agents_existing": 3, "agents_updated": 0})
+    );
+    assert_eq!(fs::read(dir.graph()).unwrap(), before);
+    s.finish();
+}
+
+#[test]
+fn a_refused_put_atoms_leaves_none_of_its_agents_behind() {
+    let dir = TempDir::new("inline-refused");
+    let mut s = Scratch::spawn(&dir.graph(), 0);
+    speak(&mut s);
+    let tool = agent_id(SCOPE, "Forecast (tool)");
+    let mut good = atom(1, 1, "The forecast says rain.");
+    good["speaker_agent"] = json!(tool);
+    let dana = json!({"id": agent(), "display_name": "Dana", "role": "user", "aliases": ["Dee"]});
+
+    let mut old_epoch = atom(2, 1, "An atom of another epoch.");
+    old_epoch["epoch"] = json!(9);
+    let mut bad_seed = atom(2, 1, "An atom with a bad seed.");
+    bad_seed["seed"]["confidence"] = json!(1.5);
+    let mut stray = atom(2, 1, "A stray atom.");
+    stray["speaker_agent"] = json!(uuid(404));
+    let before = fs::read(dir.graph()).unwrap();
+    for (bad, code) in [
+        (old_epoch, "epoch_mismatch"),
+        (bad_seed, "invalid_value"),
+        (stray, "unknown_agent"),
+    ] {
+        let r = s.call(json!({"id": 1, "op": "put_atoms", "atoms": [good, bad],
+            "agents": [dana, tool_spec("Forecast (tool)")]}));
+        assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(code)));
+    }
+    // A refused agent refuses the atoms too.
+    let r = s.call(json!({"id": 2, "op": "put_atoms", "atoms": [good],
+        "agents": [tool_spec("Forecast (tool)"),
+            {"id": agent(), "display_name": "Dana", "role": "assistant"}]}));
+    assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!("conflict")));
+
+    let listed = s.ok(json!({"id": 3, "op": "agents"}));
+    assert_eq!(
+        listed["agents"],
+        json!([{"id": agent(), "display_name": "Dana", "role": "user", "aliases": []}]),
+        "no refused request left an agent or an alias"
+    );
+    assert_eq!(s.ok(json!({"id": 4, "op": "stats"}))["atoms"], 0);
+    assert_eq!(fs::read(dir.graph()).unwrap(), before);
+    // The next write saves the whole graph: no refused agent rides along.
+    s.ok(json!({"id": 5, "op": "mark_applied", "turn": 1}));
+    s.finish();
+    let mut s = Scratch::spawn(&dir.graph(), 0);
+    assert_eq!(roster(&mut s), ["Dana"]);
+    s.finish();
+}
+
+#[test]
+fn an_agent_change_alone_in_put_atoms_is_on_disk_before_it_is_acknowledged() {
+    let dir = TempDir::new("inline-durable");
+    let mut s = Scratch::spawn(&dir.graph(), 0);
+    speak(&mut s);
+    let a = atom(1, 1, "Dana prefers the early train.");
+    s.ok(json!({"id": 1, "op": "put_atoms", "atoms": [a]}));
+    // The atom is known; only the alias, then only the new agent, is a change.
+    let r = s.ok(json!({"id": 2, "op": "put_atoms", "atoms": [a], "agents": [
+        {"id": agent(), "display_name": "Dana", "role": "user", "aliases": ["Dee"]}]}));
+    assert_eq!(
+        (&r["inserted"], &r["existing"], &r["agents_updated"]),
+        (&json!(0), &json!(1), &json!(1))
+    );
+    let on_disk = || fs::read_to_string(dir.graph()).unwrap();
+    assert!(on_disk().contains("\"Dee\""), "the alias was not saved");
+    let r = s.ok(json!({"id": 3, "op": "put_atoms", "atoms": [a], "agents": [
+        {"id": agent_id(SCOPE, "Wren"), "display_name": "Wren", "role": "participant"}]}));
+    assert_eq!(r["agents_inserted"], 1);
+    s.child.kill().unwrap();
+    s.child.wait().unwrap();
+    let mut s = Scratch::spawn(&dir.graph(), 0);
+    assert_eq!(roster(&mut s), ["Dana", "Wren"]);
+    s.finish();
+}
+
 #[test]
 fn error_details_never_echo_request_text() {
     let dir = TempDir::new("detail");
@@ -498,6 +624,8 @@ fn error_details_never_echo_request_text() {
         json!({"id": 2, "op": "candidates", "text": 17}),
         json!({"id": 3, "op": "put_atoms", "atoms": [{"id": uuid(1), "text": secret, "kind": "fact",
             "speaker_agent": agent(), "turn": 1, "epoch": 3, "seed": {"confidence": 0.5, "reliability": 0.75}}]}),
+        json!({"id": 8, "op": "put_atoms", "atoms": [], "agents": [
+            {"id": uuid(5), "display_name": secret, "role": "tool", "aliases": [""]}]}),
         json!({"id": 4, "op": "mark_applied", "turn": secret}),
         json!({"id": 5, "op": "put_agents", "agents": [{"id": uuid(5), "display_name": secret, "role": secret}]}),
         json!({"id": 6, "op": "put_agents", "agents": [{"id": uuid(5), "display_name": " ", "role": "user", "aliases": [secret]}]}),

@@ -185,6 +185,12 @@ DECLARE t text;
           -- FORCEd by 426 with their tenancy columns, same precedent and reason.
           'experiments',
           'experiment_results',
+          -- ---- recorded claims:admin borrows (439) -----------------------
+          -- FORCEd by 439 at creation, same precedent and reason.
+          'admin_borrow_acts',
+          -- ---- the experiment entity registry (442) ----------------------
+          -- FORCEd by 442, maintenance-only, same precedent and reason.
+          'experiment_entities',
           -- Migration 453 (backlog 915dc064).
           'claim_resolutions'];
 BEGIN

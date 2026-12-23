@@ -409,6 +409,176 @@ fn only_begin_claim_act_borrows_the_server_stamp() {
     );
 }
 
+/// Scan 8 (ownership P5, migration 439). `SecurityEventRepository::record_admin_borrow`
+/// records a `claims:admin` borrow on the borrowed transaction, and the claims
+/// trigger then credits the recorded caller across humans. Its sanctioned calls
+/// in the whole workspace are two, both in `tools/supersede.rs`:
+/// `begin_claim_act`, on the transaction it stamped as the server agent and
+/// before it hands that transaction to any act, and `mark_duplicates_onto`, for the further sources of a batch
+/// on the transaction `begin_claim_act` opened, only for a source whose own
+/// gate borrowed, and before any mark. The repository only defines it (and
+/// names the SQL definer `epigraph_record_admin_borrow`). Another caller would
+/// be a new borrow path that needs its own review.
+///
+/// The one other writer of a `claims.admin_borrow` row is pinned here too:
+/// `SecurityEventRepository::audit_admin_borrowed_unmark`, called once, by
+/// `BorrowedUnmarkAudit::check` on the un-mark's maintenance transaction.
+///
+/// Verified load-bearing by planting: a second `record_admin_borrow(` call
+/// added to `tools/claims.rs` fails this scan (the file appears in the call
+/// list).
+#[test]
+fn only_the_claim_acts_record_an_admin_borrow() {
+    const NEEDLE: &str = "record_admin_borrow(";
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut roots = Vec::new();
+    for group in ["crates", "tests"] {
+        let Ok(entries) = std::fs::read_dir(workspace.join(group)) else {
+            continue;
+        };
+        for entry in entries {
+            let dir = entry.expect("entry").path();
+            if dir.join("src").is_dir() {
+                roots.push(dir.join("src"));
+            }
+        }
+    }
+    assert!(
+        roots.len() >= 15,
+        "the scan must see the workspace's crates; saw {}",
+        roots.len()
+    );
+    let mut calls: Vec<(String, usize)> = Vec::new();
+    let mut audits: Vec<(String, usize)> = Vec::new();
+    let mut definitions = 0usize;
+    while let Some(dir) = roots.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                roots.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
+            let audited = text.matches("audit_admin_borrowed_unmark(").count();
+            if audited > 0 {
+                audits.push((
+                    path.strip_prefix(&workspace)
+                        .expect("under the workspace")
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    audited,
+                ));
+            }
+            let mut n = 0usize;
+            for line in text.lines().filter(|l| l.contains(NEEDLE)) {
+                if line.contains("fn record_admin_borrow(") {
+                    definitions += 1;
+                } else if !line.contains("epigraph_record_admin_borrow(") {
+                    n += line.matches(NEEDLE).count();
+                }
+            }
+            if n > 0 {
+                let rel = path
+                    .strip_prefix(&workspace)
+                    .expect("under the workspace")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                calls.push((rel, n));
+            }
+        }
+    }
+    calls.sort();
+    assert_eq!(
+        definitions, 1,
+        "CALIBRATION: the repository's definition of record_admin_borrow must be seen once"
+    );
+    assert_eq!(
+        calls,
+        vec![("crates/epigraph-mcp/src/tools/supersede.rs".to_string(), 2)],
+        "record_admin_borrow may be called only from tools/supersede.rs::begin_claim_act and \
+         ::mark_duplicates_onto; a new recorder of a claims:admin borrow needs its own review"
+    );
+    audits.sort();
+    assert_eq!(
+        audits,
+        vec![
+            (
+                "crates/epigraph-db/src/repos/security_event.rs".to_string(),
+                1
+            ),
+            ("crates/epigraph-mcp/src/tools/supersede.rs".to_string(), 1),
+        ],
+        "audit_admin_borrowed_unmark is defined once and called only from tools/supersede.rs; a \
+         new direct writer of a claims.admin_borrow row needs its own review"
+    );
+    let supersede = std::fs::read_to_string(tools_dir().join("supersede.rs")).expect("read");
+    let body_at = supersede
+        .find("async fn begin_claim_act")
+        .expect("calibration: begin_claim_act must be found");
+    let body_end = supersede[body_at..]
+        .find("\n}\n")
+        .map(|i| body_at + i)
+        .expect("calibration: begin_claim_act's closing brace must be found");
+    let body = &supersede[body_at..body_end];
+    let borrowed = body
+        .find(
+            "let mut tx = crate::claim_helper::begin_author_stamped_tx(server, server_agent, tool)",
+        )
+        .expect("begin_claim_act opens the borrowed transaction as the server agent");
+    let record = body
+        .find(NEEDLE)
+        .expect("the one call must be inside begin_claim_act");
+    // Since 440 the record is the only thing that names the caller, so every
+    // way out of the function with the borrowed transaction is after it.
+    let handed_out = borrowed
+        + body[borrowed..]
+            .find("Ok((")
+            .expect("calibration: begin_claim_act returns the borrowed transaction");
+    assert!(
+        borrowed < record
+            && record < handed_out
+            && body[record..].starts_with("record_admin_borrow(\n        &mut tx,"),
+        "begin_claim_act records the borrow on the borrowed transaction, before returning it"
+    );
+
+    let body_of = |start: &str| {
+        let at = supersede
+            .find(start)
+            .unwrap_or_else(|| panic!("calibration: `{start}` must be found"));
+        let end = supersede[at..].find("\n}\n").expect("closing brace");
+        &supersede[at..at + end]
+    };
+    let batch = body_of("async fn mark_duplicates_onto");
+    let opened = batch
+        .find("let (mut tx, actor, caller, first_borrow) = begin_claim_act(")
+        .expect("the batch's transaction is begin_claim_act's");
+    let per_borrow = batch
+        .find("in borrows\n")
+        .expect("the further records are taken from the gates' borrows");
+    let record = batch
+        .find(NEEDLE)
+        .expect("the second call must be inside mark_duplicates_onto");
+    let act = batch
+        .find("mark_duplicate_act_attributed_conn(")
+        .expect("the batch's act");
+    assert!(
+        opened < per_borrow
+            && per_borrow < record
+            && record < act
+            && batch[record..].starts_with("record_admin_borrow(\n            &mut tx,"),
+        "mark_duplicates_onto records each borrowed source on the batch's own transaction, \
+         before any mark"
+    );
+    assert!(
+        body_of("impl admin_cascade::UnmarkPrecondition for BorrowedUnmarkAudit")
+            .contains("audit_admin_borrowed_unmark(\n            tx,"),
+        "the un-mark's audit row is written on the un-mark's own transaction"
+    );
+}
+
 /// Receivers whose `.agent_id()` is not a context's, each with its type. A
 /// row is a reviewed exemption from
 /// [`no_other_crate_borrows_the_stamp_or_resolves_the_server_agent`]; never

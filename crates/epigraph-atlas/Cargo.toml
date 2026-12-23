@@ -1,0 +1,26 @@
+[package]
+name = "epigraph-atlas"
+description = "The Atlas map pipeline's computation over the EpiGraph kernel: leaf flow weights"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The level contract: `atlas_flow` returns its `Edge` list.
+epigraph-atlas-contract = { workspace = true }
+epigraph-db = { workspace = true }
+# The per-relationship transmission profile and the hypothesis index.
+epigraph-engine = { workspace = true }
+serde_json = { workspace = true }
+# `PgConnection` in a signature; the SQL is in `epigraph-db`.
+sqlx = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+epigraph-db = { workspace = true, features = ["test-support"] }  # the viewer fixture's downgraded ScopedPool
+tokio = { workspace = true }
+
+[lints]
+workspace = true

@@ -21,9 +21,9 @@
 //!   `SameSite=None; Partitioned` cookie the iframe can hold.
 //! - `POST /auth/logout` (Origin-checked) revokes the refresh token upstream,
 //!   drops the session and clears both cookies.
-//! - `GET /auth/step-up?return_to=` (the Rulings Docket ruling form, operator
-//!   ruling 2026-12-07) runs the same code flow for an EXISTING session,
-//!   asking for `claims:write` alone ([`oauth::STEP_UP_SCOPE`]). Its callback
+//! - `GET /auth/step-up?return_to=` (the ruling form, operator ruling
+//!   2026-12-07, and the claim actions, operator answer 2026-12-22) runs the
+//!   same code flow for an EXISTING session, asking for `claims:write` alone ([`oauth::STEP_UP_SCOPE`]). Its callback
 //!   creates no session and sets no cookie: it checks that the browser still
 //!   presents the session that asked, that upstream granted `claims:write`,
 //!   and that the new token names the same principal (`agent_id`) as the
@@ -284,8 +284,8 @@ struct StepUpQuery {
 }
 
 /// Ask the signed-in viewer to grant `claims:write` for this session (the
-/// ruling form's "Rule"). A viewer without a session signs in first and
-/// lands back on `return_to`, which sends them here again.
+/// ruling form's "Rule", or a claim action). A viewer without a session signs
+/// in first and lands back on `return_to`, which sends them here again.
 async fn step_up(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -370,11 +370,11 @@ async fn finish_step_up(
         None => Some((
             StatusCode::BAD_REQUEST,
             "This permission request does not belong to the session signed in here. \
-             Press Rule again.",
+             Go back to the page you came from and try again.",
         )),
         Some(_) if !granted => Some((
             StatusCode::FORBIDDEN,
-            "EpiGraph did not grant this account permission to record rulings \
+            "EpiGraph did not grant this account permission to write \
              (claims:write). Nothing was changed; browsing is unaffected.",
         )),
         Some(s) => match (principal, oauth::token_agent_id(&s.access_token)) {
