@@ -134,7 +134,7 @@ use std::sync::Arc;
 /// the accidental version of `D-PR17-maintenance-lease-coupling-is-a-convention`
 /// is now a borrow error rather than a review item. The mint is
 /// `ScopedPool::maintenance_session`, so `AppState::maintenance_viewer` and
-/// `epigraph_mcp::maintenance::maintenance_viewer` inherit the same shape rather
+/// the MCP server's `maintenance::maintenance_viewer` inherit the same shape rather
 /// than each re-deriving it.
 ///
 /// A previous revision of this paragraph recorded the guarantee as partial,

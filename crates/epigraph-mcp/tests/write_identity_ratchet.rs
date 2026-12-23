@@ -841,6 +841,14 @@ fn the_workspace_scan_matches_every_way_to_name_the_service_context() {
 /// token (backlog fff61b9e). That file imports the type once, privately and
 /// under its own name. Every other needle still applies to it.
 ///
+/// The second, `epigraph-cli`'s `bin/ingest_document.rs` (backlog ac09c8d7):
+/// an operator bin that signs with the key it is given and authors as that
+/// key's agent, on the maintenance pool. It did so through an
+/// `EpiGraphMcpFull` before, which the scan does not see; now it builds the
+/// context itself, in one `Ctx::new(` that declares the privileged pool in the
+/// same expression, and imports the type once, privately and under its own
+/// name. Every other needle still applies to it.
+///
 /// Verified load-bearing by planting: a call to
 /// `admin_borrowed_server_identity(` in an `epigraph-cli` source file fails
 /// it, and so does `server.agent_id()` there; a second
@@ -851,14 +859,17 @@ fn the_workspace_scan_matches_every_way_to_name_the_service_context() {
 fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
     const API_WRITE_HOST: &str = "epigraph-api/src/mcp_write_host.rs";
     const FOR_ATTESTING_SIGNER: &str = "Ctx::for_attesting_signer(";
-    const API_WRITE_HOST_IMPORT: &str =
-        "\nuse epigraph_service::{Ctx, ServiceError, ServiceHost};\n";
+    const PRIVATE_IMPORT: &str = "\nuse epigraph_service::{Ctx, ServiceError, ServiceHost};\n";
+    const CLI_INGEST: &str = "epigraph-cli/src/bin/ingest_document.rs";
+    const CTX_NEW: &str = "Ctx::new(";
+    const CLI_INGEST_CONTEXT: &str =
+        "let ctx = Ctx::new(pool, Arc::new(signer), None).on_a_privileged_pool(";
     const NEEDLES: &[&str] = &[
         "admin_borrowed_server_identity(",
         ".agent_id()",
         ".server_agent_id()",
         ".write_identity(",
-        "Ctx::new(",
+        CTX_NEW,
         FOR_ATTESTING_SIGNER,
         "author_write_authority",
         "begin_author_stamped_tx",
@@ -890,6 +901,7 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
     let mut offenders = Vec::new();
     let mut scanned = 0usize;
     let mut api_contexts = 0usize;
+    let mut cli_contexts = 0usize;
     while let Some(dir) = roots.pop() {
         for entry in std::fs::read_dir(&dir).expect("read dir") {
             let path = entry.expect("entry").path();
@@ -902,14 +914,16 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
             }
             scanned += 1;
             let api_write_host = path.ends_with(API_WRITE_HOST);
+            let cli_ingest = path.ends_with(CLI_INGEST);
             let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
             let mut contexts = service_ctx_paths(&text);
-            if api_write_host {
+            if api_write_host || cli_ingest {
+                let file = path.display();
                 assert!(
-                    text.contains(API_WRITE_HOST_IMPORT),
-                    "{API_WRITE_HOST} imports the service Ctx privately, under its own name"
+                    text.contains(PRIVATE_IMPORT),
+                    "{file} imports the service Ctx privately, under its own name"
                 );
-                assert_eq!(contexts.len(), 1, "{API_WRITE_HOST}: {contexts:?}");
+                assert_eq!(contexts.len(), 1, "{file}: {contexts:?}");
                 contexts.clear();
             }
             for (line, spelling) in contexts {
@@ -918,10 +932,13 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
             for (i, line) in text.lines().enumerate() {
                 let reviewed = api_write_host && line.contains(FOR_ATTESTING_SIGNER);
                 api_contexts += usize::from(reviewed);
+                let reviewed_cli = cli_ingest && line.contains(CLI_INGEST_CONTEXT);
+                cli_contexts += usize::from(reviewed_cli);
                 let needles: Vec<&str> = NEEDLES
                     .iter()
                     .copied()
                     .filter(|n| !(reviewed && *n == FOR_ATTESTING_SIGNER))
+                    .filter(|n| !(reviewed_cli && *n == CTX_NEW))
                     .collect();
                 if offending_line(line, &needles) {
                     offenders.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
@@ -933,6 +950,10 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
     assert_eq!(
         api_contexts, 1,
         "{API_WRITE_HOST} builds the API's one write context, once"
+    );
+    assert_eq!(
+        cli_contexts, 1,
+        "{CLI_INGEST} builds the ingest CLI's one context, once, on a declared privileged pool"
     );
     assert!(
         offenders.is_empty(),

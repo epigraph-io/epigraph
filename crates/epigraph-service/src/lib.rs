@@ -48,6 +48,9 @@
 //! * [`ds_auto`]: the auto-wiring of DS evidence for a claim every
 //!   claim-creating or claim-updating path runs (backlog 9a826a1a), moved
 //!   from `epigraph-mcp`'s `tools::ds_auto`, which re-exports it.
+//! * [`embed`]: [`McpEmbedder`](embed::McpEmbedder), the embedder with its
+//!   declared store path (backlog 30133ca8), which the MCP server and the
+//!   `ingest-document` CLI lend to the operations here.
 //! * [`workflow_outcome`]: the warning and log text both transports of a
 //!   hierarchical outcome report give for step rows they could not attribute
 //!   (backlog c30363a8).
@@ -114,6 +117,7 @@ pub mod claims_read;
 pub mod ctx;
 pub mod dedup_sweep;
 pub mod ds_auto;
+pub mod embed;
 pub mod errors;
 pub mod identifiers;
 pub mod ingest;

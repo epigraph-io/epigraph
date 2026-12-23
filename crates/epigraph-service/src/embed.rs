@@ -1,12 +1,20 @@
+//! The embedder behind the MCP server and the `ingest-document` CLI: it
+//! generates a claim's vector through `epigraph_embeddings::OpenAiProvider`,
+//! stores it through a declared [`StorePath`], and runs the embedding searches.
+//!
+//! Moved verbatim from the MCP crate, which re-exports this module under its
+//! old path (`embed`), so the type keeps the name its callers use (backlog
+//! 30133ca8). A host lends it to the shared operations through
+//! [`EmbeddingSource`](crate::claims::EmbeddingSource) and
+//! [`IngestHost`](crate::ingest::IngestHost).
+
 use async_trait::async_trait;
 use epigraph_embeddings::{service::TokenUsage, EmbeddingError, EmbeddingService};
 use sqlx::PgPool;
 
 // The hybrid-recall constants moved with the recall core (backlog 6c79d2df);
-// re-exported so `recall_with_context` and this crate's tests keep their paths.
-pub use epigraph_service::recall::{
-    HYBRID_CANDIDATE_POOL, HYBRID_RRF_K, RECALL_MATCH_MIN_SIMILARITY,
-};
+// re-exported so `recall_with_context` and the MCP crate's tests keep their paths.
+pub use crate::recall::{HYBRID_CANDIDATE_POOL, HYBRID_RRF_K, RECALL_MATCH_MIN_SIMILARITY};
 
 /// How this embedder is allowed to run its `UPDATE claims SET embedding`.
 ///
@@ -324,7 +332,7 @@ impl McpEmbedder {
     ///
     /// So this path is for a PUBLIC claim of unknown author. A caller that knows
     /// the author of a team or private claim stores through
-    /// `claim_helper::store_embedding_author_stamped` (or its `_for`
+    /// `claims::store_embedding_author_stamped` (or its `_for`
     /// form) instead: `submit_claim`, `memorize`, workflow ingest, both document
     /// walks and `consolidate_claims` do.
     ///
@@ -376,7 +384,7 @@ impl McpEmbedder {
                          this row — cannot be resolved. Nothing was stored."
                     )
                         })?;
-                crate::claim_helper::store_embedding_author_stamped(
+                crate::claims::store_embedding_author_stamped(
                     Some(scoped),
                     &self.pool,
                     author,

@@ -2816,7 +2816,7 @@ content leaves the deployment (backlog 51280ea2).
   the job drain or the MCP server embeds has its text sent to OpenAI, whatever its `visibility`
   and owner group. The operator CLIs that embed (`embed_backfill`, `reembed`) call OpenAI too
   when it is configured.
-- The MCP server's embedder (`crates/epigraph-mcp/src/embed.rs`) is OpenAI only, with no mock
+- The MCP server's embedder (`crates/epigraph-service/src/embed.rs`) is OpenAI only, with no mock
   fallback. It embeds the claims its write tools create, in every group.
 - Once sealed, a claim's text is no longer sent: its `content` is a stub, and the embedding job
   refuses to hand a sealed claim's text to the provider
