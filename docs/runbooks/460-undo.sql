@@ -28,7 +28,7 @@ BEGIN
       FROM pg_catalog.pg_proc p
      WHERE p.oid = pg_catalog.to_regprocedure('public.epigraph_edges_declared_guard()');
     IF v_src IS NULL OR pg_catalog.md5(v_src) NOT IN (
-            '7530c9024e6e7f35315fecc80d63faf2', '2d0e2952661e087ab42eea7654ebcdfe') THEN
+            '68623b3ddf863b32a68940e66b7409b3', '2d0e2952661e087ab42eea7654ebcdfe') THEN
         RAISE EXCEPTION '460-undo: epigraph_edges_declared_guard() is absent or its body is '
                         'neither 460''s nor 450''s; undo the later migration first; nothing was '
                         'changed' USING ERRCODE = '55000';

@@ -254,7 +254,15 @@ fn assert_ten09((code, message): (String, String)) {
 fn assert_ten10((code, message): (String, String)) {
     assert_eq!(code, "23514", "{message}");
     assert!(message.starts_with("TEN10: "), "{message}");
-    assert!(message.contains("declared_co_owner_group_id"), "{message}");
+    assert_says_how_to_narrow(&message);
+}
+
+/// A refusal that names both columns a deliberate narrowing sets.
+fn assert_says_how_to_narrow(message: &str) {
+    assert!(
+        message.contains("set co_owner_group_id and declared_co_owner_group_id"),
+        "{message}"
+    );
 }
 
 /// Write `edge`'s co-owner; `recorded` declares it in the same statement.
@@ -1078,6 +1086,14 @@ async fn a_narrowing_is_declared_or_refused(pool: PgPool) {
             let none = serde_json::json!({});
             let edge = declare(&pool, (w.a, "claim"), (other, ty), w.h, None, none).await;
             assert_ten10(refusal(narrow_edge(&pool, edge, w.k, false).await));
+            // Nor is the declaration written without the tuple.
+            let alone = "UPDATE edges SET declared_co_owner_group_id = $2 WHERE id = $1";
+            let r = sqlx::query(alone).bind(edge).bind(w.k).execute(&pool).await;
+            let (code, message) = refusal(r);
+            assert_eq!(code, "42501", "{message}");
+            assert!(message.starts_with("TEN08: "), "{message}");
+            assert_says_how_to_narrow(&message);
+            assert_eq!(declaration(&pool, edge).await, (Some(w.h), None));
             assert_eq!(tuple(&pool, edge).await, t(w.h, None), "nothing changed");
 
             narrow_edge(&pool, edge, w.k, true)

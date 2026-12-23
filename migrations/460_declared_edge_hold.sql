@@ -53,9 +53,9 @@
 --    group the UPDATE leaves out is put back, and a tuple naming a group that
 --    is neither declared nor an endpoint's is REFUSED (`TEN10`, 23514). Such
 --    an extra group would be recorded nowhere, so the next endpoint change
---    would drop it. To narrow an edge on purpose, record the group in
---    `declared_co_owner_group_id` in the same statement: it then survives
---    every endpoint change. A re-point may still carry the group of an end the
+--    would drop it. To narrow an edge on purpose, set `co_owner_group_id` and
+--    `declared_co_owner_group_id` to the group together, in one statement: it
+--    then survives every endpoint change. A re-point may still carry the group of an end the
 --    edge has just left; it is dropped. A write that leaves the row as it was
 --    is skipped (NULL).
 -- b. `edges_tenancy_declared_guard` is re-created to fire on a re-point too (a
@@ -74,6 +74,8 @@
 --    and can deadlock (40P01) with a change of an endpoint they share.
 --    PostgreSQL rolls one side back, which can be retried; the other settles
 --    the edges, so none is left wider than its rule.
+--    The privatization re-meet in the binary, which computes a tuple before it
+--    writes it, locks the declared edges first, in id order too.
 --
 -- LIMITS
 --   * No row is changed here. A declared edge 284 had already put on its
@@ -128,7 +130,7 @@ DECLARE r record; v_src text;
 BEGIN
     FOR r IN SELECT * FROM (VALUES
         ('public.epigraph_edges_declared_guard()',
-         ARRAY['2d0e2952661e087ab42eea7654ebcdfe', '7530c9024e6e7f35315fecc80d63faf2']),
+         ARRAY['2d0e2952661e087ab42eea7654ebcdfe', '68623b3ddf863b32a68940e66b7409b3']),
         ('public.epigraph_edge_declared_meet(uuid, uuid, character varying, uuid, uuid)',
          ARRAY['896adc06993258dc5ced92c77bf46196'])) AS x(sig, md5s)
     LOOP
@@ -250,8 +252,8 @@ BEGIN
         IF v_extra THEN
             RAISE EXCEPTION 'TEN10: epigraph tenancy: the update names a group that is neither '
                             'declared for this edge nor the group of one of its endpoints; to '
-                            'narrow the edge, set declared_co_owner_group_id to that group in the '
-                            'same statement; nothing was changed'
+                            'narrow the edge, set co_owner_group_id and declared_co_owner_group_id '
+                            'to that group together, in one statement; nothing was changed'
                 USING ERRCODE = '23514';
         END IF;
         -- The endpoints' own groups are kept, and one of a former end is not.
@@ -265,7 +267,9 @@ BEGIN
         RETURN NEW;
     END IF;
     RAISE EXCEPTION 'TEN08: epigraph tenancy: this edge was declared private, and the update '
-                    'would make it readable beyond that declaration; nothing was changed'
+                    'would make it readable beyond that declaration; to narrow a declared edge, '
+                    'set co_owner_group_id and declared_co_owner_group_id together, in one '
+                    'statement; nothing was changed'
         USING ERRCODE = '42501';
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_edges_declared_guard() FROM PUBLIC;
