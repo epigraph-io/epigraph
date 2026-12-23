@@ -184,7 +184,7 @@ pub fn refused(kind: epigraph_db::errors::RefusalKind, message: impl Into<String
 ///
 /// * no `data`: [`error_data`] of the [`McpErrorKind::classify`] kind;
 /// * an object without `kind`: `kind` added, and `code` when it has none
-///   (a body's own `code`, `label_dedup`'s `RESOURCE_CAP`, is kept);
+///   (a body's own `code` is kept);
 /// * an object that names its kind, or a non-object `data`: unchanged.
 #[must_use]
 pub fn with_kind(mut e: McpError) -> McpError {
