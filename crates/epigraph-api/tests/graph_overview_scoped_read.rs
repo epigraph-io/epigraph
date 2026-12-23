@@ -498,3 +498,49 @@ async fn an_overview_past_its_timeout_stops_its_query(pool: PgPool) {
     let body = get_overview(&state, caller, NO_BOUND).await;
     assert_eq!(body["supernodes"][0]["size"], 1);
 }
+
+/// `timeout_ms` cannot raise the database's own limit: a request that asks for
+/// 8 s is still cancelled at the 300 ms every connection was given.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_long_timeout_does_not_raise_the_databases_own(pool: PgPool) {
+    use std::time::Duration;
+    let (agent, _) = seed_agent_with_group(&pool, "gos-limit").await;
+    let claim = seed_public_claim(&pool, agent, "gos limited").await;
+    let run = seed_run(&pool, false).await;
+    seed_cluster(&pool, run, &[(claim, 0.5)]).await;
+    let viewer = Caller(&pool, agent).resolve().await;
+    let mut locker = pool.begin().await.expect("locker");
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&mut *locker)
+        .await
+        .expect("database name");
+    // For connections opened from here on: the state's.
+    sqlx::query(&format!(
+        "ALTER DATABASE \"{database}\" SET statement_timeout = '300ms'"
+    ))
+    .execute(&pool)
+    .await
+    .expect("set the database's limit");
+    let state = split_state(&pool).await;
+    sqlx::query("LOCK TABLE claims IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locker)
+        .await
+        .expect("hold claims");
+
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        overview(
+            ViewerExtractor(viewer),
+            State(state),
+            Query(OverviewParams {
+                timeout_ms: Some(8_000),
+                ..NO_BOUND
+            }),
+        ),
+    )
+    .await
+    .expect("the request raised the database's own limit")
+    .expect_err("claims are locked");
+    assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE, "{refused:?}");
+    locker.rollback().await.expect("release claims");
+}

@@ -95,13 +95,13 @@ pub use label_validation::{
 };
 pub use pool::{
     apply_statement_timeout, assert_maintenance_privilege, create_pool, create_pool_from_options,
-    create_pool_with_options, maintenance_database_url, maintenance_verdict,
-    probe_maintenance_privilege, probe_maintenance_privilege_conn,
-    request_unit_maintenance_dsn_check, resolve_maintenance_url, set_local_statement_timeout,
-    stamp_borrow_actor, stamp_transaction_as, MaintenanceConn, MaintenanceDsnSource,
-    MaintenancePrivilege, MaintenanceSession, MaintenanceVerdict, ScopedConn, ScopedPool,
-    ScopedPoolOptions, ScopedRead, ScopedTx, SessionGucMode, ACCESS_RECORDER_GUC, BORROW_ACTOR_GUC,
-    MAINTENANCE_DATABASE_URL, MAINTENANCE_SURFACE_NOT_SERVED, REQUEST_UNIT_HOLDS_MAINTENANCE_DSN,
+    create_pool_with_options, lower_local_statement_timeout, maintenance_database_url,
+    maintenance_verdict, probe_maintenance_privilege, probe_maintenance_privilege_conn,
+    request_unit_maintenance_dsn_check, resolve_maintenance_url, stamp_borrow_actor,
+    stamp_transaction_as, MaintenanceConn, MaintenanceDsnSource, MaintenancePrivilege,
+    MaintenanceSession, MaintenanceVerdict, ScopedConn, ScopedPool, ScopedPoolOptions, ScopedRead,
+    ScopedTx, SessionGucMode, ACCESS_RECORDER_GUC, BORROW_ACTOR_GUC, MAINTENANCE_DATABASE_URL,
+    MAINTENANCE_SURFACE_NOT_SERVED, REQUEST_UNIT_HOLDS_MAINTENANCE_DSN,
 };
 pub use refusal_codes::{
     caller_refusal_code, supersede_refusal_code, CALLER_REFUSAL_CODES, SUPERSEDE_REFUSAL_CODES,

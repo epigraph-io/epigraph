@@ -1037,7 +1037,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "Acquire::begin",
             "ClusterRunRepository::latest",
-            "epigraph_db::set_local_statement_timeout",
+            "epigraph_db::lower_local_statement_timeout",
         ],
     ),
     // untenanted: the latest cluster run (`ClusterRunRepository::latest`, shared

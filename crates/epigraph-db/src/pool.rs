@@ -581,7 +581,9 @@ pub async fn apply_statement_timeout(
     Ok(())
 }
 
-/// Bound every later statement of the transaction `conn` is in.
+/// Lower the `statement_timeout` of the transaction `conn` is in to `at_most`.
+/// It never raises it: a shorter bound already in force stays, and `0` (no
+/// bound) counts as longer than any. So `at_most` may come from a request.
 ///
 /// `SET LOCAL`: the bound ends with the transaction, on commit, rollback or
 /// drop. Prefer it to [`apply_statement_timeout`] where the caller's future can
@@ -592,16 +594,23 @@ pub async fn apply_statement_timeout(
 ///
 /// # Errors
 /// Returns the driver error if the statement fails.
-pub async fn set_local_statement_timeout(
+pub async fn lower_local_statement_timeout(
     conn: &mut PgConnection,
-    statement_timeout: Duration,
+    at_most: Duration,
 ) -> Result<(), sqlx::Error> {
-    // `0` would switch the timeout OFF.
-    let ms = statement_timeout.as_millis().max(1);
-    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-        .bind(format!("{ms}ms"))
-        .execute(conn)
-        .await?;
+    // `0` would switch the timeout OFF, and the setting is an int4.
+    let ms = at_most.as_millis().clamp(1, i32::MAX as u128) as i64;
+    // `pg_settings.setting` is in milliseconds, whatever unit it was set in.
+    sqlx::query(
+        "SELECT set_config('statement_timeout', \
+                (SELECT CASE WHEN s.setting::bigint = 0 THEN $1::bigint \
+                             ELSE LEAST(s.setting::bigint, $1::bigint) END \
+                   FROM pg_settings s WHERE s.name = 'statement_timeout')::text, \
+                true)",
+    )
+    .bind(ms)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

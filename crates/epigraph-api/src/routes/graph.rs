@@ -228,8 +228,9 @@ pub struct OverviewParams {
     /// How long the caller waits, in milliseconds, clamped to
     /// `1..=OVERVIEW_TIMEOUT_MAX_MS`. A statement of this request that runs
     /// longer is cancelled in the database and the answer is a 503, so a
-    /// caller that has given up leaves no query running. Absent, only the
-    /// connection's own `statement_timeout` applies.
+    /// caller that has given up leaves no query running. It can only lower
+    /// the connection's own `statement_timeout`: a shorter one stays in force,
+    /// and is what applies when this is absent.
     #[serde(default)]
     pub timeout_ms: Option<i64>,
 }
@@ -367,7 +368,7 @@ pub async fn overview(
         .map_err(|e| internal_db(e.into()))?;
     if let Some(ms) = params.timeout_ms {
         let ms = ms.clamp(1, OVERVIEW_TIMEOUT_MAX_MS).unsigned_abs();
-        epigraph_db::set_local_statement_timeout(&mut tx, std::time::Duration::from_millis(ms))
+        epigraph_db::lower_local_statement_timeout(&mut tx, std::time::Duration::from_millis(ms))
             .await
             .map_err(|e| internal_db(e.into()))?;
     }
