@@ -643,6 +643,45 @@ async fn a_hold_ends_with_any_endpoint_type(pool: PgPool) {
     }
 }
 
+/// An edge whose other endpoint was deleted cannot be updated at all. The
+/// remaining endpoint still changes freely; the edge stays held.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_held_edge_with_a_deleted_end_blocks_no_change(pool: PgPool) {
+    let w = world(&pool).await;
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses, visibility, owner_group_id) \
+         VALUES ('held-460-gone', ARRAY['h0','h1']::text[], 'public', $1) RETURNING id",
+    )
+    .bind(WORLD)
+    .fetch_one(&pool)
+    .await
+    .expect("seed a frame");
+    let none = serde_json::json!({});
+    let ends = ((w.a, "claim"), (frame, "frame"));
+    let edge = declare(&pool, ends.0, ends.1, w.h, Some(w.k), none).await;
+    narrow(&pool, &[w.a], w.g).await;
+    assert_held(&pool, edge, (w.h, Some(w.k)), &w.all()).await;
+    sqlx::query("DELETE FROM frames WHERE id = $1")
+        .bind(frame)
+        .execute(&pool)
+        .await
+        .expect("delete the frame");
+    let r = sqlx::query("UPDATE edges SET owner_group_id = owner_group_id WHERE id = $1")
+        .bind(edge)
+        .execute(&pool)
+        .await;
+    assert_eq!(refusal(r).0, "23503", "CALIBRATION: the edge dangles");
+
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(w.a)
+        .bind(w.g2)
+        .execute(&pool)
+        .await
+        .expect("a re-own is never refused");
+    widen(&pool, "claims", w.a).await;
+    assert_held(&pool, edge, (w.h, Some(w.k)), &w.all()).await;
+}
+
 /// Every endpoint type `epigraph_node_tenancy` reads a row for has the
 /// trigger, with its own type as the argument.
 #[sqlx::test(migrations = "../../migrations")]

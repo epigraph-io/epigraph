@@ -195,22 +195,32 @@ CREATE TRIGGER edges_tenancy_declared_guard
 -- ===================================================================
 -- Asks for the declaration; the guard answers with what the endpoints allow
 -- (the hold again when they still do not). TG_ARGV[0] is the endpoint type.
+-- One edge at a time: an edge whose other endpoint no longer exists refuses
+-- every UPDATE (`edges_validate_refs`, 23503). It stays held, and refuses
+-- neither the endpoint's change nor the other edges.
 CREATE OR REPLACE FUNCTION public.epigraph_held_edges_follow() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_edge uuid;
 BEGIN
-    UPDATE public.edges e
-       SET owner_group_id = e.declared_owner_group_id,
-           co_owner_group_id = e.declared_co_owner_group_id
-     WHERE e.id IN (SELECT x.id FROM public.edges x
-                     WHERE x.source_id = NEW.id AND x.source_type = TG_ARGV[0]
-                       AND x.co_owner_group_id = '00000000-0000-0000-0000-00000000dead'::uuid
-                    UNION ALL
-                    SELECT x.id FROM public.edges x
-                     WHERE x.target_id = NEW.id AND x.target_type = TG_ARGV[0]
-                       AND x.co_owner_group_id = '00000000-0000-0000-0000-00000000dead'::uuid)
-       AND e.declared_owner_group_id IS NOT NULL
-       AND NOT COALESCE(e.properties
-                        @> '{"source": "role_assignments", "projection": true}'::jsonb, false);
+    FOR v_edge IN
+        SELECT x.id FROM public.edges x
+         WHERE ((x.source_id = NEW.id AND x.source_type = TG_ARGV[0])
+             OR (x.target_id = NEW.id AND x.target_type = TG_ARGV[0]))
+           AND x.co_owner_group_id = '00000000-0000-0000-0000-00000000dead'::uuid
+           AND x.declared_owner_group_id IS NOT NULL
+           AND NOT COALESCE(x.properties
+                            @> '{"source": "role_assignments", "projection": true}'::jsonb, false)
+         ORDER BY x.id
+    LOOP
+        BEGIN
+            UPDATE public.edges e
+               SET owner_group_id = e.declared_owner_group_id,
+                   co_owner_group_id = e.declared_co_owner_group_id
+             WHERE e.id = v_edge;
+        EXCEPTION WHEN foreign_key_violation THEN
+            NULL;
+        END;
+    END LOOP;
     RETURN NULL;
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_held_edges_follow() FROM PUBLIC;
