@@ -3767,6 +3767,14 @@ impl PrivatizationRepository {
     /// * no publicize, share or narrow has named the row since that record
     ///   (`security_events`, which migration 396 lets only those acts write).
     ///
+    /// # Why the record's time is its transaction's start
+    ///
+    /// An act stamps its event with the start of ITS transaction. One that
+    /// waited for the batch's row lock decided after the move, and may carry
+    /// an earlier time than the moment the move was recorded. Against the
+    /// batch's own start it still counts as later, so an act that overlaps the
+    /// batch keeps the row where it is.
+    ///
     /// A row with no record of a move by this plan is not revertible. A change
     /// of tenancy that leaves neither record (an operator's own SQL) is seen
     /// only when the row is no longer in the target group.

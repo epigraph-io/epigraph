@@ -466,6 +466,160 @@ async fn a_revert_leaves_a_claim_a_later_plan_covers(pool: PgPool) {
     assert_eq!(fx::tenancy(&pool, shared).await.0, "public");
 }
 
+/// A share is a decision of its own. The claim is moved into a team by a plan,
+/// set back into its author's own group with no record, as an operator's bulk
+/// tool does, and shared with the team by its author through the shipped act.
+/// The share is then the only record later than the plan's move.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_leaves_a_claim_its_owner_shared_with_the_team(pool: PgPool) {
+    let home = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let team = Uuid::new_v4();
+    let key: Vec<u8> = team.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind, created_at) \
+         VALUES ($1, 'team', 'did:epigraph:test-team:' || $1::text, $2, 'team', \
+                 now() - interval '48 hours')",
+    )
+    .bind(team)
+    .bind(&key)
+    .execute(&pool)
+    .await
+    .expect("seed the team");
+    // The home group's members too, so the share costs nobody their access.
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         SELECT $1, m.agent_id, ''::bytea, 0, 'admin' FROM group_memberships m \
+          WHERE m.group_id = $2",
+    )
+    .bind(team)
+    .bind(home.target_group)
+    .execute(&pool)
+    .await
+    .expect("seed the team's members");
+    let world = fx::World {
+        actor: home.actor,
+        target_group: team,
+    };
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "shared").await;
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    assert_eq!(fx::tenancy(&pool, claim).await.1, team, "CALIBRATION");
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(home.target_group)
+        .execute(&pool)
+        .await
+        .expect("re-own without a record");
+    let share = format!(
+        "SELECT outcome FROM public.epigraph_share_claims_with_team($1::uuid[], '{team}', 'test')"
+    );
+    let outcome = fx::visibility_act(&pool, &home, &share, claim).await;
+    assert_eq!(outcome, "shared", "CALIBRATION");
+    assert_eq!(fx::tenancy(&pool, claim).await.1, team, "CALIBRATION");
+
+    let output = fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(fx::tenancy(&pool, claim).await, ("group".to_string(), team));
+}
+
+/// An act whose transaction overlaps the apply batch counts as later than the
+/// batch's move.
+///
+/// The batch waits for the claim's row. The owner's transaction starts during
+/// that wait, queues behind the batch, and publishes the claim and takes it
+/// back once the batch has committed. Its events carry the time it STARTED,
+/// which is before the batch wrote its record, so a record stamped with the
+/// moment it was written would look like the newer of the two.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_that_overlaps_the_apply_counts_as_later(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "overlap").await;
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    let correlation = fx::dispatch(&pool, &world, plan, "applying").await;
+    let job = fx::apply_job(plan, world.actor, &correlation);
+
+    let mut hold = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(claim)
+        .execute(&mut *hold)
+        .await
+        .expect("hold the row");
+    let waiting = |n: i64| {
+        let pool = pool.clone();
+        async move {
+            for _ in 0..100 {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                      WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("read the waits");
+                if blocked >= n {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("CALIBRATION: {n} session(s) must be waiting for the row");
+        }
+    };
+    let owner = async {
+        waiting(1).await;
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query(
+            "SELECT set_config('epigraph.principal_id', $1, true), \
+                    set_config('epigraph.group_ids', $2, true), \
+                    set_config('epigraph.writable_group_ids', $2, true)",
+        )
+        .bind(world.actor.to_string())
+        .bind(world.target_group.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("stamp the session");
+        // Queue behind the batch, as an act on the same row does.
+        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(claim)
+            .execute(&mut *tx)
+            .await
+            .expect("wait for the row");
+        for (act, expected) in [
+            (
+                "epigraph_publicize_claims($1::uuid[], 'test')",
+                "publicized",
+            ),
+            (
+                "epigraph_narrow_claims($1::uuid[], 'group', 'test')",
+                "narrowed",
+            ),
+        ] {
+            let outcome: String = sqlx::query_scalar(&format!("SELECT outcome FROM public.{act}"))
+                .bind(vec![claim])
+                .fetch_one(&mut *tx)
+                .await
+                .expect("the act");
+            assert_eq!(outcome, expected, "CALIBRATION: the plan's move came first");
+        }
+        tx.commit().await.expect("commit the acts");
+    };
+    let release = async {
+        waiting(2).await;
+        hold.commit().await.expect("release the row");
+    };
+    let (applied, (), ()) = tokio::join!(fx::run_apply(&scoped, &job, 50), owner, release);
+    applied.expect("the apply must run to its end");
+    assert_eq!(fx::items(&pool, plan).await[0].2, "applied", "CALIBRATION");
+
+    let output = fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(
+        fx::tenancy(&pool, claim).await,
+        ("group".to_string(), world.target_group)
+    );
+}
+
 /// An apply moves only the rows that still stand where the preview froze them,
 /// so the pre-image of every row it moved is where the row came from. Whether a
 /// revert may still use that pre-image is a second question, which

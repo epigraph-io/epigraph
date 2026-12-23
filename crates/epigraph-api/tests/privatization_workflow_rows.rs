@@ -651,3 +651,38 @@ async fn a_claim_private_before_the_plan_does_not_hold_the_row(pool: PgPool) {
         ("public".to_string(), Uuid::nil())
     );
 }
+
+/// A revert's last step, where every claim is back and only the row is left,
+/// checks the dispatcher too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_last_step_of_a_revert_checks_the_dispatcher(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let (workflow, one, two, plan) = moved_as_a_unit(&pool, &world, &scoped, "wf-last").await;
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.test_demote() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           UPDATE public.group_memberships SET role = 'writer' \
+            WHERE group_id = '{}' AND agent_id = '{}'; \
+           RETURN NULL; END $$; \
+         CREATE TRIGGER test_demote AFTER UPDATE ON public.claims \
+           FOR EACH STATEMENT EXECUTE FUNCTION public.test_demote();",
+        world.target_group, world.actor
+    ))
+    .execute(&pool)
+    .await
+    .expect("arm the demotion");
+
+    let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
+    let job = fx::revert_job(plan, world.actor, &correlation);
+    match fx::run_revert(&scoped, &job, 50).await {
+        Err(epigraph_jobs::JobError::PermanentFailure { message }) => {
+            assert!(message.contains("the dispatcher is no longer"), "{message}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    for claim in [one, two] {
+        assert_eq!(fx::tenancy(&pool, claim).await.0, "public", "CALIBRATION");
+    }
+    assert_eq!(row(&pool, workflow).await.0, "group");
+    assert_eq!(fx::plan_state(&pool, plan).await, "failed");
+}
