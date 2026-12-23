@@ -2541,6 +2541,17 @@ impl ClaimRepository {
     /// forces the grounding edge public, leaving the `claims` predicate as the
     /// only thing that can exclude the row.
     ///
+    /// # The audience, as well as the viewer
+    ///
+    /// The score computed from these rows is stored on the hypothesis, so
+    /// everyone who reads the hypothesis reads it. A neighbour therefore counts
+    /// only when the hypothesis's readers may read it too: `audience` is the
+    /// hypothesis's own scope, `None` for a public one (public neighbours and
+    /// public grounding edges only) and `Some(group)` for one private to
+    /// `group` (public, or that group's). It narrows what `viewer` admits and
+    /// never widens it, and it is what narrows an operator's maintenance
+    /// viewer, whose own predicate is empty (backlog 2e64b8a2).
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     pub async fn grounded_neighborhood<'e, E: sqlx::PgExecutor<'e>>(
@@ -2550,6 +2561,7 @@ impl ClaimRepository {
         exclude: Uuid,
         min_similarity: f64,
         limit: i64,
+        audience: Option<Uuid>,
     ) -> Result<Vec<GroundedNeighbor>, DbError> {
         let sql = viewer.splice(
             r#"
@@ -2566,6 +2578,10 @@ impl ClaimRepository {
                     AND e.source_type IN ('paper', 'evidence', 'analysis')
                     AND e.relationship IN ('asserts', 'SUPPORTS', 'supports', 'concludes', 'provides_evidence')
                     /* {EDGE_VISIBILITY:e} */
+                    AND (e.visibility = 'public'
+                         OR (e.owner_group_id = $5
+                             AND (e.co_owner_group_id IS NULL
+                                  OR e.co_owner_group_id = $5)))
                     AND NOT EXISTS (
                         SELECT 1 FROM evidence pe
                         WHERE e.source_type = 'evidence'
@@ -2574,17 +2590,19 @@ impl ClaimRepository {
                                OR pe.properties->>'source' = 'mcp-memorize')
                     )
               )
+              AND (c.visibility = 'public' OR c.owner_group_id = $5)
               /* {VISIBILITY:c} */
             ORDER BY similarity DESC
             LIMIT $4
             "#,
-            5,
+            6,
         );
         let mut q = sqlx::query_as::<_, GroundedNeighbor>(&sql)
             .bind(query_vector)
             .bind(exclude)
             .bind(min_similarity)
-            .bind(limit);
+            .bind(limit)
+            .bind(audience);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
@@ -7845,6 +7863,42 @@ impl ClaimRepository {
 
         Ok(row.0)
     }
+
+    /// Whether everyone who may read claim `of` may also read `claim_id`, and
+    /// `viewer` reads both: `claim_id` is public, or `of` is private to the
+    /// group that owns `claim_id`. `false` for a missing claim.
+    ///
+    /// For naming one claim in a row stored on another, which every reader of
+    /// the second reads (the audience rule of [`Self::grounded_neighborhood`]).
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    pub async fn readable_by_readers_of<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+        of: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM claims c, claims h
+                WHERE c.id = $1
+                  AND h.id = $2
+                  AND (c.visibility = 'public'
+                       OR (h.visibility = 'group' AND c.owner_group_id = h.owner_group_id))
+                  /* {VISIBILITY:c} */
+                  /* {VISIBILITY:h} */
+            )
+            "#,
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(claim_id).bind(of);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
 }
 
 impl ClaimRepository {
@@ -9845,7 +9899,10 @@ impl ClaimRepository {
     /// between, or because the database refused the write.
     ///
     /// The writable test is `owner_group_id = ANY(viewer.writable_groups())`,
-    /// the rule `claims_tenancy`'s `WITH CHECK` applies to a stamped UPDATE.
+    /// the rule `claims_tenancy`'s `WITH CHECK` applies to a stamped UPDATE. A
+    /// maintenance viewer has no writable set to test and is not limited by
+    /// one ([`Viewer::writable_bind`](crate::visibility::Viewer::writable_bind)
+    /// is `None`), so its answer turns on the status alone.
     /// No row lock is taken: `FOR UPDATE` under row security would hide a row
     /// the viewer may read but not update, turning a 403 into a 404. The
     /// conditional write takes the lock.
@@ -9875,7 +9932,11 @@ impl ClaimRepository {
         }
         Ok(match q.fetch_optional(executor).await? {
             None => PromotionStanding::NotFound,
-            Some((owner_group_id, _)) if !viewer.writable_groups().contains(&owner_group_id) => {
+            Some((owner_group_id, _))
+                if viewer
+                    .writable_bind()
+                    .is_some_and(|w| !w.contains(&owner_group_id)) =>
+            {
                 PromotionStanding::NotWritable { owner_group_id }
             }
             Some((_, true)) => PromotionStanding::AlreadyPromoted,

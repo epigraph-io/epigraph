@@ -624,7 +624,7 @@ const NOT_SPOKEN_FOR: &str =
 /// `conn` is the caller's stamped connection; the binding read is a
 /// `SECURITY DEFINER` function that does not depend on the stamp.
 #[cfg(feature = "db")]
-async fn attributed_agent(
+pub(crate) async fn attributed_agent(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     named: Option<Uuid>,

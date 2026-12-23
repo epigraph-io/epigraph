@@ -14,6 +14,10 @@
 //! Every WRITE route also requires the `claims:write` scope (R-52, extended to
 //! all of them by R-52a), checked before the hypothesis is read so a token
 //! without it learns nothing about the hypothesis.
+//!
+//! Each handler is that gate, one transaction stamped with the caller's viewer
+//! and the answer. What the loop writes is `epigraph_engine::hypothesis_loop`,
+//! which the `experiment` command runs too (backlog 2e64b8a2).
 
 #[cfg(feature = "db")]
 use axum::{
@@ -30,6 +34,8 @@ use crate::errors::ApiError;
 use crate::middleware::bearer::ViewerExtractor;
 #[cfg(feature = "db")]
 use crate::state::AppState;
+#[cfg(feature = "db")]
+use epigraph_engine::hypothesis_loop::{self, LoopError, Step};
 
 #[cfg(feature = "db")]
 #[derive(Debug, Deserialize)]
@@ -253,19 +259,89 @@ async fn require_experiment_hypothesis(
 ///   operator binding) is the coded `403` `From<DbError>` answers, with the
 ///   database's text kept in the log. The stamp runs those checks with the
 ///   real principal, so they fire here where the unstamped pool never did;
-/// * the database's `42501` row-security refusal is `403` naming the
-///   hypothesis;
-/// * anything else is the `500` naming `what` that the handler answered before.
+/// * a repository's or a definer's `Refused` is answered by its kind: input
+///   `400`, authority `403`, state `409`;
+/// * a write row security stopped ([`row_security_refused`]) is `403` naming
+///   the hypothesis;
+/// * anything else is the `500` naming `what`.
+///
+/// Every arm logs the database's error: `From<DbError>` and
+/// [`row_security_refused`] as a warning, the `500` when it is rendered.
 #[cfg(feature = "db")]
 fn stamped_write_failed(what: &str, e: epigraph_db::DbError) -> ApiError {
-    if e.is_write_authority_refusal() {
-        return ApiError::from(e);
-    }
-    if crate::errors::db_is_insufficient_privilege(&e) {
+    if row_security_refused(what, &e) {
         return crate::errors::write_refused("hypothesis");
     }
-    ApiError::InternalError {
-        message: format!("{what}: {e}"),
+    step_failed(what, e)
+}
+
+/// Whether `e`, the failure of a WRITE, is row security refusing this caller:
+/// the database's `42501`, or a write that matched no row the caller can read
+/// (`DbError::WriteRefused`). Logs the error when it is, because the `403` it
+/// becomes does not carry it and a `42501` may also be a missing grant.
+#[cfg(feature = "db")]
+pub(crate) fn row_security_refused(what: &str, e: &epigraph_db::DbError) -> bool {
+    let refused = !e.is_write_authority_refusal()
+        && (crate::errors::db_is_insufficient_privilege(e)
+            || matches!(e, epigraph_db::DbError::WriteRefused { .. }));
+    if refused {
+        tracing::warn!(target: "tenancy.scoped_write", error = %e, what, "write refused");
+    }
+    refused
+}
+
+/// The arms of [`stamped_write_failed`] a read shares. A `42501` on a read is
+/// a grant the instance lacks, not the caller's authority: `500`.
+#[cfg(feature = "db")]
+fn step_failed(what: &str, e: epigraph_db::DbError) -> ApiError {
+    use epigraph_db::DbError;
+    match e {
+        e if e.is_write_authority_refusal() => ApiError::from(e),
+        DbError::Refused { kind, message } => ApiError::from(DbError::Refused {
+            kind,
+            message: format!("{message}; nothing was written"),
+        }),
+        e => ApiError::InternalError {
+            message: format!("{what}: {e}"),
+        },
+    }
+}
+
+/// The answer to a step of the shared loop that did not happen.
+#[cfg(feature = "db")]
+pub(crate) fn loop_failed(e: LoopError) -> ApiError {
+    match e {
+        LoopError::Db {
+            what,
+            step: Step::Write,
+            source,
+        } => stamped_write_failed(what, source),
+        LoopError::Db {
+            what,
+            step: Step::Read,
+            source,
+        } => step_failed(what, source),
+        LoopError::NotFound { entity, id } => ApiError::NotFound {
+            entity: entity.into(),
+            id: id.to_string(),
+        },
+        LoopError::NotWritable(id) => hypothesis_not_writable(id, "promote"),
+        LoopError::StatusWriteRefused(id) => crate::routes::hypothesis::status_write_refused(id),
+        e @ LoopError::AlreadyPromoted { .. } => ApiError::Conflict {
+            reason: e.to_string(),
+        },
+        e @ (LoopError::NotReady(_)
+        | LoopError::CircularSource
+        | LoopError::UngroundedSources(_)) => ApiError::BadRequest {
+            message: e.to_string(),
+        },
+        // An instance without its frames, measurements the error budget cannot
+        // hold, or a belief that could not be folded.
+        e @ (LoopError::FrameMissing(_) | LoopError::MassFunction(_) | LoopError::Fold { .. }) => {
+            ApiError::InternalError {
+                message: e.to_string(),
+            }
+        }
     }
 }
 
@@ -307,32 +383,16 @@ pub async fn create_experiment(
     .await?;
 
     let mut tx = state.write_as(&viewer, "create_experiment").await?;
-    let id = epigraph_db::ExperimentRepository::create(
-        &mut *tx,
+    let id = hypothesis_loop::create_experiment(
+        &mut tx,
+        state.edge_signing_key(),
         req.hypothesis_id,
         author,
         req.method_ids.as_deref(),
         req.protocol.as_deref(),
-        None,
     )
     .await
-    .map_err(|e| stamped_write_failed("Failed to create experiment", e))?;
-
-    // Create tests_hypothesis edge
-    epigraph_db::EdgeRepository::create_signed_conn(
-        &mut tx,
-        state.edge_signing_key(),
-        id,
-        "experiment",
-        req.hypothesis_id,
-        "claim",
-        "tests_hypothesis",
-        None,
-        None,
-        None,
-    )
-    .await
-    .map_err(|e| stamped_write_failed("Failed to create tests_hypothesis edge", e))?;
+    .map_err(loop_failed)?;
     tx.commit()
         .await
         .map_err(|e| commit_failed("create_experiment", e))?;
@@ -395,51 +455,23 @@ pub async fn submit_results(
     )
     .await?;
 
-    let measurements_json =
-        serde_json::to_value(&req.measurements).map_err(|e| ApiError::BadRequest {
-            message: format!("Invalid measurements: {e}"),
-        })?;
-
-    let count = req.measurements.len() as i32;
-
     let mut tx = state.write_as(&viewer, "submit_results").await?;
-    let result_id = epigraph_db::ExperimentResultRepository::create(
-        &mut *tx,
-        experiment_id,
-        &req.data_source,
-        &measurements_json,
-        count,
-    )
-    .await
-    .map_err(|e| stamped_write_failed("Failed to create result", e))?;
-
-    // Create result_of edge
-    epigraph_db::EdgeRepository::create_signed_conn(
+    let result_id = hypothesis_loop::submit_results(
         &mut tx,
         state.edge_signing_key(),
-        result_id,
-        "experiment_result",
         experiment_id,
-        "experiment",
-        "result_of",
-        Some(serde_json::json!({"data_source": req.data_source})),
-        None,
-        None,
+        &req.data_source,
+        &req.measurements,
     )
     .await
-    .map_err(|e| stamped_write_failed("Failed to create result_of edge", e))?;
-
-    // Update experiment status to collecting
-    epigraph_db::ExperimentRepository::update_status(&mut *tx, experiment_id, "collecting")
-        .await
-        .map_err(|e| stamped_write_failed("Failed to update experiment status", e))?;
+    .map_err(loop_failed)?;
     tx.commit()
         .await
         .map_err(|e| commit_failed("submit_results", e))?;
 
     Ok(Json(serde_json::json!({
         "result_id": result_id,
-        "measurement_count": count,
+        "measurement_count": req.measurements.len(),
     })))
 }
 
@@ -468,77 +500,26 @@ pub async fn add_measurements(
     )
     .await?;
 
-    let new_json = serde_json::to_value(&req.measurements).map_err(|e| ApiError::BadRequest {
-        message: format!("{e}"),
-    })?;
-    let new_count = req.measurements.len() as i32;
-
-    // For v1, store raw measurements and let analysis compute effective error
-    let effective_err = serde_json::json!(null);
-
     let mut tx = state.write_as(&viewer, "add_measurements").await?;
-    epigraph_db::ExperimentResultRepository::add_measurements(
-        &mut *tx,
-        result_id,
-        &new_json,
-        new_count,
-        &effective_err,
-    )
-    .await
-    .map_err(|e| stamped_write_failed("Failed to add measurements", e))?;
-
-    // Get updated count
-    let result = epigraph_db::ExperimentResultRepository::get(&mut *tx, result_id)
+    let total = hypothesis_loop::add_measurements(&mut tx, result_id, &req.measurements)
         .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("{e}"),
-        })?
-        .ok_or(ApiError::NotFound {
-            entity: "result".into(),
-            id: result_id.to_string(),
-        })?;
+        .map_err(loop_failed)?;
     tx.commit()
         .await
         .map_err(|e| commit_failed("add_measurements", e))?;
 
     Ok(Json(serde_json::json!({
         "result_id": result_id,
-        "total_measurements": result.measurement_count,
+        "total_measurements": total,
     })))
 }
 
 /// POST /api/v1/experiments/:eid/results/:rid/analyze
 ///
-/// Files the result as an evidence row on the hypothesis, creates an
-/// analysis node that interprets it, computes the error-derived mass
-/// function, concludes on the hypothesis and submits the mass function to the
-/// hypothesis's evidence frame.
-///
-/// # What it writes (backlog 6e68279f)
-///
-/// * an `evidence` row on the hypothesis (`observation`): the result's
-///   experiment, id, data source and measurements as `raw_content`, hashed as
-///   every evidence row is, with its own `evidence -> claim` edge in the
-///   analysis's direction. A second analysis of the SAME result files nothing
-///   new: the same-tenancy duplicate is found and interpreted again;
-/// * `evidence --interpreted_by--> analysis`: the analysis's input, read back
-///   by `AnalysisRepository` (the `input_evidence_ids` array is not written);
-/// * `analysis --analyzes--> experiment_result`, as before;
-/// * `analysis --concludes--> hypothesis`, carrying the direction and the
-///   error-derived masses in its properties. It replaces the
-///   `provides_evidence` edge this used to write, a relationship the edge
-///   route does not admit and with no evidence row behind it. Readers of the
-///   analysis's scope read both relationships, so analyses filed before this
-///   still count. Neither edge mints a belief factor (factors are claim to
-///   claim only).
-///
-/// Everything after the gate runs on ONE transaction stamped with the caller's
-/// viewer (backlog 30c84267): the evidence row, the analysis, its edges, the
-/// BBA and the two status marks commit together or not at all. On the
-/// unstamped application pool row security refused the then
-/// `provides_evidence` edge and the BBA (both take the hypothesis's tenancy),
-/// so a group writer's analysis answered 500 after its analysis row, its
-/// `analyzes` edge and the `analyzing` status had already committed.
+/// Turns the result into evidence on its hypothesis; what it writes is
+/// `hypothesis_loop::analyze`. Everything after the gate runs on ONE
+/// transaction stamped with the caller's viewer (backlog 30c84267), so it
+/// commits together or not at all.
 #[cfg(feature = "db")]
 pub async fn analyze_result(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -547,8 +528,6 @@ pub async fn analyze_result(
     Path((experiment_id, result_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<AnalyzeRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    use epigraph_engine::{build_error_mass, ErrorBudget, EvidenceDirection, ScopeLimitation};
-
     // An analysis files evidence (an evidence row, an analysis node, its
     // `concludes` edge and a BBA) on the hypothesis, so it takes the scope
     // every other evidence writer takes (see `require_write_scope`),
@@ -580,364 +559,37 @@ pub async fn analyze_result(
     .await?;
 
     let mut tx = state.write_as(&viewer, "analyze_result").await?;
-
-    // Load result
-    let result = epigraph_db::ExperimentResultRepository::get(&mut *tx, result_id)
-        .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("{e}"),
-        })?
-        .ok_or(ApiError::NotFound {
-            entity: "result".into(),
-            id: result_id.to_string(),
-        })?;
-
-    // ── Circularity guard ──
-    // Reject if the hypothesis claim itself lacks grounded evidence AND
-    // the measurements reference claim truth values (not raw experimental data).
-    // A hypothesis cannot provide evidence for itself through claim-to-claim propagation.
-    //
-    // Check: does the experiment's data_source reference claims that are either
-    // (a) the hypothesis itself, or (b) ungrounded (no paper/evidence/analysis provenance)?
-    let empty_vec = vec![];
-    let raw_measurements = result.raw_measurements.as_array().unwrap_or(&empty_vec);
-    let mut ungrounded_sources: Vec<String> = Vec::new();
-    for m in raw_measurements {
-        if let Some(source) = m.get("source").and_then(|s| s.as_str()) {
-            // Check if any measurement source references a claim by UUID
-            if let Ok(source_claim_id) = source.parse::<Uuid>() {
-                // Reject self-reference
-                if source_claim_id == hypothesis_id {
-                    return Err(ApiError::BadRequest {
-                        message: "Circularity rejected: measurement source references the hypothesis itself. \
-                                  A hypothesis cannot provide evidence for itself.".into(),
-                    });
-                }
-                // Check if source claim is grounded. A failed read counts as
-                // ungrounded, and every ungrounded source ends in the 400
-                // below before anything is written, so the transaction it
-                // aborts is never asked to write.
-                let grounded = epigraph_db::ClaimRepository::has_grounded_evidence(
-                    &mut *tx,
-                    &viewer,
-                    source_claim_id,
-                )
-                .await
-                .unwrap_or(false);
-                if !grounded {
-                    ungrounded_sources.push(source.to_string());
-                }
-            }
-        }
-    }
-    if !ungrounded_sources.is_empty() {
-        return Err(ApiError::BadRequest {
-            message: format!(
-                "Evidence rejected: {} measurement source(s) lack grounded evidence \
-                 (no paper, experimental data, or analysis provenance). \
-                 Claim-to-claim propagation is not sufficient evidence. \
-                 Ungrounded sources: {:?}",
-                ungrounded_sources.len(),
-                ungrounded_sources,
-            ),
-        });
-    }
-
-    // Compute aggregate error from measurements (reuse raw_measurements parsed above)
-    let expected = req.expected_value.unwrap_or(0.0);
-    let (random_err, systematic_err, effect_size) = aggregate_errors(raw_measurements, expected);
-
-    // Update experiment status to 'analyzing'
-    epigraph_db::ExperimentRepository::update_status(&mut *tx, experiment_id, "analyzing")
-        .await
-        .map_err(|e| stamped_write_failed("Failed to update experiment status", e))?;
-
-    // Build scope limitations
-    let scope_lims: Vec<ScopeLimitation> = req
-        .scope_limitations
-        .iter()
-        .filter_map(|s| {
-            s.get("type").and_then(|t| t.as_str()).map(|t| match t {
-                "single_temperature_point" => ScopeLimitation::SingleTemperaturePoint,
-                "single_material_system" => ScopeLimitation::SingleMaterialSystem,
-                "non_standard_environment" => ScopeLimitation::NonStandardEnvironment,
-                "small_sample_size" => ScopeLimitation::SmallSampleSize,
-                "proxy_measurement" => ScopeLimitation::ProxyMeasurement,
-                _ => ScopeLimitation::Custom(
-                    s.get("weight").and_then(|w| w.as_f64()).unwrap_or(0.05),
-                ),
-            })
-        })
-        .collect();
-
-    let direction = if req.direction == "supports" {
-        EvidenceDirection::Supports
-    } else {
-        EvidenceDirection::Refutes
-    };
-    let supports = direction == EvidenceDirection::Supports;
-
-    let budget = ErrorBudget {
-        random_error: random_err,
-        systematic_error: systematic_err,
-        scope_limitations: scope_lims,
-        effect_size,
-        direction,
-    };
-
-    let mass_result = build_error_mass(&budget).map_err(|e| ApiError::InternalError {
-        message: format!("Mass function error: {e}"),
-    })?;
-
-    // The result, filed as evidence on the hypothesis (backlog 6e68279f).
-    let evidence_id = file_result_evidence(
+    let (analysis_id, mass) = hypothesis_loop::analyze(
         &mut tx,
-        &state,
         &viewer,
-        author,
-        hypothesis_id,
-        &result,
-        supports,
-    )
-    .await?;
-
-    // Create analysis node
-    let analysis_id: (Uuid,) = sqlx::query_as(
-        r#"
-        INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, properties)
-        VALUES ('automated', 'Error-derived mass function from experimental measurements',
-                'novel', $1, $2)
-        RETURNING id
-        "#,
-    )
-    .bind(author)
-    .bind(serde_json::json!({
-        "scope_limitations": req.scope_limitations,
-        "error_budget": {
-            "random_contribution": random_err,
-            "systematic_contribution": systematic_err,
-            "scope_penalty": mass_result.m_open_world,
-            "m_supported": if direction == EvidenceDirection::Supports { mass_result.m_evidence } else { 0.0 },
-            "m_unsupported": if direction == EvidenceDirection::Refutes { mass_result.m_evidence } else { 0.0 },
-            "m_frame_ignorance": mass_result.m_frame_ignorance,
-            "m_open_world": mass_result.m_open_world,
+        state.edge_signing_key(),
+        &hypothesis_loop::AnalysisRequest {
+            hypothesis_id,
+            experiment_id,
+            result_id,
+            author,
+            supports: req.direction == "supports",
+            scope_limitations: &req.scope_limitations,
+            expected_value: req.expected_value,
         },
-        "supports_hypothesis": req.direction == "supports",
-    }))
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| stamped_write_failed("Failed to create analysis", epigraph_db::DbError::from(e)))?;
-
-    // Create analyzes edge (analysis → result)
-    epigraph_db::EdgeRepository::create_signed_conn(
-        &mut tx,
-        state.edge_signing_key(),
-        analysis_id.0,
-        "analysis",
-        result_id,
-        "experiment_result",
-        "analyzes",
-        None,
-        None,
-        None,
     )
     .await
-    .map_err(|e| stamped_write_failed("Failed to create analyzes edge", e))?;
-
-    // The analysis's input: the evidence row it interprets.
-    epigraph_db::EdgeRepository::create_signed_conn(
-        &mut tx,
-        state.edge_signing_key(),
-        evidence_id,
-        "evidence",
-        analysis_id.0,
-        "analysis",
-        "interpreted_by",
-        None,
-        None,
-        None,
-    )
-    .await
-    .map_err(|e| stamped_write_failed("Failed to create interpreted_by edge", e))?;
-
-    // What the analysis concludes on the hypothesis, with its direction and
-    // the error-derived masses (analysis → hypothesis).
-    epigraph_db::EdgeRepository::create_signed_conn(
-        &mut tx,
-        state.edge_signing_key(),
-        analysis_id.0,
-        "analysis",
-        hypothesis_id,
-        "claim",
-        "concludes",
-        Some(serde_json::json!({
-            "direction": if supports { "supports" } else { "refutes" },
-            "precision_ratio": mass_result.precision_ratio,
-            "evidence_strength": mass_result.evidence_strength,
-            "m_evidence": mass_result.m_evidence,
-            "m_frame_ignorance": mass_result.m_frame_ignorance,
-            "m_open_world": mass_result.m_open_world,
-        })),
-        None,
-        None,
-    )
-    .await
-    .map_err(|e| stamped_write_failed("Failed to create concludes edge", e))?;
-
-    // Submit the mass function to the frame the hypothesis's readers read:
-    // hypothesis_assessment, or research_validity once it is promoted (writers
-    // follow the readers, operator ruling R-8). The status is read as the
-    // caller, on the same stamped transaction.
-    let evidence_frame =
-        epigraph_engine::promotion::hypothesis_evidence_frame(&mut tx, &viewer, hypothesis_id)
-            .await?;
-    // The frame is read through the caller's viewer. Frames are instance-wide
-    // (public), so a missing row means the frame was never seeded: a 500.
-    let frame_id = epigraph_db::FrameRepository::get_by_name(&mut *tx, &viewer, evidence_frame)
-        .await?
-        .ok_or_else(|| ApiError::InternalError {
-            message: format!("{evidence_frame} frame not found"),
-        })?
-        .id;
-
-    let masses_json = mass_result.mass_function.masses_to_json();
-    // Keyed on the analysed RESULT's slot (migration 422, backlog 4146768d):
-    // one row per (agent, result). Under the agent's unslotted key (267's
-    // NULLS NOT DISTINCT unique key) an analysis of a second result by the
-    // same agent replaced the first, so only the last result ever reached
-    // the fold. Keyed on the result, not on the fresh `analyses` row, a
-    // re-analysis of the SAME result replaces its row instead of adding a
-    // copy the fold would count as independent evidence. The E3 observation
-    // slot (backlog a9b886ca) replaces this key when it lands.
-    epigraph_db::MassFunctionRepository::store_in_slot(
-        &mut *tx,
-        hypothesis_id,
-        frame_id,
-        Some(author),
-        epigraph_db::BbaSlot::Analysis(result_id),
-        &masses_json,
-        None,
-        Some("error_derived"),
-        None, // source_strength: the fold derives the reliability from the type
-        // Untyped on purpose (bc06ec6f): the only type source in scope is the
-        // submitter-declared `data_source`, and typing from it would raise the
-        // row above the 0.5 unknown-type weight.
-        None,
-        "unknown", // experiment-derived; no evidence-DOI vs paper comparison (issue #197)
-        None,      // error-derived BBA has no evidence row (issue #197 Phase 3)
-    )
-    .await
-    .map_err(|e| stamped_write_failed("Failed to store the mass function", e))?;
-
-    // Refold the hypothesis's cache by the owner rule every recompute uses, so
-    // `get_belief` serves the fold that holds this analysis (the status and
-    // the promotion gate fold the same frame). Without it the cache kept
-    // whatever the last other writer folded.
-    epigraph_engine::edge_factor::recompute_claim_cached_belief(&mut tx, &viewer, hypothesis_id)
-        .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("Failed to refold the hypothesis's belief: {e}"),
-        })?;
-
-    // Update statuses
-    epigraph_db::ExperimentResultRepository::update_status(&mut *tx, result_id, "complete")
-        .await
-        .map_err(|e| stamped_write_failed("Failed to update result status", e))?;
-    epigraph_db::ExperimentRepository::update_status(&mut *tx, experiment_id, "complete")
-        .await
-        .map_err(|e| stamped_write_failed("Failed to update experiment status", e))?;
+    .map_err(loop_failed)?;
     tx.commit()
         .await
         .map_err(|e| commit_failed("analyze_result", e))?;
 
     Ok(Json(serde_json::json!({
-        "analysis_id": analysis_id.0,
+        "analysis_id": analysis_id,
         "hypothesis_id": hypothesis_id,
         "mass_function": {
-            "precision_ratio": mass_result.precision_ratio,
-            "evidence_strength": mass_result.evidence_strength,
-            "m_evidence": mass_result.m_evidence,
-            "m_frame_ignorance": mass_result.m_frame_ignorance,
-            "m_open_world": mass_result.m_open_world,
+            "precision_ratio": mass.precision_ratio,
+            "evidence_strength": mass.evidence_strength,
+            "m_evidence": mass.m_evidence,
+            "m_frame_ignorance": mass.m_frame_ignorance,
+            "m_open_world": mass.m_open_world,
         },
     })))
-}
-
-/// File `result` as an `observation` evidence row on the hypothesis, on the
-/// caller's stamped transaction, and return its id (backlog 6e68279f).
-///
-/// `raw_content` is the result's experiment, id, data source and
-/// measurements as JSON, so the row says what was observed and is distinct
-/// per result; `content_hash` is its BLAKE3, the convention every evidence
-/// row follows. The row's `evidence -> claim` edge carries `supports`'s
-/// direction ([`epigraph_db::EvidenceRepository::create`] writes it in the
-/// same savepoint). The row takes the hypothesis's tenancy, so a caller that
-/// may write the hypothesis may file it.
-///
-/// A second analysis of the same result is refused by `create` as a
-/// same-tenancy duplicate and writes nothing; the stored row is then read back
-/// as the caller and interpreted again, so one result is one evidence row
-/// however often it is analyzed. Its edge keeps the direction of the analysis
-/// that filed it; each analysis's own direction is on its `concludes` edge.
-#[cfg(feature = "db")]
-async fn file_result_evidence(
-    tx: &mut sqlx::PgConnection,
-    state: &AppState,
-    viewer: &epigraph_db::visibility::Viewer,
-    author: Uuid,
-    hypothesis_id: Uuid,
-    result: &epigraph_db::ExperimentResultRow,
-    supports: bool,
-) -> Result<Uuid, ApiError> {
-    let raw_content = serde_json::json!({
-        "experiment_id": result.experiment_id,
-        "result_id": result.id,
-        "data_source": result.data_source,
-        "measurements": result.raw_measurements,
-    })
-    .to_string();
-    let content_hash = epigraph_crypto::ContentHasher::hash(raw_content.as_bytes());
-    let evidence = epigraph_core::Evidence::new(
-        epigraph_core::AgentId::from_uuid(author),
-        // Not stored: the evidence row records no public key.
-        [0u8; 32],
-        content_hash,
-        epigraph_core::EvidenceType::Observation {
-            observed_at: result.created_at,
-            method: format!("experiment result ({})", result.data_source),
-            location: None,
-        },
-        Some(raw_content),
-        epigraph_core::ClaimId::from_uuid(hypothesis_id),
-    );
-    match epigraph_db::EvidenceRepository::create(
-        &mut *tx,
-        &evidence,
-        epigraph_db::EvidenceEdge::new(state.edge_signing_key(), supports),
-    )
-    .await
-    {
-        Ok(created) => Ok(created.id.into()),
-        Err(epigraph_db::DbError::DuplicateKey { .. }) => {
-            epigraph_db::EvidenceRepository::id_by_content_on_claim(
-                &mut *tx,
-                viewer,
-                hypothesis_id,
-                content_hash.as_slice(),
-            )
-            .await
-            .map_err(|e| stamped_write_failed("Failed to read the result's evidence", e))?
-            .ok_or_else(|| ApiError::InternalError {
-                message: "the result's evidence was refused as a duplicate, and no stored \
-                          row with its content is readable on the hypothesis"
-                    .into(),
-            })
-        }
-        Err(e) => Err(stamped_write_failed(
-            "Failed to file the result as evidence",
-            e,
-        )),
-    }
 }
 
 /// GET /api/v1/experiments?hypothesis_id=:id — List experiments for a hypothesis.
@@ -985,51 +637,6 @@ pub async fn list_experiments(
 #[derive(Debug, Deserialize)]
 pub struct ListExperimentsParams {
     pub hypothesis_id: Uuid,
-}
-
-/// Aggregate errors from measurement array.
-/// Returns (random_error, systematic_error, effect_size) as RMS across parameters.
-#[cfg(feature = "db")]
-fn aggregate_errors(measurements: &[serde_json::Value], expected_value: f64) -> (f64, f64, f64) {
-    if measurements.is_empty() {
-        return (0.0, 0.0, 0.0);
-    }
-
-    let mut random_sum_sq = 0.0;
-    let mut systematic_sum_sq = 0.0;
-    let mut effect_sum = 0.0;
-    let mut count = 0.0;
-
-    for m in measurements {
-        let random = m
-            .get("random_error")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let systematic = m
-            .get("systematic_error")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let n_avg = m
-            .get("n_averaged")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1.0)
-            .max(1.0);
-        let value = m.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
-
-        // Effective random error after averaging
-        let effective_random = random / n_avg.sqrt();
-        random_sum_sq += effective_random.powi(2);
-        systematic_sum_sq += systematic.powi(2);
-        // effect_size = distance between measurement and hypothesis prediction
-        effect_sum += (value - expected_value).abs();
-        count += 1.0;
-    }
-
-    let random_rms = (random_sum_sq / count).sqrt();
-    let systematic_rms = (systematic_sum_sq / count).sqrt();
-    let avg_effect = effect_sum / count;
-
-    (random_rms, systematic_rms, avg_effect)
 }
 
 // The attribute must start `#[cfg(all(test` so that
@@ -1120,5 +727,54 @@ mod caller_author_tests {
             reason.starts_with("agent_id must be the authenticated caller's own"),
             "calibration: another agent's id is the named-author refusal: {reason}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "db"))]
+mod step_failure_tests {
+    use super::{loop_failed, LoopError, Step};
+    use axum::response::IntoResponse;
+    use epigraph_db::{DbError, RefusalKind};
+    use uuid::Uuid;
+
+    fn status(step: Step, source: DbError) -> u16 {
+        loop_failed(LoopError::Db {
+            what: "a step",
+            step,
+            source,
+        })
+        .into_response()
+        .status()
+        .as_u16()
+    }
+
+    /// A `Refused` is answered by its kind (operator ruling R-55).
+    #[test]
+    fn a_refusal_is_answered_by_its_kind() {
+        for (kind, wanted) in [
+            (RefusalKind::Input, 400),
+            (RefusalKind::Authority, 403),
+            (RefusalKind::State, 409),
+        ] {
+            let refused = DbError::Refused {
+                kind,
+                message: "no".into(),
+            };
+            assert_eq!(status(Step::Write, refused), wanted, "{kind:?}");
+        }
+    }
+
+    /// A write that matched no row the caller can read is the `403` of a
+    /// row-security refusal. The `42501` arms need a database:
+    /// `hypothesis_promote_standing_app_role.rs`.
+    #[test]
+    fn a_write_that_matched_no_row_is_403() {
+        let refused = || DbError::WriteRefused {
+            entity: "claim".into(),
+            id: Uuid::new_v4(),
+            action: "update".into(),
+        };
+        assert_eq!(status(Step::Write, refused()), 403);
+        assert_eq!(status(Step::Read, refused()), 500);
     }
 }

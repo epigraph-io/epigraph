@@ -923,63 +923,25 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // gated (operator ruling R-51: `require_experiment_hypothesis` reads the
     // experiment's hypothesis through the viewer, requires it writable and the
-    // result to belong to `:eid`) then the result row it named (its experiment's tenancy since 426), on
+    // result to belong to `:eid`) then the shared loop's write (backlog
+    // 2e64b8a2) on that result row (its experiment's tenancy since 426), on
     // the caller's stamped transaction (backlog 30c84267).
     (
         "experiment_loop.rs",
         "add_measurements",
-        &[
-            "ExperimentResultRepository::add_measurements",
-            "ExperimentResultRepository::get",
-        ],
-    ),
-    // gated (`require_experiment_hypothesis` with the result: the result must
-    // belong to the named experiment, and that experiment's hypothesis is read
-    // through the viewer and required writable, so a hidden hypothesis is the
-    // same `result` 404 as a missing result, before anything is written) then
-    // a read of experiment_results (row-policy filtered since 426) and writes against it, all on ONE
-    // stamped transaction, so the edges and the BBA, which take the
-    // hypothesis's tenancy, are checked against the caller's writable set. The
-    // hypothesis id is the gate's answer, not a second `experiments` read. The
-    // BBA is stored in the result's analysis slot (`store_in_slot`, migration
-    // 422) on that same transaction.
-    (
-        "experiment_loop.rs",
-        "analyze_result",
-        &[
-            "EdgeRepository::create_signed_conn",
-            "EdgeRepository::create_signed_conn",
-            "EdgeRepository::create_signed_conn",
-            "ExperimentRepository::update_status",
-            "ExperimentRepository::update_status",
-            "ExperimentResultRepository::get",
-            "ExperimentResultRepository::update_status",
-            "MassFunctionRepository::store_in_slot",
-            "sqlx::query_as(INSERT).fetch_one",
-        ],
-    ),
-    // stamped / write (backlog 6e68279f): `analyze_result`'s helper filing the
-    // analyzed result as an evidence row on the hypothesis, on the handler's
-    // stamped transaction after its hypothesis gate. The INSERT is decided by
-    // `evidence`'s `WITH CHECK` against the caller's writable set (the row
-    // takes the hypothesis's tenancy); the duplicate lookup receives the
-    // viewer.
-    (
-        "experiment_loop.rs",
-        "file_result_evidence",
-        &["EvidenceRepository::create"],
+        &["hypothesis_loop::add_measurements"],
     ),
     // gated (R-51: `require_hypothesis` reads the body's hypothesis through
-    // the viewer and requires it writable) then write: the experiment row
-    // (its hypothesis's tenancy since migration 426) and its `tests_hypothesis` edge onto that hypothesis, on
-    // ONE stamped transaction (backlog 30c84267).
+    // the viewer and requires it writable) then write: the shared loop's
+    // experiment row (its hypothesis's tenancy since migration 426) and its
+    // `tests_hypothesis` edge onto that hypothesis, on ONE stamped transaction
+    // (backlog 30c84267). `analyze_result`, `promote_hypothesis` and
+    // `hypothesis_status` hand the loop their viewer and have no row; what the
+    // loop does with it is `epigraph-engine/tests/viewer_calls_register.rs`'s.
     (
         "experiment_loop.rs",
         "create_experiment",
-        &[
-            "EdgeRepository::create_signed_conn",
-            "ExperimentRepository::create",
-        ],
+        &["hypothesis_loop::create_experiment"],
     ),
     // gated (`require_hypothesis`, read access), then read under the
     // row policy: since migration 426 experiments carry their hypothesis's
@@ -997,18 +959,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "start_experiment",
         &["ExperimentRepository::update_status"],
     ),
-    // gated (R-51: `require_experiment_hypothesis`, write access) then writes
-    // on rows carrying the hypothesis's tenancy (since migration 426): the result, its `result_of` edge to the experiment,
-    // and the experiment's status, on ONE stamped transaction (backlog
-    // 30c84267).
+    // gated (R-51: `require_experiment_hypothesis`, write access) then the
+    // shared loop's writes on rows carrying the hypothesis's tenancy (since
+    // migration 426): the result, its `result_of` edge to the experiment, and
+    // the experiment's status, on ONE stamped transaction (backlog 30c84267).
     (
         "experiment_loop.rs",
         "submit_results",
-        &[
-            "EdgeRepository::create_signed_conn",
-            "ExperimentRepository::update_status",
-            "ExperimentResultRepository::create",
-        ],
+        &["hypothesis_loop::submit_results"],
     ),
     // untenanted: the method catalog (`methods`, `method_capabilities`), on
     // the caller's stamped transaction (backlog 30c84267).
@@ -1151,46 +1109,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "group_authz::require_group_admin_conn",
         ],
     ),
-    // write on a transaction stamped with the caller's viewer (the new claim
-    // and its frame binding); the neighbourhood read is viewer-spliced. The
-    // raw connection declares the caller's home group, a definer that may create
-    // it, and then resolves that caller's own viewer again (`resolve_conn`).
+    // the caller's own declaration (the owner group of the row it creates); the
+    // shared loop, handed the viewer, does the rest on a transaction stamped
+    // with it.
     (
         "hypothesis.rs",
         "create_hypothesis",
         &[
             "ClaimRepository::default_decl_for_author",
-            "HypothesisRepository::bind_frame_conn",
-            "HypothesisRepository::insert_claim_conn",
-            "MassFunctionRepository::store_with_perspective",
             "Viewer::resolve_conn",
             "db_pool.acquire",
-        ],
-    ),
-    // gated (`content_and_properties`): experiments (row-policy filtered since 426) and an
-    // EXISTS over the gated claim's analyses, both stamped.
-    (
-        "hypothesis.rs",
-        "hypothesis_status",
-        &[
-            "ExperimentRepository::get_for_hypothesis",
-            "HypothesisRepository::has_explicit_scope",
-        ],
-    ),
-    // gated: the status re-check calls `hypothesis_status` with a scoped copy
-    // of the caller's own viewer (`detach_scoped`), then writes on ONE
-    // transaction stamped with that viewer (`write_as`, backlog b9c4e809), so
-    // row security decides every statement below. The factor move (migration 345, backlog 9a9d6850) and the BBA
-    // move (migration 422, backlog 4146768d) are definers that read that
-    // stamp: each refuses a session that does not write the promoted claim.
-    (
-        "hypothesis.rs",
-        "promote_hypothesis",
-        &[
-            "FactorRepository::promote_hypothesis_factors",
-            "HypothesisRepository::bind_frame_conn",
-            "MassFunctionRepository::promote_hypothesis_bbas",
-            "hypothesis_status",
         ],
     ),
     // untenanted: methods.

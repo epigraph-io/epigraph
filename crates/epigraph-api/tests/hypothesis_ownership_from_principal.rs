@@ -1,20 +1,8 @@
 #![cfg(feature = "db")]
-//! `POST /api/v1/hypothesis` derives `claims.owner_group_id` from the
-//! AUTHENTICATED PRINCIPAL, not from the `agent_id` in the request body.
-//!
-//! `routes/claims.rs::create_claim` made this move already; this handler could
-//! not, because it held no principal at all. It does now, so the divergence
-//! closes and the two write paths agree on where ownership comes from.
-//!
-//! # What this does NOT assert, deliberately
-//!
-//! `claims.agent_id` still comes from the body, and a mismatch is still
-//! accepted rather than refused. That is a separate, still-open question with
-//! its own entry (`D-PR16-claim-authorship-is-not-a-credential`) and a live
-//! in-repo consumer that constrains any answer; `routes/claims.rs::create_claim`
-//! carries the standing determination. The test below pins the authorship field
-//! as UNCHANGED so that a future PR which does decide it cannot do so silently
-//! here.
+//! `POST /api/v1/hypothesis` derives `claims.owner_group_id` and, unless the
+//! caller names an agent it operates, `claims.agent_id` from the AUTHENTICATED
+//! PRINCIPAL. The author rule's cases on the application role are in
+//! `hypothesis_author_app_role.rs`.
 //!
 //! # Side effect, stated rather than hidden
 //!
@@ -62,12 +50,8 @@ async fn seed_agent(pool: &sqlx::PgPool) -> Uuid {
 }
 
 /// The control, asserted as an EFFECT on the stored row rather than as a status
-/// code: a caller authenticated as A, naming B as the author, produces a claim
-/// owned by A's group.
-///
-/// Both directions in one row, because the failure modes are opposite: owning
-/// it from the BODY lets a caller place rows in a group it is not a member of,
-/// and owning it from nowhere at all would break the write outright.
+/// code: a caller that names no author produces a claim it authors, owned by
+/// its own group.
 #[tokio::test(flavor = "multi_thread")]
 async fn hypothesis_ownership_comes_from_the_token_not_the_body() {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
@@ -79,14 +63,7 @@ async fn hypothesis_ownership_comes_from_the_token_not_the_body() {
     ensure_hypothesis_frame(&pool).await;
 
     let caller = seed_agent(&pool).await;
-    let claimed_author = seed_agent(&pool).await;
     let caller_group = common::personal_group_of(&pool, caller).await;
-    let author_group = common::personal_group_of(&pool, claimed_author).await;
-    assert_ne!(
-        caller_group, author_group,
-        "the fixture must give the two principals different groups, or this test \
-         cannot distinguish the two derivations"
-    );
 
     let (addr, _shutdown) = common::spawn_app_with_mock_embedding(&url).await;
 
@@ -96,7 +73,6 @@ async fn hypothesis_ownership_comes_from_the_token_not_the_body() {
         .json(&serde_json::json!({
             "statement": format!("HYP ownership probe {}", Uuid::new_v4()),
             "research_question": "does ownership follow the token?",
-            "agent_id": claimed_author.to_string(),
         }))
         .send()
         .await
@@ -121,19 +97,11 @@ async fn hypothesis_ownership_comes_from_the_token_not_the_body() {
         owner_group_id, caller_group,
         "the row must be owned by the AUTHENTICATED caller's group"
     );
-    assert_ne!(
-        owner_group_id, author_group,
-        "an unauthenticated body field must not decide which group owns the row"
-    );
     assert_eq!(
         visibility, "public",
         "the visibility half is unchanged — this is about ownership, not disclosure"
     );
-    assert_eq!(
-        agent_id, claimed_author,
-        "authorship still comes from the body and is deliberately NOT decided here; \
-         see the module header"
-    );
+    assert_eq!(agent_id, caller, "the caller authors its hypothesis");
 }
 
 /// A tokenless request never reaches the derivation at all.

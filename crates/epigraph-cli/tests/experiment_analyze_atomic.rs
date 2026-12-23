@@ -1,11 +1,11 @@
-//! `experiment analyze` is one transaction (backlog 2e64b8a2): the analysis
-//! node, its `analyzes` and `provides_evidence` edges, the error-derived BBA
-//! and the two status writes commit together or not at all.
+//! `experiment analyze` is one transaction (backlog 2e64b8a2): the result's
+//! evidence row, the analysis node, their edges, the error-derived BBA and the
+//! two status writes commit together or not at all.
 //!
 //! Each statement used to run on the pool by itself, so an analyze that
 //! failed part-way (here: the evidence frame is missing, which is read after
-//! the analysis and its edges were written) left an analysis that
-//! `provides_evidence` to the hypothesis with no BBA behind it. That orphan
+//! the analysis and its edges were written) left an analysis tied to the
+//! hypothesis with no BBA behind it. That orphan
 //! satisfies the promotion gate's "completed experiment with analysis" count
 //! without filing any evidence. The status writes discarded their errors.
 //!
@@ -83,6 +83,11 @@ async fn an_analyze_that_fails_part_way_writes_nothing(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .expect("count analysis edges");
+    let evidence: i64 = sqlx::query_scalar("SELECT count(*) FROM evidence WHERE claim_id = $1")
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("count evidence");
     let bbas: i64 = sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE claim_id = $1")
         .bind(claim)
         .fetch_one(&pool)
@@ -97,9 +102,9 @@ async fn an_analyze_that_fails_part_way_writes_nothing(pool: PgPool) {
     .await
     .expect("read statuses");
     assert_eq!(
-        (analyses, edges, bbas),
-        (0, 0, 0),
-        "a failed analyze leaves no analysis, no edge and no BBA"
+        (evidence, analyses, edges, bbas),
+        (0, 0, 0, 0),
+        "a failed analyze leaves no evidence, no analysis, no edge and no BBA"
     );
     assert_ne!(
         statuses.0, "complete",

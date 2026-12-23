@@ -1594,21 +1594,30 @@ receives nothing.
   re-mint through `/oauth/token`.
 - **Ownership comes from the token, not the body.** `claims.owner_group_id`
   for a hypothesis is derived from the authenticated principal, as in
-  `routes/claims.rs::create_claim`. `claims.agent_id` still comes from the
-  body, so a *delegating* caller (authenticated as A, posting `agent_id: B`)
-  writes rows authored by B and owned by A's personal group. That is
-  deliberate: `agent_id` records who said it, and `owner_group_id` records
-  who is accountable for the row.
-- **The VOI score is viewer-scoped.** `voi.score`, `voi.neighbor_count`,
-  `voi.avg_belief_gap` and `neighborhood_size` aggregate an
-  embedding-neighbourhood scan of `claims`, and that scan (and the `edges`
-  subquery that decides which neighbours count as grounded) is filtered by
-  the caller's viewer. On a wholly public corpus every caller sees the same
-  number. Once private claims exist, a caller outside their groups gets a
-  smaller neighbourhood and so a **different VOI score for the same
-  statement**. The number is cached in the claim's
-  `properties->>'voi_score'`, so dashboards that compare scores across
-  callers see them diverge.
+  `routes/claims.rs::create_claim`.
+- **A hypothesis is authored by its caller.** The body's `agent_id` is
+  optional and defaults to the caller. It may name another agent only when
+  the caller is the human operating that agent through a live binding (the
+  rule `POST /api/v1/events` and `/api/v1/edges` apply); the
+  row is then authored by the agent and owned by the operator's personal
+  group. Any other `agent_id` is a `403` and nothing is written. The
+  experiment routes are stricter: an experiment and its analysis are authored
+  by the caller only.
+- **The VOI score is scoped to the hypothesis's readers.** `voi.score`,
+  `voi.neighbor_count`, `voi.avg_belief_gap` and `neighborhood_size`
+  aggregate an embedding-neighbourhood scan of `claims`. The score is computed
+  once, when the hypothesis is created, from the neighbours (and the edges that
+  ground them) that the readers it is created for may read, and is kept in the
+  claim's `properties->>'voi_score'`. A hypothesis created over HTTP is public,
+  so public neighbours count. The `hypothesis create` command follows the same
+  rule: `--public` counts public neighbours, `--group <uuid>` also counts that
+  group's.
+- **A measurement's `source` is a claim the hypothesis's readers may read.**
+  `POST /api/v1/experiments/:eid/results/:rid/analyze` stores the measurements
+  in evidence on the hypothesis. A `source` that is a claim id (bare or as
+  `claim:<id>`, surrounding whitespace ignored) must therefore name a claim with
+  grounded evidence that every reader of the hypothesis may read; any other id
+  is the `400` of a missing one.
 
 ### MCP `get_recall_events` is self-scoped
 

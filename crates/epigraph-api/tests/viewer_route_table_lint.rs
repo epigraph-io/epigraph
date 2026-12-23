@@ -641,10 +641,11 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
     // `UPDATE claims SET labels` became `ClaimRepository::update_labels_conn`
     // on the caller's stamped transaction. 1 -> 0, key removed (backlog
     // d7368e01): so did `share_skill`'s.
-    // 2 -> 0, key removed (backlog 04ab6607): `create_hypothesis`'s VOI cache
+    // 2 -> 0, key removed (backlog 2e64b8a2): `create_hypothesis`'s VOI score
     // and `promote_hypothesis`'s status flip became
-    // `HypothesisRepository::{set_voi_score_conn, mark_promoted_conn}`
-    // (spliced `{WRITABLE:claims}`) on the same stamped transactions.
+    // `HypothesisRepository::{set_voi_score_conn, mark_promoted_conn}` (spliced
+    // `{WRITABLE:claims}`), called by `epigraph_engine::hypothesis_loop` on the
+    // caller's stamped transaction.
     // 4 -> 0, key removed (backlog ec968070): the admin `record_outcome`,
     // `resolve_challenge` (two) and `decay_sweep` `UPDATE claims` were deleted
     // with their handlers.

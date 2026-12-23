@@ -84,6 +84,9 @@ impl FrameRepository {
 
     /// Get a frame by ID
     ///
+    /// The belief fold reads its frame here. An unset `is_refinable` (the
+    /// column is nullable) reads as the column's default, `true`.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor))]
@@ -94,7 +97,7 @@ impl FrameRepository {
     ) -> Result<Option<FrameRow>, DbError> {
         let sql = viewer.splice(
             r#"
-            SELECT id, name, description, hypotheses, parent_frame_id, is_refinable, version, created_at, properties
+            SELECT id, name, description, hypotheses, parent_frame_id, COALESCE(is_refinable, true) AS is_refinable, version, created_at, properties
             FROM frames
             WHERE id = $1
               /* {VISIBILITY:frames} */

@@ -166,7 +166,7 @@ async fn hypothesis(
             statement: statement.to_string(),
             research_question: Some("does the server sign it".to_string()),
             search_radius: None,
-            agent_id: author,
+            agent_id: Some(author),
         }),
     )
     .await
@@ -229,8 +229,14 @@ async fn create_hypothesis_attests_its_claim(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_hypothesis_with_another_author_is_not_attested(pool: PgPool) {
     seed_frame(&pool).await;
-    let (caller, _) = seed_agent_with_group(&pool, "hypothesis-caller").await;
+    let (caller, _) = viewer_fixture::seed_human_operator(&pool, "hypothesis-caller").await;
     let (author, _) = seed_agent_with_group(&pool, "hypothesis-other").await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, author, caller)
+            .await
+            .expect("live link");
+    }
     let (state, key) = with_key(&pool, app_role_state(&pool).await).await;
     let own = hypothesis(&pool, state.clone(), caller, caller, "the caller's own").await;
     assert_signed_by(&pool, own, Some(&key), "CALIBRATION: the caller's own").await;

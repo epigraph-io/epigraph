@@ -340,6 +340,71 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "export_provenance_prov_o",
         &["AgentDisclosureRepository::names"],
     ),
+    // write, on the caller's transaction (a route's is stamped with this
+    // viewer, a command's is the maintenance connection; backlog 2e64b8a2):
+    // the evidence row, the analysis node (`analyses` is untenanted), its
+    // three edges, its BBA and the two statuses, on the hypothesis the
+    // caller's gate read. keyed: `result_row` reads the one result the caller
+    // named, which carries its experiment's tenancy under forced row security
+    // (migration 426).
+    (
+        "hypothesis_loop.rs",
+        "analyze",
+        &[
+            "AnalysisRepository::insert",
+            "EdgeRepository::create_signed_conn",
+            "EdgeRepository::create_signed_conn",
+            "EdgeRepository::create_signed_conn",
+            "ExperimentRepository::update_status",
+            "ExperimentResultRepository::update_status",
+            "MassFunctionRepository::store_in_slot",
+            "result_row",
+        ],
+    ),
+    // write: the hypothesis this act creates, its frame bind and its prior.
+    // The neighbourhood read, the vector and the score are handed the viewer.
+    (
+        "hypothesis_loop.rs",
+        "create_hypothesis",
+        &[
+            "ClaimRepository::create_with_id_if_absent_signed_conn",
+            "ClaimRepository::set_properties_conn",
+            "HypothesisRepository::bind_frame_conn",
+            "MassFunctionRepository::store_with_perspective",
+        ],
+    ),
+    // write: the result's evidence row; the duplicate lookup is handed the
+    // viewer.
+    (
+        "hypothesis_loop.rs",
+        "file_result_evidence",
+        &["EvidenceRepository::create"],
+    ),
+    // keyed: a count of the experiments, and one boolean about the analyses,
+    // of the hypothesis just read through the viewer. `experiments` and
+    // `edges` carry its tenancy under forced row security; `analyses` has
+    // none (`F-SHARD6-A1`).
+    (
+        "hypothesis_loop.rs",
+        "hypothesis_status",
+        &[
+            "ExperimentRepository::get_for_hypothesis",
+            "HypothesisRepository::has_explicit_scope",
+        ],
+    ),
+    // write: the promoted hypothesis's frame bind and the two definers
+    // (migrations 422 and 345) that move its BBAs and factors, after the
+    // standing and the status write, both handed the viewer. Each definer
+    // refuses a session that does not write the promoted claim.
+    (
+        "hypothesis_loop.rs",
+        "promote",
+        &[
+            "FactorRepository::promote_hypothesis_factors",
+            "HypothesisRepository::bind_frame_conn",
+            "MassFunctionRepository::promote_hypothesis_bbas",
+        ],
+    ),
     // audit: the caller's own recall event, written as its own principal.
     (
         "recall.rs",

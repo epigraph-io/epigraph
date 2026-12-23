@@ -114,6 +114,7 @@ pub use repos::write_record::{
     CallRecord, WriteActor, WriteCredential, WriteRecord, REST_TRANSPORT,
 };
 pub use repos::ElevatedAccess;
+pub use repos::HypothesisRepository;
 pub use repos::PolicyRepository;
 pub use repos::SpeaksFor;
 pub use repos::{admin_act, AdminActRepository, AdminActRow};
@@ -230,7 +231,6 @@ pub use repos::{
     EmbeddingSpaceAudit, EmbeddingSpaceRepository, EmbeddingSpaceRow, StoredSpace,
     DEFAULT_EMBEDDING_SPACE, OFFLINE_EMBEDDING_SPACE,
 };
-pub use repos::{HypothesisRepository, NewHypothesis};
 pub use repos::{
     IngestAssertedClaimRow, PaperAuthorEdge, PaperAuthorListing, PaperIngestPrincipal,
     AUTHORED_EXPLICIT_KEY, AUTHORED_INGESTED_BY_KEY, AUTHORED_NAME_KEY, AUTHORED_PENDING_KEY,

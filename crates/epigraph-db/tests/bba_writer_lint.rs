@@ -22,17 +22,11 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     // --- epigraph-api -------------------------------------------------------
     ("crates/epigraph-api/src/routes/assess.rs", "assess_claim", 1, "SPEC §4.1 W3: assess writes a claim_validity BBA; the compound refusal is PR-W1d"),
     ("crates/epigraph-api/src/routes/belief.rs", "submit_evidence", 1, "SPEC §4.1 W3: REST frames/:id/evidence; warn-then-refuse on compounds is PR-W1a"),
-    ("crates/epigraph-api/src/routes/experiment_loop.rs", "analyze_result", 1, "SPEC §4.1 W13: experiment outcome BBA; PR-W4 refuses compounds and routes outcomes as evidence"),
-    ("crates/epigraph-api/src/routes/hypothesis.rs", "create_hypothesis", 1, "SPEC §4.1 W13: hypothesis prior BBA; PR-W4"),
-    ("crates/epigraph-api/src/routes/hypothesis.rs", "promote_hypothesis", 1, "SPEC §4.1 W13: the promotion moves every hypothesis_assessment BBA onto research_validity in place (promote_hypothesis_bbas, migration 422); PR-W4"),
     // --- epigraph-cli -------------------------------------------------------
     ("crates/epigraph-cli/src/backfill_factors.rs", "delete_edge_rows", 1, "SPEC §10.1 H3: rewire deletes an edge's BBAs; PR-F2 maps compound outcomes to keep, never to delete"),
     ("crates/epigraph-cli/src/backfill_factors.rs", "rewire_one", 2, "SPEC §4.1 W8: rewire restamps an edge BBA's tenancy columns, and carries the replaced rows' earliest first_stored_at onto their successor (R-80, migration 415); masses untouched"),
     ("crates/epigraph-cli/src/edge_rewire.rs", "restore_edge_rows_batched", 1, "R-176(2) class E rollback: compare-and-swap of a targeted rewire's rows back to their recorded pre-image (masses, typing, created_at), only where the row is live and still holds what the rewire wrote; the rewire wrote no compound-ended edge, so neither does this"),
     ("crates/epigraph-cli/src/k10_retro.rs", "const RESTORE_ROW_SQL", 1, "K10(3) retro sweep undo (OD-10; R-178(2), R-179): re-inserts a row the sweep deleted from its stored to_jsonb image, only where its id and its upsert key are free; the sweep deleted only live rows off retired sources, so the undo writes back exactly those"),
-    ("crates/epigraph-cli/src/bin/experiment.rs", "analyze", 1, "SPEC §4.1 W13: CLI experiment outcome BBA; PR-W4"),
-    ("crates/epigraph-cli/src/bin/hypothesis.rs", "create", 1, "SPEC §4.1 W13: CLI hypothesis prior BBA; PR-W4"),
-    ("crates/epigraph-cli/src/bin/hypothesis.rs", "promote", 1, "SPEC §4.1 W13: CLI promotion moves every hypothesis_assessment BBA onto research_validity in place (promote_hypothesis_bbas, migration 422); PR-W4"),
     // --- epigraph-db --------------------------------------------------------
     ("crates/epigraph-db/src/repos/claim.rs", "const MOVE_BBAS_ONTO_CANONICAL_SQL", 1, "SPEC §4.1 W14: dedup moves a duplicate's BBAs onto its canonical; PR-L1c never moves rows onto a compound"),
     ("crates/epigraph-db/src/repos/claim.rs", "repair_marked_duplicate", 2, "SPEC §4.1 W14: dedup repair re-points BBAs, and re-keys a duplicate's live unslotted row onto the ('dedup_moved', dup) slot before the shared move when the canonical holds its key only with a retracted row (migration 372, backlog f592b351; never on a compound canonical); PR-L1c"),
@@ -48,6 +42,9 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ("crates/epigraph-db/src/repos/mass_function.rs", "store_keyed", 1, "the one repo-layer INSERT INTO mass_functions every BBA writer goes through (store_with_perspective, store_in_slot and store_for_evidence delegate to it)"),
     // --- epigraph-engine ----------------------------------------------------
     ("crates/epigraph-engine/src/edge_factor.rs", "auto_wire_ds_for_edge_with", 1, "SPEC §4.1 W8: edge-factor BBA (the refold-policy body auto_wire_ds_for_edge delegates to, backlog 2ab4d695); PR-F2 puts the compound guard inside this function"),
+    ("crates/epigraph-engine/src/hypothesis_loop.rs", "analyze", 1, "SPEC §4.1 W13: experiment outcome BBA, for the routes and the experiment command (backlog 2e64b8a2); PR-W4 refuses compounds and routes outcomes as evidence"),
+    ("crates/epigraph-engine/src/hypothesis_loop.rs", "create_hypothesis", 1, "SPEC §4.1 W13: hypothesis prior BBA, for the route and the hypothesis command (backlog 2e64b8a2); PR-W4"),
+    ("crates/epigraph-engine/src/hypothesis_loop.rs", "promote", 1, "SPEC §4.1 W13: the promotion moves every hypothesis_assessment BBA onto research_validity in place (promote_hypothesis_bbas, migration 422), for the route and the hypothesis command (backlog 2e64b8a2); PR-W4"),
     ("crates/epigraph-engine/src/retraction_cascade.rs", "const DELETE_EXACT_EDGE_ROWS_SQL", 1, "SPEC §11 K10(3) retro sweep (OD-10; R-178(2), R-179): deletes exactly the measured LIVE edge-keyed rows off a retired source (retracted_at IS NULL), returning each as stored for the undo; a lifecycle act on the holder, re-derived by the K10(2) repair"),
     // --- epigraph-mcp -------------------------------------------------------
     ("crates/epigraph-mcp/src/tools/ds.rs", "submit_ds_evidence", 1, "SPEC §4.1 W3: MCP submit_ds_evidence; warn-then-refuse on compounds is PR-W1a"),
@@ -348,12 +345,11 @@ fn the_spec_named_writers_are_measured() {
         measured.len()
     );
     for path in [
-        "crates/epigraph-api/src/routes/hypothesis.rs",
-        "crates/epigraph-api/src/routes/experiment_loop.rs",
+        // SPEC §4.1 W13 names the two routes and the two commands; both run this
+        // one module (backlog 2e64b8a2).
+        "crates/epigraph-engine/src/hypothesis_loop.rs",
         "crates/epigraph-api/src/routes/belief.rs",
         "crates/epigraph-api/src/routes/assess.rs",
-        "crates/epigraph-cli/src/bin/hypothesis.rs",
-        "crates/epigraph-cli/src/bin/experiment.rs",
         // SPEC §4.1 W13 also names `crates/epigraph-cli/src/bin/dekg.rs`.
         // Its only BBA write was the `dekg migrate` bootstrap verb's raw
         // INSERT, which named columns `mass_functions` does not have; the
@@ -389,21 +385,20 @@ fn the_spec_named_writers_are_measured() {
 /// finding, not absorbed by the unit's entry.
 #[test]
 fn a_new_call_inside_a_registered_unit_is_a_finding() {
-    let path = "crates/epigraph-api/src/routes/experiment_loop.rs";
+    let path = "crates/epigraph-engine/src/hypothesis_loop.rs";
     let mut rust = rust_sources();
     let src = rust
         .iter_mut()
         .find(|s| s.path == path)
-        .expect("experiment_loop.rs is scanned");
-    let call = "epigraph_db::MassFunctionRepository::store_in_slot(";
+        .expect("hypothesis_loop.rs is scanned");
+    let call = "MassFunctionRepository::store_in_slot(";
     let at = src.text.find(call).expect("the registered store call");
-    src.text
-        .insert_str(at, "epigraph_db::MassFunctionRepository::store(); ");
+    src.text.insert_str(at, "MassFunctionRepository::store(); ");
     let f = findings(&measure(&rust, &script_sources()));
     assert!(
-        f.iter()
-            .any(|l| l.contains(&format!("{path}::analyze_result"))
-                && l.contains("recorded 1, measured 2")),
+        f.iter().any(
+            |l| l.contains(&format!("{path}::analyze")) && l.contains("recorded 1, measured 2")
+        ),
         "a second store call in a registered unit must be a finding; got {f:#?}"
     );
 }

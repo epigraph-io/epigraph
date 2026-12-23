@@ -525,3 +525,80 @@ async fn a_concurrent_loser_is_409_and_writes_nothing(pool: PgPool) {
     assert_eq!(hypothesis_status(&w).await.as_deref(), Some("promoted"));
     assert_nothing_moved(&w, "concurrent loser").await;
 }
+
+/// Take `privilege` on `table` from the application role, and check that it is
+/// gone (a grant through another role or PUBLIC would leave the arm vacuous).
+async fn revoke(pool: &PgPool, privilege: &str, table: &str) {
+    sqlx::query(&format!(
+        "REVOKE {privilege} ON {table} FROM epigraph_app, PUBLIC"
+    ))
+    .execute(pool)
+    .await
+    .expect("revoke");
+    let held: bool = sqlx::query_scalar("SELECT has_table_privilege('epigraph_app', $1, $2)")
+        .bind(table)
+        .bind(privilege)
+        .fetch_one(pool)
+        .await
+        .expect("read the grant");
+    assert!(!held, "CALIBRATION: {privilege} on {table} is revoked");
+}
+
+/// A read the instance lacks the grant for is a fault of the instance: status
+/// and promote answer `500`, not a `403` about the caller's authority, and
+/// nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_read_without_its_grant_is_500_on_status_and_promote(pool: PgPool) {
+    let w = world(pool, "2e64b8a2-read-grant").await;
+    revoke(&w.pool, "SELECT", "experiments").await;
+    let token = common::mint_token_with_agent(&["claims:read"], w.owner);
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{}/api/v1/hypothesis/{}/status",
+            w.addr, w.claim
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("status request");
+    let status = resp.status().as_u16();
+    let body: serde_json::Value = resp.json().await.expect("status json");
+    assert_eq!(status, 500, "status: {body}");
+    assert_eq!(body["error"], "InternalError", "status: {body}");
+
+    let (status, body) = promote(w.addr, w.owner, w.claim).await;
+    assert_eq!(status, 500, "promote: {body}");
+    assert_eq!(body["error"], "InternalError", "promote: {body}");
+    assert_ne!(hypothesis_status(&w).await.as_deref(), Some("promoted"));
+    assert_nothing_moved(&w, "read without its grant").await;
+}
+
+/// A write the database stops with `42501` is the `403` of an unwritable
+/// hypothesis, and the writes before it do not survive.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_promotion_write_the_database_refuses_is_403(pool: PgPool) {
+    let w = world(pool, "2e64b8a2-write-refused").await;
+    revoke(&w.pool, "INSERT", "claim_frames").await;
+    let (status, body) = promote(w.addr, w.owner, w.claim).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.to_string().contains("not_owner"), "{body}");
+    assert_ne!(hypothesis_status(&w).await.as_deref(), Some("promoted"));
+    assert_nothing_moved(&w, "write refused").await;
+}
+
+/// A frame row whose nullable `is_refinable` is unset serves status and promote:
+/// the loop reads its id, and the belief fold reads the default.
+#[sqlx::test(migrations = "../../migrations")]
+async fn frames_with_a_null_is_refinable_serve_status_and_promote(pool: PgPool) {
+    let w = world(pool, "2e64b8a2-null-frame").await;
+    sqlx::query("UPDATE frames SET is_refinable = NULL WHERE id = ANY($1)")
+        .bind(vec![w.hyp_frame, w.rv_frame])
+        .execute(&w.pool)
+        .await
+        .expect("unset is_refinable");
+    let s = status_of(&w, w.owner).await;
+    assert_eq!(s["promotion"]["ready"], true, "{s}");
+    let (status, body) = promote(w.addr, w.owner, w.claim).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hypothesis_status(&w).await.as_deref(), Some("promoted"));
+}

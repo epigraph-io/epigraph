@@ -110,8 +110,12 @@ fn from_row(row: AnalysisRow) -> AnalysisRecord {
 pub struct AnalysisRepository;
 
 impl AnalysisRepository {
-    /// Insert a single analysis record.
-    pub async fn insert(pool: &PgPool, analysis: &AnalysisRecord) -> Result<Uuid, DbError> {
+    /// Insert a single analysis record. Generic over the executor so the
+    /// experiment loop files it on the transaction that also writes its edges.
+    pub async fn insert<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        analysis: &AnalysisRecord,
+    ) -> Result<Uuid, DbError> {
         sqlx::query(
             "INSERT INTO analyses (id, analysis_type, method_description, inference_path, \
              constraints, coverage_context, input_evidence_ids, agent_id, properties, created_at) \
@@ -127,7 +131,7 @@ impl AnalysisRepository {
         .bind(analysis.agent_id)
         .bind(&analysis.properties)
         .bind(analysis.created_at)
-        .execute(pool)
+        .execute(executor)
         .await?;
         Ok(analysis.id)
     }

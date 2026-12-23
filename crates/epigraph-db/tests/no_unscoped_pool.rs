@@ -976,7 +976,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// copy on the caller's `AppState::write_as` transaction
 /// (`routes/conventions.rs` 1 -> 0, key DELETED: `HIGH_WATER_FILES` falls by
 /// one with it).
-const HIGH_WATER: usize = 53;
+/// 53 -> 52 (backlog 2e64b8a2): `create_hypothesis` reads its VOI neighborhood
+/// on the claim's stamped transaction.
+const HIGH_WATER: usize = 52;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1298,8 +1300,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `create_hypothesis`'s claim INSERT onto `AppState::begin_claim_write`;
     // 6 since its VOI cache moved onto that same stamped transaction (round 4
     // COR-R4-3); 2 since `promote_hypothesis` runs on the caller's
-    // `AppState::write_as` transaction (backlog b9c4e809).
-    ("routes/hypothesis.rs", 2),
+    // `AppState::write_as` transaction (backlog b9c4e809); 1 since the VOI
+    // neighborhood is read on the claim's stamped transaction (backlog
+    // 2e64b8a2): the personal-group lookup is what remains.
+    ("routes/hypothesis.rs", 1),
     // `routes/isomorphism.rs` was 3 and is GONE, not converted: the file was
     // DELETED with the `episcience` cargo feature that gated it (backlog
     // 54db73b5). It imported a crate that is not a dependency, so it was never

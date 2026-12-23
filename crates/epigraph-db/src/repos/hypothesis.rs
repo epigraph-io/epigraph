@@ -1,100 +1,24 @@
-//! The hypothesis lifecycle's own statements: the claim a new hypothesis is
-//! written as, its frame bind, its cached VOI score, its promotion mark, and
-//! the scope check its promotion gate reads.
+//! The hypothesis lifecycle's own statements: a hypothesis's frame bind, its
+//! cached VOI score, its promotion mark, and the scope check its promotion
+//! gate reads.
 //!
-//! These were inline SQL in `epigraph-api/src/routes/hypothesis.rs` (backlog
-//! 04ab6607). Each takes the caller's executor or connection, so the route
-//! keeps deciding the transaction: `create_hypothesis` runs its writes on the
-//! viewer-stamped `begin_claim_write` transaction and `promote_hypothesis`
-//! its own on `write_as`, and row security decides each write there.
+//! These were inline SQL in `epigraph-api/src/routes/hypothesis.rs` and again
+//! in `epigraph-cli/src/bin/hypothesis.rs` (backlog 2e64b8a2). Their caller is
+//! `epigraph_engine::hypothesis_loop`, which both surfaces run; each statement
+//! takes the caller's executor or connection, so the surface keeps deciding the
+//! transaction, and row security decides each write there.
 
-use epigraph_crypto::SignedEntity;
 use sqlx::PgConnection;
 use tracing::instrument;
 use uuid::Uuid;
 
 use crate::errors::DbError;
-use crate::repos::claim::v1_claim_signature_to_store;
-use crate::repos::EdgeSigningKey;
 use crate::visibility::Viewer;
-use epigraph_core::TenancyDecl;
-
-/// The claim a new hypothesis is stored as.
-#[derive(Debug, Clone, Copy)]
-pub struct NewHypothesis<'a> {
-    pub statement: &'a str,
-    /// The claim's author (`claims.agent_id`).
-    pub agent_id: Uuid,
-    pub research_question: Option<&'a str>,
-    pub search_radius: f64,
-    /// The statement's vector as a pgvector literal
-    /// ([`crate::pgvector_literal`]), or `None` to store the claim without
-    /// one. The CALLER decides whether its provider may fill
-    /// `claims.embedding` (backlog 211bd623).
-    pub embedding: Option<&'a str>,
-}
 
 /// Statements of the hypothesis lifecycle.
 pub struct HypothesisRepository;
 
 impl HypothesisRepository {
-    /// Insert the claim of a new, active hypothesis (truth value 0.5, label
-    /// `hypothesis`) with the tenancy `decl` names, and return its id.
-    ///
-    /// With `key` the row is attested (backlog 953d5707): a v1 claim signature
-    /// over `blake3(statement)` and the key's agent as `signer_id`, which is
-    /// not the author. `None` stores it unsigned.
-    ///
-    /// Always a new row: unlike `ClaimRepository::create_or_get`, an equal
-    /// statement is not deduplicated, because two hypotheses with one wording
-    /// each carry their own prior, experiments and promotion.
-    ///
-    /// # Errors
-    /// Returns `DbError` if the insert fails, a write-authority refusal
-    /// included.
-    #[instrument(skip(conn, new, decl, key))]
-    pub async fn insert_claim_conn(
-        conn: &mut PgConnection,
-        new: &NewHypothesis<'_>,
-        decl: TenancyDecl,
-        key: Option<EdgeSigningKey<'_>>,
-    ) -> Result<Uuid, DbError> {
-        let digest = epigraph_crypto::ContentHasher::hash(new.statement.as_bytes());
-        // Through the store gate every claim INSERT applies (ruling R-34).
-        let (signature, signer_id) = match key {
-            Some(k) => v1_claim_signature_to_store(
-                &k.signer.public_key(),
-                &digest,
-                Some(k.signer.sign_entity(SignedEntity::Claim, &digest)),
-                Some(k.signer_id),
-            ),
-            None => (None, None),
-        };
-        let (id,): (Uuid,) = sqlx::query_as(
-            r#"
-            INSERT INTO claims (content, content_hash, agent_id, truth_value, labels, properties, embedding, visibility, owner_group_id, signature, signer_id)
-            VALUES ($1, $2, $3, 0.5, ARRAY['hypothesis'], $4, $5::vector, $6, $7, $8, $9)
-            RETURNING id
-            "#,
-        )
-        .bind(new.statement)
-        .bind(digest.as_slice())
-        .bind(new.agent_id)
-        .bind(serde_json::json!({
-            "hypothesis_status": "active",
-            "research_question": new.research_question,
-            "search_radius": new.search_radius,
-        }))
-        .bind(new.embedding)
-        .bind(decl.visibility_bind())
-        .bind(decl.owner_group_bind())
-        .bind(signature)
-        .bind(signer_id)
-        .fetch_one(&mut *conn)
-        .await?;
-        Ok(id)
-    }
-
     /// Bind a hypothesis to `frame_id` at hypothesis index 0. A bind that is
     /// already there is left as it is (`FrameRepository::assign_claim`
     /// overwrites its index instead).

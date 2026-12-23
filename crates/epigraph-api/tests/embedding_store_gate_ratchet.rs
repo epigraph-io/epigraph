@@ -58,7 +58,7 @@ const QUERY_ONLY: &[(&str, usize, &str)] = &[
     (
         "routes/hypothesis.rs",
         1,
-        "the neighbourhood query; the INSERT binds the vector only under \
+        "the neighbourhood query; the shared create stores the vector only under \
          may_store_embeddings() (checked below)",
     ),
     (

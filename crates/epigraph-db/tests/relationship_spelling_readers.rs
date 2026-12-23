@@ -236,13 +236,20 @@ async fn grounded_neighborhood_sees_lowercase_evidence_supports(pool: PgPool) {
     let probe = public_claim(&pool, agent, "grounded probe", Some(0.5)).await;
 
     let viewer = fixture::public_viewer(&pool).await;
-    let near: BTreeSet<Uuid> =
-        ClaimRepository::grounded_neighborhood(&pool, &viewer, &vec_literal(0.5), probe, 0.5, 50)
-            .await
-            .expect("grounded_neighborhood")
-            .into_iter()
-            .map(|n| n.id)
-            .collect();
+    let near: BTreeSet<Uuid> = ClaimRepository::grounded_neighborhood(
+        &pool,
+        &viewer,
+        &vec_literal(0.5),
+        probe,
+        0.5,
+        50,
+        None,
+    )
+    .await
+    .expect("grounded_neighborhood")
+    .into_iter()
+    .map(|n| n.id)
+    .collect();
     assert_eq!(
         near,
         BTreeSet::from([g_upper, g_lower]),
