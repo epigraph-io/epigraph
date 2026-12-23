@@ -7048,13 +7048,12 @@ impl ClaimRepository {
     /// (`if_not_exists=false`), the legacy content-hash creates
     /// ([`Self::create_conn`], and [`Self::create`] / [`Self::create_with_tx`],
     /// which delegate to it), [`Self::consolidate_act_conn`]'s "identical
-    /// merged claim already exists" probe, the `method_search` maintenance
-    /// binary in `epigraph-cli`, and `POST /api/v1/skills/share`, which locks
+    /// merged claim already exists" probe, and `POST /api/v1/skills/share`, which locks
     /// its author's pair and, because its unit is the owning team, also the pair
     /// with the TEAM's id in the agent's place.
     /// Each takes it BEFORE the find that decides its insert, and before any row
-    /// lock of its own. `create_conn` and `method_search` first run an unlocked
-    /// find that answers only a hit.
+    /// lock of its own. `create_conn` first runs an unlocked find that answers
+    /// only a hit.
     ///
     /// Writers that do not take it:
     ///
@@ -7105,8 +7104,8 @@ impl ClaimRepository {
     /// while holding a row lock. The per-create lock that follows re-takes a
     /// lock the transaction already holds, which never waits. No shipped
     /// transaction runs more than one `create_or_get`. A single-pair writer
-    /// (POST /claims, `create_or_get`, a consolidation, `method_search`) takes
-    /// its one pair before its row locks, so it closes no cycle either.
+    /// (POST /claims, `create_or_get`, a consolidation) takes its one pair before
+    /// its row locks, so it closes no cycle either.
     ///
     /// Every lock held until commit takes an entry in the shared lock table
     /// (`max_locks_per_transaction` x (`max_connections` +

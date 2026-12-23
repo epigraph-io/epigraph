@@ -957,7 +957,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     (
         "experiment_loop.rs",
         "start_experiment",
-        &["ExperimentRepository::update_status"],
+        &["hypothesis_loop::start_experiment"],
     ),
     // gated (R-51: `require_experiment_hypothesis`, write access) then the
     // shared loop's writes on rows carrying the hypothesis's tenancy (since

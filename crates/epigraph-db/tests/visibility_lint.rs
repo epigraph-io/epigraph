@@ -1435,9 +1435,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          no row for a viewer to filter. Its callers follow it with their own find: \
          create_or_get_signed and POST /claims' if_not_exists=false branch with \
          find_by_content_hash_and_agent, which takes the caller's viewer; create_conn_serialized \
-         and consolidate_act_conn with their existing VISIBILITY-EXEMPT write-path probes; \
-         epigraph-cli's method_search binary (a maintenance connection) with its content-hash \
-         probe.",
+         and consolidate_act_conn with their existing VISIBILITY-EXEMPT write-path probes.",
     ),
     (
         "claim.rs",
@@ -4773,6 +4771,15 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          is re-measured here rather than left to read as still current. Stated for the same \
          reason the SQL/executor split above is stated: so a reader does not mistake the \
          motivation for the inventory.",
+    ),
+    (
+        "experiment.rs",
+        "start",
+        "Writes `status` and `started_at` on one `experiments` row by id, only while it is \
+         `designed` or `running`. As `update_status` below: since migration 426 the row carries \
+         its hypothesis's tenancy under FORCEd row security, and the UPDATE is admitted only for \
+         a session that writes the row's owner group. `epigraph_engine::hypothesis_loop::start_experiment` \
+         runs it on the caller's transaction, after the API's gate on the hypothesis.",
     ),
     // Both `ExperimentRepository::update_status` and
     // `ExperimentResultRepository::update_status` (one row: the lint keys on
