@@ -132,7 +132,9 @@
 //! they do not bear on it. `--apply` takes its own census and refuses unless
 //! the count and the digest are the dry run's; then each batch strips only rows
 //! for which all of it still holds. A row that becomes strippable or rests on
-//! something else meanwhile is counted and left for the next run. In the
+//! something else meanwhile is counted and left for the next run. So is, under
+//! a count of its own, a row the census took unchanged for a later batch than
+//! this run's last, when rows gone before it bring it into a page. In the
 //! other direction, each batch locks its rows, then the paper rows whose
 //! licence it relies on, and only then reads the licences it acts on: one
 //! recorded before that is honoured, and one being recorded is waited for.
@@ -1822,6 +1824,9 @@ pub struct Report {
     /// Rows left for another run: not in the opening census, or not resting on
     /// what they rested on there.
     pub late: u64,
+    /// Rows left for another run, as that census read them: in none of this
+    /// run's batches, and read by one because rows before them are gone.
+    pub shifted: u64,
     /// A batch that failed (the run stops there; earlier batches stand).
     pub batch_failure: Option<String>,
 }
@@ -1974,11 +1979,24 @@ async fn apply(
     {
         let number = report.batches_committed + 1;
         let audit = (number == 1).then_some(session_user);
-        match batch_from(conn, o, key, agent, after, &confirmed, audit, &mut manifest).await {
+        let shown = &report.census.confirmed;
+        let batch = batch_from(
+            conn,
+            o,
+            key,
+            agent,
+            after,
+            &confirmed,
+            shown,
+            audit,
+            &mut manifest,
+        );
+        match batch.await {
             Ok(None) => break,
             Ok(Some(b)) => {
                 after = b.last;
                 report.late += b.late;
+                report.shifted += b.shifted;
                 if b.stripped > 0 {
                     manifest.append(&[json!({ "committed_batch": number })])?;
                     report.batches_committed = number;
@@ -2007,6 +2025,14 @@ async fn apply(
             report.late
         )?;
     }
+    if report.shifted > 0 {
+        writeln!(
+            out,
+            "{} row(s) unchanged since the confirmed census moved into this run's pages from a \
+             later batch: left for another run",
+            report.shifted
+        )?;
+    }
     if let Some(f) = &report.batch_failure {
         writeln!(
             out,
@@ -2021,10 +2047,11 @@ struct Batch {
     last: Uuid,
     stripped: u64,
     late: u64,
+    shifted: u64,
 }
 
-/// Strip what the next page of literature rows holds of `confirmed`. `None`
-/// past the last page.
+/// Strip what the next page of literature rows holds of `confirmed`, which is
+/// all or part of what the census showed (`shown`). `None` past the last page.
 #[allow(clippy::too_many_arguments)]
 async fn batch_from(
     conn: &mut PgConnection,
@@ -2033,6 +2060,7 @@ async fn batch_from(
     agent: Uuid,
     after: Uuid,
     confirmed: &Confirmed,
+    shown: &Confirmed,
     audit: Option<&str>,
     manifest: &mut Manifest,
 ) -> anyhow::Result<Option<Batch>> {
@@ -2053,13 +2081,15 @@ async fn batch_from(
     let Some(last) = rows.last().map(|r| r.id) else {
         return Ok(None);
     };
-    let (found, late) = strips(judge(&mut tx, &papers, &o.named, rows).await?)
+    let (found, others) = strips(judge(&mut tx, &papers, &o.named, rows).await?)
         .into_iter()
         .partition::<Vec<_>, _>(|s| s.is_confirmed(confirmed));
+    let shifted = others.iter().filter(|s| s.is_confirmed(shown)).count();
     let mut done = Batch {
         last,
         stripped: 0,
-        late: late.len() as u64,
+        late: (others.len() - shifted) as u64,
+        shifted: shifted as u64,
     };
     if found.is_empty() {
         return Ok(Some(done));

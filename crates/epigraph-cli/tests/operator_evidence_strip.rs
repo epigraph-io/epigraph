@@ -1475,6 +1475,102 @@ async fn the_listed_batches_count_on_past_the_censuss_own_page(pool: PgPool) {
     assert!(dry.stdout.contains(&listed), "{}", dry.show());
 }
 
+/// A limited apply over the marker rows `rows` (id, DOI), two batches of
+/// `size`, that waits at row 1 while `gone` is deleted. It is confirmed for
+/// `count` rows to strip. The run, and the ids it stripped.
+async fn applied_while_one_goes(
+    pool: &PgPool,
+    seed: u8,
+    rows: &[(u128, &str)],
+    (size, count): (&str, &str),
+    gone: u128,
+) -> (Run, Vec<u128>) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(pool, &dir, seed).await;
+    let (cli, cli_key, _) = signer(pool, &dir, seed + 1).await;
+    let (agent, _) = fixture::seed_agent_with_group(pool, "strip-gone").await;
+    let claim = fixture::seed_public_claim(pool, agent, "strip: gone").await;
+    paper(pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    paper(pool, OPEN, "Open", Some("CC-BY-4.0"), None).await;
+    guard(pool, "DISABLE").await;
+    for (n, doi) in rows {
+        let body = marker("T", doi);
+        let id = old_row(pool, claim, (cli, &cli_key), doi, "level_1", &body).await;
+        sqlx::query("UPDATE evidence SET id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(Uuid::from_u128(*n))
+            .execute(pool)
+            .await
+            .expect("an id in order");
+    }
+    guard(pool, "ENABLE").await;
+    let (manifest, server, cli) = (dir.join("gone.jsonl"), server.to_string(), cli.to_string());
+    let mut args = vec!["strip-evidence-passages", "--apply", "--expect-count"];
+    args.extend([count, "--manifest-out", s(&manifest), "--reason", "test"]);
+    args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+    args.extend(["--marker-signer", &cli, "--lock-timeout", "60s"]);
+    args.extend(["--batch-size", size, "--max-batches", "2"]);
+    let args = confirm_as_given(pool, args.iter().map(ToString::to_string).collect()).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM evidence WHERE id = $1 FOR UPDATE")
+        .bind(Uuid::from_u128(1))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let done = run_op_blocked_by(pool, &args, holder, async {
+        let deleted = sqlx::query("DELETE FROM evidence WHERE id = $1")
+            .bind(Uuid::from_u128(gone))
+            .execute(pool)
+            .await
+            .expect("a row goes");
+        assert_eq!(deleted.rows_affected(), 1);
+    })
+    .await;
+    let taken: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM evidence WHERE raw_content LIKE '%Passage not retained%' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    (done, taken.iter().map(Uuid::as_u128).collect())
+}
+
+/// A row before it goes while a limited run waits, so a row of a later batch
+/// is read with this run's last: it is not one of the ids shown, and it stays.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_that_moves_into_a_limited_runs_last_page_is_left(pool: PgPool) {
+    // Two to a batch: (1, 2) and (3, 4), then (5, 6).
+    let rows = [
+        (1, CLOSED),
+        (2, OPEN),
+        (3, OPEN),
+        (4, CLOSED),
+        (5, CLOSED),
+        (6, CLOSED),
+    ];
+    let (done, taken) = applied_while_one_goes(&pool, 120, &rows, ("2", "4"), 3).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert_eq!(taken, [1, 4], "{}", done.show());
+    let moved = "\n1 row(s) unchanged since the confirmed census moved into this run's pages";
+    assert!(done.stdout.contains(moved), "{}", done.show());
+    let changed = "became strippable or changed";
+    assert!(!done.stdout.contains(changed), "{}", done.show());
+}
+
+/// A limited run reads no further than the last id shown, also when it has
+/// committed fewer batches than its limit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_limited_run_ends_at_the_last_id_it_showed(pool: PgPool) {
+    let rows = [1, 2, 3, 4, 5].map(|n| (n, CLOSED));
+    let (done, taken) = applied_while_one_goes(&pool, 122, &rows, ("1", "5"), 2).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert_eq!(taken, [1], "{}", done.show());
+    // Row 3, read in the place of row 2. Not 4 or 5.
+    let moved = "\n1 row(s) unchanged since the confirmed census moved into this run's pages";
+    assert!(done.stdout.contains(moved), "{}", done.show());
+}
+
 /// The one row of `agent_keys` of `agent`.
 async fn only_key(pool: &PgPool, agent: Uuid, key: &AgentSigner, row: &str) {
     sqlx::query("DELETE FROM agent_keys WHERE agent_id = $1")
