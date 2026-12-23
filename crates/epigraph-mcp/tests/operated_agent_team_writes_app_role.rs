@@ -1036,6 +1036,13 @@ async fn without_the_grant_a_public_team_claim_is_attached_to_as_a_non_owner(poo
     assert_attaches_as_a_non_owner(&pool, &w, unlinked, "a retired link").await;
 }
 
+fn repo_text(rel: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
 async fn set_operator_role(pool: &PgPool, w: &World, role: &str) {
     sqlx::query("UPDATE group_memberships SET role = $3 WHERE group_id = $1 AND agent_id = $2")
         .bind(w.team)
@@ -1044,6 +1051,66 @@ async fn set_operator_role(pool: &PgPool, w: &World, role: &str) {
         .execute(pool)
         .await
         .expect("set the operator's role");
+}
+
+/// A body the agent attached as a non-owner before migration 466 and attaches
+/// again after it is one piece of evidence: refused like any same-party
+/// duplicate, the truth and the rows as they were.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_body_attached_before_466_is_not_counted_again_after_it(pool: PgPool) {
+    use sqlx::Executor;
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    let claim = public_team_claim(&pool, w.human, w.team, "across").await;
+    let body = format!("bc68d4f8 one body {}", Uuid::new_v4());
+    let params = || UpdateWithEvidenceParams {
+        evidence_data: body.clone(),
+        ..evidence_params(claim, &[])
+    };
+
+    pool.execute(repo_text("docs/runbooks/466-undo.sql").as_str())
+        .await
+        .expect("the database before 466");
+    update_with_evidence(&w.server, &v, params(), None)
+        .await
+        .expect("the attach before 466");
+    let owners = attached_owners(&pool, claim).await;
+    assert!(
+        !owners.is_empty() && owners.iter().all(|(o, own)| *own && *o != w.team),
+        "PREMISE: attached as the writer's own: {owners:?}"
+    );
+    let before = (
+        state_of(&pool, claim).await,
+        ds_state_of(&pool, claim).await,
+    );
+
+    let migration = repo_text("migrations/466_operator_team_public_attach_inherits.sql");
+    pool.execute(format!("BEGIN;\n{migration}\nCOMMIT;").as_str())
+        .await
+        .expect("466 applies");
+    let again = update_with_evidence(&w.server, &v, params(), None).await;
+    assert!(again.is_err(), "the same body again: {again:?}");
+    assert_eq!(
+        (
+            state_of(&pool, claim).await,
+            ds_state_of(&pool, claim).await
+        ),
+        before,
+        "nothing counted twice"
+    );
+
+    // A new body lands, as the team's.
+    update_with_evidence(&w.server, &v, evidence_params(claim, &[]), None)
+        .await
+        .expect("another body after 466");
+    let (.., evidence, _) = state_of(&pool, claim).await;
+    assert_eq!(evidence, 2, "the new body landed");
+    assert!(
+        attached_owners(&pool, claim)
+            .await
+            .contains(&(w.team, false)),
+        "as the team's"
+    );
 }
 
 /// `A` re-files at its own key once its operator only reads the team: refused
