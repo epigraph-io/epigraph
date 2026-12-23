@@ -7751,6 +7751,17 @@ the commit that closes it. No block is open.
   idempotent), BEFORE `459-undo.sql` and `447-undo.sql`. **Deploy order:** after 459; no binary
   depends on it. **Validated on a throwaway database when written.**
 
+- **474**: `narrowing_estimate_skips_group_author_nodes` (backlog 34864fb5, in part).
+  `epigraph_narrowing_readers_losing(boolean, uuid, uuid)` (396), the number `narrow_claims`
+  reports, counts the agents every reader can read (`agents.scope_group_id IS NULL`) for a claim
+  that leaves public; a group's author nodes (405) read nothing and are left out, of the total and
+  of the target's readers alike. The number is still at least 1, so what is admitted is unchanged,
+  as are the group-to-group count, the signature, the owner and the grants. Refuses (55000) over
+  any body but 396's. Undo: `docs/runbooks/474-undo.sql` (md5-guarded, idempotent), BEFORE
+  `455-undo.sql`, `405-undo.sql` (it drops the column this body reads) and `396-undo.sql`.
+  **Deploy order:** after 405; no binary depends on it. **Validated on a throwaway database when
+  written.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

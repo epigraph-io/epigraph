@@ -193,6 +193,10 @@ paper only while no other group's claim or edge references it. Until that lands,
 claim's `asserts` edge from a group paper stays the group's, and an application session cannot
 privatize a public paper at all (246's visibility guard).
 
+Since migration 474 the number `narrow_claims` reports for a claim that leaves public
+(`epigraph_narrowing_readers_losing`, 396) counts the agents every reader can read: a group's
+author nodes read nothing and are not in it.
+
 ### Still open
 
 * Author nodes on widening: a group author node is not yet widened or merged when its claims are
@@ -210,9 +214,6 @@ privatize a public paper at all (246's visibility guard).
   `epigraph_workflow_edges_follow` meet endpoint rows by type with no agent arm. Both only
   narrow, so neither makes an edge public, but an edge from a group author node to a workflow
   that moves to another group is re-met as that group's alone.
-* Migration 396's `epigraph_narrow_own_claims` audience estimate counts `public.agents` under
-  its definer, which now includes every group's author nodes: an instance-wide count, not a
-  per-group one.
 * Author nodes that earlier non-public ingests created stay public (405 re-scopes nothing).
 * Engine reads of `papers` (`edge_factor.rs`, `matching/source_key.rs`) run under the session
   they are given, so on an unstamped pool a group paper is invisible to them.

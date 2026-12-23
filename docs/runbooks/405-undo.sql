@@ -7,6 +7,8 @@
 -- `agents.scope_group_id` and `agents.scoped_name_key` for a team or private
 -- ingest's authors and names 405's unique index in its `ON CONFLICT`; after
 -- this undo every such ingest it serves fails (42703).
+-- If 474 is applied, run `474-undo.sql` first: its narrowing estimate reads
+-- `scope_group_id`, and fails 42703 once this file drops it.
 --
 -- WHAT IT DOES:
 --   * REFUSES, changing nothing, unless both re-stated functions hold 405's
