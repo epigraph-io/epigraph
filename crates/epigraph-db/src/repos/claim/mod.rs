@@ -1855,7 +1855,7 @@ pub(crate) const INGEST_WRITTEN_FROZEN_LABEL: &str =
 /// other writers own; since migration 117 a non-privileged session's
 /// statements would match only its own rows and leave the rest behind with no
 /// error, so they refuse instead of doing part of the job.
-async fn require_privileged_session(
+pub(crate) async fn require_privileged_session(
     conn: &mut sqlx::PgConnection,
     what: &str,
 ) -> Result<(), DbError> {

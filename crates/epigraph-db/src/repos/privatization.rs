@@ -4213,8 +4213,8 @@ impl PrivatizationRepository {
         //     with `recompute_centroid_for_theme`'s definitions. Written
         //     unconditionally, so a theme left with no embedded member gets a
         //     NULL centroid and a zero count rather than keeping the sealed
-        //     vector (it is unassignable until re-seeded, which the
-        //     alternative would not be, and the alternative is the leak).
+        //     vector (it is unassignable until it is settled, below, which
+        //     the alternative would not be, and the alternative is the leak).
         //     `centroid_3072` is the same channel one column over (backlog
         //     288801f8): `scripts/seed_themes_from_textbooks.py` seeds it as
         //     the mean of the L1 claim's and its `decomposes_to` descendants'
@@ -4236,8 +4236,11 @@ impl PrivatizationRepository {
         //     vector is diluted by the other members there, but it is the same
         //     class of leak and needs a one-off recompute of seeded centroids
         //     from their current members.
-        //     Nothing retires or re-seeds a theme this leaves with no embedded
-        //     member; that is a maintenance decision, not the seal's.
+        //     A theme this leaves with no embedded member is re-seeded or
+        //     retired by maintenance, not here (deleting a theme takes the
+        //     maintenance role): the Atlas nightly runs
+        //     `ClaimThemeRepository::settle_seal_emptied_themes`, which finds
+        //     it through the record written below.
         //     An unseal does not restore `theme_id`; the unthemed-assignment
         //     sweep re-themes the claim once it is re-embedded.
         let themes: Vec<Uuid> = sqlx::query_scalar::<_, Uuid>(
@@ -4290,8 +4293,9 @@ impl PrivatizationRepository {
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
             // Reported, not retired: a theme left with no embedded member is
-            // unassignable until it is re-seeded or retired, and which of the
-            // two is a maintenance decision (backlog 288801f8). A theme that
+            // unassignable until the nightly's
+            // `ClaimThemeRepository::settle_seal_emptied_themes` re-seeds or
+            // retires it (backlog 288801f8). A theme that
             // keeps a 1536-d centroid but loses its 3072-d one is reported
             // too: it drops out of the count the search route uses to pick
             // the 3072 index.
@@ -4307,7 +4311,8 @@ impl PrivatizationRepository {
                 tracing::warn!(
                     themes = ?emptied,
                     "this seal's transaction leaves these themes with no embedded member \
-                     (if it commits): no centroid, so unassignable until re-seeded or retired"
+                     (if it commits): no centroid, so unassignable until the Atlas nightly re-seeds or \
+                     retires them"
                 );
             }
             if !lost_3072.is_empty() {

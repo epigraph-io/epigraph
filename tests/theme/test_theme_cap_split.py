@@ -257,6 +257,7 @@ def test_apply_and_reverse_name_every_theme_whose_derived_rows_are_stale(db, see
     assert applied["touched_theme_ids"] == stale
     assert small not in applied["touched_theme_ids"]
     assert json.loads(manifest.read_text())["touched_theme_ids"] == stale
+    assert json.loads(manifest.read_text())["rebuild_next"] == S.REBUILD_STEPS
     assert applied["rebuild_next"] == S.REBUILD_STEPS
     steps = [step.split()[0] for step in S.REBUILD_STEPS]
     assert steps.index("enqueue_job") < steps.index("drain_jobs") < steps.index("atlas_layout")
@@ -891,6 +892,9 @@ def test_offbox_splits_through_the_command_with_no_credentials_and_reverses(
     report = json.loads(out)
     assert report["status"] == "applied" and report["exported"] == [big], report
     assert report["review"] == S.REVIEW_OFFBOX
+    parts = [p["theme_id"] for t in report["themes"] for p in t["new_parts"]]
+    assert report["touched_theme_ids"] == sorted([big, *parts]) and parts, report
+    assert report["rebuild_next"] == S.REBUILD_STEPS
     assert max(_sizes(db).values()) <= CAP
     manifest = json.loads((work / "manifest.json").read_text())
     assert manifest["review"] == S.REVIEW_OFFBOX
@@ -1023,3 +1027,111 @@ def test_offbox_still_refuses_a_result_that_covers_the_members_but_breaks_the_ca
 
     assert _snapshot(db) == before
     assert not (work / "manifest.json").exists()
+
+
+# ── the rebuild after a nightly split (backlog 30633061) ────────────────────
+
+def _bin(name):
+    """The workspace binary `name`; CI's python job builds it. Missing: a
+    failure there, a skip on a checkout that has not built it."""
+    target = pathlib.Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target")
+    path = target / "debug" / name
+    if not path.is_file():
+        reason = f"{name} is not built (cargo build --bin {name})"
+        if db_roles.REQUIRE_DB:
+            pytest.fail(f"EPIGRAPH_PYTEST_REQUIRE_DB=1 but {reason}", pytrace=False)
+        pytest.skip(reason)
+    return str(path)
+
+
+def _operate(argv, also_ok=None):
+    """Run one binary as its timer does, on the maintenance login; its JSON.
+    `also_ok` is an exit code allowed besides 0."""
+    env = {**os.environ, "DATABASE_URL": script_dsn(), "MAINTENANCE_DATABASE_URL": script_dsn()}
+    done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=300)
+    assert done.returncode in (0, also_ok), f"{argv[0]}: {done.stdout}\n{done.stderr}"
+    return json.loads(done.stdout)
+
+
+def _drain():
+    """Run the one pending clustering job. The fixture's claims queue embedding
+    jobs, which a drain with no embedding provider leaves waiting and reports
+    with exit 4; nothing else may be left or fail."""
+    report = _operate([_bin("drain_jobs")], also_ok=4)
+    assert report["completed"] == 1 and report["failures"] == [], report
+    assert set(report["pending_unregistered"]) <= {"embedding_generation"}, report
+
+
+def _derived(db):
+    """({theme: claims in its neighbourhoods}, {theme: members it was placed
+    with}) of the newest clustering run and the newest layout run."""
+    with db.cursor() as cur:
+        cur.execute("SELECT theme_id::text, sum(size)::int FROM graph_neighborhoods WHERE run_id = "
+                    "(SELECT run_id FROM graph_cluster_runs ORDER BY completed_at DESC LIMIT 1) "
+                    "GROUP BY 1")
+        neighbourhoods = dict(cur.fetchall())
+        cur.execute("SELECT theme_id::text, public_member_count::int FROM atlas_layout_themes "
+                    "WHERE run_id = (SELECT id FROM atlas_layout_runs "
+                    "ORDER BY completed_at DESC, id DESC LIMIT 1)")
+        placed = dict(cur.fetchall())
+    db.rollback()
+    return neighbourhoods, placed
+
+
+@pytest.fixture
+def clean_runs(db):
+    """No clustering run, layout run or pending clustering job, before and
+    after (a later test may read the newest run), and no embedding on the
+    claims earlier tests left unthemed: the nightly's own assignment step
+    would place those in this test's themes."""
+    def wipe():
+        db.rollback()
+        with db.cursor() as cur:
+            cur.execute("DELETE FROM jobs WHERE job_type = 'cluster_graph'")
+            cur.execute("DELETE FROM graph_cluster_runs")
+            cur.execute("DELETE FROM atlas_layout_runs")
+            cur.execute("UPDATE claims SET embedding = NULL "
+                        "WHERE theme_id IS NULL AND embedding IS NOT NULL")
+        db.commit()
+    wipe()
+    yield
+    wipe()
+
+
+def test_a_nightly_split_is_rebuilt_by_the_job_it_enqueues_and_a_new_layout(
+        db, seed_agent, tmp_path, clean_runs):
+    """Backlog 30633061, end to end with the real binaries: `atlas_nightly`
+    splits an over-cap theme through this script and, with
+    `--enqueue-cluster-graph`, enqueues the clustering run; `drain_jobs` and `atlas_layout --apply` then leave the parent and
+    every new part with neighbourhood and layout rows that match the members
+    each has now."""
+    nightly, layout, enqueue = (_bin(b) for b in ("atlas_nightly", "atlas_layout", "enqueue_job"))
+    big, _, _ = _theme(db, seed_agent, (30, 25, 20))
+    small, _, _ = _theme(db, seed_agent, (12,), label="Small Theme", seed0=20)
+    _operate([enqueue, "--job", '{"ClusterGraph":{"resolution":1.0,"retain_runs":3}}'])
+    _drain()
+    _operate([layout, "--apply"])
+    whole = {big: 75, small: 12}
+    assert _derived(db) == (whole, whole), "CALIBRATION: both derived sets describe the whole theme"
+    cmd, _ = _offbox_command(tmp_path)
+
+    night = _operate([nightly, "--apply", "--theme-cap", str(CAP), "--offbox-command", str(cmd),
+                      "--offbox-dir", str(_work_dir(tmp_path)),
+                      "--theme-cap-split", str(REPO / "scripts" / "theme_cap_split.py"),
+                      "--python", sys.executable, "--enqueue-cluster-graph"])
+
+    split = night["themes"]["split"]
+    assert split["status"] == "applied", night
+    assert split["cluster_graph"]["status"] == "enqueued", night
+    touched = split["rebuild"]["touched_theme_ids"]
+    assert touched == split["report"]["touched_theme_ids"], split
+    assert split["rebuild"]["rebuild_next"] == S.REBUILD_STEPS, split
+    assert big in touched and len(touched) == 3 and small not in touched, split
+    now = _sizes(db)
+    assert set(now) == {*touched, small} and max(now.values()) <= CAP, now
+    assert _derived(db) == (whole, whole), "CALIBRATION: the split alone leaves both stale"
+
+    _drain()
+    _operate([layout, "--apply"])
+
+    assert _derived(db) == (now, now)

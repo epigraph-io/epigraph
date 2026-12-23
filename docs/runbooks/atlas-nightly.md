@@ -101,7 +101,8 @@ the same off-box step as the operator tools, on ids and embeddings only
 ```bash
 atlas_nightly --apply --offbox-command /usr/local/lib/epigraph/offbox \
   --offbox-dir /var/lib/epigraph-atlas/offbox \
-  [--theme-cap-split /opt/epigraph/scripts/theme_cap_split.py [--python python3]] \
+  [--theme-cap-split /opt/epigraph/scripts/theme_cap_split.py [--python python3] \
+   [--enqueue-cluster-graph]] \
   [--offbox-timeout-secs 3600]
 ```
 
@@ -221,10 +222,49 @@ newer run was published while the night ran; nothing was written) or
   `malformed` when the trees came back but were refused) or `dry_run`
   (`would_compute`).
 
-At the top level, `themes.split` (only with `--theme-cap-split`, when a theme
-is over the cap): `status` `applied` or `nothing to split` (the script's own
-status; its `report`, with `skipped_changed`, and `still_over_cap` after it),
-`failed` (with `error`) or `dry_run` (`would_split`).
+At the top level:
+- `themes.split` (only with `--theme-cap-split`, when a theme is over the
+  cap): `status` `applied` or `nothing to split` (the script's own status; its
+  `report`, with `skipped_changed`, `touched_theme_ids` and `rebuild_next`,
+  and `still_over_cap` after it), `failed` (with `error`) or `dry_run`
+  (`would_split`). `committed` says whether the split is in the database,
+  also for a `failed` one (a script can fail after its commit): `true` when
+  the new parts its manifest names exist, `false` when they do not, `unknown`
+  when that could not be read (`committed_error`, and `manifest`: check its
+  `new_parts` against `claim_themes` by hand; the exit status is 1). An error
+  reading the themes over the cap is reported (`themes.over_cap_error`, or
+  `still_over_cap_error` here), fails the exit status and stops nothing else.
+  A split that committed has `rebuild`: `status` `needed`, with the
+  `touched_theme_ids` and the steps (`rebuild_next`) that rebuild their
+  derived rows. The night runs none of them by default. With
+  `--enqueue-cluster-graph` it enqueues the first, and `cluster_graph` says
+  what became of it: `enqueued` (with `job_id`), `already_pending`, or
+  `failed` (with `error`; the exit status is 1). See "After a theme-cap
+  split".
+- `themes.seal_emptied` (backlog 288801f8): the themes with no centroid, which
+  take no claims. A privatization seal leaves one when it seals a theme's last
+  embedded member. `--apply` re-seeds those that hold an embedded member again
+  (`reseeded`) and RETIRES the rest (`retired`): the theme row is deleted,
+  with its layout, map-level and neighbourhood rows, and its members become
+  unthemed (`unthemed_claims`) until they are embedded. Two kinds are left
+  alone and only listed: a theme still used at 3072 dimensions, with a
+  `centroid_3072` or a member that has an `embedding_3072` (`kept_3072`), and
+  a theme with no centroid that no seal's own record names (`unrecorded`).
+  A night retires at most `--max-retired-themes` themes (default 25). With
+  more to retire it retires NONE: `status` is `over_limit`, `not_retired`
+  lists them, and the exit status is 1. Read the list, then run one night
+  with a higher limit if it is right. A dry run lists `would_reseed` and
+  `would_retire`, and says whether the limit would stop it (`over_limit`).
+  `status` `failed` (with `error`) wrote nothing, and the exit status is 1.
+  The settle waits a few seconds for a running privatization batch and fails
+  if the batch is still running; the next night tries again. As soon as the
+  settle commits, one line on stderr (`atlas_nightly: settled emptied
+  themes:`, in the journal) names the re-seeded and retired themes and the
+  unthemed claims, ids only, whatever happens to the rest of the night. A
+  retired theme does not come back with
+  an unseal; the unsealed claim is themed by the next assignment. If a retired
+  theme was a part of a theme-cap split, `theme_cap_split.py reverse` refuses
+  that split's manifest (a part is missing).
 
 A theme whose update FAILS does not fail the night. A leaf over the edge
 limit no longer fails one (above: several claims are split, one claim is
@@ -243,7 +283,8 @@ operator build does not clear (it would store the same leaf again), so file
 it (it names the level) and do not rebuild.
 
 Exit codes: 0 when every map was written, unchanged, skipped or a dry run;
-1 when a map failed, a configured off-box call failed, or the night refused
+1 when a map failed, a configured off-box call failed, a theme step failed
+(`themes.seal_emptied`, `themes.split.cluster_graph`), or the night refused
 to start (the timer's alert fires);
 2 for an argument error; 75 when another copy (the timer's, or an
 operator's) holds the nightly lock: NOTHING ran, it prints `{"locked": true}`
@@ -317,6 +358,16 @@ every id in `touched_theme_ids` has neighbourhoods in it
 (`SELECT theme_id, count(*) FROM graph_neighborhoods WHERE run_id = '<run_id>'
 AND theme_id = ANY('{<ids>}'::uuid[]) GROUP BY 1`; a part with no current
 member that is a leaf in the decomposition tree has none, which is correct).
+
+When the NIGHTLY made the split (`--theme-cap-split`), it reports that the
+rebuild is needed, with the ids and the steps (`themes.split.rebuild` in its
+summary), and all four steps are the operator's: a clustering run reads the
+whole graph, so it starts on demand. To have the night enqueue the first step
+itself, pass `--enqueue-cluster-graph`; `epigraph-jobs-drain.timer` then runs
+the job. Its row allows one attempt: a run that fails is not retried (one
+whose process was killed is still re-delivered by the queue, a bounded number
+of times). The last two steps, the labels and the layout, stay the operator's
+either way: run them once that job has completed.
 
 After `theme_cap_split.py reverse --manifest M`, run the same steps: the
 parts are gone, and the parent's neighbourhoods and position in the newest

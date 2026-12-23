@@ -15,7 +15,8 @@
 //!
 //! # Pool and tenancy
 //!
-//! Every function takes the pool the queue was built on. Since operator
+//! Every function takes the pool the queue was built on, or (the unique-pending
+//! insert) a connection to the same place. Since operator
 //! decision D9 that is the drain timer's maintenance pool, and migration 119's
 //! `jobs_app` policy refuses an application session's INSERT into `jobs`.
 //! `jobs` and `privatization_plans` carry no `visibility` or `owner_group_id`
@@ -28,7 +29,7 @@
 //! `"Failed to …: {e}"` messages are unchanged by the move.
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 /// One `jobs` row, in its stored spelling: `state` is the TEXT column
@@ -254,17 +255,18 @@ impl JobRepository {
     /// while this one waited. Folded into the INSERT, the lock would be taken
     /// inside a snapshot that predates the wait and two callers could both
     /// insert. (`epigraph_jobs::PostgresJobQueue::enqueue_unique_pending`
-    /// documents the rest of the contract.)
+    /// documents the rest of the contract.) `conn` must not be inside a
+    /// transaction: the lock would then be held to the end of that one.
     ///
     /// # Errors
     /// A [`JobTxError`] naming the step (`begin`, `lock`, `insert`, `commit`).
     pub async fn insert_unless_pending_of_type(
-        pool: &PgPool,
+        conn: &mut PgConnection,
         row: &JobRow,
         lock_class: &str,
     ) -> Result<bool, JobTxError> {
         let at = |step: &'static str| move |source: sqlx::Error| JobTxError { step, source };
-        let mut tx = pool.begin().await.map_err(at("begin"))?;
+        let mut tx = conn.begin().await.map_err(at("begin"))?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
             .bind(lock_class)
             .bind(&row.job_type)

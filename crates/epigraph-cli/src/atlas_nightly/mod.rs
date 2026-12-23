@@ -5,12 +5,18 @@
 //!
 //! Each night ([`build::run_night`]):
 //!
+//! 0. settles the themes a privatization seal left with no centroid
+//!    (`ClaimThemeRepository::settle_seal_emptied_themes`): re-seeds one that
+//!    has an embedded member again, retires the rest (at most
+//!    `--max-retired-themes`, else none);
 //! 1. assigns unthemed embedded claims to their nearest theme (the existing
 //!    `ClaimThemeRepository::assign_unthemed_batch`) and REPORTS the themes
 //!    over W1's member cap; with the off-box hook configured ([`offbox`])
 //!    and `--apply`, it splits them through W1's `theme_cap_split.py
 //!    offbox` (export, the off-box command, apply), so no UMAP runs on the
-//!    box;
+//!    box, and reports that the split themes' derived rows need a rebuild
+//!    (with `--enqueue-cluster-graph` it enqueues the first step, a
+//!    `ClusterGraph` job);
 //! 2. per map with a finished run, in one REPEATABLE READ snapshot: rebuilds
 //!    the previous run's trees ([`previous`]), updates them incrementally
 //!    ([`incremental`]: new claims by nearest centroid and by linked

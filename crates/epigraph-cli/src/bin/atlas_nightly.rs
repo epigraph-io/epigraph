@@ -3,12 +3,15 @@
 //!
 //! ```text
 //! atlas_nightly [--map M]... [--apply] [--max-calls N] [--keep-runs K]
-//!               [--cap N] [--theme-cap N] [--model M] [--claude-bin PATH]
+//!               [--cap N] [--theme-cap N] [--max-retired-themes N]
+//!               [--model M] [--claude-bin PATH]
 //!               [--offbox-command PROG --offbox-dir DIR [--offbox-timeout-secs N]
-//!                [--theme-cap-split scripts/theme_cap_split.py [--python PY]]]
+//!                [--theme-cap-split scripts/theme_cap_split.py [--python PY]
+//!                 [--enqueue-cluster-graph]]]
 //! ```
 //!
-//! One night: assign unthemed embedded claims to their nearest theme, report
+//! One night: re-seed or retire the themes a privatization seal emptied,
+//! assign unthemed embedded claims to their nearest theme, report
 //! the themes over W1's member cap, then for every map with a finished run
 //! (or each `--map`): update both hierarchies incrementally, build real
 //! leaves, lay out the changed levels, name the changed groups, and write ONE
@@ -21,7 +24,10 @@
 //! `epigraph_cli::atlas_nightly::offbox`) and `--apply`, the clustering it
 //! needs goes through that command on ids and embeddings only: the themes
 //! over the cap are split by W1's `theme_cap_split.py offbox` (when
-//! `--theme-cap-split` names the script), and a theme new to a map that does
+//! `--theme-cap-split` names the script; the summary's `themes.split.rebuild`
+//! then says that a rebuild is needed, of which themes and by which steps,
+//! and with `--enqueue-cluster-graph` the first of them, a `ClusterGraph`
+//! job, is enqueued for `drain_jobs`), and a theme new to a map that does
 //! not fit one leaf gets its meaning tree computed off the box and is built
 //! the same night. Without the hook both are reported, as before.
 //!
@@ -44,6 +50,10 @@
 //! Exit 0: every map built, unchanged or skipped (a dry run included).
 //! Exit 1: a map failed, a configured off-box call failed (`themes.split`
 //! or a map's `offbox` says `failed`; the night still built what it could),
+//! the emptied themes could not be settled or were more than
+//! `--max-retired-themes` (`themes.seal_emptied`), or a
+//! split's `ClusterGraph` was asked for and not enqueued
+//! (`themes.split.cluster_graph`), the themes over the cap could not be read,
 //! or a refusal before any map ran (the timer's `OnFailure=` alert fires). Exit 2: an argument error. Exit 75: another
 //! copy holds the lock; nothing ran (retry once it has finished).
 
@@ -56,7 +66,7 @@ use epigraph_cli::atlas_meaning::tree::parse_map_key;
 use epigraph_cli::atlas_naming::backend::{
     BackendError, ClaudeCliBackend, NameBackend, RecordingBackend, DEFAULT_MODEL,
 };
-use epigraph_cli::atlas_nightly::build::{run_night, NightOptions};
+use epigraph_cli::atlas_nightly::build::{run_night, NightOptions, DEFAULT_MAX_RETIRED_THEMES};
 use epigraph_cli::atlas_nightly::offbox::{check_work_dir, OffBox, ThemeCapSplit};
 use epigraph_db::repos::maintenance_lock::{try_take, ATLAS_NIGHTLY_LOCK_KEY};
 
@@ -104,6 +114,12 @@ struct Cli {
     #[arg(long, default_value_t = 2_000)]
     theme_cap: i64,
 
+    /// Retire at most this many themes a seal emptied. With more to retire,
+    /// none is retired, they are listed (`themes.seal_emptied.not_retired`)
+    /// and the exit status is 1.
+    #[arg(long, default_value_t = DEFAULT_MAX_RETIRED_THEMES)]
+    max_retired_themes: usize,
+
     /// The off-box command: run as `PROG theme-cap|atlas-meaning EXPORT_DIR
     /// RESULT_FILE` with a cleared environment (PATH, HOME, LANG only), on
     /// ids and embeddings. Never run without --apply.
@@ -125,6 +141,12 @@ struct Cli {
     /// are built.
     #[arg(long)]
     theme_cap_split: Option<PathBuf>,
+
+    /// After a split commits, enqueue the ClusterGraph job it needs (one
+    /// attempt, unless one is pending). Without it the summary only says that
+    /// the rebuild is needed.
+    #[arg(long, requires = "theme_cap_split")]
+    enqueue_cluster_graph: bool,
 
     /// The Python interpreter for --theme-cap-split.
     #[arg(long, default_value = "python3")]
@@ -245,6 +267,8 @@ async fn main() -> anyhow::Result<()> {
         theme_cap: cli.theme_cap,
         keep_runs: cli.keep_runs,
         max_calls: cli.max_calls,
+        max_retired_themes: cli.max_retired_themes,
+        enqueue_cluster_graph: cli.enqueue_cluster_graph,
         offbox,
         ..NightOptions::default()
     };
@@ -255,8 +279,8 @@ async fn main() -> anyhow::Result<()> {
     );
     if !ok {
         bail!(
-            "at least one map or configured off-box call failed; see \"maps\" and \
-             \"themes.split\" in the summary"
+            "at least one map, configured off-box call or theme step failed; see \"maps\" and \
+             \"themes\" in the summary"
         );
     }
     Ok(())

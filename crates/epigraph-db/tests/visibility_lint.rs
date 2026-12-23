@@ -777,6 +777,29 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "claim_theme.rs",
+        "seal_emptied_themes",
+        "Classifies `claim_themes` rows (no tenancy columns) by whether ANY member has an \
+         embedding, and returns theme ids only. A Viewer filter would fail unsafe: a theme whose \
+         embedded members the caller cannot see would be listed for retirement. The body refuses \
+         a session that is not privileged instead, so it always reads the whole corpus.",
+    ),
+    (
+        "claim_theme.rs",
+        "existing_split_parts",
+        "READ of `claim_themes` ids only (no tenancy columns): which of the ids a theme-cap \
+         split's manifest names exist. It returns a subset of the ids it was given, no label, \
+         no count and nothing of any claim.",
+    ),
+    (
+        "job.rs",
+        "insert_unless_pending_of_type",
+        "INSERT into `jobs` unless one of its type is pending. `jobs` has no visibility or \
+         owner_group_id column; migration 119's `jobs_app` policy refuses an application \
+         session's INSERT. It took a pool until the Atlas nightly needed it on its one \
+         connection (backlog 30633061).",
+    ),
+    (
         "candidate_state.rs",
         "arm_candidate_writes",
         "No table read or write: one `set_config` of the transaction-local \
@@ -6477,6 +6500,24 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "sqlx::query(dynamic).execute",
             "sqlx::query(dynamic).fetch_optional",
+        ],
+    ),
+    // session: `begin_batch_conn` touches no table; it sets the two `SET LOCAL` timeouts and
+    // takes the global privatization batch lock ('epigraph.privatization'), so a settle never
+    // runs beside a batch (its CONN_WITHOUT_VIEWER row).
+    // privileged: `seal_emptied_themes` refuses a session that is not privileged, and lists
+    // unfiltered on purpose (its CONN_WITHOUT_VIEWER row). untenanted: the re-seed and the
+    // delete write `claim_themes` only, on the ids that listing returned; the re-seed averages
+    // every member's embedding, as `recompute_centroid_for_theme` does. The one `claims` write
+    // spends the viewer through `{WRITABLE:c}`.
+    (
+        "claim_theme.rs",
+        "settle_seal_emptied_themes",
+        &[
+            "PrivatizationRepository::begin_batch_conn",
+            "Self::seal_emptied_themes",
+            "sqlx::query_scalar(DELETE).fetch_all",
+            "sqlx::query_scalar(UPDATE).fetch_all",
         ],
     ),
     // untenanted: the latest `graph_cluster_runs` row, after the claim was read through the

@@ -2,6 +2,7 @@
 //! incremental run (see the module documentation of [`super`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use anyhow::{ensure, Context};
 use epigraph_atlas::atlas_flow::weigh_leaf_edges;
@@ -15,6 +16,7 @@ use epigraph_db::{
     AtlasFlowRepository, AtlasMapRepository, AtlasMeaningRepository, AtlasNamingRepository,
     ClaimThemeRepository, Viewer,
 };
+use epigraph_jobs::{EpiGraphJob, PostgresJobQueue};
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
@@ -22,7 +24,7 @@ use uuid::Uuid;
 use super::incremental::{shape_of, to_wire, update_links, update_meaning, Shape};
 use super::leaves::{contract_edges, fill_leaf, leaf_claims, leaf_shape, node_set, RenamedNames};
 use super::links::{fill_cross_links, LinksReport};
-use super::offbox::OffBox;
+use super::offbox::{read_manifest, OffBox, SplitManifest};
 use super::previous::{by_theme, prev_tree, PrevTree};
 use crate::atlas_layout::fill::{fill_positions, LayoutRecord, PreviousRun};
 use crate::atlas_links::graph::{
@@ -46,6 +48,14 @@ pub const NIGHTLY_ALGO: &str = "atlas-nightly/1";
 /// next night reads back ([`update_links`]'s `prev_mirrors`).
 pub const MIRRORS_KEY: &str = "mirrors";
 
+/// What the stderr line naming a committed settle's changes starts with; one
+/// JSON object follows.
+pub const SETTLED_RECORD: &str = "atlas_nightly: settled emptied themes:";
+
+/// How many emptied themes one night retires at most by default
+/// ([`NightOptions::max_retired_themes`]).
+pub const DEFAULT_MAX_RETIRED_THEMES: usize = 25;
+
 /// What one night was asked for.
 #[derive(Debug, Clone)]
 pub struct NightOptions {
@@ -65,11 +75,18 @@ pub struct NightOptions {
     pub max_calls: Option<usize>,
     /// Claims per theme-assignment statement.
     pub assign_batch: i64,
+    /// The most emptied themes one night retires: with more to retire it
+    /// retires none, reports them and fails the night's status.
+    pub max_retired_themes: usize,
     /// The off-box hook ([`super::offbox`]): W1's split of the themes over
     /// the cap, and W4's meaning tree of a theme new to a map that does not
     /// fit one leaf. Without it both are only reported. Never called
     /// without `apply`.
     pub offbox: Option<OffBox>,
+    /// After a theme split commits, enqueue the `ClusterGraph` job it needs.
+    /// Off by default: a whole-graph clustering run is an operator's to
+    /// start, and the summary says that one is needed.
+    pub enqueue_cluster_graph: bool,
 }
 
 impl Default for NightOptions {
@@ -82,7 +99,9 @@ impl Default for NightOptions {
             keep_runs: 3,
             max_calls: None,
             assign_batch: 2_000,
+            max_retired_themes: DEFAULT_MAX_RETIRED_THEMES,
             offbox: None,
+            enqueue_cluster_graph: false,
         }
     }
 }
@@ -1076,13 +1095,171 @@ fn offbox_failed(report: &Value) -> bool {
     report["offbox"]["status"] == "failed"
 }
 
+/// The themes a seal left with no centroid, re-seeded or retired
+/// ([`ClaimThemeRepository::settle_seal_emptied_themes`]), or without `apply`
+/// only listed. A failure is reported and wrote nothing; the maps do not
+/// depend on it.
+///
+/// What a settle changed is also printed to stderr (the journal) as soon as
+/// it has committed, ids only, so the record does not depend on the rest of
+/// the night reaching its summary.
+async fn settle_emptied(conn: &mut PgConnection, viewer: &Viewer, opts: &NightOptions) -> Value {
+    let max = opts.max_retired_themes;
+    if !opts.apply {
+        return match ClaimThemeRepository::seal_emptied_themes(conn).await {
+            Ok(t) => json!({"status": "dry_run", "would_reseed": t.reseed,
+                            "would_retire": t.retire, "over_limit": t.retire.len() > max,
+                            "max_retired_themes": max, "kept_3072": t.kept_3072,
+                            "unrecorded": t.unrecorded}),
+            Err(e) => json!({"status": "failed", "error": format!("{e:#}")}),
+        };
+    }
+    match ClaimThemeRepository::settle_seal_emptied_themes(conn, viewer, max).await {
+        Ok(t) => {
+            if !(t.reseeded.is_empty() && t.retired.is_empty() && t.unthemed_claims.is_empty()) {
+                let record = json!({"reseeded": t.reseeded, "retired": t.retired,
+                                    "unthemed_claims": t.unthemed_claims});
+                eprintln!("{SETTLED_RECORD} {record}");
+            }
+            let mut report = json!({"status": "applied", "reseeded": t.reseeded,
+                                    "retired": t.retired, "unthemed_claims": t.unthemed_claims,
+                                    "kept_3072": t.kept_3072, "unrecorded": t.unrecorded});
+            if !t.over_limit.is_empty() {
+                report["status"] = json!("over_limit");
+                report["not_retired"] = json!(t.over_limit);
+                report["max_retired_themes"] = json!(max);
+            }
+            report
+        }
+        Err(e) => json!({"status": "failed", "error": format!("{e:#}")}),
+    }
+}
+
+/// Enqueue the clustering run a committed theme split needs (backlog 30633061)
+/// for `drain_jobs`, unless one is already pending (it will read the split
+/// too; one already RUNNING may not, and does not count). The parameters are
+/// `theme_cap_split.py`'s `REBUILD_STEPS`' own. The row allows ONE attempt: a
+/// run that failed is an operator's to repeat, not the queue's.
+async fn enqueue_rebuild(conn: &mut PgConnection) -> Value {
+    let job = EpiGraphJob::ClusterGraph {
+        resolution: 1.0,
+        retain_runs: 3,
+    };
+    let enqueued = match job.into_job() {
+        Ok(row) => PostgresJobQueue::enqueue_unique_pending_on(conn, row.with_max_retries(1))
+            .await
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    match enqueued {
+        Ok(Some(id)) => json!({"status": "enqueued", "job_id": id.as_uuid()}),
+        Ok(None) => json!({"status": "already_pending"}),
+        Err(e) => json!({"status": "failed", "error": e}),
+    }
+}
+
+/// `(theme, members)` rows as the summary lists them.
+fn listed(themes: &[(Uuid, i64)]) -> Vec<Value> {
+    themes
+        .iter()
+        .map(|(t, n)| json!({"theme_id": t, "members": n}))
+        .collect()
+}
+
+/// The manifest at `path` when its split committed: the new themes it names
+/// are in the database. The script writes it before its commit, so the file
+/// alone does not say.
+async fn committed_split(
+    conn: &mut PgConnection,
+    path: &Path,
+) -> anyhow::Result<Option<SplitManifest>> {
+    let Some(m) = read_manifest(path)? else {
+        return Ok(None);
+    };
+    let there = ClaimThemeRepository::existing_split_parts(conn, &m.parents, &m.parts).await?;
+    Ok((!there.is_empty()).then_some(m))
+}
+
+/// W1's split of `ids` (all over the theme cap) through the off-box hook, and
+/// what a committed one needs next: its parents and parts have stale or no
+/// graph neighbourhoods and layout positions until they are rebuilt, which is
+/// reported (`rebuild`), and with [`NightOptions::enqueue_cluster_graph`] the
+/// first step is enqueued. Returns the summary's `themes.split` and
+/// whether every step worked; nothing here ends the night.
+async fn split_over_cap(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    off: &OffBox,
+    ids: &[Uuid],
+    opts: &NightOptions,
+) -> (Value, bool) {
+    let theme_cap = opts.theme_cap;
+    let run = match off.split_themes(ids, theme_cap).await {
+        Ok(run) => run,
+        Err(e) => {
+            let error = format!("{e:#}");
+            return (
+                json!({"status": "failed", "error": error, "committed": false}),
+                false,
+            );
+        }
+    };
+    let mut ok = true;
+    let mut split = match run.report {
+        // The script's own status: "applied", or "nothing to split" when no
+        // exported theme needed (or could take) a split.
+        Ok(r) => json!({"status": r["status"].as_str().unwrap_or("applied"), "report": r}),
+        Err(e) => {
+            ok = false;
+            json!({"status": "failed", "error": format!("{e:#}")})
+        }
+    };
+    // Whether it committed is read from its manifest and the database, not
+    // from its exit: a script may fail, or be killed, after its commit.
+    match committed_split(conn, &run.manifest).await {
+        Ok(Some(m)) => {
+            split["committed"] = json!(true);
+            split["rebuild"] = json!({"status": "needed",
+                                      "touched_theme_ids": m.touched_theme_ids,
+                                      "rebuild_next": m.rebuild_next});
+            if opts.enqueue_cluster_graph {
+                let job = enqueue_rebuild(conn).await;
+                ok &= job["status"] != "failed";
+                split["cluster_graph"] = job;
+            }
+        }
+        Ok(None) => {
+            split["committed"] = json!(false);
+            if split["status"] == "applied" {
+                ok = false;
+                split["committed_error"] =
+                    json!("the script reports a split, but the database holds none of its parts");
+            }
+        }
+        Err(e) => {
+            ok = false;
+            split["committed"] = json!("unknown");
+            split["committed_error"] = json!(format!("{e:#}"));
+            split["manifest"] = json!(run.manifest);
+        }
+    }
+    match AtlasMeaningRepository::themes_over_member_cap(conn, viewer, theme_cap).await {
+        Ok(left) => split["still_over_cap"] = json!(listed(&left)),
+        Err(e) => {
+            ok = false;
+            split["still_over_cap_error"] = json!(format!("{e:#}"));
+        }
+    }
+    (split, ok)
+}
+
 /// The whole night: the theme assignment (and, with the off-box hook, W1's
 /// split of the themes over the cap), then every map. Returns the summary
 /// and whether every map succeeded and every configured off-box call worked
 /// (a failure is reported and the night goes on).
 ///
 /// # Errors
-/// A database error in the theme step (before any map is built).
+/// A database error in the theme assignment (before any map is built).
 pub async fn run_night(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -1097,6 +1274,12 @@ pub async fn run_night(
         opts.assign_batch >= 1,
         "the assignment batch must be at least 1"
     );
+    let mut ok = true;
+    // 0. The themes a seal left with no centroid (backlog 288801f8), before
+    //    the assignment, so a re-seeded one takes claims tonight, and before
+    //    the maps are read, so no map is built over a retired one.
+    let emptied = settle_emptied(conn, viewer, opts).await;
+    ok &= emptied["status"] != "failed" && emptied["status"] != "over_limit";
     // 1. Themes: assign new claims to the nearest existing theme, each batch
     //    committed before any build snapshot is taken.
     let unthemed = AtlasMeaningRepository::unthemed_embedded_count(conn, viewer).await?;
@@ -1112,20 +1295,24 @@ pub async fn run_night(
             }
         }
     }
-    let over_cap =
-        AtlasMeaningRepository::themes_over_member_cap(conn, viewer, opts.theme_cap).await?;
-    let listed = |v: &[(Uuid, i64)]| {
-        v.iter()
-            .map(|(t, n)| json!({"theme_id": t, "members": n}))
-            .collect::<Vec<_>>()
-    };
-    let mut ok = true;
+    // A failed read is reported, not returned: the summary still says what the
+    // steps above committed, and no theme is split.
+    let (over_cap, over_cap_error) =
+        match AtlasMeaningRepository::themes_over_member_cap(conn, viewer, opts.theme_cap).await {
+            Ok(v) => (v, None),
+            Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+        };
     let mut themes = json!({
+        "seal_emptied": emptied,
         "unthemed_embedded": unthemed,
         "assigned": assigned,
         "over_cap": listed(&over_cap),
         "theme_cap": opts.theme_cap,
     });
+    if let Some(e) = over_cap_error {
+        ok = false;
+        themes["over_cap_error"] = json!(e);
+    }
     // 1b. W1's split of the themes over the cap, through the off-box hook,
     //     BEFORE the maps are read: the new parts are new themes, which the
     //     map step then builds (through the same hook) tonight.
@@ -1133,26 +1320,9 @@ pub async fn run_night(
         Some(_) if over_cap.is_empty() => {}
         Some(off) if opts.apply => {
             let ids: Vec<Uuid> = over_cap.iter().map(|(t, _)| *t).collect();
-            match off.split_themes(&ids, opts.theme_cap).await {
-                Ok(r) => {
-                    let left = AtlasMeaningRepository::themes_over_member_cap(
-                        conn,
-                        viewer,
-                        opts.theme_cap,
-                    )
-                    .await?;
-                    // The script's own status: "applied", or "nothing to
-                    // split" when no exported theme needed (or could take) a
-                    // split.
-                    let status = r["status"].as_str().unwrap_or("applied").to_string();
-                    themes["split"] = json!({"status": status, "report": r,
-                                             "still_over_cap": listed(&left)});
-                }
-                Err(e) => {
-                    ok = false;
-                    themes["split"] = json!({"status": "failed", "error": format!("{e:#}")});
-                }
-            }
+            let (split, worked) = split_over_cap(conn, viewer, off, &ids, opts).await;
+            ok &= worked;
+            themes["split"] = split;
         }
         Some(_) => {
             themes["split"] = json!({"status": "dry_run",
