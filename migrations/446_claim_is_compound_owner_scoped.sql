@@ -1,4 +1,4 @@
--- 442: ignore another group's decomposition when deciding whether a claim is
+-- 446: ignore another group's decomposition when deciding whether a claim is
 -- a compound.
 --
 -- CONTRACT. This re-states migration 193's SECURITY DEFINER

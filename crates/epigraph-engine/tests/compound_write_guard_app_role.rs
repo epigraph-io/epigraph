@@ -79,7 +79,7 @@ async fn the_guard_decides_role_on_the_whole_graph_and_lists_only_the_callers_at
     // A public compound whose only child is private to another group, but whose
     // decomposition edge the caller's OWN group owns, so the role counts (the
     // caller still cannot see the child). An edge owned by `theirs` would be an
-    // outsider's and ignored (migration 442).
+    // outsider's and ignored (migration 446).
     let hidden = claim(&pool, caller, mine, "public", "hidden compound").await;
     let hidden_child = claim(&pool, other, theirs, "group", "private only child").await;
     decomposes_to(&pool, hidden, hidden_child, "group", mine).await;

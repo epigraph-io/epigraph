@@ -10,7 +10,7 @@
 //! none of the decomposition, so the guard failed open. Migration 193 decides
 //! the role with definer rights (`public.epigraph_claim_is_compound`).
 //!
-//! Migration 442 scopes the compound role to decompositions the claim's own
+//! Migration 446 scopes the compound role to decompositions the claim's own
 //! group OWNS or CO-OWNS: a `decomposes_to` edge owned by another group is
 //! inert, so an outside group cannot turn a leaf claim into a compound and
 //! freeze its belief (the claim keeps its cache owner and its own BBA is
@@ -207,7 +207,7 @@ async fn on_an_app_session_a_compound_with_a_private_decomposition_has_no_cache_
     .await;
     let child = claim(&pool, other, theirs, "group", "private only child").await;
     // The owner's OWN decomposition (edge owned by `mine`) into a child that is
-    // private to another group: 0dc20fad's real case. Migration 442 counts it.
+    // private to another group: 0dc20fad's real case. Migration 446 counts it.
     decomposes_to(&pool, hidden, child, "group", mine).await;
     let standalone = claim(&pool, caller, mine, "public", "standalone twin").await;
     let open = claim(
@@ -267,7 +267,7 @@ async fn on_an_app_session_a_compound_with_a_private_decomposition_has_no_cache_
     );
 }
 
-/// Migration 442: an outside group must not be able to freeze a claim's belief
+/// Migration 446: an outside group must not be able to freeze a claim's belief
 /// by decomposing it. `target` is owned by the caller's group; its only
 /// `decomposes_to` edge, and the child it reaches, belong to another group.
 /// The edge is NOT owned or co-owned by `target`'s group, so the compound role
@@ -279,13 +279,13 @@ async fn on_an_app_session_a_compound_with_a_private_decomposition_has_no_cache_
 /// of it (the contrast with the 0dc20fad fixtures above).
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_outside_group_decomposition_does_not_make_a_claim_compound(pool: PgPool) {
-    let (caller, mine) = fixture::seed_agent_with_group(&pool, "m442-caller").await;
-    let (other, theirs) = fixture::seed_agent_with_group(&pool, "m442-other").await;
+    let (caller, mine) = fixture::seed_agent_with_group(&pool, "m446-caller").await;
+    let (other, theirs) = fixture::seed_agent_with_group(&pool, "m446-other").await;
     let f = frame(&pool).await;
     let target = claim(&pool, caller, mine, "public", "outside-decomposed").await;
     let child = claim(&pool, other, theirs, "group", "outside private child").await;
     // The decomposition edge and its private child both belong to the other
-    // group: a private capture of a public claim, which 442 leaves inert.
+    // group: a private capture of a public claim, which 446 leaves inert.
     decomposes_to(&pool, target, child, "group", theirs).await;
     bba(&pool, caller, target, f).await;
 
@@ -315,7 +315,7 @@ async fn an_outside_group_decomposition_does_not_make_a_claim_compound(pool: PgP
     );
 }
 
-/// Migration 442, the PRINCIPAL path and the public-child case. A
+/// Migration 446, the PRINCIPAL path and the public-child case. A
 /// `decomposes_to` edge between two PUBLIC claims is owned by the WRITER's
 /// group (migration 120 case (i): `owner_group_id := COALESCE(writer_group,
 /// world)`; world only when there is no principal). So who writes the
@@ -329,8 +329,8 @@ async fn an_outside_group_decomposition_does_not_make_a_claim_compound(pool: PgP
 /// This writes the edges through `begin_as`, exactly as a request does.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_public_decomposition_counts_for_the_owner_but_not_for_an_outsider(pool: PgPool) {
-    let (owner, t) = fixture::seed_agent_with_group(&pool, "m442pub-owner").await;
-    let (outsider, _bg) = fixture::seed_agent_with_group(&pool, "m442pub-outsider").await;
+    let (owner, t) = fixture::seed_agent_with_group(&pool, "m446pub-owner").await;
+    let (outsider, _bg) = fixture::seed_agent_with_group(&pool, "m446pub-outsider").await;
     // A team's PUBLIC claim (visibility public, owned by the team), and two
     // public children — one each so the two decompositions are independent.
     let parent = claim(&pool, owner, t, "public", "team public parent").await;
@@ -571,7 +571,7 @@ async fn on_an_unstamped_app_session_a_compound_with_a_private_decomposition_has
     let hidden = claim(&pool, caller, mine, "public", "compound, private child").await;
     let child = claim(&pool, other, theirs, "group", "private only child").await;
     // The owner's OWN decomposition into a child private to another group
-    // (migration 442 counts an owner-owned edge; see the module doc).
+    // (migration 446 counts an owner-owned edge; see the module doc).
     decomposes_to(&pool, hidden, child, "group", mine).await;
     let standalone = claim(&pool, caller, mine, "public", "standalone twin").await;
     for c in [hidden, standalone] {
@@ -631,7 +631,7 @@ async fn set_cache(pool: &PgPool, id: Uuid) {
 /// compound's cache is a query over its leaves, so it is never vacated as a
 /// fold. On the caller's stamped application session the compound `hidden`,
 /// whose only child is private to another group but whose decomposition is the
-/// owner's own (edge owned by `mine`, so migration 442 counts it), must still
+/// owner's own (edge owned by `mine`, so migration 446 counts it), must still
 /// read as a compound: it has no fold cache. Calibrated in the same
 /// session: the inline predicate finds no compound there, a standalone twin
 /// with the same cache HAS a fold cache, and a visible compound has none.
@@ -644,7 +644,7 @@ async fn on_an_app_session_a_compound_with_a_private_decomposition_has_no_fold_c
     let hidden = claim(&pool, caller, mine, "public", "compound, private child").await;
     let child = claim(&pool, other, theirs, "group", "private only child").await;
     // The owner's OWN decomposition into a child private to another group
-    // (migration 442 counts an owner-owned edge; see the module doc).
+    // (migration 446 counts an owner-owned edge; see the module doc).
     decomposes_to(&pool, hidden, child, "group", mine).await;
     let standalone = claim(&pool, caller, mine, "public", "standalone twin").await;
     let open = claim(&pool, caller, mine, "public", "compound, public child").await;
