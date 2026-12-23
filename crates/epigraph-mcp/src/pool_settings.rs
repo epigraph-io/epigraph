@@ -9,9 +9,9 @@ use epigraph_db::ScopedPoolOptions;
 /// setting in place.
 pub const DB_STATEMENT_TIMEOUT_ENV: &str = "EPIGRAPH_MCP_DB_STATEMENT_TIMEOUT_MS";
 
-/// Five minutes, the request pool default of the API
-/// (`epigraph_api::serving::DEFAULT_DB_STATEMENT_TIMEOUT`): far above any
-/// statement a tool call should issue, so it only ends a runaway one.
+/// Five minutes, as on the API's request pool
+/// (`EPIGRAPH_DB_STATEMENT_TIMEOUT_MS`): far above any statement a tool call
+/// should issue, so it only ends a runaway one.
 pub const DEFAULT_DB_STATEMENT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The pool options of the server, from [`DB_STATEMENT_TIMEOUT_ENV`]'s raw
