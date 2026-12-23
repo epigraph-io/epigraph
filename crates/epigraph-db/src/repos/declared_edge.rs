@@ -64,6 +64,38 @@ fn same_set(a: &[Uuid], b: &[Uuid]) -> bool {
 }
 
 impl DeclaredEdge {
+    /// Lock the declared edges that touch any of `nodes`, in id order, until
+    /// the transaction ends. An act that computes an edge's tuple before it
+    /// writes it calls this first, in a statement of its own: what it then
+    /// reads was committed by any change of the other endpoint it waited for,
+    /// and a later one waits. Read before the lock, a tuple can name a group
+    /// that endpoint has left (460 refuses it, `TEN10`), and a declaration can
+    /// miss a narrowing.
+    ///
+    /// It is the order in which an endpoint's change locks them
+    /// (`epigraph_declared_edges_follow`, which runs before the re-meet
+    /// triggers), so a change of one endpoint does not deadlock with this over
+    /// an edge. Only the DECLARED ones: locking a derived edge before a
+    /// declared one would reverse that order. A transaction that changes
+    /// SEVERAL endpoints has no order across them, and can deadlock with this
+    /// (40P01, one side rolled back).
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` on a failed query, a lock timeout included.
+    pub async fn lock_touching(conn: &mut PgConnection, nodes: &[Uuid]) -> Result<(), DbError> {
+        sqlx::query(
+            r#"-- VISIBILITY-EXEMPT: WRITE path, on a privileged session; ids only.
+             SELECT id FROM edges
+              WHERE (source_id = ANY($1) OR target_id = ANY($1))
+                AND declared_owner_group_id IS NOT NULL
+              ORDER BY id FOR NO KEY UPDATE"#,
+        )
+        .bind(nodes)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
     /// The edges among `ids` whose tenancy a declaration rules.
     ///
     /// # Errors

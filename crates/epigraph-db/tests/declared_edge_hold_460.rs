@@ -875,6 +875,172 @@ async fn an_edge_settled_before_the_other_change_is_seen_is_settled_again(pool: 
     assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.k)));
 }
 
+/// Open `claim` inside `tx`, which stays open.
+async fn open_in(tx: &mut PgConnection, claim: Uuid) {
+    sqlx::query("SET LOCAL epigraph.allow_declassify = 'yes'")
+        .execute(&mut *tx)
+        .await
+        .expect("allow declassify");
+    sqlx::query("UPDATE claims SET visibility = 'public', owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(WORLD)
+        .execute(&mut *tx)
+        .await
+        .expect("open the claim");
+}
+
+/// A re-meet of `claim`'s edges, which changes no endpoint, in its own session.
+fn re_meet(pool: &PgPool, claim: Uuid) -> tokio::task::JoinHandle<Result<u64, String>> {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let mut tx = pool.begin().await.expect("begin");
+        let n = PrivatizationRepository::recompute_boundary_meet_conn(&mut tx, &[claim])
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            .updated;
+        tx.commit().await.expect("commit");
+        Ok(n)
+    })
+}
+
+/// A re-meet that waits behind an uncommitted change of the other endpoint
+/// computes from that endpoint as the change left it. It is not refused for a
+/// group the endpoint has left, on a held edge and on one with room.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_re_meet_waiting_for_a_neighbours_change_counts_it(pool: PgPool) {
+    let w = world(&pool).await;
+    let edge = declare_claims(&pool, w.a, w.b, w.h, None).await;
+    for other in [Some(w.g2), None] {
+        re_own(&pool, "claims", w.a, w.g).await;
+        match other {
+            Some(g2) => {
+                re_own(&pool, "claims", w.b, g2).await;
+                assert_held(&pool, edge, (w.h, None), &w.all()).await;
+            }
+            None => {
+                widen(&pool, "claims", w.b).await;
+                assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.g)));
+            }
+        }
+        let mut first = pool.begin().await.expect("begin");
+        open_in(&mut first, w.a).await;
+        let second = re_meet(&pool, w.b);
+        wait_for_lock(&pool, "transactionid").await;
+        first.commit().await.expect("commit the first");
+        let r = second.await.expect("join");
+        assert_eq!(r, Ok(0), "the first session settled the edge");
+        assert_eq!(tuple(&pool, edge).await, t(w.h, other));
+        assert_eq!(declaration(&pool, edge).await, (Some(w.h), None));
+    }
+}
+
+/// A change of one endpoint locks its declared edges first and re-meets the
+/// others after. A re-meet of the other endpoint in between locks the declared
+/// ones only, so the two do not deadlock, although the derived edge between
+/// the same claims has the lowest id.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_re_meet_does_not_deadlock_with_one_endpoints_change(pool: PgPool) {
+    let w = world(&pool).await;
+    // After `claims_declared_edges_follow`, before the statement's re-meet.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.probe_460_between() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock(461); RETURN NULL; END $$; \
+         CREATE TRIGGER claims_e_probe_460 AFTER UPDATE ON public.claims \
+             FOR EACH ROW EXECUTE FUNCTION public.probe_460_between();",
+    )
+    .execute(&pool)
+    .await
+    .expect("the test's own trigger");
+    let derived = Uuid::from_u128(0x460);
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, 'claim', $3, 'claim', 'supports')",
+    )
+    .bind(derived)
+    .bind(w.a)
+    .bind(w.b)
+    .execute(&pool)
+    .await
+    .expect("a derived edge");
+    let one = declare_claims(&pool, w.a, w.b, w.h, None).await;
+    let two = declare_claims(&pool, w.b, w.a, w.h, None).await;
+
+    let mut gate = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock(461)")
+        .execute(&mut *gate)
+        .await
+        .expect("hold the first session back");
+    let (p, a, g) = (pool.clone(), w.a, w.g);
+    let first = tokio::spawn(async move { re_own(&p, "claims", a, g).await });
+    wait_for_lock(&pool, "advisory").await;
+    let second = re_meet(&pool, w.b);
+    wait_for_lock(&pool, "transactionid").await;
+    gate.commit().await.expect("let the first session go on");
+    first.await.expect("the endpoint's change");
+    assert_eq!(second.await.expect("join"), Ok(0));
+    for edge in [one, two] {
+        assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.g)));
+    }
+    assert_eq!(tuple(&pool, derived).await, t(w.g, None));
+}
+
+/// A transaction that changes TWO endpoints takes their edges in its own
+/// order, and a re-meet of the claim they share takes them by id. In opposite
+/// orders one side is rolled back (40P01); it can be repeated, and every edge
+/// ends on its rule.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_endpoint_changes_against_a_re_meet_roll_one_side_back(pool: PgPool) {
+    let w = world(&pool).await;
+    let c = fixture::seed_public_claim(&pool, w.author, "claim C").await;
+    let on_a = declare_claims(&pool, w.a, c, w.h, None).await;
+    let on_b = declare_claims(&pool, w.b, c, w.h, None).await;
+    // The first session starts with the endpoint of the HIGHER edge.
+    let (early, late) = if on_a > on_b { (w.a, w.b) } else { (w.b, w.a) };
+    let mut first = pool.begin().await.expect("begin");
+    let change = format!("UPDATE claims {RE_OWN}");
+    sqlx::query(&change)
+        .bind(early)
+        .bind(w.g)
+        .execute(&mut *first)
+        .await
+        .expect("the first endpoint");
+    let second = re_meet(&pool, c);
+    wait_for_lock(&pool, "transactionid").await;
+    let changed = sqlx::query(&change)
+        .bind(late)
+        .bind(w.g)
+        .execute(&mut *first)
+        .await;
+    let changed = match changed {
+        Ok(_) => {
+            first.commit().await.expect("commit the first");
+            true
+        }
+        Err(e) => {
+            assert_eq!(refusal(Err::<(), _>(e)).0, "40P01");
+            first.rollback().await.expect("rollback");
+            false
+        }
+    };
+    let met = second.await.expect("join");
+    match &met {
+        Ok(_) => assert!(!changed, "CALIBRATION: the orders did not cross"),
+        Err(e) => assert!(changed && e.contains("40P01"), "{e}"),
+    }
+    if changed {
+        assert_eq!(re_meet(&pool, c).await.expect("join"), Ok(0));
+    } else {
+        for edge in [on_a, on_b] {
+            assert_eq!(tuple(&pool, edge).await, t(w.h, None));
+        }
+        re_own(&pool, "claims", early, w.g).await;
+        re_own(&pool, "claims", late, w.g).await;
+    }
+    for edge in [on_a, on_b] {
+        assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.g)));
+    }
+}
+
 /// An update of a declared edge that would leave out an endpoint's own group
 /// keeps it: a re-meet can have read the endpoints before another change.
 #[sqlx::test(migrations = "../../migrations")]

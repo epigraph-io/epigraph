@@ -804,6 +804,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "declared_edge.rs",
+        "lock_touching",
+        "Row locks on the declared `edges` of given nodes, for the acts that then write them (the \
+         privatization re-meet, `reown-reverse`), on their maintenance connection. It returns no \
+         row.",
+    ),
+    (
+        "declared_edge.rs",
         "settle",
         "WRITE of one `edges` tuple and declaration, for the same acts on the same connection. \
          It returns whether it wrote.",

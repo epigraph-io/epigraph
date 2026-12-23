@@ -3347,6 +3347,12 @@ impl PrivatizationRepository {
     /// [`BoundaryMeet::held`]; the callers that hold a plan record them in its
     /// audit trail ([`Self::record_edge_holds_conn`]).
     ///
+    /// # Locks
+    ///
+    /// The declared edges are locked first, in id order
+    /// ([`crate::DeclaredEdge::lock_touching`]), so the tuples are computed
+    /// from the endpoints as any change those locks waited for left them.
+    ///
     /// # Errors
     ///
     /// [`DbError`] for a query fault.
@@ -3357,6 +3363,7 @@ impl PrivatizationRepository {
         if entity_ids.is_empty() {
             return Ok(BoundaryMeet::default());
         }
+        crate::DeclaredEdge::lock_touching(&mut *conn, entity_ids).await?;
         let (updated, held_ids, held_meet, held_unmet): (i64, Vec<Uuid>, Vec<String>, Vec<bool>) =
             sqlx::query_as(
                 r#"
