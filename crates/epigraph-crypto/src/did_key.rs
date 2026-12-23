@@ -367,6 +367,17 @@ pub fn group_author_key(orcid: Option<&str>, name: &str) -> [u8; 32] {
     }
 }
 
+/// The key a GROUP's own node for an organization is stored under
+/// (`agents.scoped_name_key`), by the [`author_name_identity`] of its name. In
+/// a domain of its own: one group holds author and organization nodes under one
+/// unique index. (The public key of an organization is [`keypair_from_name`]'s,
+/// which is an author's key and drops every letter outside ASCII.)
+#[must_use]
+pub fn group_organization_key(name: &str) -> [u8; 32] {
+    let identity = author_name_identity(name);
+    *blake3::hash(format!("epigraph:organization-name:{identity}").as_bytes()).as_bytes()
+}
+
 /// Internal: derive keypair from a seed string using BLAKE3
 fn keypair_from_seed(seed_input: &str) -> AgentSigner {
     let hash = blake3::hash(seed_input.as_bytes());
@@ -619,6 +630,29 @@ mod tests {
             did.as_str(),
             "did:key:z6MkkrdVVTbpsKkKx5j6PmXfwqXJuMf6ShTbQPoC2Y7GEz3q",
             "Rust name did:key must match Python output"
+        );
+    }
+
+    /// One group's organization and author nodes share a unique index on their
+    /// keys, so an organization's key is no author's key, and it is one key for
+    /// one name however it is spaced or cased.
+    #[test]
+    fn a_groups_organization_key_is_no_authors_key() {
+        let key = group_organization_key("Wexcombe Institute");
+        assert_eq!(
+            key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "c2bcdfcecc4aeb7690225c3f1e30e5483d1aa60fe39f88106e7e50dc11fe2bda",
+            "stored nodes are found by this key"
+        );
+        for name in ["Wexcombe Institute", "org:Wexcombe Institute"] {
+            assert_ne!(key, group_author_key(None, name));
+            assert_ne!(key, did_key_for_author(None, name).1);
+        }
+        assert_eq!(key, group_organization_key(" WEXCOMBE   institute "));
+        assert_ne!(
+            group_organization_key("Universit\u{e9} A"),
+            group_organization_key("Universit A"),
+            "letters outside ASCII count"
         );
     }
 

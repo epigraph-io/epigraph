@@ -7,8 +7,10 @@
 //!
 //! # Who may write it
 //!
-//! Every one of these edges has an agent endpoint, so migration 120 makes it
+//! On a public claim every one of these edges has only public ends, so it is
 //! world-owned: neither the claim's owner nor the writer could take it back.
+//! On a group's claim they are the group's, the affiliation too: its
+//! organization is then the group's own node (migration 405).
 //! An ATTRIBUTED_TO / AUTHORED pair puts the claim in the author's mouth. So,
 //! on ONE transaction stamped with the caller's viewer, and before anything
 //! is written:
@@ -128,7 +130,8 @@ fn db_error(e: impl std::fmt::Display) -> ApiError {
 /// speak for; see the module doc. On
 /// success writes ATTRIBUTED_TO and AUTHORED for each author, AFFILIATED_WITH
 /// for each author's affiliation (creating the organization agent when it is
-/// absent) and the ingestion agent's WAS_ASSOCIATED_WITH, all or nothing.
+/// absent, as the owning group's own node when the claim is a group's) and the
+/// ingestion agent's WAS_ASSOCIATED_WITH, all or nothing.
 pub async fn set_provenance(
     ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
@@ -334,8 +337,25 @@ pub async fn set_provenance(
 
     // ── 3. Organizations: AFFILIATED_WITH from each (spoken-for) author ──
     let mut org_results: Vec<OrgAgentResult> = Vec::new();
+    // Whose nodes the organizations are: a group claim's are its owning
+    // group's, a public claim's the public ones.
+    let claim_scope = if affiliation_map.is_empty() {
+        None
+    } else {
+        let tenancy = ClaimRepository::tenancy_of_conn(&mut tx, &viewer, &[claim_id])
+            .await
+            .map_err(db_error)?;
+        let Some((_, visibility, owner)) = tenancy.into_iter().next() else {
+            return Err(ApiError::NotFound {
+                entity: "claim".to_string(),
+                id: claim_id.to_string(),
+            });
+        };
+        (visibility != "public").then_some(owner)
+    };
     for (aff_name, author_agent_ids) in &affiliation_map {
-        let (org_agent_id, org_created) = find_or_create_org_agent(&mut tx, aff_name).await?;
+        let (org_agent_id, org_created) =
+            find_or_create_org_agent(&mut tx, claim_scope, aff_name).await?;
         for &author_id in author_agent_ids {
             EdgeRepository::create_signed_conn(
                 &mut tx,
@@ -396,14 +416,25 @@ pub async fn set_provenance(
 // HELPERS
 // =============================================================================
 
-/// Find an existing organization agent by its deterministic public key, or
-/// create one, on the handler's stamped transaction.
+/// Find an organization's agent, or create one, on the handler's stamped
+/// transaction.
+///
+/// With no `claim_scope` (a public claim) it is the public node under the
+/// name's deterministic public key. For a group's claim it is that group's own
+/// node: a public row and its `agent.registered` event show every reader the
+/// name, and an edge to the public node shows them the affiliation.
 ///
 /// Returns `(agent_id, created)`.
 async fn find_or_create_org_agent(
     conn: &mut sqlx::PgConnection,
+    claim_scope: Option<Uuid>,
     org_name: &str,
 ) -> Result<(Uuid, bool), ApiError> {
+    if let Some(group) = claim_scope {
+        return AgentRepository::find_or_create_group_organization_conn(conn, group, org_name)
+            .await
+            .map_err(db_error);
+    }
     let canonical = format!("org:{}", normalize_author_name(org_name));
 
     // The org's deterministic key. Only its PUBLIC half is used: the private

@@ -1,0 +1,292 @@
+#![cfg(feature = "db")]
+//! The organization node `POST /api/v1/claims/:id/provenance` finds or creates
+//! for an author's affiliation is the claim's: a group claim's organization is
+//! the owning group's own node (migration 405, backlog 34864fb5), a public
+//! claim's the public one, as before. Over the full router, with both pools of
+//! the `AppState` on the APPLICATION ROLE; the harness superuser only seeds
+//! and reads rows back. All names are invented.
+
+mod common;
+mod viewer_fixture;
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use epigraph_api::create_router;
+use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_crypto::did_key;
+use epigraph_db::{AgentRepository, ScopedPool, SessionGucMode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+use viewer_fixture::{as_role, database_url_for, downgraded_pool};
+
+const ORG: &str = "Wexcombe Institute of Tidal Physics";
+/// `ORG`, as the node's display name spells it.
+const ORG_NODE: &str = "org:wexcombe_institute_of_tidal_physics";
+
+async fn app_role_state(pool: &PgPool) -> AppState {
+    let url = database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let raw = downgraded_pool(pool, "epigraph_app").await;
+    let mut state = AppState::with_db(raw, ApiConfig::default());
+    state.scoped = Some(scoped);
+    state
+}
+
+async fn send(state: &AppState, caller: Uuid, req: (Method, &str, Body)) -> (StatusCode, Value) {
+    let token =
+        common::mint_token_with_agent(&["claims:read", "claims:write", "edges:write"], caller);
+    let (method, uri, body) = req;
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .expect("request");
+    let resp = create_router(state.clone())
+        .oneshot(req)
+        .await
+        .expect("response");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, body)
+}
+
+async fn get(state: &AppState, caller: Uuid, uri: &str) -> (StatusCode, Value) {
+    send(state, caller, (Method::GET, uri, Body::empty())).await
+}
+
+/// The public author node a name derives, operated by `human`, so the route
+/// lets `human` attach it.
+async fn operated_author(pool: &PgPool, human: Uuid, name: &str) -> Uuid {
+    let node: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(did_key::did_key_for_author(None, name).1.as_slice())
+    .bind(name)
+    .fetch_one(pool)
+    .await
+    .expect("author node");
+    let link = as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        let r = AgentRepository::link_operator(&mut conn, node, human).await;
+        (conn, r)
+    })
+    .await
+    .expect("link");
+    assert!(link.link_live, "CALIBRATION: the link is live");
+    node
+}
+
+/// Attach `author`, affiliated with `org`, to `claim`: the organization's node
+/// and whether the route says it created it.
+async fn affiliate(
+    state: &AppState,
+    caller: Uuid,
+    claim: Uuid,
+    author: &str,
+    org: &str,
+) -> (Uuid, bool) {
+    let body = json!({"authors": [{"name": author, "position": 0, "affiliations": [org]}]});
+    let uri = format!("/api/v1/claims/{claim}/provenance");
+    let (status, got) = send(
+        state,
+        caller,
+        (Method::POST, &uri, Body::from(body.to_string())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let node = &got["organization_agents"][0];
+    (
+        node["agent_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("an organization node: {got}"))
+            .parse()
+            .expect("uuid"),
+        node["created"].as_bool().expect("created"),
+    )
+}
+
+/// Whether each reader surface shows `org` to `caller`: the name search
+/// (`find_agent`'s code), the label list and the node by id.
+async fn seen(state: &AppState, caller: Uuid, org: Uuid) -> [bool; 3] {
+    let holds = |body: &Value| body.to_string().contains(&org.to_string());
+    let (status, found) = get(
+        state,
+        caller,
+        &format!("/api/v1/agents/search?name={ORG_NODE}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let (status, listed) = get(state, caller, "/api/v1/agents?label=organization&limit=100").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let (status, _) = get(state, caller, &format!("/api/v1/agents/{org}")).await;
+    [holds(&found), holds(&listed), status == StatusCode::OK]
+}
+
+/// The whole event list as `caller` reads it, as text.
+async fn events(state: &AppState, caller: Uuid) -> String {
+    let (status, body) = get(state, caller, "/api/v1/events?limit=1000").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body.to_string()
+}
+
+/// A PUBLIC claim by `agent` that its `group` owns: the route admits a writer
+/// of the owning group, and the world group has none.
+async fn public_claim_owned_by(pool: &PgPool, agent: Uuid, group: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, 'a public claim', $2, 0.8, $3, true, 'public', $4)",
+    )
+    .bind(id)
+    .bind(id.as_bytes().repeat(2))
+    .bind(agent)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    id
+}
+
+/// (visibility, owner group) of each affiliation edge onto `org`.
+async fn affiliation_edges(pool: &PgPool, org: Uuid) -> Vec<(String, Uuid)> {
+    sqlx::query_as(
+        "SELECT visibility::text, owner_group_id FROM edges \
+          WHERE target_id = $1 AND relationship = 'AFFILIATED_WITH'",
+    )
+    .bind(org)
+    .fetch_all(pool)
+    .await
+    .expect("affiliation edges")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_group_claims_organization_is_invisible_to_a_stranger(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (human, _) = viewer_fixture::seed_human_operator(&pool, "org-human").await;
+    let (member, _) = viewer_fixture::seed_human_operator(&pool, "org-member").await;
+    let (stranger, _) = viewer_fixture::seed_agent_with_group(&pool, "org-stranger").await;
+    let team = viewer_fixture::verb_team_group(&pool, "org-team", human).await;
+    viewer_fixture::verb_team_group_add(&pool, team, member, "reader").await;
+    let author = operated_author(&pool, human, "Idony Farrant").await;
+    let claim = viewer_fixture::seed_group_claim(&pool, human, team, "the team's claim").await;
+
+    let (org, created) = affiliate(&state, human, claim, "Idony Farrant", ORG).await;
+    assert!(created, "the first call creates the node");
+
+    let row: (Option<Uuid>, String, Vec<String>, String) = sqlx::query_as(
+        "SELECT scope_group_id, display_name, labels, key_kind::text FROM agents WHERE id = $1",
+    )
+    .bind(org)
+    .fetch_one(&pool)
+    .await
+    .expect("node");
+    assert_eq!(
+        row,
+        (
+            Some(team),
+            ORG_NODE.to_string(),
+            vec!["organization".to_string()],
+            "seed-derived".to_string()
+        )
+    );
+
+    assert_eq!(seen(&state, member, org).await, [true; 3], "a member");
+    assert_eq!(seen(&state, stranger, org).await, [false; 3], "a stranger");
+    let listed = events(&state, stranger).await.to_lowercase();
+    assert!(
+        !listed.contains(&org.to_string()) && !listed.contains("wexcombe"),
+        "no event names the organization: {listed}"
+    );
+    let registered: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE payload::text ILIKE '%wexcombe%' \
+            OR payload::text LIKE '%' || $1::text || '%'",
+    )
+    .bind(org)
+    .fetch_one(&pool)
+    .await
+    .expect("events");
+    assert_eq!(registered, 0, "none is stored for any reader");
+
+    // The affiliation itself is the group's, though its author is public.
+    assert_eq!(
+        affiliation_edges(&pool, org).await,
+        vec![("group".to_string(), team)],
+        "author {author}"
+    );
+
+    // Another claim of the group finds the node again, however it is spelled.
+    let second = viewer_fixture::seed_group_claim(&pool, human, team, "a second claim").await;
+    assert_eq!(
+        affiliate(
+            &state,
+            human,
+            second,
+            "Idony Farrant",
+            "WEXCOMBE  Institute of Tidal Physics"
+        )
+        .await,
+        (org, false)
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_group_and_the_public_have_their_own_organization_node(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (human, own) = viewer_fixture::seed_human_operator(&pool, "orgs-human").await;
+    let (stranger, _) = viewer_fixture::seed_agent_with_group(&pool, "orgs-stranger").await;
+    let team = viewer_fixture::verb_team_group(&pool, "orgs-team", human).await;
+    operated_author(&pool, human, "Idony Farrant").await;
+
+    // The public claim first: a group claim must not take its node.
+    let public = public_claim_owned_by(&pool, human, own).await;
+    let (public_org, created) = affiliate(&state, human, public, "Idony Farrant", ORG).await;
+    assert!(created);
+    let (scope, name, key): (Option<Uuid>, String, Vec<u8>) =
+        sqlx::query_as("SELECT scope_group_id, display_name, public_key FROM agents WHERE id = $1")
+            .bind(public_org)
+            .fetch_one(&pool)
+            .await
+            .expect("public node");
+    assert_eq!((scope, name.as_str()), (None, ORG_NODE));
+    assert_eq!(
+        key,
+        did_key::keypair_from_name(ORG_NODE).public_key().to_vec(),
+        "the public node keeps the key its name derives"
+    );
+    assert_eq!(seen(&state, stranger, public_org).await, [true; 3]);
+    assert!(events(&state, stranger)
+        .await
+        .contains(&public_org.to_string()));
+    let edges = affiliation_edges(&pool, public_org).await;
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].0, "public");
+
+    let mut nodes = vec![public_org];
+    for (group, content) in [(own, "own group's claim"), (team, "the team's claim")] {
+        let claim = viewer_fixture::seed_group_claim(&pool, human, group, content).await;
+        let (org, created) = affiliate(&state, human, claim, "Idony Farrant", ORG).await;
+        assert!(created, "{content}: a node of its own");
+        assert_eq!(
+            affiliation_edges(&pool, org).await,
+            vec![("group".to_string(), group)]
+        );
+        nodes.push(org);
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    assert_eq!(nodes.len(), 3, "one node for the public, one per group");
+    assert_eq!(
+        affiliation_edges(&pool, public_org).await.len(),
+        1,
+        "the group claims' affiliations are not on the public node"
+    );
+}

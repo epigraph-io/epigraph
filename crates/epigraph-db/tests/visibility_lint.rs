@@ -3041,6 +3041,19 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "find_or_create_group_organization_conn",
+        "WRITE. `create_group_author_conn`'s row for an organization (backlog 34864fb5), under \
+         the organization's own scoped key: the same INSERT, the same row security.",
+    ),
+    (
+        "agent.rs",
+        "insert_group_node_conn",
+        "WRITE. The one INSERT behind `create_group_author_conn` and \
+         `find_or_create_group_organization_conn`, decided by 405's \
+         `agents_scoped_row_writable` on the stamped connection.",
+    ),
+    (
+        "agent.rs",
         "group_author_id_conn",
         "READ of one group's author node for a name (migration 405), by scope group and scoped \
          name key. Filtered by 405's `agents_identity` on the stamped connection (a group the \
