@@ -3049,6 +3049,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "retired_steps",
+        "WRITE path, on the privileged maintenance connection: which of the claims an edge \
+         migration is retiring are workflow steps. `migrate_superseded_edges`, \
+         `repair_marked_duplicate` and `migrate_consolidated_edges` ask it before they re-point; \
+         the ids choose which edges stay and are returned to no caller.",
+    ),
+    (
+        "claim.rs",
         "migrate_superseded_edges",
         "WRITE. The two edge-migration statements, unchecked; called only after the caller \
          established the privilege and the supersession. Its reads classify the pair (a shared \

@@ -1721,10 +1721,11 @@ pub(crate) const STEP_LINEAGE_FROZEN_RELATIONSHIPS: &[&str] =
     &["executes", "step_follows", "phase_follows", "revises"];
 
 /// Entity types whose edges to or from a claim record an EXECUTION of that
-/// claim (a run, a task, a traced span, a measured result): every supersession
-/// ([`migrate_superseded_edges`]) leaves such an edge on the retired claim, in
-/// either direction, whatever its relationship (backlog
-/// 4cca5b35).
+/// claim (a run, a traced span, a measured result): every replacement of a
+/// claim, a supersession ([`migrate_superseded_edges`]), a dedup
+/// ([`repair_marked_duplicate`]) or a merge ([`migrate_consolidated_edges`]),
+/// leaves such an edge on the retired claim, in either direction, whatever its
+/// relationship (backlog 4cca5b35).
 ///
 /// An execution happened against the claim version that existed when it ran.
 /// Re-pointed onto the replacement, the record would say a step version ran
@@ -1756,23 +1757,66 @@ pub(crate) const EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] =
 
 /// Labels that mark a CLAIM as the record of one execution: what was actually
 /// done (`actual`) and what was seen (`observation`). When the retired claim is
-/// a workflow STEP, [`migrate_superseded_edges`] leaves every edge between it
-/// and a claim carrying one of these labels on the retired step, in either
-/// direction and whatever the relationship (backlog 4cca5b35).
+/// a workflow STEP, a supersession, a dedup and a merge all leave every edge
+/// between it and a claim carrying one of these labels on the retired step, in
+/// either direction and whatever the relationship (backlog 4cca5b35).
 ///
 /// The rule is limited to steps, unlike [`EXECUTION_RECORD_ENDPOINT_TYPES`]:
 /// an observation also supports ordinary claims, and that support follows a
-/// restated hypothesis. A step is a claim with a `step_lineage_id`, or one a
-/// workflow `executes` (tested on the retired claim and its replacements,
-/// because a plain supersede moves that edge and a replay must classify the
-/// pair the same way). Superseding the record claim itself is not covered: its
-/// edges follow its revision, still pointing at the step that ran.
+/// restated hypothesis. [`retired_steps`] says which claims are steps.
+/// Replacing the record claim itself is not covered: its edges follow its
+/// replacement, still pointing at the step that ran.
 pub(crate) const EXECUTION_RECORD_CLAIM_LABELS: &[&str] = &["actual", "observation"];
 
 /// Relationships that state how an execution differed from the step it ran.
 /// Left on a retired workflow step in either direction, whatever the other
 /// endpoint; the same step test as [`EXECUTION_RECORD_CLAIM_LABELS`].
 pub(crate) const STEP_EXECUTION_RECORD_RELATIONSHIPS: &[&str] = &["deviates_from"];
+
+/// Which of the `retired` claims are workflow STEPS, for
+/// [`EXECUTION_RECORD_CLAIM_LABELS`] and
+/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`]: a claim with a `step_lineage_id`,
+/// or one a workflow `executes`. The `executes` test covers the `replacements`
+/// too, because a replacement of a public step moves that edge, and the
+/// deferred replay must classify the retired claim as the first run did.
+///
+/// Call it before the re-points it classifies for.
+pub(crate) async fn retired_steps(
+    conn: &mut sqlx::PgConnection,
+    retired: &[Uuid],
+    replacements: &[Uuid],
+) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar(
+        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read classifies the retired claims for the edge migration that follows.
+        SELECT c.id FROM claims c
+         WHERE c.id = ANY($1)
+           AND (c.step_lineage_id IS NOT NULL
+                OR EXISTS (SELECT 1 FROM edges x
+                            WHERE x.source_type = 'workflow' AND x.target_type = 'claim'
+                              AND x.relationship = 'executes'
+                              AND (x.target_id = c.id OR x.target_id = ANY($2))))"#,
+    )
+    .bind(retired)
+    .bind(replacements)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// ([`EXECUTION_RECORD_CLAIM_LABELS`], [`STEP_EXECUTION_RECORD_RELATIONSHIPS`])
+/// as bind values when the retired claim is a step, else two empty sets, which
+/// match no edge.
+pub(crate) fn step_record_sets(is_step: bool) -> (Vec<String>, Vec<String>) {
+    let when_step = |set: &[&str]| -> Vec<String> {
+        set.iter()
+            .filter(|_| is_step)
+            .map(|s| (*s).to_string())
+            .collect()
+    };
+    (
+        when_step(EXECUTION_RECORD_CLAIM_LABELS),
+        when_step(STEP_EXECUTION_RECORD_RELATIONSHIPS),
+    )
+}
 
 /// Relationships every replacement of a NON-PUBLIC claim leaves on the retired
 /// claim, in either direction: a supersession ([`migrate_superseded_edges`]),
@@ -10747,6 +10791,19 @@ async fn migrate_consolidated_edges(
     // Nor is an edge carrying the document ingest's marker
     // (`INGEST_WRITTEN_FROZEN`): neither moved nor retracted as a redundant
     // copy, it stays on the source its ingest created or found.
+    //
+    // Nor is an execution record: an edge to a run, span or measured result
+    // (`EXECUTION_RECORD_ENDPOINT_TYPES`), and, on a source that is a workflow
+    // step, an edge to an `actual` / `observation` claim or a `deviates_from`.
+    // The execution ran against that source, not the merged claim. The label is
+    // read at the end OPPOSITE the step, so a record claim that is itself a
+    // source still carries its edges onto the merged claim.
+    let steps = retired_steps(&mut *tx, source_ids, &[merged_id]).await?;
+    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
+    let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     let frozen: Vec<String> = NON_PUBLIC_FROZEN_RELATIONSHIPS
         .iter()
         .map(|s| (*s).to_string())
@@ -10778,6 +10835,17 @@ async fn migrate_consolidated_edges(
                OR (e.target_id = ANY($1) AND e.target_type = 'claim'
                    AND NOT EXISTS (SELECT 1 FROM claims c
                                     WHERE c.id = e.target_id AND c.visibility::text = 'public')) ) )
+          AND NOT (e.source_type = ANY($8) OR e.target_type = ANY($8))
+          AND NOT (e.source_id = ANY($9) AND e.source_type = 'claim'
+                   AND (e.relationship = ANY($11)
+                        OR (e.target_type = 'claim'
+                            AND EXISTS (SELECT 1 FROM claims r
+                                         WHERE r.id = e.target_id AND r.labels && $10))))
+          AND NOT (e.target_id = ANY($9) AND e.target_type = 'claim'
+                   AND (e.relationship = ANY($11)
+                        OR (e.source_type = 'claim'
+                            AND EXISTS (SELECT 1 FROM claims r
+                                         WHERE r.id = e.source_id AND r.labels && $10))))
         ORDER BY e.created_at, e.id"#,
     )
     .bind(source_ids)
@@ -10787,6 +10855,10 @@ async fn migrate_consolidated_edges(
     .bind(SUPERSEDE_ACT_PROPERTY)
     .bind(INGEST_WRITTEN_FROZEN)
     .bind(INGEST_WRITTEN_FROZEN_LABEL)
+    .bind(&execution_records)
+    .bind(&steps)
+    .bind(&record_labels)
+    .bind(&record_relationships)
     .fetch_all(&mut *tx)
     .await?;
 

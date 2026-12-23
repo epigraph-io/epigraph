@@ -23,14 +23,26 @@
 //! edge (`span -generated->` / `-uses_evidence->` any claim)
 //! records the version it ran against whether or not that claim is a step.
 //!
+//! The last tests run the other two replacements, `mark_duplicate`
+//! (`repair_marked_duplicate`) and `consolidate`
+//! (`migrate_consolidated_edges`), which apply the same rule, each followed by
+//! its own replay; and the item's done-condition, one step holding every kind
+//! of record while the workflow's plan reports `heads_diverged`.
+//!
 //! Verified to fail with the `source_type = ANY($11)` / `target_type =
 //! ANY($6)` conjuncts removed from `migrate_superseded_edges`.
+//! The step, dedup, merge and `heads_diverged` tests fail with their cascade's
+//! `step_record_sets` emptied; the dedup and merge tests also fail with the
+//! endpoint types unbound; the two ordinary-claim tests fail when every claim
+//! is classed as a step.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
 use epigraph_core::{ClaimId, TruthValue};
-use epigraph_db::{ClaimRepository, SupersedeActor, SupersedeTool};
+use epigraph_db::{
+    ClaimRepository, ConsolidateMode, SupersedeActor, SupersedeTool, WorkflowRepository,
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -344,8 +356,8 @@ async fn seed_claim_records(pool: &PgPool, agent: Uuid, group: Uuid, on: Uuid) -
 }
 
 /// Make `step` a step the way the workflow ingest does without a lineage: a
-/// workflow `executes` it.
-async fn executed_by_a_workflow(pool: &PgPool, step: Uuid) {
+/// workflow `executes` it. Returns the workflow.
+async fn executed_by_a_workflow(pool: &PgPool, step: Uuid) -> Uuid {
     let workflow: Uuid = sqlx::query_scalar(
         "INSERT INTO workflows (id, canonical_name, generation, goal) \
          VALUES (gen_random_uuid(), $1, 0, 'measure the yield') RETURNING id",
@@ -355,6 +367,7 @@ async fn executed_by_a_workflow(pool: &PgPool, step: Uuid) {
     .await
     .expect("seed workflow");
     edge(pool, (workflow, "workflow"), (step, "claim"), "executes").await;
+    workflow
 }
 
 /// A plain supersede moves the `executes` edge that marks this step, so the
@@ -452,5 +465,283 @@ async fn an_ordinary_claims_observations_follow_its_restatement(pool: PgPool) {
             source == head || target == head,
             "({source}, {target}) names the restated claim {head}"
         );
+    }
+}
+
+/// How many of `ids` are still in force.
+async fn live(pool: &PgPool, ids: &[Uuid]) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM edges WHERE id = ANY($1) AND valid_to IS NULL")
+        .bind(ids)
+        .fetch_one(pool)
+        .await
+        .expect("count live edges")
+}
+
+/// The dedup's repair again, as the replay of a deferred cascade runs it.
+async fn replay_dedup(pool: &PgPool, dup: Uuid, canonical: Uuid) {
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        ClaimRepository::repair_marked_duplicate_conn(
+            &mut conn,
+            ClaimId::from_uuid(dup),
+            ClaimId::from_uuid(canonical),
+        )
+        .await
+        .expect("the dedup replay");
+        (conn, ())
+    })
+    .await;
+}
+
+/// The merge's edge migration again, as the replay of a deferred cascade runs
+/// it.
+async fn replay_merge(pool: &PgPool, merged: Uuid, sources: &[Uuid]) {
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        ClaimRepository::migrate_consolidated_edges_conn(&mut conn, merged, sources)
+            .await
+            .expect("the merge replay");
+        (conn, ())
+    })
+    .await;
+}
+
+async fn merge(pool: &PgPool, sources: &[Uuid], actor: Uuid) -> Uuid {
+    ClaimRepository::consolidate(
+        pool,
+        sources,
+        "the merged statement",
+        0.6,
+        ConsolidateMode::Merge,
+        "one statement",
+        actor,
+    )
+    .await
+    .expect("consolidate")
+    .merged_id
+}
+
+/// Records of each kind stay on a step marked a duplicate, and stay in force
+/// where the canonical already carries the same edge: the collision guards
+/// retract a redundant copy, and a record is not one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn mark_duplicate_leaves_execution_records_on_the_duplicate_step(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "rec-dedup").await;
+    let step = claim_of(&pool, author, group, "S1: measure the yield").await;
+    let canonical = claim_of(&pool, author, group, "S1: measure the yield (canonical)").await;
+    executed_by_a_workflow(&pool, step).await;
+    let nodes = seed_execution_records(&pool, author, group, step).await;
+    let claims = seed_claim_records(&pool, author, group, step).await;
+    let mut records = nodes.records.clone();
+    records.extend(&claims.records);
+
+    // The same facts already on the canonical, one per collision guard:
+    // incoming, outgoing, and the direction-agnostic pair index.
+    let [_, (seen, _), (_, actual), (deviation, _)] = ends(&pool, &claims.records).await[..] else {
+        panic!("fixture: four claim records");
+    };
+    let to = (canonical, "claim");
+    edge(&pool, (seen, "claim"), to, "supports").await;
+    edge(&pool, (deviation, "claim"), to, "deviates_from").await;
+    edge(&pool, to, (actual, "claim"), "derived_from").await;
+    let from_step = (step, "claim");
+    records.push(edge(&pool, from_step, (seen, "claim"), "alternative_of").await);
+    edge(&pool, (seen, "claim"), to, "alternative_of").await;
+    let norm = claim_of(&pool, author, group, "the standard procedure").await;
+    records.push(edge(&pool, from_step, (norm, "claim"), "deviates_from").await);
+    edge(&pool, to, (norm, "claim"), "deviates_from").await;
+    let before = ends(&pool, &records).await;
+
+    ClaimRepository::mark_duplicate_with_repair(
+        &pool,
+        ClaimId::from_uuid(step),
+        ClaimId::from_uuid(canonical),
+    )
+    .await
+    .expect("mark_duplicate");
+    for run in ["the mark", "its replay"] {
+        assert_eq!(
+            ends(&pool, &[nodes.control, claims.control]).await,
+            vec![(nodes.supporter, canonical), (claims.supporter, canonical)],
+            "{run}: the control supports moved, so the cascade ran"
+        );
+        assert_records_stay(&before, &ends(&pool, &records).await, step);
+        assert_eq!(
+            live(&pool, &records).await,
+            records.len() as i64,
+            "{run}: every record is still in force"
+        );
+        replay_dedup(&pool, step, canonical).await;
+    }
+}
+
+/// The endpoint rule covers every claim, the label rule steps only: an
+/// ordinary duplicate keeps its runs and hands its observations on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn mark_duplicate_of_an_ordinary_claim_moves_its_observations(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "rec-dedup-plain").await;
+    let dup = claim_of(&pool, author, group, "the yield rises with heat").await;
+    let canonical = claim_of(&pool, author, group, "yield rises with heat").await;
+    let nodes = seed_execution_records(&pool, author, group, dup).await;
+    let claims = seed_claim_records(&pool, author, group, dup).await;
+    let before = ends(&pool, &nodes.records).await;
+
+    ClaimRepository::mark_duplicate_with_repair(
+        &pool,
+        ClaimId::from_uuid(dup),
+        ClaimId::from_uuid(canonical),
+    )
+    .await
+    .expect("mark_duplicate");
+
+    assert_records_stay(&before, &ends(&pool, &nodes.records).await, dup);
+    for (source, target) in ends(&pool, &claims.records).await {
+        assert!(
+            source == canonical || target == canonical,
+            "({source}, {target}) names the canonical {canonical}"
+        );
+    }
+}
+
+/// A merge of a step with its own observation and an ordinary claim. The
+/// step's records stay on it, the one interior to the merge included; the
+/// ordinary source's observations and the observation's edge to ANOTHER step
+/// move onto the merged claim, because neither of those retired claims ran.
+#[sqlx::test(migrations = "../../migrations")]
+async fn consolidate_leaves_execution_records_on_the_retired_step(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "rec-merge").await;
+    let step = claim_of(&pool, author, group, "S1: measure the yield").await;
+    let ordinary = claim_of(&pool, author, group, "the yield rises with heat").await;
+    let seen = labelled_claim(&pool, author, group, "observation", "the yield was 70%").await;
+    let other_step = claim_of(&pool, author, group, "S2: weigh the product").await;
+    executed_by_a_workflow(&pool, step).await;
+    executed_by_a_workflow(&pool, other_step).await;
+    let nodes = seed_execution_records(&pool, author, group, step).await;
+    let claims = seed_claim_records(&pool, author, group, step).await;
+    let moving = seed_claim_records(&pool, author, group, ordinary).await;
+    let mut records = nodes.records.clone();
+    records.extend(&claims.records);
+    records.push(edge(&pool, (seen, "claim"), (step, "claim"), "supports").await);
+    let onward = edge(&pool, (seen, "claim"), (other_step, "claim"), "supports").await;
+    let before = ends(&pool, &records).await;
+
+    let sources = [step, ordinary, seen];
+    let merged = merge(&pool, &sources, author).await;
+    for run in ["the merge", "its replay"] {
+        assert_eq!(
+            ends(&pool, &[nodes.control, claims.control, onward]).await,
+            vec![
+                (nodes.supporter, merged),
+                (claims.supporter, merged),
+                (merged, other_step)
+            ],
+            "{run}: the control edges moved, so the cascade ran"
+        );
+        for (source, target) in ends(&pool, &moving.records).await {
+            assert!(
+                source == merged || target == merged,
+                "{run}: ({source}, {target}) of the ordinary source names {merged}"
+            );
+        }
+        assert_records_stay(&before, &ends(&pool, &records).await, step);
+        assert_eq!(
+            live(&pool, &records).await,
+            records.len() as i64,
+            "{run}: every record is still in force"
+        );
+        replay_merge(&pool, merged, &sources).await;
+    }
+}
+
+/// The done-condition of backlog 4cca5b35: a step superseded with an actual, an
+/// observation, a deviation and an outcome report attached. Each still names the
+/// executed step while the workflow's plan, which still executes that step,
+/// reports `heads_diverged`; and again after the deferred replay.
+#[sqlx::test(migrations = "../../migrations")]
+async fn records_stay_on_the_executed_step_while_the_plan_reports_heads_diverged(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "rec-diverged").await;
+    let step = claim_of(&pool, author, group, "S1: measure the yield").await;
+    let workflow = executed_by_a_workflow(&pool, step).await;
+    let s = seed_claim_records(&pool, author, group, step).await;
+    let before = ends(&pool, &s.records).await;
+    let report: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflow_outcome_reports (workflow_id, success, outcome_details, result) \
+         VALUES ($1, true, 'ran once', '{}') RETURNING id",
+    )
+    .bind(workflow)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the outcome report");
+    let run: Uuid = sqlx::query_scalar(
+        "INSERT INTO behavioral_executions (workflow_id, goal_text, success, step_claim_id) \
+         VALUES ($1, 'measure the yield', true, $2) RETURNING id",
+    )
+    .bind(workflow)
+    .bind(step)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the report's per-step row");
+
+    let (_scoped, bv) = fixture::bypass(&pool).await;
+    let plan = || async {
+        let mut conn = pool.acquire().await.expect("connection");
+        let read = WorkflowRepository::frozen_plan(&mut conn, &bv, workflow)
+            .await
+            .expect("frozen_plan")
+            .expect("the workflow has a row");
+        read.edges
+            .iter()
+            .map(|e| (e.target_id, e.retracted, e.heads_diverged))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(plan().await, vec![(step, false, Some(false))]);
+
+    let head = ClaimRepository::evolve_step(
+        &pool,
+        ClaimId::from_uuid(step),
+        "S1: measure the yield, in triplicate",
+        "supersedes",
+        Some("tighter protocol"),
+        2,
+        author,
+    )
+    .await
+    .expect("evolve_step(supersedes)")
+    .new_claim_id;
+    cascade(&pool, step, head).await;
+
+    for pass in ["the supersession", "its replay"] {
+        assert_eq!(
+            ends(&pool, &[s.control]).await,
+            vec![(s.supporter, head)],
+            "{pass}: the control supports followed the head"
+        );
+        assert_eq!(
+            plan().await,
+            vec![(step, false, Some(true))],
+            "{pass}: the plan executes the step that ran and reports its newer head"
+        );
+        assert_records_stay(&before, &ends(&pool, &s.records).await, step);
+        let reported: (Uuid, Option<Uuid>) = sqlx::query_as(
+            "SELECT r.workflow_id, b.step_claim_id \
+               FROM workflow_outcome_reports r, behavioral_executions b \
+              WHERE r.id = $1 AND b.id = $2",
+        )
+        .bind(report)
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .expect("the outcome report");
+        assert_eq!(
+            reported,
+            (workflow, Some(step)),
+            "{pass}: the outcome report still names the step that ran"
+        );
+        let v = &bv;
+        fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+            ClaimRepository::migrate_superseded_edges_to_head_conn(&mut conn, v, step, head)
+                .await
+                .expect("the replay's edge migration onto the head");
+            (conn, ())
+        })
+        .await;
     }
 }
