@@ -88,6 +88,7 @@ pub async fn list_events(
             actor_id,
             group_id,
             cursor,
+            max_version: None,
             limit,
         },
     )
