@@ -119,15 +119,14 @@
 //! # What is not refolded here (residuals)
 //!
 //! * A claim with no cache-owner frame is left as `recompute_claim_cached_belief`
-//!   leaves it, unchanged, unless it is a non-procedural compound whose cache
-//!   could have folded an input the new audience may not read: that cache
-//!   (which `update_with_evidence` writes as a fold of the compound's own
-//!   BBAs) is vacated to the explicit vacuous value, and `truth_value`
-//!   follows it to 0.5 (backlog 0d9dfd24,
+//!   leaves it, unchanged, unless it is a non-procedural compound, or a
+//!   retired claim (a duplicate that was a compound keeps its cache). Such a
+//!   cache (`update_with_evidence` writes a compound's as a fold of the
+//!   compound's own BBAs) is kept only when it is the fold of the inputs the
+//!   new audience may read; any other is vacated to the explicit vacuous
+//!   value, and `truth_value` follows it to 0.5 (backlogs 0d9dfd24, 34ce3bac,
 //!   `edge_factor::recompute_widened_claim_cached_belief`). It is not refolded:
-//!   no fold writes a compound's cache (its belief is a query
-//!   over its leaves), and the vacate is the one write a compound's cache
-//!   already takes (the retraction cascade's unbacked arm). A template-only
+//!   a compound's belief is a query over its leaves. A current template-only
 //!   claim has no combine input, so its cache is no fold of one.
 //! * A claim whose owner frame has only inadmissible rows while ANOTHER frame
 //!   still has an admissible one is vacated, not refolded from that other
@@ -138,8 +137,8 @@
 //! * `claims.truth_value` follows the refold only where the cache was
 //!   written. A claim the refold leaves unchanged (the first item) keeps its
 //!   `truth_value`: a value no fold of a combine input wrote (authored, or a
-//!   template-only claim's), or a compound copy whose cache was written before
-//!   every inadmissible input was first stored, so it cannot carry one. A
+//!   template-only claim's), or a compound copy whose cache is the fold of
+//!   what the new audience may read. A
 //!   value some other writer put there without writing the cache (a
 //!   propagation, `batch_update_truth_values`, which folds neighbours'
 //!   influence in whatever the cache holds) is not told apart and is kept. A

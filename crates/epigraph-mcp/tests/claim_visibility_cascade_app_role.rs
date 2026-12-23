@@ -1433,6 +1433,149 @@ async fn publicize_keeps_a_compounds_cache_folded_before_its_hidden_input_was_st
     );
 }
 
+/// A private compound's cache folded a private source that is since retired:
+/// its BBA is gone and the compound's cache was kept. Published, the compound
+/// serves full ignorance, whether or not a row it must not show is still there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_compounds_cache_that_folded_a_since_retired_source(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "cmp-gone-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-gone-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = write(&pool, &s, eve, "a compound with a source", "team", Some(t)).await;
+    let part = write(&pool, &s, eve, "one part of it", "team", Some(t)).await;
+    decompose(&pool, c, part).await;
+    let own = write(&pool, &s, eve, "a source of its own", "team", Some(t)).await;
+    wire_refutation(&pool, own, eve, c).await;
+    support_through_mcp(&pool, &s, eve, c).await;
+    let folded = cache(&pool, c).await;
+
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(own)
+        .execute(&pool)
+        .await
+        .expect("retire the source");
+    let (_scoped, bypass) = fixture::bypass(&pool).await;
+    let report = epigraph_engine::retraction_cascade::cascade_after_retraction(
+        &mut pool.acquire().await.expect("acquire"),
+        &bypass,
+        own,
+    )
+    .await;
+    assert!(
+        report.invalidated_bbas == 1 && report.unchanged == vec![c],
+        "PREMISE: the source's BBA is gone and the compound's cache is kept: {report:?}"
+    );
+    assert_eq!(cache(&pool, c).await, folded, "PREMISE");
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    let served = served_cache(&pool, &s, carol, c).await;
+    assert!(vacuous(&served), "a stranger is served {served:?}");
+    let (truth_served, _) = served_truth(&pool, &s, carol, c).await;
+    assert!((truth_served - 0.5).abs() < 1e-12, "read {truth_served}");
+}
+
+/// The same for a compound that was marked a duplicate: retired, no longer a
+/// compound, its cache kept for the un-mark. Published, it serves full
+/// ignorance.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_retired_duplicates_kept_compound_cache(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "cmp-dup-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-dup-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = write(&pool, &s, eve, "a compound, merged away", "team", Some(t)).await;
+    let part = write(&pool, &s, eve, "one part of it", "team", Some(t)).await;
+    decompose(&pool, c, part).await;
+    let own = write(&pool, &s, eve, "a source of its own", "team", Some(t)).await;
+    wire_refutation(&pool, own, eve, c).await;
+    support_through_mcp(&pool, &s, eve, c).await;
+    let kept = cache(&pool, c).await;
+    // By another agent, so that no BBA of the duplicate stays on it.
+    let (mate, _) = fixture::seed_human_operator(&pool, "cmp-dup-mate").await;
+    add_member(&pool, t, mate, "admin").await;
+    let canonical = write(&pool, &s, mate, "the claim it repeats", "team", Some(t)).await;
+    let (_scoped, bypass) = fixture::bypass(&pool).await;
+    epigraph_engine::retraction_cascade::mark_duplicate_with_cascade(
+        &mut pool.acquire().await.expect("acquire"),
+        &bypass,
+        c,
+        canonical,
+    )
+    .await
+    .expect("mark");
+    assert_eq!(cache(&pool, c).await, kept, "PREMISE: the mark keeps it");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE claim_id = $1")
+        .bind(c)
+        .fetch_one(&pool)
+        .await
+        .expect("count BBAs");
+    assert_eq!(left, 0, "PREMISE: its BBAs went to the canonical");
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    let served = served_cache(&pool, &s, carol, c).await;
+    assert!(vacuous(&served), "a stranger is served {served:?}");
+}
+
+/// An in-force `source -refutes-> claim` edge and its BBA.
+async fn wire_refutation(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid) {
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'refutes') RETURNING id",
+    )
+    .bind(source)
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("refutes");
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    let wired = epigraph_engine::edge_factor::auto_wire_ds_for_edge(
+        &mut pool.acquire().await.expect("acquire"),
+        &bypass,
+        edge,
+        agent,
+        source,
+        claim,
+        "refutes",
+    )
+    .await
+    .expect("wire");
+    assert_eq!(
+        wired,
+        epigraph_engine::edge_factor::EdgeFactorOutcome::Wired,
+        "PREMISE"
+    );
+}
+
+/// `agent` adds supporting evidence through MCP `update_with_evidence`, which
+/// writes the claim's cache as a fold of all its BBAs.
+async fn support_through_mcp(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid) {
+    let before = cache(pool, claim).await;
+    update_with_evidence(
+        &s.server,
+        &viewer(pool, agent).await,
+        UpdateWithEvidenceParams {
+            claim_id: claim.to_string(),
+            canonical_name: None,
+            step_index: None,
+            evidence_data: format!("an observation for {claim}"),
+            evidence_type: "empirical".to_string(),
+            supports: true,
+            strength: 0.8,
+            source_url: None,
+            labels: vec![],
+        },
+        Some(&token(agent)),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("update_with_evidence on {claim}: {e:?}"));
+    assert_ne!(before, cache(pool, claim).await, "PREMISE: a fold wrote it");
+}
+
 /// Set `truth_value` to the claim's cached BetP, as the mirroring writers
 /// (`submit_claim`, `update_with_evidence`) persist it.
 async fn copy_cache_into_truth(pool: &PgPool, claim: Uuid) {
