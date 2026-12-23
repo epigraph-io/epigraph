@@ -1057,10 +1057,10 @@ async fn a_row_that_becomes_strippable_mid_run_waits_for_the_next(pool: PgPool) 
     assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
 }
 
-/// The strip gives every row it writes a good server signature, so the census
-/// says beforehand which old ones never proved their signer.
+/// Any client could have written either old shape, so a row is stripped only
+/// when its old signature proves its signer; the dry run says why one does not.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_census_counts_rows_whose_old_signature_proves_nothing(pool: PgPool) {
+async fn a_row_whose_old_signature_proves_nothing_is_held(pool: PgPool) {
     let dir = scratch();
     let (cli, cli_key, _) = signer(&pool, &dir, 54).await;
     let (_, other_key, _) = signer(&pool, &dir, 55).await;
@@ -1080,12 +1080,102 @@ async fn the_census_counts_rows_whose_old_signature_proves_nothing(pool: PgPool)
     guard(&pool, "ENABLE").await;
     let dry = run_op(&pool, &["strip-evidence-passages"]).await;
     for line in [
-        "to_strip: 3\n".to_string(),
-        format!("under no key of its signer: 1 (e.g. {forged})\n"),
-        format!("unsigned: 1 (e.g. {unsigned})\n"),
+        "to_strip: 1\n".to_string(),
+        "permit: 3\n".to_string(),
+        format!("signed under no key of that agent: 1 (e.g. {forged})\n"),
+        format!("its signer's: unsigned: 1 (e.g. {unsigned})\n"),
         format!("1 (e.g. {forged_bare}); 1 not provably its own\n"),
     ] {
         assert!(dry.stdout.contains(&line), "{line:?}: {}", dry.show());
+    }
+}
+
+/// The one row of `agent_keys` of `agent`.
+async fn only_key(pool: &PgPool, agent: Uuid, key: &AgentSigner, row: &str) {
+    sqlx::query("DELETE FROM agent_keys WHERE agent_id = $1")
+        .bind(agent)
+        .execute(pool)
+        .await
+        .expect("no other key");
+    sqlx::query(&format!(
+        "INSERT INTO agent_keys (agent_id, public_key, key_type, status, valid_from, valid_until, \
+                                 revocation_reason) \
+         VALUES ($1, $2, {row})"
+    ))
+    .bind(agent)
+    .bind(key.public_key().to_vec())
+    .execute(pool)
+    .await
+    .expect("key row");
+}
+
+/// Which keys of the signer prove a row, on either shape: those the claim and
+/// edge verifiers admit for the row's date.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_is_proven_only_by_a_key_admitted_for_its_date(pool: PgPool) {
+    let dir = scratch();
+    let (cli, _, _) = signer(&pool, &dir, 83).await;
+    let old = AgentSigner::from_bytes(&[84; 32]).unwrap();
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-keys").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: keys").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    old_row(&pool, claim, (cli, &old), CLOSED, "Page 1", PASSAGE).await;
+    old_row(&pool, claim, (cli, &old), CLOSED, "level_1", &body).await;
+    guard(&pool, "ENABLE").await;
+    let named = cli.to_string();
+    let (open, shut) = ("now() - interval '9 days'", "now() - interval '5 days'");
+    let (held, none) = (
+        "is revoked, pending, or outside its window at the row's date: 2 (e.g. ",
+        "signed under no key of that agent: 2 (e.g. ",
+    );
+    for (row, label) in [
+        (format!("'signing', 'active', {open}, NULL, NULL"), None),
+        (
+            format!("'signing', 'rotated', {open}, now() + interval '1 day', NULL"),
+            None,
+        ),
+        (
+            format!("'identity-legacy', 'active', {open}, NULL, NULL"),
+            None,
+        ),
+        (
+            format!("'signing', 'rotated', {open}, {shut}, NULL"),
+            Some(held),
+        ),
+        (
+            format!("'signing', 'expired', {open}, {shut}, NULL"),
+            Some(held),
+        ),
+        (
+            "'signing', 'active', now() + interval '1 year', NULL, NULL".to_string(),
+            Some(held),
+        ),
+        (
+            format!("'signing', 'revoked', {open}, NULL, 'compromised'"),
+            Some(held),
+        ),
+        (
+            format!("'identity-legacy', 'revoked', {open}, NULL, 'compromised'"),
+            Some(held),
+        ),
+        (
+            format!("'signing', 'pending', {open}, NULL, NULL"),
+            Some(held),
+        ),
+        (
+            format!("'encryption', 'active', {open}, NULL, NULL"),
+            Some(none),
+        ),
+    ] {
+        only_key(&pool, cli, &old, &row).await;
+        let dry = run_op(&pool, &["strip-evidence-passages", "--bare-signer", &named]).await;
+        let strip = format!("to_strip: {}\n", if label.is_none() { 2 } else { 0 });
+        assert!(dry.stdout.contains(&strip), "{row}: {}", dry.show());
+        if let Some(label) = label {
+            assert!(dry.stdout.contains(label), "{row}: {}", dry.show());
+        }
     }
 }
 
@@ -1422,7 +1512,7 @@ async fn a_bare_body_the_named_signer_did_not_sign_is_held(pool: PgPool) {
     let dry = run_op(&pool, &["strip-evidence-passages", "--bare-signer", &cli]).await;
     for text in [
         "to_strip: 1\n".to_string(),
-        format!("did not provably sign: 1 (e.g. {forged})\n"),
+        format!("signed under no key of that agent: 1 (e.g. {forged})\n"),
         format!("{cli} [named]: 2 "),
     ] {
         assert!(dry.stdout.contains(&text), "{text:?}: {}", dry.show());
@@ -1432,27 +1522,20 @@ async fn a_bare_body_the_named_signer_did_not_sign_is_held(pool: PgPool) {
 }
 
 /// Anyone can compute a seed-derived key's private half, so a signature under
-/// one proves no signer, on the agent or on its identity-legacy key row. A
-/// signing key the same agent enrolled does.
+/// one proves no signer: on the agent, or on a row of `agent_keys` of any type.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_bare_body_signed_under_a_seed_derived_key_is_held(pool: PgPool) {
+async fn a_body_signed_under_a_seed_derived_key_is_held(pool: PgPool) {
     let dir = scratch();
     let (cli, cli_key, _) = signer(&pool, &dir, 70).await;
+    let (other, _, _) = signer(&pool, &dir, 72).await;
     let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-seed-derived").await;
     let claim = fixture::seed_public_claim(&pool, agent, "strip: seed-derived").await;
     paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
     guard(&pool, "DISABLE").await;
     let id = old_row(&pool, claim, (cli, &cli_key), CLOSED, "Page 1", PASSAGE).await;
     guard(&pool, "ENABLE").await;
-    sqlx::query("DELETE FROM agent_keys WHERE agent_id = $1")
-        .bind(cli)
-        .execute(&pool)
-        .await
-        .expect("no enrolled key");
     let named = cli.to_string();
     let args = ["strip-evidence-passages", "--bare-signer", &named];
-    let held = format!("did not provably sign: 1 (e.g. {id})\n");
-
     let dry = run_op(&pool, &args).await;
     assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
 
@@ -1463,27 +1546,28 @@ async fn a_bare_body_signed_under_a_seed_derived_key_is_held(pool: PgPool) {
         .expect("seed-derived");
     let dry = run_op(&pool, &args).await;
     assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
-    assert!(dry.stdout.contains(&held), "{}", dry.show());
 
-    for (key_type, to_strip) in [("identity-legacy", 0), ("signing", 1)] {
-        sqlx::query("DELETE FROM agent_keys WHERE agent_id = $1")
-            .bind(cli)
-            .execute(&pool)
-            .await
-            .expect("clear");
-        sqlx::query(
-            "INSERT INTO agent_keys (agent_id, public_key, key_type, status) \
-             VALUES ($1, $2, $3, 'active')",
-        )
-        .bind(cli)
-        .bind(cli_key.public_key().to_vec())
-        .bind(key_type)
-        .execute(&pool)
-        .await
-        .expect("key row");
+    let held = |id| format!("signed under a key anyone can compute: 1 (e.g. {id})\n");
+    for key_type in ["identity-legacy", "signing"] {
+        let row = format!("'{key_type}', 'active', now() - interval '1 day', NULL, NULL");
+        only_key(&pool, cli, &cli_key, &row).await;
         let dry = run_op(&pool, &args).await;
-        let text = format!("to_strip: {to_strip}\n");
-        assert!(dry.stdout.contains(&text), "{key_type}: {}", dry.show());
+        for line in ["to_strip: 0\n", &held(id)] {
+            assert!(dry.stdout.contains(line), "{key_type}: {}", dry.show());
+        }
+    }
+
+    // Nor when another agent enrolled it.
+    guard(&pool, "DISABLE").await;
+    let id = old_row(&pool, claim, (other, &cli_key), CLOSED, "Page 2", PASSAGE).await;
+    guard(&pool, "ENABLE").await;
+    let row = "'signing', 'active', now() - interval '1 day', NULL, NULL";
+    only_key(&pool, other, &cli_key, row).await;
+    let named = other.to_string();
+    let args = ["strip-evidence-passages", "--bare-signer", &named];
+    let dry = run_op(&pool, &args).await;
+    for line in ["to_strip: 0\n", &held(id)] {
+        assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
     }
 }
 
@@ -1565,14 +1649,22 @@ async fn an_apply_on_a_twin_of_the_row_the_dry_run_showed_is_refused(pool: PgPoo
     assert_eq!(whole(&pool, twins[1].1).await, before);
 }
 
-async fn rewrite(db: impl sqlx::PgExecutor<'_>, id: Uuid, body: &str) {
-    sqlx::query("UPDATE evidence SET raw_content = $2, content_hash = $3 WHERE id = $1")
-        .bind(id)
-        .bind(body)
-        .bind(blake3::hash(body.as_bytes()).as_bytes().to_vec())
-        .execute(db)
-        .await
-        .expect("rewrite the body");
+/// Another body on a row, signed by the same agent.
+async fn rewrite(db: impl sqlx::PgExecutor<'_>, id: Uuid, by: &AgentSigner, body: &str) {
+    let hash = blake3::hash(body.as_bytes());
+    sqlx::query(
+        "UPDATE evidence SET raw_content = $2, content_hash = $3, signature = $4 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(body)
+    .bind(hash.as_bytes().to_vec())
+    .bind(
+        by.sign_entity(SignedEntity::Evidence, hash.as_bytes())
+            .to_vec(),
+    )
+    .execute(db)
+    .await
+    .expect("rewrite the body");
 }
 
 /// A confirmed row whose text is another by the time its batch has it, before
@@ -1589,12 +1681,14 @@ async fn a_text_the_dry_run_did_not_show_is_kept(pool: PgPool) {
     let args = confirm(&pool, &args).await;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let other = |doi| marker("T", doi).replace("prose", "PROSE");
+    // The signer of the two rows.
+    let by = AgentSigner::from_bytes(&[74; 32]).unwrap();
     // Rewriting a passage is what the live guard refuses, so it is off.
     guard(&pool, "DISABLE").await;
     let mut holder = pool.begin().await.unwrap();
-    rewrite(&mut *holder, first, &other(CLOSED)).await;
+    rewrite(&mut *holder, first, &by, &other(CLOSED)).await;
     let done = run_op_blocked_by(&pool, &args, holder, async {
-        rewrite(&pool, second, &other(OPEN)).await;
+        rewrite(&pool, second, &by, &other(OPEN)).await;
     })
     .await;
     assert_eq!(done.code, 0, "{}", done.show());

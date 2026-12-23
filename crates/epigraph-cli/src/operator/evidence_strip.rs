@@ -13,10 +13,15 @@
 //! * BARE (the `ingest_literature` CLI): the passage alone, target `Page <n>`
 //!   or `Full document`. Nothing in such a body says who wrote it: any client
 //!   may have stored its own note under that target. So a bare row is stripped
-//!   only when its signer is one `--bare-signer` names AND its old signature
-//!   verifies under a key of that agent: a `signer_id` alone is a claim, not
-//!   a proof. The census lists bare rows by signer with sample ids to choose
-//!   from.
+//!   only when its signer is one `--bare-signer` names. The census lists bare
+//!   rows by signer with sample ids to choose from.
+//!
+//! Any client could have written either shape, and a `signer_id` alone is a
+//! claim, not a proof. So a row of either is HELD unless its old signature
+//! verifies under a key of its signer that the claim and edge verifiers admit
+//! for the row's date ([`admitted_signature_keys`]): not a revoked or pending
+//! key, nor one outside its window. A key that is any agent's `seed-derived`
+//! or placeholder key proves nothing, whatever row carries it.
 //!
 //! Both only when no paper row under the row's DOI (every stored spelling,
 //! every scope) has a licence that permits retention
@@ -83,10 +88,7 @@
 //! replaced signer and signature, and the census counts rows by signer.
 //!
 //! The new signature vouches for the body this verb wrote, not for the old
-//! one. So the census also counts, over the strippable rows and over the bare
-//! ones by signer, those whose old signature is missing or verifies under no
-//! key its signer ever had: their `signer_id` was never proof of the writer,
-//! and after the strip nothing but the manifest says so.
+//! one; that the old one was proven is why the row could be stripped.
 //!
 //! # Run shape
 //!
@@ -132,10 +134,11 @@
 
 use super::licence_text::{self, Reading};
 use anyhow::{anyhow, bail, Context};
+use chrono::{DateTime, Utc};
 use epigraph_crypto::{
     AgentSigner, ContentHasher, SignatureScheme, SignatureVerifier, SignedEntity,
 };
-use epigraph_db::repos::agent_key::KeyAdmissionEnd;
+use epigraph_db::repos::agent_key::{admitted_signature_keys, KeyAdmissionEnd, KeyLifecycle};
 use epigraph_db::repos::paper::{
     canonical_document_key, document_identity_key, is_bare_doi, is_placeholder_document_key,
 };
@@ -479,6 +482,7 @@ struct EvidenceRow {
     content_hash: Vec<u8>,
     signature: Option<Vec<u8>>,
     signer_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
     visibility: String,
     owner_group_id: Uuid,
     doi: Option<String>,
@@ -496,7 +500,7 @@ impl EvidenceRow {
 
 const COLUMNS: &str = "\
     ev.id, ev.claim_id, ev.evidence_type::text AS evidence_type, ev.raw_content, \
-    ev.content_hash, ev.signature, ev.signer_id, ev.visibility::text AS visibility, \
+    ev.content_hash, ev.signature, ev.signer_id, ev.created_at, ev.visibility::text AS visibility, \
     ev.owner_group_id, ev.properties->>'doi' AS doi, \
     ev.properties->>'extraction_target' AS target, \
     (ev.embedding IS NOT NULL OR ev.embedding_3072 IS NOT NULL) AS has_vector, \
@@ -544,8 +548,8 @@ struct Strip {
     answered_by: Vec<Uuid>,
     /// The licence texts recorded on the papers read for it.
     licences: BTreeSet<(Reading, String)>,
-    /// Why the old signature does not prove the old signer, if it does not.
-    unproven: Option<&'static str>,
+    /// Whether the old signature proves the old signer.
+    proof: Proof,
 }
 
 /// What says that no licence permits a row's passage.
@@ -651,8 +655,6 @@ const LEAVE_ASSERTER: &str =
     "licensed: its DOI names no paper, and a paper asserting its claim permits retention";
 const HELD_UNNAMED: &str =
     "a bare Page/Full document body whose signer --bare-signer does not name";
-const HELD_UNPROVEN: &str =
-    "a bare Page/Full document body the signer --bare-signer names did not provably sign";
 const HELD_UNSETTLED: &str =
     "placeholder DOI: the papers asserting its claim do not settle its licence";
 
@@ -877,7 +879,7 @@ fn judge_row(
             .chain(twins.iter().copied())
             .filter_map(|p| Some((p.reading, p.licence.clone()?)))
             .collect(),
-        unproven: unproven(&r, keys),
+        proof: Proof::of(&r, keys),
         old_content_hash: r.content_hash,
         old_signature: r.signature,
         old_signer: r.signer_id,
@@ -907,8 +909,8 @@ fn judge_row(
         Verdict::Kept(strip.basis.label(), strip)
     } else if !named {
         Verdict::Kept(HELD_UNNAMED, strip)
-    } else if kind == "bare" && strip.unproven.is_some() {
-        Verdict::Kept(HELD_UNPROVEN, strip)
+    } else if let Some(label) = strip.proof.holds() {
+        Verdict::Kept(label, strip)
     } else {
         Verdict::Strip(strip)
     }
@@ -969,9 +971,6 @@ pub struct Census {
     pub held: BTreeMap<&'static str, Tally>,
     /// Every row of [`Self::held`].
     held_ids: BTreeSet<Uuid>,
-    /// Of [`Self::to_strip`], rows whose old signature is not a proof of
-    /// their signer, by why.
-    pub unproven: BTreeMap<&'static str, Tally>,
     /// Every unlicensed BARE row by signer.
     pub bare: BTreeMap<String, Bare>,
     /// Figure rows holding an image or caption (never touched).
@@ -1007,52 +1006,110 @@ pub struct Bare {
     pub unproven: u64,
 }
 
-/// The public keys of each agent.
-type SignerKeys = HashMap<Uuid, Vec<[u8; 32]>>;
+/// The keys of one agent, as [`admitted_signature_keys`] reads them.
+#[derive(Debug, Default)]
+struct AgentKeys {
+    /// `agents.public_key`, when it is a signature verifier.
+    bare: Option<Vec<u8>>,
+    /// (key, type, status, valid from, valid until) of each `agent_keys` row.
+    rows: Vec<KeyRow>,
+}
 
-/// Every key each of `agents` signs or signed with, in any state.
-///
-/// Never a key that proves no signer: anyone can compute a `seed-derived`
-/// key's private half, and a `derived` placeholder has none. An
-/// `identity-legacy` row of a `seed-derived` agent holds that same key. The
-/// rule is `EdgeSignatureRepository::verify_conn`'s and
-/// `AgentKeyRepository::attested_keys_for_claim`'s.
+type KeyRow = (
+    Vec<u8>,
+    String,
+    String,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+);
+
+/// The keys that may prove a signer.
+#[derive(Debug, Default)]
+struct SignerKeys {
+    of: HashMap<Uuid, AgentKeys>,
+    /// Those of them that are some agent's `seed-derived` or placeholder key,
+    /// whatever row carries them: anyone can compute the private half of the
+    /// first, and the second has none.
+    no_proof: HashSet<Vec<u8>>,
+}
+
 async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::Result<SignerKeys> {
-    let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
-        "SELECT a.id, a.public_key FROM public.agents a \
-          WHERE a.id = ANY($1) AND a.key_kind = 'ed25519' \
-         UNION SELECT k.agent_id, k.public_key FROM public.agent_keys k \
-           JOIN public.agents a ON a.id = k.agent_id \
-          WHERE k.agent_id = ANY($1) \
-            AND lower(btrim(k.key_type)) IN ('signing', 'identity-legacy') \
-            AND NOT (lower(btrim(k.key_type)) = 'identity-legacy' \
-                     AND a.key_kind <> 'ed25519')",
+    let agents: Vec<Uuid> = agents.iter().copied().collect();
+    let mut out = SignerKeys::default();
+    let bare: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, public_key FROM public.agents WHERE id = ANY($1) AND key_kind = 'ed25519'",
     )
-    .bind(agents.iter().copied().collect::<Vec<_>>())
+    .bind(&agents)
     .fetch_all(&mut *conn)
     .await?;
-    let mut out = SignerKeys::new();
-    for (agent, key) in rows {
-        if let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) {
-            out.entry(agent).or_default().push(key);
+    for (agent, key) in bare {
+        out.of.entry(agent).or_default().bare = Some(key);
+    }
+    type Row = (
+        Uuid,
+        Vec<u8>,
+        String,
+        String,
+        DateTime<Utc>,
+        Option<DateTime<Utc>>,
+        bool,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT k.agent_id, k.public_key, lower(btrim(k.key_type)), lower(btrim(k.status)), \
+                k.valid_from, k.valid_until, \
+                EXISTS (SELECT 1 FROM public.agents a \
+                         WHERE a.public_key = k.public_key AND a.key_kind <> 'ed25519') \
+           FROM public.agent_keys k \
+          WHERE k.agent_id = ANY($1) \
+            AND lower(btrim(k.key_type)) IN ('signing', 'identity-legacy') \
+          ORDER BY k.created_at, k.id",
+    )
+    .bind(&agents)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (agent, key, key_type, status, from, until, no_proof) in rows {
+        if no_proof {
+            out.no_proof.insert(key.clone());
         }
+        let keys = out.of.entry(agent).or_default();
+        keys.rows.push((key, key_type, status, from, until));
     }
     Ok(out)
 }
 
-/// Why `r`'s signature does not prove its signer, if it does not.
-fn unproven(r: &EvidenceRow, keys: &SignerKeys) -> Option<&'static str> {
-    let (Some(signer), Some(signature)) = (r.signer_id, &r.signature) else {
-        return Some("unsigned");
-    };
-    let proven = <[u8; 32]>::try_from(r.content_hash.as_slice())
-        .ok()
-        .zip(<[u8; 64]>::try_from(signature.as_slice()).ok())
-        .is_some_and(|(hash, signature)| {
-            keys.get(&signer).into_iter().flatten().any(|key| {
+/// Whether a row's signature proves the agent its `signer_id` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    Proven,
+    Unsigned,
+    /// Under no key of that agent.
+    NoKey,
+    /// Under a key anyone can compute.
+    Computable,
+    /// Under a key of that agent the signature verifiers do not admit for the
+    /// row's date.
+    NotAdmitted,
+}
+
+impl Proof {
+    /// By the rule of the claim and edge verifiers
+    /// ([`admitted_signature_keys`]) at the row's `created_at`: a revoked or
+    /// pending key admits nothing, a rotated one only inside its window.
+    fn of(r: &EvidenceRow, keys: &SignerKeys) -> Self {
+        let (Some(signer), Some(signature)) = (r.signer_id, &r.signature) else {
+            return Self::Unsigned;
+        };
+        let (Ok(hash), Ok(signature)) = (
+            <[u8; 32]>::try_from(r.content_hash.as_slice()),
+            <[u8; 64]>::try_from(signature.as_slice()),
+        ) else {
+            return Self::NoKey;
+        };
+        let signed_by = |key: &[u8]| {
+            <[u8; 32]>::try_from(key).is_ok_and(|key| {
                 matches!(
                     SignatureVerifier::verify_entity(
-                        key,
+                        &key,
                         SignedEntity::Evidence,
                         &hash,
                         &signature
@@ -1060,8 +1117,57 @@ fn unproven(r: &EvidenceRow, keys: &SignerKeys) -> Option<&'static str> {
                     Ok(Some(_))
                 )
             })
-        });
-    (!proven).then_some("signed, but under no key of its signer")
+        };
+        let Some(own) = keys.of.get(&signer) else {
+            return Self::NoKey;
+        };
+        let Some(key) = own
+            .bare
+            .iter()
+            .chain(own.rows.iter().map(|row| &row.0))
+            .find(|key| signed_by(key))
+        else {
+            return Self::NoKey;
+        };
+        if keys.no_proof.contains(key) {
+            return Self::Computable;
+        }
+        let rows: Vec<KeyLifecycle<'_>> = own
+            .rows
+            .iter()
+            .map(|(key, key_type, status, from, until)| KeyLifecycle {
+                public_key: key,
+                key_type,
+                status,
+                valid_from: *from,
+                valid_until: *until,
+            })
+            .collect();
+        if admitted_signature_keys(&rows, own.bare.as_deref(), r.created_at)
+            .iter()
+            .any(|admitted| admitted.key == key.as_slice())
+        {
+            Self::Proven
+        } else {
+            Self::NotAdmitted
+        }
+    }
+
+    /// The label a row without a proof is held under.
+    const fn holds(self) -> Option<&'static str> {
+        match self {
+            Self::Proven => None,
+            Self::Unsigned => Some("not provably its signer's: unsigned"),
+            Self::NoKey => Some("not provably its signer's: signed under no key of that agent"),
+            Self::Computable => {
+                Some("not provably its signer's: signed under a key anyone can compute")
+            }
+            Self::NotAdmitted => Some(
+                "not provably its signer's: signed under a key of that agent that is revoked, \
+                 pending, or outside its window at the row's date",
+            ),
+        }
+    }
 }
 
 impl Census {
@@ -1108,7 +1214,7 @@ impl Census {
         let entry = self.bare.entry(s.signer()).or_default();
         entry.named = named;
         entry.rows.add(s.id);
-        entry.unproven += u64::from(s.unproven.is_some());
+        entry.unproven += u64::from(s.proof != Proof::Proven);
     }
 }
 
@@ -1168,9 +1274,6 @@ pub async fn census(
                     if s.kind == "bare" {
                         c.add_bare(true, &s);
                     }
-                    if let Some(why) = s.unproven {
-                        c.unproven.entry(why).or_default().add(s.id);
-                    }
                     c.to_strip += 1;
                     c.confirmed.insert(s.id, s.hashes());
                     *c.by_kind.entry(s.kind).or_default() += 1;
@@ -1209,10 +1312,6 @@ pub fn describe(c: &Census) -> Vec<String> {
             b.rows.show(),
             b.unproven
         ));
-    }
-    out.push("  whose old signature does not prove the signer replaced:".to_string());
-    for (why, t) in &c.unproven {
-        out.push(format!("    {why}: {}", t.show()));
     }
     out.push(format!("  stored vectors cleared: {}", c.vectors));
     out.push(format!(
@@ -1442,7 +1541,7 @@ async fn apply(
         &json!({
             "manifest": OPERATION,
             "version": VERSION,
-            "created_at": chrono::Utc::now().to_rfc3339(),
+            "created_at": Utc::now().to_rfc3339(),
             "session_user": session_user,
             "reason": o.reason,
             "census_to_strip": c.to_strip,
@@ -1959,7 +2058,14 @@ mod tests {
     fn a_placeholder_rows_new_body_names_only_what_its_readers_may_read() {
         let (signer, group) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let key = AgentSigner::from_bytes(&[9; 32]).unwrap();
-        let keys = SignerKeys::from([(signer, vec![key.public_key()])]);
+        let own = AgentKeys {
+            bare: Some(key.public_key().to_vec()),
+            rows: Vec::new(),
+        };
+        let keys = SignerKeys {
+            of: HashMap::from([(signer, own)]),
+            no_proof: HashSet::new(),
+        };
         let hash = ContentHasher::hash(b"a passage");
         let paper = |title: &str, licence: Option<&str>, visibility: &str, owner| {
             let (title, licence) = (Some(title.to_string()), licence.map(str::to_string));
@@ -1986,6 +2092,7 @@ mod tests {
                 content_hash: hash.to_vec(),
                 signature: Some(key.sign_entity(SignedEntity::Evidence, &hash).to_vec()),
                 signer_id: Some(signer),
+                created_at: Utc::now(),
                 visibility: "public".to_string(),
                 owner_group_id: world,
                 doi: Some("unknown".to_string()),

@@ -1575,7 +1575,9 @@ enum Command {
     /// a27d2afa). The dry run (default) is a read-only census. `--apply`
     /// needs --expect-count (its `to_strip`), --confirm-strip (its digest of
     /// the rows), --manifest-out (ids, hashes and the replaced signatures
-    /// only), --reason, --signing-key-file and --signer. A bare `Page <n>` body is taken only from a --bare-signer.
+    /// only), --reason, --signing-key-file and --signer.
+    /// A row is taken only when its old signature proves its signer, and a bare
+    /// `Page <n>` body only from a --bare-signer.
     /// Pause ingest and licence work first: a batch stops the run (exit 2)
     /// while another session has an open write on papers or edges.
     /// NOT REVERSIBLE: ingesting the source again does not restore a stripped
