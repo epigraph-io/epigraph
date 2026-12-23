@@ -739,7 +739,7 @@ async fn the_seal_deletes_its_evidences_per_space_vectors(pool: PgPool) {
                FROM evidence e WHERE e.claim_id = $1",
         )
         .bind(id)
-        .bind(format!("[{}]", vec!["0.5"; 1536].join(",")))
+        .bind(format!("[{}]", vec!["0.5"; 1024].join(",")))
         .execute(&pool)
         .await
         .expect("give the evidence a vector");

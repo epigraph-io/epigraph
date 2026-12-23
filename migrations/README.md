@@ -7400,8 +7400,8 @@ the commit that closes it. No block is open.
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
 - **449**: `evidence_embeddings` (backlog 770e32e0, a partial; related c5f3bf83). 420's per-space
-  store for EVIDENCE, and the first image space. Registers `jina-v4-1536` (`jina`,
-  `jina-embeddings-v4`, 1536) in `embedding_spaces`, which gains `holds` (`'claims'`, the default,
+  store for EVIDENCE, and the first image space. Registers `jina-v4-1024` (`jina`,
+  `jina-embeddings-v4`, 1024) in `embedding_spaces`, which gains `holds` (`'claims'`, the default,
   or `'evidence'`; immutable, so 420's `epigraph_embedding_space_immutable()` is re-stated) for
   jobs that walk the registry, and adds `evidence_embeddings(evidence_id,
   space_id, vector)` (untyped `vector`, PK `(evidence_id, space_id)`, evidence FK `ON DELETE

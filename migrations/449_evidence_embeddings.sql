@@ -18,11 +18,13 @@
 -- 1. THE SPACE
 -- ===================================================================
 --
--- `jina-v4-1536`: provider `jina`, model `jina-embeddings-v4`, 1536
+-- `jina-v4-1024`: provider `jina`, model `jina-embeddings-v4`, 1024
 -- dimensions. The model's native output is 2048 dimensions, above the 2000
 -- pgvector's HNSW can index as `vector`; the provider truncates on request,
--- and 1536 is the size this codebase already asks it for. A registry row is
--- immutable (420): another dimension is another space, never an edit.
+-- and 1024 is the largest of the model's trained truncation sizes that can be
+-- indexed (1536, the size this codebase asks for elsewhere, is not one of
+-- them). A registry row is immutable (420): another dimension is another
+-- space, never an edit.
 --
 -- WHAT A SPACE HOLDS is recorded here too: `embedding_spaces.holds`, 'claims'
 -- (vectors in `claim_embeddings`, or in the `claims` column the space names)
@@ -43,7 +45,7 @@
 -- index. A reader uses it only if it repeats the cast and the `space_id`
 -- literal exactly:
 --
---     ORDER BY vector::vector(1536) <=> $q::vector(1536)
+--     ORDER BY vector::vector(1024) <=> $q::vector(1024)
 --     WHERE space_id = '<the space id, as a literal>'
 --
 -- ===================================================================
@@ -191,7 +193,7 @@ BEGIN
 END $$;
 
 INSERT INTO public.embedding_spaces (id, name, provider, model, dimension, holds) VALUES
-    ('7275ad55-8832-471a-a56d-3ffe62e04846', 'jina-v4-1536', 'jina', 'jina-embeddings-v4', 1536,
+    ('7275ad55-8832-471a-a56d-3ffe62e04846', 'jina-v4-1024', 'jina', 'jina-embeddings-v4', 1024,
      'evidence');
 
 -- ===================================================================
@@ -227,8 +229,8 @@ CREATE INDEX evidence_embeddings_space_idx ON public.evidence_embeddings (space_
 
 -- The image space's ANN index (section 2): cast and predicate are the
 -- reader's contract.
-CREATE INDEX evidence_embeddings_jina_v4_1536_hnsw ON public.evidence_embeddings
-    USING hnsw ((vector::public.vector(1536)) public.vector_cosine_ops)
+CREATE INDEX evidence_embeddings_jina_v4_1024_hnsw ON public.evidence_embeddings
+    USING hnsw ((vector::public.vector(1024)) public.vector_cosine_ops)
     WHERE space_id = '7275ad55-8832-471a-a56d-3ffe62e04846'::uuid;
 
 COMMENT ON TABLE public.evidence_embeddings IS

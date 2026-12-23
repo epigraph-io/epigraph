@@ -2360,7 +2360,7 @@ async fn an_evidence_vector_follows_restrict_and_reverse(pool: PgPool) {
          VALUES ($1, '7275ad55-8832-471a-a56d-3ffe62e04846', $2::vector)",
     )
     .bind(fx.ev_a)
-    .bind(format!("[{}]", vec!["0.5"; 1536].join(",")))
+    .bind(format!("[{}]", vec!["0.5"; 1024].join(",")))
     .execute(&pool)
     .await
     .expect("seed the vector");

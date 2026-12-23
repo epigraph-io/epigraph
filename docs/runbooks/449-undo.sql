@@ -14,7 +14,7 @@
 --     (its triggers, policies and indexes go with it), then 449's four
 --     functions;
 --   * deletes every space that holds evidence from `embedding_spaces`
---     (`jina-v4-1536`, and any registered since), then the `holds` column, and
+--     (`jina-v4-1024`, and any registered since), then the `holds` column, and
 --     restores 420's trigger function, which does not name it. REFUSED (23503,
 --     nothing changed) while `claim_embeddings` holds a vector in such a space.
 --

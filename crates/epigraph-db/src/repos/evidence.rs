@@ -27,10 +27,10 @@ pub struct EmbeddingSpace {
 }
 
 impl EmbeddingSpace {
-    /// `jina-v4-1536`, the first image space (migration 449).
-    pub const JINA_V4_1536: Self = Self {
+    /// `jina-v4-1024`, the first image space (migration 449).
+    pub const JINA_V4_1024: Self = Self {
         id: uuid::uuid!("7275ad55-8832-471a-a56d-3ffe62e04846"),
-        dimension: 1536,
+        dimension: 1024,
     };
 }
 

@@ -120,7 +120,7 @@ a 3072 space would index as `halfvec(3072)` instead (up to 4,000). The same shap
 first.
 
 **Evidence (migration 449).** `evidence_embeddings` exists, with the first image space,
-`jina-v4-1536`. It differs from the claim table in two ways. Its rows carry the EVIDENCE row's
+`jina-v4-1024`. It differs from the claim table in two ways. Its rows carry the EVIDENCE row's
 tenancy, not the claim's, because the two can differ (pinned evidence, writer-owned evidence), and
 "sealed" means the evidence row's own `evidence_encryption` row. And it has no retirement check:
 evidence has no retired state of its own, so readers exclude a retired claim's evidence through

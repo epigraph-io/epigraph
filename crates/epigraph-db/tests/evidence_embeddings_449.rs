@@ -4,7 +4,7 @@
 //!
 //! What is pinned:
 //!
-//! * the image space is registered, and `EmbeddingSpace::JINA_V4_1536` is it;
+//! * the image space is registered, and `EmbeddingSpace::JINA_V4_1024` is it;
 //! * the row guard: dimension, retired space, sealed evidence, a fixed key;
 //! * a seal that leaves rows behind is refused at COMMIT, and a seal, or a
 //!   space's retirement, waits for an in-flight vector writer;
@@ -31,7 +31,7 @@ use sqlx::{Connection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
 
-const SPACE: EmbeddingSpace = EmbeddingSpace::JINA_V4_1536;
+const SPACE: EmbeddingSpace = EmbeddingSpace::JINA_V4_1024;
 /// 420's `openai-3-small-1536`, which holds claims.
 const CLAIM_SPACE: Uuid = uuid::uuid!("0d01ec9b-2228-46e1-a944-7325d8df81e0");
 
@@ -57,7 +57,7 @@ fn vector(dim: usize, x: f32) -> String {
 /// A unit vector at `deg` degrees in the dim-0/dim-1 plane.
 fn vec_angle(deg: f64) -> String {
     let (s, c) = deg.to_radians().sin_cos();
-    let mut v: Vec<String> = vec!["0.0".to_string(); 1536];
+    let mut v: Vec<String> = vec!["0.0".to_string(); SPACE.dimension as usize];
     v[0] = format!("{c:.6}");
     v[1] = format!("{s:.6}");
     format!("[{}]", v.join(","))
@@ -168,7 +168,7 @@ async fn the_image_space_is_registered_and_the_constant_names_it(pool: PgPool) {
     assert_eq!(
         row,
         (
-            "jina-v4-1536".into(),
+            "jina-v4-1024".into(),
             "jina".into(),
             "jina-embeddings-v4".into(),
             i32::try_from(SPACE.dimension).expect("dimension"),
@@ -921,7 +921,7 @@ async fn the_search_reads_one_space_and_ranks_claims(pool: PgPool) {
     let caption = evidence(&pool, claims[3], "figure").await;
     sqlx::query("UPDATE evidence SET embedding = $2::vector WHERE id = $1")
         .bind(caption)
-        .bind(vec_angle(0.0))
+        .bind(vector(1536, 0.5))
         .execute(&pool)
         .await
         .expect("a caption vector");
@@ -1062,7 +1062,7 @@ async fn the_search_uses_the_spaces_index_past_the_ef_search_window(pool: PgPool
     }
     let mut outer = conn.begin().await.expect("BEGIN");
     let scans = "SELECT COALESCE(pg_stat_get_xact_numscans( \
-                 'evidence_embeddings_jina_v4_1536_hnsw'::regclass), 0)::bigint";
+                 'evidence_embeddings_jina_v4_1024_hnsw'::regclass), 0)::bigint";
     let before: i64 = sqlx::query_scalar(scans)
         .fetch_one(&mut *outer)
         .await
@@ -1206,7 +1206,7 @@ async fn the_undo_runbook_takes_449_back_out(pool: PgPool) {
                      + (SELECT count(*) FROM pg_trigger \
                          WHERE tgname IN ('evidence_encryption_seal_needs_no_embeddings', \
                                           'evidence_evidence_embeddings_inherit_tenancy')) \
-                     + (SELECT count(*) FROM embedding_spaces WHERE name = 'jina-v4-1536') \
+                     + (SELECT count(*) FROM embedding_spaces WHERE name = 'jina-v4-1024') \
                      + (SELECT count(*) FROM pg_attribute \
                          WHERE attrelid = 'embedding_spaces'::regclass AND attname = 'holds') \
                      + (SELECT count(*) FROM pg_proc \
