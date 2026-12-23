@@ -197,9 +197,9 @@ privatize a public paper at all (246's visibility guard).
 
 * Author nodes on widening: done by migration 476, section 8. The narrowing rule for a public
   author node is a separate part of the same backlog item (section 8's table).
-* Other writers of name-derived author nodes still write public rows: the workflow ingest
-  executor (`epigraph-ingest-executor`, which can run under a declared tenancy) and
-  `POST /api/v1/claims/:id/provenance`.
+* Other writers of author nodes: done. A group's workflow ingest credits the group's own nodes,
+  and `POST /api/v1/claims/:id/provenance` gives a group claim's organization the group's own
+  node (section 8's table).
 * The operator CLI's meet replicas were not re-checked against a scoped author node:
   `operator regroup` reads tier-A endpoint rows by type and any other endpoint through
   `epigraph_node_tenancy` (which has the arm); `tenancy_backfill`'s edge checks
