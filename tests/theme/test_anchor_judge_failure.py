@@ -53,13 +53,31 @@ class Api:
 
 
 class Conn:
+    """Answers the maintenance-session probe as the maintenance login does;
+    every other statement is accepted and ignored."""
+
     autocommit = False
+    answer = None
 
     def cursor(self, *args, **kwargs):
         return self
 
-    def execute(self, *args):
-        pass
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, *args):
+        if "relrowsecurity" in sql:
+            self.answer = (True, False, True)
+        elif "epigraph_bypass()" in sql:
+            self.answer = (True,)
+        else:
+            self.answer = None
+
+    def fetchone(self):
+        return self.answer
 
     def commit(self):
         pass
