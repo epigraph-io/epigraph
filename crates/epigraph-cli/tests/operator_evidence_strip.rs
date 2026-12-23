@@ -1818,6 +1818,34 @@ async fn a_key_is_judged_at_the_date_of_the_row(pool: PgPool) {
     }
 }
 
+/// The last look before the commit is for what a row rests on, not only for its
+/// verdict: a paper row that arrives and permits nothing still leaves the row to
+/// strip, on another basis than the one confirmed, and the run stops.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_basis_that_arrives_before_the_commit_stops_the_run(pool: PgPool) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(&pool, &dir, 100).await;
+    let (cli, cli_key, _) = signer(&pool, &dir, 101).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-late-basis").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: late basis").await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("W", GONE);
+    let id = old_row(&pool, claim, (cli, &cli_key), GONE, "level_3", &body).await;
+    guard(&pool, "ENABLE").await;
+    let server = server.to_string();
+    let manifest = dir.join("basis.jsonl");
+    let mut args = vec!["strip-evidence-passages", "--apply", "--expect-count", "1"];
+    args.extend(["--manifest-out", s(&manifest), "--reason", "test"]);
+    args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+    let late = paper(&pool, GONE, "Late", Some("CC-BY-NC-4.0"), None);
+    let run = stopped_before_the_commit(&pool, &args, &[id], late).await;
+    let changed = "what 1 row(s) of this batch rest on changed while it ran";
+    assert!(run.stdout.contains(changed), "{}", run.show());
+    // It is still a row to strip, on what a new dry run shows.
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+}
+
 /// The confirmation is of the rows the dry run showed, not of how many: one
 /// licensed and another no longer licensed since leaves the count as it was.
 #[sqlx::test(migrations = "../../migrations")]
