@@ -41,7 +41,29 @@ impl Run {
     }
 }
 
+/// Run the binary. A strip that names no `--marker-signer` names every agent
+/// here: what most tests are about is not who is named. [`run_as_given`] adds
+/// nothing.
 async fn run_op(pool: &PgPool, args: &[&str]) -> Run {
+    let args = naming_every_agent(pool, args).await;
+    run_as_given(pool, &args.iter().map(String::as_str).collect::<Vec<_>>()).await
+}
+
+async fn naming_every_agent(pool: &PgPool, args: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    if args[0] == "strip-evidence-passages" && !args.iter().any(|a| a == "--marker-signer") {
+        let agents: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM agents ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .expect("agents");
+        for agent in agents {
+            args.extend(["--marker-signer".to_string(), agent.to_string()]);
+        }
+    }
+    args
+}
+
+async fn run_as_given(pool: &PgPool, args: &[&str]) -> Run {
     let url = fixture::database_url_for(pool).await;
     let out = Command::new(BIN)
         .args(args)
@@ -70,12 +92,18 @@ fn digest(dry: &Run) -> String {
 
 /// `args`, an applied run, with the digest of a dry run taken now.
 async fn confirm(pool: &PgPool, args: &[&str]) -> Vec<String> {
+    confirm_as_given(pool, naming_every_agent(pool, args).await).await
+}
+
+/// `args`, an applied run, with the digest of a dry run of the same scope.
+async fn confirm_as_given(pool: &PgPool, mut args: Vec<String>) -> Vec<String> {
     let mut dry = vec!["strip-evidence-passages"];
-    for pair in args.windows(2).filter(|w| w[0] == "--bare-signer") {
-        dry.extend(pair);
+    for pair in args.windows(2) {
+        if ["--bare-signer", "--marker-signer"].contains(&pair[0].as_str()) {
+            dry.extend(pair.iter().map(String::as_str));
+        }
     }
-    let digest = digest(&run_op(pool, &dry).await);
-    let mut args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    let digest = digest(&run_as_given(pool, &dry).await);
     args.extend(["--confirm-strip".to_string(), digest]);
     args
 }
@@ -1134,6 +1162,145 @@ async fn a_row_whose_old_signature_proves_nothing_is_held(pool: PgPool) {
         format!("1 (e.g. {forged_bare}); 1 not provably its own\n"),
     ] {
         assert!(dry.stdout.contains(&line), "{line:?}: {}", dry.show());
+    }
+}
+
+/// A marker row goes only when the operator names its signer: a proven row of
+/// any other is held and counted, a named signer's unproven one stays held, and
+/// an apply takes only the named set the dry run was given.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_marker_body_is_stripped_only_from_a_signer_the_operator_names(pool: PgPool) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(&pool, &dir, 106).await;
+    let (named, named_key, _) = signer(&pool, &dir, 107).await;
+    let (other, other_key, _) = signer(&pool, &dir, 108).await;
+    let (forged, _, _) = signer(&pool, &dir, 109).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-marker-signer").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: marker signer").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    // The unnamed signer's row is the first in id order.
+    for (n, by, key) in [
+        (1u128, other, &other_key),
+        (2, forged, &other_key),
+        (3, named, &named_key),
+        (4, named, &named_key),
+    ] {
+        let id = old_row(&pool, claim, (by, key), CLOSED, "level_1", &body).await;
+        sqlx::query("UPDATE evidence SET id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(Uuid::from_u128(n))
+            .execute(&pool)
+            .await
+            .expect("an id in order");
+    }
+    guard(&pool, "ENABLE").await;
+    let row = |n: u128| whole(&pool, Uuid::from_u128(n));
+    let before = [row(1).await, row(2).await, row(3).await, row(4).await];
+    let unnamed = |rows: &str| format!("whose signer --marker-signer does not name: {rows}");
+    let no_key = format!("no key of that agent: 1 (e.g. {})", Uuid::from_u128(2));
+
+    let (server, named) = (server.to_string(), named.to_string());
+    let (other, forged) = (other.to_string(), forged.to_string());
+    let strip = "strip-evidence-passages";
+    // Who is named, how many rows go, how many proven ones of others are held.
+    for (scope, takes, held) in [
+        (vec![], 0, Some("3 (e.g. ")),
+        (vec!["--bare-signer", named.as_str()], 0, Some("3 (e.g. ")),
+        (
+            vec!["--marker-signer", forged.as_str()],
+            0,
+            Some("3 (e.g. "),
+        ),
+        (vec!["--marker-signer", named.as_str()], 2, Some("1 (e.g. ")),
+        (
+            vec!["--marker-signer", &named, "--marker-signer", &other],
+            3,
+            None,
+        ),
+    ] {
+        let mut args = vec![strip];
+        args.extend(&scope);
+        let dry = run_as_given(&pool, &args).await;
+        for line in [&format!("to_strip: {takes}\n"), &no_key] {
+            assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+        }
+        match held {
+            Some(n) => assert!(dry.stdout.contains(&unnamed(n)), "{}", dry.show()),
+            None => assert!(!dry.stdout.contains(&unnamed("")), "{}", dry.show()),
+        }
+    }
+
+    let manifest = |n: u8| dir.join(format!("named-{n}.jsonl"));
+    let apply = |n: u8, count: &str, scope: &[&str]| -> Vec<String> {
+        let path = manifest(n);
+        let mut args = vec![strip, "--apply", "--expect-count", count];
+        args.extend(["--manifest-out", s(&path), "--reason", "test"]);
+        args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+        args.extend(["--batch-size", "1", "--max-batches", "1"]);
+        args.extend(scope);
+        args.iter().map(ToString::to_string).collect()
+    };
+    let run = |args: Vec<String>| {
+        let pool = &pool;
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_as_given(pool, &args).await
+        }
+    };
+    // None named.
+    let done = run(confirm_as_given(&pool, apply(0, "0", &[])).await).await;
+    assert!(done.stdout.contains("APPLIED: 0 row(s)"), "{}", done.show());
+    // The same rows to strip, for another set of names.
+    let named_only = ["--marker-signer", named.as_str()];
+    let with = |flag| ["--marker-signer", named.as_str(), flag, forged.as_str()];
+    let (as_marker, as_bare) = (with("--marker-signer"), with("--bare-signer"));
+    // As many names, one of them another agent's, who signed no row.
+    let mut as_other = as_marker;
+    as_other[3] = &server;
+    for (shown, taken) in [
+        (&named_only[..], &as_marker[..]),
+        (&as_marker[..], &named_only[..]),
+        (&as_bare[..], &as_marker[..]),
+        (&named_only[..], &as_bare[..]),
+        (&as_marker[..], &as_other[..]),
+    ] {
+        let mut confirmed = confirm_as_given(&pool, apply(1, "2", shown)).await;
+        let digest = confirmed.pop().expect("the digest");
+        let mut args = apply(1, "2", taken);
+        args.extend(["--confirm-strip".to_string(), digest]);
+        let refused = run(args).await;
+        assert_eq!(refused.code, 1, "{}", refused.show());
+        assert!(
+            refused.stderr.contains("--confirm-strip is not"),
+            "{}",
+            refused.show()
+        );
+        assert!(!manifest(1).exists());
+    }
+    assert_eq!(
+        [row(1).await, row(2).await, row(3).await, row(4).await],
+        before
+    );
+
+    // One small batch takes the named signer's first row, not the first row.
+    let done = run(confirm_as_given(&pool, apply(2, "2", &as_marker)).await).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert!(done.stdout.contains("APPLIED: 1 row(s)"), "{}", done.show());
+    let after = [row(1).await, row(2).await, row(3).await, row(4).await];
+    assert_eq!(
+        [&after[0], &after[1], &after[3]],
+        [&before[0], &before[1], &before[3]]
+    );
+    assert_ne!(after[2], before[2]);
+    // The verification counts what is left for the same names.
+    let path = manifest(2);
+    let verify = ["verify-evidence-strip", "--manifest", s(&path)];
+    let left = run_op(&pool, &verify).await;
+    assert_eq!(left.code, 3, "{}", left.show());
+    for line in ["to_strip: 1\n", &unnamed("1 (e.g. ")] {
+        assert!(left.stdout.contains(line), "{line:?}: {}", left.show());
     }
 }
 
