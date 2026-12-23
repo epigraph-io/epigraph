@@ -32,8 +32,22 @@ use std::time::Duration;
 use uuid::Uuid;
 
 const SPACE: EmbeddingSpace = EmbeddingSpace::JINA_V4_1536;
-/// 420's `openai-3-small-1536`: another space of the same dimension.
-const TEXT_SPACE: Uuid = uuid::uuid!("0d01ec9b-2228-46e1-a944-7325d8df81e0");
+/// 420's `openai-3-small-1536`, which holds claims.
+const CLAIM_SPACE: Uuid = uuid::uuid!("0d01ec9b-2228-46e1-a944-7325d8df81e0");
+
+/// Register a second evidence space of [`SPACE`]'s dimension.
+async fn twin_space(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash, holds) \
+         VALUES (gen_random_uuid(), 'local-twin', 'local', 'test-model', $1, 'sha256:01', \
+                 'evidence') \
+         RETURNING id",
+    )
+    .bind(i32::try_from(SPACE.dimension).expect("dimension"))
+    .fetch_one(pool)
+    .await
+    .expect("register a second evidence space")
+}
 
 /// A pgvector literal of `dim` components, each `x`.
 fn vector(dim: usize, x: f32) -> String {
@@ -143,8 +157,8 @@ async fn seal(
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_image_space_is_registered_and_the_constant_names_it(pool: PgPool) {
-    let row: (String, String, String, i32, Option<String>, bool) = sqlx::query_as(
-        "SELECT name, provider, model, dimension, weights_hash, retired_at IS NULL \
+    let row: (String, String, String, i32, Option<String>, bool, String) = sqlx::query_as(
+        "SELECT name, provider, model, dimension, weights_hash, retired_at IS NULL, holds \
            FROM embedding_spaces WHERE id = $1",
     )
     .bind(SPACE.id)
@@ -159,9 +173,49 @@ async fn the_image_space_is_registered_and_the_constant_names_it(pool: PgPool) {
             "jina-embeddings-v4".into(),
             i32::try_from(SPACE.dimension).expect("dimension"),
             None,
-            true
+            true,
+            "evidence".into()
         )
     );
+}
+
+/// `embedding_spaces.holds` says what a space's vectors are computed from. A
+/// registry walk depends on it, so it covers every row, takes two values, and
+/// cannot change; a vector goes only where the kind says it belongs.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_space_records_what_it_holds(pool: PgPool) {
+    let kinds: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, holds FROM embedding_spaces WHERE id <> $1 ORDER BY name")
+            .bind(SPACE.id)
+            .fetch_all(&pool)
+            .await
+            .expect("420's spaces");
+    assert_eq!(
+        kinds,
+        [
+            ("openai-3-large-3072".to_string(), "claims".to_string()),
+            ("openai-3-small-1536".to_string(), "claims".to_string()),
+        ]
+    );
+    let r = sqlx::query(
+        "INSERT INTO embedding_spaces (id, name, provider, model, dimension, holds) \
+         VALUES (gen_random_uuid(), 'odd', 'jina', 'test-model', 8, 'workflows')",
+    )
+    .execute(&pool)
+    .await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("23514"), "third kind: {r:?}");
+    let r = sqlx::query("UPDATE embedding_spaces SET holds = 'claims' WHERE id = $1")
+        .bind(SPACE.id)
+        .execute(&pool)
+        .await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("55000"), "changed: {r:?}");
+
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "evemb-holds").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "evemb holds").await;
+    let ev = evidence(&pool, claim, "figure").await;
+    let r = embed(&pool, ev, CLAIM_SPACE, &vector(1536, 0.5)).await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("23514"), "{r:?}");
+    assert!(format!("{r:?}").contains("holds claims"), "{r:?}");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -172,8 +226,9 @@ async fn a_vector_has_its_spaces_dimension_and_a_live_space(pool: PgPool) {
     let b = evidence(&pool, claim, "figure").await;
     // A space with no index, so only the guard can refuse a wrong dimension.
     let space: Uuid = sqlx::query_scalar(
-        "INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash) \
-         VALUES (gen_random_uuid(), 'local-8', 'local', 'test-model', 8, 'sha256:00') \
+        "INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash, holds) \
+         VALUES (gen_random_uuid(), 'local-8', 'local', 'test-model', 8, 'sha256:00', \
+                 'evidence') \
          RETURNING id",
     )
     .fetch_one(&pool)
@@ -211,7 +266,8 @@ async fn a_rows_key_is_fixed_and_must_exist(pool: PgPool) {
     embed(&pool, a, SPACE.id, &vec_angle(0.0))
         .await
         .expect("embed");
-    for (set, to) in [("evidence_id", b), ("space_id", TEXT_SPACE)] {
+    let twin = twin_space(&pool).await;
+    for (set, to) in [("evidence_id", b), ("space_id", twin)] {
         let r = sqlx::query(&format!(
             "UPDATE evidence_embeddings SET {set} = $2 WHERE evidence_id = $1"
         ))
@@ -869,9 +925,9 @@ async fn the_search_reads_one_space_and_ranks_claims(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("a caption vector");
-    embed(&pool, caption, TEXT_SPACE, &vec_angle(0.0))
+    embed(&pool, caption, twin_space(&pool).await, &vec_angle(0.0))
         .await
-        .expect("a text-space vector");
+        .expect("a vector in the other space");
     let note = evidence(&pool, claims[3], "observation").await;
     embed(&pool, note, SPACE.id, &vec_angle(0.0))
         .await
@@ -1150,12 +1206,17 @@ async fn the_undo_runbook_takes_449_back_out(pool: PgPool) {
                      + (SELECT count(*) FROM pg_trigger \
                          WHERE tgname IN ('evidence_encryption_seal_needs_no_embeddings', \
                                           'evidence_evidence_embeddings_inherit_tenancy')) \
-                     + (SELECT count(*) FROM embedding_spaces WHERE name = 'jina-v4-1536')";
+                     + (SELECT count(*) FROM embedding_spaces WHERE name = 'jina-v4-1536') \
+                     + (SELECT count(*) FROM pg_attribute \
+                         WHERE attrelid = 'embedding_spaces'::regclass AND attname = 'holds') \
+                     + (SELECT count(*) FROM pg_proc \
+                         WHERE proname = 'epigraph_embedding_space_immutable' \
+                           AND prosrc LIKE '%holds%')";
     let n: i64 = sqlx::query_scalar(left)
         .fetch_one(&pool)
         .await
         .expect("count what 449 added");
-    assert_eq!(n, 8, "CALIBRATION: the count sees 449's objects");
+    assert_eq!(n, 10, "CALIBRATION: the count sees 449's objects");
     for run in 1..=2 {
         sqlx::raw_sql(&undo)
             .execute(&pool)
@@ -1167,6 +1228,12 @@ async fn the_undo_runbook_takes_449_back_out(pool: PgPool) {
             .expect("count what is left");
         assert_eq!(n, 0, "run {run}: 449's objects remain");
     }
+    // 420's registry still guards its rows, without the column.
+    let r = sqlx::query("UPDATE embedding_spaces SET dimension = 7 WHERE id = $1")
+        .bind(CLAIM_SPACE)
+        .execute(&pool)
+        .await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("55000"), "{r:?}");
     // Evidence still re-owns and seals: no trigger points at a dropped body.
     sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
         .bind(claim)

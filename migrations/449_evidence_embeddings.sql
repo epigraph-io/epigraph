@@ -24,6 +24,16 @@
 -- and 1536 is the size this codebase already asks it for. A registry row is
 -- immutable (420): another dimension is another space, never an edit.
 --
+-- WHAT A SPACE HOLDS is recorded here too: `embedding_spaces.holds`, 'claims'
+-- (vectors in `claim_embeddings`, or in the `claims` column the space names)
+-- or 'evidence' (vectors in `evidence_embeddings`). A job that walks the
+-- registry needs it: without it, an audit counts every claim as missing from
+-- the image space. It is recorded and not to be inferred, because an empty
+-- space says nothing about its kind. 420's two rows, and any registration that
+-- names no kind, are 'claims'. It is immutable like the rest of the row, so
+-- 420's trigger function is re-stated with it, and the row guard below refuses
+-- a vector for a space that does not hold evidence.
+--
 -- ===================================================================
 -- 2. THE STORE
 -- ===================================================================
@@ -53,8 +63,8 @@
 --     `evidence_encryption` row. The evidence row's own ciphertext, as 212
 --     keys it, not its claim's: a seal leaves another group's evidence on the
 --     claim in plaintext, and that evidence keeps its vectors;
---   * a RETIRED space takes no new vector, and a vector has its space's
---     dimension: 23514;
+--   * a space that holds CLAIMS, or a RETIRED one, takes no vector here, and a
+--     vector has its space's dimension: 23514;
 --   * a row's KEY is fixed: an UPDATE that changes `evidence_id` or
 --     `space_id` is refused, 55000. The stamp in section 5 runs at INSERT, so
 --     a moved row would otherwise keep the first evidence row's tenancy.
@@ -136,19 +146,53 @@
 -- Undo: docs/runbooks/449-undo.sql. Run it before 420's undo, whose
 -- `embedding_spaces` this table references.
 --
--- Locks, held to COMMIT: SHARE ROW EXCLUSIVE on `evidence` and
--- `evidence_encryption` (CREATE TRIGGER, and the foreign key to `evidence`),
--- and on `groups` and `embedding_spaces` (the other two foreign keys). Reads
--- go on; writes to the four tables wait. The timeout makes a busy table fail
+-- Locks, held to COMMIT: SHARE ROW EXCLUSIVE on `evidence`,
+-- `evidence_encryption` and `groups` (CREATE TRIGGER, foreign keys): their
+-- reads go on and their writes wait. ACCESS EXCLUSIVE on `embedding_spaces`
+-- (the new column): its reads wait too, and with them every `claim_embeddings`
+-- write. The timeout makes a busy table fail
 -- this migration fast (re-run it) instead of queueing writes behind it. The
--- undo takes ACCESS EXCLUSIVE on the same four, which blocks reads as well.
+-- undo takes ACCESS EXCLUSIVE on all four, which blocks reads as well.
 SET LOCAL lock_timeout = '3s';
 
 -- ===================================================================
 -- 1. The first image space
 -- ===================================================================
-INSERT INTO public.embedding_spaces (id, name, provider, model, dimension) VALUES
-    ('7275ad55-8832-471a-a56d-3ffe62e04846', 'jina-v4-1536', 'jina', 'jina-embeddings-v4', 1536);
+ALTER TABLE public.embedding_spaces
+    ADD COLUMN holds text NOT NULL DEFAULT 'claims'
+        CONSTRAINT embedding_spaces_holds_check CHECK (holds IN ('claims', 'evidence'));
+
+COMMENT ON COLUMN public.embedding_spaces.holds IS
+    'What the space''s vectors are computed from: ''claims'' or ''evidence'' (migration 449). '
+    'Read this; do not infer it from where a space has rows.';
+
+-- 420's body, with `holds` added to the immutable columns.
+CREATE OR REPLACE FUNCTION public.epigraph_embedding_space_immutable()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF (NEW.id, NEW.name, NEW.provider, NEW.model, NEW.dimension, NEW.weights_hash,
+        NEW.created_at, NEW.holds)
+       IS DISTINCT FROM
+       (OLD.id, OLD.name, OLD.provider, OLD.model, OLD.dimension, OLD.weights_hash,
+        OLD.created_at, OLD.holds)
+    THEN
+        RAISE EXCEPTION 'epigraph embeddings: space % is immutable; register a new space '
+                        'for a new model, dimension or weights', OLD.name
+            USING ERRCODE = '55000';
+    END IF;
+    IF OLD.retired_at IS NOT NULL AND NEW.retired_at IS DISTINCT FROM OLD.retired_at THEN
+        RAISE EXCEPTION 'epigraph embeddings: space % is retired, and a retirement is final',
+                        OLD.name
+            USING ERRCODE = '55000';
+    END IF;
+    RETURN NEW;
+END $$;
+
+INSERT INTO public.embedding_spaces (id, name, provider, model, dimension, holds) VALUES
+    ('7275ad55-8832-471a-a56d-3ffe62e04846', 'jina-v4-1536', 'jina', 'jina-embeddings-v4', 1536,
+     'evidence');
 
 -- ===================================================================
 -- 2. evidence_embeddings
@@ -199,7 +243,7 @@ CREATE FUNCTION public.epigraph_evidence_embedding_guard()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_owner uuid; dim integer; retired timestamptz;
+DECLARE v_owner uuid; dim integer; retired timestamptz; kind text;
 BEGIN
     IF TG_OP = 'UPDATE'
        AND (NEW.evidence_id, NEW.space_id) IS DISTINCT FROM (OLD.evidence_id, OLD.space_id) THEN
@@ -238,10 +282,14 @@ BEGIN
         END IF;
     END IF;
 
-    SELECT s.dimension, s.retired_at INTO dim, retired
+    SELECT s.dimension, s.retired_at, s.holds INTO dim, retired, kind
       FROM public.embedding_spaces s WHERE s.id = NEW.space_id
        FOR SHARE;
     IF FOUND THEN
+        IF kind <> 'evidence' THEN
+            RAISE EXCEPTION 'epigraph embeddings: space % holds %, not evidence', NEW.space_id, kind
+                USING ERRCODE = '23514';
+        END IF;
         IF retired IS NOT NULL THEN
             RAISE EXCEPTION 'epigraph embeddings: space % is retired and takes no new vector',
                             NEW.space_id

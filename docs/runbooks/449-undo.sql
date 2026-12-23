@@ -13,8 +13,10 @@
 --     constraint trigger on `evidence_encryption`, then `evidence_embeddings`
 --     (its triggers, policies and indexes go with it), then 449's four
 --     functions;
---   * deletes the `jina-v4-1536` row of `embedding_spaces`. REFUSED (23503,
---     nothing changed) while `claim_embeddings` holds a vector in that space.
+--   * deletes every space that holds evidence from `embedding_spaces`
+--     (`jina-v4-1536`, and any registered since), then the `holds` column, and
+--     restores 420's trigger function, which does not name it. REFUSED (23503,
+--     nothing changed) while `claim_embeddings` holds a vector in such a space.
 --
 -- WHAT IT LOSES: every row of `evidence_embeddings`. Caption vectors in
 -- `evidence.embedding` are untouched; image vectors exist nowhere else and
@@ -45,6 +47,37 @@ DROP FUNCTION IF EXISTS public.epigraph_sealed_evidence_has_no_embeddings();
 DROP FUNCTION IF EXISTS public.epigraph_evidence_embedding_inherit_tenancy();
 DROP FUNCTION IF EXISTS public.epigraph_evidence_embeddings_follow();
 
-DELETE FROM public.embedding_spaces WHERE id = '7275ad55-8832-471a-a56d-3ffe62e04846';
+-- 420's body. Before the column goes, because 449's names it.
+CREATE OR REPLACE FUNCTION public.epigraph_embedding_space_immutable()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF (NEW.id, NEW.name, NEW.provider, NEW.model, NEW.dimension, NEW.weights_hash,
+        NEW.created_at)
+       IS DISTINCT FROM
+       (OLD.id, OLD.name, OLD.provider, OLD.model, OLD.dimension, OLD.weights_hash,
+        OLD.created_at)
+    THEN
+        RAISE EXCEPTION 'epigraph embeddings: space % is immutable; register a new space '
+                        'for a new model, dimension or weights', OLD.name
+            USING ERRCODE = '55000';
+    END IF;
+    IF OLD.retired_at IS NOT NULL AND NEW.retired_at IS DISTINCT FROM OLD.retired_at THEN
+        RAISE EXCEPTION 'epigraph embeddings: space % is retired, and a retirement is final',
+                        OLD.name
+            USING ERRCODE = '55000';
+    END IF;
+    RETURN NEW;
+END $$;
+
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_attribute
+                WHERE attrelid = 'public.embedding_spaces'::regclass
+                  AND attname = 'holds' AND NOT attisdropped) THEN
+        EXECUTE 'DELETE FROM public.embedding_spaces WHERE holds = ''evidence''';
+        ALTER TABLE public.embedding_spaces DROP COLUMN holds;
+    END IF;
+END $$;
 
 COMMIT;

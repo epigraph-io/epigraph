@@ -79,9 +79,13 @@ CREATE TABLE embedding_spaces (
     dimension     integer NOT NULL CHECK (dimension > 0),
     weights_hash  text,                      -- required for a local model, NULL for an API model
     created_at    timestamptz NOT NULL DEFAULT now(),
-    retired_at    timestamptz
+    retired_at    timestamptz,
+    holds         text NOT NULL DEFAULT 'claims'   -- 'claims' | 'evidence' (migration 449)
 );
 ```
+
+`holds` says what the space's vectors are computed from, and so which store has them. A job that
+walks the registry reads it and skips the other kind; it is never inferred from an empty space.
 
 A space is immutable once it holds a vector: a new model, a new dimension or new weights is a new
 row. `weights_hash` is what makes a local space reproducible: the provider refuses to start when

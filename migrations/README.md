@@ -7401,14 +7401,17 @@ the commit that closes it. No block is open.
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
 - **449**: `evidence_embeddings` (backlog 770e32e0, a partial; related c5f3bf83). 420's per-space
   store for EVIDENCE, and the first image space. Registers `jina-v4-1536` (`jina`,
-  `jina-embeddings-v4`, 1536) in `embedding_spaces`, and adds `evidence_embeddings(evidence_id,
+  `jina-embeddings-v4`, 1536) in `embedding_spaces`, which gains `holds` (`'claims'`, the default,
+  or `'evidence'`; immutable, so 420's `epigraph_embedding_space_immutable()` is re-stated) for
+  jobs that walk the registry, and adds `evidence_embeddings(evidence_id,
   space_id, vector)` (untyped `vector`, PK `(evidence_id, space_id)`, evidence FK `ON DELETE
   CASCADE`, space FK `RESTRICT`) with a partial HNSW index for that space (a reader repeats the
   cast and the `space_id` literal). So a figure keeps its caption vector in `evidence.embedding`
   and its image vector here. The row guard (`epigraph_evidence_embedding_guard`, definer) refuses,
   in this order, a changed key (55000), a writer that is neither a maintenance session nor writes
   the evidence row's owner group (42501, naming no state), sealed evidence (42501, keyed on
-  `evidence_encryption`), and a retired space or a wrong dimension (23514); it holds the evidence
+  `evidence_encryption`), and a space that holds claims, a retired one or a wrong dimension
+  (23514); it holds the evidence
   row `FOR NO KEY UPDATE` and the space `FOR SHARE`. A deferred constraint trigger on
   `evidence_encryption` locks the evidence row, then refuses a COMMIT that seals evidence whose
   rows remain; the seal in this release deletes them. **Tenancy is the EVIDENCE row's**, which can differ from its claim's
@@ -7423,8 +7426,8 @@ the commit that closes it. No block is open.
   `epigraph-api/tests/tenancy_trigger_boot_refusal.rs` and
   `epigraph-cli/tests/operator_restrict.rs`. Undo: `docs/runbooks/449-undo.sql` (roll the binary
   back first; run it before 420's undo; loses the store's rows). **Locks:** SHARE ROW EXCLUSIVE on
-  `evidence`, `evidence_encryption`, `groups` and `embedding_spaces`; the undo takes ACCESS
-  EXCLUSIVE on the same four. **Deploy order:** migrate, then the binaries, `epigraph-operator`
+  `evidence`, `evidence_encryption` and `groups`, ACCESS EXCLUSIVE on `embedding_spaces`; the undo
+  takes ACCESS EXCLUSIVE on all four. **Deploy order:** migrate, then the binaries, `epigraph-operator`
   included (the seal deletes from the table; an older operator CLI does not count the vectors that
   follow their evidence, and its batches roll back). **Applied to throwaway databases only, NOT to
   any deployed database.**
