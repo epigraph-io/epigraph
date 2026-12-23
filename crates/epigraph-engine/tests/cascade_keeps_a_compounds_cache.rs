@@ -1,5 +1,4 @@
-//! The retraction cascade never writes a COMPOUND's cached belief (backlog
-//! 34ce3bac).
+//! The retraction cascade keeps a COMPOUND's cached belief (backlog 34ce3bac).
 //!
 //! A compound (a claim with an in-force `decomposes_to` out-edge) takes its
 //! belief from its leaves, and its cache has no cache-owner frame

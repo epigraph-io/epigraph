@@ -615,8 +615,8 @@ pub struct HolderRepair {
     /// The cache was rewritten from the holder's live rows.
     pub recomputed: Vec<Uuid>,
     /// The fold wrote nothing (no row on the binary frame, or a write the
-    /// database declined), or the holder is a compound, whose cache is no fold
-    /// of its own rows: the cache is left as it was.
+    /// database declined), or the holder is a compound, whose cache a
+    /// withdrawal and its reversal both keep: the cache is left as it was.
     pub unchanged: Vec<Uuid>,
     /// The recompute failed (rolled back to its savepoint), with the error.
     pub failed: Vec<(Uuid, String)>,

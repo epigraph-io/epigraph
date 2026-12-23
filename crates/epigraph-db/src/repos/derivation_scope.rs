@@ -293,10 +293,12 @@ impl DerivationScopeRepository {
 
     /// Whether `claim_id`, as `viewer` reads it, is a NON-compound claim with
     /// a cached belief (any of `belief`, `plausibility`, `pignistic_prob`
-    /// set): a cache that is a fold of the claim's own BBAs. A compound's
-    /// cache is not (its belief is a query over its leaves, and the cache
-    /// owner rule never refolds it), so it is never a fold cache here. A claim
-    /// the viewer cannot read has none.
+    /// set): a cache the recomputes keep as a fold of the claim's own BBAs. A
+    /// compound's is not one (its belief is a query over its leaves, and the
+    /// cache owner rule never refolds it, though `update_with_evidence` writes
+    /// it as a fold of the compound's own BBAs), so it is never a fold cache
+    /// here; [`Self::unowned_cache`] reads it. A claim the viewer cannot read
+    /// has none.
     ///
     /// The compound role is read with definer rights, through migration 193's
     /// [`IS_COMPOUND_DEFINER_CALL`] (the cache owner rule's own test): role is

@@ -63,16 +63,20 @@
 //! discard a live cross-frame result. They are reported under
 //! [`CascadeReport::unchanged`], so the caller can see the cache was kept.
 //!
-//! **A compound's cache is never written here** (backlog 34ce3bac). A
-//! compound's belief is a query over its leaves, so its cache is no fold of its
-//! own BBAs and has no cache-owner frame
-//! ([`MassFunctionRepository::cache_owner_frame_for_claim`]): the edge wire and
-//! the BBA retraction leave it alone, and so does this cascade. The BBA the
+//! **A compound keeps its cache here** (backlog 34ce3bac). A compound's
+//! belief is a query over its leaves, and its cache has no cache-owner frame
+//! ([`MassFunctionRepository::cache_owner_frame_for_claim`]). One writer folds
+//! the compound's own BBAs into that cache, `update_with_evidence`; the edge
+//! wire, the BBA retraction and this cascade leave it as it is. The BBA the
 //! retracted source froze onto the compound still goes; the compound's cache is
 //! neither refolded from the BBAs that remain nor vacated when none does, and
-//! the compound is reported under [`CascadeReport::unchanged`]. Whether a claim
-//! is a compound is decided on the whole graph, whatever the session can see
-//! ([`crate::compound_write_guard::is_compound`]).
+//! the compound is reported under [`CascadeReport::unchanged`]. So a cache
+//! `update_with_evidence` wrote can still hold the influence of a BBA that is
+//! gone, until `update_with_evidence` writes it again or an act widens the
+//! compound's audience
+//! ([`crate::edge_factor::recompute_widened_claim_cached_belief`]). Whether a
+//! claim is a compound is decided on the whole graph, whatever the session can
+//! see ([`crate::compound_write_guard::is_compound`]).
 //!
 //! A merge follows the same rule on both ends: a duplicate that was a compound
 //! keeps its cache while it is marked, and the edges a compound now sources are
@@ -200,7 +204,7 @@ pub struct CascadeReport {
     pub unbacked: Vec<Uuid>,
     /// Repair candidates the cascade wrote NOTHING to although they hold BBAs
     /// or a cache, so their cache is left as it was (backlog 541d7104): a
-    /// compound, whose cache is no fold of its own BBAs (backlog 34ce3bac), no
+    /// compound, whose cache the cascade keeps (backlog 34ce3bac), no
     /// BBA on the repaired frame (the claim is backed only on another frame), a
     /// fold that admitted none of them with nothing to vacate, a write the
     /// database declined because the session does not own the claim's cache
@@ -1222,8 +1226,8 @@ async fn lock_holders(
 }
 
 /// Refold `target_id`'s cache for a repair ([`refold_on_repair_frames`]),
-/// unless it is a compound: a compound's cache is no fold of its own BBAs, so
-/// nothing is written (`Ok(false)`; backlog 34ce3bac, the module doc).
+/// unless it is a compound: the cascade keeps a compound's cache, so nothing
+/// is written (`Ok(false)`; backlog 34ce3bac, the module doc).
 ///
 /// The guard is the compound predicate and not "the handed frame owns the
 /// cache": a claim left with only ingest-template rows has no owner frame
@@ -1510,8 +1514,8 @@ enum UnbackedOutcome {
     /// none, to `binary_truth`). The cache is left as it was; reported as
     /// [`CascadeReport::unchanged`].
     VacateDeclined,
-    /// The claim is a compound with no BBA left and a cache. The cache is no
-    /// fold of the BBA that went (backlog 34ce3bac), so it is left as it was;
+    /// The claim is a compound with no BBA left and a cache. The cascade keeps
+    /// a compound's cache (backlog 34ce3bac), so it is left as it was;
     /// reported as [`CascadeReport::unchanged`].
     KeptCompound,
     /// The claim has no BBA (as this session sees it) and no derived cache
