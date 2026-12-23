@@ -2,7 +2,7 @@
 
 use rmcp::model::*;
 
-use crate::errors::{db_caller_error, internal_error, McpError};
+use crate::errors::{db_caller_error, from_service, internal_error, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::tools::ds_auto;
 use crate::types::*;
@@ -265,13 +265,15 @@ pub async fn memorize(
         "memorize",
         Some(server.edge_signing_key().await?),
         tenancy.decl,
-        Some(&gate),
+        Some(gate.properties()),
     )
-    .await?;
+    .await
+    .map_err(from_service)?;
     let claim_uuid = claim.id.as_uuid();
     let tenancy_report =
         crate::claim_helper::claim_tenancy_report(&mut tx, claim_uuid, &tenancy, was_created)
-            .await?;
+            .await
+            .map_err(from_service)?;
 
     // Persist tags as claim labels so `query_claims_by_label` can surface them.
     // Apply on dedup-hit too — labels accumulate non-destructively via the repo's
@@ -393,7 +395,8 @@ pub async fn memorize(
                 /* persist_truth_from_pignistic */ false,
                 "memorize",
             )
-            .await?,
+            .await
+            .map_err(from_service)?,
         )
     } else {
         // Option A: a dedup hit. CORROBORATED already fired in the helper, and Trace

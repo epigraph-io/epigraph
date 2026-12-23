@@ -1,5 +1,7 @@
 //! Source ratchet: no new `internal_error(format!("ctx: {e}"))` in this crate
-//! (backlog e0f0cb68 (2)).
+//! (backlog e0f0cb68 (2)), nor in the service crate, whose
+//! `errors::internal_error` is this one's twin and where the claim write core
+//! moved (backlog 371bd58a).
 //!
 //! `crate::errors::internal_error` redacts what it is handed: the caller gets
 //! the fixed `INTERNAL_ERROR_MESSAGE`, and the text goes to the server log. A
@@ -37,6 +39,13 @@ use std::path::{Path, PathBuf};
 fn src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
 }
+
+/// The service crate's source, reported under [`SERVICE_PREFIX`].
+fn service_src() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-service/src")
+}
+
+const SERVICE_PREFIX: &str = "epigraph-service/src/";
 
 /// Files allowed to keep the pattern, how many sites each, and why.
 ///
@@ -151,27 +160,34 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn no_internal_error_is_handed_a_formatted_string() {
-    let root = src();
+    // Each source file with the name it is reported and allowlisted under.
     let mut files = Vec::new();
-    rust_files(&root, &mut files);
-    files.sort();
-    assert!(
-        files.len() > 50,
-        "the scan found only {} files",
-        files.len()
-    );
+    for (root, prefix, at_least) in [(src(), "", 50), (service_src(), SERVICE_PREFIX, 10)] {
+        let mut found = Vec::new();
+        rust_files(&root, &mut found);
+        found.sort();
+        assert!(
+            found.len() > at_least,
+            "the scan found only {} files under {}",
+            found.len(),
+            root.display()
+        );
+        for path in found {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push((format!("{prefix}{rel}"), path));
+        }
+    }
 
     let mut offenders = Vec::new();
     let mut allowed_seen = std::collections::BTreeMap::new();
-    for path in &files {
-        let rel = path
-            .strip_prefix(&root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (rel, path) in &files {
         let text = strip(&std::fs::read_to_string(path).expect("read source"));
         let found = sites(&text);
-        if let Some((_, allowed, _, _)) = ALLOWED.iter().find(|(f, _, _, _)| *f == rel) {
+        if let Some((_, allowed, _, _)) = ALLOWED.iter().find(|(f, _, _, _)| f == rel) {
             allowed_seen.insert(rel.clone(), (found.len(), *allowed));
             continue;
         }

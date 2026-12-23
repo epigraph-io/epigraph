@@ -1083,20 +1083,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `ClaimRepository::update_labels_conn`, `ClaimRepository::update_trace_id_conn`,
     // `EvidenceRepository::create_with_source_url`,
     // `ReasoningTraceRepository::create_with_reasoning_type`,
-    // `claim_helper::emit_verb_edge_best_effort`; authority:
-    // `claim_helper::claim_tenancy_report`; no SQL: `submission_evidence` (builds and signs
-    // the evidence row in memory).
+    // `emit_verb_edge_best_effort`; authority: `claim_tenancy_report`; no SQL:
+    // `submission_evidence` (builds and signs the evidence row in memory).
+    // (Keyed by its service-crate path since backlog 371bd58a moved it.)
     (
-        "claims.rs",
+        "epigraph-service/src/claims.rs",
         "write_submission",
         &[
             "ClaimRepository::update_labels_conn",
             "ClaimRepository::update_trace_id_conn",
             "EvidenceRepository::create_with_source_url",
             "ReasoningTraceRepository::create_with_reasoning_type",
-            "claim_helper::claim_tenancy_report",
-            "claim_helper::emit_verb_edge_best_effort",
-            "claim_helper::emit_verb_edge_best_effort",
+            "claim_tenancy_report",
+            "emit_verb_edge_best_effort",
+            "emit_verb_edge_best_effort",
             "submission_evidence",
         ],
     ),
@@ -1922,15 +1922,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `emit_verb_edge_best_effort` (the AUTHORED edge, with the novelty
     // gate's telemetry since backlog c9e81bb0; `create_claim_idempotent` now
-    // delegates here).
+    // delegates here). (This entry and the next are keyed by their
+    // service-crate path since backlog 371bd58a moved them.)
     (
-        "src/claim_helper.rs",
+        "epigraph-service/src/claims.rs",
         "create_claim_idempotent_gated",
         &["emit_verb_edge_best_effort"],
     ),
     // write: `ClaimRepository::update_truth_value_conn`.
     (
-        "src/claim_helper.rs",
+        "epigraph-service/src/claims.rs",
         "wire_ds_for_new_claim_in_tx",
         &["ClaimRepository::update_truth_value_conn"],
     ),
