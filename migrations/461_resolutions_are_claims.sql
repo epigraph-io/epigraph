@@ -1148,6 +1148,10 @@ CREATE TRIGGER claims_resolution_not_retired
 -- links, and loses its text, evidence, reasons and details. What its decision
 -- did stands. Unsealing does not bring the words back.
 --
+-- A resolution kept to the settled claim's side (own_home) goes with that claim
+-- only: its readers may not know the other one, so the seal of that other claim
+-- neither shows there nor takes that side's words.
+--
 -- Fired by the ciphertext row, so no seal can leave it out. A resolution that
 -- is itself sealed has its words in its own ciphertext and is left to the
 -- seal. An outsider's own challenge keeps its text, as on the claim itself
@@ -1163,7 +1167,8 @@ BEGIN
         UNION
         SELECT r.resolution_claim_id
           FROM about a JOIN public.claim_resolutions r
-            ON a.id IN (r.claim_lo, r.claim_hi, r.winner_id))
+            ON a.id = r.settled_claim_id
+            OR (NOT r.own_home AND a.id IN (r.claim_lo, r.claim_hi, r.winner_id)))
     SELECT array_agg(a.id),
            array_agg(a.id) FILTER (WHERE NOT EXISTS (
                SELECT 1 FROM public.claim_encryption e WHERE e.claim_id = a.id))

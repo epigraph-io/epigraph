@@ -2642,3 +2642,110 @@ async fn resolutions_whose_claims_are_all_out_of_sight_are_still_settled_in_turn
         Some(first.resolution_claim_id)
     );
 }
+
+// ---- sealing --------------------------------------------------------------
+
+impl World {
+    /// Seal `claim` as the superuser: the ciphertext row alone.
+    async fn seal(&self, claim: Uuid, group: Uuid) {
+        sqlx::query(
+            "INSERT INTO group_key_epochs (group_id, epoch, wrapped_key, status) \
+             VALUES ($1, 1, '\\x00', 'active') ON CONFLICT DO NOTHING",
+        )
+        .bind(group)
+        .execute(&self.pool)
+        .await
+        .expect("key epoch");
+        sqlx::query(
+            "INSERT INTO claim_encryption \
+                 (claim_id, group_id, epoch, encrypted_content, privacy_tier) \
+             VALUES ($1, $2, 1, '\\x00', 'fully_private')",
+        )
+        .bind(claim)
+        .bind(group)
+        .execute(&self.pool)
+        .await
+        .expect("seal");
+    }
+
+    /// Everything the database keeps with `claim`, its record included.
+    async fn kept(&self, claim: Uuid) -> String {
+        let record: Option<String> = sqlx::query_scalar(
+            "SELECT to_jsonb(r)::text FROM claim_resolutions r WHERE resolution_claim_id = $1",
+        )
+        .bind(claim)
+        .fetch_optional(&self.pool)
+        .await
+        .expect("record");
+        everything_kept_with(&self.pool, claim).await + &record.unwrap_or_default()
+    }
+}
+
+/// A resolution kept on the losing side belongs to that side: sealing the
+/// winner, which its readers cannot see, changes nothing of it or of what they
+/// wrote about it. Sealing the claim it settles takes the words of all.
+#[sqlx::test(migrations = "../../migrations")]
+async fn sealing_the_unseen_winner_changes_nothing_on_the_losing_side(pool: PgPool) {
+    let w = world(pool).await;
+    let (carol, other) = w.second_team().await;
+    let ours = w.private(w.team, "ours").await;
+    let theirs = w.private(other, "theirs").await;
+    let r = w
+        .act(w.alice, conflict(ours, theirs, ours), "accepted", "WORDS 1")
+        .await
+        .expect("alice reads both");
+    let on_it = w.challenge(carol, r.resolution_claim_id).await;
+    let about = w
+        .act(
+            carol,
+            ResolutionSubject::Challenge(on_it),
+            "rejected",
+            "WORDS 2",
+        )
+        .await
+        .expect("carol, about the resolution");
+    let own = w
+        .act(
+            carol,
+            ResolutionSubject::Challenge(r.decided_challenge_id),
+            "rejected",
+            "WORDS 3",
+        )
+        .await
+        .expect("carol, about her claim");
+    // The same decision between the same two, by its other shape: once carol
+    // has answered on her own, the pair is settled on her side alone.
+    let side = w
+        .act(w.alice, conflict(ours, theirs, ours), "accepted", "WORDS 4")
+        .await
+        .expect("again");
+    // CONTROL: a conflict that is not kept to one side.
+    let near = w.private(w.team, "near").await;
+    let plain = w
+        .act(w.alice, conflict(ours, near, ours), "accepted", "WORDS 5")
+        .await
+        .expect("both of the team");
+    let theirs_too = [&r, &about, &own, &side].map(|x| x.resolution_claim_id);
+    let keep = || async {
+        let mut all = Vec::new();
+        for c in theirs_too.into_iter().chain([theirs]) {
+            all.push(w.kept(c).await);
+        }
+        all
+    };
+
+    let before = keep().await;
+    assert!(before.iter().take(4).all(|t| t.contains("WORDS")));
+    w.seal(ours, w.team).await;
+    assert_eq!(keep().await, before);
+    assert!(
+        !w.kept(plain.resolution_claim_id).await.contains("WORDS"),
+        "CONTROL: the seal takes the words where the winner's readers are"
+    );
+
+    w.seal(theirs, other).await;
+    for (n, c) in theirs_too.into_iter().enumerate() {
+        let text = w.kept(c).await;
+        assert!(!text.contains("WORDS"), "{n}: {text}");
+    }
+}

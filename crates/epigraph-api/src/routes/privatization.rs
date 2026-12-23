@@ -334,7 +334,7 @@ pub struct SideEffects {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept_rows: Option<&'static str>,
     /// **Seal mode only.** That claims outside the plan lose their words too:
-    /// every resolution that names a sealed claim (migration 461).
+    /// every resolution that goes with a sealed claim (migration 461).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blanks_resolutions: Option<&'static str>,
     /// **Seal mode only.** That the server cannot undo this by itself.
@@ -388,8 +388,9 @@ pub const SEAL_KEPT_ROWS: &str = "an OUTSIDER's challenge (challenges.writer_own
 /// which may belong to another group (`epigraph_resolution_scrub`).
 pub const SEAL_BLANKS_RESOLUTIONS: &str = "every resolution claim about a sealed claim, or about \
      such a resolution, loses its text, evidence, reasons and details, in whatever group it \
-     lives, unless this plan seals it too; its author, date and what it decided stay, and an \
-     unseal does not bring the words back";
+     lives, unless this plan seals it too; one kept to the losing side of a conflict goes with \
+     the claim it was decided against, not with the winner; its author, date and what it decided \
+     stay, and an unseal does not bring the words back";
 
 /// What a seal costs that a restrict does not.
 const SEAL_NOT_SERVER_REVERSIBLE: &str = "a seal is not server-reversible: the server holds no \

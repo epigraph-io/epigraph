@@ -158,6 +158,12 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
             "the kept-rows sentence must say {needle:?}: {kept}"
         );
     }
+    let blanked = effects
+        .blanks_resolutions
+        .expect("the seal preview must say which resolutions lose their words");
+    for needle in ["whatever group", "decided against, not with the winner"] {
+        assert!(blanked.contains(needle), "{needle:?}: {blanked}");
+    }
 
     let plan = preview.0.plan_id;
     let scoped = fx::scoped(pool).await;
