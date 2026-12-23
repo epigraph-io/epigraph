@@ -87,7 +87,7 @@
 //! `splice` reads the alias out of the marker and hands it to
 //! [`Viewer::render_predicate`] as *text*. Nothing in that chain knows which
 //! TABLE an alias names, and the aliases genuinely collide:
-//! `repos/structural.rs::degrees` writes `FROM edges e`, while
+//! `repos/atlas_leaf.rs::read_leaf_rows` writes `FROM edges e`, while
 //! `repos/evidence.rs::provided_for_claim_as_of` writes
 //! `FROM evidence e JOIN edges ed` — `e` is `edges` in one statement and
 //! `evidence` in the other. So the `edges` fragment cannot be selected by
@@ -159,7 +159,7 @@ pub const VISIBILITY_MARKER_PREFIX: &str = "/* {VISIBILITY:";
 /// [`Viewer::edge_predicate_fragment`] — the co-ownership INTERSECTION — rather
 /// than [`Viewer::predicate_fragment`]. It exists because the marker's alias is
 /// a text substitution, not a dispatch key: `e` names `edges` in
-/// `repos/structural.rs` and `evidence` in `repos/evidence.rs`, so which
+/// `repos/atlas_leaf.rs` and `evidence` in `repos/evidence.rs`, so which
 /// fragment a marker wants cannot be inferred from the alias. See the module
 /// docs.
 ///

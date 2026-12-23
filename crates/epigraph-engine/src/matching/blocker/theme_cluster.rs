@@ -2,7 +2,8 @@
 
 use super::{canonical, Blocker, CandidatePair};
 use async_trait::async_trait;
-use sqlx::PgPool;
+use epigraph_db::repos::match_blocker::MatchBlockerRepository;
+use epigraph_db::MaintenanceSession;
 use uuid::Uuid;
 
 pub struct ThemeClusterBlocker {
@@ -19,23 +20,16 @@ impl ThemeClusterBlocker {
 impl Blocker for ThemeClusterBlocker {
     async fn candidates(
         &self,
-        pool: &PgPool,
+        session: &mut MaintenanceSession<'_>,
         seeds: &[Uuid],
     ) -> Result<Vec<CandidatePair>, sqlx::Error> {
         let mut out = Vec::new();
         for &seed in seeds {
-            let nbrs: Vec<(Uuid,)> = sqlx::query_as(
-                "SELECT c2.id
-                 FROM claims c1
-                 JOIN claims c2 ON c2.theme_id = c1.theme_id AND c2.id <> c1.id
-                 WHERE c1.id = $1 AND c1.theme_id IS NOT NULL
-                 LIMIT $2",
-            )
-            .bind(seed)
-            .bind(self.per_theme_cap as i64)
-            .fetch_all(pool)
-            .await?;
-            for (n,) in nbrs {
+            let (conn, viewer) = session.split();
+            let nbrs =
+                MatchBlockerRepository::theme_mates(conn, viewer, seed, self.per_theme_cap as i64)
+                    .await?;
+            for n in nbrs {
                 if let Some(p) = canonical(seed, n) {
                     out.push(p);
                 }

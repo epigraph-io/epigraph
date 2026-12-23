@@ -48,9 +48,9 @@ HITS = [
     # Assembled, so the repo's own sensitive-data check does not flag the
     # fixture: an EC2 private host name of an invented address.
     ("internal_hostname", "The node " + "ip-" + "-".join(["10", "1", "2", "3"]) + " went down.", ()),
-    ("private_path", "Notes live in /home/alice/project/notes.md now.", ()),
-    ("private_path", "Open file:///home/alice/project/notes.md in a browser.", ()),
-    ("private_path", "Open file:///Users/bob/notes.md in a browser.", ()),
+    ("private_path", "Notes live in /home/user/project/notes.md now.", ()),
+    ("private_path", "Open file:///home/user/project/notes.md in a browser.", ()),
+    ("private_path", "Open file:///Users/user/notes.md in a browser.", ()),
     ("private_path", "Copied from C:\\Users\\bob\\Desktop.", ()),
     ("private_path", "Read ~/drafts/plan.txt first.", ()),
     ("private_path", "Kept in team-private/runbooks for now.", ()),
@@ -95,7 +95,7 @@ def test_a_clean_claim_has_no_reason(content):
 
 
 def test_reasons_are_ordered_and_unique():
-    content = "Email a@b.example or c@d.example from /home/carol/x at 10.1.1.1."
+    content = "Email a@b.example or c@d.example from /home/user/x at 10.1.1.1."
     got = screen(content)
     assert got == sorted(set(got), key=spc.REASONS.index)
     assert got == ["internal_hostname", "private_path", "email_address"]

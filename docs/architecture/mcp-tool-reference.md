@@ -74,7 +74,7 @@ same way: `submit_claim` (and `batch_submit_claims`, `resolve_backlog_item`)
 no `evidence_type` is given), `supersede_claim` `truth_value` and
 `suggest_alternative_sets` `min_pair_strength`. On REST, `POST /claims`,
 `POST /conventions`, `POST /workflows`, `POST /workflows/ingest` and the
-`min_truth` of `GET /agents/:id/claims` and `GET /policies/network` answer 400.
+`min_truth` of `GET /agents/:id/claims` answer 400.
 The `min_truth` read filters of `query_claims`, `traverse` and `recall` do not
 check their range yet.
 

@@ -80,7 +80,7 @@ pub trait LlmProvider: Send + Sync + 'static {
     /// `--provider <NAME>` CLI flag matches against this.
     fn name(&self) -> &str;
 
-    /// Human-readable model identifier (e.g. `"claude-sonnet-4-5-20250929"`).
+    /// Human-readable model identifier (e.g. `"claude-sonnet-5-6"`).
     /// Surfaced in logs / status output. May be `"<provider>-not-configured"`
     /// when [`is_active`](Self::is_active) is `false`.
     fn model_name(&self) -> &str;

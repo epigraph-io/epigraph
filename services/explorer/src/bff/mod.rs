@@ -3,6 +3,7 @@
 //! merged by `app::build_app`.
 
 pub mod atlas;
+pub mod atlas_lanes;
 pub mod atlas_nested;
 pub mod atlas_provenance;
 pub mod atlas_sources;

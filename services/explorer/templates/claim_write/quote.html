@@ -1,0 +1,7 @@
+<blockquote class="claim-text write-quote">{{ quote.text }}</blockquote>
+  {%- if let Some(n) = quote.first %}
+  <p class="small muted">Shortened: only the first {{ n }} characters are quoted. <a href="{{ s.claim_url }}">Open the claim</a> to read all of it.</p>
+  {%- endif %}
+  {%- if let Some(h) = quote.hidden %}
+  <p class="small muted">The claim's text contains characters that do not show: <span class="mono">{{ h }}</span></p>
+  {%- endif %}

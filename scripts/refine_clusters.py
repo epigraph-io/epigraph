@@ -293,7 +293,7 @@ def llm_label_subcluster(samples, idx):
     try:
         subprocess.run(
             ["claude", "-p", prompt, "--output-format", "json", "--max-turns", "1",
-             "--model", "claude-haiku-4-5-20251001", "--dangerously-skip-permissions"],
+             "--model", "claude-haiku-5-5", "--dangerously-skip-permissions"],
             stdin=subprocess.DEVNULL, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             timeout=120, capture_output=True,
         )

@@ -399,25 +399,6 @@ pub fn conflict_coefficient(m1: &MassFunction, m2: &MassFunction) -> Result<f64,
     Ok(k)
 }
 
-/// The four conflict-handling regimes the old adaptive fold chose between.
-///
-/// Nothing in this crate produces or consumes it any more: [`combine_multiple`]
-/// folds with Dempster's rule at every step (drain unit U025), and the
-/// per-step selector that returned this enum was deleted as unused (backlog
-/// 593c1852). It is kept as public API only because it is a plain
-/// serialisable label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CombinationRule {
-    /// Low conflict: Dempster normalization is safe
-    Dempster,
-    /// Moderate conflict: preserve conflict info via CDST conjunctive
-    CdstConjunctive,
-    /// High conflict + open-world mass: redirect conflict to open-world ignorance
-    YagerOpen,
-    /// High conflict + closed-world: Inagaki parametric redistribution
-    Inagaki,
-}
-
 /// Adaptive combination: choose method based on conflict level
 ///
 /// - If K < `conflict_threshold` -> Dempster's rule
@@ -528,12 +509,13 @@ pub fn fold_conflict(combined: &MassFunction, reports: &[CombinationReport]) -> 
 ///
 /// History (drain unit U025, backlog 9d4821c1): this used to re-pick a rule
 /// per step with an adaptive selector (Dempster / CDST conjunctive /
-/// Yager-open / Inagaki, see [`CombinationRule`]). Because the choice depended
+/// Yager-open / Inagaki). Because the choice depended
 /// on accumulated state and the inputs are re-sorted on every call, appending
 /// one BBA re-routed earlier steps; the result was non-monotone under
 /// supporting evidence, and the Inagaki arms seeded and then ratcheted mass on
 /// `(Omega, true)` on closed frames (claim f8cf28d0). The selector was later
-/// deleted as unused (backlog 593c1852).
+/// deleted as unused (backlog 593c1852), and the enum it returned after it
+/// (backlog 08dcaeec).
 ///
 /// Conflict stays visible in the per-step [`CombinationReport::conflict_k`];
 /// use [`aggregate_conflict`] for the fold-level value. Mass on
@@ -2101,7 +2083,7 @@ mod tests {
     /// Regression: `combine_multiple` must be order-independent.
     ///
     /// Prior to the canonical sort, adaptive rule selection (which depends on
-    /// the *accumulated* fold state) could pick a different `CombinationRule`
+    /// the *accumulated* fold state) could pick a different combination rule
     /// for the same input set when callers reordered evidence. Filed as
     /// backlog claim `cebb0043` on 2026-05-16 (non-commutativity stress test).
     #[test]

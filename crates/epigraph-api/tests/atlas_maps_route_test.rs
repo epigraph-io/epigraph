@@ -1591,7 +1591,7 @@ async fn served_edges(r: &Router, o: &Overlay, map: AtlasMap, leaf: Uuid, who: U
 /// team's is served `none` on this team's map, whoever asks.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_co_owned_edge_is_drawn_for_a_member_of_both_teams_only(pool: PgPool) {
-    use epigraph_engine::atlas_flow::link_strength;
+    use epigraph_atlas::atlas_flow::link_strength;
     let o = Overlay::seed(&pool).await;
     let r = router(&pool).await;
     let (a, b) = (AtlasMap::Team(o.a), AtlasMap::Team(o.b));

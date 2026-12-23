@@ -370,7 +370,7 @@ pub(crate) fn finish<T: Serialize>(body: &T) -> Result<Response, AppError> {
 
 /// `now + 1.5 × upstream_timeout`. Optional follow-up calls (batch-get
 /// rounds, the claim fallback) are skipped once it has passed.
-fn route_deadline(state: &AppState) -> tokio::time::Instant {
+pub(crate) fn route_deadline(state: &AppState) -> tokio::time::Instant {
     tokio::time::Instant::now() + state.upstream.timeout().mul_f64(ROUTE_BUDGET_FACTOR)
 }
 

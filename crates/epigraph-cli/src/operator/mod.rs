@@ -243,13 +243,16 @@
 //!   ingest provenance), re-pointing each work's `asserts` edges and ingest
 //!   records with their markers kept; `reverse-split-paper` undoes it.
 //!
-//! And a report-only data-quality screen (backlog a784836c; see
+//! And report-only data-quality screens (backlog a784836c; see
 //! [`hallucination_screen`]):
 //!
 //! * `hallucination-screen orphans --viewer <agent>` — the current claims
 //!   with BetP above 0.8 and no in-force `corroborates` edge the viewer can
 //!   read, as deterministic JSON keyed by the run date; one READ ONLY
 //!   transaction, no writes.
+//! * `hallucination-screen snowballs --viewer <agent>` — the `supports` chains
+//!   of three or more current claims the viewer can read whose ignorance
+//!   (plausibility minus belief) rises at every step; same output rules.
 //!
 //! And a duplicate paper row (backlog ab6aa8f4; see [`merge_papers`]):
 //!

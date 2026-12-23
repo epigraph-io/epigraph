@@ -22,9 +22,13 @@ pub type CandidatePair = (Uuid, Uuid);
 pub trait Blocker: Send + Sync {
     /// For the given seed claim ids, return candidate pairs in canonical
     /// order (`pair.0 < pair.1`, no self-pairs, deduplicated).
+    ///
+    /// The reads run on `session`: its privileged connection and the bypass
+    /// viewer minted for it, together, so retrieval is corpus-wide and a
+    /// blocker cannot pair that viewer with some other connection.
     async fn candidates(
         &self,
-        pool: &PgPool,
+        session: &mut MaintenanceSession<'_>,
         seeds: &[Uuid],
     ) -> Result<Vec<CandidatePair>, sqlx::Error>;
 
@@ -53,7 +57,8 @@ use crate::matching::calibration::EligibilityConfig;
 use crate::matching::source_key::{
     derive_source_key, is_same_source, SourceFilterConfig, SourceKey,
 };
-use epigraph_db::repos::match_candidate::STRUCTURAL_LEVELS;
+use epigraph_db::repos::match_blocker::MatchBlockerRepository;
+use epigraph_db::MaintenanceSession;
 use std::collections::{HashMap, HashSet};
 
 /// Recall-stage accounting for one [`union_block_with_stats`] call, so a low
@@ -95,16 +100,18 @@ pub struct BlockOutcome {
 /// Run all blockers on the seed set, union & dedup the results, drop pairs that
 /// touch a non-substantive (ineligible) claim (a structural node always, plus
 /// what `eligibility` excludes), then drop pairs whose source keys are
-/// same-source (per `cfg`).
+/// same-source (per `cfg`). The blockers and the eligibility gate read on
+/// `session`; `pool` carries only the source-key derivation.
 pub async fn union_block(
     pool: &PgPool,
+    session: &mut MaintenanceSession<'_>,
     blockers: &[Box<dyn Blocker>],
     seeds: &[Uuid],
     cfg: SourceFilterConfig,
     eligibility: &EligibilityConfig,
 ) -> Result<Vec<CandidatePair>, sqlx::Error> {
     Ok(
-        union_block_with_stats(pool, blockers, seeds, cfg, eligibility)
+        union_block_with_stats(pool, session, blockers, seeds, cfg, eligibility)
             .await?
             .0,
     )
@@ -114,12 +121,13 @@ pub async fn union_block(
 /// dropped.
 pub async fn union_block_with_stats(
     pool: &PgPool,
+    session: &mut MaintenanceSession<'_>,
     blockers: &[Box<dyn Blocker>],
     seeds: &[Uuid],
     cfg: SourceFilterConfig,
     eligibility: &EligibilityConfig,
 ) -> Result<(Vec<CandidatePair>, BlockStats), sqlx::Error> {
-    let out = union_block_detailed(pool, blockers, seeds, cfg, eligibility).await?;
+    let out = union_block_detailed(pool, session, blockers, seeds, cfg, eligibility).await?;
     Ok((out.pairs, out.stats))
 }
 
@@ -127,6 +135,7 @@ pub async fn union_block_with_stats(
 /// probe blocker produced.
 pub async fn union_block_detailed(
     pool: &PgPool,
+    session: &mut MaintenanceSession<'_>,
     blockers: &[Box<dyn Blocker>],
     seeds: &[Uuid],
     cfg: SourceFilterConfig,
@@ -136,7 +145,7 @@ pub async fn union_block_detailed(
     let mut from_probe: HashSet<CandidatePair> = HashSet::new();
     let mut from_neighbourhood: HashSet<CandidatePair> = HashSet::new();
     for b in blockers {
-        let found = b.candidates(pool, seeds).await?;
+        let found = b.candidates(session, seeds).await?;
         if b.is_probe() {
             from_probe.extend(found.iter().copied());
         } else {
@@ -163,7 +172,7 @@ pub async fn union_block_detailed(
     // 642a3c93); `workflow_step` artifacts like "Body", host `telemetry` and
     // host events only while labels are excluded (`exclude_labels = []` turns
     // that half off).
-    all = filter_ineligible(pool, all, &eligibility.exclude_labels).await?;
+    all = filter_ineligible(session, all, &eligibility.exclude_labels).await?;
     stats.ineligible_dropped = stats.retrieved - all.len();
 
     let mut keys: HashMap<Uuid, SourceKey> = HashMap::new();
@@ -208,7 +217,8 @@ pub async fn union_block_detailed(
 /// query over the distinct claim ids. A claim is ineligible when
 ///
 /// * it is a structural node: its `properties->>'level'` is one of
-///   [`STRUCTURAL_LEVELS`] (thesis, section, paragraph). Always applied: a
+///   [`epigraph_db::repos::match_candidate::STRUCTURAL_LEVELS`] (thesis,
+///   section, paragraph). Always applied: a
 ///   pair through a generic heading or boilerplate paragraph ties two papers
 ///   that share nothing else, and such a candidate could never be promoted
 ///   (`MatchCandidateRepo::promote_if_pending_conn` refuses it). A claim
@@ -217,7 +227,7 @@ pub async fn union_block_detailed(
 ///   host-provenance `properties->>'event'` marker. `COALESCE(labels,'{}')`
 ///   so a claim with NULL labels is treated as eligible, not excluded.
 async fn filter_ineligible(
-    pool: &PgPool,
+    session: &mut MaintenanceSession<'_>,
     pairs: Vec<CandidatePair>,
     exclude_labels: &[String],
 ) -> Result<Vec<CandidatePair>, sqlx::Error> {
@@ -227,22 +237,12 @@ async fn filter_ineligible(
     if ids.is_empty() {
         return Ok(pairs);
     }
-    let label_gate = !exclude_labels.is_empty();
-    let eligible_rows: Vec<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM claims
-         WHERE id = ANY($1)
-           AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($4::text[]))
-           AND (NOT $3 OR (NOT (COALESCE(labels, '{}'::text[]) && $2::text[])
-                           AND (properties->>'event') IS NULL))",
-    )
-    .bind(&ids)
-    .bind(exclude_labels)
-    .bind(label_gate)
-    .bind(&STRUCTURAL_LEVELS[..])
-    .fetch_all(pool)
-    .await?;
-    let eligible: std::collections::HashSet<Uuid> =
-        eligible_rows.into_iter().map(|(id,)| id).collect();
+    let (conn, viewer) = session.split();
+    let eligible: HashSet<Uuid> =
+        MatchBlockerRepository::eligible_ids(conn, viewer, &ids, exclude_labels)
+            .await?
+            .into_iter()
+            .collect();
     Ok(pairs
         .into_iter()
         .filter(|&(a, b)| eligible.contains(&a) && eligible.contains(&b))

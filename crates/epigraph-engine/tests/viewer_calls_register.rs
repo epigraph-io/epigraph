@@ -181,7 +181,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // maintenance: the un-mark's reversal, its revert record and open
     // cascades, and the caller's precondition (`UnmarkPrecondition::check`,
-    // an authority re-check under the link lock), on the maintenance
+    // the re-checked audit row of a `claims:admin` borrow), on the maintenance
     // transaction. The caller gets counts and the report_for_caller filter.
     (
         "admin_cascade.rs",

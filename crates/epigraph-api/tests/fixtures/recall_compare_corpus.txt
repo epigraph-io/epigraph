@@ -1,0 +1,120 @@
+Lithium dendrites grow on the anode when the plating current exceeds the diffusion limit.
+A stiff solid electrolyte suppresses dendrite penetration only below a critical current density.
+Graphite anodes plate metallic lithium during fast charging in the cold.
+Separator shorts in rechargeable cells are usually traced to needle-like metal deposits.
+Dempster's rule renormalises away the conflict mass between two independent sources.
+Yager's rule assigns conflicting mass to ignorance instead of renormalising it.
+Highly conflicting reports should lower confidence in the sources, not raise it in the remainder.
+Discounting a sensor by its reliability moves mass to the full frame of discernment.
+HNSW search visits more nodes as ef_search grows, raising recall and latency together.
+Product quantisation shrinks vectors at the cost of ranking accuracy.
+A filtered vector search can return fewer rows than asked when the filter runs after the index scan.
+Exact nearest neighbour search scans every vector and needs no index build.
+Deep learning models predict many single-domain protein structures to near-experimental accuracy.
+Confidence scores per residue mark the disordered regions of a predicted fold.
+Predicted structures rarely capture the alternative conformations a protein adopts.
+Coevolving residue pairs in sequence alignments indicate spatial contacts.
+The differential capacitance of a gold electrode has a minimum near the potential of zero charge.
+Surface roughness inflates the measured double layer capacitance of polycrystalline gold.
+Specific adsorption of halides raises interfacial capacitance at positive potentials.
+Cyclic voltammetry at several scan rates separates capacitive from faradaic current.
+One night without sleep impairs the encoding of new episodic memories.
+Slow-wave activity supports the consolidation of recently learned word pairs.
+Naps restore part of the attention lost to a short night.
+Students who stay up before an exam recall fewer facts a week later.
+A forced row level security policy also applies to the table's owner.
+Session settings used by a policy must be reset before a pooled connection is reused.
+A superuser bypasses every row security policy.
+Tenant isolation enforced only in application code fails when one query forgets the filter.
+Dissolved carbon dioxide forms carbonic acid and lowers the pH of surface seawater.
+Falling carbonate ion concentration weakens the shells of pteropods.
+Upwelling brings corrosive deep water to coastal shellfish hatcheries.
+Seagrass meadows raise local daytime pH through photosynthesis.
+Self-attention cost grows with the square of the sequence length.
+Sliding window attention bounds the cost per token to the window size.
+Caching keys and values avoids recomputing the prefix at each decoding step.
+State space models process long inputs in linear time.
+Synchronised client retries can keep a recovering service overloaded.
+Exponential backoff with jitter spreads retries over time.
+A circuit breaker stops sending requests to a dependency that keeps failing.
+Load shedding rejects excess requests early instead of timing them out late.
+Plasmids carry resistance genes between bacterial species by conjugation.
+Subinhibitory antibiotic concentrations select for resistant strains in wastewater.
+Efflux pumps expel several drug classes from one cell.
+Stopping an unnecessary prescription reduces selection for resistant microbes.
+Staple strands fold a long scaffold into a designed shape by crossing between helices.
+Magnesium concentration controls the yield of folded DNA origami.
+Longer staple domains raise the melting temperature of a crossover.
+Single-stranded scaffold loops stop blunt-end stacking between structures.
+Calcination of limestone releases about half of the carbon dioxide from cement making.
+Blending calcined clay into cement lowers its clinker content.
+Kiln electrification removes fuel emissions but not process emissions.
+Concrete slowly reabsorbs carbon dioxide over its service life.
+Blocking on a shared key avoids comparing every pair of records.
+Edit distance misses duplicates whose words were reordered.
+Transitive merging of weak matches can chain unrelated records into one cluster.
+A human reviewer should confirm merges near the decision threshold.
+Early warning uses the fast P wave to alert before the damaging S wave arrives.
+Sites close to the epicentre receive no useful warning time.
+Magnitude estimates from the first seconds saturate for the largest ruptures.
+Dense sensor networks shorten the time to the first alert.
+Neutralising antibody titres fall within months of vaccination.
+Memory B cells persist after circulating antibodies decline.
+A booster dose restores protection against infection for a limited period.
+Protection against severe disease outlasts protection against infection.
+Moisture decomposes methylammonium lead iodide into lead iodide.
+Mixed cation compositions slow the phase change that degrades perovskite films.
+Encapsulation extends the outdoor lifetime of perovskite solar cells.
+Ion migration under illumination causes current-voltage hysteresis.
+Large replication projects recovered significant effects in well under all of the original studies.
+Preregistration limits the freedom to choose an analysis after seeing the data.
+Small samples inflate the effect sizes that reach publication.
+Registered reports accept papers before the results are known.
+An Ed25519 signature binds a message to the holder of the private key.
+Verification must hash the same canonical bytes the signer hashed.
+Rotating a key does not invalidate signatures made while it was valid.
+Comparing digests in constant time avoids a timing side channel.
+Fine particles from wildfire smoke raise hospital admissions for asthma.
+Portable air cleaners lower indoor particle concentrations on smoky days.
+Smoke travels thousands of kilometres and degrades air far from the fire.
+Outdoor workers receive the highest smoke exposure.
+Modularity optimisation merges small communities below a resolution limit.
+The Louvain method can return internally disconnected communities.
+Leiden refines partitions so that each community is connected.
+Edge weights change which clusters a community algorithm finds.
+A surface code logical qubit needs many physical qubits at present error rates.
+Error correction helps only when physical error rates fall below a threshold.
+Magic state distillation dominates the cost of fault tolerant circuits.
+Low density parity check codes promise fewer physical qubits per logical qubit.
+Cover crops add organic carbon to the topsoil.
+No-till farming redistributes carbon toward the surface more than it adds to the profile.
+Warmer soils respire stored carbon faster.
+Deep-rooted perennials place carbon below the plough layer.
+Language models state high confidence in answers that are wrong.
+Temperature scaling improves calibration without changing the ranking of answers.
+Agreement between sampled answers predicts correctness better than stated confidence.
+A model that may abstain makes fewer confident errors.
+Point in time recovery replays archived write-ahead log over a base backup.
+A backup that has never been restored is not known to work.
+A failing archive command makes the log directory grow until the disk is full.
+Off-site copies protect against the loss of a whole site.
+Bottled water often holds more plastic particles than tap water.
+Conventional treatment removes most particles larger than ten micrometres.
+Particle counts differ widely between laboratories using different detection limits.
+Synthetic textiles shed fibres that reach rivers through sewage.
+A scanning tunnelling microscope tip can slide single atoms across a cold metal surface.
+Hydrogen atoms are removed from passivated silicon one at a time by voltage pulses.
+A carbon monoxide molecule on the tip sharpens atomic force images.
+Tip changes during a scan are the main cause of failed atom placement.
+Each derived statement should link to the evidence and the agent that produced it.
+Superseding a claim keeps the old version readable for audit.
+Provenance records let a reader trace a conclusion back to its source document.
+Merging duplicate nodes must carry their provenance edges along.
+Tree canopy cools streets through shade and transpiration.
+Reflective roofs lower indoor temperature in buildings without cooling.
+Dark asphalt stores daytime heat and releases it after sunset.
+Night temperatures differ more between city and countryside than day temperatures.
+Guide RNAs tolerate some mismatches and can cut unintended sites.
+High fidelity nuclease variants reduce off target cleavage.
+Base editors change single letters without a double strand break.
+Whole genome sequencing of edited clones finds rare unintended edits.

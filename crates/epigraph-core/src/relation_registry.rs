@@ -177,7 +177,8 @@ pub const REGISTRY: &[RelationSpec] = &[
         ..EPISTEMIC
     },
     // Generator -> what it generated. Written activity -> claim (the git and
-    // literature ingests), span -> claim (`routes/spans.rs`) and agent ->
+    // literature ingests), span -> claim (stored edges only; the span
+    // routes are deleted) and agent ->
     // claim (the claim ingest's authorship). `claim` stays in the domain
     // because the lineage walk and the PROV-O export read a claim -> claim
     // `generated` edge as derivation; narrowing it waits for a measurement.

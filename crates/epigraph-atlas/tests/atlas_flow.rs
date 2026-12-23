@@ -9,9 +9,10 @@
 //! inserts on the superuser pool; tenancy that migration 070's triggers would
 //! stamp otherwise is forced by UPDATE, and every forced stamp is checked.
 
-#[path = "viewer_fixture.rs"]
+#[path = "../../epigraph-db/tests/viewer_fixture.rs"]
 mod fixture;
 
+use epigraph_atlas::atlas_flow::build_leaf_flow_edges;
 use epigraph_atlas_contract::{
     Edge, FlowBasis, Hierarchy, LeafLevel, LevelDocument, MapScope, Node, PlainNode, Switch,
     SCHEMA_VERSION,
@@ -21,7 +22,6 @@ use epigraph_db::repos::atlas_leaf::{
 };
 use epigraph_db::repos::atlas_map::AtlasMap;
 use epigraph_db::{AtlasFlowRepository, AtlasLeafRepository, AtlasMapRepository, DbError, Viewer};
-use epigraph_engine::atlas_flow::build_leaf_flow_edges;
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;

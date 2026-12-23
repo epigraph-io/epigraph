@@ -30,7 +30,12 @@ async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
             .await
             .expect("app-role ScopedPool");
     let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
-    build_scoped_test_server(plain, scoped)
+    let server = build_scoped_test_server(plain, scoped);
+    // Every `claims:admin` borrow records itself on the server agent's stamp,
+    // which migration 439's recorder admits only for the registered agent.
+    let agent = server.server_agent_id().await.expect("server agent");
+    register_mcp_server_agent(pool, agent).await;
+    server
 }
 
 fn human(agent: Uuid, scopes: &[&str]) -> AuthContext {
@@ -292,9 +297,9 @@ async fn an_owner_group_admin_retracts_and_a_reader_a_writer_or_a_retired_target
 /// `supersede_claim` does, and the act's write predicate is that stamp's. The
 /// retirement record and the edge still name the CALLER (the borrow lends
 /// row-level reach, not attribution: migration 389's setting, read by 398's
-/// guard), while the deferral, which CX02 binds to the session principal,
-/// names the server agent. Without `claims:admin` the same caller is refused by
-/// name.
+/// guard), and so does the deferral, which CX02 binds to the session principal
+/// or, on a recorded borrow, to its recorded caller (migration 439). Without
+/// `claims:admin` the same caller is refused by name.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_claims_admin_borrow_retracts_and_records_the_caller(pool: PgPool) {
     let server = app_role_server(&pool).await;
@@ -351,10 +356,18 @@ async fn a_claims_admin_borrow_retracts_and_records_the_caller(pool: PgPool) {
             .fetch_one(&pool)
             .await
             .expect("the deferral row");
+    assert_eq!(who, Some(a), "the deferral names the calling admin");
+    let lent: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT agent_id, details->>'server_agent_id' FROM security_events \
+          WHERE event_type = 'claims.admin_borrow'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("borrow audit rows");
     assert_eq!(
-        who,
-        Some(server_agent),
-        "calibration: the stamp was borrowed"
+        lent,
+        vec![(a, server_agent.to_string())],
+        "calibration: the stamp was borrowed, once"
     );
 }
 

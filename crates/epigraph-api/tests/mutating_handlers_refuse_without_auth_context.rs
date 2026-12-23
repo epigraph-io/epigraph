@@ -2,7 +2,7 @@
 //! A mutating handler refuses a request that carries no `AuthContext`
 //! (backlog 3b560cfe).
 //!
-//! These eleven handlers checked their scope (and, for the agent routes, that
+//! These seven handlers checked their scope (and, for the agent routes, that
 //! the caller is the target agent or an admin) only inside
 //! `if let Some(..) = auth_ctx { .. }`. With no `AuthContext` the block was
 //! skipped and the handler went on to write. Through `create_router` that
@@ -14,8 +14,10 @@
 //! The state's pool points at a port nothing listens on, so a handler that
 //! gets past its check fails on the database (or on validation) with some
 //! status other than 401, and nothing is written anywhere. MEASURED: on the
-//! tree before this change no arm answers 401. Ten answer 500 (they reached
-//! the database) and `create_evidence` answers 400 (it reached validation).
+//! tree before this change no arm answers 401. All answer 500 (they reached
+//! the database) except `create_evidence`, which answers 400 (it reached
+//! validation). Four task writes were arms here until the task routes were
+//! deleted (backlog a9ef44ac).
 //!
 //! `crud.rs::create_reasoning_trace` had the same shape and is not here: it is
 //! converted on another branch (`fix/backlog-b03`).
@@ -24,7 +26,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::routing::{delete, post, put};
 use axum::Router;
-use epigraph_api::routes::{agent_keys, agents, crud, papers, tasks};
+use epigraph_api::routes::{agent_keys, agents, crud, papers};
 use epigraph_api::state::{ApiConfig, AppState};
 use serde_json::json;
 use tower::ServiceExt;
@@ -48,10 +50,6 @@ fn bare_router() -> Router {
             "/agents/:id/keys/:key_id",
             delete(agent_keys::revoke_agent_key),
         )
-        .route("/tasks", post(tasks::create_task))
-        .route("/tasks/:id/assign", post(tasks::assign_task))
-        .route("/tasks/:id/complete", post(tasks::complete_task))
-        .route("/tasks/:id/fail", post(tasks::fail_task))
         .route("/evidence", post(crud::create_evidence))
         .route("/analyses", post(crud::create_analysis))
         .with_state(state)
@@ -82,26 +80,6 @@ async fn a_mutating_handler_without_an_auth_context_is_401() {
         ),
         (
             Method::POST,
-            "/tasks".into(),
-            json!({"description": "d", "task_type": "t"}),
-        ),
-        (
-            Method::POST,
-            format!("/tasks/{id}/assign"),
-            json!({"agent_id": id}),
-        ),
-        (
-            Method::POST,
-            format!("/tasks/{id}/complete"),
-            json!({"result": {}}),
-        ),
-        (
-            Method::POST,
-            format!("/tasks/{id}/fail"),
-            json!({"error": "e"}),
-        ),
-        (
-            Method::POST,
             "/evidence".into(),
             json!({"agent_id": id, "claim_id": id, "raw_content": "r", "evidence_type": {"type": "observation"}}),
         ),
@@ -112,7 +90,7 @@ async fn a_mutating_handler_without_an_auth_context_is_401() {
                    "agent_id": id, "input_evidence_ids": []}),
         ),
     ];
-    assert_eq!(arms.len(), 11);
+    assert_eq!(arms.len(), 7);
 
     let app = bare_router();
     let mut wrong = Vec::new();

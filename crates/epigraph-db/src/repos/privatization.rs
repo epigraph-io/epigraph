@@ -954,30 +954,42 @@ const SEAL_EVIDENCE_DIGEST_SENTINEL: &str =
 ///
 /// # Who can read it
 ///
-/// The row is UNATTRIBUTED (`agent_id` NULL). `security_events_read`
-/// (migration 169) admits a non-bypassing session to a row only through its
-/// own-principal arm, which a NULL `agent_id` never matches, or as an instance
-/// admin (an elevated session once admin scopes are armed). So no group
-/// member's application session reads it, and the maintenance role does.
+/// The maintenance session only (migration 445). Its RESTRICTIVE policy
+/// `security_events_seal_themes_read` requires `epigraph_bypass()` for a row
+/// of this type, on top of every permissive read arm, so an instance admin's
+/// application session does not read it either, elevated or not. The seal
+/// routes require an instance admin, so that covers the sealing actor's own
+/// session. The row is also UNATTRIBUTED (`agent_id` NULL).
 ///
-/// An instance admin's session DOES read it while admin scopes are unarmed
-/// (an elevated one once they are armed), as it reads every `security_events`
-/// row. The seal routes require an instance admin, so that includes the
-/// sealing actor's own session. Closing that needs a SELECT policy that
-/// admits only the maintenance role to this event type, or a maintenance-only
-/// table, either of which is a migration.
+/// # Who can write it
 ///
-/// # What it does not prove
+/// The maintenance session, which the seal runs on, or a maintenance-owned
+/// definer (445's `security_events_seal_themes_privileged`); an application
+/// session's INSERT is refused `42501`.
 ///
-/// `security_events_append` admits an unattributed row from any session, so a
-/// row of this type is not proof that a seal wrote it. A forged one can only
-/// make the relabel script re-derive a theme's label from its public members,
-/// which `--relabel-all` does for every theme; it discloses nothing.
+/// # When it says it was written
+///
+/// `created_at` is the time of the INSERT, not the transaction's start (the
+/// column default). The seal writes it while holding the privatization lock
+/// ([`PRIVATIZATION_LOCK_KEY`], taken by
+/// [`PrivatizationRepository::begin_batch_conn`]). The relabel script takes
+/// the same lock, reads the clock, then reads the records: every seal that
+/// held the lock before it has committed and is read, and every later one
+/// stamps its record after that clock reading. So the reading is a cutoff the
+/// next run can start from without missing a seal, as long as the server clock
+/// does not step back in between. With the transaction's
+/// start, a seal that began before the reading and committed after it was
+/// missed by both runs.
 pub const SEAL_THEMES_TOUCHED_EVENT: &str = "privatization.seal_themes_touched";
 
 /// The `details` key of a [`SEAL_THEMES_TOUCHED_EVENT`] row: a JSON array of
 /// theme ids (`claim_themes.id`).
 pub const SEAL_TOUCHED_THEME_IDS_KEY: &str = "touched_theme_ids";
+
+/// The text hashed into the one global privatization advisory lock
+/// ([`PrivatizationRepository::begin_batch_conn`]). `label_themes_llm.py`
+/// takes the same lock while it reads the seal records.
+pub const PRIVATIZATION_LOCK_KEY: &str = "epigraph.privatization";
 
 /// Which of a sealed claim's evidence rows the seal covers: those owned by the
 /// claim's OWNER (operator ruling R-78). A SQL predicate over the aliases `e`
@@ -2709,13 +2721,17 @@ impl PrivatizationRepository {
         for statement in [
             "SET LOCAL lock_timeout = '3s'",
             "SET LOCAL statement_timeout = '60s'",
-            "SELECT pg_advisory_xact_lock(hashtext('epigraph.privatization'))",
         ] {
             sqlx::query(statement)
                 .execute(&mut *conn)
                 .await
                 .map_err(|source| DbError::QueryFailed { source })?;
         }
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(PRIVATIZATION_LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+            .map_err(|source| DbError::QueryFailed { source })?;
         Ok(())
     }
 
@@ -4304,9 +4320,14 @@ impl PrivatizationRepository {
             // The theme LABEL channel (backlog ab53f23d). See
             // [`SEAL_THEMES_TOUCHED_EVENT`]: the ids are recorded for the
             // maintenance relabel, and `claim_themes` is not written.
+            // Stamped with the time of the INSERT, under the caller's
+            // privatization lock, so a relabel run can chain cutoffs; never
+            // earlier than the transaction's start, whatever the clock does.
             sqlx::query(
-                "INSERT INTO public.security_events (event_type, agent_id, success, details) \
-                 VALUES ($1, NULL, true, jsonb_build_object($2::text, to_jsonb($3::uuid[])))",
+                "INSERT INTO public.security_events \
+                        (event_type, agent_id, success, details, created_at) \
+                 VALUES ($1, NULL, true, jsonb_build_object($2::text, to_jsonb($3::uuid[])), \
+                         GREATEST(now(), clock_timestamp()))",
             )
             .bind(SEAL_THEMES_TOUCHED_EVENT)
             .bind(SEAL_TOUCHED_THEME_IDS_KEY)
