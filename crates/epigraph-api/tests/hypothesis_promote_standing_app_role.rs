@@ -585,3 +585,20 @@ async fn a_promotion_write_the_database_refuses_is_403(pool: PgPool) {
     assert_ne!(hypothesis_status(&w).await.as_deref(), Some("promoted"));
     assert_nothing_moved(&w, "write refused").await;
 }
+
+/// A frame row whose nullable `is_refinable` is unset serves status and promote:
+/// the loop reads its id, and the belief fold reads the default.
+#[sqlx::test(migrations = "../../migrations")]
+async fn frames_with_a_null_is_refinable_serve_status_and_promote(pool: PgPool) {
+    let w = world(pool, "2e64b8a2-null-frame").await;
+    sqlx::query("UPDATE frames SET is_refinable = NULL WHERE id = ANY($1)")
+        .bind(vec![w.hyp_frame, w.rv_frame])
+        .execute(&w.pool)
+        .await
+        .expect("unset is_refinable");
+    let s = status_of(&w, w.owner).await;
+    assert_eq!(s["promotion"]["ready"], true, "{s}");
+    let (status, body) = promote(w.addr, w.owner, w.claim).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hypothesis_status(&w).await.as_deref(), Some("promoted"));
+}

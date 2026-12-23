@@ -234,3 +234,18 @@ async fn a_reversed_or_retired_link_authors_no_hypothesis(pool: PgPool) {
     assert_eq!(outcome, "retired", "CALIBRATION: the link was live");
     assert_refused(&pool, &state, human, agent, "a retired link").await;
 }
+
+/// Creating a hypothesis reads its frame's id alone, so a frame row whose
+/// nullable `is_refinable` is unset takes one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_frame_with_a_null_is_refinable_takes_a_hypothesis(pool: PgPool) {
+    let state = hypothesis_state(&pool).await;
+    sqlx::query("UPDATE frames SET is_refinable = NULL WHERE name = 'hypothesis_assessment'")
+        .execute(&pool)
+        .await
+        .expect("unset is_refinable");
+    let (caller, group) = seed_agent_with_group(&pool, "hyp-null-frame").await;
+    let (answer, stored) = create(&pool, &state, caller, None).await;
+    answer.expect("create");
+    assert_eq!(stored, vec![(caller, group, Some(caller))]);
+}

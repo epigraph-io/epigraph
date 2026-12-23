@@ -140,10 +140,9 @@ async fn frame_named(
     viewer: &Viewer,
     name: &'static str,
 ) -> Result<Uuid, LoopError> {
-    FrameRepository::get_by_name(&mut *conn, viewer, name)
+    FrameRepository::id_by_name(&mut *conn, viewer, name)
         .await
         .map_err(reading("Failed to read the hypothesis's frame"))?
-        .map(|f| f.id)
         .ok_or(LoopError::FrameMissing(name))
 }
 
@@ -337,11 +336,11 @@ pub async fn hypothesis_status(
     // the claim's cache, so this status, the gate below and `get_belief` read
     // one value.
     let frame =
-        FrameRepository::get_by_name(&mut *conn, viewer, status_belief_frame(status.as_deref()))
+        FrameRepository::id_by_name(&mut *conn, viewer, status_belief_frame(status.as_deref()))
             .await
             .map_err(reading("Failed to read the hypothesis's frame"))?;
     let (bel_supported, bel_unsupported) = match frame {
-        Some(frame) => preview_claim_belief_on_frame(&mut *conn, viewer, id, frame.id)
+        Some(frame) => preview_claim_belief_on_frame(&mut *conn, viewer, id, frame)
             .await
             .map_err(folding("Failed to fold the hypothesis's belief"))?
             .map_or((0.0, 0.0), |fold| (fold.belief, fold.disbelief)),
