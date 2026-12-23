@@ -31,6 +31,11 @@
 //! * the same `update_with_evidence` is refused `not_writer`, nothing
 //!   written, once `H` is only a READER of `T` (the claim is still readable,
 //!   so the write arm decides), and refused once the link is retired;
+//! * on a PUBLIC `T` claim the same `update_with_evidence` moves the truth,
+//!   merges the labels and stores rows `T` owns (migration 466 and
+//!   `foreign_attach`); once `H` only reads `T`, once the link is retired, and
+//!   on another team's public claim, `A` is a non-owner (labels refused,
+//!   evidence its own, truth unmoved);
 //! * `share_claims_with_team` and `publicize_claims` by `A` stay refused
 //!   `refused_not_human` (migration 242), the grant notwithstanding.
 //!
@@ -912,4 +917,121 @@ async fn share_and_publicize_stay_refused_to_the_operated_agent(pool: PgPool) {
             .await
             .expect("claim");
     assert_eq!((vis.as_str(), owner), ("group", w.team), "nothing widened");
+}
+
+/// `(owner, writer_owned)` of every evidence row and BBA on `claim`.
+async fn attached_owners(pool: &PgPool, claim: Uuid) -> Vec<(Uuid, bool)> {
+    sqlx::query_as(
+        "SELECT owner_group_id, writer_owned FROM evidence WHERE claim_id = $1 \
+         UNION ALL \
+         SELECT owner_group_id, writer_owned FROM mass_functions WHERE claim_id = $1",
+    )
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("attached rows")
+}
+
+/// `A` attaches to a public `claim` as a non-owner: labels refused with nothing
+/// written; without labels the evidence lands as the caller's own, and the
+/// claim's truth and labels stay.
+async fn assert_attaches_as_a_non_owner(pool: &PgPool, w: &World, claim: Uuid, why: &str) {
+    let v = viewer(pool, w.agent).await;
+    let before = state_of(pool, claim).await;
+    let e = update_with_evidence(&w.server, &v, evidence_params(claim, &["run-x"]), None)
+        .await
+        .expect_err("labels on a public claim the caller does not own");
+    assert!(
+        e.message.contains("cannot relabel claim"),
+        "{why}: the labels refusal: {e:?}"
+    );
+    assert_eq!(
+        state_of(pool, claim).await,
+        before,
+        "{why}: nothing written"
+    );
+
+    update_with_evidence(&w.server, &v, evidence_params(claim, &[]), None)
+        .await
+        .unwrap_or_else(|e| panic!("{why}: a non-owner may attach evidence: {e:?}"));
+    let after = state_of(pool, claim).await;
+    assert_eq!(
+        (&after.0, after.1, after.3),
+        (&before.0, before.1, before.3 + 1),
+        "{why}: labels and truth are the owner's; one evidence row landed"
+    );
+    let owners = attached_owners(pool, claim).await;
+    assert!(
+        !owners.is_empty() && owners.iter().all(|(o, own)| *own && *o != w.team),
+        "{why}: the attached rows are the caller's: {owners:?}"
+    );
+}
+
+/// The public half of the reported case: a team's public claim takes the
+/// operated agent's evidence, label and truth move like its group-visible one,
+/// and what is stored is the team's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agent_attaches_to_its_operators_public_team_claim_as_the_team(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    let claim = public_team_claim(&pool, w.human, w.team, "attach").await;
+    let (_, before, ..) = state_of(&pool, claim).await;
+
+    update_with_evidence(&w.server, &v, evidence_params(claim, &["run-x"]), None)
+        .await
+        .expect("evidence and a label on the operator's public team claim");
+
+    let (labels, truth, _, evidence, bbas) = state_of(&pool, claim).await;
+    assert_eq!(evidence, 1, "the evidence landed");
+    assert_eq!(bbas, 2, "the agent's BBA and the author's seed");
+    assert_eq!(labels, vec!["run-x".to_string()], "the label merged");
+    assert!(truth > before, "the truth moved: {before} -> {truth}");
+    let owners = attached_owners(&pool, claim).await;
+    assert_eq!(
+        owners,
+        vec![(w.team, false); 3],
+        "every attached row is the team's"
+    );
+    let source: Option<Uuid> = sqlx::query_scalar(
+        "SELECT source_agent_id FROM mass_functions WHERE claim_id = $1 \
+            AND evidence_id IS NOT NULL",
+    )
+    .bind(claim)
+    .fetch_one(&pool)
+    .await
+    .expect("the evidence BBA");
+    assert_eq!(source, Some(w.agent), "filed by the acting agent");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn without_the_grant_a_public_team_claim_is_attached_to_as_a_non_owner(pool: PgPool) {
+    let w = world(&pool).await;
+
+    let other_team = team(&pool).await;
+    let (stranger, _) = fixture::seed_human_operator(&pool, "bc68d4f8-stranger").await;
+    add_member(&pool, other_team, stranger, "admin").await;
+    let theirs = public_team_claim(&pool, stranger, other_team, "theirs").await;
+    assert_attaches_as_a_non_owner(&pool, &w, theirs, "a team the operator is not in").await;
+
+    let read_only = public_team_claim(&pool, w.human, w.team, "reader").await;
+    for (role, claim) in [("reader", Some(read_only)), ("admin", None)] {
+        sqlx::query("UPDATE group_memberships SET role = $3 WHERE group_id = $1 AND agent_id = $2")
+            .bind(w.team)
+            .bind(w.human)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .expect("set the operator's role");
+        if let Some(claim) = claim {
+            assert_attaches_as_a_non_owner(&pool, &w, claim, "an operator who only reads").await;
+        }
+    }
+
+    let unlinked = public_team_claim(&pool, w.human, w.team, "retired").await;
+    sqlx::query("UPDATE operator_links SET retired = true WHERE agent_id = $1")
+        .bind(w.agent)
+        .execute(&pool)
+        .await
+        .expect("retire the link");
+    assert_attaches_as_a_non_owner(&pool, &w, unlinked, "a retired link").await;
 }

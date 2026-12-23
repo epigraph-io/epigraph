@@ -1461,7 +1461,10 @@ pub(crate) async fn wire_attached_evidence_in_tx(
 ///   not it authored the claim: a team's claims are the team's, and a
 ///   colleague's evidence is evidence (`truth_written = true`,
 ///   `evidence_owner = "claim_owner"`);
-/// * a caller outside that group never does. On a group-private claim it
+/// * an operated agent does so too on a claim, group-visible or public, of a
+///   team its live human operator writes, holding no membership of its own
+///   (migrations 392 and 466);
+/// * any other caller outside that group never does. On a group-private claim it
 ///   cannot read, the call is refused as not found with nothing written; on
 ///   a PUBLIC claim it may attach to (migration 114), the evidence and its
 ///   BBA are its own and the claim row stays its owner's (`truth_written =

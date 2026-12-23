@@ -7737,6 +7737,23 @@ the commit that closes it. No block is open.
   and APIs from before 459 keep working on it. **Validated on a throwaway
   database when written.**
 
+- **466**: `operator_team_public_attach_inherits` (backlog bc68d4f8; completes 392). What an operated
+  agent attaches to a PUBLIC claim of a team its live human operator writes is that team's row, as it
+  already is on the team's group-visible claims. Re-states 114's `epigraph_attach_writer_owner()`
+  (md5 precondition on 114's body, 55000 otherwise; SECURITY INVOKER, owner, ACL and path unchanged)
+  with one arm: an `evidence` or `mass_functions` row on a public claim owned by a team in
+  `epigraph_session_operator_teams(<class>)` inherits the claim's owner when it is a row 392's
+  INSERT policies admit (a BBA filed by the acting agent, or a `truth_value_seed` / `edge_factor`).
+  Every other row keeps 114's answer, `reasoning_traces` and `challenges` included. The Rust half,
+  `foreign_attach.rs::FOREIGN_PUBLIC_CLAIM`, stops counting such a claim as another party's, so
+  `update_with_evidence` moves its truth and merges labels. Pinned by
+  `epigraph-db/tests/operated_agent_team_writer_grant.rs` and
+  `epigraph-mcp/tests/operated_agent_team_writes_app_role.rs`. Rows stored before 466 are not
+  re-owned; because evidence is de-duplicated per owner, a body the agent attached before 466 can be
+  attached once more, as the team's. Undo: `docs/runbooks/466-undo.sql`, BEFORE `392-undo.sql`.
+  **Deploy order:** any (an attach lands with either half alone); migration first is usual.
+  **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

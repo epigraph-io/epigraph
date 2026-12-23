@@ -1337,6 +1337,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          same stamped transaction on which the claim is read through the caller's viewer.",
     ),
     (
+        "foreign_attach.rs",
+        "is_operator_team_public_claim",
+        "ROUTING QUESTION, as `is_foreign_public_claim` above (migrations 392 and 466): one \
+         boolean, whether this PUBLIC claim is owned by a team the stamped session's live human \
+         operator writes, on the session's own RLS-filtered read. Its caller, the novelty gate's \
+         `corroborate`, read the claim through the caller's viewer on the same transaction.",
+    ),
+    (
         "claim.rs",
         "supersede_conn",
         "WRITE. The body of `supersede`, moved onto a caller-owned connection so the HTTP route \

@@ -1811,7 +1811,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // on the author-stamped transaction, after the claim's tenancy was read through the viewer
     // (`ClaimRepository::tenancy_of_conn`); opener: `claim_helper::begin_author_stamped_tx_for`;
     // authority: `ClaimRepository::claims_not_writable_on_session` (may the session write the
-    // claim's group: ids only) and `foreign_attach::is_foreign_public_claim` (a boolean).
+    // claim's group: ids only), `foreign_attach::is_foreign_public_claim` and
+    // `foreign_attach::is_operator_team_public_claim` (a boolean each).
     (
         "novelty_gate.rs",
         "corroborate",
@@ -1821,6 +1822,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx_for",
             "claim_helper::emit_verb_edge_best_effort",
             "foreign_attach::is_foreign_public_claim",
+            "foreign_attach::is_operator_team_public_claim",
         ],
     ),
     // stamped: `PaperRepository::source_digest` (#1241: migration 377's digest

@@ -1428,3 +1428,82 @@ async fn a_failed_read_back_still_reports_the_committed_corroboration(pool: PgPo
         );
     }
 }
+
+/// The operated agent of a team's human submits a public paraphrase of the
+/// team's PUBLIC claim, holding no membership of its own there. It corroborates
+/// (rather than inserting a duplicate), and the evidence and BBA it adds are
+/// the team's (migrations 392 and 466, backlog bc68d4f8); the claim's
+/// truth_value and labels stay as they were.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agents_paraphrase_corroborates_its_operators_public_team_claim(pool: PgPool) {
+    binary_truth(&pool).await;
+    let t = team(&pool, "corro-operator-team").await;
+    let (human, _) = fixture::seed_human_operator(&pool, "corro-human").await;
+    add_member(&pool, t, human, "admin").await;
+    let (b, _) = fixture::seed_agent_with_group(&pool, "corro-operated").await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, b, human)
+            .await
+            .expect("live link");
+    }
+    let server = app_server(&pool).await;
+
+    let original = "The dryer vents humid air twice per batch";
+    let claim = parse_uuid_field(
+        &submit_as(
+            &pool,
+            &server,
+            human,
+            submit(original, "dryer log A", "team", Some(t), &["thermal"]),
+        )
+        .await,
+        "claim_id",
+    );
+    // The owner is kept, as the publicize definers do.
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT set_config('epigraph.allow_declassify', 'yes', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("the publicize setting");
+    sqlx::query("UPDATE claims SET visibility = 'public' WHERE id = $1")
+        .bind(claim)
+        .execute(&mut *tx)
+        .await
+        .expect("publish the team claim");
+    tx.commit().await.expect("commit");
+    let before = claim_state(&pool, claim).await;
+
+    let paraphrase = "Twice per batch the dryer vents humid air";
+    let b_evidence = "dryer log B";
+    let body = submit_as(
+        &pool,
+        &server,
+        b,
+        submit(paraphrase, b_evidence, "public", None, &[]),
+    )
+    .await;
+
+    assert_eq!(body["claim_id"], claim.to_string(), "{body}");
+    assert!(claims_with_content(&pool, paraphrase).await.is_empty());
+    let evidence = evidence_with_body(&pool, claim, b_evidence).await;
+    assert_eq!(evidence.len(), 1, "{evidence:?}");
+    assert_eq!(
+        (evidence[0].1, evidence[0].3),
+        (t, false),
+        "the evidence is the team's: {evidence:?}"
+    );
+    let bbas: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT owner_group_id, writer_owned FROM mass_functions \
+          WHERE claim_id = $1 AND source_agent_id = $2",
+    )
+    .bind(claim)
+    .bind(b)
+    .fetch_all(&pool)
+    .await
+    .expect("the agent's BBA");
+    assert_eq!(bbas, vec![(t, false)]);
+    let after = claim_state(&pool, claim).await;
+    assert_eq!(after.truth_value, before.truth_value);
+    assert_eq!(after.labels, before.labels);
+}
