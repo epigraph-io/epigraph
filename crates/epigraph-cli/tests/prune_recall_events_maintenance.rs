@@ -80,13 +80,32 @@ struct Run {
 }
 
 fn run(database_url: &str, maintenance_url: Option<&str>) -> Run {
+    run_with(
+        database_url,
+        maintenance_url,
+        &["--retention-days", RETENTION_DAYS],
+        None,
+    )
+}
+
+/// [`run`] with the caller's own arguments and, when given,
+/// `RECALL_EVENTS_RETENTION_DAYS`.
+fn run_with(
+    database_url: &str,
+    maintenance_url: Option<&str>,
+    args: &[&str],
+    env_days: Option<&str>,
+) -> Run {
     let mut cmd = Command::new(PRUNE);
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("DATABASE_URL", database_url)
         .env("RUST_LOG", "warn")
-        .args(["--retention-days", RETENTION_DAYS])
+        .args(args)
         .current_dir(std::env::temp_dir());
+    if let Some(d) = env_days {
+        cmd.env("RECALL_EVENTS_RETENTION_DAYS", d);
+    }
     if let Some(m) = maintenance_url {
         cmd.env("MAINTENANCE_DATABASE_URL", m);
     }
@@ -209,6 +228,69 @@ async fn a_maintenance_login_prunes_expired_recall_and_telemetry_rows(pool: PgPo
         (Some(0), false, true, false, true, true),
         "(exit, expired recall, fresh recall, expired telemetry, fresh telemetry, expired \
          provenance): only the two expired retention rows may go"
+    );
+}
+
+/// A retention window of 0 or fewer days is refused, from the flag or from
+/// `RECALL_EVENTS_RETENTION_DAYS`, with an error naming the value, and nothing
+/// is deleted. The control is a positive window from the environment, which
+/// still prunes.
+///
+/// Verified to fail when such a value falls back to the default: the job exits
+/// 0 and prunes on a 90-day window nobody asked for.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_window_of_zero_or_fewer_days_is_refused_and_deletes_nothing(pool: PgPool) {
+    let s = seed(&pool).await;
+    let (maint_role, maint_url) = create_login(&pool, "epigraph_maintenance").await;
+    let refused = [
+        run_with(
+            &maint_url,
+            Some(&maint_url),
+            &["--retention-days", "0"],
+            None,
+        ),
+        run_with(&maint_url, Some(&maint_url), &["--retention-days=-5"], None),
+        run_with(&maint_url, Some(&maint_url), &[], Some("0")),
+        run_with(&maint_url, Some(&maint_url), &["--dry-run"], Some("-5")),
+    ];
+    let mut kept = Vec::new();
+    for (table, id) in [
+        ("recall_events", s.recall_expired),
+        ("events", s.telemetry_expired),
+    ] {
+        kept.push(present(&pool, table, id).await);
+    }
+    let control = run_with(&maint_url, Some(&maint_url), &[], Some("90"));
+    drop_login(&pool, &maint_role).await;
+
+    for (r, value) in refused.iter().zip(["0", "-5", "0", "-5"]) {
+        assert_ne!(
+            r.code,
+            Some(0),
+            "a window of {value} days ran\nstdout: {}\nstderr: {}",
+            r.stdout,
+            r.stderr
+        );
+        assert!(
+            r.stderr.contains(&format!("invalid value '{value}'"))
+                && r.stderr.contains("--retention-days"),
+            "the refusal names the value and the option: {}",
+            r.stderr
+        );
+    }
+    assert_eq!(kept, [true, true], "a refused run deleted an expired row");
+    assert_eq!(
+        control.code,
+        Some(0),
+        "CALIBRATION: a positive window from the environment runs\nstderr: {}",
+        control.stderr
+    );
+    assert!(
+        control
+            .stdout
+            .contains("deleted 1 recall_events + 1 telemetry events older than 90 days"),
+        "CALIBRATION: {}",
+        control.stdout
     );
 }
 
