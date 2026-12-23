@@ -374,3 +374,146 @@ async fn create_frames_never_quotes_or_binds_a_group_claim(pool: PgPool) {
     .expect("count group-claim bindings");
     assert_eq!(bound, 0, "no group claim is bound to an auto frame");
 }
+
+/// Seed a claim with a chosen id, so its place in the clustering input
+/// (ordered by id) is known.
+async fn seed_claim_at(pool: &PgPool, id: u128, agent: Uuid, content: &str, emb: &str) -> Uuid {
+    let id = Uuid::from_u128(id);
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, embedding) \
+         VALUES ($1, $2, sha256($2::bytea), 0.5, $3, $4::vector)",
+    )
+    .bind(id)
+    .bind(content)
+    .bind(agent)
+    .bind(emb)
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    id
+}
+
+/// One cluster's member: mostly `axis`, leaning towards `lean`.
+fn leaning(axis: usize, lean: usize) -> String {
+    let mut v = vec![0.0f32; DIM];
+    v[axis] = 1.0;
+    v[lean] = 0.3;
+    let body: Vec<String> = v.iter().map(f32::to_string).collect();
+    format!("[{}]", body.join(","))
+}
+
+fn create_two_frames(url: &str) -> Run {
+    dekg(&[
+        "migrate",
+        "create-frames",
+        "--db-url",
+        url,
+        "--k-min",
+        "2",
+        "--k-max",
+        "2",
+        "--min-claims",
+        "3",
+    ])
+}
+
+async fn auto_frames(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM frames WHERE name LIKE 'Auto-frame-%'")
+        .fetch_one(pool)
+        .await
+        .expect("count frames")
+}
+
+/// Each claim is bound to the hypothesis whose own claim it is closest to.
+/// The three hypotheses of the first cluster are its first three claims,
+/// leaning three different ways; the next three claims lean 2, 2, 0, which no
+/// rule based on their position gives.
+#[sqlx::test(migrations = "../../migrations")]
+async fn create_frames_binds_each_claim_to_its_nearest_hypothesis(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let mut expected = Vec::new();
+    for (n, hypothesis) in [0usize, 1, 2, 2, 2, 0].into_iter().enumerate() {
+        let id = seed_claim_at(
+            &pool,
+            1 + n as u128,
+            agent,
+            &format!("nearest hypothesis, member {n}"),
+            &leaning(0, 100 + hypothesis),
+        )
+        .await;
+        expected.push((id, hypothesis as i32));
+    }
+    for n in 0..3u8 {
+        seed_claim_at(
+            &pool,
+            100 + u128::from(n),
+            agent,
+            &format!("nearest hypothesis, other cluster {n}"),
+            &embedding(10, f32::from(n) * 0.01),
+        )
+        .await;
+    }
+    let url = fixture::database_url_for(&pool).await;
+    let r = create_two_frames(&url);
+    assert_eq!(r.code, 0, "{}", r.show());
+
+    for (claim, hypothesis) in expected {
+        let bound: Vec<(i32, String)> = sqlx::query_as(
+            "SELECT cf.hypothesis_index, f.hypotheses[cf.hypothesis_index + 1] \
+               FROM claim_frames cf JOIN frames f ON f.id = cf.frame_id \
+              WHERE cf.claim_id = $1 AND f.name LIKE 'Auto-frame-%'",
+        )
+        .bind(claim)
+        .fetch_all(&pool)
+        .await
+        .expect("read binding");
+        assert_eq!(
+            bound,
+            vec![(
+                hypothesis,
+                format!("nearest hypothesis, member {hypothesis}")
+            )],
+            "claim {claim}"
+        );
+    }
+}
+
+/// A binding refused part-way leaves no frame behind, so the command can be
+/// run again once the cause is gone (frame names are unique).
+#[sqlx::test(migrations = "../../migrations")]
+async fn create_frames_writes_all_or_nothing(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    for (axis, label) in [(0usize, "alpha"), (10usize, "beta")] {
+        for j in 0..3u8 {
+            let emb = embedding(axis, f32::from(j) * 0.01);
+            seed_claim(&pool, agent, &format!("atomic run {label} {j}"), &emb).await;
+        }
+    }
+    // Refuses the binding of one claim of each cluster, so at least one frame
+    // and some bindings come before the refusal in any order.
+    for sql in [
+        "CREATE FUNCTION refuse_test_binding() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF (SELECT content FROM claims WHERE id = NEW.claim_id) LIKE 'atomic run % 2' THEN \
+             RAISE EXCEPTION 'refused by the test'; \
+           END IF; \
+           RETURN NEW; \
+         END $$",
+        "CREATE TRIGGER refuse_test_binding BEFORE INSERT ON claim_frames \
+         FOR EACH ROW EXECUTE FUNCTION refuse_test_binding()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect("test trigger");
+    }
+    let url = fixture::database_url_for(&pool).await;
+    let r = create_two_frames(&url);
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert_eq!(auto_frames(&pool).await, 0, "{}", r.show());
+
+    sqlx::query("DROP TRIGGER refuse_test_binding ON claim_frames")
+        .execute(&pool)
+        .await
+        .expect("drop test trigger");
+    let again = create_two_frames(&url);
+    assert_eq!(again.code, 0, "{}", again.show());
+    assert_eq!(auto_frames(&pool).await, 2, "{}", again.show());
+}

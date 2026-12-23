@@ -1209,7 +1209,8 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
             //    copied into a row every authenticated reader can list, and
             //    its frame binding would name a hypothesis space built from
             //    other groups' text. Group claims are left out of the
-            //    clustering entirely.
+            //    clustering entirely. (A retired claim has no embedding,
+            //    `chk_deprecated_no_embedding`.)
             let rows: Vec<(Uuid, String, Vec<f32>)> = sqlx::query_as(
                 r#"SELECT id, content, embedding::real[]
                    FROM claims
@@ -1273,10 +1274,8 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
                         .sum();
                     total_dist += dist;
                 }
-                let score = -total_dist / n_claims as f64; // negative inertia (higher = better)
-
-                // Penalize too many clusters (elbow heuristic)
-                let penalized_score = score * (1.0 - 0.05 * k as f64);
+                let penalized_score =
+                    epigraph_cli::dekg_frames::cluster_count_score(total_dist / n_claims as f64, k);
 
                 if penalized_score > best_score {
                     best_score = penalized_score;
@@ -1295,7 +1294,10 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
 
             let labels: Vec<usize> = model.predict(&dataset).iter().copied().collect();
 
-            // 5. Create frames for each cluster
+            // 5. Create frames for each cluster, all in one transaction: a
+            //    frame name is unique, so a frame left behind by a run that
+            //    failed on its bindings would refuse the re-run.
+            let mut tx = pool.begin().await.context("begin create-frames")?;
             let mut frames_created = 0;
             let mut claims_assigned = 0u64;
 
@@ -1346,6 +1348,43 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
                         cluster_claims.len()
                     );
                 } else {
+                    // The clustering can outlast a retirement or a change of
+                    // audience. A claim that no longer qualifies must not be
+                    // quoted or bound; the quoted ones are locked until the
+                    // frame that quotes them is committed.
+                    let quoted: Vec<Uuid> = cluster_claims
+                        .iter()
+                        .take(hypotheses.len())
+                        .map(|(_, id, _)| **id)
+                        .collect();
+                    let still_quotable: Vec<Uuid> = sqlx::query_scalar(
+                        "SELECT id FROM claims \
+                          WHERE id = ANY($1) AND is_current AND visibility = 'public' \
+                            FOR SHARE",
+                    )
+                    .bind(&quoted)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .context("re-check the quoted claims")?;
+                    if still_quotable.len() != quoted.len() {
+                        anyhow::bail!(
+                            "a claim quoted by '{frame_name}' was retired or restricted during \
+                             the run; nothing was written, run the command again"
+                        );
+                    }
+                    let member_ids: Vec<Uuid> =
+                        cluster_claims.iter().map(|(_, id, _)| **id).collect();
+                    let still_members: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+                        "SELECT id FROM claims \
+                          WHERE id = ANY($1) AND is_current AND visibility = 'public'",
+                    )
+                    .bind(&member_ids)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .context("re-check the cluster's claims")?
+                    .into_iter()
+                    .collect();
+
                     // Create frame. `frames.hypotheses` is `text[]`
                     // (migration 001), so the names bind as a `Vec<String>`;
                     // a `serde_json::Value` binds as `jsonb`, which Postgres
@@ -1361,22 +1400,35 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
                     .bind(&hypotheses)
                     .bind(epigraph_core::TenancyDecl::instance_wide().visibility_bind())
                     .bind(epigraph_core::TenancyDecl::instance_wide().owner_group_bind())
-                    .fetch_one(&pool)
+                    .fetch_one(&mut *tx)
                     .await
                     .context("Failed to create frame")?;
 
                     let frame_id = frame_row.0;
-                    println!("  Created frame {} '{}'", frame_id, frame_name);
+                    println!("  Creating frame {} '{}'", frame_id, frame_name);
 
-                    // Assign claims. Rows written, not attempted; a failed
-                    // insert stops the run instead of being discarded and
-                    // counted (pinned by tests/dekg_create_frames_assign.rs).
-                    let assignments: Vec<(usize, Uuid)> = cluster_claims
+                    // Assign each claim to the hypothesis whose claim it is
+                    // nearest to. Rows written, not attempted; a failed insert
+                    // stops the run instead of being discarded and counted
+                    // (pinned by tests/dekg_create_frames_assign.rs).
+                    let hypothesis_embeddings: Vec<&[f32]> = cluster_claims
                         .iter()
-                        .map(|(h_idx, claim_id, _)| (*h_idx, **claim_id))
+                        .take(hypotheses.len())
+                        .map(|(row, _, _)| rows[*row].2.as_slice())
+                        .collect();
+                    let assignments: Vec<(Uuid, usize)> = cluster_claims
+                        .iter()
+                        .filter(|(_, id, _)| still_members.contains(id))
+                        .filter_map(|(row, id, _)| {
+                            let nearest = epigraph_cli::dekg_frames::nearest_hypothesis(
+                                &rows[*row].2,
+                                &hypothesis_embeddings,
+                            )?;
+                            Some((**id, nearest))
+                        })
                         .collect();
                     claims_assigned += epigraph_cli::dekg_frames::assign_claims_to_frame(
-                        &pool,
+                        &mut tx,
                         frame_id,
                         &assignments,
                         hypotheses.len(),
@@ -1386,6 +1438,8 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
                     frames_created += 1;
                 }
             }
+
+            tx.commit().await.context("commit create-frames")?;
 
             if dry_run {
                 println!("\n  DRY RUN — no frames created");
