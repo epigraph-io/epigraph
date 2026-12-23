@@ -16,6 +16,8 @@
 //!   (they share ONE check, `check_link_request`).
 //! * A refold the database refuses drops no row: `per_edge` keeps the edge
 //!   and names the target `refold_failed`; `all_or_nothing` rolls back.
+//! * Rows are written in target-id order and reported in input order, so two
+//!   batches over the same targets in opposite orders both complete.
 //! * An HTTP caller writes with its own identity and reads through its own
 //!   viewer; an `existing` re-hit and a `warn`-mode compound row report what
 //!   `link_epistemic` reports.
@@ -978,4 +980,58 @@ async fn warn_mode_writes_a_compound_contradiction_and_flags_the_row(pool: PgPoo
         "{resp}"
     );
     assert_eq!(edges_among(&pool, &[s, compound]).await, 1);
+}
+
+/// Two batches over the same targets, one in reverse, run at once: every row
+/// of both is written and wired, in both modes. Rows are written in target-id
+/// order, so neither batch holds a target the other's earlier row needs.
+#[sqlx::test(migrations = "../../migrations")]
+async fn overlapping_batches_in_opposite_orders_write_every_row(pool: PgPool) {
+    const TARGETS: usize = 40;
+    let server = server(&pool).await;
+    for (mode, round) in [
+        (BatchLinkMode::PerEdge, 0),
+        (BatchLinkMode::AllOrNothing, 0),
+        (BatchLinkMode::PerEdge, 1),
+        (BatchLinkMode::AllOrNothing, 1),
+    ] {
+        let mut targets = Vec::with_capacity(TARGETS);
+        for _ in 0..TARGETS {
+            targets.push(seed_claim_with_belief(&pool, 0.2, 0.9, Some(0.6)).await);
+        }
+        let mut calls = Vec::new();
+        for reversed in [false, true] {
+            let source = seed_claim_with_belief(&pool, 0.8, 0.95, Some(0.6)).await;
+            let mut order = targets.clone();
+            if reversed {
+                order.reverse();
+            }
+            let params = batch(
+                order.iter().map(|t| edge(source, *t, "supports")).collect(),
+                mode,
+                false,
+            );
+            let (server, pool) = (server.clone(), pool.clone());
+            calls.push(tokio::spawn(async move {
+                let viewer = fixture::public_viewer(&pool).await;
+                (order, run(&server, &viewer, params).await)
+            }));
+        }
+        for call in calls {
+            let (order, resp) = call.await.expect("the batch");
+            let rows = resp["results"].as_array().expect("results");
+            assert_eq!(rows.len(), TARGETS);
+            for (i, (row, target)) in rows.iter().zip(&order).enumerate() {
+                assert_eq!(row["index"], i, "{mode:?} {round}: {row}");
+                assert_eq!(row["belief_target_claim_id"], target.to_string(), "{row}");
+                assert_eq!(row["status"], "created", "{mode:?} {round}: {row}");
+                assert_eq!(row["belief_wired"], true, "{mode:?} {round}: {row}");
+            }
+        }
+        assert_eq!(
+            edge_bbas_on(&pool, &targets).await,
+            2 * TARGETS as i64,
+            "{mode:?} {round}: one BBA per edge"
+        );
+    }
 }
