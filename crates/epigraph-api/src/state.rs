@@ -868,9 +868,12 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // Workflow rows (183, ruling R-74): given tenancy columns and FORCEd by
     // that migration, on the same precedent.
     "workflows",
+    // The readable-set epochs (452, backlog f5b980b5; 210's
+    // `atlas_map_epochs` before it), FORCEd by the migration that creates
+    // them, on the same precedent.
+    "readable_set_epochs",
     // Atlas team maps (210, backlog 77f4bf09): created with tenancy columns
     // and FORCEd by that migration, on the same precedent.
-    "atlas_map_epochs",
     "atlas_map_runs",
     "atlas_map_levels",
     // Hierarchical outcome reports (221, backlog 9928b61f), FORCEd by the
@@ -1304,6 +1307,10 @@ const TENANCY_TRIGGERS_074: &[(&str, &str)] = &[
 /// unconditional entry would refuse every database that has not reached 210.
 /// The marker is a FUNCTION, not a trigger: a gate keyed on the trigger would
 /// vanish with the very trigger whose absence it exists to catch.
+///
+/// Migration 452 replaces these triggers and drops the markers, so this tier
+/// is live only on a database between the two; [`TENANCY_TRIGGERS_452`] takes
+/// over.
 #[cfg(feature = "db")]
 const TENANCY_TRIGGERS_210: &[(&str, &str)] = &[
     ("atlas_map_epochs", "atlas_map_epochs_require_tenancy"),
@@ -1314,9 +1321,9 @@ const TENANCY_TRIGGERS_210: &[(&str, &str)] = &[
     ("evidence", "evidence_atlas_map_stale"),
 ];
 
-/// The markers that migration 210 has run: the three functions its staleness
-/// triggers use. Any one present means 210 ran; its documented undo
-/// (`docs/runbooks/210-undo.sql`) drops all three.
+/// The markers that migration 210 has run and 452 has not: the three functions
+/// 210's staleness triggers use. Its documented undo
+/// (`docs/runbooks/210-undo.sql`) and 452 each drop all three.
 #[cfg(feature = "db")]
 const MIGRATION_210_MARKERS: &[&str] = &[
     "epigraph_atlas_map_bump",
@@ -1507,6 +1514,39 @@ const MIGRATION_426_MARKERS: &[&str] = &[
     "epigraph_experiment_result_inherit_tenancy",
     "epigraph_claim_experiments_follow",
     "epigraph_experiment_results_follow",
+];
+
+/// The triggers **migration 452** (backlog f5b980b5, the readable-set epochs)
+/// leaves in place of 197's and 210's, as `(relation, trigger)`: the
+/// require-tenancy root triggers of the epochs and of the two Atlas map
+/// tables, the narrowing triggers on `claims` and `edges`, and the shift
+/// triggers on `claims`, `edges` and `evidence`. A dropped or disabled one of
+/// the last five is the silent case: a row leaves a readable set, no epoch
+/// moves, and a stored aggregate that still counts it goes on being served.
+///
+/// Required **only when one of [`MIGRATION_452_MARKERS`] exists**, for the
+/// reasons [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_452: &[(&str, &str)] = &[
+    ("readable_set_epochs", "readable_set_epochs_require_tenancy"),
+    ("atlas_map_runs", "atlas_map_runs_require_tenancy"),
+    ("atlas_map_levels", "atlas_map_levels_require_tenancy"),
+    ("claims", "claims_audience_narrowed"),
+    ("edges", "edges_audience_narrowed"),
+    ("claims", "claims_audience_shifted"),
+    ("edges", "edges_audience_shifted"),
+    ("evidence", "evidence_audience_shifted"),
+];
+
+/// The markers that migration 452 has run: the four functions its epoch
+/// triggers use. Any one present means 452 ran; its documented undo
+/// (`docs/runbooks/452-undo.sql`) drops all four.
+#[cfg(feature = "db")]
+const MIGRATION_452_MARKERS: &[&str] = &[
+    "epigraph_readable_set_narrowed",
+    "epigraph_readable_set_bump",
+    "epigraph_readable_set_shifted",
+    "epigraph_readable_set_shifted_row",
 ];
 
 impl AppState {
@@ -2394,6 +2434,8 @@ impl AppState {
     ///   * [`TENANCY_TRIGGERS_426`] is required only once any of
     ///     [`MIGRATION_426_MARKERS`] — 426's experiment stamps and follow
     ///     functions — is present.
+    ///   * [`TENANCY_TRIGGERS_452`] is required only once any of
+    ///     [`MIGRATION_452_MARKERS`] — 452's epoch functions — is present.
     ///   * [`TENANCY_TRIGGERS_457`] is required only once
     ///     [`MIGRATION_457_MARKERS`] — 457's written-tenancy recorder — is
     ///     present.
@@ -2419,6 +2461,9 @@ impl AppState {
                      OR t.tgname IN ('edges_tenancy','claims_propagate_tenancy', \
                                      'claims_block_widening', 'claims_atlas_map_stale', \
                                      'edges_atlas_map_stale', 'evidence_atlas_map_stale', \
+                                     'claims_audience_narrowed', 'edges_audience_narrowed', \
+                                     'claims_audience_shifted', 'edges_audience_shifted', \
+                                     'evidence_audience_shifted', \
                                      'provenance_log_record_written_tenancy')) \
               ORDER BY c.relname, t.tgname",
         )
@@ -2452,6 +2497,7 @@ impl AppState {
                 .chain(TENANCY_TRIGGERS_420.iter())
                 .chain(TENANCY_TRIGGERS_421.iter())
                 .chain(TENANCY_TRIGGERS_426.iter())
+                .chain(TENANCY_TRIGGERS_452.iter())
                 .chain(TENANCY_TRIGGERS_457.iter())
                 .map(|(rel, _)| (*rel).to_string())
                 .collect::<Vec<_>>(),
@@ -2468,8 +2514,8 @@ impl AppState {
         // the trigger actually lives in, and a hand-edited migrations table
         // would otherwise decide a safety check.
         // One read for every marker-gated tier (210's, 240's, 363's, 368's,
-        // 420's, 421's, 426's and 457's), so the boot check keeps a single
-        // catalog probe.
+        // 420's, 421's, 426's, 452's and 457's), so the boot check keeps a
+        // single catalog probe.
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT p.proname::text FROM pg_proc p \
                JOIN pg_namespace n ON n.oid = p.pronamespace \
@@ -2485,6 +2531,7 @@ impl AppState {
                 .chain(MIGRATION_420_MARKERS.iter().copied())
                 .chain(MIGRATION_421_MARKERS.iter().copied())
                 .chain(MIGRATION_426_MARKERS.iter().copied())
+                .chain(MIGRATION_452_MARKERS.iter().copied())
                 .chain(MIGRATION_457_MARKERS.iter().copied())
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
@@ -2512,6 +2559,9 @@ impl AppState {
         let migration_426_applied = markers
             .iter()
             .any(|m| MIGRATION_426_MARKERS.contains(&m.as_str()));
+        let migration_452_applied = markers
+            .iter()
+            .any(|m| MIGRATION_452_MARKERS.contains(&m.as_str()));
         let migration_457_applied = markers
             .iter()
             .any(|m| MIGRATION_457_MARKERS.contains(&m.as_str()));
@@ -2545,6 +2595,9 @@ impl AppState {
         }
         if migration_426_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_426);
+        }
+        if migration_452_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_452);
         }
         if migration_457_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_457);
@@ -2604,6 +2657,7 @@ impl AppState {
             migration_074_applied,
             migration_210_applied,
             migration_240_applied,
+            migration_452_applied,
             "tenancy triggers armed"
         );
         Ok(())

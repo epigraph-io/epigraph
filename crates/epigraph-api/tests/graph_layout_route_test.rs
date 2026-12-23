@@ -151,10 +151,12 @@ async fn write_layout(
     themes: &[(Uuid, Uuid)],
     links: &[(Uuid, Uuid, &str, i64)],
 ) -> Uuid {
-    let epoch: i64 = sqlx::query_scalar("SELECT n FROM atlas_layout_epoch")
-        .fetch_one(pool)
-        .await
-        .unwrap();
+    let epoch: i64 = sqlx::query_scalar(
+        "SELECT narrowed_n FROM readable_set_epochs WHERE visibility = 'public'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
     let mut ranks = std::collections::BTreeMap::<Uuid, i32>::new();
     let build = LayoutBuild {
         algo: "pca2-ward-v1".into(),

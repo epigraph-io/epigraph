@@ -69,7 +69,7 @@ async fn seed_theme(pool: &PgPool) -> Uuid {
 /// pool. Asserts `left_n <= n` on every row: a departure is also a change.
 async fn epochs(pool: &PgPool) -> BTreeMap<Uuid, (i64, i64)> {
     let rows: BTreeMap<Uuid, (i64, i64)> = sqlx::query_as::<_, (Uuid, i64, i64)>(
-        "SELECT owner_group_id, n, left_n FROM atlas_map_epochs",
+        "SELECT owner_group_id, n, left_n FROM readable_set_epochs",
     )
     .fetch_all(pool)
     .await
@@ -224,7 +224,7 @@ async fn a_non_member_reads_no_row_of_a_team_map(pool: PgPool) {
 
     for (v, member) in [(&mv, true), (&sv, false)] {
         let mut read = scoped.read_as(v).await.expect("stamped read");
-        for table in ["atlas_map_runs", "atlas_map_levels", "atlas_map_epochs"] {
+        for table in ["atlas_map_runs", "atlas_map_levels", "readable_set_epochs"] {
             let n: i64 = sqlx::query_scalar(&format!(
                 "SELECT count(*) FROM {table} WHERE owner_group_id = $1"
             ))

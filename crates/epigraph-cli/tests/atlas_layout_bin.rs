@@ -235,10 +235,12 @@ async fn dry_run_writes_nothing(pool: PgPool) {
 async fn apply_builds_from_public_claims_only(pool: PgPool) {
     let logins = Logins::new(&pool).await;
     let w = world(&pool).await;
-    let epoch: i64 = sqlx::query_scalar("SELECT n FROM atlas_layout_epoch")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let epoch: i64 = sqlx::query_scalar(
+        "SELECT narrowed_n FROM readable_set_epochs WHERE visibility = 'public'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let report = run(&["--apply"], &logins.app.1, Some(&logins.maint.1)).report();
     assert_eq!(report["applied"], true, "{report}");
     assert_eq!(report["visibility_epoch"], epoch, "{report}");

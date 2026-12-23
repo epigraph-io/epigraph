@@ -135,11 +135,14 @@ async fn a1_no_tier_a_tenancy_column_has_a_default_or_is_nullable(pool: PgPool) 
     // 31 -> 32 (backlog 95c3f4fc): migration 421's `provenance_log`.
     // 32 -> 34 (backlog 75d6dd3c): migration 426's `experiments` and
     // `experiment_results`.
+    // 34 unchanged (backlog f5b980b5): migration 452 replaces 210's
+    // `atlas_map_epochs` with `readable_set_epochs`.
     assert_eq!(
         covered, 34,
         "expected the 25 tier-A tables from migration 062's tier_a array less the two \
          harvester tables migration 354 drops, plus migration 183's workflows (ruling \
-         R-74), migration 210's three atlas_map_* tables, migration 240's \
+         R-74), migration 210's two atlas_map_* tables, migration \
+         452's readable_set_epochs, migration 240's \
          behavioral_executions, migration 246's papers, migration 363's \
          workflow_outcome_reports, migration 420's claim_embeddings, migration \
          421's provenance_log and migration 426's experiments and experiment_results, \
@@ -313,6 +316,8 @@ async fn a5_every_tenancy_trigger_is_enabled(pool: PgPool) {
     // fragments, 074's root; 173's sources and 347's concepts).
     // 27 -> 28 (backlog 19eebcc5): migration 420's
     // `claim_embeddings_require_tenancy`, a claim-derived table.
+    // 28 unchanged (backlog f5b980b5): migration 452 replaces 210's
+    // `atlas_map_epochs_require_tenancy` with the epochs table's own.
     assert_eq!(
         require.len(),
         28,
@@ -320,7 +325,8 @@ async fn a5_every_tenancy_trigger_is_enabled(pool: PgPool) {
          070) plus the 17 claim-derived tables (420's claim_embeddings among them) \
          plus the 5 parentless roots that \
          migration 354 leaves, migration 183's workflows_require_tenancy, migration \
-         210's three atlas_map_*_require_tenancy and migration 246's \
+         210's two atlas_map_*_require_tenancy, migration 452's \
+         readable_set_epochs_require_tenancy and migration 246's \
          papers_require_tenancy. Found \
          {}: {require:?}. `edges` is deliberately absent — edges_tenancy is already \
          BEFORE ROW and 072's body assigns both columns on every branch.",

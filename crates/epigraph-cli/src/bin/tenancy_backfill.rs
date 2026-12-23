@@ -2177,23 +2177,6 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // update policy (42501): nothing is ever confirmed or declined that the
     // owner could not see.
     ("epigraph_countersign_authorship", 208),
-    // 210 (Atlas W2, backlog 77f4bf09), the per-team Atlas map staleness
-    // epochs. The bump is the only writer of the FORCEd `atlas_map_epochs`
-    // (the application role holds SELECT only), and the two triggers call it
-    // on every claims, edges and evidence UPDATE that changes a row's
-    // signature. Under an owner without the epochs grant (the application
-    // role) every such UPDATE (a share, a publicize, a narrowing, a
-    // re-tenant) fails LOUD with 42501, an outage of those writes; so does a
-    // trigger whose owner cannot EXECUTE the bump (210 revokes it from
-    // PUBLIC). Under a non-member owner that holds the grant the definer
-    // bypass is false: the bump's `groups` join is filtered to the session's
-    // read set, so a departure from a group the session cannot read bumps
-    // nothing and that map keeps being served as current with a row its
-    // viewers lost (fails OPEN, silently); a readable group the session
-    // cannot write is refused by the epochs WITH CHECK (loud).
-    ("epigraph_atlas_map_bump", 210),
-    ("epigraph_atlas_map_stale", 210),
-    ("epigraph_atlas_map_stale_row", 210),
     // 217, the two factor triggers (backlog a2c5f714): the application role
     // holds no INSERT / DELETE on `factors`, so they write it as their owner.
     // Under a non-member owner without the `factors` grant the edge mint
@@ -2726,14 +2709,6 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // every retire is refused (42501, loud) and nothing is written: fail
     // CLOSED.
     ("epigraph_retire_operator_link", 191),
-    // 197 (Atlas P3a), the layout epoch bump fired by the claims and edges
-    // narrowing triggers. It reads no tenanted table. Under a non-member owner
-    // it fails CLOSED: such an owner holds no UPDATE on `atlas_layout_epoch`
-    // (only `epigraph_maintenance` does), so every UPDATE that turns a public
-    // claim or edge non-public errors 42501 with nothing written (loud). Under
-    // the migration runner's superuser it keeps working with more authority
-    // than intended, which only this check reports.
-    ("epigraph_atlas_layout_narrowed", 197),
     // 198, the agent-lookup card's disclosed roles (find_agent / get_agent).
     // Its read of the FORCEd `role_assignments` is admitted by
     // `epigraph_definer_bypass()` (the owner). Under a non-member owner the
@@ -3322,6 +3297,25 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // so each reopen of a retired claim that carries a record (the workflow
     // revival, for one) fails CLOSED (loud, 42501).
     ("epigraph_claims_reopen_audit", 446),
+    // 452 (backlog f5b980b5), the readable-set epochs (197's and 210's bumps
+    // before it). These are the only writers of the FORCEd
+    // `readable_set_epochs` (the application role holds SELECT only). Under an
+    // owner without the epochs grant (the application role) every claims,
+    // edges or evidence UPDATE that changes a row's signature (a share, a
+    // publicize, a narrowing, a re-tenant) fails LOUD with 42501, an outage of
+    // those writes; so does a trigger whose owner cannot EXECUTE the bump (452
+    // revokes it from PUBLIC). Under a non-member owner that holds the grant
+    // the definer bypass is false: the bump's `groups` join is filtered to the
+    // session's read set, so a departure from a group the session cannot read
+    // bumps nothing and an aggregate built from that group's rows keeps being
+    // served as current with a row its viewers lost (fails OPEN, silently); a
+    // readable group the session cannot write is refused by the epochs WITH
+    // CHECK (loud). The narrowing bump writes only the public row, which that
+    // WITH CHECK then refuses (loud).
+    ("epigraph_readable_set_narrowed", 452),
+    ("epigraph_readable_set_bump", 452),
+    ("epigraph_readable_set_shifted", 452),
+    ("epigraph_readable_set_shifted_row", 452),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4627,14 +4621,6 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_workflow_name_has_hidden_rows(text)",
         true,
     ),
-    // 210: the atlas map's epoch bump is reached only from its maintenance-
-    // owned stale triggers; an app grant would let the request DSN mark any
-    // team's map stale.
-    (
-        "epigraph_atlas_map_bump",
-        "public.epigraph_atlas_map_bump(uuid[], uuid[])",
-        false,
-    ),
     // 236: the unbound live-membership read answers for ANY agent, so the
     // request DSN must never execute it (that is the whole of 236); only
     // maintenance-owned definers and the maintenance DSN call it.
@@ -5161,6 +5147,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_revoke_team_authority_reader",
         "public.epigraph_revoke_team_authority_reader(uuid, text)",
+        false,
+    ),
+    // 452: the readable-set epoch bump is reached only from its maintenance-
+    // owned triggers; an app grant would let the request DSN mark any group's
+    // stored aggregates stale.
+    (
+        "epigraph_readable_set_bump",
+        "public.epigraph_readable_set_bump(uuid[], uuid[])",
         false,
     ),
 ];
@@ -6002,6 +5996,12 @@ mod definer_register_tests {
         ("epigraph_inherit_fragment_tenancy_stmt", 354),
         ("epigraph_audit_report_inherit_tenancy", 354),
         ("epigraph_fragment_audit_reports_follow", 354),
+        // 197's and 210's Atlas-named epoch bumps; 452 replaces them with the
+        // `epigraph_readable_set_*` functions.
+        ("epigraph_atlas_layout_narrowed", 452),
+        ("epigraph_atlas_map_bump", 452),
+        ("epigraph_atlas_map_stale", 452),
+        ("epigraph_atlas_map_stale_row", 452),
     ];
 
     struct Migration {
@@ -7053,16 +7053,9 @@ mod definer_register_tests {
         "epigraph_role_agents_guard_update",
         "epigraph_role_agents_audit",
         "epigraph_role_agents_follow_lineage",
-        // 197: the atlas layout narrowing guard.
-        "epigraph_atlas_layout_narrowed",
         // 200: the passkey act-confirmer guard and the anchored revoke.
         "epigraph_person_authenticators_guard_act_confirmer",
         "epigraph_person_authenticators_revoke_anchored",
-        // 210: the atlas map's statement and row stale markers (the bump
-        // they call, `epigraph_atlas_map_bump`, is a plain function and is
-        // registered).
-        "epigraph_atlas_map_stale",
-        "epigraph_atlas_map_stale_row",
         // 212: the sealed-row vector guards.
         "epigraph_refuse_sealed_claim_vector",
         "epigraph_refuse_sealed_evidence_vector",
@@ -7122,6 +7115,12 @@ mod definer_register_tests {
         "epigraph_team_authority_readers_audit",
         // 446: the audit of a reopened retired claim.
         "epigraph_claims_reopen_audit",
+        // 452: the readable-set epochs' narrowing, statement and row triggers
+        // (the bump they call, `epigraph_readable_set_bump`, is a plain
+        // function and is registered).
+        "epigraph_readable_set_narrowed",
+        "epigraph_readable_set_shifted",
+        "epigraph_readable_set_shifted_row",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each
@@ -7256,7 +7255,7 @@ mod definer_register_tests {
 
     /// The expectations the completeness ratchet added (backlog a2b079a1) are
     /// checked by `verify`: at head they all pass; a stray application-role
-    /// grant on a maintenance-only one (194's purge, 210's epoch bump) is
+    /// grant on a maintenance-only one (194's purge, 452's epoch bump) is
     /// reported, and so is a revoked grant on an app-callable one (193's role
     /// read).
     #[sqlx::test(migrations = "../../migrations")]
@@ -7271,7 +7270,7 @@ mod definer_register_tests {
         for (n, stmt) in [
             "GRANT EXECUTE ON FUNCTION public.epigraph_purge_mass_functions(uuid[], text) \
              TO epigraph_app",
-            "GRANT EXECUTE ON FUNCTION public.epigraph_atlas_map_bump(uuid[], uuid[]) \
+            "GRANT EXECUTE ON FUNCTION public.epigraph_readable_set_bump(uuid[], uuid[]) \
              TO epigraph_app",
             "REVOKE EXECUTE ON FUNCTION public.epigraph_claim_is_compound(uuid) \
              FROM PUBLIC, epigraph_app",

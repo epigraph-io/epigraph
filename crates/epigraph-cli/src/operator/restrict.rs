@@ -1242,10 +1242,10 @@ async fn run_batch(
     // Migration 240: the recorded runs of a flat workflow claim this batch
     // re-tenants follow it, and the census accounts for them.
     let runs = tables::RunsFollow::before(conn, &claim_ids).await?;
-    // Narrowing a public claim bumps the Atlas layout epoch once per
-    // transaction (migration 197); whether this batch is that first narrowing.
+    // Narrowing a public claim bumps the public narrowing epoch once per
+    // transaction (migration 452); whether this batch is that first narrowing.
     let epoch_bump_due = tables::layout_epoch_bump_due(conn).await?;
-    // Migration 210's Atlas map epochs, as they stand before the first write.
+    // The readable-set epochs (migration 452), as they stand before the first write.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
 
     let moved = sqlx::query(
@@ -1419,11 +1419,14 @@ async fn run_batch(
         expect_counts.entry(t.clone()).or_default().1 += i64::try_from(*n).unwrap_or(i64::MAX);
     }
     if moved > 0 && epoch_bump_due {
-        // Migration 197's trigger: one bump for the transaction's first
-        // public-to-non-public narrowing, however many rows narrowed.
-        expect_counts.insert("atlas_layout_epoch".into(), (0, 1, 0));
+        // Migration 452's narrowing trigger: one bump for the transaction's
+        // first public-to-non-public narrowing, however many rows narrowed.
+        expect_counts
+            .entry(tables::EPOCHS_TABLE.into())
+            .or_default()
+            .1 += 1;
     }
-    // Migration 210's map epochs: the claims statement, then each row in the
+    // The readable-set epochs (migration 452): the claims statement, then each row in the
     // one step the census above counts it.
     if let Some(me) = map_epochs.as_mut() {
         let before: BTreeMap<Uuid, &ClaimRow> = eligible.iter().map(|c| (c.id, c)).collect();
@@ -2105,7 +2108,7 @@ async fn reverse_batch(
     // Migration 240: the recorded runs of a flat workflow claim this batch
     // re-tenants follow it, and the census accounts for them.
     let runs = tables::RunsFollow::before(conn, &claim_ids).await?;
-    // Migration 210's Atlas map epochs, as they stand before the first write.
+    // The readable-set epochs (migration 452), as they stand before the first write.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
     let claims_prior = fetch_claims(conn, &claim_ids, false).await?;
 
@@ -2336,7 +2339,7 @@ async fn reverse_batch(
         expect_counts.entry(t.clone()).or_default().1 += n;
     }
     expect_counts.retain(|_, d| *d != (0, 0, 0));
-    // Migration 210's map epochs: the claims statement, then each row as the
+    // The readable-set epochs (migration 452): the claims statement, then each row as the
     // trigger left it and as the restore wrote it.
     if let Some(me) = map_epochs.as_mut() {
         let prior: BTreeMap<Uuid, &ClaimRow> = claims_prior.iter().map(|c| (c.id, c)).collect();

@@ -1332,7 +1332,10 @@ async fn every_tier_a_table_has_both_columns(pool: PgPool) {
         .chain(std::iter::once("workflows"))
         // Plus migration 210's Atlas team-map tables (backlog 77f4bf09): new
         // tables declared at creation, so there is nothing to backfill.
-        .chain(["atlas_map_epochs", "atlas_map_runs", "atlas_map_levels"])
+        .chain(["atlas_map_runs", "atlas_map_levels"])
+        // Plus migration 452's `readable_set_epochs` (backlog f5b980b5), 210's
+        // `atlas_map_epochs` until then: the same, its rows carried over whole.
+        .chain(std::iter::once("readable_set_epochs"))
         // Plus migration 240's `behavioral_executions` (backlog 88cf603b): its
         // runs are derived from their workflow by that migration itself, which
         // refuses when it cannot, so it has no ledger row either.

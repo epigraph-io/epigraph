@@ -192,12 +192,12 @@ impl AtlasServeRepository {
              SELECT latest.id, latest.owner_group_id, latest.visibility::text, \
                     latest.finished_at, \
                     ( latest.map_left_epoch = COALESCE(e.left_n, 0) \
-                      AND latest.public_left_epoch = COALESCE(p.left_n, 0) ) AS nothing_left, \
+                      AND COALESCE(latest.public_left_epoch = p.left_n, false) ) AS nothing_left, \
                     g.display_name \
                FROM latest \
-               LEFT JOIN atlas_map_epochs e \
+               LEFT JOIN readable_set_epochs e \
                  ON e.owner_group_id = latest.owner_group_id /* {VISIBILITY:e} */ \
-               LEFT JOIN atlas_map_epochs p \
+               LEFT JOIN readable_set_epochs p \
                  ON p.owner_group_id = $1 AND p.visibility = 'public' /* {VISIBILITY:p} */ \
                LEFT JOIN groups g \
                  ON g.id = latest.owner_group_id AND latest.visibility = 'group' \
@@ -255,12 +255,12 @@ impl AtlasServeRepository {
              ) \
              SELECT run.id, run.owner_group_id, run.visibility::text, run.finished_at, \
                     ( run.map_left_epoch = COALESCE(e.left_n, 0) \
-                      AND run.public_left_epoch = COALESCE(p.left_n, 0) ) AS nothing_left, \
+                      AND COALESCE(run.public_left_epoch = p.left_n, false) ) AS nothing_left, \
                     g.display_name \
                FROM run \
-               LEFT JOIN atlas_map_epochs e \
+               LEFT JOIN readable_set_epochs e \
                  ON e.owner_group_id = $1 /* {VISIBILITY:e} */ \
-               LEFT JOIN atlas_map_epochs p \
+               LEFT JOIN readable_set_epochs p \
                  ON p.owner_group_id = $3 AND p.visibility = 'public' /* {VISIBILITY:p} */ \
                LEFT JOIN groups g \
                  ON g.id = run.owner_group_id AND run.visibility = 'group'",
