@@ -545,18 +545,21 @@ async fn a_plain_update_does_not_widen_a_declared_edge(pool: PgPool) {
         assert_eq!(tuple(&pool, edge).await, t(w.g, "group", None));
 
         // An UPDATE that touches nothing of the tenancy, and one that NARROWS
-        // the edge, both pass.
+        // the edge and declares it (460 asks for that), both pass.
         sqlx::query("UPDATE edges SET properties = '{\"n\": 1}' WHERE id = $1")
             .bind(edge)
             .execute(&pool)
             .await
             .expect("an unrelated update");
-        sqlx::query("UPDATE edges SET co_owner_group_id = $2 WHERE id = $1")
-            .bind(edge)
-            .bind(w.h)
-            .execute(&pool)
-            .await
-            .expect("a narrowing update");
+        sqlx::query(
+            "UPDATE edges SET co_owner_group_id = $2, declared_co_owner_group_id = $2 \
+              WHERE id = $1",
+        )
+        .bind(edge)
+        .bind(w.h)
+        .execute(&pool)
+        .await
+        .expect("a narrowing update");
         assert_eq!(tuple(&pool, edge).await, t(w.g, "group", Some(w.h)));
     }
 }

@@ -250,6 +250,35 @@ fn assert_ten09((code, message): (String, String)) {
     assert!(message.starts_with("TEN09: "), "{message}");
 }
 
+/// A narrowing no declaration records.
+fn assert_ten10((code, message): (String, String)) {
+    assert_eq!(code, "23514", "{message}");
+    assert!(message.starts_with("TEN10: "), "{message}");
+    assert!(message.contains("declared_co_owner_group_id"), "{message}");
+}
+
+/// Write `edge`'s co-owner; `recorded` declares it in the same statement.
+async fn narrow_edge(
+    pool: &PgPool,
+    edge: Uuid,
+    co: Uuid,
+    recorded: bool,
+) -> Result<(), sqlx::Error> {
+    let also = if recorded {
+        ", declared_co_owner_group_id = $2"
+    } else {
+        ""
+    };
+    sqlx::query(&format!(
+        "UPDATE edges SET co_owner_group_id = $2{also} WHERE id = $1"
+    ))
+    .bind(edge)
+    .bind(co)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// Five agents with a personal group each and two public claims.
 struct World {
     author: Uuid,
@@ -850,24 +879,153 @@ async fn an_update_keeps_the_endpoints_groups(pool: PgPool) {
     let w = world(&pool).await;
     let edge = declare_claims(&pool, w.a, w.b, w.h, None).await;
     re_own(&pool, "claims", w.a, w.g).await;
-    for co in [None, Some(w.g2)] {
-        sqlx::query("UPDATE edges SET owner_group_id = $2, co_owner_group_id = $3 WHERE id = $1")
-            .bind(edge)
-            .bind(w.h)
-            .bind(co)
-            .execute(&pool)
-            .await
-            .expect("within the declaration");
-        assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.g)), "{co:?}");
-    }
-    // Between public ends a narrower tuple than the declaration stands.
+    sqlx::query("UPDATE edges SET owner_group_id = $2, co_owner_group_id = NULL WHERE id = $1")
+        .bind(edge)
+        .bind(w.h)
+        .execute(&pool)
+        .await
+        .expect("within the declaration");
+    assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.g)));
+    // A group that is neither declared nor an endpoint's is refused.
+    assert_ten10(refusal(narrow_edge(&pool, edge, w.g2, false).await));
+    assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.g)));
+    // Between public ends a declared edge is narrowed by declaring it so.
     widen(&pool, "claims", w.a).await;
-    sqlx::query("UPDATE edges SET co_owner_group_id = $2 WHERE id = $1")
+    narrow_edge(&pool, edge, w.k, true)
+        .await
+        .expect("narrow the edge");
+    assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.k)));
+}
+
+/// A narrowing written to an edge itself is either declared, and then outlives
+/// every change of an endpoint, or refused with nothing changed: for a frame
+/// and a claim endpoint, private to the declared group and to another.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_narrowing_is_declared_or_refused(pool: PgPool) {
+    let w = world(&pool).await;
+    let frame = public_frame(&pool, "narrowed-460").await;
+    for (table, ty, other) in [("frames", "frame", frame), ("claims", "claim", w.b)] {
+        for via in [w.h, w.g] {
+            let none = serde_json::json!({});
+            let edge = declare(&pool, (w.a, "claim"), (other, ty), w.h, None, none).await;
+            assert_ten10(refusal(narrow_edge(&pool, edge, w.k, false).await));
+            assert_eq!(tuple(&pool, edge).await, t(w.h, None), "nothing changed");
+
+            narrow_edge(&pool, edge, w.k, true)
+                .await
+                .expect("a declared narrowing");
+            assert_eq!(declaration(&pool, edge).await, (Some(w.h), Some(w.k)));
+            re_own(&pool, table, other, via).await;
+            assert!(!reads(&pool, &[w.h, w.g], edge).await, "{table}");
+            if via == w.g {
+                assert_held(&pool, edge, (w.h, Some(w.k)), &w.all()).await;
+            }
+            widen(&pool, table, other).await;
+            assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.k)), "{table}");
+            assert!(!reads(&pool, &[w.h, w.g], edge).await, "{table}");
+        }
+    }
+}
+
+/// A group an edge names only because an endpoint belonged to it leaves with
+/// that endpoint, and is not taken for a narrowing: when both endpoints change
+/// in one statement, and when the edge is re-pointed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_former_endpoints_group_is_not_a_narrowing(pool: PgPool) {
+    let w = world(&pool).await;
+    let one = public_frame(&pool, "former-460-one").await;
+    let two = public_frame(&pool, "former-460-two").await;
+    re_own(&pool, "frames", two, w.k).await;
+    let none = serde_json::json!({});
+    let ends = ((one, "frame"), (two, "frame"));
+    let edge = declare(&pool, ends.0, ends.1, w.h, None, none).await;
+    assert!(reads(&pool, &[w.h, w.k], edge).await, "CALIBRATION");
+    assert!(!reads(&pool, &[w.h], edge).await, "CALIBRATION");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL epigraph.allow_declassify = 'yes'")
+        .execute(&mut *tx)
+        .await
+        .expect("allow declassify");
+    sqlx::query(
+        "UPDATE frames SET visibility = CASE WHEN id = $1 THEN 'group' ELSE 'public' END, \
+                owner_group_id = CASE WHEN id = $1 THEN $3 ELSE $4 END \
+          WHERE id IN ($1, $2)",
+    )
+    .bind(one)
+    .bind(two)
+    .bind(w.g)
+    .bind(WORLD)
+    .execute(&mut *tx)
+    .await
+    .expect("both endpoints change");
+    tx.commit().await.expect("commit");
+    assert!(reads(&pool, &[w.h, w.g], edge).await);
+    assert!(!reads(&pool, &[w.h, w.k], edge).await);
+
+    let edge = declare_claims(&pool, w.a, w.b, w.h, None).await;
+    re_own(&pool, "claims", w.a, w.g).await;
+    let c = fixture::seed_public_claim(&pool, w.author, "claim C").await;
+    sqlx::query("UPDATE edges SET source_id = $2 WHERE id = $1")
+        .bind(edge)
+        .bind(c)
+        .execute(&pool)
+        .await
+        .expect("a re-point that leaves room");
+    assert_eq!(tuple(&pool, edge).await, t(w.h, None));
+}
+
+/// The migration's own measuring query lists an edge narrowed before it with
+/// no record, and no other declared edge; the action it names settles the row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_header_query_lists_an_unrecorded_narrowing(pool: PgPool) {
+    let w = world(&pool).await;
+    let held = declare_claims(&pool, w.a, w.b, w.h, Some(w.k)).await;
+    narrow(&pool, &[w.a], w.g).await;
+    assert_held(&pool, held, (w.h, Some(w.k)), &w.all()).await;
+    let c = fixture::seed_public_claim(&pool, w.author, "claim C").await;
+    let followed = declare_claims(&pool, w.a, c, w.h, None).await;
+    assert!(reads(&pool, &[w.h, w.g], followed).await, "CALIBRATION");
+    let edge = declare_claims(&pool, w.b, c, w.h, None).await;
+
+    let sql = repo_file("migrations/460_declared_edge_hold.sql");
+    let from = sql
+        .find("SELECT e.id, e.relationship, x.g AS extra_group")
+        .expect("the header has the query");
+    let query: String = sql[from..=from + sql[from..].find(';').expect("its end")]
+        .lines()
+        .map(|l| l.trim_start_matches("--").to_string() + "\n")
+        .collect();
+    let listed = || async {
+        sqlx::query_as::<_, (Uuid, String, Uuid, Uuid, Option<Uuid>)>(&query)
+            .fetch_all(&pool)
+            .await
+            .expect("the header's query runs")
+            .into_iter()
+            .map(|r| (r.0, r.2))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed().await, vec![]);
+
+    // The narrowing as it could be written before 460.
+    let guard = "TRIGGER edges_tenancy_declared_guard";
+    sqlx::raw_sql(&format!("ALTER TABLE edges DISABLE {guard}"))
+        .execute(&pool)
+        .await
+        .expect("without the guard");
+    narrow_edge(&pool, edge, w.k, false).await.expect("narrow");
+    sqlx::raw_sql(&format!("ALTER TABLE edges ENABLE {guard}"))
+        .execute(&pool)
+        .await
+        .expect("with the guard");
+    assert_eq!(listed().await, vec![(edge, w.k)]);
+
+    sqlx::query("UPDATE edges SET declared_co_owner_group_id = $2 WHERE id = $1")
         .bind(edge)
         .bind(w.k)
         .execute(&pool)
         .await
-        .expect("narrow the edge");
+        .expect("the action it names");
+    assert_eq!(listed().await, vec![]);
     assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.k)));
 }
 

@@ -7436,8 +7436,14 @@ the commit that closes it. No block is open.
   every writer; NEW `epigraph_declared_edges_follow()` with one AFTER UPDATE trigger per endpoint table
   (`<table>_declared_edges_follow`, eleven) has the guard settle a declared edge again whenever an
   endpoint's tenancy changes, into a hold or out of it, under the edge's lock and from both endpoints
-  as they are then. An undeclared edge and a role projection edge behave as under 450. **No
-  backfill** (the header has the measuring query).
+  as they are then. **A narrowing written to a declared edge itself** must be declared: an UPDATE
+  whose tuple names a group that is neither declared nor an endpoint's is refused (`TEN10`, 23514)
+  unless it sets `declared_co_owner_group_id` in the same statement, because the tuple is computed
+  from the declaration and the endpoints and an unrecorded group would be lost at the next change of
+  an endpoint. A reversal that puts a recorded edge tuple back (un-mark, `reown-reverse`) restores the
+  declaration instead and settles the tuple from it (`epigraph_db::DeclaredEdge`). An undeclared edge
+  and a role projection edge behave as under 450. **No backfill** (the header has the measuring
+  queries, one of them for rows narrowed before 460 without a declaration).
   Pinned by `epigraph-db/tests/declared_edge_hold_460.rs`. **Deploy order:** none against the
   binaries; after 450. Undo: `docs/runbooks/460-undo.sql`, before 450's; an edge held then stays
   held. **Applied to throwaway databases only, NOT to any deployed database.**

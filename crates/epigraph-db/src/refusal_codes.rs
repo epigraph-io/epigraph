@@ -592,6 +592,9 @@ pub const CALLER_REFUSAL_CODES: &[&str] = &[
     // endpoints leave no room for the edge's declared groups (23514). The
     // message names no id.
     "TEN09",
+    // The same function: an UPDATE naming a group that is neither declared for
+    // the edge nor an endpoint's (23514). The message names no id.
+    "TEN10",
 ];
 
 /// The supersede architecture's caller-reachable refusal codes (SPEC section

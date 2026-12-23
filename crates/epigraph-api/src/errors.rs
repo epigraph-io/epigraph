@@ -1011,8 +1011,8 @@ impl From<DbError> for ApiError {
             // `<unnamed>` and the log line is the entire diagnostic.
             //
             // Except a message that opens with a reviewed code
-            // (`epigraph_db::CALLER_REFUSAL_CODES`: the edges triggers' TEN07
-            // and TEN09), which is the caller's to read, as in the
+            // (`epigraph_db::CALLER_REFUSAL_CODES`: the edges triggers' TEN07,
+            // TEN09 and TEN10), which is the caller's to read, as in the
             // `QueryFailed` arm below: these are 23514 too and reach here.
             DbError::CheckViolation { message, .. }
                 if epigraph_db::caller_refusal_code(&message).is_some() =>
@@ -1207,7 +1207,7 @@ mod tests {
     #[cfg(feature = "db")]
     #[test]
     fn a_check_violation_with_a_listed_code_answers_its_message() {
-        for code in ["TEN07", "TEN09"] {
+        for code in ["TEN07", "TEN09", "TEN10"] {
             let text = format!("{code}: epigraph tenancy: the edge names a third group");
             let api = ApiError::from(DbError::CheckViolation {
                 constraint: "<unnamed>".to_string(),

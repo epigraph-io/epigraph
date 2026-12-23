@@ -39,7 +39,7 @@ const MIGRATION_359_CODES: &[&str] = &["TEN03", "TEN04", "TEN05", "TEN06"];
 const MIGRATION_450_CODES: &[&str] = &["TEN07", "TEN08"];
 
 /// The code 460 introduces (its own test file raises it).
-const MIGRATION_460_CODES: &[&str] = &["TEN09"];
+const MIGRATION_460_CODES: &[&str] = &["TEN09", "TEN10"];
 
 /// The functions 176 restates, by identity signature.
 const RESTATED: &[&str] = &[

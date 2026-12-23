@@ -506,7 +506,7 @@ pub fn federated_call_error(
 ///   human operator's id stays in the log.
 ///
 /// * `DbError::CheckViolation` (a 23514) whose message opens with a reviewed
-///   caller code (`epigraph_db::caller_refusal_code`: TEN07, TEN09). Any other
+///   caller code (`epigraph_db::caller_refusal_code`: TEN07, TEN09, TEN10). Any other
 ///   CHECK failure is redacted.
 ///
 /// A designed refusal without a code (a `RAISE` that names no code) is
@@ -1448,7 +1448,7 @@ mod tests {
     /// the caller's input, through either mapper.
     #[test]
     fn a_check_violation_with_a_listed_code_reaches_the_caller() {
-        for code in ["TEN07", "TEN09"] {
+        for code in ["TEN07", "TEN09", "TEN10"] {
             let text = format!("{code}: epigraph tenancy: the edge names a third group");
             for map in [
                 db_caller_error as fn(epigraph_db::DbError) -> McpError,

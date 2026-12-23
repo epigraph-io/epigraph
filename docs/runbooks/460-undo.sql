@@ -6,11 +6,12 @@
 -- WHAT IT DOES:
 --   * drops the eleven `<table>_declared_edges_follow` triggers and their function;
 --   * puts 450's `epigraph_edges_declared_guard()` body and trigger back (TEN09
---     goes); refused (55000) over any body but 460's or 450's own;
+--     and TEN10 go); refused (55000) over any body but 460's or 450's own;
 --   * puts 450's comment on `edges.declared_owner_group_id` back.
 --
 -- WHAT COMES BACK: 284's `unmet` rule. A declared edge whose endpoints leave no
--- room for its groups takes its endpoints' tuple.
+-- room for its groups takes its endpoints' tuple. And an UPDATE may again narrow
+-- one by its tuple alone.
 --
 -- WHAT IT LEAVES: every `edges` row. An edge held now STAYS held (readable by
 -- maintenance only) until a re-meet writes it; the NOTICE counts them. 460's
@@ -27,7 +28,7 @@ BEGIN
       FROM pg_catalog.pg_proc p
      WHERE p.oid = pg_catalog.to_regprocedure('public.epigraph_edges_declared_guard()');
     IF v_src IS NULL OR pg_catalog.md5(v_src) NOT IN (
-            'c8b073461fa158f48d03db226845fb74', '2d0e2952661e087ab42eea7654ebcdfe') THEN
+            '7530c9024e6e7f35315fecc80d63faf2', '2d0e2952661e087ab42eea7654ebcdfe') THEN
         RAISE EXCEPTION '460-undo: epigraph_edges_declared_guard() is absent or its body is '
                         'neither 460''s nor 450''s; undo the later migration first; nothing was '
                         'changed' USING ERRCODE = '55000';

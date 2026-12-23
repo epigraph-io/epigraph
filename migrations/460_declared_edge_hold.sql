@@ -49,9 +49,15 @@
 --    Its reads are fresh (a VOLATILE body) and made under the edge's row lock,
 --    so of two transactions each changing one endpoint the later one decides
 --    from both.
---    It settles the tuple from the declaration and the endpoints whenever they
---    leave no room, the old or the new row carries the hold, or the new one
---    leaves out one of the groups they give. A write that leaves the row as it was is skipped (NULL).
+--    The tuple is always the one the declaration and the endpoints give: a
+--    group the UPDATE leaves out is put back, and a tuple naming a group that
+--    is neither declared nor an endpoint's is REFUSED (`TEN10`, 23514). Such
+--    an extra group would be recorded nowhere, so the next endpoint change
+--    would drop it. To narrow an edge on purpose, record the group in
+--    `declared_co_owner_group_id` in the same statement: it then survives
+--    every endpoint change. A re-point may still carry the group of an end the
+--    edge has just left; it is dropped. A write that leaves the row as it was
+--    is skipped (NULL).
 -- b. `edges_tenancy_declared_guard` is re-created to fire on a re-point too (a
 --    held edge re-pointed onto ends that make room is restored, although the
 --    UPDATE itself changes no tenancy column), and on any update of a held one.
@@ -60,9 +66,14 @@
 --    declared edges of a row whose tenancy changed, found by the endpoint
 --    indexes. The re-meets do not write an edge whose endpoints became public
 --    (they never widen), and four registries have none.
---    LOCKS: an endpoint's row, then its declared edges in id order. Nothing
---    waits for an endpoint's row while deciding an edge, so two endpoints of
---    one edge changing at once wait for each other's edge lock only.
+--    LOCKS: PER ENDPOINT ROW, that row and then its declared edges in id order.
+--    Nothing waits for an endpoint's row while deciding an edge, so two
+--    statements that change one endpoint each do not deadlock over an edge.
+--    There is no order ACROSS endpoint rows: a statement that changes two
+--    endpoints holds the first one's edges while it waits for the second one's,
+--    and can deadlock (40P01) with a change of an endpoint they share.
+--    PostgreSQL rolls one side back, which can be retried; the other settles
+--    the edges, so none is left wider than its rule.
 --
 -- LIMITS
 --   * No row is changed here. A declared edge 284 had already put on its
@@ -74,6 +85,32 @@
 --               AND e.declared_owner_group_id IN (e.owner_group_id, e.co_owner_group_id)
 --               AND (e.declared_co_owner_group_id IS NULL OR
 --                    e.declared_co_owner_group_id IN (e.owner_group_id, e.co_owner_group_id)));
+--   * Nor is an edge narrowed before 460 by its tuple alone (an extra group no
+--     column records): its next endpoint change drops the group. Measure before
+--     applying, on a maintenance session:
+--       SELECT e.id, e.relationship, x.g AS extra_group,
+--              e.declared_owner_group_id, e.declared_co_owner_group_id
+--         FROM edges e
+--         CROSS JOIN LATERAL public.epigraph_node_tenancy(e.source_id, e.source_type) s
+--         CROSS JOIN LATERAL public.epigraph_node_tenancy(e.target_id, e.target_type) t
+--         CROSS JOIN LATERAL (VALUES (e.owner_group_id), (e.co_owner_group_id)) x(g)
+--        WHERE e.visibility = 'group' AND e.declared_owner_group_id IS NOT NULL
+--          AND NOT COALESCE(e.properties @>
+--                           '{"source":"role_assignments","projection":true}', false)
+--          AND x.g IS NOT NULL
+--          AND x.g <> '00000000-0000-0000-0000-00000000dead'
+--          AND x.g IS DISTINCT FROM e.declared_owner_group_id
+--          AND x.g IS DISTINCT FROM e.declared_co_owner_group_id
+--          AND NOT (s.v = 'group' AND x.g IS NOT DISTINCT FROM s.g)
+--          AND NOT (t.v = 'group' AND x.g IS NOT DISTINCT FROM t.g);
+--     For each row: a narrowing that must stay is recorded
+--     (`UPDATE edges SET declared_co_owner_group_id = <extra_group>`; the column
+--     is NULL on such a row). A group an endpoint had and has left needs nothing.
+--   * Under REPEATABLE READ or SERIALIZABLE the guard reads the endpoints from
+--     the transaction's snapshot, so an endpoint change committed after it is
+--     not seen, and a held edge the guard leaves as it was raises no
+--     serialization failure. The rule is READ COMMITTED's, the level every
+--     product path runs at. Change an endpoint's tenancy at that level.
 --   * A held edge is invisible to its declarer too, who may write the same edge
 --     again.
 --   * An edge written or re-pointed while its new endpoint's tenancy is being
@@ -89,7 +126,7 @@ DECLARE r record; v_src text;
 BEGIN
     FOR r IN SELECT * FROM (VALUES
         ('public.epigraph_edges_declared_guard()',
-         ARRAY['2d0e2952661e087ab42eea7654ebcdfe', 'c8b073461fa158f48d03db226845fb74']),
+         ARRAY['2d0e2952661e087ab42eea7654ebcdfe', '7530c9024e6e7f35315fecc80d63faf2']),
         ('public.epigraph_edge_declared_meet(uuid, uuid, character varying, uuid, uuid)',
          ARRAY['896adc06993258dc5ced92c77bf46196'])) AS x(sig, md5s)
     LOOP
@@ -125,6 +162,8 @@ DECLARE
     t record;
     w record;
     d record;
+    v_known uuid[];
+    v_extra boolean := false;
 BEGIN
     IF v_ruled THEN
         -- What the declaration and the endpoints, as they are NOW, give.
@@ -147,8 +186,29 @@ BEGIN
                             'at most two owning groups; nothing was changed'
                 USING ERRCODE = '23514';
         END IF;
+        -- A group of the tuple that nothing records.
+        v_known := ARRAY[c_nobody, NEW.declared_owner_group_id, NEW.declared_co_owner_group_id,
+                         CASE WHEN s.v = 'group' THEN s.g END,
+                         CASE WHEN t.v = 'group' THEN t.g END];
+        v_extra := (NEW.owner_group_id = ANY (v_known)) IS NOT TRUE
+                   OR (NEW.co_owner_group_id IS NOT NULL
+                       AND (NEW.co_owner_group_id = ANY (v_known)) IS NOT TRUE);
+        IF v_extra AND v_repointed THEN
+            -- Between public ends `edges_tenancy` keeps the tuple the edge had,
+            -- with the group of an end it has just left.
+            SELECT x.v, x.g INTO s
+              FROM public.epigraph_node_tenancy(OLD.source_id, OLD.source_type) x;
+            SELECT x.v, x.g INTO t
+              FROM public.epigraph_node_tenancy(OLD.target_id, OLD.target_type) x;
+            v_known := v_known || CASE WHEN s.v = 'group' THEN s.g END
+                               || CASE WHEN t.v = 'group' THEN t.g END;
+            v_extra := (NEW.owner_group_id = ANY (v_known)) IS NOT TRUE
+                       OR (NEW.co_owner_group_id IS NOT NULL
+                           AND (NEW.co_owner_group_id = ANY (v_known)) IS NOT TRUE);
+        END IF;
         -- A write that names the reserved group asks for this too (section B).
-        IF w.unmet OR v_held OR NEW.co_owner_group_id IS NOT DISTINCT FROM c_nobody THEN
+        IF NOT v_extra
+           AND (w.unmet OR v_held OR NEW.co_owner_group_id IS NOT DISTINCT FROM c_nobody) THEN
             -- 072's shape: the hold's two owners differ, for no edge is
             -- declared to the reserved group as its owner (062).
             NEW.owner_group_id := CASE WHEN w.unmet THEN NEW.declared_owner_group_id ELSE w.g END;
@@ -166,6 +226,12 @@ BEGIN
        IS NOT DISTINCT FROM
        (NEW.visibility, NEW.owner_group_id, NEW.co_owner_group_id,
         NEW.declared_owner_group_id, NEW.declared_co_owner_group_id) THEN
+        -- Between public ends a re-point leaves the tuple as it was: the group
+        -- of the end it left goes. One that nothing explains is kept.
+        IF v_ruled AND v_repointed AND NOT v_extra THEN
+            NEW.owner_group_id := w.g;
+            NEW.co_owner_group_id := w.co;
+        END IF;
         RETURN NEW;
     END IF;
     SELECT m.g, m.co INTO d
@@ -178,11 +244,18 @@ BEGIN
     IF NEW.visibility = 'group'
        AND ((d.g = NEW.owner_group_id AND d.co IS NOT DISTINCT FROM NEW.co_owner_group_id)
             OR (d.g = NEW.co_owner_group_id AND d.co = NEW.owner_group_id)) THEN
-        -- Within the declaration. The endpoints' own groups are kept as well.
+        -- Within the declaration.
+        IF v_extra THEN
+            RAISE EXCEPTION 'TEN10: epigraph tenancy: the update names a group that is neither '
+                            'declared for this edge nor the group of one of its endpoints; to '
+                            'narrow the edge, set declared_co_owner_group_id to that group in the '
+                            'same statement; nothing was changed'
+                USING ERRCODE = '23514';
+        END IF;
+        -- The endpoints' own groups are kept, and one of a former end is not.
         IF v_ruled THEN
-            IF (w.g IN (NEW.owner_group_id, NEW.co_owner_group_id)
-                AND (w.co IS NULL
-                     OR w.co IN (NEW.owner_group_id, NEW.co_owner_group_id))) IS NOT TRUE THEN
+            IF ((w.g = NEW.owner_group_id AND w.co IS NOT DISTINCT FROM NEW.co_owner_group_id)
+                OR (w.g = NEW.co_owner_group_id AND w.co = NEW.owner_group_id)) IS NOT TRUE THEN
                 NEW.owner_group_id := w.g;
                 NEW.co_owner_group_id := w.co;
             END IF;
@@ -285,8 +358,8 @@ COMMENT ON COLUMN public.edges.declared_owner_group_id IS
     'between two public ones, and an older row says nothing). NULL when the edge''s tenancy is '
     'derived (the meet). Set only by the edges triggers; immutable to a non-privileged session '
     '(edges_owner_immutable). edges_tenancy_declared_guard keeps a declared edge within its '
-    'declaration: it refuses an UPDATE that would widen it or a re-point that leaves no room for '
-    'it, and holds it (co-owner the reserved memberless group) while its endpoints'' own groups '
+    'declaration: it refuses an UPDATE that would widen it, one that names a group recorded '
+    'nowhere, or a re-point that leaves no room for it, and holds it (co-owner the reserved memberless group) while its endpoints'' own groups '
     'leave none.';
 
 DO $$ BEGIN
