@@ -26,10 +26,10 @@ mod viewer_fixture;
 
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
-use axum::Extension;
 use axum::Json;
 use epigraph_api::errors::ApiError;
 use epigraph_api::middleware::bearer::AuthContext;
+use epigraph_api::middleware::bearer::RequireScopeWrite;
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::middleware::ClientType;
 use epigraph_api::routes::versioning::{supersede_claim, SupersedeRequest};
@@ -62,8 +62,8 @@ async fn app_role_state(pool: &PgPool) -> AppState {
     state
 }
 
-fn auth(agent: Uuid) -> Option<Extension<AuthContext>> {
-    Some(Extension(AuthContext {
+fn auth(agent: Uuid) -> RequireScopeWrite {
+    RequireScopeWrite::check(AuthContext {
         client_id: agent,
         agent_id: Some(agent),
         owner_id: Some(agent),
@@ -75,7 +75,8 @@ fn auth(agent: Uuid) -> Option<Extension<AuthContext>> {
         elevation: None,
         admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
         delegated_by: None,
-    }))
+    })
+    .expect("the token holds claims:write")
 }
 
 fn request(

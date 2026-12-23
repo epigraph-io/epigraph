@@ -17,9 +17,9 @@
 mod viewer_fixture;
 
 use axum::extract::{Path, State};
-use axum::Extension;
 use axum::Json;
 use epigraph_api::middleware::bearer::AuthContext;
+use epigraph_api::middleware::bearer::RequireScopeWrite;
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::middleware::ClientType;
 use epigraph_api::routes::versioning::{
@@ -68,8 +68,8 @@ async fn viewer(pool: &PgPool, agent: Uuid) -> Viewer {
     Viewer::resolve(pool, agent).await.expect("resolve")
 }
 
-fn human(agent: Uuid) -> Option<Extension<AuthContext>> {
-    Some(Extension(AuthContext {
+fn human(agent: Uuid) -> RequireScopeWrite {
+    RequireScopeWrite::check(AuthContext {
         client_id: Uuid::new_v4(),
         agent_id: Some(agent),
         owner_id: Some(Uuid::new_v4()),
@@ -81,7 +81,8 @@ fn human(agent: Uuid) -> Option<Extension<AuthContext>> {
         elevation: None,
         admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
         delegated_by: None,
-    }))
+    })
+    .expect("the token holds claims:write")
 }
 
 async fn claim_of(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {

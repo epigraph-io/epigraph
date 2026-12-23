@@ -21,7 +21,7 @@ mod viewer_fixture;
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use epigraph_api::edge_signer::{self, ApiEdgeSigner};
-use epigraph_api::middleware::bearer::{AuthContext, ViewerExtractor};
+use epigraph_api::middleware::bearer::{AuthContext, RequireScopeWrite, ViewerExtractor};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_crypto::{AgentSigner, SignatureScheme};
 use epigraph_db::repos::EdgeSignatureRepository;
@@ -191,7 +191,8 @@ async fn the_supersede_route_attests_its_edges_with_the_api_key(pool: PgPool) {
     let _written = epigraph_api::routes::versioning::supersede_claim(
         viewer(&pool, caller).await,
         State(state.clone()),
-        writer(caller),
+        RequireScopeWrite::check(writer(caller).expect("a token").0)
+            .expect("the token holds claims:write"),
         Path(old),
         Json(
             serde_json::from_value(json!({
@@ -219,7 +220,8 @@ async fn the_dedup_route_attests_its_identity_edge_with_the_api_key(pool: PgPool
     let _written = epigraph_api::routes::versioning::mark_duplicate(
         viewer(&pool, caller).await,
         State(state.clone()),
-        writer(caller),
+        RequireScopeWrite::check(writer(caller).expect("a token").0)
+            .expect("the token holds claims:write"),
         Path(dup),
         Json(
             serde_json::from_value(json!({"canonical_id": canon, "reason": "same"}))

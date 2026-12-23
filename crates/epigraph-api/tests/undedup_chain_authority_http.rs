@@ -23,9 +23,9 @@ mod viewer_fixture;
 
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
-use axum::Extension;
 use axum::Json;
 use epigraph_api::middleware::bearer::AuthContext;
+use epigraph_api::middleware::bearer::RequireScopeWrite;
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::middleware::ClientType;
 use epigraph_api::routes::versioning::{mark_duplicate, unmark_duplicate, DedupRequest};
@@ -64,8 +64,8 @@ async fn app_role_state(pool: &PgPool) -> AppState {
     state
 }
 
-fn token(agent: Uuid, scopes: &[&str]) -> Option<Extension<AuthContext>> {
-    Some(Extension(AuthContext {
+fn token(agent: Uuid, scopes: &[&str]) -> RequireScopeWrite {
+    RequireScopeWrite::check(AuthContext {
         client_id: Uuid::new_v4(),
         agent_id: Some(agent),
         owner_id: Some(Uuid::new_v4()),
@@ -77,7 +77,8 @@ fn token(agent: Uuid, scopes: &[&str]) -> Option<Extension<AuthContext>> {
         elevation: None,
         admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
         delegated_by: None,
-    }))
+    })
+    .expect("the token holds claims:write")
 }
 
 async fn claim_of(pool: &PgPool, agent: Uuid, group: Uuid, visibility: &str, tag: &str) -> Uuid {

@@ -97,19 +97,11 @@ pub struct CountersignAuthorshipResponse {
 pub async fn countersign_authorship(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    // The MCP tool's scope (`scope_map.rs`).
+    crate::middleware::bearer::RequireScopeWrite(_auth): crate::middleware::bearer::RequireScopeWrite,
     Path(paper): Path<Uuid>,
     Json(body): Json<CountersignAuthorshipRequest>,
 ) -> Result<Json<CountersignAuthorshipResponse>, ApiError> {
-    // Fail closed: no AuthContext is a 401, never a skipped scope check.
-    let auth = auth_ctx
-        .ok_or_else(|| ApiError::Unauthorized {
-            reason: "POST /api/v1/papers/:id/authors/countersign requires authentication".into(),
-        })?
-        .0;
-    // The MCP tool's scope (`scope_map.rs`), spelled as a literal so
-    // `mutating_route_scope_lint` reads it from this call.
-    crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
     let decision = epigraph_db::CountersignDecision::parse(&body.decision).map_err(|e| {
         ApiError::ValidationError {
             field: "decision".to_string(),

@@ -84,16 +84,10 @@ pub struct RetractBbaResponse {
 pub async fn retract_bba(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
     Path(id): Path<Uuid>,
     Json(body): Json<RetractBbaRequest>,
 ) -> Result<Json<RetractBbaResponse>, ApiError> {
-    let auth = auth_ctx
-        .ok_or_else(|| ApiError::Unauthorized {
-            reason: "POST /api/v1/mass-functions/:id/retract requires authentication".into(),
-        })?
-        .0;
-    crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
     // The definer re-checks the grant against the token's client record; the
     // scope alone admits nothing.
     let admin = auth
@@ -201,16 +195,10 @@ pub struct UnretractBbaResponse {
 pub async fn unretract_bba(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
     Path(id): Path<Uuid>,
     Json(body): Json<RetractBbaRequest>,
 ) -> Result<Json<UnretractBbaResponse>, ApiError> {
-    let auth = auth_ctx
-        .ok_or_else(|| ApiError::Unauthorized {
-            reason: "POST /api/v1/mass-functions/:id/unretract requires authentication".into(),
-        })?
-        .0;
-    crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
     // The definer re-checks the grant against the token's client record.
     let admin = auth
         .has_scope(epigraph_core::canonical_scopes::CLAIMS_ADMIN)
