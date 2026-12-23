@@ -135,9 +135,10 @@ groups. The workflow and seed re-owning tools hold claims with resolutions.
 A seal takes the words of every resolution that names the sealed claim, and of
 every resolution about those, in whatever group they live: text, versions,
 vectors, evidence, reasoning, details, the copied earlier answers and learning
-events. A resolution kept to the losing side goes with the losing claim only:
-sealing the winner, which that side may not be able to read, changes nothing
-there. A resolution being written about one of these while the seal runs is
+events. A resolution kept to one side goes with the claim it settles only:
+sealing the other claim, which that side may not be able to read, changes
+nothing that side can read. From the record, which only readers of both claims
+see, the copied earlier answers on the sealed claim go. A resolution being written about one of these while the seal runs is
 waited for, and its words go too. Who decided what, and which resolution stands,
 stay. The trigger is on
 the ciphertext row, so no sealing path can leave it out, an older binary's

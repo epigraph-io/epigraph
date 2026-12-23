@@ -2770,6 +2770,24 @@ impl World {
         n == 1
     }
 
+    /// A conflict answered against `on` before 461, with its reason.
+    async fn settled_before(&self, on: Uuid, winner: Uuid, reason: &str) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO challenges (claim_id, challenger_id, challenge_type, explanation, \
+                    state, resolved_by, resolved_at, resolution_details) \
+             VALUES ($1, $2, 'contradicting_evidence', 'old', 'accepted', $2, now(), \
+                     jsonb_build_object('winner_id', $3::text, 'reason', $4::text)) \
+             RETURNING id",
+        )
+        .bind(on)
+        .bind(self.alice)
+        .bind(winner)
+        .bind(reason)
+        .fetch_one(&self.pool)
+        .await
+        .expect("an answer from before 461")
+    }
+
     /// Everything the database keeps with `claim`, its record included.
     async fn kept(&self, claim: Uuid) -> String {
         let record: Option<String> = sqlx::query_scalar(
@@ -3013,6 +3031,54 @@ async fn a_seal_takes_the_words_of_resolutions_written_while_it_waits(pool: PgPo
     ] {
         let text = w.kept(c).await;
         assert!(!text.contains("WORDS"), "{what}: {text}");
+    }
+}
+
+/// What a resolution kept to one side copied of the answers from before 461:
+/// the seal of the other claim takes what was said of that claim, whether or
+/// not its challenge row is still there, and leaves what was said of this one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_takes_the_copied_earlier_answer_on_the_sealed_claim_only(pool: PgPool) {
+    let w = world(pool).await;
+    let (_, other) = w.second_team().await;
+    for row_goes in [false, true] {
+        let ours = w.private(w.team, &format!("ours {row_goes}")).await;
+        let theirs = w.private(other, &format!("theirs {row_goes}")).await;
+        w.settled_before(ours, theirs, "SAID OF OURS").await;
+        let on_theirs = w.settled_before(theirs, ours, "SAID OF THEIRS").await;
+        let r = w
+            .act(w.alice, conflict(ours, theirs, theirs), "accepted", "WORDS")
+            .await
+            .expect("alice reads both")
+            .resolution_claim_id;
+        let before = w.kept(r).await;
+        for said in ["SAID OF OURS", "SAID OF THEIRS", "WORDS"] {
+            assert!(before.contains(said), "CALIBRATION: {said}: {before}");
+        }
+        if row_goes {
+            sqlx::query("DELETE FROM challenges WHERE id = $1")
+                .bind(on_theirs)
+                .execute(&w.pool)
+                .await
+                .expect("delete");
+        }
+        w.seal(theirs, other).await;
+        let after = w.kept(r).await;
+        assert!(!after.contains("SAID OF THEIRS"), "{row_goes}: {after}");
+        assert!(
+            after.contains("SAID OF OURS") && after.contains("WORDS"),
+            "{row_goes}: this side's words stay: {after}"
+        );
+        assert!(
+            after.contains(&on_theirs.to_string()),
+            "{row_goes}: that it was answered stays on record: {after}"
+        );
+        w.seal(ours, w.team).await;
+        let after = w.kept(r).await;
+        assert!(
+            !after.contains("SAID OF") && !after.contains("WORDS"),
+            "{row_goes}: {after}"
+        );
     }
 }
 

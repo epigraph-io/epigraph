@@ -815,7 +815,8 @@ BEGIN
     -- other. Kept as they were in prior_decision; no claim is written for
     -- them.
     SELECT array_agg(ch.id ORDER BY ch.created_at, ch.id),
-           jsonb_agg(jsonb_build_object('challenge_id', ch.id, 'state', ch.state,
+           jsonb_agg(jsonb_build_object('challenge_id', ch.id, 'claim_id', ch.claim_id,
+                                        'state', ch.state,
                                         'resolved_by', ch.resolved_by,
                                         'resolved_at', ch.resolved_at,
                                         'resolution_details', ch.resolution_details)
@@ -1150,7 +1151,9 @@ CREATE TRIGGER claims_resolution_not_retired
 --
 -- A resolution kept to the settled claim's side (own_home) goes with that claim
 -- only: its readers may not know the other one, so the seal of that other claim
--- neither shows there nor takes that side's words.
+-- neither shows there nor takes that side's words. Only the copy of an earlier
+-- answer on the sealed claim goes from its record, which nobody reads who cannot
+-- read both claims.
 --
 -- Fired by the ciphertext row, so no seal can leave it out. A resolution that
 -- is itself sealed has its words in its own ciphertext and is left to the
@@ -1190,6 +1193,17 @@ BEGIN
                                     WITH ORDINALITY p(v, n))
      WHERE r.resolution_claim_id = ANY (v_all)
        AND (r.details IS NOT NULL OR r.prior_decision IS NOT NULL);
+    -- A resolution kept to the other side of a conflict stays, but not what it
+    -- copied of an earlier answer on a claim that goes.
+    UPDATE public.claim_resolutions r
+       SET prior_decision = (
+               SELECT jsonb_agg(CASE WHEN (p.v ->> 'claim_id')::uuid = ANY (v_all)
+                                     THEN p.v || '{"resolution_details": null}' ELSE p.v END
+                                ORDER BY p.n)
+                 FROM jsonb_array_elements(r.prior_decision) WITH ORDINALITY p(v, n))
+     WHERE r.own_home AND r.prior_decision IS NOT NULL
+       AND (r.claim_lo = ANY (v_all) OR r.claim_hi = ANY (v_all))
+       AND NOT r.resolution_claim_id = ANY (v_all);
     UPDATE public.challenges ch SET resolution_details = NULL
      WHERE ch.claim_id = ANY (v_all) AND ch.resolution_details IS NOT NULL;
     UPDATE public.learning_events l SET resolution = '[sealed]', lesson = '[sealed]',
