@@ -1954,18 +1954,28 @@ async fn the_undo_a_share_returns_takes_every_moved_claim_back(pool: PgPool) {
         "{body}"
     );
 
-    epigraph_mcp::tools::visibility::narrow_claims(
-        &s.server,
-        &av,
-        epigraph_mcp::types::NarrowClaimsParams {
-            claim_ids: ids,
-            to: "private".to_string(),
-            reason: "undo".to_string(),
-        },
-        Some(&token(alice)),
-    )
-    .await
-    .expect("the undo as it was returned");
+    let own = token(alice);
+    let agent_client = AuthContext {
+        client_type: ClientType::Agent,
+        ..token(alice)
+    };
+    let undo = |claim_ids: Vec<String>, auth| {
+        epigraph_mcp::tools::visibility::narrow_claims(
+            &s.server,
+            &av,
+            epigraph_mcp::types::NarrowClaimsParams {
+                claim_ids,
+                to: "private".to_string(),
+                reason: "undo".to_string(),
+            },
+            Some(auth),
+        )
+    };
+    let err = undo(vec![v1.to_string()], &agent_client)
+        .await
+        .expect_err("a revision taken along was shared too: its undo needs alice's own sign-in");
+    assert!(err.message.contains("Sign in as yourself"), "{err:?}");
+    undo(ids, &own).await.expect("the undo as it was returned");
     for c in [v1, v2, carols] {
         assert_eq!(
             tenancy(&pool, "claims", c).await,
