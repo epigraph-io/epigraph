@@ -874,6 +874,30 @@ async fn the_search_uses_the_spaces_index_past_the_ef_search_window(pool: PgPool
     assert!(after > before, "the space's HNSW index was not used");
 }
 
+/// A retired space answers nothing, though its vectors are still stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_space_answers_no_search(pool: PgPool) {
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "evemb-retq").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "evemb retq").await;
+    let ev = evidence(&pool, claim, "figure").await;
+    embed(&pool, ev, SPACE.id, &vec_angle(0.0))
+        .await
+        .expect("embed");
+    let viewer = viewer_fixture::public_viewer(&pool).await;
+    assert_eq!(
+        search(&pool, &viewer, 5).await,
+        vec![(claim, ev)],
+        "CALIBRATION: the live space answers"
+    );
+    sqlx::query("UPDATE embedding_spaces SET retired_at = now() WHERE id = $1")
+        .bind(SPACE.id)
+        .execute(&pool)
+        .await
+        .expect("retire the space");
+    assert!(search(&pool, &viewer, 5).await.is_empty());
+    assert_eq!(rows_for(&pool, ev).await, 1, "the vector is still there");
+}
+
 /// `docs/runbooks/449-undo.sql` takes everything 449 added back out, a second
 /// run changes nothing, and evidence stays writable.
 #[sqlx::test(migrations = "../../migrations")]

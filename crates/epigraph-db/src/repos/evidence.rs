@@ -2053,7 +2053,8 @@ impl EvidenceRepository {
     /// predicates, `is_current` exclusion, candidate pool, ranking and exact
     /// retry. Only `space`'s vectors are read, so a query embedded by an
     /// image model is never ranked against caption vectors. A figure with no
-    /// vector in `space` is not found.
+    /// vector in `space` is not found, and a RETIRED space answers nothing: it
+    /// takes no new vector (449's guard), so its ranking would only go stale.
     ///
     /// The cast and the `space_id` predicate are written into the statement,
     /// not bound: the planner uses a space's partial expression index only
@@ -2086,6 +2087,8 @@ impl EvidenceRepository {
                 JOIN evidence e ON e.id = v.evidence_id
                 JOIN claims c ON c.id = e.claim_id
                 WHERE v.space_id = '{id}'::uuid
+                  AND EXISTS (SELECT 1 FROM embedding_spaces s
+                               WHERE s.id = '{id}'::uuid AND s.retired_at IS NULL)
                   AND e.evidence_type = 'figure'
                   AND COALESCE(c.is_current, true) = true
                   /* {{VISIBILITY:c}} */
