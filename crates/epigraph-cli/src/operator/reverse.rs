@@ -312,6 +312,13 @@ pub async fn run_batch(
     // ---- rows: the CAS, holding every claim a drifted row hangs off ----
     let cand_ids: BTreeSet<Uuid> = candidates.iter().map(|(id, _)| *id).collect();
     let cand_vec: Vec<Uuid> = cand_ids.iter().copied().collect();
+    // The declared edges are locked before anything about them is read: one
+    // narrowed, or moved with its other endpoint, meanwhile would otherwise be
+    // written over from what it was. (`restrict-claims`, `regroup-claims` and
+    // `reown-workflows` reversals lock the `edges` table, or every edge row.)
+    epigraph_db::DeclaredEdge::lock_touching(conn, &cand_vec)
+        .await
+        .context("locking the declared edges")?;
     let attached = fetch_attached(conn, specs, &cand_vec).await?;
     // A declared edge goes back by its declaration (see `declared`).
     let decl = declared::Restore::read(conn, attached.keys(), |k| res.prior_of(k).cloned()).await?;

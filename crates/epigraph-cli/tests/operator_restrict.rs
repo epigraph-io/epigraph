@@ -2406,3 +2406,119 @@ async fn a_declared_edge_goes_back_by_its_declaration(pool: PgPool) {
     assert_eq!(de::groups_of(&pool, left).await, de::want(&alone, &alone));
     assert_eq!(de::groups_of(&pool, narrowed).await, de::want(&both, &both));
 }
+
+/// The applied reversal of `manifest`, as a command to spawn.
+async fn reverse_command(pool: &PgPool, manifest: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.args([
+        "reown-reverse",
+        "--lock-timeout",
+        "120s",
+        "--apply",
+        "--manifest",
+    ])
+    .arg(manifest)
+    .env("RUST_LOG", "warn")
+    .env_remove("DATABASE_URL")
+    .env_remove("MAINTENANCE_DATABASE_URL")
+    .env(DSN_ENV, fixture::database_url_for(pool).await);
+    cmd
+}
+
+/// A narrowing another session declares while the reversal runs is waited for
+/// and kept: the edge is read under its lock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_keeps_a_narrowing_declared_meanwhile(pool: PgPool) {
+    use declared_edges as de;
+    let fx = seed(&pool).await;
+    let edge = de::declare(&pool, fx.b, fx.a, fx.target, None).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let other = de::narrow_open(&pool, edge, fx.k_group).await;
+    let cmd = reverse_command(&pool, &mf).await;
+    let (code, out, err) = de::reverse_behind(&pool, other, cmd).await;
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(row(&pool, "claims", fx.a).await, publ(WORLD));
+    let both = [fx.target, fx.k_group];
+    assert_eq!(de::groups_of(&pool, edge).await, de::want(&both, &both));
+}
+
+/// The other end of a declared edge, a frame, leaves its group in a session
+/// the reversal waits behind: the edge is settled from the frame as it is then.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_counts_an_endpoints_change_it_waited_for(pool: PgPool) {
+    use declared_edges as de;
+    let fx = seed(&pool).await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id) \
+         VALUES ($1, 'claim', $2, 'frame', 'supports', 'group', $3) RETURNING id",
+    )
+    .bind(fx.a)
+    .bind(fx.frame)
+    .bind(fx.target)
+    .fetch_one(&pool)
+    .await
+    .expect("declare an edge to the frame");
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let set = "UPDATE frames SET visibility = $2, owner_group_id = $3 WHERE id = $1";
+    sqlx::query(set)
+        .bind(fx.frame)
+        .bind("group")
+        .bind(fx.k_group)
+        .execute(&pool)
+        .await
+        .expect("the frame joins a group");
+    let both = [fx.target, fx.k_group];
+    assert_eq!(
+        de::groups_of(&pool, edge).await,
+        de::want(&both, &[fx.target])
+    );
+    let mut other = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL epigraph.allow_declassify = 'yes'")
+        .execute(&mut *other)
+        .await
+        .expect("allow declassify");
+    sqlx::query(set)
+        .bind(fx.frame)
+        .bind("public")
+        .bind(WORLD)
+        .execute(&mut *other)
+        .await
+        .expect("the frame leaves it");
+    let cmd = reverse_command(&pool, &mf).await;
+    let (code, out, err) = de::reverse_behind(&pool, other, cmd).await;
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(row(&pool, "claims", fx.a).await, publ(WORLD));
+    let alone = [fx.target];
+    assert_eq!(de::groups_of(&pool, edge).await, de::want(&alone, &alone));
+}

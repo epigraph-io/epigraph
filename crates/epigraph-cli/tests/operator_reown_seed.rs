@@ -1701,3 +1701,46 @@ async fn a_seed_successor_goes_to_its_chain_roots_authors_group(pool: PgPool) {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The applied reversal of `manifest`, as a command to spawn.
+async fn reverse_command(pool: &PgPool, manifest: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.args([
+        "reown-reverse",
+        "--lock-timeout",
+        "120s",
+        "--apply",
+        "--manifest",
+    ])
+    .arg(manifest)
+    .env("RUST_LOG", "warn")
+    .env_remove("DATABASE_URL")
+    .env_remove("MAINTENANCE_DATABASE_URL")
+    .env(DSN_ENV, fixture::database_url_for(pool).await);
+    cmd
+}
+
+/// A narrowing another session declares while the reversal runs is waited for
+/// and kept: the edge is read under its lock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_keeps_a_narrowing_declared_meanwhile(pool: PgPool) {
+    use declared_edges as de;
+    let fx = seed(&pool).await;
+    let l = claim(&pool, fx.alice, SEED, "alice, seed-owned, declared edges").await;
+    let p = fixture::seed_public_claim(&pool, fx.operator, "a public neighbour").await;
+    let edge = de::declare(&pool, l, p, fx.gb, None).await;
+    let dir = scratch_dir();
+    let list = dir.join("carry.txt");
+    std::fs::write(&list, format!("{l}\n")).expect("carry file");
+    let mf = dir.join("m.jsonl");
+    let r = carry_run(&pool, &fx, &mf, Some(&list), Some("5")).await;
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert_eq!(tenancy(&pool, "claims", l).await, public(fx.ga));
+    let other = de::narrow_open(&pool, edge, fx.team).await;
+    let cmd = reverse_command(&pool, &mf).await;
+    let (code, out, err) = de::reverse_behind(&pool, other, cmd).await;
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(tenancy(&pool, "claims", l).await, public(SEED));
+    let both = [fx.gb, fx.team];
+    assert_eq!(de::groups_of(&pool, edge).await, de::want(&both, &both));
+}

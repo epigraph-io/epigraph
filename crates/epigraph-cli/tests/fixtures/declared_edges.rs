@@ -132,6 +132,69 @@ pub fn with_record(
     out
 }
 
+/// Another session declares `edge` private to `co` as well, and stays open.
+pub async fn narrow_open(
+    pool: &PgPool,
+    edge: Uuid,
+    co: Uuid,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(
+        "UPDATE edges SET co_owner_group_id = $2, declared_co_owner_group_id = $2 WHERE id = $1",
+    )
+    .bind(edge)
+    .bind(co)
+    .execute(&mut *tx)
+    .await
+    .expect("narrow the edge, recorded");
+    tx
+}
+
+/// Run `reverse` (an applied `reown-reverse`), wait until it is blocked behind
+/// the open session `other`, commit that session, and give the reversal's
+/// `(exit code, stdout, stderr)`.
+pub async fn reverse_behind(
+    pool: &PgPool,
+    mut other: sqlx::Transaction<'static, sqlx::Postgres>,
+    mut reverse: std::process::Command,
+) -> (i32, String, String) {
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *other)
+        .await
+        .expect("pid");
+    let mut run = tokio::task::spawn_blocking(move || reverse.output().expect("spawn"));
+    let blocked = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                 WHERE $1 = ANY (pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(pool)
+            .await
+            .expect("pg_blocking_pids");
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        () = blocked => {}
+        r = &mut run => panic!("the reversal ended without waiting: {:?}", r.expect("join")),
+        () = tokio::time::sleep(std::time::Duration::from_secs(90)) => {
+            panic!("the reversal never waited for the open session")
+        }
+    }
+    other.commit().await.expect("commit the open session");
+    let out = run.await.expect("join");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
 /// Whether a line of `stdout` holds a claim because of `edge`, and says what
 /// to do about it.
 pub fn names_the_edge(stdout: &str, edge: Uuid) -> bool {
