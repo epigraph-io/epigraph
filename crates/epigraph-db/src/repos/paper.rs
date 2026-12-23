@@ -1660,8 +1660,10 @@ impl PaperRepository {
     /// ([`AUTHORED_REPLACES_KEY`]), which only the maintenance replacement
     /// writes; or, when that author already had an `authored` edge here, its
     /// separate [`crate::AUTHOR_REPLACEMENT_RELATIONSHIP`] record names it,
-    /// counted while the author has an in-force `authored` edge into the
-    /// paper (so a declined authorship ends both forms alike). A retraction
+    /// counted while the SAME ingest's own `authored` edge of that author is
+    /// in force (so a declined authorship ends both forms alike), the
+    /// condition [`Self::recorded_author_replacements_conn`] counts it under:
+    /// a record that reader does not count withholds no credit. A retraction
     /// nothing recorded, or one matched only by position or spelling, is no
     /// replacement and is not listed. The document walk's name path never
     /// credits a listed agent again.
@@ -1694,13 +1696,16 @@ impl PaperRepository {
                                                    AND ra.target_id = $1 \
                                                    AND ra.target_type = 'paper' \
                                                    AND ra.relationship = 'authored' \
-                                                   AND {in_force_ra} \
+                                                   AND {in_force_ra} AND {marked_ra} \
+                                                   AND {same_ingest} \
                                                    /* {{EDGE_VISIBILITY:ra}} */))) \
                                    /* {{EDGE_VISIBILITY:rp}} */) \
                     /* {{EDGE_VISIBILITY:e}} */",
                 in_force = crate::repos::edge::EDGE_IN_FORCE,
                 in_force_rp = crate::repos::edge::EDGE_IN_FORCE.replace("e.", "rp."),
                 in_force_ra = crate::repos::edge::EDGE_IN_FORCE.replace("e.", "ra."),
+                marked_ra = crate::repos::ingest_written::ingest_written_edge_sql("ra"),
+                same_ingest = crate::repos::ingest_written::same_ingest_sql("ra", "rp"),
                 record = crate::AUTHOR_REPLACEMENT_RELATIONSHIP,
                 marked_rp = crate::repos::ingest_written::ingest_written_edge_sql("rp"),
                 replaces = AUTHORED_REPLACES_KEY,

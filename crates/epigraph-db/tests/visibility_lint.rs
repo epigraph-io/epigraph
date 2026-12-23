@@ -3544,9 +3544,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "ingest_written.rs",
         "record_author_replacement_signed_conn",
-        "WRITE. One signed, marked `agent -author_replacement-> paper` INSERT through \
+        "WRITE. One signed, marked `agent -author_replacement-> paper` (or, beside a legacy \
+         unmarked row, `agent -authored-> paper`) INSERT through \
          EdgeRepository::create_signed_conn on the document walk's own transaction, authorised \
-         by edges_tenancy's WITH CHECK. It reads nothing.",
+         by edges_tenancy's WITH CHECK. Its one read is the dedup probe that picks the shape; \
+         its answer is not returned.",
     ),
     (
         "ingest_written.rs",

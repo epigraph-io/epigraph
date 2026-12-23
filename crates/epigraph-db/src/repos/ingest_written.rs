@@ -159,7 +159,8 @@ const INGEST_AUTHORSHIP_SHAPE: (&str, &str, &str) = ("agent", "authored", "paper
 /// it, and its properties are under its signature, so they cannot be edited
 /// afterwards. It is no authorship: every reader of authors reads `authored`,
 /// and the two replacement readers (`crate::PaperRepository`) count this
-/// record only while the replacing agent's `authored` edge is in force.
+/// record only while the same ingest's `authored` edge of the replacing agent
+/// is in force.
 pub const AUTHOR_REPLACEMENT_RELATIONSHIP: &str = "author_replacement";
 
 /// The refusal for an application edge write whose `properties` carry
@@ -403,11 +404,19 @@ pub async fn create_ingest_written_edge_if_absent_conn(
 /// replaced again) needs a record written at or after that retraction
 /// (`crate::PaperRepository::recorded_author_replacements_conn`).
 ///
+/// When the `authored` row the walk deduplicated onto is one no ingest marked
+/// (written before the marker existed), a separate record would never count:
+/// the readers count it beside `by`'s own marked row only, and list no
+/// unmarked author. The replacement is then written as `by`'s own marked
+/// `authored` row (`authored`, that row's properties, which carry the key),
+/// beside the unmarked one, which is left as it is.
+///
 /// Declares [`INGEST_WRITTEN_SETTING`] and [`INGEST_AUTHORSHIP_SETTING`] for
 /// this INSERT only, inside a savepoint of its own, and clears both.
 ///
 /// # Errors
 /// As [`EdgeRepository::create_signed_conn`].
+#[allow(clippy::too_many_arguments)]
 pub async fn record_author_replacement_signed_conn(
     conn: &mut sqlx::PgConnection,
     key: Option<EdgeSigningKey<'_>>,
@@ -416,9 +425,41 @@ pub async fn record_author_replacement_signed_conn(
     paper_id: Uuid,
     replacing: Uuid,
     replaced: Uuid,
+    authored: serde_json::Value,
 ) -> Result<Uuid, DbError> {
     use sqlx::Acquire;
     let mut sp = conn.begin().await?;
+    let only_unmarked: bool = sqlx::query_scalar(&format!(
+        "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (does the \
+         ingest's own in-force row of this authorship exist, or only an \
+         unmarked one); it decides which row is written and is not returned.\n\
+         SELECT COALESCE(bool_or(NOT {marked}), false) \
+                AND NOT COALESCE(bool_or({by} = $3), false) \
+           FROM edges e \
+          WHERE e.source_id = $1 AND e.source_type = 'agent' \
+            AND e.target_id = $2 AND e.target_type = 'paper' \
+            AND e.relationship = 'authored' AND {in_force}",
+        marked = ingest_written_edge_sql("e"),
+        by = ingest_written_by_sql("e"),
+        in_force = crate::repos::edge::EDGE_IN_FORCE,
+    ))
+    .bind(replacing)
+    .bind(paper_id)
+    .bind(by.to_string())
+    .fetch_one(&mut *sp)
+    .await?;
+    let (relationship, mut props) = match authored {
+        serde_json::Value::Object(m) if only_unmarked => ("authored", m),
+        _ => (AUTHOR_REPLACEMENT_RELATIONSHIP, serde_json::Map::new()),
+    };
+    props.insert(
+        crate::AUTHORED_REPLACES_KEY.to_string(),
+        serde_json::Value::String(replaced.to_string()),
+    );
+    props.insert(
+        INGEST_WRITTEN_PROPERTY.to_string(),
+        ingest_written_marker(tool, by),
+    );
     declare_ingest_written(&mut sp, true).await?;
     declare_ingest_authorship(&mut sp, true).await?;
     let id = EdgeRepository::create_signed_conn(
@@ -428,11 +469,8 @@ pub async fn record_author_replacement_signed_conn(
         "agent",
         paper_id,
         "paper",
-        AUTHOR_REPLACEMENT_RELATIONSHIP,
-        Some(serde_json::json!({
-            (crate::AUTHORED_REPLACES_KEY): replaced.to_string(),
-            (INGEST_WRITTEN_PROPERTY): ingest_written_marker(tool, by),
-        })),
+        relationship,
+        Some(serde_json::Value::Object(props)),
         None,
         None,
     )

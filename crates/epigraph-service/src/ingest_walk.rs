@@ -1683,6 +1683,7 @@ async fn walk_document(
     let recorded_authors: Vec<Uuid> = recorded_authors.into_iter().map(|(_, a)| a).collect();
     for r in resolved {
         let author = &authors[r.idx];
+        let authored = super::authors::authored_edge_properties(&r, author, agent_id);
         let (_row, was_created) = epigraph_db::create_ingest_written_edge_if_absent_conn(
             &mut tx,
             edge_key,
@@ -1693,19 +1694,18 @@ async fn walk_document(
             paper_id,
             "paper",
             "authored",
-            Some(super::authors::authored_edge_properties(
-                &r, author, agent_id,
-            )),
+            Some(authored.clone()),
         )
         .await
         .map_err(internal_error)?;
         // An operator replacement by an author who already had an `authored`
         // edge here: that edge is signed and was not written now, so it does
         // not say whom the author replaced. The replacement gets a signed
-        // record of its own (backlog 4b7c8b12).
+        // record of its own (backlog 4b7c8b12), or, beside a row no ingest
+        // marked, this ingest's own marked `authored` row.
         if let (false, Some(replaced)) = (was_created, r.replaced_author()) {
             epigraph_db::record_author_replacement_signed_conn(
-                &mut tx, edge_key, tool_name, agent_id, paper_id, r.agent_id, replaced,
+                &mut tx, edge_key, tool_name, agent_id, paper_id, r.agent_id, replaced, authored,
             )
             .await
             .map_err(internal_error)?;
