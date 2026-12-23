@@ -2749,3 +2749,70 @@ async fn sealing_the_unseen_winner_changes_nothing_on_the_losing_side(pool: PgPo
         assert!(!text.contains("WORDS"), "{n}: {text}");
     }
 }
+
+/// With the words of a resolution go its vector in the second store, the text
+/// of a challenge its own group filed on it, and the lesson drawn from it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_takes_the_vector_the_challenge_text_and_the_lesson(pool: PgPool) {
+    let w = world(pool).await;
+    let kept = w.private(w.team, "kept").await;
+    let claim = w.private(w.team, "to be sealed").await;
+    let mut settled = Vec::new();
+    for c in [claim, kept] {
+        let ch = w.challenge(w.bob, c).await;
+        let r = w.settle(w.alice, ch, "accepted").await.resolution_claim_id;
+        let on_it = w.challenge(w.bob, r).await;
+        sqlx::query(
+            "INSERT INTO learning_events (challenge_id, conflict_claim_a, resolution, lesson) \
+             VALUES ($1, $2, 'the decision', 'the lesson')",
+        )
+        .bind(on_it)
+        .bind(r)
+        .execute(&w.pool)
+        .await
+        .expect("lesson");
+        let n = sqlx::query(
+            "INSERT INTO claim_embeddings (claim_id, space_id, vector, owner_group_id, visibility) \
+             SELECT $1, s.id, array_fill(0.1::real, ARRAY[s.dimension])::vector, $2, 'group' \
+               FROM embedding_spaces s ORDER BY s.id LIMIT 1",
+        )
+        .bind(r)
+        .bind(w.team)
+        .execute(&w.pool)
+        .await
+        .expect("vector")
+        .rows_affected();
+        assert_eq!(n, 1, "CALIBRATION: a vector to lose");
+        settled.push((r, on_it));
+    }
+    let said = |(r, ch): (Uuid, Uuid)| {
+        let pool = &w.pool;
+        async move {
+            sqlx::query_as::<_, (i64, String, String, String)>(
+                "SELECT (SELECT count(*) FROM claim_embeddings WHERE claim_id = $1), \
+                        ch.explanation, l.resolution, l.lesson \
+                   FROM challenges ch JOIN learning_events l ON l.challenge_id = ch.id \
+                  WHERE ch.id = $2",
+            )
+            .bind(r)
+            .bind(ch)
+            .fetch_one(pool)
+            .await
+            .expect("read back")
+        }
+    };
+    let whole = (
+        1,
+        "the cited figure contradicts its source".to_string(),
+        "the decision".to_string(),
+        "the lesson".to_string(),
+    );
+    assert_eq!(said(settled[0]).await, whole);
+    w.seal(claim, w.team).await;
+    let gone = "[sealed]".to_string();
+    assert_eq!(
+        said(settled[0]).await,
+        (0, gone.clone(), gone.clone(), gone)
+    );
+    assert_eq!(said(settled[1]).await, whole, "another claim's stay");
+}

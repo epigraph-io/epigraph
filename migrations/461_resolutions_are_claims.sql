@@ -1145,7 +1145,7 @@ CREATE TRIGGER claims_resolution_not_retired
 -- says in its own words what was wrong or right with it, and may live in
 -- another group, so its words go with the claim's: every resolution that names
 -- a sealed claim, or names such a resolution, keeps its record, author and
--- links, and loses its text, evidence, reasons and details. What its decision
+-- links, and loses its text, vectors, evidence, reasons and details. What its decision
 -- did stands. Unsealing does not bring the words back.
 --
 -- A resolution kept to the settled claim's side (own_home) goes with that claim
@@ -1192,6 +1192,7 @@ BEGIN
         RETURN NULL;
     END IF;
 
+    DELETE FROM public.claim_embeddings v WHERE v.claim_id = ANY (v_mine);
     PERFORM 1 FROM public.claims c WHERE c.id = ANY (v_mine) ORDER BY c.id FOR UPDATE;
     UPDATE public.claims c
        SET content = '[sealed:x' || replace(c.id::text, '-', '') || ']',

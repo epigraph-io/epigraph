@@ -134,13 +134,13 @@ groups. The workflow and seed re-owning tools hold claims with resolutions.
 
 A seal takes the words of every resolution that names the sealed claim, and of
 every resolution about those, in whatever group they live: text, versions,
-evidence, reasoning, details, the copied earlier answers and learning events. A
-resolution kept to the losing side goes with the losing claim only: sealing the
-winner, which that side may not be able to read, changes nothing there. Who
-decided what, and which resolution stands, stay. The trigger is on the
-ciphertext row, so no sealing path can leave it out, an older binary's included.
-Unsealing does not bring the words back; the seal preview says so. An outsider's
-own challenge keeps its text, as on the claim itself.
+vectors, evidence, reasoning, details, the copied earlier answers and learning
+events. A resolution kept to the losing side goes with the losing claim only:
+sealing the winner, which that side may not be able to read, changes nothing
+there. Who decided what, and which resolution stands, stay. The trigger is on
+the ciphertext row, so no sealing path can leave it out, an older binary's
+included. Unsealing does not bring the words back; the seal preview says so. An
+outsider's own challenge keeps its text, as on the claim itself.
 
 ## What a reader sees
 
@@ -180,6 +180,15 @@ act id, so two identical decisions are two claims.
   made in between.
 * Words written in a resolution after its claim was sealed are plaintext in the
   group that holds the claim.
+* The losing side's words about a conflict stay readable to that side after the
+  winner is sealed. `RSV01` keeps the winner's id out of them, not a description.
+* Readers of opposite sides of one conflict still wait for each other on the
+  challenge rows that show its answer. Should one of them commit while the other
+  checks what its act would change, the other can be refused (`RSV02`) with
+  nothing written; the same call then goes through.
+* A resolution that its author's own group holds can move, with a claim that
+  the author cannot read, while a dispute about it is being written. The new
+  resolution then stays in the author's group.
 * After an operator restriction, the reversal by manifest makes the resolutions
   public again; another widening of the claim does not.
 * A resolution written after a regroup or re-own run is in no manifest, so the
