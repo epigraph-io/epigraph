@@ -463,7 +463,7 @@ async fn a_retracted_claim_cannot_be_marked_a_duplicate(pool: PgPool) {
     let err = mark_duplicate(
         ViewerExtractor(viewer(&pool, h).await),
         State(state.clone()),
-        Some(axum::Extension(human(h, &["claims:write"]).0)),
+        human(h, &["claims:write"]),
         Path(x),
         Json(DedupRequest {
             canonical_id: canonical,
