@@ -197,3 +197,186 @@ async fn a_drifted_canonical_client_is_reconciled(pool: PgPool) {
     assert!(granted.iter().any(|s| s == "groups:write"));
     assert!(granted.iter().any(|s| s == "groups:admin"));
 }
+
+/// One `oauth_clients` row with the given name, type, status and scopes.
+/// Returns its id.
+async fn seed_client(
+    pool: &PgPool,
+    name: &str,
+    client_type: &str,
+    status: &str,
+    scopes: &[&str],
+) -> uuid::Uuid {
+    let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_string()).collect();
+    sqlx::query_scalar(
+        "INSERT INTO oauth_clients (client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, legal_entity_name, legal_contact_email) \
+         VALUES ('seeded_' || gen_random_uuid()::text, $1, $2, $3, $3, $4, 'Seed', 's@seed.example') \
+         RETURNING id",
+    )
+    .bind(name)
+    .bind(client_type)
+    .bind(&scopes)
+    .bind(status)
+    .fetch_one(pool)
+    .await
+    .expect("seed client")
+}
+
+/// Every `oauth_clients` row, whole, by id: equal snapshots mean no write.
+async fn clients_snapshot(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT to_jsonb(c)::text FROM oauth_clients c ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .expect("snapshot")
+}
+
+/// Bootstrap refuses, names every string in `needles`, and writes nothing.
+async fn assert_refused_untouched(pool: &PgPool, needles: &[&str]) {
+    let before = clients_snapshot(pool).await;
+    let err = match bootstrap_canonical_clients(pool, LEGAL_NAME, LEGAL_EMAIL, None).await {
+        Ok(o) => panic!("bootstrap must refuse, got {o:?}"),
+        Err(e) => format!("{e:#}"),
+    };
+    for n in needles {
+        assert!(err.contains(n), "the refusal names {n:?}: {err}");
+    }
+    assert_eq!(
+        clients_snapshot(pool).await,
+        before,
+        "a refusal writes nothing"
+    );
+}
+
+/// A canonical name held by one row that is not an approved service client
+/// (another client type, or a registration still pending) is not a canonical
+/// client: bootstrap refuses, names the row, and writes nothing for ANY of the
+/// three names.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_name_held_by_a_non_canonical_row_is_refused(pool: PgPool) {
+    // The LAST canonical name, so the two before it would have been written
+    // by a run that decides name by name.
+    for (client_type, status) in [("human", "active"), ("service", "pending")] {
+        let id = seed_client(&pool, "epigraph-wo", client_type, status, &["claims:read"]).await;
+        assert_refused_untouched(&pool, &["epigraph-wo", &id.to_string(), "revoke-client"]).await;
+        sqlx::query("DELETE FROM oauth_clients WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("clear");
+    }
+
+    // CALIBRATION: with the name free the same call provisions all three.
+    let outcomes = bootstrap_canonical_clients(&pool, LEGAL_NAME, LEGAL_EMAIL, None)
+        .await
+        .expect("bootstrap");
+    assert!(outcomes
+        .iter()
+        .all(|o| matches!(o, ClientOutcome::Created { .. })));
+}
+
+/// A second live row under a canonical name makes the name ambiguous: the run
+/// refuses, naming both rows, and neither changes. Once the extra row is
+/// revoked the canonical one reconciles by its id, and the revoked row keeps
+/// its scopes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ambiguous_name_is_refused_and_a_revoked_row_is_left_alone(pool: PgPool) {
+    bootstrap_canonical_clients(&pool, LEGAL_NAME, LEGAL_EMAIL, None)
+        .await
+        .expect("bootstrap 1");
+    let canonical: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM oauth_clients WHERE client_name = 'epigraph-admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    // Drifted, so a run that went ahead would have something to write.
+    sqlx::query(
+        "UPDATE oauth_clients SET allowed_scopes = '{claims:read}', \
+                granted_scopes = '{claims:read}' WHERE id = $1",
+    )
+    .bind(canonical)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (client_type, status) in [
+        ("human", "active"),
+        ("service", "active"),
+        ("human", "suspended"),
+    ] {
+        let extra = seed_client(
+            &pool,
+            "epigraph-admin",
+            client_type,
+            status,
+            &["claims:read"],
+        )
+        .await;
+        assert_refused_untouched(
+            &pool,
+            &[
+                "epigraph-admin",
+                &canonical.to_string(),
+                &extra.to_string(),
+                "revoke-client",
+            ],
+        )
+        .await;
+        sqlx::query("UPDATE oauth_clients SET status = 'revoked' WHERE id = $1")
+            .bind(extra)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let outcomes = bootstrap_canonical_clients(&pool, LEGAL_NAME, LEGAL_EMAIL, None)
+        .await
+        .expect("bootstrap 2");
+    assert!(
+        matches!(
+            &outcomes[0],
+            ClientOutcome::Existing {
+                name: "epigraph-admin",
+                scopes_reconciled: true,
+                ..
+            }
+        ),
+        "{outcomes:?}"
+    );
+    let wide: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM oauth_clients WHERE client_name = 'epigraph-admin' \
+            AND 'claims:admin' = ANY(granted_scopes || allowed_scopes)",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(wide, vec![canonical], "only the canonical row reconciles");
+}
+
+/// A canonical client an operator revoked stays as it was: no scope write, no
+/// replacement credential, and the other names still provision.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revoked_canonical_client_is_reported_and_not_rewritten(pool: PgPool) {
+    let revoked = seed_client(&pool, "epigraph-ro", "service", "revoked", &["claims:read"]).await;
+    let outcomes = bootstrap_canonical_clients(&pool, LEGAL_NAME, LEGAL_EMAIL, None)
+        .await
+        .expect("bootstrap");
+    assert!(
+        matches!(
+            &outcomes[1],
+            ClientOutcome::Existing {
+                name: "epigraph-ro",
+                scopes_reconciled: false,
+                ..
+            }
+        ),
+        "{outcomes:?}"
+    );
+    let rows: Vec<(uuid::Uuid, Vec<String>)> = sqlx::query_as(
+        "SELECT id, granted_scopes FROM oauth_clients WHERE client_name = 'epigraph-ro'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, vec![(revoked, vec!["claims:read".to_string()])]);
+}

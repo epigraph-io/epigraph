@@ -1952,6 +1952,20 @@ client has its `allowed_scopes` and `granted_scopes` rewritten to
 `scopes_for(<name>)` and is reported `EXISTS: … scopes=RECONCILED`.
 Non-canonical clients are untouched.
 
+Each canonical name must lead to exactly one approved service client, which is
+then reconciled by its row id. Any other unrevoked `oauth_clients` row under
+the name (a second row, another client type, a registration still pending)
+makes the run refuse, list the rows and write nothing for all three names: end
+the rows that are not the canonical client with `epigraph-operator
+revoke-client`, then re-run. A canonical client an operator suspended is
+reconciled and stays suspended (`status=suspended`); one an operator revoked
+is reported (`status=revoked`) and neither rewritten nor replaced.
+
+The three names are reserved: `POST /oauth/register` answers 400 for them (any
+case, surrounding spaces ignored), `POST /api/v1/agents` refuses one as the
+display name of an agent with a login, and an external sign-in whose display
+name is one of them stores its client under the email instead.
+
 Scopes are persisted per client at registration, so when a release adds a
 canonical scope (for example `groups:write` and `groups:admin`, which the
 group routes check), clients bootstrapped before it keep their old arrays and

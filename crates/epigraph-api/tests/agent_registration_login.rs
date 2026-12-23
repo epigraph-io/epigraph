@@ -205,6 +205,50 @@ async fn registering_an_agent_mints_no_login_without_an_admin_login_request(pool
     );
 }
 
+/// A login's client is stored under the agent's display name, so a login
+/// request under a canonical service-client name is refused before the agent
+/// is created. The same name without a login is only a display name.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_login_under_a_canonical_client_name_is_refused(pool: PgPool) {
+    let state = AppState::with_db(pool.clone(), ApiConfig::default());
+    let (client, agent) = caller(&pool, "admin").await;
+    let access = token(&state, client, agent, &["agents:write", "claims:admin"]);
+    let post = |key: u8, login: bool| {
+        let body = json!({
+            "public_key": hex::encode([key; 32]), "display_name": "epigraph-admin", "login": login,
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/agents")
+            .header(header::AUTHORIZATION, format!("Bearer {access}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        create_router(state.clone()).oneshot(request)
+    };
+    let stored = |key: u8| {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agents WHERE public_key = $1")
+            .bind(vec![key; 32])
+            .fetch_one(&pool)
+    };
+
+    let refused = post(0x51, true).await.expect("response");
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(stored(0x51).await.expect("count"), 0, "no agent either");
+
+    let plain = post(0x52, false).await.expect("response");
+    assert_eq!(plain.status(), StatusCode::OK);
+    assert_eq!(stored(0x52).await.expect("count"), 1);
+
+    let named: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM oauth_clients WHERE client_name = 'epigraph-admin'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(named, 0);
+}
+
 /// `POST /api/v1/agents` with an EXISTING agent's key is a find-hit that
 /// returns that agent's row. It must not read back a private ORCID / ROR id
 /// (backlog 761c2b05): `GET /api/v1/agents` serves every agent's
