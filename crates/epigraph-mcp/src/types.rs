@@ -2959,9 +2959,11 @@ pub struct NeighborhoodResponse {
     pub node_types: Vec<String>,
     pub edge_count: usize,
     pub edges: Vec<NeighborhoodEdge>,
+    /// Whether more edges matched than `limit` let through (backlog 8ec97b71).
+    pub truncated: bool,
     /// Retired edges that matched the filters but were left out because
     /// `include_retired` was not set. 0 when it was.
-    pub retired_omitted: usize,
+    pub retired_omitted: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -2998,8 +3000,13 @@ pub struct TraverseResponse {
     /// Edges the walk followed (relationship filter already applied) that are
     /// not in `edges` because an endpoint was not returned: the node `limit`
     /// was reached, or `min_truth` dropped it. Always present, 0 when nothing
-    /// was left out (backlog cdd8d097).
+    /// was left out (backlog cdd8d097). A lower bound when `truncated`: edges
+    /// past a node's cap were never read.
     pub edges_omitted: usize,
+    /// Whether the walk is incomplete within `max_depth`: a reached node was
+    /// left unvisited at the node `limit`, or a node had more outgoing edges
+    /// than the walk follows from one node (backlog 8ec97b71).
+    pub truncated: bool,
     pub depth_reached: i32,
 }
 

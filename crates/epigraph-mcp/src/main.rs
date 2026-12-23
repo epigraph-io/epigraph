@@ -855,29 +855,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // decision D9 nothing in this binary enables them: no maintenance pool is
     // ever attached, so `maintenance::maintenance_viewer` answers MOVED (the
     // tools run as operator CLIs on the maintenance DSN instead).
+    let pool_options = match epigraph_mcp::pool_settings::pool_options(
+        std::env::var(epigraph_mcp::pool_settings::DB_STATEMENT_TIMEOUT_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        Ok(options) => options,
+        Err(reason) => {
+            eprintln!("ERROR: {reason}");
+            std::process::exit(1);
+        }
+    };
     tracing::info!("Connecting to database...");
     let guc_mode = epigraph_db::SessionGucMode::from_env(
         std::env::var("EPIGRAPH_SESSION_GUC_MODE")
             .unwrap_or_default()
             .as_str(),
     );
-    // `connect_with_options`, not `connect`, and the ONLY reason is to preserve
-    // the pool sizing this process already had. MEASURED, both sides:
-    // `create_pool` used `max_connections(10).acquire_timeout(5s)`;
-    // `ScopedPoolOptions::default()` is `max_connections: 10,
-    // acquire_timeout: 30s`. The connection CAP is identical, so capacity does
-    // not change — but the plain `connect` would have moved the acquire timeout
-    // 5s -> 30s, so a saturated MCP would start queueing requests for half a
-    // minute instead of failing fast. That is a latency regression no test in
-    // this workspace can observe, and it is not what this change is for.
-    // `ScopedPool::connect_with_options` exists for exactly this (PR-15 added it
-    // so the job pool could keep its own sizing). `statement_timeout: None`
-    // matches `create_pool`, which set none.
-    let pool_options = epigraph_db::ScopedPoolOptions {
-        max_connections: 10,
-        acquire_timeout: std::time::Duration::from_secs(5),
-        statement_timeout: None,
-    };
+    // `connect_with_options`, not `connect`: `pool_settings` keeps this process's
+    // own sizing (a 5 s acquire timeout, so a saturated server fails fast) and
+    // its `statement_timeout`.
     // The HTTP transport RECORDS every elevated tool call (`call_tool`'s
     // per-access recorder, elevation plan EL-8), so its pool declares the
     // recorder, migration 125's second key. stdio never elevates (it carries

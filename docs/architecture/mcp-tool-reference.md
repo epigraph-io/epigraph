@@ -1780,6 +1780,18 @@ and on workflow hits. It is counted after every filter and is separate from
 `dispute_count`: it does not set `is_contested`, so `exclude_contested`,
 `epistemic_partition` and the ranking ignore it.
 
+**degraded.** Present only when an optional read of the page failed; it names
+each one, and the rest of the page was read as usual (backlog d6d73a05). A
+failure of any other read fails the call.
+
+- `theme_leg`: the page is the similarity page (`route_used` says so).
+- `succession`: hits were not moved below their `shifted_to` successors.
+- `belief`: `belief_score` and the `min_truth` gate used `truth_value`.
+- `lens`: `lensed_belief` is null on at least one hit it was asked for.
+- `dispute`: no hit carries a dispute annotation, so `exclude_contested`
+  dropped nothing and no hit is grouped as contested.
+- `diversity`: `diversity_radius` was not applied.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
