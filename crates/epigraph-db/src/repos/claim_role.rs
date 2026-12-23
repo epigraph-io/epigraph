@@ -104,14 +104,27 @@ macro_rules! role_max_depth {
 }
 
 /// An in-force `decomposes_to` OUT-edge from `$alias` to a current claim,
-/// whose edge is owned or co-owned by `$alias`'s own group, or is a public
+/// whose edge counts only when it is the claim's own side's decomposition:
+/// owned or co-owned by `$alias`'s own group, owned or co-owned by a group the
+/// claim's AUTHOR (`$alias.agent_id`) is a writer or admin of, a public
 /// (world-group) decomposition, or `$alias` has no owner group. A PRIVATE
-/// decomposition owned by another group is ignored, so an outsider cannot flip
-/// a claim to compound and thereby freeze its cached belief (the claim's own
-/// evidence would otherwise stop driving its score). A world-owned edge is a
-/// public decomposition: its target is public too (the edge owner is the MEET
-/// of its endpoints, so a private child forces a private edge), so it reaches
-/// no hidden child and cannot freeze a belief — it counts.
+/// decomposition owned by a group the author is not in — an OUTSIDER's — is
+/// ignored, so an outsider cannot flip a claim to compound and thereby freeze
+/// its cached belief (the claim's own evidence would otherwise stop driving its
+/// score). The author-membership arm is what lets a group member's own private
+/// decomposition of their PUBLIC claim count: the claim is world- or
+/// seed-owned, but the member's edge is owned by their group, which the
+/// owner-group arm alone would not match. A world-owned edge is a public
+/// decomposition: its target is public too (the edge owner is the MEET of its
+/// endpoints, so a private child forces a private edge), so it reaches no
+/// hidden child and cannot freeze a belief — it counts.
+///
+/// The membership read is RLS-filtered when this template is spliced onto an
+/// application session and whole-graph inside the `epigraph_claim_is_compound`
+/// definer (`group_memberships` FORCE RLS admits the definer frame), exactly
+/// as the `edges` and `claims` reads above are; the freeze decisions all go
+/// through the definer, so they see the whole graph. It contributes only to
+/// the compound boolean, never a membership row, so it is no disclosure path.
 macro_rules! has_decomposition {
     () => {
         "EXISTS (SELECT 1 FROM edges role_out \
@@ -125,7 +138,12 @@ macro_rules! has_decomposition {
             AND ($alias.owner_group_id IS NULL \
                  OR role_out.owner_group_id = $alias.owner_group_id \
                  OR role_out.co_owner_group_id = $alias.owner_group_id \
-                 OR role_out.owner_group_id = '00000000-0000-0000-0000-000000000000'))"
+                 OR role_out.owner_group_id = '00000000-0000-0000-0000-000000000000' \
+                 OR EXISTS (SELECT 1 FROM group_memberships role_gm \
+                             WHERE role_gm.agent_id = $alias.agent_id \
+                               AND role_gm.revoked_at IS NULL \
+                               AND role_gm.role IN ('writer', 'admin') \
+                               AND role_gm.group_id IN (role_out.owner_group_id, role_out.co_owner_group_id))))"
     };
 }
 

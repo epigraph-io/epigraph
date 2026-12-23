@@ -463,6 +463,7 @@ fn qualified_is_compound(alias: &str) -> String {
         ("FROM claims ", "FROM public.claims "),
         ("JOIN claims ", "JOIN public.claims "),
         ("FROM system_agents ", "FROM public.system_agents "),
+        ("FROM group_memberships ", "FROM public.group_memberships "),
         ("now()", "pg_catalog.now()"),
     ] {
         sql = sql.replace(from, to);

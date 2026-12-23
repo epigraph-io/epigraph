@@ -7,24 +7,37 @@
 -- `crates/epigraph-db/tests/claim_is_compound_definer.rs` compares the two).
 -- The only change from 193 is in the `has_decomposition` clause: an in-force
 -- `decomposes_to` out-edge counts toward compound-ness only when the EDGE is
--- owned or co-owned by the claim's own group, is a public (world-group)
+-- owned or co-owned by the claim's own group, is owned or co-owned by a group
+-- the claim's AUTHOR is a writer or admin of, is a public (world-group)
 -- decomposition, or the claim has no owner group.
 --
 -- WHY. The role was decided on the whole graph regardless of who added the
 -- decomposition, so any writer could attach a PRIVATE `decomposes_to` child to
 -- another group's claim, flip it to compound, and freeze its cached belief: a
 -- compound derives its belief from its atoms, so the claim's own evidence
--- stopped moving its score. Scoping the out-edge to the claim's own group makes
--- an outsider's private decomposition inert for the role, which restores the
--- claim owner's control over its belief while still letting outsiders add
+-- stopped moving its score. Counting only the claim's own side's decomposition
+-- makes an outsider's private decomposition inert for the role, which restores
+-- the claim owner's control over its belief while still letting outsiders add
 -- dispute edges.
+--
+-- THE AUTHOR-MEMBERSHIP ARM is what lets a group member's own private
+-- decomposition of their PUBLIC claim count. A public claim is world- or
+-- seed-owned, but a member's edge is owned by their group, so the owner-group
+-- match alone would wrongly drop it (an own decomposition, not an outsider's).
+-- The arm reads `public.group_memberships`, which is FORCE ROW LEVEL SECURITY;
+-- its policy admits the definer frame (`epigraph_definer_bypass()`, migration
+-- 077), so inside this definer the membership is decided on the whole graph.
+-- Spliced onto an application session the same clause is row-security filtered,
+-- exactly as the `edges` and `claims` reads are; the freeze decisions all call
+-- this definer, so they see the whole graph. The clause contributes only to
+-- the compound boolean, never a membership row, so it is no disclosure path.
 --
 -- The world-group (public) exception keeps every PUBLIC compound a compound: an
 -- edge's owner is the MEET of its endpoints, so a world-owned edge has a public
--- target and reaches no hidden child — it cannot freeze a belief. Without this
--- clause the exact-group match would drop every public compound, because a
--- public claim's owner is the seed group while its public edge is stamped to
--- the world group (the meet of two public endpoints).
+-- target and reaches no hidden child — it cannot freeze a belief. Without it a
+-- public claim's own PUBLIC decomposition would be dropped, because a public
+-- claim's owner is the seed group while its public edge is stamped to the world
+-- group (the meet of two public endpoints).
 --
 -- Everything else -- SECURITY DEFINER, STABLE, path `pg_catalog, pg_temp`,
 -- owner `epigraph_maintenance`, the PUBLIC revoke and the role grants -- is
@@ -49,7 +62,12 @@ SET search_path = pg_catalog, pg_temp AS $$
                            AND (c.owner_group_id IS NULL
                                 OR role_out.owner_group_id = c.owner_group_id
                                 OR role_out.co_owner_group_id = c.owner_group_id
-                                OR role_out.owner_group_id = '00000000-0000-0000-0000-000000000000'))
+                                OR role_out.owner_group_id = '00000000-0000-0000-0000-000000000000'
+                                OR EXISTS (SELECT 1 FROM public.group_memberships role_gm
+                                            WHERE role_gm.agent_id = c.agent_id
+                                              AND role_gm.revoked_at IS NULL
+                                              AND role_gm.role IN ('writer', 'admin')
+                                              AND role_gm.group_id IN (role_out.owner_group_id, role_out.co_owner_group_id))))
                 AND NOT EXISTS (WITH RECURSIVE role_up(id, depth) AS (
                                     SELECT c.id, 0
                                     UNION
