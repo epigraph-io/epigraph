@@ -11,8 +11,8 @@
 //!   live, retired and inactive links, client allowances, two roles on one
 //!   group, attachments, copies, detaches, a revert) against rows written down
 //!   by hand, at three instants, and against the derivation;
-//! * [`the_roster_equals_the_derivation_on_generated_teams`]: generated
-//!   teams at every boundary instant, row for row;
+//! * [`the_roster_equals_the_derivation_on_generated_teams`] compares them
+//!   on generated teams at every boundary instant, row for row;
 //! * [`the_derivation_is_the_one_the_roster_states`]: the derivation's body is
 //!   the one 468 was written against.
 //!
