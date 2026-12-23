@@ -556,7 +556,7 @@ pub async fn preflight_document_authors(
             continue;
         };
         if let Some((i, _)) = explicit.iter().find(|(_, e)| e.node.id == found.id()) {
-            return Err(two_entries_one_agent((*i).min(j), (*i).max(j), found.id()));
+            return Err(two_entries_one_agent((*i).min(j), (*i).max(j)));
         }
     }
     if let Some(paper_id) = paper_id {
@@ -568,10 +568,12 @@ pub async fn preflight_document_authors(
     Ok(())
 }
 
-fn two_entries_one_agent(first: usize, second: usize, agent: Uuid) -> ServiceError {
+/// Which entries, and what to do; not which node they share or what it is
+/// known by.
+fn two_entries_one_agent(first: usize, second: usize) -> ServiceError {
     invalid_params(format!(
-        "source.authors[{first}] and source.authors[{second}] both resolve to agent {agent}: two \
-         authors cannot be one agent. Give one of them its own agent_id, or drop one"
+        "source.authors[{first}] and source.authors[{second}] cannot be told apart as two \
+         authors. Check the agent_id, orcid and name of both, or drop one of them"
     ))
 }
 
@@ -955,7 +957,7 @@ pub async fn resolve_document_authors(
             named_entry.get(&r.agent_id)
         };
         if let Some(&first) = clash {
-            return Err(two_entries_one_agent(first, r.idx, r.agent_id));
+            return Err(two_entries_one_agent(first, r.idx));
         }
         any_entry.entry(r.agent_id).or_insert(r.idx);
         if named {

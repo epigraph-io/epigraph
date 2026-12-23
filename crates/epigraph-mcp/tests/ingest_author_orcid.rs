@@ -663,6 +663,60 @@ async fn a_name_is_only_ever_its_own_spelling(pool: PgPool) {
     assert_eq!(seen.len(), all, "a group's authors are its own nodes");
 }
 
+/// One agent given by `agent_id` that another entry's ORCID or name also
+/// comes to is refused, on the queued path and in the walk, before any write.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_entries_that_come_to_one_agent_are_refused(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-two-entries").await;
+    let li = "\u{674e}\u{5a1c}";
+    let known = json!([{"name": "Ada Quill", "orcid": ORCID_A}, {"name": li}]);
+    let seed = ingest(
+        &pool,
+        &server,
+        who,
+        "10.9999/two-entries-seed",
+        known.clone(),
+    )
+    .await;
+    let doi = "10.9999/two-entries";
+    let before = rows(&pool).await;
+    for (i, entry) in known.as_array().expect("entries").iter().enumerate() {
+        let id = node(&seed[i]).to_string();
+        let given = json!({"name": "Someone Else", "agent_id": id});
+        for authors in [json!([given, entry]), json!([entry, given])] {
+            let extraction = doc(doi, authors);
+            let walk = try_ingest(&pool, &server, who, &extraction, VisibilityChoice::Public)
+                .await
+                .expect_err("the walk refuses");
+            let viewer = Viewer::resolve(&pool, who).await.expect("viewer");
+            let queued = tools::ingestion::ingest_document_inline(
+                &server,
+                &viewer,
+                IngestDocumentInlineParams {
+                    extraction,
+                    wait: None,
+                    visibility: Some("public".to_string()),
+                    group_id: None,
+                    workflow_id: None,
+                    refuse_other_scope_copy: None,
+                },
+                Some(&caller_token(who)),
+            )
+            .await
+            .expect_err("refused before it is queued")
+            .message
+            .to_string();
+            for err in [walk, queued] {
+                assert!(err.contains("source.authors[0]"), "{err}");
+                assert!(err.contains("source.authors[1]"), "{err}");
+                assert!(!err.contains(&id), "{err}");
+            }
+        }
+    }
+    assert_eq!(rows(&pool).await, before, "nothing written");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn concurrent_ingests_of_one_author_agree_on_the_node(pool: PgPool) {
     let server = app_role_server(&pool).await;
