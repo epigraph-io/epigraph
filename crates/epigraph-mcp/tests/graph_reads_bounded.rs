@@ -1,5 +1,9 @@
 //! `get_neighborhood` and `traverse` answer a hub with a bounded, flagged page
-//! (backlog 8ec97b71).
+//! (backlog 8ec97b71), and `traverse` propagates a failed read instead of
+//! serving a partial walk as a complete one (backlog d6d73a05).
+//!
+//! A read is made to fail by renaming one column only that statement uses, on
+//! this test's own database.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -230,4 +234,50 @@ async fn a_huge_max_depth_is_clamped(pool: PgPool) {
     .expect("traverse");
     assert_eq!(walk["depth_reached"], 4, "{walk}");
     assert_eq!(len(&walk, "nodes"), 5, "{walk}");
+}
+
+/// Each read of the walk, failed alone, fails the call.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_read_fails_the_walk(pool: PgPool) {
+    let start = seed_claim(&pool, "start claim", 0.5).await;
+    fan(&pool, start, 2, "supports", false, "1 hour").await;
+    let mut swallowed = Vec::new();
+    for (read, table, column, min_truth) in [
+        ("endpoint types", "edges", "source_type", 0.0),
+        ("claim", "claims", "content", 0.0),
+        ("gating belief", "claims", "pignistic_prob", 0.1),
+        ("reported belief", "claims", "pignistic_prob", 0.0),
+        ("expansion", "edges", "relationship", 0.0),
+    ] {
+        let ask = || {
+            traverse(
+                &pool,
+                json!({ "start_id": start.to_string(), "min_truth": min_truth }),
+            )
+        };
+        let healthy = ask().await.expect("healthy walk");
+        assert_eq!(len(&healthy, "nodes"), 3, "{read}: {healthy}");
+
+        rename(&pool, table, column, "broken_by_test").await;
+        let broken = ask().await;
+        rename(&pool, table, "broken_by_test", column).await;
+        match broken {
+            Ok(_) => swallowed.push(read),
+            Err(message) => assert!(
+                !message.contains("broken_by_test") && !message.contains(column),
+                "{read}: the database error reached the caller: {message}"
+            ),
+        }
+    }
+    assert!(
+        swallowed.is_empty(),
+        "a failed read must fail the call: {swallowed:?} did not"
+    );
+}
+
+async fn rename(pool: &PgPool, table: &str, from: &str, to: &str) {
+    sqlx::query(&format!("ALTER TABLE {table} RENAME COLUMN {from} TO {to}"))
+        .execute(pool)
+        .await
+        .expect("rename column");
 }

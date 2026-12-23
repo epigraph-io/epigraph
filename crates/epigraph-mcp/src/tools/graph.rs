@@ -152,10 +152,13 @@ pub async fn traverse(
     // unvisited at the node limit (backlog 8ec97b71).
     let mut truncated = false;
 
+    // Every read below propagates its error (backlog d6d73a05). A swallowed one
+    // served a partial walk that looked complete, and on a transaction-mode
+    // read it also aborted the transaction the rest of the walk runs in.
     let mut read = server.read_as(viewer, "traverse").await?;
     let start_types = EdgeRepository::endpoint_types(&mut *read, viewer, start_id)
         .await
-        .unwrap_or_default();
+        .map_err(internal_error)?;
     queue.push_back((start_id, 0, start_types));
     visited.insert(start_id);
 
@@ -173,7 +176,7 @@ pub async fn traverse(
         let (label, truth) = if may_be_claim {
             match ClaimRepository::get_by_id(&mut *read, viewer, ClaimId::from_uuid(current_id))
                 .await
-                .unwrap_or_default()
+                .map_err(internal_error)?
             {
                 Some(claim) => (
                     Some(claim.content.chars().take(100).collect::<String>()),
@@ -204,7 +207,7 @@ pub async fn traverse(
                     std::slice::from_ref(&current_id),
                 )
                 .await
-                .unwrap_or_default()
+                .map_err(internal_error)?
                 .get(&current_id)
                 .copied()
                 // Absent key == invisible / deleted mid-walk. Fall back to the
@@ -269,7 +272,7 @@ pub async fn traverse(
                     TRAVERSE_MAX_EDGES_PER_NODE + 1,
                 )
                 .await
-                .unwrap_or_default();
+                .map_err(internal_error)?;
                 if outgoing.len() as i64 > TRAVERSE_MAX_EDGES_PER_NODE {
                     truncated = true;
                     outgoing.truncate(TRAVERSE_MAX_EDGES_PER_NODE as usize);
@@ -293,8 +296,8 @@ pub async fn traverse(
     // batched read after the walk fills in the score `recall` reports: the DS
     // pignistic probability when the claim has DS state, else `truth_value`.
     // A claim absent from the map keeps the `truth_value` already in hand
-    // (`effective_belief_batch`'s fall-back contract), as does every node if the
-    // read fails.
+    // (`effective_belief_batch`'s fall-back contract). A FAILED read fails the
+    // call: `belief_score` would otherwise carry the authored value unmarked.
     if min_truth <= 0.0 {
         let claim_ids: Vec<uuid::Uuid> = nodes
             .iter()
@@ -303,7 +306,7 @@ pub async fn traverse(
             .collect();
         let beliefs = ClaimRepository::effective_belief_batch(&mut *read, viewer, &claim_ids)
             .await
-            .unwrap_or_default();
+            .map_err(internal_error)?;
         for node in &mut nodes {
             let resolved = node
                 .id
