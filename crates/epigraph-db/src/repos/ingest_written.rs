@@ -137,6 +137,13 @@ pub const AUTHOR_SPELLING_FIELD: &str = "author_spelling";
 /// The normalised name of an author known by name only (see
 /// [`AUTHOR_ORCID_FIELD`]).
 pub const AUTHOR_NAME_FIELD: &str = "author_name";
+/// Every member of the marker that says who the author is. The disclosure
+/// projection withholds exactly these
+/// (`crate::AgentDisclosureRepository::redact_authored_edges`), so a new
+/// `AUTHOR_*_FIELD` belongs here too; a unit test in this module refuses one
+/// that is missing.
+pub const AUTHOR_RECORD_FIELDS: [&str; 3] =
+    [AUTHOR_ORCID_FIELD, AUTHOR_SPELLING_FIELD, AUTHOR_NAME_FIELD];
 
 /// Who the document ingest recorded an author node to be, on the `authored`
 /// edge it writes from that node. Written only for a node the ingest itself
@@ -472,6 +479,30 @@ async fn write_ingest_edge_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`AUTHOR_RECORD_FIELDS`] is what the disclosure projection withholds:
+    /// a field declared here, or written by an [`AuthorRecord`], that is not
+    /// in it fails this test.
+    #[test]
+    fn every_author_field_is_a_record_field() {
+        let declared: Vec<&str> = include_str!("ingest_written.rs")
+            .lines()
+            .filter_map(|l| l.strip_prefix("pub const AUTHOR_"))
+            .filter_map(|l| l.split_once("_FIELD: &str = \""))
+            .map(|(_, value)| value.trim_end_matches("\";"))
+            .collect();
+        assert_eq!(declared, AUTHOR_RECORD_FIELDS);
+
+        let (orcid, spelling, name) = ("o".to_string(), "s".to_string(), "n".to_string());
+        for record in [
+            AuthorRecord::Orcid { orcid, spelling },
+            AuthorRecord::Name { name },
+        ] {
+            for (field, _) in record.fields() {
+                assert!(AUTHOR_RECORD_FIELDS.contains(&field), "{field}");
+            }
+        }
+    }
 
     #[test]
     fn the_predicate_reads_the_reserved_key() {

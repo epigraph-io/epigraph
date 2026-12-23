@@ -1305,11 +1305,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `EdgeRepository::withdraw_edge_bbas_conn`; opener:
     // `claim_helper::begin_author_stamped_tx`; audit: `EventRepository::publish_or_log_conn`;
     // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the database clock a
-    // `valid_to: "now"` resolves to; it reads no row).
+    // `valid_to: "now"` resolves to; it reads no row); stamped:
+    // `AgentDisclosureRepository::redact_authored_edges`, on the patch's transaction.
     (
         "edge_mutation.rs",
         "do_patch_edge",
         &[
+            "AgentDisclosureRepository::redact_authored_edges",
             "EdgeRepository::db_now",
             "EdgeRepository::update_valid_to_and_properties",
             "EdgeRepository::withdraw_edge_bbas_conn",

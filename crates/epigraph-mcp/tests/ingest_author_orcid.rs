@@ -19,7 +19,8 @@ use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools;
 use epigraph_mcp::tools::ingestion::do_ingest_document;
 use epigraph_mcp::types::{
-    GetAgentParams, IngestDocumentInlineParams, IngestDocumentSpineParams, IngestWorkflowParams,
+    GetAgentParams, GetNeighborhoodParams, IngestDocumentInlineParams, IngestDocumentSpineParams,
+    IngestWorkflowParams, PatchEdgeParams, QueryPaperParams, TraverseParams,
 };
 use rmcp::model::CallToolResult;
 use serde_json::{json, Value};
@@ -1037,4 +1038,109 @@ async fn an_application_session_cannot_record_an_author(pool: PgPool) {
     )
     .await;
     assert_eq!(next[0]["action"], "created_orcid", "{next:?}");
+}
+
+/// The record on an author's edge is shown to a privileged session only:
+/// `patch_edge` answers its own ingester with the bare marker (on a private
+/// paper: a public authorship edge is world-owned, and no application session
+/// patches one), and the graph and paper reads carry neither the record's keys
+/// nor the ORCID, for an author matched on ORCID and for a name-only one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_record_is_shown_only_to_a_privileged_session(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let operator = operator_server(&pool).with_scoped_pool(
+        ScopedPool::connect(
+            &fixture::database_url_for(&pool).await,
+            SessionGucMode::Session,
+        )
+        .await
+        .expect("privileged ScopedPool"),
+    );
+    let who = agent(&pool, "ingester").await;
+    let viewer = Viewer::resolve(&pool, who).await.expect("viewer");
+    let token = caller_token(who);
+    let authors = json!([{"name": "Marguerite Quill", "orcid": ORCID_A}, {"name": "Bo Namely"}]);
+    let papers = [
+        ("10.9999/orcid.record.public", VisibilityChoice::Public),
+        ("10.9999/orcid.record.private", VisibilityChoice::Private),
+    ];
+    let mut reports = Vec::new();
+    for (doi, choice) in papers {
+        let extraction = doc(doi, authors.clone());
+        let out = try_ingest(&pool, &server, who, &extraction, choice)
+            .await
+            .expect("ingest");
+        for report in out["authors"].as_array().expect("authors") {
+            reports.push((report.clone(), matches!(choice, VisibilityChoice::Private)));
+        }
+    }
+    assert_eq!(reports.len(), 4);
+    let withheld = |out: &Value, what: &str| {
+        let out = out.to_string();
+        for s in [ORCID_A, "author_orcid", "author_spelling", "author_name"] {
+            assert!(!out.contains(s), "{what} carries {s}: {out}");
+        }
+    };
+    for (report, private) in &reports {
+        let author = node(report);
+        let (edge, stored): (Uuid, Value) = sqlx::query_as(
+            "SELECT id, properties -> 'ingest_written' FROM edges \
+              WHERE source_id = $1 AND relationship = 'authored'",
+        )
+        .bind(author)
+        .fetch_one(&pool)
+        .await
+        .expect("authored edge");
+        let bare = json!({"tool": stored["tool"], "by": stored["by"]});
+        assert_ne!(stored, bare, "CALIBRATION: the record is stored");
+
+        let patch = || PatchEdgeParams {
+            edge_id: edge.to_string(),
+            valid_to: None,
+            properties: Some(json!({"note": "checked"})),
+        };
+        let out =
+            tools::edge_mutation::do_patch_edge(&server, &viewer, patch(), Some(&token)).await;
+        assert_eq!(out.is_ok(), *private, "{out:?}");
+        if let Ok(out) = out {
+            let out = text(&out);
+            assert_eq!(out["properties"]["ingest_written"], bare, "{out}");
+            withheld(&out, "patch_edge");
+        }
+
+        let near: GetNeighborhoodParams =
+            serde_json::from_value(json!({"node_id": author})).expect("params");
+        let out = tools::graph::get_neighborhood(&server, &viewer, near)
+            .await
+            .expect("get_neighborhood");
+        let out = text(&out);
+        assert!(out.to_string().contains(&edge.to_string()), "{out}");
+        withheld(&out, "get_neighborhood");
+        let walk: TraverseParams =
+            serde_json::from_value(json!({"start_id": author})).expect("params");
+        let out = tools::graph::traverse(&server, &viewer, walk)
+            .await
+            .expect("traverse");
+        withheld(&text(&out), "traverse");
+
+        let out = tools::edge_mutation::do_patch_edge(&operator, &viewer, patch(), None)
+            .await
+            .expect("operator patch_edge");
+        let out = text(&out);
+        assert_eq!(out["properties"]["ingest_written"], stored, "{out}");
+    }
+    for (doi, _) in papers {
+        let paper: QueryPaperParams = serde_json::from_value(json!({"doi": doi})).expect("params");
+        let out = tools::paper_queries::query_paper(&server, &viewer, paper)
+            .await
+            .expect("query_paper");
+        let out = text(&out);
+        assert!(out.to_string().contains("Marguerite Quill"), "{out}");
+        withheld(&out, "query_paper");
+    }
+    let events: Vec<Value> = sqlx::query_scalar("SELECT payload FROM events")
+        .fetch_all(&pool)
+        .await
+        .expect("events");
+    withheld(&json!(events), "an event");
 }
