@@ -76,12 +76,30 @@ pub(crate) const LOCK_CLAIM_TO_RETIRE: &str = "\
      the row is not returned to a caller.\n\
      SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE";
 
-/// A claim that is owed a vector in some space.
-#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+/// A claim that is owed a vector in some space. Its `Debug` leaves the text
+/// out, so that no log line or trace span carries it.
+#[derive(Clone, PartialEq, Eq, FromRow)]
 pub struct MissingClaim {
     pub id: Uuid,
     pub content: String,
     pub created_at: DateTime<Utc>,
+}
+
+impl MissingClaim {
+    /// Its place in [`ClaimVectorRepository::find_claims_missing`]'s order.
+    #[must_use]
+    pub const fn cursor(&self) -> (DateTime<Utc>, Uuid) {
+        (self.created_at, self.id)
+    }
+}
+
+impl std::fmt::Debug for MissingClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MissingClaim")
+            .field("id", &self.id)
+            .field("created_at", &self.created_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Writes and maintenance reads of `claim_embeddings`.
@@ -89,7 +107,7 @@ pub struct ClaimVectorRepository;
 
 impl ClaimVectorRepository {
     /// Current, embeddable claims with no vector in `space`, oldest first and
-    /// only those after the claim `after` in that order: the per-space form of
+    /// only those after the [cursor](MissingClaim::cursor) `after`: the per-space form of
     /// [`ClaimRepository::find_claims_needing_embeddings`](super::claim::ClaimRepository::find_claims_needing_embeddings),
     /// over the same population.
     ///
@@ -100,7 +118,7 @@ impl ClaimVectorRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         space: Uuid,
-        after: Option<&MissingClaim>,
+        after: Option<(DateTime<Utc>, Uuid)>,
         limit: i64,
     ) -> Result<Vec<MissingClaim>, DbError> {
         debug_assert!(
@@ -123,8 +141,8 @@ impl ClaimVectorRepository {
         ))
         .bind(space)
         .bind(limit)
-        .bind(after.map(|c| c.created_at))
-        .bind(after.map(|c| c.id))
+        .bind(after.map(|(created_at, _)| created_at))
+        .bind(after.map(|(_, id)| id))
         .fetch_all(executor)
         .await?)
     }
@@ -177,5 +195,22 @@ impl ClaimVectorRepository {
         .await?;
         tx.commit().await?;
         Ok(stored.rows_affected() > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_claims_debug_output_leaves_its_text_out() {
+        let claim = MissingClaim {
+            id: Uuid::from_u128(7),
+            content: "the private text".to_string(),
+            created_at: DateTime::UNIX_EPOCH,
+        };
+        let shown = format!("{claim:?} {claim:#?}");
+        assert!(!shown.contains("private"), "{shown}");
+        assert!(shown.contains(&claim.id.to_string()), "{shown}");
     }
 }

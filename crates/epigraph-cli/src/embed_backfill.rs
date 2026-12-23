@@ -147,12 +147,11 @@ pub async fn backfill_space(
 ) -> anyhow::Result<SpaceBackfillSummary> {
     let mut summary = SpaceBackfillSummary::default();
     let wanted = usize::try_from(limit).context("--limit must not be negative")?;
-    let mut last: Option<MissingClaim> = None;
+    let mut after = None;
     while summary.written < wanted {
-        let page =
-            ClaimVectorRepository::find_claims_missing(pool, viewer, space, last.as_ref(), limit)
-                .await
-                .context("find claims missing from the space")?;
+        let page = ClaimVectorRepository::find_claims_missing(pool, viewer, space, after, limit)
+            .await
+            .context("find claims missing from the space")?;
         if page.is_empty() {
             break;
         }
@@ -169,7 +168,7 @@ pub async fn backfill_space(
                 break;
             }
         }
-        last = page.into_iter().last();
+        after = page.last().map(MissingClaim::cursor);
     }
     Ok(summary)
 }
