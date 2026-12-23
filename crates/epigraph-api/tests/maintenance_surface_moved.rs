@@ -131,3 +131,34 @@ async fn with_a_maintenance_pool_the_same_route_is_served(pool: PgPool) {
         .collect();
     assert!(ids.contains(&claim.to_string()), "{json}");
 }
+
+/// `POST /api/v1/themes/recompute-centroids` (backlog ea506ff9): MOVED, naming
+/// the CLI that averages every member, for a `claims:admin` caller; 403 for a
+/// caller without the scope. The handler takes no state, so it can write
+/// nothing.
+#[tokio::test]
+async fn theme_centroid_recompute_answers_moved_naming_its_cli() {
+    use epigraph_api::routes::crud::recompute_centroids;
+
+    let RequireScopeAdmin(auth) = admin();
+    let mut unscoped = auth.clone();
+    unscoped.scopes = vec!["claims:write".to_string()];
+    let refused = recompute_centroids(Some(axum::Extension(unscoped))).await;
+    assert!(
+        matches!(&refused, Err(ApiError::Forbidden { .. })),
+        "{refused:?}"
+    );
+
+    let err = recompute_centroids(Some(axum::Extension(auth)))
+        .await
+        .expect_err("a request-serving process recomputed theme centroids");
+    let resp = err.into_response();
+    assert_eq!(resp.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+    let body = resp.into_body().collect().await.expect("body").to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(
+        json["runs_on"],
+        serde_json::json!({"kind": "cli", "name": "recompute_theme_centroids"}),
+        "{json}"
+    );
+}

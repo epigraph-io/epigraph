@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Theme maintenance: assign, reassign, split, recompute — all via EpiGraph API.
+"""Theme maintenance: assign, reassign and split, via the EpiGraph API.
 
 Ported from EpigraphV2/scripts/maintain_themes.py. Public exposes all the
 underlying endpoints (`/api/v1/themes/*` plus `/api/v1/clusters/boundary-claims`)
@@ -9,7 +9,7 @@ Operations (run in order):
   1.   Assign unthemed claims to nearest existing theme
   1.5  Reassign misplaced claims (boundary_ratio + centroid_distance detection)
   2.   Detect and auto-split high-variance themes (k-means client-side)
-  3.   Recompute centroids (only for affected themes)
+  3.   Name the CLI that recomputes the centroids (it is not an API operation)
   4.   Report remaining high-variance themes
   5.   Detect new theme candidates
 
@@ -27,6 +27,13 @@ Phase 1 on a row-secured deployment (prod): run the CLI, not this script.
     Then run this script as usual: with nothing left unthemed, Phase 1 assigns
     nothing and the later phases run unchanged. If claims filed since the CLI
     run make Phase 1 fail with that 403, run the CLI's `--apply` again first.
+
+Phase 3 recomputes nothing. A centroid averages every member claim, private
+    ones included, which no API process can read. After this script, run on the
+    maintenance connection:
+
+        recompute_theme_centroids            # dry run: counts per theme
+        recompute_theme_centroids --apply
 
 Usage:
     python3 scripts/maintain_themes.py [--dry-run] [--api-url URL]
@@ -190,7 +197,7 @@ def reassign_misplaced_claims():
 
 # ── Phase 2: Detect & auto-split ─────────────────────────────────────────────
 
-def detect_and_split(affected_theme_ids):
+def detect_and_split():
     """Find high-variance themes and auto-split the worst offenders.
 
     Returns (total_splits, split_candidates, new_theme_ids).
@@ -217,7 +224,6 @@ def detect_and_split(affected_theme_ids):
         created = auto_split_theme(theme_id, theme_label)
         total_splits += len(created)
         new_theme_ids.extend(created)
-        affected_theme_ids.add(theme_id)
 
     return total_splits, candidates, new_theme_ids
 
@@ -278,21 +284,6 @@ def auto_split_theme(theme_id, theme_label, n_clusters=3, min_claims=500):
     return created_ids
 
 
-# ── Phase 3: Recompute centroids ─────────────────────────────────────────────
-
-def recompute_centroids(theme_ids=None):
-    """Recompute centroids for specified themes, or all if none specified."""
-    if DRY_RUN:
-        print("  [DRY] Skipping centroid recomputation", file=sys.stderr)
-        return 0, []
-    body = {}
-    if theme_ids:
-        body["theme_ids"] = list(theme_ids)
-    data = api_post("/api/v1/themes/recompute-centroids", body, timeout=1800)
-    themes = data.get("themes", [])
-    return data.get("updated", 0), themes
-
-
 # ── Phase 4: Report remaining splits ─────────────────────────────────────────
 
 def report_remaining_splits():
@@ -320,8 +311,6 @@ def main():
     if DRY_RUN:
         print("  (dry-run mode — no mutations)", file=sys.stderr)
 
-    affected_theme_ids = set()
-
     # 1. Assign unthemed claims
     print("\n[1/5] Assigning unthemed claims to nearest theme...", file=sys.stderr)
     assigned = assign_unthemed_claims()
@@ -340,23 +329,20 @@ def main():
 
     # 2. Detect and auto-split high-variance themes
     print("\n[2/5] Detecting and splitting high-variance themes...", file=sys.stderr)
-    total_splits, splits, new_theme_ids = detect_and_split(affected_theme_ids)
+    total_splits, splits, new_theme_ids = detect_and_split()
     if total_splits > 0:
         print(f"  -> {total_splits} new themes created from splits", file=sys.stderr)
-        affected_theme_ids.update(new_theme_ids)
     elif splits:
         print(f"  -> {len(splits)} candidates found (dry-run, no splits)", file=sys.stderr)
     else:
         print("  -> No themes need splitting", file=sys.stderr)
 
-    # 3. Recompute centroids (only affected themes, or all if none tracked)
-    print("\n[3/5] Recomputing centroids...", file=sys.stderr)
-    if affected_theme_ids:
-        updated, themes = recompute_centroids(theme_ids=affected_theme_ids)
-        print(f"  -> Recomputed {updated} affected theme centroids", file=sys.stderr)
-    else:
-        updated, themes = recompute_centroids()
-        print(f"  -> Recomputed {updated} theme centroids", file=sys.stderr)
+    # 3. Centroids: maintenance work, not an API operation
+    print(
+        "\n[3/5] Centroids are not recomputed here. After this run: "
+        "recompute_theme_centroids --apply (maintenance connection)",
+        file=sys.stderr,
+    )
 
     # 4. Report remaining high-variance themes
     print("\n[4/5] Reporting remaining high-variance themes...", file=sys.stderr)

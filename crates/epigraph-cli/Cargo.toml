@@ -598,6 +598,18 @@ name = "assign_unthemed_themes"
 path = "tests/assign_unthemed_themes.rs"
 required-features = ["db"]
 
+# Backlog ea506ff9: theme centroids over every member claim, which only the
+# maintenance connection sees.
+[[bin]]
+name = "recompute_theme_centroids"
+path = "src/bin/recompute_theme_centroids.rs"
+required-features = ["db"]
+
+[[test]]
+name = "recompute_theme_centroids"
+path = "tests/recompute_theme_centroids.rs"
+required-features = ["db"]
+
 # PR-12's tenancy backfill. A [[bin]] here rather than a new
 # `crates/epigraph-tenancy-backfill` workspace member, deliberately: the plan
 # names the binary with no path, the PR's own title is `feat(cli)`, every
