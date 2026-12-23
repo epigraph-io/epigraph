@@ -1791,6 +1791,8 @@ failure of any other read fails the call.
 - `dispute`: no hit carries a dispute annotation, so `exclude_contested`
   dropped nothing and no hit is grouped as contested.
 - `diversity`: `diversity_radius` was not applied.
+- `open_challenges`: no hit carries `open_challenge_count`, whether or not a
+  challenge is open on it.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows

@@ -1726,18 +1726,20 @@ pub async fn recall_post_embed(
 
     // Open challenges (backlog 9bc507f2), once per page, after every filter so
     // the count cannot change which hits are served. Degrade-not-fail, like the
-    // dispute post-pass.
+    // dispute post-pass: a page whose count could not be read says so.
     {
         let claim_ids: Vec<uuid::Uuid> = results
             .iter()
             .filter(|r| r.result_type.is_none()) // workflows aren't claims
             .filter_map(|r| uuid::Uuid::parse_str(&r.claim_id).ok())
             .collect();
-        match epigraph_db::ChallengeRepository::open_counts_by_claim_ids(
-            &mut *read, viewer, &claim_ids,
+        let mut sp = optional_read(&mut read).await?;
+        let got = epigraph_db::ChallengeRepository::open_counts_by_claim_ids(
+            &mut *sp, viewer, &claim_ids,
         )
-        .await
-        {
+        .await;
+        sp.rollback().await.map_err(internal_error)?;
+        match got {
             Ok(counts) => {
                 for r in results.iter_mut().filter(|r| r.result_type.is_none()) {
                     let open = uuid::Uuid::parse_str(&r.claim_id)
@@ -1752,6 +1754,7 @@ pub async fn recall_post_embed(
                     error = %e,
                     "open-challenge count failed; serving page without it"
                 );
+                degraded.push("open_challenges");
             }
         }
     }
@@ -2399,8 +2402,10 @@ pub struct RecallEnvelope {
     /// (not re-ranked below successors), `belief` (`belief_score` and the
     /// `min_truth` gate used `truth_value`), `lens` (a null `lensed_belief`),
     /// `dispute` (no dispute annotation, so `exclude_contested` dropped
-    /// nothing), `diversity` (not filtered). Absent when every read succeeded,
-    /// so such a recall is byte-identical to before the field existed.
+    /// nothing), `diversity` (not filtered), `open_challenges` (no hit carries
+    /// `open_challenge_count`, whatever is open on it). Absent when every read
+    /// succeeded, so such a recall is byte-identical to before the field
+    /// existed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     degraded: Vec<&'static str>,
     /// The embedding space the dense leg searched. Present exactly when it is

@@ -177,6 +177,25 @@ async fn a_failed_diversity_read_is_named(pool: PgPool) {
     assert_degraded(&env, &json!(["diversity"]));
 }
 
+/// The open-challenge count is the last optional read of a page: its failure is
+/// named, and the retired-claim legs after it still run in the same
+/// transaction.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_open_challenge_count_is_named_and_later_reads_succeed(pool: PgPool) {
+    let page = Page::new(&pool).await;
+    let env = page
+        .healthy_then_broken(
+            "challenges",
+            "state",
+            &json!({ "include_superseded": true }),
+            None,
+        )
+        .await
+        .expect("degrades, does not fail");
+    assert_degraded(&env, &json!(["open_challenges"]));
+    assert!(env["historical"].is_array(), "{env}");
+}
+
 /// Both routes that run the theme leg: the page is the similarity page, and
 /// says why.
 #[sqlx::test(migrations = "../../migrations")]
