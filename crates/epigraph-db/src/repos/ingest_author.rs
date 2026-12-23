@@ -81,6 +81,38 @@ impl IngestAuthorRepository {
     }
 
     /// Which of `agents` the ingest recorded as an author it created, by ORCID
+    /// or by name, on a PUBLIC edge: [`Self::recorded_conn`] for a caller that
+    /// holds no viewer, the AIL03 key arm of
+    /// `AgentIdentityLinkRepository::link_conn`, which reads public ingest
+    /// authors only. It states the public predicate instead of taking
+    /// `Viewer::public_only()`, a constructor only the guest routes may build
+    /// (`epigraph-api/tests/guest_public_reads.rs`).
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn recorded_public_conn(
+        conn: &mut sqlx::PgConnection,
+        agents: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        if agents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT DISTINCT e.source_id FROM edges e \
+              WHERE e.source_id = ANY($1::uuid[]) AND e.source_type = 'agent' \
+                AND e.target_type = 'paper' AND e.relationship = 'authored' \
+                AND (e.properties -> '{INGEST_WRITTEN_PROPERTY}') \
+                    ?| $2::text[] \
+                AND e.visibility = 'public'"
+        );
+        Ok(sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(agents)
+            .bind(&[AUTHOR_ORCID_FIELD, AUTHOR_NAME_FIELD][..])
+            .fetch_all(&mut *conn)
+            .await?)
+    }
+
+    /// Which of `agents` the ingest recorded as an author it created, by ORCID
     /// or by name, on an edge `viewer` may read.
     ///
     /// # Errors

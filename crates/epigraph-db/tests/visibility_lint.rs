@@ -3624,6 +3624,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "ingest_author.rs",
+        "recorded_public_conn",
+        "PUBLIC. Which agents an ingest recorded as authors it created, on `edges` rows the \
+         statement itself restricts to `e.visibility = 'public'`: the AIL03 key arm of \
+         `AgentIdentityLinkRepository::link_conn`, which holds no viewer and reads public ingest \
+         authors only. Returns agent ids, never a row.",
+    ),
+    (
+        "ingest_author.rs",
         "lock_identities_conn",
         "LOCK. Transaction advisory locks on the author identities an ingest is about to create \
          (backlog def105f5); touches no table.",

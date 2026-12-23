@@ -3389,12 +3389,8 @@ impl AgentIdentityLinkRepository {
         // A node matched on ORCID (or whose name needs more than its key) has a
         // random key: the ingest's own record says what it is. Public authors
         // only, so the public reading of the record is enough.
-        let recorded = crate::repos::IngestAuthorRepository::recorded_conn(
-            conn,
-            &crate::visibility::Viewer::public_only(),
-            &[ingest],
-        )
-        .await?;
+        let recorded =
+            crate::repos::IngestAuthorRepository::recorded_public_conn(conn, &[ingest]).await?;
         if by_name || by_orcid || !recorded.is_empty() {
             Ok(None)
         } else {
