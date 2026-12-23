@@ -3200,6 +3200,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "match_candidate.rs",
+        "upsert_conn",
+        "WRITE. The matcher's upsert of one `match_candidates` row, a table with no tenancy \
+         columns to filter on, on the caller's transaction so the candidate commits with its \
+         edge. It returns only that row's id, verdict and whether it was already decided.",
+    ),
+    (
+        "match_candidate.rs",
         "retire_conn",
         "WRITE, privileged only (refuses otherwise). The whole retirement (the flip to stale and \
          its cascade) on the maintenance connection; migration 118 reserves the flip to a \
