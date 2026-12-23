@@ -263,6 +263,13 @@
 //!   retired key through 376's audited definer, with a manifest and an audit
 //!   row; `reverse-merge-papers` undoes it.
 //!
+//! And the older public author nodes of a group's own documents (backlog
+//! 34864fb5; see [`scope_authors`]):
+//!
+//! * `scope-authors --group <id>` — give the group the public author nodes that
+//!   only its own rows name, keyed as its next ingest looks them up, and list
+//!   the ones left public with the reason; `reverse-scope-authors` undoes it.
+//!
 //! And a paper's title and journal (backlog 75b37199; see [`paper_correct`]):
 //!
 //! * `paper-correct --paper <id> [--title T] [--journal J] --reason R` — call
@@ -361,6 +368,7 @@ pub mod retire_link;
 pub mod reverse;
 pub mod role_agent;
 pub mod role_restore;
+pub mod scope_authors;
 pub mod split_paper;
 pub mod split_plans;
 pub mod system_agent;

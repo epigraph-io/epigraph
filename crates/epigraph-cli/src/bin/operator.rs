@@ -35,6 +35,7 @@
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
 //!   `split-paper` / `reverse-split-paper`,
 //!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
+//!   `scope-authors` / `reverse-scope-authors`,
 //!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`;
 //! * a licence repair with no reverse (the source is read again):
@@ -72,9 +73,9 @@
 //! stop included): the list is not fully done, though the claims moved are
 //! committed and recorded. Their dry run exits 0 and prints what it holds.
 //! `reverse-ingest-markers`, `reverse-retirement-types`,
-//! `reverse-evidence-edges`, `reverse-reciprocal-edges` and
-//! `reverse-merge-papers` exit 3, dry run or not, when a recorded row was held,
-//! kept or no longer matched. A row an earlier reversal of the same manifest
+//! `reverse-evidence-edges`, `reverse-reciprocal-edges`,
+//! `reverse-merge-papers` and `reverse-scope-authors` exit 3, dry run or not,
+//! when a recorded row was held, kept or no longer matched. A row an earlier reversal of the same manifest
 //! put back no longer matches either, so a repeated reversal exits 3.
 //! `arm-operator-binding --apply` exits 1 when the census of unbound
 //! recent writers refused it. `verify-confirmations` exits 2 when at least one
@@ -285,6 +286,9 @@
 //!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
 //!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
+//!     epigraph-operator scope-authors --group <uuid> [--limit N] \
+//!         [--apply --confirm-count N --manifest-out authors-1.jsonl --reason TEXT]
+//!     epigraph-operator reverse-scope-authors --manifest authors-1.jsonl [--apply]
 //!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
 //!         --reason TEXT [--apply]
 //!     epigraph-operator clear-belief-cache --claims claims.txt [--expect-vacuous] \
@@ -306,8 +310,8 @@ use epigraph_cli::operator::{
     hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_papers,
     paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
     reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
-    split_paper, split_plans, system_agent, team_authority_reader, team_group, type_retirements,
-    withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
+    scope_authors, split_paper, split_plans, system_agent, team_authority_reader, team_group,
+    type_retirements, withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -2333,6 +2337,53 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Give a group the older PUBLIC author nodes that only its own papers and
+    /// workflows name (backlog 34864fb5; needs migration 475). The dry run
+    /// (default) is read-only: it lists the nodes to narrow, and the ones LEFT
+    /// public with the reason (a principal, an organization, a node that
+    /// something outside the group names, an author the group already has).
+    /// `--apply` does it in one transaction, holding `edges` against writers,
+    /// with an `author.scope` audit row and a manifest that is PRIVATE to the
+    /// group. Run it while no ingest is in flight. Reversed by
+    /// `reverse-scope-authors --manifest`.
+    ScopeAuthors {
+        /// The group that gets the nodes.
+        #[arg(long)]
+        group: Uuid,
+        /// The most nodes one run narrows; run again for the rest.
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+        /// Narrow. Without it, the plan only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_narrow`.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest, audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for the run's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Reverse a `scope-authors` run from its manifest: each recorded node is
+    /// public again under its old key, only while it is as the run left it and
+    /// no other row holds that key. The edges stay as they are. Dry run rolls
+    /// back.
+    ReverseScopeAuthors {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, the reversal is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for the reversal's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
     /// Correct a paper's title or journal through migration 376's audited
     /// definer `epigraph_correct_paper_metadata` (backlog 75b37199).
     /// MAINTENANCE-ONLY: it connects on EPIGRAPH_OPERATOR_MAINTENANCE_DSN
@@ -3786,6 +3837,31 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout: lock_timeout.clone(),
         };
         merge_papers::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // scope-authors' options, likewise.
+    let scope_authors_opts = if let Command::ScopeAuthors {
+        group,
+        limit,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        lock_timeout,
+    } = &cli.command
+    {
+        let o = scope_authors::Options {
+            group: *group,
+            limit: *limit,
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            lock_timeout: lock_timeout.clone(),
+        };
+        scope_authors::validate(&o)?;
         Some(o)
     } else {
         None
@@ -5712,6 +5788,27 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout,
         } => {
             let r = merge_papers::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(r.exit_code())
+        }
+        Command::ScopeAuthors { .. } => {
+            let opts = scope_authors_opts.expect("built above");
+            scope_authors::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::ReverseScopeAuthors {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            let r = scope_authors::reverse(
                 &mut conn,
                 &manifest,
                 apply,
