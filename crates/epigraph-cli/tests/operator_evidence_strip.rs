@@ -1302,6 +1302,17 @@ async fn a_marker_body_is_stripped_only_from_a_signer_the_operator_names(pool: P
         [&before[0], &before[1], &before[3]]
     );
     assert_ne!(after[2], before[2]);
+    // The audit row says who was named, and for which shape.
+    let audited: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_array(details->'marker_signers', details->'bare_signers') \
+           FROM security_events WHERE event_type = 'evidence.passage_strip'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut markers = [named.as_str(), forged.as_str()];
+    markers.sort_unstable();
+    assert_eq!(audited, [json!([markers, []])]);
     // The verification counts what is left for the same names.
     let path = manifest(2);
     let verify = ["verify-evidence-strip", "--manifest", s(&path)];
