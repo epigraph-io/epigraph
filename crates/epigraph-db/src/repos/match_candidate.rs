@@ -58,6 +58,10 @@ pub struct UpsertOutcome {
     /// verdict the caller attempted to write: a mismatch means the row was
     /// already decided and the gate preserved the decided verdict.
     pub verifier_verdict: Option<String>,
+    /// The row was already decided (`decided_at` set) when the statement ran,
+    /// so its `status` and verdict stand as the decision left them. A caller
+    /// must write no edge for such a row: the decide and retire writers own it.
+    pub decided: bool,
 }
 
 impl UpsertOutcome {
@@ -192,7 +196,8 @@ impl MatchCandidateRepo {
     /// pass" and leave any existing values intact (hence `COALESCE`) — they do
     /// not mean "erase what is there".
     ///
-    /// Returns the row id plus the verdict **as actually persisted**. When that
+    /// Returns the row id, whether the row was already decided, and the
+    /// verdict **as actually persisted**. When that
     /// differs from the `verdict` argument, the gate suppressed the write;
     /// callers surface that as telemetry rather than an error, because a
     /// 1000-candidate sweep must not abort on a routine expected condition.
@@ -209,7 +214,7 @@ impl MatchCandidateRepo {
         rationale: Option<&str>,
     ) -> sqlx::Result<UpsertOutcome> {
         debug_assert!(claim_a < claim_b, "callers must pass canonical order");
-        let (id, verifier_verdict): (Uuid, Option<String>) = sqlx::query_as(
+        let (id, verifier_verdict, decided): (Uuid, Option<String>, bool) = sqlx::query_as(
             "INSERT INTO match_candidates
                 (claim_a, claim_b, score, features, status, matcher_run_id,
                  verifier_verdict, verifier_rationale)
@@ -238,7 +243,7 @@ impl MatchCandidateRepo {
              -- decided_at / decided_by are deliberately absent from this SET
              -- list: omitted columns are left untouched by ON CONFLICT, which
              -- is exactly the desired behaviour. Do not add them.
-             RETURNING id, verifier_verdict",
+             RETURNING id, verifier_verdict, decided_at IS NOT NULL",
         )
         .bind(claim_a)
         .bind(claim_b)
@@ -253,6 +258,7 @@ impl MatchCandidateRepo {
         Ok(UpsertOutcome {
             id,
             verifier_verdict,
+            decided,
         })
     }
 

@@ -256,6 +256,8 @@ async fn main() -> anyhow::Result<()> {
             "promoted":      report.promoted,
             "mid_band":      report.mid_band,
             "rejected":      report.rejected,
+            // Mid-band pairs a decision already covers: nothing was written.
+            "already_decided": report.already_decided,
             // Nonzero = the verifier re-scored pairs a human already decided
             // and the gate refused the rewrite. The nightly wrapper journals
             // this JSON, so a spike is visible with no extra plumbing.

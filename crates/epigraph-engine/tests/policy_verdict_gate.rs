@@ -308,3 +308,94 @@ async fn act_with_no_verdict_preserves_an_existing_one(pool: PgPool) {
          the telemetry fire on every unverified pair and drown the real signal"
     );
 }
+
+/// Matcher edges between `a` and `b`, in either direction and any state.
+async fn edges_between(pool: &PgPool, a: Uuid, b: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM edges
+         WHERE (source_id = $1 AND target_id = $2) OR (source_id = $2 AND target_id = $1)",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(pool)
+    .await
+    .expect("edge count")
+}
+
+/// A decided candidate gets no edge from the matcher, whichever edge-writing
+/// action the re-scan asks for. The pair a person never ruled on still does:
+/// that half keeps the first from passing because nothing writes edges.
+#[sqlx::test(migrations = "../../migrations")]
+async fn act_writes_no_edge_for_a_decided_candidate(pool: PgPool) {
+    let agent = insert_agent(&pool).await;
+    let repo = MatchCandidateRepo::new(pool.clone());
+
+    for (action, relationship) in [
+        (PolicyAction::AutoPromote, "supports"),
+        (PolicyAction::WriteContradicts, "contradicts"),
+    ] {
+        for decided in ["rejected", "stale"] {
+            let a = insert_claim(&pool, agent).await;
+            let b = insert_claim(&pool, agent).await;
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let staged = repo
+                .upsert(
+                    lo,
+                    hi,
+                    0.7,
+                    serde_json::json!({}),
+                    "pending",
+                    None,
+                    Some("same"),
+                    Some("staged"),
+                )
+                .await
+                .expect("stage");
+            repo.set_status(staged.id, decided, Some(agent))
+                .await
+                .expect("decide");
+
+            let policy = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), true);
+            policy
+                .act(
+                    action,
+                    a,
+                    b,
+                    &features(0.95),
+                    Some(verdict(a, b, relationship, "re-scan")),
+                )
+                .await
+                .expect("re-scan act");
+
+            assert_eq!(
+                repo.get(staged.id).await.expect("get").status,
+                decided,
+                "the decision stands"
+            );
+            assert_eq!(
+                edges_between(&pool, a, b).await,
+                0,
+                "{action:?} on a pair decided `{decided}` must write no edge"
+            );
+        }
+
+        let a = insert_claim(&pool, agent).await;
+        let b = insert_claim(&pool, agent).await;
+        let policy = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), true);
+        policy
+            .act(
+                action,
+                a,
+                b,
+                &features(0.95),
+                Some(verdict(a, b, relationship, "first scan")),
+            )
+            .await
+            .expect("first act");
+        assert_eq!(
+            edges_between(&pool, a, b).await,
+            1,
+            "{action:?} on an undecided pair writes its edge"
+        );
+    }
+}

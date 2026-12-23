@@ -10,7 +10,7 @@ use crate::matching::scorer::MatchFeatures;
 use crate::matching::verifier::{
     map_relationship, Verdict, CONTRADICTS_RELATIONSHIP, CORROBORATES_RELATIONSHIP,
 };
-use epigraph_db::repos::match_candidate::MatchCandidateRepo;
+use epigraph_db::repos::match_candidate::{MatchCandidateRepo, UpsertOutcome};
 use epigraph_db::EdgeRepository;
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +21,16 @@ pub enum PolicyAction {
     AutoPromote,
     WriteContradicts,
     Reject,
+}
+
+/// What [`Policy::act`] did with the pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActOutcome {
+    /// The action was recorded, with its edge where it writes one.
+    Recorded,
+    /// The candidate had already been decided (`decided_at` set): its status
+    /// and verdict stand, and no edge was written.
+    AlreadyDecided,
 }
 
 pub struct Policy {
@@ -66,7 +76,7 @@ impl Policy {
         features_json: serde_json::Value,
         status: &str,
         verdict: Option<&Verdict>,
-    ) -> anyhow::Result<Uuid> {
+    ) -> anyhow::Result<UpsertOutcome> {
         // Persist the matcher-level vocabulary (`same|paraphrase|overlapping|
         // contradicts|distinct`) per spec §5, NOT the raw reranker relationship
         // string. The raw string is preserved in edge properties for debug.
@@ -95,9 +105,18 @@ impl Policy {
                 "verdict write suppressed: candidate already decided",
             );
         }
-        Ok(outcome.id)
+        Ok(outcome)
     }
 
+    /// Record `action` on the pair's candidate row and, when `auto_promote` is
+    /// set, write the edge the action calls for.
+    ///
+    /// A candidate that is already decided gets no edge, whatever its status:
+    /// a rejection or a retirement says there is none to write, and a
+    /// promotion wrote its own on the decide path.
+    ///
+    /// # Errors
+    /// The upsert or the edge insert failing.
     pub async fn act(
         &self,
         action: PolicyAction,
@@ -105,7 +124,7 @@ impl Policy {
         b: Uuid,
         f: &MatchFeatures,
         verdict: Option<Verdict>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<ActOutcome> {
         // Canonicalize: match_candidates has a CHECK (claim_a < claim_b).
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
 
@@ -131,37 +150,28 @@ impl Policy {
             "pending"
         };
 
-        match action {
-            PolicyAction::AutoPromote => {
-                let id = self
-                    .upsert_candidate(lo, hi, f, features_json, promote_status, verdict.as_ref())
-                    .await?;
-                if self.auto_promote {
-                    self.write_edge(a, b, CORROBORATES_RELATIONSHIP, f, id, verdict.as_ref())
-                        .await?;
-                }
-            }
-            PolicyAction::WriteContradicts => {
-                let id = self
-                    .upsert_candidate(lo, hi, f, features_json, promote_status, verdict.as_ref())
-                    .await?;
-                if self.auto_promote {
-                    // Lowercase 'contradicts' — the directional factor graph
-                    // maps it to mutual_exclusion with strength 0. Shared with
-                    // the human-decide path (`decide_candidate` /
-                    // `decide_match_candidate`) via the constant so the two
-                    // producers of this edge cannot drift on casing; edge dedup
-                    // compares the relationship string exactly.
-                    self.write_edge(a, b, CONTRADICTS_RELATIONSHIP, f, id, verdict.as_ref())
-                        .await?;
-                }
-            }
-            PolicyAction::Reject => {
-                self.upsert_candidate(lo, hi, f, features_json, "rejected", verdict.as_ref())
-                    .await?;
-            }
+        let (status, relationship) = match action {
+            PolicyAction::AutoPromote => (promote_status, Some(CORROBORATES_RELATIONSHIP)),
+            // Lowercase 'contradicts' — the directional factor graph
+            // maps it to mutual_exclusion with strength 0. Shared with
+            // the human-decide path (`decide_candidate` /
+            // `decide_match_candidate`) via the constant so the two
+            // producers of this edge cannot drift on casing; edge dedup
+            // compares the relationship string exactly.
+            PolicyAction::WriteContradicts => (promote_status, Some(CONTRADICTS_RELATIONSHIP)),
+            PolicyAction::Reject => ("rejected", None),
+        };
+        let candidate = self
+            .upsert_candidate(lo, hi, f, features_json, status, verdict.as_ref())
+            .await?;
+        if candidate.decided {
+            return Ok(ActOutcome::AlreadyDecided);
         }
-        Ok(())
+        if let (true, Some(relationship)) = (self.auto_promote, relationship) {
+            self.write_edge(a, b, relationship, f, candidate.id, verdict.as_ref())
+                .await?;
+        }
+        Ok(ActOutcome::Recorded)
     }
 
     /// Insert a claim→claim edge, skipping if the same relationship already

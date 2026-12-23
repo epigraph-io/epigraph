@@ -13,7 +13,7 @@ use crate::matching::blocker::{
     union_block_detailed, Blocker,
 };
 use crate::matching::calibration::MatcherConfig;
-use crate::matching::policy::{Policy, PolicyAction};
+use crate::matching::policy::{ActOutcome, Policy, PolicyAction};
 use crate::matching::scorer::{score_pair, MatchFeatures};
 use crate::matching::verifier::{map_relationship, MatchVerdict, VerifierClient};
 use epigraph_db::repos::match_candidate::MatchCandidateRepo;
@@ -54,6 +54,10 @@ pub struct RunReport {
     pub staged: usize,
     pub mid_band: usize,
     pub rejected: usize,
+    /// Mid-band pairs whose candidate had already been decided: the decision
+    /// stands, no edge was written, and the pair is in none of `promoted`,
+    /// `staged` and `rejected`.
+    pub already_decided: usize,
     /// Verdict writes the `decided_at` gate refused because a human had
     /// already ruled on the pair. Nonzero means the verifier is re-scoring
     /// decided candidates — see [`Policy::verdict_writes_suppressed`].
@@ -141,6 +145,7 @@ pub async fn run_pipeline(
     let mut promoted = 0usize;
     let mut mid_band = 0usize;
     let mut rejected = 0usize;
+    let mut already_decided = 0usize;
     let mut skipped_no_verdict = 0usize;
     let repo = MatchCandidateRepo::new(pool.clone());
     let policy = Policy::new(pool.clone(), repo, run_id, inputs.auto_promote);
@@ -204,31 +209,18 @@ pub async fn run_pipeline(
             };
             let mv = map_relationship(&verdict.relationship, verdict.strength);
             let (a, b) = pair;
-            match mv {
+            let (action, counter) = match mv {
                 MatchVerdict::Same | MatchVerdict::Paraphrase => {
-                    policy
-                        .act(PolicyAction::AutoPromote, a, b, &features, Some(verdict))
-                        .await?;
-                    promoted += 1;
+                    (PolicyAction::AutoPromote, &mut promoted)
                 }
-                MatchVerdict::Contradicts => {
-                    policy
-                        .act(
-                            PolicyAction::WriteContradicts,
-                            a,
-                            b,
-                            &features,
-                            Some(verdict),
-                        )
-                        .await?;
-                    promoted += 1;
-                }
+                MatchVerdict::Contradicts => (PolicyAction::WriteContradicts, &mut promoted),
                 MatchVerdict::Overlapping | MatchVerdict::Distinct => {
-                    policy
-                        .act(PolicyAction::Reject, a, b, &features, Some(verdict))
-                        .await?;
-                    rejected += 1;
+                    (PolicyAction::Reject, &mut rejected)
                 }
+            };
+            match policy.act(action, a, b, &features, Some(verdict)).await? {
+                ActOutcome::Recorded => *counter += 1,
+                ActOutcome::AlreadyDecided => already_decided += 1,
             }
         }
     }
@@ -253,6 +245,7 @@ pub async fn run_pipeline(
         staged,
         mid_band,
         rejected,
+        already_decided,
         verdict_writes_suppressed: policy.verdict_writes_suppressed(),
         skipped_no_verdict,
         stance_probe_enabled,
