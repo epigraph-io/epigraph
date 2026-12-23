@@ -979,9 +979,9 @@ async fn repoint(
 /// node and then that node's edges; a widening act locks its claims, their
 /// edges, then the papers asserting them. Papers first would let the reversal
 /// hold a paper such an act waits for while waiting for that act's claim.
-/// `--apply` takes the merged paper first (it finds the claims through it),
-/// and share locks do not conflict with these. Statements after this one read
-/// what a transaction waited for has committed (READ COMMITTED).
+/// `--apply` takes the asserted claims and then the merged paper, in the same
+/// order (`read_shape`). Statements after this one read what a transaction
+/// waited for has committed (READ COMMITTED).
 async fn lock_ends(
     conn: &mut PgConnection,
     edges: &[EdgeLine],
