@@ -3465,13 +3465,25 @@ pub struct ResolveChallengeParams {
     pub challenge_id: String,
 
     #[schemars(
-        description = "Resolution status to set: under_review, accepted or rejected. A pending challenge may be accepted or rejected directly, and a settled one re-resolved."
+        description = "Resolution status to set: under_review, accepted or rejected. A pending challenge may be accepted or rejected directly. On one already resolved, accepted or rejected files a new resolution claim that challenges the earlier one, and under_review is refused."
     )]
     pub state: String,
 
     #[schemars(description = "Optional JSON object recording the resolution (e.g. the reason)")]
     #[serde(default)]
     pub resolution_details: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "The reasons for the decision: the text and reasoning of the resolution claim. Default: resolution_details.reason."
+    )]
+    #[serde(default)]
+    pub reasoning: Option<String>,
+
+    #[schemars(
+        description = "What the decision relies on, kept as the resolution claim's evidence. Default: the challenge's own explanation."
+    )]
+    #[serde(default)]
+    pub evidence: Option<String>,
 }
 
 /// `withdraw_challenge`'s parameters. There is no challenger field, and an

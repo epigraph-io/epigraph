@@ -7496,6 +7496,29 @@ the commit that closes it. No block is open.
   `docs/runbooks/445-undo.sql`. **Deploy order:** either order with the binary. Policy DDL under
   `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on a throwaway
   database when written.**
+- **461**: `resolutions_are_claims` (backlog 915dc064; design `docs/architecture/resolutions-are-claims.md`).
+  Accepting or rejecting a challenge, or resolving a conflict, writes a resolution CLAIM and one row
+  of the new `claim_resolutions` that says what it settled; resolving again writes another claim and
+  one pending challenge on the resolution in force and on every other undecided one, instead of
+  overwriting. The application writes the claim and the challenges; the row is written only by the
+  definer `epigraph_resolution_record`, after `epigraph_resolution_begin` (who may, and where the
+  claim belongs; one advisory lock per claim at the bottom, in id order, to the end of the
+  transaction). Which resolution stands is one function, `epigraph_resolution_subject`, and every act
+  writes its answer to the `challenges` rows it affects. `claim_resolutions` carries its claim's
+  tenancy under FORCE, plus a RESTRICTIVE read policy: every claim the row names must be readable.
+  Triggers: on `claims`, a resolution follows the claims it names when they narrow or change owner,
+  is refused a wider place (`RSV06`), and is not superseded, retracted or merged (`RSV08`); on
+  `challenges`, a withdrawal keeps the two in step; on `claim_encryption`, a sealed claim's
+  resolutions lose their words. Refusals `RSV01`-`RSV09`; the authority refusals keep `CR01`-`CR06`.
+  168's `epigraph_resolve_challenge` is replaced: it also refuses (`RSV04`) a challenge that a
+  resolution claim answers. No belief input is written for a settled claim, and **no backfill**: a
+  challenge settled before has no resolution claim until it is resolved again, and that row keeps the
+  old answer in `prior_decision`. Pinned by `epigraph-service/tests/resolutions_are_claims.rs` on the
+  application role, `epigraph-cli/tests/operator_resolutions.rs` (operator moves and reversals) and
+  `epigraph-api/tests/privatization_seal.rs` (sealing). Undo: `docs/runbooks/461-undo.sql`, binary
+  first. **Deploy order: BEFORE the binary**, which calls the new definers and answers 42883 without
+  them; an older binary keeps working on it. **Validated on a throwaway database when
+  written.**
 - **463**: `revoke_claim_signature` (backlog 02962931).
   `POST /api/v1/claims/:id/revoke-signature` cleared the signature on an unstamped application
   transaction, which `claims_tenancy` refuses, so on the application role it revoked nothing. Adds

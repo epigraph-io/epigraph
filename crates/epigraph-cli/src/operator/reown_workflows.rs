@@ -85,6 +85,9 @@
 //!   exits 3. Each batch locks the moving claims, edges and evidence rows
 //!   `FOR UPDATE` (which blocks a new seal's foreign key) and re-plans, so a
 //!   seal that lands after the dry run holds too;
+//! * a plan claim that a RESOLUTION claim (migration 461) settles holds its
+//!   lineage: the resolution would follow it, and this act records plan rows
+//!   only. (The public narrowing holds it too; `keep` leaves the claim);
 //! * a generation or an unshared plan claim that is PUBLIC is public input,
 //!   the public act's to narrow first: a public generation holds its lineage
 //!   (`PublicInput`), and an unshared public plan claim, or a public derived
@@ -1355,6 +1358,10 @@ pub enum Left {
     EdgeEndpointNotPublic {
         edge: Uuid,
     },
+    /// A resolution claim (migration 461) would follow it unrecorded.
+    Resolution {
+        why: String,
+    },
 }
 
 impl Left {
@@ -1390,6 +1397,7 @@ impl fmt::Display for Left {
             Self::EdgeEndpointNotPublic { edge } => {
                 write!(f, "edge {edge} touching it has a non-public endpoint")
             }
+            Self::Resolution { why } => write!(f, "{why}"),
         }
     }
 }
@@ -2428,6 +2436,21 @@ pub async fn plan(
             // included), every evidence row of one, every moving edge.
             hand_offs.extend(sealed_holds(conn, &cand, &ev_claim, &moving_edges).await?);
         }
+        let moving =
+            super::resolutions::all_to(cand.iter().copied(), &(to.owner, to.visibility.clone()));
+        for id in super::resolutions::held(conn, &moving).await?.into_keys() {
+            hand_offs.push((
+                vec![id],
+                LineageHold::HandOff {
+                    table: "claims".into(),
+                    id: id.to_string(),
+                    prior: tuple_text(&from),
+                    post: tuple_text(&to),
+                    why: "a resolution claim settles a challenge or conflict of it and would \
+                          follow it, which this act does not record",
+                },
+            ));
+        }
         for id in &public_input {
             hand_offs.push((
                 vec![*id],
@@ -2470,6 +2493,15 @@ pub async fn plan(
                         .or_insert(Left::EdgeEndpointNotPublic { edge: e.id });
                 }
             }
+        }
+        candidates.retain(|c| !left.contains_key(c));
+        // ---- keep: a claim whose resolution would follow ----
+        let moving = super::resolutions::all_to(
+            candidates.iter().copied(),
+            &(to.owner, to.visibility.clone()),
+        );
+        for (id, why) in super::resolutions::held(conn, &moving).await? {
+            left.entry(id).or_insert(Left::Resolution { why });
         }
         candidates.retain(|c| !left.contains_key(c));
         // A cascaded row shared by a moving claim and one that stays would
@@ -5499,6 +5531,17 @@ async fn reverse_tx(
             ));
         }
     }
+    // A resolution written since the run, which would follow a claim back.
+    let going_back: BTreeMap<Uuid, super::resolutions::Pair> = restore
+        .iter()
+        .filter(|k| k.0 == "claims")
+        .filter_map(|k| {
+            let r = &rec.prior[*k];
+            let id = Uuid::parse_str(&k.1).ok()?;
+            Some((id, (r.owner_group_id, r.visibility.clone())))
+        })
+        .collect();
+    held.extend(super::resolutions::held(conn, &going_back).await?);
     // A seal since the run: a sealed claim or row cannot be made public.
     for c in sqlx::query_scalar::<_, Uuid>(
         "SELECT DISTINCT claim_id FROM claim_encryption WHERE claim_id = ANY($1)",

@@ -239,12 +239,37 @@ async fn the_losing_claims_writer_resolves_a_conflict_as_itself(pool: PgPool) {
         (loser, "accepted".to_string(), Some(owner), Some(owner))
     );
     assert_eq!(count(&pool, LESSONS_ON, loser).await, 1, "the lesson");
+    assert_eq!(out["state"], "accepted", "{out}");
+    let first = out["resolution_claim_id"].clone();
+    let text: String = sqlx::query_scalar("SELECT content FROM claims WHERE id = $1::text::uuid")
+        .bind(first.as_str().expect("a resolution claim"))
+        .fetch_one(&pool)
+        .await
+        .expect("the resolution claim");
+    assert!(text.contains("the winner was measured directly"), "{text}");
     let actors: Vec<Option<Uuid>> =
         sqlx::query_scalar("SELECT actor_id FROM events WHERE event_type = 'conflict.resolved'")
             .fetch_all(&pool)
             .await
             .expect("events");
     assert_eq!(actors, vec![Some(owner)], "one event, by the resolver");
+
+    // The other way round, naming the pair in the other order: a second claim
+    // that challenges the first, and an open challenge on the claim it decided
+    // against; the first losing claim's challenge is untouched.
+    let Json(again) = resolve(&pool, &state, owner, (loser, winner))
+        .await
+        .expect("resolved again");
+    assert_eq!(again["state"], "pending", "{again}");
+    assert_ne!(again["challenge_id"], challenge.to_string(), "{again}");
+    assert_eq!(
+        again["challenges_resolution_ids"],
+        serde_json::json!([first]),
+        "{again}"
+    );
+    assert_ne!(again["resolution_claim_id"], first, "{again}");
+    assert_eq!(count(&pool, CHALLENGES_ON, loser).await, 1);
+    assert_eq!(count(&pool, CHALLENGES_ON, winner).await, 1);
 }
 
 #[sqlx::test(migrations = "../../migrations")]

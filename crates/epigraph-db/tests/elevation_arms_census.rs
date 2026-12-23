@@ -98,6 +98,10 @@ const ARMED_REFUSE_ONLY: &[(&str, &str)] = &[
     // runs.
     ("experiments", "T-PLAN"),
     ("experiment_results", "T-PLAN"),
+    // T-PLAN (migration 461, backlog 915dc064): the record of what a resolution
+    // claim settled carries that claim's tenancy; an elevated session reads it
+    // as its plain viewer does and writes none.
+    ("claim_resolutions", "T-PLAN"),
     // T-PAPER (migration 246, backlog 34864fb5): a paper row carries its
     // ingest's tenancy; an elevated session reads it as its plain viewer does
     // and writes none, as for workflow rows.
@@ -125,6 +129,7 @@ const ARMED_AFTER_126: &[&str] = &[
     "workflow_runs",
     "experiments",
     "experiment_results",
+    "claim_resolutions",
 ];
 
 /// No elevated policy, each for a reason. None grants the application a write

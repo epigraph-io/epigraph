@@ -900,6 +900,10 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // names.
     "experiments",
     "experiment_results",
+    // What each resolution claim settled (461, backlog 915dc064): created with
+    // its claim's tenancy columns and FORCEd by that migration, on the same
+    // precedent. Apply 461 before a binary carrying this name.
+    "claim_resolutions",
     // Declared agent scopes (356, backlog d7ee64a6), FORCEd by the migration
     // that creates them, on the same precedent; privileged policies only. Inert
     // on a database below 356 (the count is over relations that exist).
@@ -1488,6 +1492,37 @@ const MIGRATION_426_MARKERS: &[&str] = &[
     "epigraph_experiment_result_inherit_tenancy",
     "epigraph_claim_experiments_follow",
     "epigraph_experiment_results_follow",
+];
+
+/// The triggers **migration 461** (backlog 915dc064) adds: the follow that
+/// narrows or moves a resolution claim with the claims it names, the guard that
+/// refuses to make it wider than they are, the one that takes its words when a
+/// claim it names is sealed, and the two that keep the record true when a
+/// resolution would be retired or a challenge is withdrawn. Dropping any is
+/// silent: the words of a decision about a narrowed or sealed claim stay
+/// readable, or a settled challenge shows an answer nobody stands by, and
+/// nothing errors.
+///
+/// Required **only when one of [`MIGRATION_461_MARKERS`] exists**, for the
+/// reasons [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_461: &[(&str, &str)] = &[
+    ("claims", "claims_resolutions_follow"),
+    ("claims", "claims_resolution_width_guard"),
+    ("claims", "claims_resolution_not_retired"),
+    ("challenges", "challenges_resolution_withdrawn"),
+    ("claim_encryption", "claim_encryption_scrubs_resolutions"),
+];
+
+/// The markers that migration 461 has run: the functions of its triggers. Its
+/// documented undo (`docs/runbooks/461-undo.sql`) drops them all.
+#[cfg(feature = "db")]
+const MIGRATION_461_MARKERS: &[&str] = &[
+    "epigraph_claim_resolutions_follow",
+    "epigraph_claim_resolution_width_guard",
+    "epigraph_claim_resolution_not_retired",
+    "epigraph_resolution_challenge_withdrawn",
+    "epigraph_resolution_scrub",
 ];
 
 impl AppState {
@@ -2375,6 +2410,9 @@ impl AppState {
     ///   * [`TENANCY_TRIGGERS_426`] is required only once any of
     ///     [`MIGRATION_426_MARKERS`] — 426's experiment stamps and follow
     ///     functions — is present.
+    ///   * [`TENANCY_TRIGGERS_461`] is required only once any of
+    ///     [`MIGRATION_461_MARKERS`] — 461's resolution triggers — is
+    ///     present.
     ///
     /// A trigger whose *table* does not exist is not required — 070 and 074
     /// both guard their `CREATE TRIGGER` with `IF EXISTS (… relkind = 'r')`, so
@@ -2396,7 +2434,12 @@ impl AppState {
                      OR t.tgname LIKE '%\\_inherit\\_tenancy' \
                      OR t.tgname IN ('edges_tenancy','claims_propagate_tenancy', \
                                      'claims_block_widening', 'claims_atlas_map_stale', \
-                                     'edges_atlas_map_stale', 'evidence_atlas_map_stale')) \
+                                     'edges_atlas_map_stale', 'evidence_atlas_map_stale', \
+                                     'claims_resolutions_follow', \
+                                     'claims_resolution_width_guard', \
+                                     'claims_resolution_not_retired', \
+                                     'challenges_resolution_withdrawn', \
+                                     'claim_encryption_scrubs_resolutions')) \
               ORDER BY c.relname, t.tgname",
         )
         .fetch_all(pool)
@@ -2429,6 +2472,7 @@ impl AppState {
                 .chain(TENANCY_TRIGGERS_420.iter())
                 .chain(TENANCY_TRIGGERS_421.iter())
                 .chain(TENANCY_TRIGGERS_426.iter())
+                .chain(TENANCY_TRIGGERS_461.iter())
                 .map(|(rel, _)| (*rel).to_string())
                 .collect::<Vec<_>>(),
         )
@@ -2461,6 +2505,7 @@ impl AppState {
                 .chain(MIGRATION_420_MARKERS.iter().copied())
                 .chain(MIGRATION_421_MARKERS.iter().copied())
                 .chain(MIGRATION_426_MARKERS.iter().copied())
+                .chain(MIGRATION_461_MARKERS.iter().copied())
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         )
@@ -2487,6 +2532,9 @@ impl AppState {
         let migration_426_applied = markers
             .iter()
             .any(|m| MIGRATION_426_MARKERS.contains(&m.as_str()));
+        let migration_461_applied = markers
+            .iter()
+            .any(|m| MIGRATION_461_MARKERS.contains(&m.as_str()));
 
         // 074 ran iff `claims_block_widening` is installed. It is created in
         // section 4, ahead of section 5's `DROP DEFAULT`, so this marker cannot
@@ -2517,6 +2565,9 @@ impl AppState {
         }
         if migration_426_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_426);
+        }
+        if migration_461_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_461);
         }
 
         let mut missing: Vec<String> = Vec::new();

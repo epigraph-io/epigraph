@@ -498,3 +498,57 @@ async fn a_database_with_426_undone_still_boots(pool: PgPool) {
         "426's triggers must be required only where 426's functions say 426 ran"
     );
 }
+
+// ── migration 461: a resolution claim follows the claims it names ─────────
+
+/// Dropped, with 461's functions still installed: refused, and named.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dropped_461_trigger_is_refused(pool: PgPool) {
+    let state = AppState::with_db(pool.clone(), ApiConfig::default());
+    for (table, trigger) in [
+        ("claims", "claims_resolutions_follow"),
+        ("claims", "claims_resolution_width_guard"),
+        ("claims", "claims_resolution_not_retired"),
+        ("challenges", "challenges_resolution_withdrawn"),
+        ("claim_encryption", "claim_encryption_scrubs_resolutions"),
+    ] {
+        state
+            .assert_tenancy_triggers_armed()
+            .await
+            .expect("CONTROL: armed before the drop");
+        let mut tx = pool.begin().await.expect("begin");
+        let def: String =
+            sqlx::query_scalar("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = $1")
+                .bind(trigger)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("the trigger's definition");
+        sqlx::query(&format!("DROP TRIGGER {trigger} ON public.{table}"))
+            .execute(&mut *tx)
+            .await
+            .expect("drop it");
+        tx.commit().await.expect("commit");
+        let msg = state
+            .assert_tenancy_triggers_armed()
+            .await
+            .expect_err("a database at 461 without this trigger must not serve")
+            .to_string();
+        assert!(msg.contains(&format!("{table}.{trigger}")), "{msg}");
+        sqlx::query(&def).execute(&pool).await.expect("restore it");
+    }
+}
+
+/// The discriminator: a database with 461 undone is behind, not broken.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_database_with_461_undone_still_boots(pool: PgPool) {
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/461-undo.sql"),
+    )
+    .expect("461-undo.sql");
+    sqlx::raw_sql(&undo)
+        .execute(&pool)
+        .await
+        .expect("run 461's undo");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    assert!(state.assert_tenancy_triggers_armed().await.is_ok());
+}

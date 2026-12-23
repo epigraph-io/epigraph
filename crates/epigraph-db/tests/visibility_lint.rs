@@ -774,6 +774,22 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "resolution.rs",
+        "begin",
+        "`SELECT .. FROM public.epigraph_resolution_begin(..)` (migration 461). The read control is \
+         inside the definer, from the session GUCs a Viewer is stamped from: each claim the caller \
+         names must be public or in `epigraph_session_groups()` (else 'challenge not found', as for \
+         a random id), and a decision the session cannot read is left out without naming it. \
+         Needs the stamped transaction of `ScopedPool::begin_as`.",
+    ),
+    (
+        "resolution.rs",
+        "record",
+        "`SELECT public.epigraph_resolution_record(..)` (migration 461): a WRITE that returns \
+         nothing. The definer runs `begin`'s checks again before it writes, so there is no FROM \
+         and no marker to fill.",
+    ),
+    (
         "candidate_state.rs",
         "arm_candidate_writes",
         "No table read or write: one `set_config` of the transaction-local \
@@ -6346,6 +6362,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Self::recorded_ingests",
             "Self::snapshot_at",
         ],
+    ),
+    // write: the lock a withdrawal takes before the row it updates (migration 461). The
+    // definer locks, and says, nothing for a challenge the stamped session cannot read.
+    (
+        "challenge.rs",
+        "withdraw_as_challenger",
+        &["sqlx::query(SELECT).execute"],
     ),
     // write: the advisory lock on (content hash, agent) and the strict insert; the existing-row
     // probe takes the viewer.

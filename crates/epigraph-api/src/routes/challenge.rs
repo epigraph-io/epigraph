@@ -97,6 +97,14 @@ pub struct ChallengeResponse {
     /// challenge was filed on. Absent on the claim's own challenges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via_parent: Option<Uuid>,
+    /// The resolution claims about this challenge that the caller can read,
+    /// oldest first: each one that settled it (`challenge_id` is this
+    /// challenge), and the one that filed it (`filed_challenge_ids` has it).
+    /// Absent when there is none.
+    #[cfg(feature = "db")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    pub resolutions: Vec<epigraph_db::ResolutionView>,
 }
 
 impl From<Challenge> for ChallengeResponse {
@@ -112,6 +120,8 @@ impl From<Challenge> for ChallengeResponse {
             resolved_at: c.resolved_at,
             resolved_by: c.resolved_by.map(Into::into),
             via_parent: None,
+            #[cfg(feature = "db")]
+            resolutions: Vec::new(),
         }
     }
 }
@@ -369,6 +379,7 @@ pub async fn submit_challenge(
             resolved_at: None,
             resolved_by: None,
             via_parent: None,
+            resolutions: Vec::new(),
         }
     };
 
@@ -482,7 +493,23 @@ pub async fn list_challenges(
         } else {
             Vec::new()
         };
+        let ids: Vec<Uuid> = rows
+            .iter()
+            .chain(parent_rows.iter().map(|(r, _)| r))
+            .map(|r| r.id)
+            .collect();
+        let resolutions =
+            epigraph_db::ResolutionRepository::for_challenges(&mut read, &viewer, &ids)
+                .await
+                .map_err(|e| ApiError::InternalError {
+                    message: format!("Failed to read the challenges' resolutions: {e}"),
+                })?;
         let response = |r: epigraph_db::ChallengeRow, via_parent: Option<Uuid>| ChallengeResponse {
+            resolutions: resolutions
+                .iter()
+                .filter(|v| v.challenge_id == r.id || v.filed_challenge_ids.contains(&r.id))
+                .cloned()
+                .collect(),
             id: r.id,
             claim_id: r.claim_id,
             challenger_id: r.challenger_id.unwrap_or(Uuid::nil()),
@@ -552,6 +579,14 @@ pub struct ResolveChallengeRequest {
     /// Optional JSON recording the resolution (e.g. the reason).
     #[serde(default)]
     pub resolution_details: Option<serde_json::Value>,
+    /// The reasons for the decision: the text and the reasoning of the
+    /// resolution claim. Absent: `resolution_details.reason`, when it is text.
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    /// What the resolver relied on, kept as the claim's evidence. Absent: the
+    /// challenge's own explanation.
+    #[serde(default)]
+    pub evidence: Option<String>,
 }
 
 /// Response for a resolved challenge.
@@ -563,6 +598,19 @@ pub struct ChallengeResolutionResponse {
     pub resolved_by: Option<Uuid>,
     pub resolved_at: Option<DateTime<Utc>>,
     pub resolution_details: Option<serde_json::Value>,
+    /// The claim this resolution wrote. Absent for `under_review`, which is no
+    /// decision, and for a withdrawal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_claim_id: Option<Uuid>,
+    /// The earlier resolution claims it challenges: the one in force first,
+    /// then every undecided one. Present only when the challenge was already
+    /// resolved: that answer then stands, and `state` still shows it, until the
+    /// challenge on it is settled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub challenges_resolution_ids: Vec<Uuid>,
+    /// The challenge filed on each of them, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filed_challenge_ids: Vec<Uuid>,
 }
 
 /// The SQLSTATE of a database error.
@@ -578,7 +626,11 @@ fn sqlstate(e: &epigraph_db::DbError) -> Option<String> {
 /// POST /api/v1/challenges/:id/resolve
 ///
 /// The HTTP twin of the MCP `resolve_challenge` tool. Requires `claims:write`.
-/// One transaction stamped with the caller's viewer calls migration 168's
+/// `accepted` and `rejected` write a resolution CLAIM, authored by the caller
+/// (`docs/architecture/resolutions-are-claims.md`); on a challenge that has one
+/// already, the new claim challenges it and the first answer stands until that
+/// challenge is settled. One transaction stamped with the caller's viewer
+/// calls migration 461's definers and, through them, migration 168's
 /// `epigraph_resolve_challenge`, which:
 ///
 /// * admits only a writer of the CHALLENGED CLAIM's owning group (ruling R-3):
@@ -588,8 +640,8 @@ fn sqlstate(e: &epigraph_db::DbError) -> Option<String> {
 /// * records the caller as `resolved_by` (the session principal; the body has
 ///   no resolver field and refuses unknown ones, ruling R-13) and appends one
 ///   `security_events` row naming it;
-/// * resolves `pending` -> `accepted` / `rejected` directly and re-resolves a
-///   settled challenge (ruling R-14), each change audited;
+/// * resolves `pending` -> `accepted` / `rejected` directly, and lets the owner
+///   resolve a settled challenge again (ruling R-14), each act audited;
 /// * refuses a challenge its challenger withdrew;
 /// * answers a challenge on a claim the caller cannot read exactly as a
 ///   nonexistent id (ruling R-CH1b): the same 404 and body.
@@ -602,8 +654,10 @@ fn sqlstate(e: &epigraph_db::DbError) -> Option<String> {
 /// - 403: no `claims:write`, an elevated (read-only) request, or a caller that
 ///   does not write the challenged claim's owning group
 /// - 404: the challenge does not exist or the caller cannot read its claim
-/// - 409: the challenger withdrew the challenge
-/// - 422: a body field other than `state` / `resolution_details`
+/// - 409: the challenger withdrew the challenge, or `under_review` on a
+///   challenge that has a resolution claim
+/// - 422: a body field other than `state`, `resolution_details`, `reasoning`
+///   and `evidence`
 #[cfg(feature = "db")]
 pub async fn resolve_challenge(
     ViewerExtractor(viewer): ViewerExtractor,
@@ -620,11 +674,11 @@ pub async fn resolve_challenge(
         })?
         .0;
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
-    if viewer.principal().is_none() {
+    let Some(resolver) = viewer.principal() else {
         return Err(ApiError::Forbidden {
             reason: "resolving a challenge needs an authenticated resolver".to_string(),
         });
-    }
+    };
     if !RESOLUTION_STATES.contains(&request.state.as_str()) {
         let hint = if request.state == "withdrawn" {
             " (withdrawal is the challenger's own act, not a resolution)"
@@ -646,14 +700,31 @@ pub async fn resolve_challenge(
         id: challenge_id.to_string(),
     };
     let mut tx = state.write_as(&viewer, "resolve_challenge").await?;
-    epigraph_db::ChallengeRepository::resolve_as_claim_owner(
-        &mut *tx,
+    let resolved = epigraph_service::resolutions::set_challenge_status(
+        &mut tx,
+        &viewer,
+        state.edge_signing_key(),
+        resolver,
         challenge_id,
-        &request.state,
-        request.resolution_details.as_ref(),
+        epigraph_service::resolutions::Decision {
+            verdict: &request.state,
+            reasoning: request.reasoning.as_deref(),
+            evidence: request.evidence.as_deref(),
+            details: request.resolution_details.as_ref(),
+        },
     )
     .await
     .map_err(|e| match sqlstate(&e).as_deref() {
+        // A coded refusal, in its own words: migration 461's, or one of the
+        // claim write's (an unbound or role writer).
+        _ if matches!(e, epigraph_db::DbError::Refused { .. })
+            || e.is_write_authority_refusal() =>
+        {
+            ApiError::from(e)
+        }
+        _ if e.is_deadlock() => ApiError::Conflict {
+            reason: epigraph_db::DEADLOCK_RETRY.to_string(),
+        },
         // CR02: missing OR unreadable, one answer (R-CH1b).
         Some("P0002") => not_found(),
         // CR03 (not a writer of the claim's group); CR01 / CR05 cannot reach
@@ -695,6 +766,12 @@ pub async fn resolve_challenge(
         resolved_by: row.resolved_by,
         resolved_at: row.resolved_at,
         resolution_details: row.resolution_details,
+        resolution_claim_id: resolved.as_ref().map(|r| r.resolution_claim_id),
+        challenges_resolution_ids: resolved
+            .as_ref()
+            .map(|r| r.challenges_resolution_ids.clone())
+            .unwrap_or_default(),
+        filed_challenge_ids: resolved.map(|r| r.filed_challenge_ids).unwrap_or_default(),
     }))
 }
 
@@ -787,12 +864,17 @@ pub async fn withdraw_challenge(
         ChallengeWithdrawal::AlreadyWithdrawn => {}
         ChallengeWithdrawal::Withdraw => {
             let withdrawn = epigraph_db::ChallengeRepository::withdraw_as_challenger(
-                &mut *tx,
+                &mut tx,
                 &viewer,
                 challenge_id,
             )
             .await
             .map_err(|e| match sqlstate(&e).as_deref() {
+                // RSV09: a conflict's challenge, in its own words.
+                _ if matches!(e, epigraph_db::DbError::Refused { .. }) => ApiError::from(e),
+                _ if e.is_deadlock() => ApiError::Conflict {
+                    reason: epigraph_db::DEADLOCK_RETRY.to_string(),
+                },
                 // 170's guard (CR07): the session principal is not the
                 // challenger, or the row is no longer unresolved.
                 Some("42501") => forbidden(WITHDRAW_NOT_CHALLENGER),
@@ -828,6 +910,9 @@ pub async fn withdraw_challenge(
         resolved_by: row.resolved_by,
         resolved_at: row.resolved_at,
         resolution_details: row.resolution_details,
+        resolution_claim_id: None,
+        challenges_resolution_ids: Vec::new(),
+        filed_challenge_ids: Vec::new(),
     }))
 }
 

@@ -190,7 +190,9 @@ DECLARE t text;
           'admin_borrow_acts',
           -- ---- the experiment entity registry (442) ----------------------
           -- FORCEd by 442, maintenance-only, same precedent and reason.
-          'experiment_entities'];
+          'experiment_entities',
+          -- Migration 461 (backlog 915dc064).
+          'claim_resolutions'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

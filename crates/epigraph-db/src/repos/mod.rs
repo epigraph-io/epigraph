@@ -103,6 +103,7 @@ pub mod provenance;
 pub mod provenance_chain;
 pub mod recall_event;
 pub mod refresh_token;
+pub mod resolution;
 pub mod revoked_access_token;
 pub mod role_assignment;
 pub mod rulings_docket;
@@ -323,6 +324,7 @@ pub use recall_event::{
     NewRecallEvent, OwnRecallFilter, RecallEventRepository, RecallEventRow, DEFAULT_RETENTION_DAYS,
     PRUNABLE_EVENT_TYPES,
 };
+pub use resolution::{ResolutionPlan, ResolutionRepository, ResolutionSubject, ResolutionView};
 pub use scoped_belief::{CommunityFoldsCleared, ScopedBeliefRepository};
 pub use semantic_link::SemanticLinkRepository;
 pub use sheaf::{ClaimNeighborBetpRow, EpistemicEdgePairRow, SheafRepository};

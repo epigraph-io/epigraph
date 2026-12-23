@@ -6,7 +6,7 @@
 
 use crate::errors::DbError;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// Row type for challenge queries.
@@ -418,8 +418,8 @@ impl ChallengeRepository {
     /// `DbError::QueryFailed` with SQLSTATE `42501` when 170's guard refuses
     /// (CR07: the session principal is not the challenger); any other database
     /// error as usual.
-    pub async fn withdraw_as_challenger<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    pub async fn withdraw_as_challenger(
+        conn: &mut PgConnection,
         viewer: &crate::visibility::Viewer,
         challenge_id: Uuid,
     ) -> Result<bool, DbError> {
@@ -429,11 +429,17 @@ impl ChallengeRepository {
              /* {WRITABLE:challenges} */",
             2,
         );
+        // Before the row, in the order a resolution takes them: the withdrawal
+        // may change what a resolution's record says (migration 461).
+        sqlx::query("SELECT public.epigraph_resolution_lock_challenge($1)")
+            .bind(challenge_id)
+            .execute(&mut *conn)
+            .await?;
         let mut q = sqlx::query(&sql).bind(challenge_id);
         if let Some(w) = viewer.writable_bind() {
             q = q.bind(w);
         }
-        Ok(q.execute(executor).await?.rows_affected() == 1)
+        Ok(q.execute(conn).await?.rows_affected() == 1)
     }
 
     /// Insert a gap-originated challenge with event emission.
