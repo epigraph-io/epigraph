@@ -549,7 +549,9 @@ async fn a_dropped_449_trigger_is_refused(pool: PgPool) {
 }
 
 /// The discriminator: a database with 449 undone by its documented runbook is
-/// behind, not broken, and boots.
+/// behind, not broken, and boots. The log names the missing table, because the
+/// seal that needs it answers only "a database error occurred".
+#[tracing_test::traced_test]
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_449_undone_still_boots(pool: PgPool) {
     let undo = std::fs::read_to_string(
@@ -564,5 +566,9 @@ async fn a_database_with_449_undone_still_boots(pool: PgPool) {
     assert!(
         state.assert_tenancy_triggers_armed().await.is_ok(),
         "449's triggers must be required only where 449's functions say 449 ran"
+    );
+    assert!(
+        logs_contain("table missing: migration 449 has not run here"),
+        "the boot check names the table the seal will fail on"
     );
 }

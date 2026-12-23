@@ -2531,6 +2531,15 @@ impl AppState {
         }
         if migration_449_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_449);
+        } else if !existing.contains("evidence_embeddings") {
+            // Behind, not broken, so it serves; but this binary's seal deletes
+            // from the table, and the route hides the database's 42P01.
+            tracing::warn!(
+                table = "evidence_embeddings",
+                migration = 449,
+                "table missing: migration 449 has not run here, and every privatization seal \
+                 will fail until it has. Run epigraph-migrate."
+            );
         }
 
         let mut missing: Vec<String> = Vec::new();
