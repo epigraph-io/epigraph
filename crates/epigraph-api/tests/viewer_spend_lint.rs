@@ -704,10 +704,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // definer reads the caller from that session principal, acts only on
     // authorship rows naming the caller (or an agent it is the live operator
     // of) and returns only those rows' ids; it reads nothing for display.
+    // stamped (backlog 34864fb5): `PaperRepository::resolve_merged_conn` reads
+    // one id on that same stamp, and migration 406's redirect answers it only
+    // to a session that may read both the merged paper and the surviving one.
     (
         "countersign.rs",
         "countersign_authorship",
-        &["CountersignRepository::countersign_conn"],
+        &[
+            "CountersignRepository::countersign_conn",
+            "PaperRepository::resolve_merged_conn",
+        ],
     ),
     // untenanted: match_candidates rows. A promote or reject first reads the
     // candidate through the viewer (`get_readable_conn`: both claims readable);
