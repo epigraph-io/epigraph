@@ -100,6 +100,7 @@ async fn seed_edge(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str
 
 fn params(query: &str, epistemic_partition: bool) -> RecallParams {
     RecallParams {
+        space: None,
         query: query.to_string(),
         min_truth: Some(0.0),
         limit: Some(10),
@@ -387,6 +388,7 @@ mod ctxfx {
 
     pub fn params(epistemic_partition: bool) -> RecallWithContextParams {
         RecallWithContextParams {
+            space: None,
             query: "partition probe".to_string(),
             limit: Some(10),
             min_truth: Some(0.0),

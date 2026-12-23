@@ -429,8 +429,11 @@ async fn themes_overview_walk_fails_whole_on_a_page_error() {
 #[tokio::test]
 async fn communities_overview_is_cached_and_linked() {
     let app = spawn().await;
+    // Bounded: an unbounded body can be larger than the client accepts.
     Mock::given(method("GET"))
         .and(path("/api/v1/graph/communities/overview"))
+        .and(query_param("limit", "500"))
+        .and(query_param("edge_limit", "2000"))
         .and(header("authorization", "Bearer tok"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "run_id": "8a9a5a4e-5f43-4c4b-9a52-3f0d1e2c7a10",
@@ -441,7 +444,8 @@ async fn communities_overview_is_cached_and_linked() {
                  "dominant_type": null, "dominant_frame_id": FRAME},
                 {"cluster_id": NBH2, "label": "cluster-2", "size": 3}
             ],
-            "cluster_edges": [{"a": CLUSTER, "b": NBH2, "weight": 7}]
+            "cluster_edges": [{"a": CLUSTER, "b": NBH2, "weight": 7}],
+            "total_supernodes": 812, "truncated": true
         })))
         .expect(1)
         .mount(&app.upstream)
@@ -466,6 +470,8 @@ async fn communities_overview_is_cached_and_linked() {
     );
     assert_eq!(body["supernodes"][1]["mean_betp"], Value::Null);
     assert_eq!(body["cluster_edges"][0]["weight"], 7.0);
+    assert_eq!(body["total"], 812, "upstream's count, not the page length");
+    assert_eq!(body["truncated"], true);
 
     let again = app.get_as("/explorer/bff/communities", &sid).await;
     assert_eq!(again.json(), body);

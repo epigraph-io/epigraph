@@ -109,6 +109,9 @@
 //!   supersede, dedup and merge cascades never re-point a marked edge (it
 //!   stays on the row the ingest created or found); any other re-point drops
 //!   the key, so the moved edge no longer counts.
+//! * The operator's author replacement (`agent -author_replacement-> paper`,
+//!   [`record_author_replacement_signed_conn`]) is marked too, by its own
+//!   writer: one record per replacement, never deduplicated.
 //! * The workflow executor's `agent -asserts-> claim` attributions are not
 //!   ingest-written edges: they name authors with no document behind them and
 //!   carry no countersign state.
@@ -145,6 +148,20 @@ pub const INGEST_AUTHORSHIP_SETTING: &str = "epigraph.ingest_authorship_edge";
 
 /// The ingest-written shape [`INGEST_AUTHORSHIP_SETTING`] is declared for.
 const INGEST_AUTHORSHIP_SHAPE: (&str, &str, &str) = ("agent", "authored", "paper");
+
+/// `agent -author_replacement-> paper`: the operator's author replacement,
+/// recorded on an edge of its own (backlog 4b7c8b12). The source is the
+/// REPLACING agent and [`crate::AUTHORED_REPLACES_KEY`] names the one it
+/// replaced, as on the replacing author's own `authored` edge.
+///
+/// Written only when that `authored` edge could not carry the key: the
+/// replacing agent already had one on the paper, so the walk deduplicated onto
+/// it, and its properties are under its signature, so they cannot be edited
+/// afterwards. It is no authorship: every reader of authors reads `authored`,
+/// and the two replacement readers (`crate::PaperRepository`) count this
+/// record only while the same ingest's `authored` edge of the replacing agent
+/// is in force.
+pub const AUTHOR_REPLACEMENT_RELATIONSHIP: &str = "author_replacement";
 
 /// The refusal for an application edge write whose `properties` carry
 /// [`INGEST_WRITTEN_PROPERTY`].
@@ -227,6 +244,26 @@ pub const COUNTERSIGN_DECLINED_LABEL_PREFIX: &str = "epigraph:countersign_declin
 #[must_use]
 pub fn countersign_label_sql(alias: &str, prefix: &str) -> String {
     format!("EXISTS (SELECT 1 FROM unnest({alias}.labels) l WHERE l LIKE '{prefix}%')")
+}
+
+/// SQL: true when the existing edge aliased `alias` stops the ingest of the
+/// principal bound at `by` (a placeholder, compared as text) from writing a
+/// row of the same fact: that principal's own marked row in any state, or
+/// any retracted row, so an ingest never brings back what was retracted. A
+/// row its named person DECLINED (migration 208) is retracted but stops no
+/// other principal: it was a third party's naming, withdrawn by the person
+/// named, and must never keep that person's own later ingest from writing
+/// its own row. An in-force UNMARKED row stops the ordinary write too, which
+/// the ingest's dedup probe adds; [`record_author_replacement_signed_conn`]
+/// writes beside such a row, under this condition alone.
+#[must_use]
+pub(crate) fn earlier_row_stops_ingest_sql(alias: &str, by: &str) -> String {
+    format!(
+        "(COALESCE({written_by} = {by}, false) OR (NOT {in_force} AND NOT {declined}))",
+        written_by = ingest_written_by_sql(alias),
+        in_force = crate::repos::edge::EDGE_IN_FORCE.replace("e.", &format!("{alias}.")),
+        declined = countersign_label_sql(alias, COUNTERSIGN_DECLINED_LABEL_PREFIX),
+    )
 }
 
 /// SQL: true when the marked edges aliased `a` and `b` were written by
@@ -375,6 +412,109 @@ pub async fn create_ingest_written_edge_if_absent_conn(
         .await?;
     sp.commit().await?;
     Ok(out)
+}
+
+/// Record that `by`'s ingest through `tool` replaced `replaced` by
+/// `replacing` as an author of `paper_id`, on a signed, marked
+/// [`AUTHOR_REPLACEMENT_RELATIONSHIP`] edge of its own. Returns its id.
+///
+/// Never deduplicated: the caller writes it only in the transaction whose
+/// retraction really retracted `replaced` from the paper, so each record is
+/// one replacement, and a later one (the replaced author restored, then
+/// replaced again) needs a record written at or after that retraction
+/// (`crate::PaperRepository::recorded_author_replacements_conn`).
+///
+/// When the `authored` row the walk deduplicated onto is one no ingest marked
+/// (written before the marker existed), a separate record would never count:
+/// the readers count it beside `by`'s own marked row only, and list no
+/// unmarked author. The replacement is then written as `by`'s own marked
+/// `authored` row (`authored`, that row's properties, which carry the key),
+/// beside the unmarked one, which is left as it is. Not when an earlier row
+/// stops `by`'s ingest ([`earlier_row_stops_ingest_sql`]: `by`'s own row
+/// declined or retracted, or anyone's row retracted): that authorship is
+/// never written again, and the separate record is written, which counts for
+/// no reader while `by` has no `authored` row in force.
+///
+/// Declares [`INGEST_WRITTEN_SETTING`] and [`INGEST_AUTHORSHIP_SETTING`] for
+/// this INSERT only, inside a savepoint of its own, and clears both.
+///
+/// # Errors
+/// As [`EdgeRepository::create_signed_conn`].
+#[allow(clippy::too_many_arguments)]
+pub async fn record_author_replacement_signed_conn(
+    conn: &mut sqlx::PgConnection,
+    key: Option<EdgeSigningKey<'_>>,
+    tool: &'static str,
+    by: Uuid,
+    paper_id: Uuid,
+    replacing: Uuid,
+    replaced: Uuid,
+    authored: serde_json::Value,
+) -> Result<Uuid, DbError> {
+    use sqlx::Acquire;
+    let mut sp = conn.begin().await?;
+    let only_unmarked: bool = sqlx::query_scalar(&format!(
+        "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (is an in-force \
+         unmarked row of this authorship there, and no earlier row that stops \
+         this ingest); it decides which row is written and is not returned.\n\
+         SELECT COALESCE(bool_or({in_force} AND NOT {marked}), false) \
+                AND NOT COALESCE(bool_or({stops}), false) \
+           FROM edges e \
+          WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($4)",
+        marked = ingest_written_edge_sql("e"),
+        stops = earlier_row_stops_ingest_sql("e", "$3"),
+        in_force = crate::repos::edge::EDGE_IN_FORCE,
+    ))
+    .bind(replacing)
+    .bind(paper_id)
+    .bind(by.to_string())
+    .bind(epigraph_core::edge::relationships::relationship_spellings(
+        "authored",
+    ))
+    .fetch_one(&mut *sp)
+    .await?;
+    let (relationship, mut props) = match authored {
+        serde_json::Value::Object(m) if only_unmarked => ("authored", m),
+        _ => (AUTHOR_REPLACEMENT_RELATIONSHIP, serde_json::Map::new()),
+    };
+    props.insert(
+        crate::AUTHORED_REPLACES_KEY.to_string(),
+        serde_json::Value::String(replaced.to_string()),
+    );
+    props.insert(
+        INGEST_WRITTEN_PROPERTY.to_string(),
+        ingest_written_marker(tool, by),
+    );
+    declare_ingest_written(&mut sp, true).await?;
+    declare_ingest_authorship(&mut sp, true).await?;
+    let id = EdgeRepository::create_signed_conn(
+        &mut sp,
+        key,
+        replacing,
+        "agent",
+        paper_id,
+        "paper",
+        relationship,
+        Some(serde_json::Value::Object(props)),
+        None,
+        None,
+    )
+    .await?;
+    declare_ingest_authorship(&mut sp, false).await?;
+    declare_ingest_written(&mut sp, false).await?;
+    sp.commit().await?;
+    Ok(id)
+}
+
+/// Declare [`INGEST_AUTHORSHIP_SETTING`] on `conn`'s transaction (`on`) or
+/// clear it, around [`record_author_replacement_signed_conn`]'s one INSERT.
+async fn declare_ingest_authorship(conn: &mut sqlx::PgConnection, on: bool) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+        .bind(INGEST_AUTHORSHIP_SETTING)
+        .bind(if on { "on" } else { "" })
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -70,7 +70,7 @@ async fn call(
 ) -> (StatusCode, String) {
     let mut req = Request::builder().method(method).uri(path);
     if let Some(agent) = agent {
-        let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
+        let token = common::mint_person_token(&["claims:read", "claims:write"], agent);
         req = req
             .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/json");
@@ -158,13 +158,13 @@ async fn visibility_of(pool: &PgPool, claim: Uuid) -> String {
 }
 
 fn publicize_body(claim: Uuid) -> Value {
-    json!({"claim_ids": [claim], "reason": "publish the reading"})
+    json!({"claim_ids": [claim], "dry_run": false, "reason": "publish the reading"})
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_closed_paragraph_is_refused_403(pool: PgPool) {
     let router = router(&pool).await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "lic-http").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "lic-http").await;
     let claim = paragraph_of_paper(&pool, alice, home, "10.9999/lic-http-closed", None).await;
 
     let (status, body) = call(
@@ -211,7 +211,7 @@ async fn a_closed_paragraph_is_refused_403(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_open_paragraph_publicizes(pool: PgPool) {
     let router = router(&pool).await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "lic-http-open").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "lic-http-open").await;
     let claim = paragraph_of_paper(
         &pool,
         alice,

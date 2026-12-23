@@ -431,11 +431,13 @@ const SCAN_ROOT: &str = "crates/epigraph-api/src";
 /// inherit. A new site now forces its author to re-state that the reason covers
 /// it.
 ///
-/// Three classes are represented, and they are different arguments:
+/// Four classes are represented, and they are different arguments:
 /// pre-authentication (no principal exists yet — establishing one is the
-/// endpoint's purpose), boot/observability (no request exists), and detached
-/// long-lived tasks (the request that spawned them is gone). One entry —
-/// `bin/server.rs` — is deliberately a MIXED argument and says so.
+/// endpoint's purpose), boot/observability (no request exists), detached
+/// long-lived tasks (the request that spawned them is gone), and the bootstrap
+/// of an author's stamp (`mcp_write_host.rs`: the pool resolves the viewer the
+/// write is then stamped from). One entry — `bin/server.rs` — is deliberately
+/// a MIXED argument and says so.
 const EXEMPT: &[(&str, usize, &str)] = &[
     (
         "bin/server.rs",
@@ -480,6 +482,23 @@ const EXEMPT: &[(&str, usize, &str)] = &[
          122, 149) that do not depend on the session's stamp, and returns only the named \
          delegator's and principal's own binding, link and membership answers. extract_viewer \
          reuses its answer from the request's extensions and reads nothing for it.",
+    ),
+    (
+        "mcp_write_host.rs",
+        1,
+        "One db_pool.clone() handed to the service crate's `Ctx`, which the HTTP twins of the MCP \
+         write tools run on. The same circularity as middleware/bearer.rs, one step later: the \
+         write is stamped from the AUTHOR's viewer, and `epigraph_service::ctx::\
+         author_write_authority` resolves that viewer (`Viewer::resolve`), so it cannot come from a \
+         connection stamped with it. The post-commit embedding store \
+         (`claims::store_embedding_author_stamped_for`) resolves its author by the same call, for the \
+         same reason. The one other use a document ingest makes of this pool is \
+         `resolve_ingest_visibility`, which picks the owner group BEFORE the stamp because a team \
+         write grant is part of the stamp; its reads are SECURITY DEFINER functions. No statement \
+         on a tenancy-partitioned table runs on it: reads go through `Ctx::read_as`, writes through \
+         the author-stamped transaction, and `McpWriteHost::from_state` refuses to build a context \
+         without a ScopedPool, so no arm falls back to this pool. A core that would run a tenancy \
+         statement on `ctx.pool` does not inherit this reason.",
     ),
     (
         "middleware/rate_limit.rs",
@@ -969,7 +988,16 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// the writes run on `AppState::write_as` and the read on the caller's stamped
 /// connection (`routes/activities.rs` 3 -> 0, key DELETED: `HIGH_WATER_FILES`
 /// falls by one with it).
-const HIGH_WATER: usize = 55;
+/// 55 -> 54 (backlog 82d84fc9): the cluster `overview` holds a `Viewer` and
+/// recomputes its aggregates on the caller's `AppState::read_as` connection
+/// (`routes/graph.rs` 1 -> 0, key DELETED: `HIGH_WATER_FILES` falls by one).
+/// 54 -> 53 (backlog d7368e01): `share_skill` reads the workflow and writes its
+/// copy on the caller's `AppState::write_as` transaction
+/// (`routes/conventions.rs` 1 -> 0, key DELETED: `HIGH_WATER_FILES` falls by
+/// one with it).
+/// 53 -> 52 (backlog 2e64b8a2): `create_hypothesis` reads its VOI neighborhood
+/// on the claim's stamped transaction.
+const HIGH_WATER: usize = 52;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1054,7 +1082,9 @@ const HIGH_WATER: usize = 55;
 /// were deleted (backlog a9ef44ac).
 /// 23 -> 22 when `routes/conflicts.rs` reached zero (backlog 30c84267).
 /// 22 -> 21 when `routes/activities.rs` reached zero (backlog 30c84267).
-const HIGH_WATER_FILES: usize = 21;
+/// 21 -> 20 when `routes/graph.rs` reached zero (backlog 82d84fc9).
+/// 20 -> 19 when `routes/conventions.rs` reached zero (backlog d7368e01).
+const HIGH_WATER_FILES: usize = 19;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1172,10 +1202,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // that serves `routes/workflows.rs::list_workflows` — one signature change
     // for two converted sites in two files. 3 -> 2 (backlog 1c822492):
     // `learn_convention` writes every row on the caller's `AppState::write_as`
-    // transaction and holds no `pool` alias. 2 -> 1 (backlog
-    // d7368e01): nor does `forget_convention`. The one that remains,
-    // `share_skill`, WRITES.
-    ("routes/conventions.rs", 1),
+    // transaction and holds no `pool` alias. 2 -> 0 (backlog d7368e01): nor
+    // do `forget_convention` and `share_skill`, so the key is GONE, not zeroed.
     // 7 until U012 (concurrent match-candidate decides), which removed the
     // promote arm's own `EdgeRepository::create_symmetric_if_absent(&state.db_pool, …)`:
     // the edge is now written inside `MatchCandidateRepo::promote_if_pending`,
@@ -1260,24 +1288,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // both now holding a `Viewer`.
     // `routes/gaps.rs` was 1 and is GONE: the gap routes were deleted
     // (backlog a9ef44ac).
-    // 4 before conversion shard 7, which moved `expand` onto
-    // `AppState::read_as`. ONE register site spending its alias on FOUR
-    // statements: two inline run/cluster-metadata probes, the viewer-spliced
-    // `GraphViewRepository::expand_cluster_nodes`, and the private helper
-    // `fetch_subgraph_edges`, whose signature changed to `&mut PgConnection` in
-    // place — it has exactly one caller workspace-wide, so no pool-shaped
-    // wrapper was created and this file leaves the `&PgPool`-PARAMETER blind
-    // spot enumerated in the Known limits above. 3 -> 2 (backlog 57917c13):
-    // `themes_overview` now holds a `Viewer` and reads through
-    // `AppState::read_as` and the viewer-spliced
-    // `ClaimThemeRepository::overview_page`. 2 -> 1 (backlog 01e0b839):
-    // `themes_expand` now holds a `Viewer` and reads through
-    // `AppState::read_as` and the viewer-spliced
-    // `GraphViewRepository::{theme_visible_summary, theme_neighborhoods,
-    // theme_neighborhood_edges}`. The one that remains (`overview`) is a
-    // routed GET that holds NO `Viewer`; its owner is
-    // `D-PR16-theme-cluster-viewer-scope`.
-    ("routes/graph.rs", 1),
+    // `routes/graph.rs` was 4 and is GONE, not zeroed: `expand` (conversion
+    // shard 7), `themes_overview` (backlog 57917c13), `themes_expand` (backlog
+    // 01e0b839) and last `overview` (backlog 82d84fc9, 1 -> 0) each hold a
+    // `Viewer` and read through `AppState::read_as`.
     // `routes/graph_neighborhood.rs` was 2 and is GONE, not zeroed: conversion
     // shard 5 moved `expand` and `claim_compound_neighborhood` onto
     // `AppState::read_as`. It is one of TWO rows that shard deleted; see
@@ -1305,8 +1319,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `create_hypothesis`'s claim INSERT onto `AppState::begin_claim_write`;
     // 6 since its VOI cache moved onto that same stamped transaction (round 4
     // COR-R4-3); 2 since `promote_hypothesis` runs on the caller's
-    // `AppState::write_as` transaction (backlog b9c4e809).
-    ("routes/hypothesis.rs", 2),
+    // `AppState::write_as` transaction (backlog b9c4e809); 1 since the VOI
+    // neighborhood is read on the claim's stamped transaction (backlog
+    // 2e64b8a2): the personal-group lookup is what remains.
+    ("routes/hypothesis.rs", 1),
     // `routes/isomorphism.rs` was 3 and is GONE, not converted: the file was
     // DELETED with the `episcience` cargo feature that gated it (backlog
     // 54db73b5). It imported a crate that is not a dependency, so it was never
@@ -1583,9 +1599,11 @@ fn the_scan_root_resolves_and_is_not_empty() {
     // (backlog a9ef44ac); conversions lowered it further (backlog 30c84267).
     // The exact-match test below still checks every key.
     let measured = measure();
+    // 19 files once `routes/conventions.rs` left (backlog d7368e01), so the floor is
+    // 15; it only has to catch a scan that broke.
     assert!(
-        measured.len() > 20,
-        "expected >20 files to carry at least one {NEEDLE} site; found {}. \
+        measured.len() > 15,
+        "expected >15 files to carry at least one {NEEDLE} site; found {}. \
          A scanner that suddenly finds almost nothing has broken, not been fixed.",
         measured.len()
     );

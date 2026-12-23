@@ -71,6 +71,7 @@ async fn recall_falls_back_to_scope_honoring_lexical_when_embedder_down(pool: Pg
 
     let server = build_test_server(pool);
     let params = RecallParams {
+        space: None,
         query: "zubuzonium".to_string(),
         min_truth: None,
         limit: None,

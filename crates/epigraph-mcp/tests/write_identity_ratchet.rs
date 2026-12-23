@@ -13,6 +13,8 @@
 //!    sanctioned accessor, and it names the SIGNER (`claims.signer_id`), never an
 //!    author. `tools/viewer.rs` is exempt: it is the READ principal's resolution,
 //!    the `None => server.agent_id()` arm `write_identity` mirrors.
+//!    Scans 1, 3 and 5 also read the service-crate files a tool's write body
+//!    moved to (`MOVED_WRITE_BODIES`), so a move does not end the guard.
 //! 2. **No `#[tool]` body hands a write-tool function a `None` token.** The
 //!    functions take `auth: Option<&AuthContext>` and map `None` to the server
 //!    agent — correct on stdio and for direct callers (the operator CLI, this
@@ -57,6 +59,39 @@ fn tools_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools")
 }
 
+/// Service-crate files that hold a tool's write body, so the scans of
+/// `src/tools` (1, 3 and 5) read them too, keyed by path: `claims.rs`, where
+/// `tools/claims.rs`'s submission write moved (backlog 371bd58a).
+const MOVED_WRITE_BODIES: &[&str] = &["claims.rs"];
+
+/// What scans 1, 3 and 5 read: every module directly under `src/tools`, as
+/// `tools/<name>.rs`, plus the [`MOVED_WRITE_BODIES`], as
+/// `epigraph-service/src/<name>.rs`; each with its comment-stripped text.
+fn author_path_files() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(tools_dir()).expect("read src/tools") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(&path).expect("read");
+        out.push((format!("tools/{name}"), strip_line_comments(&text)));
+    }
+    let service = Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-service/src");
+    for name in MOVED_WRITE_BODIES {
+        let path = service.join(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        out.push((
+            format!("epigraph-service/src/{name}"),
+            strip_line_comments(&text),
+        ));
+    }
+    out.sort();
+    out
+}
+
 /// Drop `//` line comments (doc comments included), so prose that quotes the
 /// forbidden call does not trip the scan. String literals are kept: none of the
 /// tokens below is a plausible string.
@@ -72,26 +107,19 @@ fn strip_line_comments(text: &str) -> String {
 
 /// Tool modules that may name `server.agent_id()` / `server_agent_id()`, and why.
 const RESOLVER_EXEMPT: &[(&str, &str)] = &[(
-    "viewer.rs",
+    "tools/viewer.rs",
     "request_viewer's stdio arm: the READ principal, which write_identity mirrors",
 )];
 
 #[test]
 fn no_tool_module_resolves_the_server_agent_as_an_author() {
-    let dir = tools_dir();
     let mut offenders = Vec::new();
     let mut scanned = 0usize;
-    for entry in std::fs::read_dir(&dir).expect("read src/tools") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+    for (name, text) in author_path_files() {
         if RESOLVER_EXEMPT.iter().any(|(f, _)| *f == name) {
             continue;
         }
         scanned += 1;
-        let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
         for (i, line) in text.lines().enumerate() {
             // `.agent_id()` preceded by a receiver, but not `signer_agent_id()`.
             // The server's context (`epigraph_service::Ctx`, backlog 30133ca8)
@@ -108,7 +136,7 @@ fn no_tool_module_resolves_the_server_agent_as_an_author() {
             .iter()
             .any(|needle| line.contains(needle));
             if hit {
-                offenders.push(format!("tools/{name}:{}: {}", i + 1, line.trim()));
+                offenders.push(format!("{name}:{}: {}", i + 1, line.trim()));
             }
         }
     }
@@ -191,21 +219,14 @@ fn every_tool_body_forwards_the_requests_own_token() {
 /// fails this scan.
 #[test]
 fn no_tool_module_resolves_the_write_identity_without_the_requests_token() {
-    let dir = tools_dir();
     let mut offenders = Vec::new();
     let mut resolver_calls = 0usize;
-    for entry in std::fs::read_dir(&dir).expect("read src/tools") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
+    for (name, text) in author_path_files() {
         let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         resolver_calls += flat.matches("write_identity(").count();
         for bad in ["write_identity(None", "write_identity( None"] {
             if flat.contains(bad) {
-                offenders.push(format!("tools/{name}: {bad}"));
+                offenders.push(format!("{name}: {bad}"));
             }
         }
     }
@@ -650,6 +671,133 @@ fn the_workspace_scan_matches_every_spelling_of_the_server_agent() {
     ));
 }
 
+/// Identifiers and single punctuation characters of `text`, with their lines;
+/// `::` is one token. Enough of Rust's lexing to read paths and `use` trees,
+/// whatever their line breaks.
+fn path_tokens(text: &str) -> Vec<(usize, String)> {
+    let mut tokens: Vec<(usize, String)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let mut rest = line;
+        while let Some(c) = rest.chars().next() {
+            let len = if c.is_alphanumeric() || c == '_' {
+                rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len())
+            } else if rest.starts_with("::") {
+                2
+            } else {
+                c.len_utf8()
+            };
+            if !c.is_whitespace() {
+                tokens.push((i + 1, rest[..len].to_string()));
+            }
+            rest = &rest[len..];
+        }
+    }
+    tokens
+}
+
+/// Every path that starts at `tokens[at]`, a `use` tree's groups expanded, as
+/// its segments; a renamed leaf ends in `as`. Returns the index after it.
+fn expand_paths(
+    tokens: &[(usize, String)],
+    mut at: usize,
+    prefix: &[String],
+    out: &mut Vec<Vec<String>>,
+) -> usize {
+    let token = |i: usize| tokens.get(i).map_or("", |(_, t)| t.as_str());
+    let mut path = prefix.to_vec();
+    loop {
+        if token(at) == "{" {
+            at += 1;
+            while !matches!(token(at), "}" | "") {
+                if token(at) == "," {
+                    at += 1;
+                } else {
+                    at = expand_paths(tokens, at, &path, out);
+                }
+            }
+            return at + 1;
+        }
+        path.push(token(at).to_string());
+        at += 1;
+        if token(at) != "::" {
+            break;
+        }
+        at += 1;
+    }
+    if token(at) == "as" {
+        path.push("as".to_string());
+        at += 2;
+    }
+    out.push(path);
+    at
+}
+
+/// The line and spelling of each place in `text` that can name the service
+/// crate's `Ctx` from another crate: the type itself, by path or import,
+/// renamed or not; anything in its module `ctx`; and what would let a later
+/// line name it unseen, that is a glob of the crate's root and a second name
+/// for the crate. `epigraph_mcp` is read the same way, since it could
+/// re-export the type.
+fn service_ctx_paths(text: &str) -> Vec<(usize, String)> {
+    let tokens = path_tokens(text);
+    let mut found = Vec::new();
+    for (i, (line, token)) in tokens.iter().enumerate() {
+        if token != "epigraph_service" && token != "epigraph_mcp" {
+            continue;
+        }
+        let mut paths = Vec::new();
+        expand_paths(&tokens, i, &[], &mut paths);
+        for path in paths {
+            let names: Vec<&str> = path[1..].iter().map(String::as_str).collect();
+            let reaches = names.contains(&"Ctx")
+                || matches!(names[..], ["ctx", ..] | ["*"] | ["as"] | ["self", "as"]);
+            if reaches {
+                found.push((*line, path.join("::")));
+            }
+        }
+    }
+    found
+}
+
+/// The path matcher behind the workspace scan sees every way to name the
+/// context, on one line or several, and passes what the API crate rightly uses.
+#[test]
+fn the_workspace_scan_matches_every_way_to_name_the_service_context() {
+    for text in [
+        "use epigraph_service::Ctx;",
+        "use epigraph_service::Ctx as Aliased;",
+        "use epigraph_service::ctx::Ctx as Aliased;",
+        "use epigraph_service::{errors::ServiceError, Ctx as Aliased};",
+        "use epigraph_service::{\n    claims::{self, EmbeddingSource},\n    ctx::{\n        Ctx,\n    },\n};",
+        "use {uuid::Uuid, epigraph_service::Ctx as Aliased};",
+        "pub use epigraph_service::Ctx;",
+        "type Aliased = epigraph_service::Ctx;",
+        "let c = epigraph_service :: Ctx::new(pool);",
+        "let c = <::epigraph_service::Ctx>::new(pool);",
+        "use epigraph_service::ctx;",
+        "use epigraph_service::ctx as c;",
+        "use epigraph_service::*;",
+        "use epigraph_service as svc;",
+        "extern crate epigraph_service as svc;",
+        "use epigraph_service::{self as svc};",
+        "use epigraph_mcp::server::Ctx;",
+    ] {
+        assert_eq!(service_ctx_paths(text).len(), 1, "{text}");
+    }
+    for text in [
+        "use epigraph_service::{ServiceError, ServiceHost};",
+        "use epigraph_service::rulings_docket::read as core;",
+        "use epigraph_service::recall_context as core;",
+        "use epigraph_service::ingest::{\n    prepare_ingest, IngestHost,\n};",
+        "let s = epigraph_service::catalog::required_scope(tool);",
+        "struct Ctx { map: Uuid } let c = Ctx { map };",
+        "use epigraph_mcp::embed as e;",
+    ] {
+        assert_eq!(service_ctx_paths(text), vec![], "{text}");
+    }
+}
+
 /// Scans 1 and 7 across the WORKSPACE (backlog 30133ca8). Moving the
 /// resolvers to `epigraph_service::Ctx` made them `pub` there, and
 /// `EpiGraphMcpFull` derefs to its `Ctx`, so a crate that is neither this one
@@ -668,27 +816,50 @@ fn the_workspace_scan_matches_every_spelling_of_the_server_agent() {
 /// just the spellings that name the context, and exempts only the receivers in
 /// [`NON_SERVER_AGENT_ID_RECEIVERS`], each a type that is not a context. It
 /// also refuses, outside the two crates: minting a write identity
-/// (`.write_identity(`), building a context (`Ctx::new(`), whose identity key
-/// decides the agent `write_identity(None, ..)` answers, and calling the
+/// (`.write_identity(`), building a context (`Ctx::new(` and
+/// `Ctx::for_attesting_signer(`), whose own agent is the one
+/// `write_identity(None, ..)` answers, and calling the
 /// service crate's author-authority helpers directly, including the
 /// author-stamped embed in `epigraph_service::claims` (backlog 371bd58a),
 /// which stamps a store as whatever author UUID its caller names.
+///
+/// A needle such as `Ctx::new(` sees only the type's own name, so the scan also
+/// refuses any path to, import of or other name for the service `Ctx`
+/// ([`service_ctx_paths`]): under an alias, `Aliased::new(` would build a
+/// context that may author as its own agent. A dependency renamed in a
+/// `Cargo.toml` is not seen.
 ///
 /// `read_as` is not matched: it stamps a connection with a viewer the caller
 /// already holds, which `epigraph_db::ScopedPool::read_as` (public) does too,
 /// and the API's own `AppState::read_as` would make the needle all noise.
 ///
+/// One reviewed exception, `epigraph-api`'s `mcp_write_host.rs`: the HTTP
+/// twins of the MCP write tools run the service crate's cores, which need a
+/// context. It is built in that file only, exactly once, through
+/// `Ctx::for_attesting_signer`, whose agent is the API's SIGNER; the author is
+/// always the request's token's, and that context refuses to author with no
+/// token (backlog fff61b9e). That file imports the type once, privately and
+/// under its own name. Every other needle still applies to it.
+///
 /// Verified load-bearing by planting: a call to
 /// `admin_borrowed_server_identity(` in an `epigraph-cli` source file fails
-/// it, and so does `server.agent_id()` there.
+/// it, and so does `server.agent_id()` there; a second
+/// `Ctx::for_attesting_signer(` in the API write host fails it too, and so do
+/// `use epigraph_service::Ctx as Aliased;` in an API route file and `pub use`
+/// of the type in the write host.
 #[test]
 fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
+    const API_WRITE_HOST: &str = "epigraph-api/src/mcp_write_host.rs";
+    const FOR_ATTESTING_SIGNER: &str = "Ctx::for_attesting_signer(";
+    const API_WRITE_HOST_IMPORT: &str =
+        "\nuse epigraph_service::{Ctx, ServiceError, ServiceHost};\n";
     const NEEDLES: &[&str] = &[
         "admin_borrowed_server_identity(",
         ".agent_id()",
         ".server_agent_id()",
         ".write_identity(",
         "Ctx::new(",
+        FOR_ATTESTING_SIGNER,
         "author_write_authority",
         "begin_author_stamped_tx",
         "store_embedding_author_stamped",
@@ -718,6 +889,7 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
     );
     let mut offenders = Vec::new();
     let mut scanned = 0usize;
+    let mut api_contexts = 0usize;
     while let Some(dir) = roots.pop() {
         for entry in std::fs::read_dir(&dir).expect("read dir") {
             let path = entry.expect("entry").path();
@@ -729,19 +901,44 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
                 continue;
             }
             scanned += 1;
+            let api_write_host = path.ends_with(API_WRITE_HOST);
             let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
+            let mut contexts = service_ctx_paths(&text);
+            if api_write_host {
+                assert!(
+                    text.contains(API_WRITE_HOST_IMPORT),
+                    "{API_WRITE_HOST} imports the service Ctx privately, under its own name"
+                );
+                assert_eq!(contexts.len(), 1, "{API_WRITE_HOST}: {contexts:?}");
+                contexts.clear();
+            }
+            for (line, spelling) in contexts {
+                offenders.push(format!("{}:{line}: {spelling}", path.display()));
+            }
             for (i, line) in text.lines().enumerate() {
-                if offending_line(line, NEEDLES) {
+                let reviewed = api_write_host && line.contains(FOR_ATTESTING_SIGNER);
+                api_contexts += usize::from(reviewed);
+                let needles: Vec<&str> = NEEDLES
+                    .iter()
+                    .copied()
+                    .filter(|n| !(reviewed && *n == FOR_ATTESTING_SIGNER))
+                    .collect();
+                if offending_line(line, &needles) {
                     offenders.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
                 }
             }
         }
     }
     assert!(scanned > 300, "the scan saw only {scanned} files");
+    assert_eq!(
+        api_contexts, 1,
+        "{API_WRITE_HOST} builds the API's one write context, once"
+    );
     assert!(
         offenders.is_empty(),
         "a crate other than epigraph-mcp / epigraph-service borrows the server agent's stamp or \
-         resolves the server agent through its Ctx; that needs its own review (scans 1 and 7):\n{}",
+         resolves the server agent through its Ctx, or can name that Ctx at all; that needs its \
+         own review (scans 1 and 7):\n{}",
         offenders.join("\n")
     );
 }
@@ -866,22 +1063,15 @@ fn every_write_body_forwards_auth_or_is_listed() {
 /// position half.
 #[test]
 fn the_signer_accessor_only_ever_names_a_signer() {
-    let dir = tools_dir();
     let mut offenders = Vec::new();
     let mut calls = 0usize;
-    for entry in std::fs::read_dir(&dir).expect("read src/tools") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
+    for (name, text) in author_path_files() {
         for (i, line) in text.lines().enumerate() {
             let t = line.trim();
             if t.contains("signer_agent_id()") {
                 calls += 1;
                 if !t.starts_with("let signer") {
-                    offenders.push(format!("tools/{name}:{}: {t}", i + 1));
+                    offenders.push(format!("{name}:{}: {t}", i + 1));
                 }
             }
         }
@@ -894,7 +1084,7 @@ fn the_signer_accessor_only_ever_names_a_signer() {
             "begin_author_stamped_tx(server, signer",
         ] {
             if flat.contains(bad) {
-                offenders.push(format!("tools/{name}: `{bad}`"));
+                offenders.push(format!("{name}: `{bad}`"));
             }
         }
     }

@@ -1311,3 +1311,120 @@ async fn a_default_visibility_memory_next_to_a_public_claim_becomes_its_own_team
     assert_eq!(claim_state(&pool, a_claim).await, before);
     assert_eq!(corroboration_edges(&pool, b, a_claim).await, 0);
 }
+
+/// A corroboration COMMITS before the existing claim is read back for the
+/// response. When that read fails, the call must still report the attach
+/// (backlog 63e7fa8d review): an error, or a refused batch entry, would tell
+/// the caller nothing was written although its evidence landed.
+///
+/// The failure is staged at the commit itself: a deferred trigger moves the
+/// claim into a group the caller cannot read, so the evidence and its belief
+/// rows land and the read-back that follows finds no claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_read_back_still_reports_the_committed_corroboration(pool: PgPool) {
+    binary_truth(&pool).await;
+    let (a, _) = fixture::seed_agent_with_group(&pool, "readback-a").await;
+    let (b, _) = fixture::seed_agent_with_group(&pool, "readback-b").await;
+    let hidden = team(&pool, "readback-hidden").await;
+    let server = app_server(&pool).await;
+
+    let mut originals = Vec::new();
+    for content in [
+        "Tidal marshes store carbon faster than upland forests",
+        "Granite weathers slowly in arid alpine basins",
+        "Migrating cranes rest on shallow braided rivers",
+    ] {
+        let body = submit_as(
+            &pool,
+            &server,
+            a,
+            submit(content, &format!("first: {content}"), "public", None, &[]),
+        )
+        .await;
+        originals.push(parse_uuid_field(&body, "claim_id"));
+    }
+
+    for ddl in [
+        format!(
+            "CREATE FUNCTION test_hide_claim() RETURNS trigger LANGUAGE plpgsql \
+             SECURITY DEFINER SET session_replication_role = replica AS $$ BEGIN \
+             UPDATE public.claims SET visibility = 'group', owner_group_id = '{hidden}' \
+              WHERE id = NEW.claim_id; RETURN NULL; END $$"
+        ),
+        "CREATE CONSTRAINT TRIGGER test_hide_claim AFTER INSERT ON evidence \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_hide_claim()"
+            .to_string(),
+    ] {
+        sqlx::query(&ddl).execute(&pool).await.expect("stage");
+    }
+
+    let evidence = "an independent survey";
+    let submitted = submit_as(
+        &pool,
+        &server,
+        b,
+        submit(
+            "Faster than upland forests tidal marshes store carbon",
+            evidence,
+            "public",
+            None,
+            &[],
+        ),
+    )
+    .await;
+    let memorized = first_text(
+        &tools::memory::memorize(
+            &server,
+            &viewer(&pool, b).await,
+            serde_json::from_value::<MemorizeParams>(serde_json::json!({
+                "content": "In arid alpine basins granite weathers slowly",
+                "visibility": "public",
+            }))
+            .expect("params"),
+            Some(&token(b)),
+        )
+        .await
+        .expect("the attach committed, so memorize must not fail"),
+    );
+    let batch = tools::batch::batch_submit_claims(
+        &server,
+        &viewer(&pool, b).await,
+        serde_json::from_value(serde_json::json!({"claims": [{
+            "content": "On shallow braided rivers migrating cranes rest",
+            "visibility": "public",
+            "evidence_data": evidence,
+            "evidence_type": "empirical",
+        }]}))
+        .expect("params"),
+        Some(&token(b)),
+    )
+    .await
+    .expect("batch");
+    assert_ne!(batch.is_error, Some(true), "the entry's evidence landed");
+    let batch = first_text(&batch);
+    assert_eq!(batch["submitted"], 1, "{batch}");
+
+    for (claim, body) in originals
+        .iter()
+        .zip([&submitted, &memorized, &batch["results"][0]])
+    {
+        assert_eq!(body["claim_id"], claim.to_string(), "{body}");
+        assert!(
+            body["truth_value"].is_null(),
+            "unknown, so not invented (and the read-back did fail): {body}"
+        );
+        assert_eq!(body["deduplicated"]["by"], "novelty_gate", "{body}");
+        let written: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM evidence WHERE claim_id = $1")
+            .bind(claim)
+            .fetch_all(&pool)
+            .await
+            .expect("evidence rows");
+        assert_eq!(written.len(), 2, "the corroborating row landed: {body}");
+        assert!(
+            written
+                .iter()
+                .any(|id| body["corroboration"]["evidence_id"] == id.to_string()),
+            "the response names it: {body}"
+        );
+    }
+}

@@ -36,6 +36,7 @@ pub mod candidate_state;
 pub mod challenge;
 pub mod claim;
 pub mod claim_context;
+pub mod claim_embedding;
 pub mod claim_encryption;
 pub mod claim_history;
 pub mod claim_id_prefix;
@@ -65,6 +66,7 @@ pub mod edge_signature;
 pub mod ego;
 pub mod elevated_access;
 pub mod elevation_ceremony;
+pub mod embedding_space;
 pub mod entity;
 pub mod entity_type;
 pub mod event;
@@ -79,6 +81,7 @@ pub mod graph_view;
 pub mod group;
 pub mod group_key_epoch;
 pub mod group_membership;
+pub mod hypothesis;
 pub mod ingest_written;
 pub mod instance_admin;
 pub mod job;
@@ -123,6 +126,7 @@ pub mod workflow_execution;
 pub mod workflow_outcome_metrics;
 pub mod workflow_portability;
 pub mod workflow_run;
+pub mod write_record;
 
 // Re-export all repositories for convenience
 pub use activity::ActivityRepository;
@@ -231,9 +235,9 @@ pub use claim_retraction::{
 pub use claim_shift::ShiftedPair;
 pub use claim_theme::{
     centroid_columns_for_dim, BoundaryClaimRow, ClaimThemeRepository, ClaimThemeRow,
-    DistantClaimsRow, NeighbourhoodThemeCoverage, RecomputedThemeRow, SplitCandidateRow,
-    ThemeMemberRow, ThemeOverviewCursor, ThemeOverviewPage, ThemeOverviewRow, ThemeSummaryRow,
-    UnthemedAssignmentPreviewRow, THEME_OVERVIEW_PAGE_MAX,
+    DistantClaimsRow, NeighbourhoodThemeCoverage, RecomputedThemeRow, SealEmptiedThemes,
+    SplitCandidateRow, ThemeMemberRow, ThemeOverviewCursor, ThemeOverviewPage, ThemeOverviewRow,
+    ThemeSummaryRow, UnthemedAssignmentPreviewRow, THEME_OVERVIEW_PAGE_MAX,
 };
 pub use claim_version::{ClaimVersionRepository, ClaimVersionRow};
 pub use claim_visibility::{
@@ -262,13 +266,18 @@ pub use elevation_ceremony::{
     record_standing_refusal, AssertedCredential, CeremonyTicket, Confirmation, ElevationCeremony,
     EndReason, LiveElevation, Redemption, StandingCeremony, TicketMode, TicketPasskey,
 };
+pub use embedding_space::{
+    EmbeddingSpaceAudit, EmbeddingSpaceRepository, EmbeddingSpaceRow, StoredSpace,
+    DEFAULT_EMBEDDING_SPACE, OFFLINE_EMBEDDING_SPACE,
+};
 pub use entity::{EntityRepository, EntityRow};
 pub use entity_type::{EntityTypeEntry, EntityTypeRepository, TenancyPrecondition};
 pub use event::{EventCursor, EventQuery, EventRepository, EventRow};
 pub use evidence::{
-    DatasetEvidence, DerivationEvidence, EvidenceAtTimeRow, EvidenceClaimLink, EvidenceDetailRow,
-    EvidenceDirection, EvidenceEdge, EvidenceEdgeRow, EvidenceListFilter, EvidenceListRow,
-    EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, FigureClaimSearchResult,
+    DatasetEvidence, DerivationEvidence, EmbeddingSpace, EvidenceAtTimeRow, EvidenceClaimLink,
+    EvidenceDetailRow, EvidenceDirection, EvidenceEdge, EvidenceEdgeRow, EvidenceListFilter,
+    EvidenceListRow, EvidenceRepository, EvidenceSearchResult, EvidenceTenancy,
+    FigureClaimSearchResult,
 };
 pub use experiment::{
     ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,
@@ -285,9 +294,11 @@ pub use graph_view::{
     InducedEdgeRow, NeighborhoodEdgeRow, StructuralEdgeRow, SubgraphClaimRow, SubgraphEdgeRow,
     SubgraphEvidenceRow, SubgraphTraceRow,
 };
+pub use hypothesis::HypothesisRepository;
 pub use ingest_written::{
     create_ingest_written_edge_if_absent_conn, ingest_written_by_sql, ingest_written_edge_sql,
-    same_ingest_sql, without_ingest_marker, INGEST_AUTHORSHIP_SETTING, INGEST_WRITTEN_BY_FIELD,
+    record_author_replacement_signed_conn, same_ingest_sql, without_ingest_marker,
+    AUTHOR_REPLACEMENT_RELATIONSHIP, INGEST_AUTHORSHIP_SETTING, INGEST_WRITTEN_BY_FIELD,
     INGEST_WRITTEN_KEY_RESERVED, INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING,
     INGEST_WRITTEN_SHAPES,
 };
@@ -344,6 +355,7 @@ pub use behavioral_execution::{
     BehavioralExecutionRepository, BehavioralExecutionRow, DeviationReasonSummary,
     RecentExecutionRow,
 };
+pub use claim_embedding::{ClaimVectorRepository, MissingClaim, RegisteredSpace};
 pub use claim_encryption::{ClaimEncryptionRepository, ClaimEncryptionRow};
 pub use edge_encryption::{EdgeEncryptionRepository, EdgeEncryptionRow};
 pub use edge_signature::{

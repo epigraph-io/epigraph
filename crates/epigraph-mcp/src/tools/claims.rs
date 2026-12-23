@@ -6,20 +6,21 @@ use crate::caller_authority::CallerAuthority;
 use crate::errors::{
     db_caller_error, from_service, internal_error, invalid_params, parse_uuid, McpError,
 };
-// The twin cores of `verify_claim` and `query_undecomposed_claims` (backlog
-// 36c354e5): defined in the service crate, re-exported here under their old
-// paths.
 use crate::server::EpiGraphMcpFull;
 use crate::tools::ds_auto;
 use crate::types::*;
+// Phase 2 of a submission, defined in the service crate since backlog 371bd58a.
+use epigraph_service::claims::{
+    submission_evidence, write_submission, WriteSubmissionError, WrittenSubmission,
+};
+// The twin cores of `verify_claim` and `query_undecomposed_claims` (backlog
+// 36c354e5): defined in the service crate, re-exported here under their old
+// paths.
 pub use epigraph_service::claims_read::{
     undecomposed_claims_page, verify_claim_report, VerifyClaimReport,
 };
 
-use epigraph_core::{
-    AgentId, Claim, ClaimId, Evidence, EvidenceType, Methodology, ReasoningTrace, TraceInput,
-    TruthValue,
-};
+use epigraph_core::{AgentId, Claim, ClaimId, Evidence, EvidenceType, Methodology, TruthValue};
 use epigraph_crypto::ContentHasher;
 use epigraph_db::PatchClaimInput;
 use epigraph_db::{ClaimRepository, EvidenceRepository, ReasoningTraceRepository};
@@ -301,7 +302,9 @@ pub(crate) async fn submit_claim_response(
         crate::claim_helper::write_viewer(server, viewer, sub.author.agent_id(), &sub.tenancy)
             .await?;
     let viewer = granted.as_ref().unwrap_or(viewer);
-    let written = write_submission(&mut tx, server, viewer, &sub, "submit_claim").await?;
+    let written = write_submission(&mut tx, server, viewer, &sub.to_write(), "submit_claim")
+        .await
+        .map_err(write_submission_error)?;
     // COMMIT. Everything after this line is post-commit and best-effort.
     tx.commit().await.map_err(internal_error)?;
     finish_submission(server, viewer, sub, written, "submit_claim").await
@@ -322,7 +325,7 @@ async fn corroborate_submission(
     distance: Option<f64>,
     sub: &mut Submission,
 ) -> Result<Option<SubmitClaimResponse>, McpError> {
-    let evidence = submission_evidence(server, sub, ClaimId::from_uuid(existing_id));
+    let evidence = submission_evidence(server, &sub.to_write(), ClaimId::from_uuid(existing_id));
     let outcome = crate::tools::novelty_gate::corroborate(
         server,
         viewer,
@@ -354,12 +357,14 @@ async fn corroborate_submission(
         return Ok(None);
     };
     let existing =
-        crate::tools::novelty_gate::read_back_existing(server, viewer, existing_id).await?;
+        crate::tools::novelty_gate::read_back_after_attach(server, viewer, existing_id).await;
     Ok(Some(SubmitClaimResponse {
         claim_id: existing_id.to_string(),
         // The existing claim's own truth_value: a corroboration never writes it.
-        truth_value: existing.truth_value.value(),
-        content_hash: ContentHasher::to_hex(&existing.content_hash),
+        truth_value: existing.as_ref().map(|c| c.truth_value.value()),
+        content_hash: existing
+            .as_ref()
+            .map(|c| ContentHasher::to_hex(&c.content_hash)),
         embedded: false,
         belief: None,
         plausibility: None,
@@ -381,39 +386,6 @@ async fn corroborate_submission(
         gate_skipped: None,
         corroboration: Some(outcome.report(existing_id)),
     }))
-}
-
-/// This submission's evidence row for `claim_id`, signed by this server: the
-/// submission's own claim, or the existing claim it corroborates.
-fn submission_evidence(server: &EpiGraphMcpFull, sub: &Submission, claim_id: ClaimId) -> Evidence {
-    let evidence_hash = ContentHasher::hash(sub.params.evidence_data.as_bytes());
-    // `Evidence::agent_id` IS `evidence.signer_id` (the table has no author
-    // column), and the digest is signed with THIS SERVER's key below. So it names
-    // the signer, not the author: naming the author recorded a caller's agent as
-    // the signer of a signature it never made, which `SignatureVerifier` then
-    // checks against the wrong public key.
-    let mut e = Evidence::new(
-        AgentId::from_uuid(sub.signer_agent_id),
-        sub.pub_key,
-        evidence_hash,
-        sub.evidence_type.clone(),
-        Some(sub.params.evidence_data.clone()),
-        claim_id,
-    );
-    e.signature = Some(
-        server
-            .signer
-            .sign_entity(epigraph_crypto::SignedEntity::Evidence, &evidence_hash),
-    );
-    // The row signature above covers `content_hash` (BLAKE3 of
-    // evidence_data) only. A dataset's structured fields (root, manifest
-    // digest, counts) get a signature of their own, bound to this row's
-    // evidence and claim ids, under the separate `Dataset` signing domain,
-    // so the bytes every existing evidence signature covers are unchanged
-    // (backlog c8beb101). A no-op for any other evidence type.
-    e.evidence_type
-        .attest_dataset(e.id, e.claim_id, &server.signer);
-    e
 }
 
 /// The `deduplicated` block for a `submit_claim` answered with an existing
@@ -556,13 +528,41 @@ struct Submission {
     corroboration: Option<crate::types::Corroboration>,
 }
 
-/// What [`write_submission`] wrote.
-struct WrittenSubmission {
-    claim: Claim,
-    was_created: bool,
-    ds: Option<ds_auto::DsAutoResult>,
-    /// Where the claim actually is (an existing claim keeps its own, D-V4).
-    tenancy: epigraph_db::WriteTenancyReport,
+impl Submission {
+    /// What the service crate's [`write_submission`] writes of this
+    /// submission. Taken at the write, not in [`prepare_submission`]:
+    /// [`corroborate_submission`] may still add the `near-duplicate` label.
+    fn to_write(&self) -> epigraph_service::claims::Submission<'_> {
+        epigraph_service::claims::Submission {
+            agent_id: self.agent_id,
+            agent_id_typed: self.agent_id_typed,
+            signer_agent_id: self.signer_agent_id,
+            pub_key: self.pub_key,
+            confidence: self.confidence,
+            weight: self.weight,
+            claim: &self.claim,
+            labels: &self.params.labels,
+            methodology: self.methodology,
+            submitted_methodology: &self.params.methodology,
+            reasoning_type: trace_reasoning_type(&self.params.methodology, self.methodology),
+            reasoning: self.params.reasoning.as_deref(),
+            evidence_data: &self.params.evidence_data,
+            evidence_type: &self.evidence_type,
+            source_url: self.params.source_url.as_deref(),
+            tenancy: &self.tenancy,
+            gate: self.gate.properties(),
+        }
+    }
+}
+
+/// This server's answer to a refused or failed [`write_submission`].
+fn write_submission_error(e: WriteSubmissionError) -> McpError {
+    match e {
+        WriteSubmissionError::EvidenceDataAlreadyOnClaim { claim_id } => {
+            evidence_data_already_on_claim(claim_id)
+        }
+        WriteSubmissionError::Service(e) => from_service(e),
+    }
 }
 
 /// Phase 1 of a submission: validation, the signed [`Claim`], and the write-side
@@ -754,278 +754,6 @@ async fn prepare_submission(
     })
 }
 
-/// Phase 2 of a submission: every write, on the caller's author-stamped
-/// transaction. See the comment at the top of the body for why they share one.
-/// The caller COMMITs.
-async fn write_submission(
-    conn: &mut sqlx::PgConnection,
-    server: &EpiGraphMcpFull,
-    viewer: &epigraph_db::visibility::Viewer,
-    sub: &Submission,
-    tool_name: &'static str,
-) -> Result<WrittenSubmission, McpError> {
-    let Submission {
-        params,
-        agent_id,
-        agent_id_typed,
-        signer_agent_id,
-        pub_key,
-        confidence,
-        weight,
-        claim,
-        methodology,
-        ..
-    } = sub;
-    let (agent_id, agent_id_typed, signer_agent_id, pub_key, confidence, weight) = (
-        *agent_id,
-        *agent_id_typed,
-        *signer_agent_id,
-        *pub_key,
-        *confidence,
-        *weight,
-    );
-    // ── THE ONE TRANSACTION THIS SUBMISSION RUNS IN ─────────────────────
-    //
-    // Claim + labels + Trace + Evidence + the two verb-edges + `update_trace_id`
-    // all run on ONE connection stamped from the AUTHOR's viewer. Two defects
-    // are closed by the same construction, which is why it is one change:
-    //
-    // 1. **42501.** Nothing on the MCP path stamped the session GUCs migration
-    //    077's policies read, so `epigraph_writable_groups` was `{}` and the
-    //    `reasoning_traces` INSERT was refused — on a connection where the claim
-    //    INSERT had already been admitted by an orphan `claims_privacy` policy.
-    // 2. **Non-atomic writes.** Every step used to take its own pool checkout,
-    //    so a refused trace left a COMMITTED claim with no trace, no evidence
-    //    and no AUTHORED edge, and returned an error carrying no claim id — the
-    //    caller could not even find what it had created.
-    //
-    // Follows `epigraph-api/src/routes/groups.rs::rotate_key`'s "why the whole
-    // body runs on `ScopedPool::begin_as`"; this is that pattern, not a new one.
-    //
-    // The DS auto-wire is INSIDE it too (see below, before COMMIT). Only the
-    // embedding is deliberately outside, below the commit: that is CLAUDE.md's
-    // policy (best-effort, post-commit, warn on failure, never block the write),
-    // and a provider round trip must not hold a transaction open.
-
-    // Idempotent canonical claim create + its verb-edge (AUTHORED on a
-    // creation, CORROBORATED on a dedup hit).
-    // The AUTHORED / CORROBORATED / DERIVED_FROM / HAS_TRACE verb-edges are attested at
-    // INSERT by this server's key (R-49/R-50); the signer is not their author.
-    let edge_key = server.edge_signing_key().await?;
-    let (claim, was_created) = crate::claim_helper::create_claim_idempotent_gated(
-        &mut *conn,
-        viewer,
-        claim,
-        Some(signer_agent_id),
-        tool_name,
-        Some(edge_key),
-        sub.tenancy.decl,
-        Some(&sub.gate),
-    )
-    .await?;
-    let claim_uuid = claim.id.as_uuid();
-    let tenancy = crate::claim_helper::claim_tenancy_report(
-        &mut *conn,
-        claim_uuid,
-        &sub.tenancy,
-        was_created,
-    )
-    .await?;
-
-    // Already validated above, before the claim write. This call can now only
-    // fail for server-side reasons; `db_caller_error` keeps those
-    // INTERNAL_ERROR while still reporting a caller-caused `InvalidData`
-    // correctly if a future label rule is added to the repo layer. Inside the
-    // transaction, so a rejected label no longer leaves a labelled-nothing claim.
-    if !params.labels.is_empty() {
-        ClaimRepository::update_labels_conn(&mut *conn, claim_uuid, &params.labels, &[])
-            .await
-            .map_err(db_caller_error)?;
-    }
-
-    // Build Evidence + Trace from this submission. Both are noun-claims with
-    // their own UUIDs and signatures regardless of was_created.
-    let evidence_with_sig = submission_evidence(server, sub, claim.id);
-
-    let explanation = params.reasoning.clone().unwrap_or_else(|| {
-        format!(
-            "Claim submitted via MCP with {} methodology",
-            params.methodology
-        )
-    });
-    let trace = ReasoningTrace::new(
-        agent_id_typed,
-        pub_key,
-        *methodology,
-        vec![TraceInput::Evidence {
-            id: evidence_with_sig.id,
-        }],
-        confidence,
-        explanation,
-    );
-
-    // Persist Trace + Evidence on every submission. In the transaction: a
-    // refusal here now rolls the claim back instead of committing it as an
-    // orphan.
-    //
-    // The trace's reasoning_type comes from the SUBMITTED string, not the
-    // coarser `methodology` bucket, so a direct observation is stored as
-    // `observational` rather than `statistical` (backlog e207bb6d). The string
-    // itself is kept verbatim at `properties.submitted_methodology`. It is the
-    // EFFECTIVE string, defaults included: a `batch_submit_claims` entry that
-    // omitted `methodology` records `BATCH_DEFAULT_METHODOLOGY`, and a
-    // `resolve_backlog_item` call without one records `expert_elicitation`.
-    let reasoning_type = trace_reasoning_type(&params.methodology, *methodology);
-    ReasoningTraceRepository::create_with_reasoning_type(
-        &mut *conn,
-        &trace,
-        claim.id,
-        reasoning_type,
-        Some(&params.methodology),
-    )
-    .await
-    .map_err(internal_error)?;
-    // The caller's URL goes in `evidence.source_url` whatever the evidence
-    // type: `empirical` evidence (an `Observation`) has no URL slot of its own,
-    // so the column is the only place it can live (backlog 43ab8c73). With
-    // the creation BBA's `evidence_id` (below) it is the source identity that
-    // lets a later re-sighting of the same page fold as a repeat, not as
-    // corroboration (backlog 4c42c0bf).
-    EvidenceRepository::create_with_source_url(
-        &mut *conn,
-        &evidence_with_sig,
-        params
-            .source_url
-            .as_deref()
-            .or_else(|| EvidenceRepository::source_url_of(&evidence_with_sig.evidence_type)),
-        // The evidence's own edge to the claim, in this transaction (backlog
-        // 2d60f619). A submission's evidence supports its claim: its BBA is
-        // built with `supports: true`.
-        epigraph_db::EvidenceEdge::supports(Some(edge_key)),
-    )
-    .await
-    // Only a content-hash hit can get here with a duplicate: the claim
-    // already holds this `evidence_data` in the evidence row's tenancy (the
-    // per-owner de-duplication, migration 171). A named refusal, not an
-    // internal error (backlog 24719c37); the caller drops the transaction,
-    // so the label merge and the trace above are undone with it.
-    .map_err(|e| match e {
-        epigraph_db::DbError::DuplicateKey { .. } => evidence_data_already_on_claim(claim_uuid),
-        other => internal_error(other),
-    })?;
-
-    // Verb-edges: every submission references its own Evidence + Trace.
-    // Emitted on both branches per the architecture doc's "re-occurrence
-    // = new edge" rule (S3a Task 6, fix #1).
-    // The was_created marker on properties lets queries distinguish
-    // first-create from resubmit edges.
-    //
-    // SAVEPOINT-wrapped rather than `let _ =`: inside a transaction a failed
-    // INSERT aborts everything that follows, so a swallowed edge error would
-    // surface at COMMIT as `current transaction is aborted` with the real cause
-    // lost. `emit_verb_edge_best_effort` keeps the architecture doc's
-    // best-effort policy without that trade.
-    //
-    // Note: the API handler at routes/claims.rs still follows the pre-S3a
-    // skip-on-resubmit rule. Aligning the API to MCP's accumulating semantics is
-    // spec backlog item #10.
-    crate::claim_helper::emit_verb_edge_best_effort(
-        &mut *conn,
-        claim_uuid,
-        "claim",
-        evidence_with_sig.id.as_uuid(),
-        "evidence",
-        "DERIVED_FROM",
-        Some(serde_json::json!({"was_created": was_created})),
-        tool_name,
-        Some(edge_key),
-    )
-    .await
-    .map_err(crate::errors::from_service)?;
-    crate::claim_helper::emit_verb_edge_best_effort(
-        &mut *conn,
-        claim_uuid,
-        "claim",
-        trace.id.as_uuid(),
-        "trace",
-        "HAS_TRACE",
-        Some(serde_json::json!({"was_created": was_created})),
-        tool_name,
-        Some(edge_key),
-    )
-    .await
-    .map_err(crate::errors::from_service)?;
-
-    // A resubmit whose canonical claim has NO `trace_id` is a PRE-EXISTING
-    // ORPHAN — the residue of a submission that committed the claim and then
-    // lost its trace to the 42501. `was_created` is false for it, so the old
-    // code skipped `update_trace_id` and returned bare HTTP success forever: the
-    // retry a caller performs precisely to repair the row could not repair it.
-    // This submission already wrote a fresh Trace and Evidence above, so linking
-    // them is the repair. Gated on `trace_id.is_none()` alone, never widened to
-    // every resubmit: relinking a claim that already has a canonical trace would
-    // rewrite settled provenance.
-    let needs_trace_link = was_created || claim.trace_id.is_none();
-    if needs_trace_link {
-        ClaimRepository::update_trace_id_conn(&mut *conn, claim.id, trace.id)
-            .await
-            .map_err(internal_error)?;
-    }
-
-    // DS auto-wire: FIRST-CREATE ONLY, and that asymmetry with the embed below is
-    // deliberate. Re-running it on an existing claim would combine the same mass
-    // into the same frame twice, so a resubmit must not; re-embedding a claim that
-    // has no vector is idempotent and is the only way a repaired orphan becomes
-    // recallable again.
-    //
-    // IN THIS TRANSACTION, BEFORE COMMIT, AND A FAILURE FAILS THE SUBMISSION.
-    // `claim_frames`, `mass_functions`, the cached-belief `UPDATE claims` and the
-    // `truth_value` derived from the pignistic land with the claim or not at all.
-    // It used to run post-commit and warn-only, so a wiring failure returned
-    // success with `belief: null` over a committed claim that had no BBA: partial
-    // state behind a success response. See
-    // `claim_helper::wire_ds_for_new_claim_in_tx` for why that is now safe to make
-    // fatal, and why retrying is safe.
-    let ds = if was_created {
-        Some(
-            crate::claim_helper::wire_ds_for_new_claim_in_tx(
-                &mut *conn,
-                viewer,
-                agent_id,
-                claim_uuid,
-                ds_auto::DsAutoInput {
-                    confidence,
-                    weight,
-                    supports: true,
-                    // The caller's confidence, not the declared type's
-                    // (backlog 331f7e57); the declared type is on the
-                    // evidence row below.
-                    evidence_type: Some(
-                        epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE,
-                    ),
-                    // Written above in this transaction, so the FK holds.
-                    evidence_id: Some(evidence_with_sig.id.as_uuid()),
-                },
-                /* persist_truth_from_pignistic */ true,
-                tool_name,
-            )
-            .await?,
-        )
-    } else {
-        // Resubmit (Option B): verb-edges already emitted above, and the canonical
-        // trace stays as it is unless the claim had none (the orphan-repair arm
-        // above). No DS: canonical truth was set on first create.
-        None
-    };
-
-    Ok(WrittenSubmission {
-        claim,
-        was_created,
-        ds,
-        tenancy,
-    })
-}
-
 /// Phase 3 of a submission, after COMMIT: the best-effort embedding (CLAUDE.md's
 /// policy) and the response.
 async fn finish_submission(
@@ -1131,8 +859,8 @@ async fn finish_submission(
 
     Ok(SubmitClaimResponse {
         claim_id: claim_uuid.to_string(),
-        truth_value: final_truth,
-        content_hash: ContentHasher::to_hex(&content_hash),
+        truth_value: Some(final_truth),
+        content_hash: Some(ContentHasher::to_hex(&content_hash)),
         embedded,
         belief: ds.as_ref().map(|d| d.belief),
         plausibility: ds.as_ref().map(|d| d.plausibility),
@@ -1628,20 +1356,20 @@ pub(crate) async fn wire_attached_evidence_in_tx(
     // the same unit as its BBA.
     //
     // C-1: pass evidence UUID as perspective_id so each evidence gets its own BBA row
-    // A promoted hypothesis's readers read `research_validity`, never
+    // A hypothesis's status and promotion gate read its status frame
+    // (`hypothesis_assessment`, or `research_validity` once promoted), never
     // `binary_truth`, so its evidence is filed there (operator rulings R-8 and
-    // R-17), instead of on `binary_truth`, never on both: the fold reads every
-    // two-hypothesis frame and would count it twice. A missing or non-binary
-    // `research_validity` is the caller's refusal, with nothing written.
-    let file_on =
-        epigraph_engine::promotion::promoted_hypothesis_filing_frame(&mut *conn, viewer, claim_id)
-            .await
-            .map_err(|e| match e {
-                epigraph_db::DbError::InvalidData { .. }
-                | epigraph_db::DbError::NotFound { .. } => invalid_params(e.to_string()),
-                other => internal_error(other),
-            })?
-            .map(|frame| frame.id);
+    // R-17, backlog 4146768d). A missing or non-binary status frame is the
+    // caller's refusal, with nothing written.
+    let file_on = epigraph_engine::promotion::hypothesis_filing_frame(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(|e| match e {
+            epigraph_db::DbError::InvalidData { .. } | epigraph_db::DbError::NotFound { .. } => {
+                invalid_params(e.to_string())
+            }
+            other => internal_error(other),
+        })?
+        .map(|frame| frame.id);
     let ds = ds_auto::auto_wire_ds_update_filed_on(
         &mut *conn,
         viewer,
@@ -2115,8 +1843,9 @@ pub async fn update_with_evidence(
             "claim {claim_id}'s cached belief was NOT updated: it is carried on another frame \
              (or on an older cache with no recorded frame), which a non-owner does not \
              re-point. Your evidence and its BBA are stored; belief, plausibility and \
-             pignistic_prob in this response are this call's combination on binary_truth, \
-             not the claim's cached values."
+             pignistic_prob in this response are this call's combination on frame {}, \
+             not the claim's cached values.",
+            ds.frame_id
         ));
     }
     // Backlog 8ff648c9: the three ways the cache write departs from "this
@@ -2629,7 +2358,9 @@ pub async fn resolve_backlog_item(
             })?;
     }
 
-    let written = write_submission(&mut tx, server, viewer, &sub, "submit_claim").await?;
+    let written = write_submission(&mut tx, server, viewer, &sub.to_write(), "submit_claim")
+        .await
+        .map_err(write_submission_error)?;
     let resolution_uuid = written.claim.id.as_uuid();
     let resolution_id = resolution_uuid.to_string();
 

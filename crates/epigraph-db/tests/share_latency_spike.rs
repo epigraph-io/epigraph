@@ -93,11 +93,17 @@
 //!   that applies its guard builds that set over ALL the reader's live shares:
 //!   its page (45 ms) is near its gate and its belief at depth 1 costs 79 ms,
 //!   and both grow with the reader's shares, not with the page or the walk.
-//! * Neither shape removes the size limit; it raises it. Recall is linear in
-//!   the share's size: `HeldSet` at about 7.5 us a member (39 ms at 5k, 76 ms
-//!   at 10k) meets 200 ms up to roughly 25,000 members; as designed (about
-//!   42 us a member) only up to about 4,700, or about 7,000 if the guard were
-//!   paid once per row (the earlier run).
+//! * Neither shape removes the size limit; it raises it. `HeldSet` recall meets
+//!   the 200 ms gate at 15,000 members (p95 142 ms) and misses it at 25,000
+//!   (257 ms with every page in a 3 GB `shared_buffers`, 309 ms with the
+//!   default 128 MB, which 25,000 vectors overflow). As
+//!   designed, recall is at the gate or over it at 5,000 members (p95 198-278
+//!   ms across runs), over it at 10,000 (254-444 ms) and at 15,000 (649 ms).
+//!   These sizes were measured on 4 vCPUs, one reader at a time.
+//! * Ruling (backlog 696a1906): the share core keeps the `AsDesigned` shape and
+//!   its single eligibility guard, and its recall is exempt from the 200 ms
+//!   gate. The page and belief gates still apply. A recall MISS printed for
+//!   `AsDesigned` is therefore expected.
 //! * The naive `ORDER BY embedding <=> q LIMIT k` is planned onto the global
 //!   HNSW index and returned 0 to 3 of the exact top 10 members across runs.
 //!   The data here is uniform random 1536-d vectors, on which approximate
@@ -112,11 +118,13 @@
 //!   plus the Rust evaluation in a DEBUG build), with the guard on every
 //!   node of the walk, is under half its gate in every shape.
 //!
-//! Not measured here: production hardware and cache state, JIT settings (the
-//! recall statement's cost crosses the default `jit_above_cost`; JIT added
-//! about 11 ms to one plan), the real overlap of members across shares (every
-//! extra membership row adds work to the member probe), the real claim count
-//! and BBA depth distribution, and a release build of the evaluator.
+//! The verdicts at 10,000 members do not change with a release build, with JIT
+//! off, or when the reader holds five more live shares of the same members
+//! (`HeldSet`: recall 105 ms, page 17 ms).
+//!
+//! Not measured here: production hardware and cache state, concurrent readers,
+//! and the real overlap of members across shares, claim count and BBA depth
+//! distribution.
 //!
 //! Not modelled here, so the prototype's costs are lower bounds where they
 //! would add work:

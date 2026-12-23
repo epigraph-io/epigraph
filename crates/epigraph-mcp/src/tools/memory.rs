@@ -2,7 +2,7 @@
 
 use rmcp::model::*;
 
-use crate::errors::{db_caller_error, internal_error, McpError};
+use crate::errors::{db_caller_error, from_service, internal_error, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::tools::ds_auto;
 use crate::types::*;
@@ -198,7 +198,8 @@ pub async fn memorize(
         if let crate::tools::novelty_gate::CorroborationOutcome::Attached { evidence_id } = outcome
         {
             let existing =
-                crate::tools::novelty_gate::read_back_existing(server, viewer, existing_id).await?;
+                crate::tools::novelty_gate::read_back_after_attach(server, viewer, existing_id)
+                    .await;
             let deduplicated = memorize_dedup_block(
                 DedupBy::NoveltyGate,
                 existing_id,
@@ -212,7 +213,7 @@ pub async fn memorize(
             return success_json(&MemorizeResponse {
                 claim_id: existing_id.to_string(),
                 // The existing claim's own: a corroboration never writes it.
-                truth_value: existing.truth_value.value(),
+                truth_value: existing.map(|c| c.truth_value.value()),
                 embedded: false,
                 tags,
                 belief: None,
@@ -264,13 +265,15 @@ pub async fn memorize(
         "memorize",
         Some(server.edge_signing_key().await?),
         tenancy.decl,
-        Some(&gate),
+        Some(gate.properties()),
     )
-    .await?;
+    .await
+    .map_err(from_service)?;
     let claim_uuid = claim.id.as_uuid();
     let tenancy_report =
         crate::claim_helper::claim_tenancy_report(&mut tx, claim_uuid, &tenancy, was_created)
-            .await?;
+            .await
+            .map_err(from_service)?;
 
     // Persist tags as claim labels so `query_claims_by_label` can surface them.
     // Apply on dedup-hit too — labels accumulate non-destructively via the repo's
@@ -392,7 +395,8 @@ pub async fn memorize(
                 /* persist_truth_from_pignistic */ false,
                 "memorize",
             )
-            .await?,
+            .await
+            .map_err(from_service)?,
         )
     } else {
         // Option A: a dedup hit. CORROBORATED already fired in the helper, and Trace
@@ -473,7 +477,7 @@ pub async fn memorize(
 
     success_json(&MemorizeResponse {
         claim_id: claim_uuid.to_string(),
-        truth_value: final_truth,
+        truth_value: Some(final_truth),
         embedded,
         tags,
         belief: ds.as_ref().map(|d| d.belief),
@@ -580,7 +584,20 @@ pub async fn recall(
     // leg below). `None` on embedder failure degrades both legs: claims fall
     // back to lexical-only (existing behavior) and the workflows leg is
     // skipped entirely (there is no lexical fallback for goal_embedding).
-    let pgvec_opt = match server.embedder.generate(&params.query).await {
+    // The space is resolved, and its embedder found, before anything is
+    // embedded: a space this server has no provider for is refused, never
+    // answered from the default's vectors, and a provider that fails on this
+    // query is an error, not a lexical-only page labelled with the space.
+    let space = resolve_space(server, viewer, params.space.as_deref()).await?;
+    let embedded = match &space {
+        None => server
+            .embedder
+            .generate(&params.query)
+            .await
+            .map_err(|e| e.to_string()),
+        Some(space) => Ok(server.embed_in_space(space, &params.query).await?),
+    };
+    let pgvec_opt = match embedded {
         Ok(v) => Some(pgvector_literal(&v)),
         Err(e) => {
             tracing::warn!(
@@ -592,7 +609,19 @@ pub async fn recall(
         }
     };
 
-    serve_recall(server, viewer, params, pgvec_opt).await
+    serve_recall(server, viewer, params, space.as_ref(), pgvec_opt).await
+}
+
+/// [`epigraph_service::spaces::resolve_space`] with this crate's error shape:
+/// the readers' `space` parameter, `None` for the default space.
+pub(crate) async fn resolve_space(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    name: Option<&str>,
+) -> Result<Option<epigraph_db::StoredSpace>, McpError> {
+    epigraph_service::spaces::resolve_space(&**server, viewer, name)
+        .await
+        .map_err(crate::errors::from_service)
 }
 
 /// The recall core ([`epigraph_service::recall::recall_post_embed`], shared
@@ -602,10 +631,11 @@ async fn serve_recall(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: RecallParams,
+    space: Option<&epigraph_db::StoredSpace>,
     pgvec_opt: Option<String>,
 ) -> Result<CallToolResult, McpError> {
     let envelope =
-        epigraph_service::recall::recall_post_embed(&**server, viewer, params, pgvec_opt)
+        epigraph_service::recall::recall_post_embed(&**server, viewer, params, space, pgvec_opt)
             .await
             .map_err(crate::errors::from_service)?;
     success_json(&envelope)
@@ -629,7 +659,8 @@ pub mod __test_only {
         params: RecallParams,
         pgvec: Option<String>,
     ) -> Result<CallToolResult, McpError> {
-        serve_recall(server, viewer, params, pgvec).await
+        let space = super::resolve_space(server, viewer, params.space.as_deref()).await?;
+        serve_recall(server, viewer, params, space.as_ref(), pgvec).await
     }
 }
 

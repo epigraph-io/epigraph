@@ -108,3 +108,46 @@ pub async fn record_provenance(
 /// its row may be written on the raw pool.
 #[cfg(feature = "db")]
 pub const PUBLIC_ONLY_KIND: &str = "analysis";
+
+/// The caller of an HTTP write, for the domain events and the
+/// `provenance_log` row `epigraph_db::WriteRecord` writes (backlog 49efaec1).
+#[cfg(feature = "db")]
+#[must_use]
+pub fn write_actor(auth: &AuthContext) -> epigraph_db::WriteActor<'_> {
+    epigraph_service::write_identity::write_actor(auth.agent_id, Some(auth))
+}
+
+/// Record that `auth` called the write route `route` (its handler's name): the
+/// `tool.invoked` event an MCP call leaves (backlog 49efaec1).
+///
+/// Call it after the scope check and before the write: as over MCP, the event
+/// says the call was made, whatever became of it. It has a transaction of its
+/// own, stamped from the caller, and is best-effort: a failure is logged and
+/// never stops the write. An elevated request writes nothing, so it records
+/// nothing here.
+#[cfg(feature = "db")]
+pub async fn record_write_call(
+    state: &crate::state::AppState,
+    viewer: &epigraph_db::visibility::Viewer,
+    auth: &AuthContext,
+    route: &'static str,
+) {
+    if viewer.is_elevated() {
+        return;
+    }
+    // `write_as` logs its own refusal.
+    let Ok(mut tx) = state.write_as(viewer, "record_write_call").await else {
+        return;
+    };
+    let call = epigraph_db::CallRecord {
+        tool: route,
+        transport: epigraph_db::REST_TRANSPORT,
+        read_only: false,
+        actor_id: auth.agent_id,
+        client_id: write_actor(auth).credential.map(|c| c.client_id),
+    };
+    epigraph_db::WriteRecord::record_call(&mut *tx, &call).await;
+    if let Err(e) = tx.commit().await {
+        tracing::warn!(route, error = %e, "tool.invoked: the call event did not commit");
+    }
+}

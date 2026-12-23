@@ -296,3 +296,161 @@ async fn replay_to_the_head_leaves_execution_records_on_the_retired_step(pool: P
     );
     assert_records_stay(&before, &ends(&pool, &s.records).await, step);
 }
+
+/// The execution records of one step that are stored as claims, with a control
+/// edge that moves.
+struct ClaimRecords {
+    /// `actual -supports-> step`, `observation -supports-> step`,
+    /// `step -derived_from-> actual`, `deviation -deviates_from-> step`.
+    records: Vec<Uuid>,
+    /// `supporter -supports-> step`.
+    control: Uuid,
+    supporter: Uuid,
+}
+
+async fn labelled_claim(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    label: &str,
+    content: &str,
+) -> Uuid {
+    let id = claim_of(pool, agent, group, content).await;
+    sqlx::query("UPDATE claims SET labels = ARRAY[$2]::text[] WHERE id = $1")
+        .bind(id)
+        .bind(label)
+        .execute(pool)
+        .await
+        .expect("label");
+    id
+}
+
+async fn seed_claim_records(pool: &PgPool, agent: Uuid, group: Uuid, on: Uuid) -> ClaimRecords {
+    let actual = labelled_claim(pool, agent, group, "actual", "ran at 40 C").await;
+    let seen = labelled_claim(pool, agent, group, "observation", "the yield was 71%").await;
+    let deviation = claim_of(pool, agent, group, "used a smaller flask").await;
+    let supporter = claim_of(pool, agent, group, "a supporting claim").await;
+    let step = (on, "claim");
+    ClaimRecords {
+        records: vec![
+            edge(pool, (actual, "claim"), step, "supports").await,
+            edge(pool, (seen, "claim"), step, "supports").await,
+            edge(pool, step, (actual, "claim"), "derived_from").await,
+            edge(pool, (deviation, "claim"), step, "deviates_from").await,
+        ],
+        control: edge(pool, (supporter, "claim"), step, "supports").await,
+        supporter,
+    }
+}
+
+/// Make `step` a step the way the workflow ingest does without a lineage: a
+/// workflow `executes` it.
+async fn executed_by_a_workflow(pool: &PgPool, step: Uuid) {
+    let workflow: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflows (id, canonical_name, generation, goal) \
+         VALUES (gen_random_uuid(), $1, 0, 'measure the yield') RETURNING id",
+    )
+    .bind(format!("exec-records-{step}"))
+    .fetch_one(pool)
+    .await
+    .expect("seed workflow");
+    edge(pool, (workflow, "workflow"), (step, "claim"), "executes").await;
+}
+
+/// A plain supersede moves the `executes` edge that marks this step, so the
+/// second cascade (a replay) must still classify the pair as a step's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn plain_supersede_of_a_step_leaves_its_claim_records(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "claim-rec-plain").await;
+    let step = claim_of(&pool, author, group, "S1: measure the yield").await;
+    executed_by_a_workflow(&pool, step).await;
+    let s = seed_claim_records(&pool, author, group, step).await;
+    let before = ends(&pool, &s.records).await;
+
+    let head = supersede_act(&pool, author, group, step).await;
+    cascade(&pool, step, head).await;
+    cascade(&pool, step, head).await;
+
+    assert_eq!(
+        ends(&pool, &[s.control]).await,
+        vec![(s.supporter, head)],
+        "the control supports followed the replacement: the cascade ran"
+    );
+    assert_records_stay(&before, &ends(&pool, &s.records).await, step);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn evolve_step_leaves_its_claim_records(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "claim-rec-evolve").await;
+    let step = claim_of(&pool, author, group, "S1: measure the yield").await;
+    let s = seed_claim_records(&pool, author, group, step).await;
+    let before = ends(&pool, &s.records).await;
+
+    let head = ClaimRepository::evolve_step(
+        &pool,
+        ClaimId::from_uuid(step),
+        "S1: measure the yield, in triplicate",
+        "supersedes",
+        Some("tighter protocol"),
+        2,
+        author,
+    )
+    .await
+    .expect("evolve_step(supersedes)")
+    .new_claim_id;
+    cascade(&pool, step, head).await;
+
+    assert_eq!(
+        ends(&pool, &[s.control]).await,
+        vec![(s.supporter, head)],
+        "the control supports followed the head: the cascade ran"
+    );
+    assert_records_stay(&before, &ends(&pool, &s.records).await, step);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn replay_to_the_head_leaves_a_steps_claim_records(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "claim-rec-replay").await;
+    let step = claim_of(&pool, author, group, "S1: measure the yield").await;
+    executed_by_a_workflow(&pool, step).await;
+    let s = seed_claim_records(&pool, author, group, step).await;
+    let before = ends(&pool, &s.records).await;
+
+    let next = supersede_act(&pool, author, group, step).await;
+    let head = supersede_act(&pool, author, group, next).await;
+    let (_scoped, bv) = fixture::bypass(&pool).await;
+    let v = &bv;
+    fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        ClaimRepository::migrate_superseded_edges_to_head_conn(&mut conn, v, step, next)
+            .await
+            .expect("the replay's edge migration onto the head");
+        (conn, ())
+    })
+    .await;
+
+    assert_eq!(
+        ends(&pool, &[s.control]).await,
+        vec![(s.supporter, head)],
+        "the control supports followed the head: the replay ran"
+    );
+    assert_records_stay(&before, &ends(&pool, &s.records).await, step);
+}
+
+/// The label rule is a STEP rule: what an observation says of an ordinary
+/// claim follows that claim's restatement.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ordinary_claims_observations_follow_its_restatement(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "claim-rec-plain-claim").await;
+    let hypothesis = claim_of(&pool, author, group, "the yield rises with heat").await;
+    let s = seed_claim_records(&pool, author, group, hypothesis).await;
+
+    let head = supersede_act(&pool, author, group, hypothesis).await;
+    cascade(&pool, hypothesis, head).await;
+
+    for (source, target) in ends(&pool, &s.records).await {
+        assert!(
+            source == head || target == head,
+            "({source}, {target}) names the restated claim {head}"
+        );
+    }
+}

@@ -28,8 +28,8 @@ use crate::routes::admin::{
 use crate::routes::challenge::{ChallengeResponse, SubmitChallengeRequest};
 use crate::routes::claims::{
     AuthorRefView, AuthoredByView, ClaimResponse, FilerView, IngesterView, PaperAuthorView,
-    PaperAuthorshipView, PaperRefView, PatchClaimRequest, PromptSnapshotView, UpdateLabelsRequest,
-    UpdateLabelsResponse,
+    PaperAuthorshipView, PaperRefView, PatchClaimRequest, PromptSnapshotView, RetirementView,
+    UpdateLabelsRequest, UpdateLabelsResponse,
 };
 use crate::routes::countersign::{
     CountersignAuthorshipRequest, CountersignAuthorshipResponse, CountersignedRowView,
@@ -157,6 +157,7 @@ use workflow_schema_stubs::{
             PatchClaimRequest,
             ClaimResponse,
             AuthoredByView,
+            RetirementView,
             AuthorRefView,
             PromptSnapshotView,
             FilerView,

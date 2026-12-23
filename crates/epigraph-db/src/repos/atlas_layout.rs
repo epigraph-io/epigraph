@@ -25,7 +25,8 @@
 //! # The visibility epoch
 //!
 //! A run is served only while `atlas_layout_runs.visibility_epoch` equals
-//! `atlas_layout_epoch.n`. Migration 197's definer trigger bumps `n` in the
+//! `narrowed_n` on the world row of the kernel table `readable_set_epochs`
+//! (migration 452; 197's counter before it). A definer trigger bumps it in the
 //! same transaction that turns any public claim or edge non-public, so no
 //! stored aggregate outlives the publicity of a row it counted.
 //! [`LayoutRunRow::current`] carries that comparison; the epoch number itself
@@ -49,6 +50,9 @@ use uuid::Uuid;
 use crate::errors::DbError;
 use crate::repos::cluster_run::ClusterRunRepository;
 use crate::visibility::Viewer;
+
+/// The world group: the owner of the public row of `readable_set_epochs`.
+const WORLD_GROUP: Uuid = Uuid::nil();
 
 /// The algorithm name a run built by `atlas_layout` records.
 pub const ATLAS_LAYOUT_ALGO: &str = "pca2-ward-v1";
@@ -127,7 +131,7 @@ pub struct PublicLayoutInputs {
     pub links: Vec<PublicThemeLinkCount>,
     /// The newest `graph_cluster_runs.run_id` at build time (informational).
     pub cluster_run_id: Option<Uuid>,
-    /// `atlas_layout_epoch.n` in the snapshot.
+    /// `readable_set_epochs.narrowed_n` of the world row in the snapshot.
     pub visibility_epoch: i64,
 }
 
@@ -675,10 +679,13 @@ impl AtlasLayoutRepository {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *conn)
             .await?;
-        let visibility_epoch: i64 =
-            sqlx::query_scalar("SELECT n FROM atlas_layout_epoch WHERE singleton")
-                .fetch_one(&mut *conn)
-                .await?;
+        let visibility_epoch: i64 = sqlx::query_scalar(
+            "SELECT narrowed_n FROM readable_set_epochs \
+                  WHERE owner_group_id = $1 AND visibility = 'public'",
+        )
+        .bind(WORLD_GROUP)
+        .fetch_one(&mut *conn)
+        .await?;
 
         let centroid_sql = viewer.splice(
             "SELECT t.id AS theme_id, t.label, \
@@ -847,9 +854,11 @@ impl AtlasLayoutRepository {
     /// The run `run_id` names, or the latest when `None`, with its `stale`
     /// and `current` flags. One statement.
     ///
-    /// Takes no viewer: `atlas_layout_runs`, `atlas_layout_themes`,
-    /// `atlas_layout_epoch` and `claim_themes` carry no tenancy columns, and
-    /// the row holds no claim content or claim id.
+    /// Takes no viewer: `atlas_layout_runs`, `atlas_layout_themes` and
+    /// `claim_themes` carry no tenancy columns, the row holds no claim content
+    /// or claim id, and the statement names the one PUBLIC row of
+    /// `readable_set_epochs`, which every session may read. A counter it cannot
+    /// read (no row, or NULL) makes the run not current, so it is not served.
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the statement fails.
@@ -862,13 +871,17 @@ impl AtlasLayoutRepository {
                     ( EXISTS (SELECT 1 FROM claim_themes t WHERE t.created_at > r.completed_at) \
                       OR (SELECT COUNT(*) FROM atlas_layout_themes lt WHERE lt.run_id = r.id) \
                          < r.theme_count ) AS stale, \
-                    (r.visibility_epoch = e.n) AS current \
-             FROM atlas_layout_runs r CROSS JOIN atlas_layout_epoch e \
+                    COALESCE(r.visibility_epoch = \
+                        (SELECT e.narrowed_n FROM readable_set_epochs e \
+                          WHERE e.owner_group_id = $2 AND e.visibility = 'public'), \
+                        false) AS current \
+             FROM atlas_layout_runs r \
              WHERE ($1::uuid IS NULL OR r.id = $1) \
              ORDER BY r.completed_at DESC, r.id DESC \
              LIMIT 1",
         )
         .bind(run_id)
+        .bind(WORLD_GROUP)
         .fetch_optional(executor)
         .await?;
         Ok(row)

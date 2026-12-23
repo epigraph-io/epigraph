@@ -4905,7 +4905,7 @@ async fn step_a(pool: &PgPool, group: Uuid, folder: &str) -> Vec<(String, Uuid)>
               WHERE b.group_id = $1 AND b.revoked_at IS NULL AND b.attached_agents), \
          ids AS ( \
              SELECT DISTINCT s.agent_id FROM agent_prompt_snapshots s \
-              WHERE s.group_folder = $2), \
+              WHERE s.context_key = $2), \
          chain (id, role, agent_id, inherited_from, detached_at) AS ( \
              SELECT ra.id, ra.role, ra.agent_id, ra.inherited_from, ra.detached_at \
                FROM role_agents ra JOIN ids ON ids.agent_id = ra.agent_id \
@@ -6138,7 +6138,7 @@ async fn the_derivation_is_estimated_far_below_the_unindexed_blowup(pool: PgPool
 /// The identities with a prompt snapshot in `folder`.
 async fn folder_identities(pool: &PgPool, folder: &str) -> Vec<Uuid> {
     let mut ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT agent_id FROM agent_prompt_snapshots WHERE group_folder = $1",
+        "SELECT DISTINCT agent_id FROM agent_prompt_snapshots WHERE context_key = $1",
     )
     .bind(folder)
     .fetch_all(pool)

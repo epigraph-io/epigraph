@@ -126,6 +126,10 @@ neighbourhoods for every theme, then a new layout run. Both commands print,
 and the manifest records, `touched_theme_ids` (every parent and every new
 part, to check the new run against), and print the REQUIRED follow-up steps
 (`REBUILD_STEPS`; docs/runbooks/atlas-nightly.md, "After a theme-cap split").
+`offbox` prints them too, and the manifest records both, so the Atlas nightly,
+which runs it, reports them even when this script fails after its commit. The
+nightly enqueues the `ClusterGraph` job itself only when it is given
+`--enqueue-cluster-graph`.
 `reverse` deletes the new parts' rows, and rows that reference them cascade.
 
 Usage:
@@ -215,27 +219,16 @@ def refuse_application_role(dsn):
 
 
 def require_maintenance_session(conn):
-    """Exit unless this session reads `claims` whole.
+    """Exit unless this session reads `claims` whole: the rule every writing
+    script shares (`maintenance_dsn.require_maintenance_session`), as a
+    message instead of a traceback. Applied to `plan` too: a plan computed
+    from a subset is wrong before anything is written."""
+    import maintenance_dsn
 
-    It does when `claims` has no row-level security, when the session role is
-    a superuser or BYPASSRLS, or when the database's own `epigraph_bypass()`
-    (membership of `epigraph_maintenance`) holds. The rule is the database's,
-    asked of the database, rather than a Python restatement of it."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT c.relrowsecurity, r.rolsuper OR r.rolbypassrls, "
-                    "       to_regprocedure('public.epigraph_bypass()') IS NOT NULL "
-                    "FROM pg_class c, pg_roles r "
-                    "WHERE c.oid = 'public.claims'::regclass AND r.rolname = session_user")
-        rls, privileged, has_fn = cur.fetchone()
-        bypass = False
-        if rls and not privileged and has_fn:
-            cur.execute("SELECT public.epigraph_bypass()")
-            bypass = cur.fetchone()[0]
-    conn.rollback()
-    if rls and not privileged and not bypass:
-        sys.exit("refusing: this session does not bypass row-level security on claims "
-                 "(epigraph_bypass() is false), so it would read and move only a subset. "
-                 "Run as the maintenance role: set MAINTENANCE_DATABASE_URL.")
+    try:
+        maintenance_dsn.require_maintenance_session(conn)
+    except maintenance_dsn.NotMaintenanceSession as e:
+        sys.exit(f"refusing: {e}")
 
 
 def connect(database_url=None):
@@ -594,6 +587,7 @@ def apply_result(conn, result, manifest_path, max_cap=core.DEFAULT_CAP, expect_d
             conn.rollback()
             return manifest
         manifest["touched_theme_ids"] = touched_theme_ids(manifest)
+        manifest["rebuild_next"] = REBUILD_STEPS
         _write_json_new(manifest_path, manifest)
         _commit(conn)
     except BaseException:
@@ -918,6 +912,8 @@ def main(argv=None):
                               "split_run": manifest["split_run"],
                               "parts_digest": manifest["parts_digest"],
                               "review": REVIEW_OFFBOX,
+                              "touched_theme_ids": manifest.get("touched_theme_ids", []),
+                              "rebuild_next": REBUILD_STEPS if manifest["themes"] else [],
                               "themes": [{"parent_id": t["parent_id"],
                                           "kept": len(t["kept_claim_ids"]),
                                           "new_parts": [{"theme_id": n["theme_id"],

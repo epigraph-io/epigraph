@@ -973,6 +973,23 @@ pub enum ClientType {
 }
 
 impl AuthContext {
+    /// Whether this is a person's OWN token: a human client's, not delegated
+    /// to a run. An agent client's token is not one even when it names the
+    /// person's principal, and neither is a delegated run token.
+    ///
+    /// The one request-level test of the acts a person makes themselves (the
+    /// rulings docket, `share_claims_with_team`, `publicize_claims`, and a
+    /// `narrow_claims` that takes one of those two back). It says
+    /// how the caller signed in, not who they are: each act also asks the
+    /// database whether the principal is a REGISTERED human operator
+    /// (`epigraph_is_human_operator`), because a self-registered client may
+    /// call itself human. It does not tell a person at a keyboard from a
+    /// program holding that person's own sign-in.
+    #[must_use]
+    pub fn is_persons_own_token(&self) -> bool {
+        self.client_type == ClientType::Human && self.delegated_by.is_none()
+    }
+
     /// Whether the token carries a scope whose meaning the admin-scope switch
     /// decides (an [`ADMIN_ONLY_SCOPES`] entry or [`ELEVATED_ONLY_SCOPE`]).
     /// Only then does an auth layer need to read the switch: for any other

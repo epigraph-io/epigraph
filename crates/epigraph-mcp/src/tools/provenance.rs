@@ -9,6 +9,7 @@ use crate::types::{GetProvenanceChainParams, GetProvenanceParams};
 use std::collections::{HashMap, HashSet};
 
 use epigraph_db::{LineageEvidence, LineageRepository, LineageResult, LineageTrace};
+use epigraph_engine::export::prov::{lineage_context, RecordIriBase};
 use uuid::Uuid;
 
 /// Default ancestor depth. Unchanged from the previous hardcoded `Some(5)`.
@@ -186,6 +187,7 @@ pub async fn get_provenance(
     }
     let claim_id = parse_uuid(&params.claim_id)?;
     let limits = Limits::from_params(&params);
+    let context = bundle_context(server.public_base_url.as_deref());
 
     let mut read = server.read_as(viewer, "get_provenance").await?;
     let lineage = LineageRepository::get_lineage_conn(
@@ -199,8 +201,22 @@ pub async fn get_provenance(
     .map_err(internal_error)?;
 
     Ok(CallToolResult::success(vec![ContentBlock::text(
-        build_bundle(claim_id, &lineage, limits),
+        build_bundle(claim_id, &lineage, limits, &context),
     )]))
+}
+
+/// The bundle's `@context`: record IRIs under the server's `public_base_url`.
+/// A server without a usable one still answers, naming its records by
+/// `urn:uuid:` (the bundle is a read a local agent needs either way).
+fn bundle_context(public_base_url: Option<&str>) -> serde_json::Value {
+    let base = public_base_url.and_then(|raw| {
+        RecordIriBase::parse(raw)
+            .inspect_err(
+                |e| tracing::warn!(error = %e, "get_provenance: naming records by urn:uuid"),
+            )
+            .ok()
+    });
+    lineage_context(base.as_ref())
 }
 
 /// The clamped caps one call applies; echoed in the bundle's `limits`.
@@ -266,9 +282,10 @@ fn bundle_scaffold(
     truncated: bool,
     budget_exhausted: bool,
     counts: [usize; 3],
+    context: &serde_json::Value,
 ) -> serde_json::Value {
     serde_json::json!({
-        "@context": "https://www.w3.org/ns/prov#",
+        "@context": context,
         "root_claim": format!("claim:{root}"),
         "entities": [],
         "topological_order": [],
@@ -310,7 +327,15 @@ fn bundle_scaffold(
 ///   reports `budget_exhausted`.
 /// * Closure: `parent_ids`, `evidence_ids`, `parent_trace_ids` and
 ///   `topological_order` name only emitted entities.
-fn build_bundle(root: Uuid, lineage: &LineageResult, limits: Limits) -> String {
+///
+/// `context` is the bundle's inline `@context` ([`lineage_context`]); it is
+/// part of the scaffold the budget is charged for.
+fn build_bundle(
+    root: Uuid,
+    lineage: &LineageResult,
+    limits: Limits,
+    context: &serde_json::Value,
+) -> String {
     let mut evidence_by_claim: HashMap<Uuid, Vec<&LineageEvidence>> = HashMap::new();
     for e in lineage.evidence.values() {
         evidence_by_claim.entry(e.claim_id).or_default().push(e);
@@ -327,6 +352,7 @@ fn build_bundle(root: Uuid, lineage: &LineageResult, limits: Limits) -> String {
         false,
         false,
         [COUNT_PLACEHOLDER; 3],
+        context,
     ))
     .map_or(0, |s| s.len());
     let mut remaining = limits.max_output_chars.saturating_sub(scaffold_len);
@@ -495,6 +521,7 @@ fn build_bundle(root: Uuid, lineage: &LineageResult, limits: Limits) -> String {
             evidence_entity_count,
             trace_entity_count,
         ],
+        context,
     );
     bundle["entities"] = entities.into();
     bundle["topological_order"] = topological_order.into();
@@ -526,6 +553,71 @@ mod tests {
 
     fn uuid(n: u128) -> Uuid {
         Uuid::from_u128(n)
+    }
+
+    const BASE: &str = "https://graph.example";
+
+    /// The bundle as an instance with a public base URL answers it.
+    fn build_bundle(root: Uuid, lineage: &LineageResult, limits: Limits) -> String {
+        let base = RecordIriBase::parse(BASE).unwrap();
+        super::build_bundle(root, lineage, limits, &lineage_context(Some(&base)))
+    }
+
+    /// JSON-LD compact-IRI expansion against the bundle's OWN context: the
+    /// prefix must be declared there, and nothing is fetched.
+    fn expand(bundle: &Value, compact: &str) -> String {
+        let (prefix, local) = compact.split_once(':').expect("compact IRI");
+        let ns = bundle["@context"][prefix]
+            .as_str()
+            .unwrap_or_else(|| panic!("prefix {prefix:?} is not declared"));
+        format!("{ns}{local}")
+    }
+
+    /// Backlog fd501d58: every id and `@type` expands to an absolute IRI, the
+    /// keys holding ids are typed as references, and with no public base the
+    /// ids are `urn:uuid:`, not IRIs under an invented origin.
+    #[test]
+    fn every_id_expands_to_an_absolute_iri() {
+        let mut l = lineage(2, 2, 100);
+        l.traces.get_mut(&uuid(3_000_001)).unwrap().parent_trace_ids = vec![uuid(3_000_100)];
+        let local = super::build_bundle(
+            uuid(1),
+            &l,
+            limits(DEFAULT_MAX_OUTPUT_CHARS),
+            &lineage_context(None),
+        );
+        let served = build_bundle(uuid(1), &l, limits(DEFAULT_MAX_OUTPUT_CHARS));
+        for (raw, base) in [(served, Some(BASE)), (local, None)] {
+            let b: Value = serde_json::from_str(&raw).unwrap();
+            assert_closed(&b);
+            let ids = ids_of(&b);
+            assert_eq!(ids.len(), 3 + 6 + 3);
+            for id in ids {
+                let (kind, uuid) = id.split_once(':').unwrap();
+                let want = base.map_or_else(
+                    || format!("urn:uuid:{uuid}"),
+                    |base| format!("{base}/r/{kind}/{uuid}"),
+                );
+                assert_eq!(expand(&b, &id), want);
+            }
+            for e in b["entities"].as_array().unwrap() {
+                let ty = expand(&b, e["@type"].as_str().unwrap());
+                assert!(ty.starts_with("http://www.w3.org/ns/prov#"), "{ty}");
+            }
+            let ctx = &b["@context"];
+            assert_eq!(ctx["entities"], "@included");
+            for key in [
+                "root_claim",
+                "claim_id",
+                "parent_ids",
+                "evidence_ids",
+                "parent_trace_ids",
+                "topological_order",
+            ] {
+                assert_eq!(ctx[key]["@type"], "@id", "{key}");
+            }
+            assert_eq!(ctx["topological_order"]["@container"], "@list");
+        }
     }
 
     /// In-memory lineage: claim `uuid(1)` is the target; `parents` direct

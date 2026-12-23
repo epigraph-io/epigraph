@@ -5,8 +5,10 @@
 --
 -- READ FIRST: ROLL THE BINARIES BACK BEFORE THIS RUNS. A 420 binary's boot
 -- check requires the store's tenancy triggers while 420's row guard exists;
--- this undo drops both, so an older or a 420 binary boots afterwards. No
--- binary of this release writes or reads the store yet.
+-- this undo drops both. Roll back to a binary OLDER than backlog a05fa2ba's
+-- change: from it on, every path that retires or seals a claim deletes from
+-- `claim_embeddings`, so without the table that binary boots and then fails
+-- each supersede, retract, merge, deprecation, step evolution and seal (42P01).
 --
 -- WHAT IT DOES:
 --   * REFUSES, changing nothing, unless `epigraph_propagate_tenancy()` holds
@@ -20,12 +22,17 @@
 --   * deletes the `claim_embeddings` row of `tenancy_backfill_progress`.
 --
 -- WHAT IT LOSES: every row of `claim_embeddings` and every space registered
--- after 420. Until the copy and dual-write steps land, the store holds no
--- vector that `claims.embedding` / `claims.embedding_3072` do not also hold.
+-- after 420. The vectors of a LOCAL space (`embed_backfill --space`) are held
+-- nowhere else and are not recoverable: after a re-apply, register the space
+-- again and embed its claims again.
 --
 -- WHAT IT LEAVES: 420's `_sqlx_migrations` row; delete it as well if 420 is
 -- to be re-applied by `epigraph-migrate`:
 --     DELETE FROM _sqlx_migrations WHERE version = 420;
+--
+-- ORDER: run 449's undo first. Its `evidence_embeddings` references
+-- `embedding_spaces`, so this file fails (2BP01, nothing changed) while 449 is
+-- in place.
 --
 -- Idempotent: a second run changes nothing.
 -- ===================================================================

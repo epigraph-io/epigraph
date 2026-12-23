@@ -36,6 +36,9 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+#[path = "../../epigraph-db/tests/support/deadlock_fixture.rs"]
+mod deadlock;
+
 mod common;
 use common::*;
 
@@ -223,7 +226,7 @@ async fn derived_tenancy(pool: &PgPool, claim: Uuid) -> Vec<(String, Uuid)> {
 async fn a_default_write_lands_in_the_team_and_only_members_read_it(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "acme-team").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "vis-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "vis-bob").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "vis-carol").await;
     add_member(&pool, t, alice, "writer").await;
@@ -262,7 +265,7 @@ async fn a_default_write_lands_in_the_team_and_only_members_read_it(pool: PgPool
 async fn private_and_public_writes(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "vis-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "vis-bob").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "vis-carol").await;
     add_member(&pool, t, alice, "writer").await;
@@ -486,7 +489,7 @@ async fn an_operated_agent_writes_into_its_humans_team(pool: PgPool) {
 async fn a_resubmit_with_another_visibility_returns_the_existing_claim_flagged(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "vis-alice").await;
     add_member(&pool, t, alice, "writer").await;
     let first = write_as(&pool, &s, alice, submit("said once", Some("public"), None))
         .await
@@ -529,6 +532,7 @@ async fn publicize(
         PublicizeClaimsParams {
             claim_ids: ids.iter().map(Uuid::to_string).collect(),
             reason: "ready for the open-science core".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&token(agent)),
@@ -555,8 +559,8 @@ async fn publicized_events(pool: &PgPool) -> Vec<(Option<Uuid>, serde_json::Valu
 async fn a_team_admin_publicizes_and_others_are_refused(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "vis-writer").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "vis-admin").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "vis-writer").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "vis-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "vis-stranger").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, eve, "admin").await;
@@ -696,8 +700,8 @@ async fn a_team_admin_publicizes_and_others_are_refused(pool: PgPool) {
 async fn publicizing_a_claim_a_group_plan_executes_keeps_the_plans_edge_the_plans(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "vis-writer").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "vis-admin").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "vis-writer").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "vis-admin").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, eve, "admin").await;
     let c = claim_of(
@@ -775,7 +779,7 @@ async fn publicizing_a_claim_a_group_plan_executes_keeps_the_plans_edge_the_plan
 async fn a_sealed_claim_is_refused_and_074_still_holds(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "vis-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "vis-admin").await;
     add_member(&pool, t, eve, "admin").await;
     let c = claim_of(
         &write_as(&pool, &s, eve, submit("sealed finding", None, None))
@@ -828,7 +832,7 @@ async fn a_private_claim_is_shared_with_a_team_the_author_writes(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
     let other = team(&pool, "not-mine").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "vis-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "vis-bob").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
@@ -857,6 +861,7 @@ async fn a_private_claim_is_shared_with_a_team_the_author_writes(pool: PgPool) {
         claim_ids: ids.iter().map(Uuid::to_string).collect(),
         group_id: g.to_string(),
         reason: "share the draft".to_string(),
+        dry_run: Some(false),
         ..Default::default()
     };
 
@@ -903,7 +908,7 @@ async fn a_temp_table_planted_by_the_caller_cannot_steer_publicize_or_share(pool
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
     let other = team(&pool, "not-mine").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "vis-alice").await;
     add_member(&pool, t, alice, "writer").await;
     let team_claim = claim_of(
         &write_as(&pool, &s, alice, submit("team finding", None, None))
@@ -1089,8 +1094,8 @@ async fn publicize_decides_on_the_owner_a_concurrent_change_commits(pool: PgPool
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
     let other = team(&pool, "elsewhere").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "vis-writer").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "vis-admin").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "vis-writer").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "vis-admin").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, eve, "admin").await;
     add_member(&pool, other, eve, "writer").await;
@@ -1130,7 +1135,7 @@ async fn share_decides_on_the_owner_a_concurrent_change_commits(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
     let other = team(&pool, "elsewhere").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "vis-alice").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, other, alice, "reader").await;
     let c = claim_of(
@@ -1155,6 +1160,7 @@ async fn share_decides_on_the_owner_a_concurrent_change_commits(pool: PgPool) {
         claim_ids: vec![c.to_string()],
         group_id: t.to_string(),
         reason: "share the draft".to_string(),
+        dry_run: Some(false),
         ..Default::default()
     };
     let bearer = token(alice);
@@ -1735,4 +1741,287 @@ async fn a_person_sets_their_own_profile_visibility_and_an_agent_cannot(pool: Pg
     .await
     .expect("audit");
     assert_eq!(audited, 2, "one audit row per successful call");
+}
+
+/// Both acts are a person's own (share-with-team ruling R1): the same
+/// registered person, who may do both, is refused on a stdio session, on an
+/// agent client's token naming them and on a run token delegated by them.
+/// Nothing moves, and their own token then does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_persons_own_token_shares_or_publicizes(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "alice").await;
+    let t = team(&pool, "a team").await;
+    add_member(&pool, t, alice, "admin").await;
+    let c = fixture::seed_group_claim(&pool, alice, home, "alice's draft").await;
+    let av = viewer(&pool, alice).await;
+    let agent_client = AuthContext {
+        client_type: ClientType::Agent,
+        ..token(alice)
+    };
+    let delegated = AuthContext {
+        delegated_by: Some(Uuid::new_v4()),
+        ..token(alice)
+    };
+    let own = token(alice);
+    let share = |auth| {
+        share_claims_with_team(
+            &s.server,
+            &av,
+            ShareClaimsWithTeamParams {
+                claim_ids: vec![c.to_string()],
+                selection: None,
+                dry_run: Some(false),
+                hull: None,
+                group_id: t.to_string(),
+                reason: "test".to_string(),
+            },
+            auth,
+        )
+    };
+    let publish = |auth| {
+        publicize_claims(
+            &s.server,
+            &av,
+            PublicizeClaimsParams {
+                claim_ids: vec![c.to_string()],
+                selection: None,
+                dry_run: Some(false),
+                reason: "test".to_string(),
+            },
+            auth,
+        )
+    };
+    for (who, auth) in [
+        ("stdio", None),
+        ("an agent client's token", Some(&agent_client)),
+        ("a delegated run token", Some(&delegated)),
+    ] {
+        for (act, err) in [
+            ("share", share(auth).await.expect_err(who)),
+            ("publicize", publish(auth).await.expect_err(who)),
+        ] {
+            assert!(err.message.contains("person"), "{who}, {act}: {err:?}");
+        }
+        assert_eq!(
+            tenancy(&pool, "claims", c).await,
+            ("group".to_string(), home),
+            "{who}"
+        );
+    }
+    share(Some(&own)).await.expect("their own token shares");
+    publish(Some(&own)).await.expect("and publishes");
+}
+
+/// `v2`, superseding `v1`, both private to `alice`.
+async fn two_versions(pool: &PgPool, alice: Uuid, home: Uuid) -> (Uuid, Uuid) {
+    let v1 = fixture::seed_group_claim(pool, alice, home, "first version").await;
+    let v2 = fixture::seed_group_claim(pool, alice, home, "second version").await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(v1)
+        .execute(pool)
+        .await
+        .expect("retire v1");
+    sqlx::query("UPDATE claims SET supersedes = $2 WHERE id = $1")
+        .bind(v2)
+        .bind(v1)
+        .execute(pool)
+        .await
+        .expect("v2 supersedes v1");
+    (v1, v2)
+}
+
+/// A call that does not say `dry_run` previews: it names the revisions that
+/// would move, says it changed nothing and how to go ahead, and offers no undo.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_call_that_does_not_say_dry_run_previews(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "alice").await;
+    let t = team(&pool, "a team").await;
+    add_member(&pool, t, alice, "admin").await;
+    let (v1, v2) = two_versions(&pool, alice, home).await;
+    let av = viewer(&pool, alice).await;
+    let body = first_text(
+        &share_claims_with_team(
+            &s.server,
+            &av,
+            ShareClaimsWithTeamParams {
+                claim_ids: vec![v2.to_string()],
+                group_id: t.to_string(),
+                reason: "test".to_string(),
+                ..Default::default()
+            },
+            Some(&token(alice)),
+        )
+        .await
+        .expect("a preview"),
+    );
+    assert_eq!(body["dry_run"], true, "{body}");
+    assert_eq!(body["changed"], false, "{body}");
+    assert_eq!(body["results"], serde_json::json!([]), "{body}");
+    assert!(body.get("undo").is_none(), "nothing to undo: {body}");
+    assert!(
+        body["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("dry_run")),
+        "{body}"
+    );
+    let mut planned: Vec<(&str, Option<&str>)> = body["plan"]["claims"]
+        .as_array()
+        .expect("claims")
+        .iter()
+        .map(|c| {
+            (
+                c["claim_id"].as_str().expect("id"),
+                c["revision_of"].as_str(),
+            )
+        })
+        .collect();
+    let (one, two) = (v1.to_string(), v2.to_string());
+    let mut expected = vec![(two.as_str(), None), (one.as_str(), Some(two.as_str()))];
+    // The plan is in claim id order, and ids are random.
+    planned.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(planned, expected, "{body}");
+
+    let body = first_text(
+        &publicize_claims(
+            &s.server,
+            &av,
+            PublicizeClaimsParams {
+                claim_ids: vec![v2.to_string()],
+                reason: "test".to_string(),
+                ..Default::default()
+            },
+            Some(&token(alice)),
+        )
+        .await
+        .expect("a preview"),
+    );
+    assert_eq!(body["changed"], false, "{body}");
+    assert_eq!(
+        body["plan"]["effects"]["revisions_left_behind"],
+        serde_json::json!([one]),
+        "publishing takes no revisions, and says so: {body}"
+    );
+    for c in [v1, v2] {
+        assert_eq!(
+            tenancy(&pool, "claims", c).await,
+            ("group".to_string(), home)
+        );
+    }
+}
+
+/// The share answers with the call that takes it back: revisions and a claim
+/// someone else wrote included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_undo_a_share_returns_takes_every_moved_claim_back(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "alice").await;
+    let (carol, _) = fixture::seed_human_operator(&pool, "carol").await;
+    let t = team(&pool, "a team").await;
+    add_member(&pool, t, alice, "admin").await;
+    add_member(&pool, t, carol, "reader").await;
+    add_member(&pool, home, carol, "writer").await;
+    let (v1, v2) = two_versions(&pool, alice, home).await;
+    let carols = fixture::seed_group_claim(&pool, carol, home, "carol's, in alice's space").await;
+    let av = viewer(&pool, alice).await;
+    let body = first_text(
+        &share_claims_with_team(
+            &s.server,
+            &av,
+            ShareClaimsWithTeamParams {
+                claim_ids: vec![v2.to_string(), carols.to_string()],
+                dry_run: Some(false),
+                group_id: t.to_string(),
+                reason: "test".to_string(),
+                ..Default::default()
+            },
+            Some(&token(alice)),
+        )
+        .await
+        .expect("shared"),
+    );
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(body["undo"]["to"], "private", "{body}");
+    let ids: Vec<String> =
+        serde_json::from_value(body["undo"]["claim_ids"].clone()).expect("undo ids");
+    assert_eq!(
+        ids.iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [v1.to_string(), v2.to_string(), carols.to_string()].into(),
+        "{body}"
+    );
+
+    let own = token(alice);
+    let agent_client = AuthContext {
+        client_type: ClientType::Agent,
+        ..token(alice)
+    };
+    let undo = |claim_ids: Vec<String>, auth| {
+        epigraph_mcp::tools::visibility::narrow_claims(
+            &s.server,
+            &av,
+            epigraph_mcp::types::NarrowClaimsParams {
+                claim_ids,
+                to: "private".to_string(),
+                reason: "undo".to_string(),
+            },
+            Some(auth),
+        )
+    };
+    let err = undo(vec![v1.to_string()], &agent_client)
+        .await
+        .expect_err("a revision taken along was shared too: its undo needs alice's own sign-in");
+    assert!(err.message.contains("Sign in as yourself"), "{err:?}");
+    undo(ids, &own).await.expect("the undo as it was returned");
+    for c in [v1, v2, carols] {
+        assert_eq!(
+            tenancy(&pool, "claims", c).await,
+            ("group".to_string(), home)
+        );
+    }
+}
+
+/// An act PostgreSQL aborts to break a deadlock with another change answers
+/// as a refusal that says to retry, not as a server fault; nothing moved, and
+/// the retry then goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_that_lost_a_deadlock_asks_for_a_retry(pool: PgPool) {
+    deadlock::slow_check(&pool).await;
+    let s = app_role(&pool).await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "alice").await;
+    let t = team(&pool, "a team").await;
+    add_member(&pool, t, alice, "admin").await;
+    let a = fixture::seed_group_claim(&pool, alice, home, "one").await;
+    let b = fixture::seed_group_claim(&pool, alice, home, "the other").await;
+    let v = viewer(&pool, alice).await;
+    let own = token(alice);
+    let share = || {
+        share_claims_with_team(
+            &s.server,
+            &v,
+            ShareClaimsWithTeamParams {
+                claim_ids: vec![a.to_string(), b.to_string()],
+                dry_run: Some(false),
+                group_id: t.to_string(),
+                reason: "test".to_string(),
+                ..Default::default()
+            },
+            Some(&own),
+        )
+    };
+    let err = deadlock::as_victim(&pool, [a, b], share())
+        .await
+        .expect_err("the act was the victim");
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert!(err.message.contains("retry"), "{err:?}");
+    for id in [a, b] {
+        assert_eq!(
+            tenancy(&pool, "claims", id).await,
+            ("group".to_string(), home)
+        );
+    }
+    share().await.expect("the retry shares both");
 }

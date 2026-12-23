@@ -26,7 +26,8 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 |---|---|---|
 | `replay_deferred_cascades` | standing | Applies the administrative cascades request processes defer (every 90 s on the cascade-replay timer). |
 | `enqueue_job` | standing | Enqueues one job for the job-drain timer (e.g. the nightly graph clustering). |
-| `embed_backfill` | standing | Fills missing claim embeddings and workflow goal embeddings; the recovery path for the write paths. |
+| `embed_backfill` | standing | Fills missing claim embeddings and workflow goal embeddings; the recovery path for the write paths. `--space` fills a local embedding space instead. |
+| `embedding_audit` | standing | Reports missing, stale and sealed vectors for each embedding space; exit 3 if a sealed row carries one. Read only. |
 | `prune_recall_events` | standing | Daily retention prune of the recall audit log and telemetry events. |
 | `assign_unthemed_themes` | standing | Nightly: assigns every unthemed, embedded claim to its nearest theme. |
 | `atlas_nightly` | standing | The nightly Atlas refresh (`deploy/systemd/epigraph-atlas-nightly.timer`). |

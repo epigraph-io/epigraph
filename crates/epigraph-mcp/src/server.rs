@@ -30,6 +30,25 @@ use epigraph_crypto::AgentSigner;
 /// minutes is one upsert per active principal per process per five minutes.
 pub const DEFAULT_AUTH_LINEAGE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// The query embedder of one embedding space other than the default, with the
+/// identity of the model it runs (backlog e54da21d).
+///
+/// `space`, `model` and `weights_hash` are what the PROVIDER was started with
+/// and checked, not what the registry says. [`EpiGraphMcpFull::space_embedder`]
+/// compares them with the registry row on every use, so a provider bound to
+/// another space's model is refused rather than searched with: two models of
+/// one dimension would otherwise give a plausible, wrong ranking.
+#[derive(Clone)]
+pub struct SpaceEmbedder {
+    /// The registered name of the space the provider is bound to.
+    pub space: String,
+    /// The model the provider runs, as `embedding_spaces.model` spells it.
+    pub model: String,
+    /// The hash of the weights it loaded; `None` for an API model.
+    pub weights_hash: Option<String>,
+    pub service: Arc<dyn epigraph_embeddings::service::EmbeddingService>,
+}
+
 #[derive(Clone)]
 pub struct EpiGraphMcpFull {
     pub(crate) tool_router: ToolRouter<Self>,
@@ -51,6 +70,11 @@ pub struct EpiGraphMcpFull {
     /// [`Deref`]: std::ops::Deref
     ctx: epigraph_service::Ctx,
     pub(crate) embedder: Arc<McpEmbedder>,
+    /// The query embedders of the spaces other than the default, by registered
+    /// space name (backlog e54da21d). Empty unless
+    /// [`Self::with_space_embedder`] is called: a reader asked for a space
+    /// missing here is refused, never answered from `embedder`'s space.
+    pub(crate) space_embedders: Arc<HashMap<String, SpaceEmbedder>>,
     pub(crate) read_only: bool,
     /// The federation gateway's routing table over downstream extension MCPs.
     /// Built once in `main` (from `EPIGRAPH_MCP_EXTENSIONS`) and injected into
@@ -446,16 +470,15 @@ impl EpiGraphMcpFull {
             ),
         };
 
-        let _ = epigraph_db::EventRepository::publish_or_log(
+        epigraph_db::WriteRecord::record_call(
             &self.pool,
-            "tool.invoked",
-            actor_id,
-            &serde_json::json!({
-                "tool": tool_name,
-                "read_only": self.read_only,
-                "transport": transport,
-                "client_id": client_id,
-            }),
+            &epigraph_db::CallRecord {
+                tool: tool_name,
+                transport,
+                read_only: self.read_only,
+                actor_id,
+                client_id,
+            },
         )
         .await;
     }
@@ -1003,6 +1026,71 @@ impl EpiGraphMcpFull {
         self
     }
 
+    /// Serve the readers' `space` parameter for the space `embedder` is bound
+    /// to (backlog e54da21d).
+    ///
+    /// Consumed-self builder, like [`Self::with_auth_lineage_ttl`].
+    #[must_use]
+    pub fn with_space_embedder(mut self, embedder: SpaceEmbedder) -> Self {
+        let mut embedders = (*self.space_embedders).clone();
+        embedders.insert(embedder.space.clone(), embedder);
+        self.space_embedders = Arc::new(embedders);
+        self
+    }
+
+    /// The query embedder of `space`.
+    ///
+    /// # Errors
+    /// `invalid_params` when this server has none for it, an internal error
+    /// when the configured one does not run the space's model, weights and
+    /// dimension.
+    fn space_embedder(
+        &self,
+        space: &epigraph_db::StoredSpace,
+    ) -> Result<&dyn epigraph_embeddings::service::EmbeddingService, McpError> {
+        let embedder = self.space_embedders.get(space.name()).ok_or_else(|| {
+            crate::errors::from_service(epigraph_service::spaces::no_provider(space))
+        })?;
+        let differs = if embedder.model != space.model() {
+            "model"
+        } else if embedder.weights_hash.as_deref() != space.weights_hash() {
+            "weights"
+        } else if embedder.service.dimension() != space.dimension() as usize {
+            "dimension"
+        } else {
+            return Ok(embedder.service.as_ref());
+        };
+        Err(crate::errors::internal_error_text(format!(
+            "the embedder configured for space {} does not match the registered {differs} of that \
+             space, so nothing was searched",
+            space.name()
+        )))
+    }
+
+    /// `text` embedded by `space`'s own provider, for every reader that embeds.
+    ///
+    /// A failure is an error in all of them. The default space's readers may
+    /// fall back to text matches when their embedder fails; a page of those
+    /// labelled with a named space would pass for that space's answer.
+    pub(crate) async fn embed_in_space(
+        &self,
+        space: &epigraph_db::StoredSpace,
+        text: &str,
+    ) -> Result<Vec<f32>, McpError> {
+        self.space_embedder(space)?
+            .generate_query(text)
+            .await
+            .map_err(|e| {
+                crate::errors::internal_error_logged(
+                    format!(
+                        "could not embed the query for space {}; the detail is in the server log",
+                        space.name()
+                    ),
+                    e,
+                )
+            })
+    }
+
     /// Return an error if the server is in read-only mode.
     ///
     /// Not the dispatch gate: [`Self::refuse_if_read_only`] refuses every
@@ -1075,6 +1163,7 @@ impl EpiGraphMcpFull {
             signer_identity_declared: true,
             seen_auth_lineage: Arc::new(Mutex::new(HashMap::new())),
             auth_lineage_ttl: DEFAULT_AUTH_LINEAGE_TTL,
+            space_embedders: Arc::default(),
             connector_elevation: false,
             run_tokens: epigraph_db::RunTokens::Off,
             admin_scope_arming: Arc::new(epigraph_db::AdminScopeArmingCache::default()),
@@ -1243,6 +1332,7 @@ impl EpiGraphMcpFull {
             signer_identity_declared: true,
             seen_auth_lineage: Arc::new(Mutex::new(HashMap::new())),
             auth_lineage_ttl: DEFAULT_AUTH_LINEAGE_TTL,
+            space_embedders: Arc::default(),
             connector_elevation: false,
             run_tokens: epigraph_db::RunTokens::Off,
             admin_scope_arming: Arc::new(epigraph_db::AdminScopeArmingCache::default()),
@@ -1300,7 +1390,7 @@ impl EpiGraphMcpFull {
     // ── Claims ──
 
     #[tool(
-        description = "Submit an epistemic claim with evidence. The full evidence text is preserved for human audit. Supports all evidence types; the type describes the evidence and does not weight the belief: confidence is wired once as an agent assessment (0.6x). Prefer this over memorize when you have a source or data to cite. The claim is authored by the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio) and owned by its personal group, or its operator's when operator-linked. A call is refused with nothing written when that personal-group membership was revoked or (HTTP) the agent has no live writable membership at all; restoring it is an operator action. All-or-nothing: the claim, its evidence, reasoning trace, verb-edges and its Dempster-Shafer belief commit together; if the belief cannot be wired nothing is written, so a retry is safe. Only the embedding is best-effort after commit (embedded=false). When the claim already existed the response carries deduplicated {by: 'content_hash' | 'novelty_gate', existing_claim_id, inputs_applied, inputs_discarded}. content_hash (you already stored identical content): labels merge and a new evidence row and trace are recorded, with a CORROBORATED edge (a repeat is not a second AUTHORED); belief and truth_value do not change. novelty_gate (a near-identical current claim, possibly another agent's): no claim row is written and your evidence corroborates it (corroboration {claim_id, evidence_id}: an evidence row, its BBA and a CORROBORATED edge), or, when you may not attach to it, your own claim is inserted (corroboration.refused). If the gate could not run, gate_skipped {reason} says so. HTTP POST /api/v1/claims runs no novelty gate. A response may carry atomicity {sentences, clause_joins, quantities, conjunct_count, note} when the text asserts several things (see screen_claim_atomicity); a warning only. Details: docs/architecture/mcp-tool-reference.md#submit_claim"
+        description = "Submit an epistemic claim with evidence. The full evidence text is preserved for human audit. Supports all evidence types; the type describes the evidence and does not weight the belief: confidence is wired once as an agent assessment (0.6x). Prefer this over memorize when you have a source or data to cite. The claim is authored by the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio) and owned by its personal group, or its operator's when operator-linked. A call is refused with nothing written when that personal-group membership was revoked or (HTTP) the agent has no live writable membership at all; restoring it is an operator action. All-or-nothing: the claim, its evidence, reasoning trace, verb-edges and its Dempster-Shafer belief commit together; if the belief cannot be wired nothing is written, so a retry is safe. Only the embedding is best-effort after commit (embedded=false). When the claim already existed the response carries deduplicated {by: 'content_hash' | 'novelty_gate', existing_claim_id, inputs_applied, inputs_discarded}. content_hash (you already stored identical content): labels merge and a new evidence row and trace are recorded, with a CORROBORATED edge (a repeat is not a second AUTHORED); belief and truth_value do not change. novelty_gate (a near-identical current claim, possibly another agent's): no claim row is written and your evidence corroborates it (corroboration {claim_id, evidence_id}: an evidence row, its BBA and a CORROBORATED edge), or, when you may not attach to it, your own claim is inserted (corroboration.refused). After such an attach truth_value and content_hash are null when the write succeeded but reading the existing claim back failed; do not retry. If the gate could not run, gate_skipped {reason} says so. HTTP POST /api/v1/claims runs no novelty gate. A response may carry atomicity {sentences, clause_joins, quantities, conjunct_count, note} when the text asserts several things (see screen_claim_atomicity); a warning only. Details: docs/architecture/mcp-tool-reference.md#submit_claim"
     )]
     async fn submit_claim(
         &self,
@@ -1534,7 +1624,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Create a new claim that supersedes an existing one: the old claim's is_current flips to false and the new claim's supersedes points at it. THE NEW CLAIM IS CREDITED TO ITS WRITER (agent_id = the calling agent; on a claims:admin borrow the caller, never this server's agent) and stays in the old claim's owner group; the old claim keeps its author. NEW CLAIM INHERITS THE OLD CLAIM'S LABELS, except near-duplicate; properties are not carried. WHO MAY: scope claims:write and WRITE the group that owns the claim (authorship is not enough), or claims:admin. A claim you cannot read is reported as not found; one you can read but may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\" and nothing written. The retirement and the new claim commit together under the caller's own authority; a claims:admin caller on a claim it does not write borrows this server's agent's authority only while its token's client record still grants claims:admin (otherwise ADM02, nothing written). The cascade onto other writers' edges and BBAs is administrative: cascade.status=\"deferred\", applied by the replay timer. dependents lists each current claim the retired claim supports or corroborates that you can read, through an edge you can read, read before the cascade; belief_cascade.targets names only those the cascade repairs. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim. Details: docs/architecture/mcp-tool-reference.md#supersede_claim"
+        description = "Create a new claim that supersedes an existing one: the old claim's is_current flips to false and the new claim's supersedes points at it. THE NEW CLAIM IS CREDITED TO ITS WRITER (agent_id = the calling agent; on a claims:admin borrow the caller, never this server's agent) and stays in the old claim's owner group; the old claim keeps its author. NEW CLAIM INHERITS THE OLD CLAIM'S LABELS, except near-duplicate; properties are not carried. WHO MAY: scope claims:write and WRITE the group that owns the claim (authorship is not enough), or claims:admin. A claim you cannot read is reported as not found; one you can read but may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\" and nothing written. The retirement and the new claim commit together under the caller's own authority; a claims:admin caller on a claim it does not write borrows this server's agent's authority only while its token's client record still grants claims:admin (otherwise ADM02, nothing written); if the database refuses that agent's write to the claim's group too, the call is refused with data.error=\"borrow_server_cannot_write_group\" and nothing written (use an agent that writes the group, or the operator's custodial-supersede). The cascade onto other writers' edges and BBAs is administrative: cascade.status=\"deferred\", applied by the replay timer. dependents lists each current claim the retired claim supports or corroborates that you can read, through an edge you can read, read before the cascade; belief_cascade.targets names only those the cascade repairs. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim. Details: docs/architecture/mcp-tool-reference.md#supersede_claim"
     )]
     async fn supersede_claim(
         &self,
@@ -1547,7 +1637,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Mark a claim as a duplicate of a CURRENT canonical claim WITHOUT creating a new claim: the duplicate gets supersedes and is_current=false plus a same_as identity edge to the canonical (properties.dedup records this tool, the rule and your reason); the canonical's row is untouched. A mark can be undone: unmark_duplicate (or HTTP POST /api/v1/claims/:id/undedup) on a server holding the maintenance connection; request servers refuse it, and there an operator runs the `unmark_duplicate` CLI on the maintenance DSN. Undoing a mark therefore takes an operator: mark only what you are sure of. For two claims that should BOTH stay current use link_epistemic (SAME_MEANING_AS or corroborates); for an index family use plan_label_dedup / apply_label_dedup. WHO MAY: claims:write and WRITE access to the groups that own the duplicate and the canonical (authorship is not enough), or claims:admin (acting with this server's agent's authority only while the token's client record still grants claims:admin; else ADM02, nothing written). An unreadable claim is not found; a readable duplicate you may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\". The cascade is reported as cascade.status=\"deferred\" (the replay timer applies it): the duplicate's edges move to the canonical, except the edges that record the duplicate itself, which stay on it: an agent's authorship of it, a supersede act edge, retracted edges, lineage (supersedes, in any case) edges, the same_as identity edge, the document ingest's own edges, and a non-public duplicate's executes edges; an edge the canonical already has is retracted instead of moved, and edge-keyed mass functions move with their edges. Use POST /api/v1/claims/:id/dedup for audit-trail provenance. Details: docs/architecture/mcp-tool-reference.md#mark_duplicate"
+        description = "Mark a claim as a duplicate of a CURRENT canonical claim WITHOUT creating a new claim: the duplicate gets supersedes and is_current=false plus a same_as identity edge to the canonical (properties.dedup records this tool, the rule and your reason); the canonical's row is untouched. A duplicate that is already retired (superseded, retracted or deprecated) is refused, nothing written. A mark can be undone: unmark_duplicate (or HTTP POST /api/v1/claims/:id/undedup) on a server holding the maintenance connection; request servers refuse it, and there an operator runs the `unmark_duplicate` CLI on the maintenance DSN. Undoing a mark therefore takes an operator: mark only what you are sure of. For two claims that should BOTH stay current use link_epistemic (SAME_MEANING_AS or corroborates); for an index family use plan_label_dedup / apply_label_dedup. WHO MAY: claims:write and WRITE access to the groups that own the duplicate and the canonical (authorship is not enough), or claims:admin (acting with this server's agent's authority only while the token's client record still grants claims:admin; else ADM02, nothing written). An unreadable claim is not found; a readable duplicate you may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\". The cascade is reported as cascade.status=\"deferred\" (the replay timer applies it): the duplicate's edges move to the canonical, except the edges that record the duplicate itself, which stay on it: an agent's authorship of it, a supersede act edge, retracted edges, lineage (supersedes, in any case) edges, the same_as identity edge, the document ingest's own edges, and a non-public duplicate's executes edges; an edge the canonical already has is retracted instead of moved, and edge-keyed mass functions move with their edges. Use POST /api/v1/claims/:id/dedup for audit-trail provenance. Details: docs/architecture/mcp-tool-reference.md#mark_duplicate"
     )]
     async fn mark_duplicate(
         &self,
@@ -1672,7 +1762,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Make team or private claims PUBLIC (readable by every authenticated agent). Only a live ADMIN of each claim's owning group may do this; a plain writer or a reader is refused, and so is an operated agent (an agent with an operator link or a client allowance), even one that is itself an admin: its human makes the call. Sealed (encrypted) claims are refused. All or nothing: if any claim is not found, not readable, sealed or not yours to publish, nothing changes and the error lists each refused claim. The owner group stays the same. The claims' unpinned evidence and reasoning traces become public with them, and edges between claims that are now public become public too. An edge someone declared group-only, and evidence an operator hid, stay as they were. Requires a reason, recorded with your identity in a claim.publicized audit event. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} publishes a root and what it decomposes_to and supports (by default): every claim reached that you may publish goes with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. dry_run: true returns that plan and changes nothing. Returns {results: [{claim_id, outcome: publicized | already_public}]}, and for a selection or a dry run also {dry_run, plan: {selection, claims, boundaries, capped, effects}}."
+        description = "Make team or private claims PUBLIC (readable by every authenticated agent). PREVIEWS by default: only dry_run: false changes anything. Only a registered PERSON, signed in as themselves, who is a live ADMIN of each claim's owning group may do this; every agent is refused, whatever memberships it holds. Refused too: a claim that is sealed (encrypted) or carries sealed evidence, versions or edges, and a proposal nobody has accepted. All or nothing: if any claim is refused or not found, nothing changes and the error lists each one. The claims' unpinned evidence and reasoning traces become public with them, and edges between claims that are now public become public too. An edge someone declared group-only, and evidence an operator hid, stay as they were. Requires a reason, recorded with your identity in a claim.publicized audit event. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} publishes a root and what it decomposes_to and supports (by default): every claim reached that you may publish goes with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. Returns {results: [{claim_id, outcome: publicized | already_public}], changed, next_step, undo: {to, claim_ids}, revisions_left_behind}, and for a selection or a dry run {dry_run, plan}."
     )]
     async fn publicize_claims(
         &self,
@@ -1685,7 +1775,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Move PRIVATE claims (owned by your home group: your personal group, or your operator's) into a team you write, so the team's members can read them. Visibility stays group-only; publicize_claims publishes. You need your own live writer or admin membership of your home group (whoever wrote each claim) and of the team. An operated agent (an agent with an operator link or a client allowance) is refused whatever memberships it holds: its human makes the call. Public and team claims are refused. All or nothing, and audited (claim.shared_with_team, with your reason). Evidence and traces move with the claims. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} shares a root and what it decomposes_to and supports (by default): every claim reached that you may share moves with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. dry_run: true returns that plan and changes nothing. Returns {results: [{claim_id, outcome: shared}]}, and for a selection or a dry run also {dry_run, plan: {selection, claims, boundaries, capped, effects}}."
+        description = "Move PRIVATE claims (owned by your home group: your personal group, or your operator's) into a team you write, so the team's members can read them, with their saved revisions (hull: false: without). PREVIEWS by default: only dry_run: false changes anything. Visibility stays group-only; publicize_claims publishes. Only a registered PERSON, signed in as themselves, with their own live writer or admin membership of the home group (whoever wrote each claim) and of the team; every agent is refused. Refused too: public and team claims, sealed ones (or with sealed evidence, versions or edges), rejected proposals, and a share that would take the claim from someone who reads your home group but not the team. All or nothing, and audited (claim.shared_with_team, with your reason). Evidence and traces move with the claims. WARNING: the team will be able to read the EARLIER VALUES of everything shared (what each edit replaced), not only the current text. Earlier versions are included by default; hull: false leaves them out, and the shared claims' own old values are still readable then. Undoing the share ends that access. Tell the person this before you send dry_run: false. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} shares a root and what it decomposes_to and supports (by default): every claim reached that you may share moves with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. Returns {results: [{claim_id, outcome: shared, revision_of}], changed, next_step, undo: {to, claim_ids}, revisions_left_behind}, and for a selection or a dry run {dry_run, plan}."
     )]
     async fn share_claims_with_team(
         &self,
@@ -1698,7 +1788,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Narrow YOUR OWN claims (yours, or an agent's you operate): to: \"group\" takes PUBLIC claims back to their owning group (you must be a live member of it), to: \"private\" takes TEAM claims back to your home group. A person only. Allowed only when no current reader loses the claims, or inside the undo window of your OWN publicize_claims or share_claims_with_team of them while nobody outside the narrower audience has built on them; else refused SHR11 or SHR13 and nothing changes. All or nothing; audited. Details: docs/architecture/mcp-tool-reference.md#narrow_claims"
+        description = "Narrow YOUR claims (yours, or an agent's you operate), or undo YOUR OWN share or publicize of someone else's: to: \"group\" takes PUBLIC claims back to their owning group (you must be a live member of it), to: \"private\" takes TEAM claims back to your home group. A person only; undoing a share or publicize needs a registered person's own sign-in. Allowed only when no current reader loses the claims (yours only), or inside the undo window of your OWN publicize_claims or share_claims_with_team of them while nobody outside the narrower audience has built on them; else refused SHR11 or SHR13 and nothing changes. All or nothing; audited. Details: docs/architecture/mcp-tool-reference.md#narrow_claims"
     )]
     async fn narrow_claims(
         &self,
@@ -2069,7 +2159,7 @@ impl EpiGraphMcpFull {
     // ── Memory (2 tools) ──
 
     #[tool(
-        description = "Quick-store a memory as a testimonial claim (confidence wired as an agent assessment, 0.6x). For facts you want to recall later. Tags are persisted as claim labels, queryable via `query_claims_by_label`. The claim is authored by the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio) and owned by its personal group, or its operator's when operator-linked. A call is refused with nothing written when that personal-group membership was revoked or (HTTP) the agent has no live writable membership at all; restoring it is an operator action. All-or-nothing: the claim, its tags, evidence, trace and Dempster-Shafer belief commit together; if the belief cannot be wired nothing is written. Only the embedding is best-effort after commit. When the memory already existed the response carries deduplicated {by, existing_claim_id, inputs_applied, inputs_discarded}. content_hash: tags merge, confidence is recorded only if the existing memory had no reasoning trace, a CORROBORATED edge (not a second AUTHORED) records the repeat, and the belief does not change. novelty_gate (a near-identical current claim, possibly another agent's): no claim row is written and your evidence corroborates it (corroboration {claim_id, evidence_id}), or, when you may not attach to it, your own memory is inserted (corroboration.refused). If the gate could not run, gate_skipped {reason} says so. HTTP POST /api/v1/claims runs no novelty gate. A response may carry atomicity {sentences, clause_joins, quantities, conjunct_count, note} when the text asserts several things (see screen_claim_atomicity); a warning only. Details: docs/architecture/mcp-tool-reference.md#memorize"
+        description = "Quick-store a memory as a testimonial claim (confidence wired as an agent assessment, 0.6x). For facts you want to recall later. Tags are persisted as claim labels, queryable via `query_claims_by_label`. The claim is authored by the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio) and owned by its personal group, or its operator's when operator-linked. A call is refused with nothing written when that personal-group membership was revoked or (HTTP) the agent has no live writable membership at all; restoring it is an operator action. All-or-nothing: the claim, its tags, evidence, trace and Dempster-Shafer belief commit together; if the belief cannot be wired nothing is written. Only the embedding is best-effort after commit. When the memory already existed the response carries deduplicated {by, existing_claim_id, inputs_applied, inputs_discarded}. content_hash: tags merge, confidence is recorded only if the existing memory had no reasoning trace, a CORROBORATED edge (not a second AUTHORED) records the repeat, and the belief does not change. novelty_gate (a near-identical current claim, possibly another agent's): no claim row is written and your evidence corroborates it (corroboration {claim_id, evidence_id}), or, when you may not attach to it, your own memory is inserted (corroboration.refused). After such an attach truth_value is null when the write succeeded but reading the existing claim back failed; do not retry. If the gate could not run, gate_skipped {reason} says so. HTTP POST /api/v1/claims runs no novelty gate. A response may carry atomicity {sentences, clause_joins, quantities, conjunct_count, note} when the text asserts several things (see screen_claim_atomicity); a warning only. Details: docs/architecture/mcp-tool-reference.md#memorize"
     )]
     async fn memorize(
         &self,
@@ -2082,7 +2172,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Recall relevant memories using semantic search with epistemic quality scoring. theme_id / theme_label (from list_themes) PINS the candidate pool to one theme in SQL on every leg and echoes it as theme_scope; with offset it walks the theme until paging.more_available is false (min_truth / exclude_contested filter after the page, so a page can be empty while pages remain). Both are rejected with include_workflows=true. epistemic_partition=true CHANGES THE RESPONSE SHAPE: `results` is omitted and hits are grouped as confirmed / uncertain / open_question by belief_score (the value min_truth gates on), contest first, so a 0.9 claim with a live refutation lands in open_question. diversity_radius (cosine, try 0.15) drops near-copies of better-ranked hits and shrinks the page. n_total_candidates counts well-matched candidates before limit/offset, coverage_rate is the share returned, and candidate_pool_saturated=true means the true total may be higher (absent on the embedder-down lexical fallback). `results` holds current claims only, on every leg (the lexical fallback included); retired claims carry no embedding, and include_superseded=true adds `historical`, up to 10 retired claims you may read, found by lineage or lexical match. See docs/architecture/mcp-tool-overlaps.md. Opt-in recency_weight and retention_diagnostics. Details: docs/architecture/mcp-tool-reference.md#recall"
+        description = "Recall relevant memories using semantic search with epistemic quality scoring. theme_id / theme_label (from list_themes) PINS the candidate pool to one theme in SQL on every leg and echoes it as theme_scope; with offset it walks the theme until paging.more_available is false (min_truth / exclude_contested filter after the page, so a page can be empty while pages remain). Both are rejected with include_workflows=true. epistemic_partition=true CHANGES THE RESPONSE SHAPE: `results` is omitted and hits are grouped as confirmed / uncertain / open_question by belief_score (the value min_truth gates on), contest first, so a 0.9 claim with a live refutation lands in open_question. diversity_radius (cosine, try 0.15) drops near-copies of better-ranked hits and shrinks the page. n_total_candidates counts well-matched candidates before limit/offset, coverage_rate is the share returned, and candidate_pool_saturated=true means the true total may be higher (absent on the embedder-down lexical fallback). `results` holds current claims only, on every leg (the lexical fallback included); retired claims carry no embedding, and include_superseded=true adds `historical`, up to 10 retired claims you may read, found by lineage or lexical match. See docs/architecture/mcp-tool-overlaps.md. Opt-in recency_weight, retention_diagnostics and space. Details: docs/architecture/mcp-tool-reference.md#recall"
     )]
     async fn recall(
         &self,
@@ -2682,7 +2772,7 @@ impl EpiGraphMcpFull {
     // ── Batch / Stats (2 tools) ──
 
     #[tool(
-        description = "Submit multiple claims in a single batch (max 100). Each entry takes the submit_claim fields: content, evidence_data and evidence_type are required; methodology (default inductive_generalization), confidence (default 0.5), source_url, reasoning, labels and novelty_threshold are optional. Entries are submitted one at a time, exactly as submit_claim, each on its own transaction; a refused entry writes nothing and the other entries still land. The response has submitted and errors (counts), error_details ({index, error, kind, code} per refused entry) and results, one per entry in input order: {index, status: 'ok', ...} carrying that entry's full submit_claim response (with its deduplicated block when it repeats an earlier entry or an existing claim; a repeat writes a CORROBORATED edge, not AUTHORED), or {index, status: 'error', error, kind, code}. kind is one of forbidden, not_found, conflict, invalid, unavailable, internal; code is the refusal code or null. If the calling agent's personal-group membership was revoked (or, over HTTP, it has no live writable membership), every entry is refused; restoring it is an operator action. Details: docs/architecture/mcp-tool-reference.md#batch_submit_claims"
+        description = "Submit multiple claims in a single batch (max 100). Each entry takes the submit_claim fields: content, evidence_data and evidence_type are required; methodology (default inductive_generalization), confidence (default 0.5), source_url, reasoning, labels and novelty_threshold are optional. Entries are submitted one at a time, exactly as submit_claim, each on its own transaction; a refused entry writes nothing and the other entries still land. The response has submitted and errors (counts), error_details ({index, error, kind, code} per refused entry) and results, one per entry in input order: {index, status: 'ok', ...} carrying that entry's full submit_claim response (with its deduplicated block when it repeats an earlier entry or an existing claim; a repeat writes a CORROBORATED edge, not AUTHORED), or {index, status: 'error', error, kind, code}. kind is one of forbidden, not_found, conflict, invalid, unavailable, internal; code is the refusal code or null. When every entry is refused the result is also marked isError, with the same body; replaying a batch that landed does this, each entry carrying refusal: 'duplicate_evidence' and the existing claim_id. If the calling agent's personal-group membership was revoked (or, over HTTP, it has no live writable membership), every entry is refused; restoring it is an operator action. Details: docs/architecture/mcp-tool-reference.md#batch_submit_claims"
     )]
     async fn batch_submit_claims(
         &self,

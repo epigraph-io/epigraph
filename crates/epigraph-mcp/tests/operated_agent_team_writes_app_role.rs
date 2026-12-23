@@ -251,8 +251,8 @@ fn assert_refused_not_human(out: &Result<rmcp::model::CallToolResult, rmcp::Erro
         .as_ref()
         .expect_err("an operated agent's share or publicize is refused");
     assert!(
-        e.message.contains("refused") && e.message.contains("you are an operated agent"),
-        "{act} by an operated agent is migration 242's refused_not_human: {e:?}"
+        e.message.contains("refused") && e.message.contains("only a registered person"),
+        "{act} by an operated agent is refused_not_human: {e:?}"
     );
 }
 
@@ -839,12 +839,26 @@ async fn refused_once_the_link_is_retired(pool: PgPool) {
     assert_eq!(state_of(&pool, w.claim).await, before, "nothing written");
 }
 
-/// Share and publicize stay the human's own acts (migration 242): the
-/// operated agent is refused both on a claim it can now write.
+/// Share and publicize stay the human's own acts (migration 455): the
+/// operated agent is refused both on a claim it can now write, by the database
+/// itself, on a token that claims to be a person's.
 #[sqlx::test(migrations = "../../migrations")]
 async fn share_and_publicize_stay_refused_to_the_operated_agent(pool: PgPool) {
     let w = world(&pool).await;
     let v = viewer(&pool, w.agent).await;
+    let as_a_person = epigraph_auth::AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(w.agent),
+        owner_id: None,
+        client_type: epigraph_auth::ClientType::Human,
+        scopes: vec!["claims:read".to_string(), "claims:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    };
 
     let out = publicize_claims(
         &w.server,
@@ -852,9 +866,10 @@ async fn share_and_publicize_stay_refused_to_the_operated_agent(pool: PgPool) {
         PublicizeClaimsParams {
             claim_ids: vec![w.claim.to_string()],
             reason: "bc68d4f8 publicize probe".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
-        None,
+        Some(&as_a_person),
     )
     .await;
     assert_refused_not_human(&out, "publicize");
@@ -873,9 +888,10 @@ async fn share_and_publicize_stay_refused_to_the_operated_agent(pool: PgPool) {
             claim_ids: vec![mine.to_string()],
             group_id: w.team.to_string(),
             reason: "bc68d4f8 share probe".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
-        None,
+        Some(&as_a_person),
     )
     .await;
     assert_refused_not_human(&out, "share");

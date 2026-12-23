@@ -72,11 +72,9 @@ use std::path::{Path, PathBuf};
 /// Baseline at introduction: 85 calls in 35 files.
 const INLINE_CHECK_SCOPES: &[(&str, usize)] = &[
     ("admin.rs", 2),
-    ("agent_keys.rs", 3),
     ("agent_prompt_history.rs", 2),
     ("agents.rs", 4),
     ("audit.rs", 1),
-    ("bba_retract.rs", 2),
     ("challenge.rs", 2),
     ("claim_visibility.rs", 1),
     ("claims.rs", 4),
@@ -84,7 +82,6 @@ const INLINE_CHECK_SCOPES: &[(&str, usize)] = &[
     ("computation.rs", 1),
     ("conflicts.rs", 1),
     ("conventions.rs", 2),
-    ("countersign.rs", 1),
     ("cross_source.rs", 3),
     ("crud.rs", 12),
     ("edges.rs", 5),
@@ -100,7 +97,6 @@ const INLINE_CHECK_SCOPES: &[(&str, usize)] = &[
     ("recall_events.rs", 1),
     ("revoke_signature.rs", 1),
     ("team_groups.rs", 1),
-    ("versioning.rs", 3),
     ("webhooks.rs", 1),
     ("workflows.rs", 10),
 ];
@@ -125,11 +121,7 @@ const INLINE_HAS_SCOPE: &[(&str, usize)] = &[
 /// a call nor the tail of an un-aliased `use` path, per `(file, name)`. These
 /// are not scope checks; the register exists so that a NEW non-call mention (an
 /// alias or a function value, which the call counters cannot see) fails.
-const NON_CALL_SCOPE_MENTIONS: &[(&str, &str, usize)] = &[
-    // `let has_scope: (bool,) = ..` and `has_scope.0`: a query result, not
-    // `AuthContext::has_scope`.
-    ("hypothesis.rs", "has_scope", 2),
-];
+const NON_CALL_SCOPE_MENTIONS: &[(&str, &str, usize)] = &[];
 
 fn scopes_rs_raw() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/middleware/scopes.rs");

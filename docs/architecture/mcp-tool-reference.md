@@ -297,7 +297,15 @@ names, as its primary authors, the authors its creating ingest RECORDED when
 it created the claim, and a replacement does not rewrite that record. The
 replacing author's authored edge names the author it replaced
 (`properties.replaces_author`, a reserved key only the operator replacement
-writes). `authored_by` lists the replacing author in the replaced one's
+writes). When that author already had an authored edge from the same ingester,
+that signed edge is left as it is and the key goes on a separate signed
+`author_replacement` edge from the replacing author to the paper, which counts
+as long as that ingester's authored edge of the author is in force. (Beside an
+authored edge no ingest marked, written before ingests marked their edges, the
+replacement writes the ingester's own authored edge with the key instead,
+unless that ingester's edge of the author was declined or retracted, or any
+ingester's was retracted: a replacement never brings an authorship back.)
+`authored_by` lists the replacing author in the replaced one's
 place when both of these hold:
 
 - the creating ingest's own authored edge of the replaced (recorded) author
@@ -746,21 +754,36 @@ not-found error as an unknown id, and nothing is written.
 
 ## narrow_claims
 
-Narrows the caller's own claims through the definer
-`epigraph_narrow_claims(claim_ids, to, reason)` (migration 396).
+Narrows the caller's own claims, or takes back the caller's own share or
+publicize, through the definer `epigraph_narrow_claims(claim_ids, to, reason)`
+(migrations 396 and 455).
 
 **Whose claims.** Claims the caller wrote, or that an agent the caller operates
-wrote. Only a person may narrow: an operated agent or a service is refused.
+wrote; and claims anyone wrote that the caller's own share or publicize moved,
+inside the undo window and until a later share, publicize or undo replaces that
+act. Only a person may narrow: an operated agent or a service is refused.
+
+**Taking back a share or a publicize** asks for the same caller as the act
+itself: a registered person, signed in as themselves. An agent client's token
+that names the person, a delegated run token, a stdio session, and a person who
+is not registered or whose sign-in is suspended are refused, and nothing
+changes; sign in as yourself, or ask an operator to narrow the claim. Leaving
+public is always such an undo. Leaving a team is one when a share, by anyone
+and at any time, put the claim in that team. A claim written into the team and
+never shared is not: its author takes it private as below.
 
 **The two moves.**
 
 - `to: "group"` takes PUBLIC claims back to their owning group. The caller
   must be a live member of that group.
-- `to: "private"` takes TEAM claims back to the caller's home group.
+- `to: "private"` takes TEAM claims back to the caller's home group. A claim
+  already in the caller's own personal group is refused: it is private.
 
 **When it is admitted.**
 
-- When no current reader loses the claim (`admitted_by: no_reader_loses`), or
+- When no current reader loses the claim and it is the caller's own
+  (`admitted_by: no_reader_loses`, or `undo_no_reader_loses` when it had been
+  shared), or
 - inside the undo window (48 hours by default) of the caller's OWN
   `publicize_claims` or `share_claims_with_team` of those same claims
   (`admitted_by: undo_window`), and only while nobody outside the narrower
@@ -777,7 +800,10 @@ claims; edges are narrowed, never widened. Audited as one `claim.narrowed`
 security event carrying the caller's reason.
 
 **Response.** `{results: [{claim_id, outcome: narrowed, readers_losing,
-admitted_by: no_reader_loses | undo_window}]}`.
+admitted_by: no_reader_loses | undo_window |
+undo_no_reader_loses}], revisions_left_behind}`: the last
+names saved revisions of these claims the wider audience still reads. To take a
+share back whole, pass every id in its `undo.claim_ids`.
 
 ## find_agent
 
@@ -1187,6 +1213,14 @@ moved by a non-owner.
 
 ## mark_duplicate
 
+**An already-retired duplicate is refused** (backlog 5f0c974a). The act marks
+a CURRENT claim only. A claim that another act already retired (a supersede, a
+retraction, a deprecation, a withdrawal) is refused with nothing written, also
+when its own `supersedes` is empty: the claim keeps the retirement record it
+has, and an un-mark cannot make a retracted claim current again. This refusal,
+"already superseded" and "canonical ... is not current" are caller errors:
+`INVALID_REQUEST` with `data.kind = "conflict"` and `data.retryable = false`.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
@@ -1249,6 +1283,10 @@ call is refused with nothing written).
 Use REST endpoint POST /api/v1/claims/:id/dedup for audit-trail provenance.
 
 ## recall_with_context
+
+**`space`.** The embedding space searched; see `embedding-spaces.md`, "What the
+readers accept today", which also covers `recall`, `list_themes`, `get_theme`
+and `find_workflow`. Omitting it changes nothing.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
@@ -2001,6 +2039,9 @@ evidence row, its BBA and a CORROBORATED edge), or inserts the caller's own
 claim when it may not attach; the outcomes and the MCP-only transport rule
 are on the module doc of `crates/epigraph-mcp/src/tools/novelty_gate.rs`.
 The pre-trim text below says such a hit writes nothing, which is stale.
+After an attach, `truth_value` and `content_hash` are null when the write
+succeeded but reading the existing claim back failed: the evidence is
+recorded, so do not retry.
 
 **Re-assertions are CORROBORATED (ownership spec P4).** Only the creating
 submission writes `AUTHORED`. A content-hash resubmit of the caller's own
@@ -2057,6 +2098,8 @@ evidence row, its BBA and a CORROBORATED edge), or inserts the caller's own
 claim when it may not attach; the outcomes and the MCP-only transport rule
 are on the module doc of `crates/epigraph-mcp/src/tools/novelty_gate.rs`.
 The pre-trim text below says such a hit writes nothing, which is stale.
+After an attach, `truth_value` is null when the write succeeded but reading
+the existing claim back failed: the evidence is recorded, so do not retry.
 
 **Re-assertions are CORROBORATED (ownership spec P4).** Only the creating
 submission writes `AUTHORED`. A content-hash resubmit of the caller's own
@@ -2115,6 +2158,14 @@ invalid params before anything is read.
 | `relationships` | refused (invalid params): the bundle walks a fixed set | optional filter over the set above; the direction per relationship is fixed |
 | `max_nodes`, `max_content_chars`, `max_output_chars` | applied | ignored; the chain walk has its own 500-node cap and returns full claim content |
 
+**Record ids in the bundle.** The bundle is JSON-LD with an inline `@context`,
+so nothing has to be fetched to read it. `claim:<uuid>`, `evidence:<uuid>` and
+`trace:<uuid>` expand to `<EPIGRAPH_PUBLIC_BASE_URL>/r/<kind>/<uuid>`; on a
+server with no public base URL they expand to `urn:uuid:<uuid>`. The HTTP API
+answers `GET /r/<kind>/<uuid>` (authenticated) with a redirect to the record's
+read route for `claim`, `agent` and `evidence`. An `edge` or `trace` address
+is an identifier only: no route reads one by id, so it is 404.
+
 The chain shape is the derivation walk the `get_provenance_chain` tool served,
 with the same output. Cycles are reported in `cycles`, not raised as errors,
 and superseded ancestors are included with `is_current: false`.
@@ -2166,8 +2217,8 @@ refusal, `error_data`.
   savepoint, since any failure drops the whole transaction.
 
 **dry_run.** Runs the whole batch on the transaction, reports it, and rolls
-it back with `committed: false`. Edges, mass functions, belief caches and
-`edge.added` events are not written. Like every call, the dispatch's
+it back with `committed: false`. Edges, mass functions, belief caches,
+`edge.added` events and `provenance_log` rows are not written. Like every call, the dispatch's
 `tool.invoked` audit event is still recorded.
 
 **One recompute per target.**
@@ -2247,6 +2298,14 @@ truth_value and its cached belief, plausibility and pignistic_prob;
 belief_cascade.targets names only those the cascade found a BBA or cache to
 repair. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim.
 
+**A borrow this server's agent cannot use.** A `claims:admin` caller that does
+not write the claim's group acts as this server's agent. When the database
+refuses that agent's write to the group too, the call answers
+`INVALID_REQUEST` with `data.error="borrow_server_cannot_write_group"`,
+`claim_id`, `owner_group_id` and `retryable: false`, and nothing is written.
+Supersede the claim as an agent that writes the group, or through the
+operator's audited `custodial-supersede` on the maintenance connection.
+
 `dependents` is computed on every path, whether the cascade was applied or
 deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`
 (a compound's cached belief folds its own BBAs), `truth_value` and the cached
@@ -2278,7 +2337,13 @@ rather than as a new insert; its inputs_applied / inputs_discarded name only
 fields the entry supplied, so an omitted (defaulted) methodology or
 confidence appears in neither. A refused entry (an unknown methodology or
 evidence_type, a bad label, a refused write) writes nothing, and the other
-entries still land. If an operator has revoked the personal-group membership
+entries still land. When every entry is refused, the result is also marked
+isError (a tool result, not a JSON-RPC error) and carries the same body; with
+at least one entry written it is not. An exact replay of a batch that already
+landed (a client that timed out and sent it again) is such a case: every
+entry's evidence_data is already on its claim, so nothing is written, and each
+error entry also carries refusal: 'duplicate_evidence' and the claim_id of the
+claim that holds it. Read those as "already recorded", not as a failure. If an operator has revoked the personal-group membership
 of the calling agent (your own OAuth agent over HTTP, where a caller with no
 authenticated principal cannot write; this server's own agent on stdio), or
 (HTTP) the caller's agent has no live writable membership at all, every

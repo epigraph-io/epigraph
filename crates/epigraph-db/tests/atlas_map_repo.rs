@@ -69,7 +69,7 @@ async fn seed_theme(pool: &PgPool) -> Uuid {
 /// pool. Asserts `left_n <= n` on every row: a departure is also a change.
 async fn epochs(pool: &PgPool) -> BTreeMap<Uuid, (i64, i64)> {
     let rows: BTreeMap<Uuid, (i64, i64)> = sqlx::query_as::<_, (Uuid, i64, i64)>(
-        "SELECT owner_group_id, n, left_n FROM atlas_map_epochs",
+        "SELECT owner_group_id, n, left_n FROM readable_set_epochs",
     )
     .fetch_all(pool)
     .await
@@ -201,7 +201,7 @@ async fn team_level(
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_non_member_reads_no_row_of_a_team_map(pool: PgPool) {
     let a = team(&pool, "team-a").await;
-    let (m, m_home) = fixture::seed_agent_with_group(&pool, "map-member").await;
+    let (m, m_home) = fixture::seed_human_operator(&pool, "map-member").await;
     let (s, _) = fixture::seed_agent_with_group(&pool, "map-stranger").await;
     add_member(&pool, a, m, "writer").await;
     // A bump creates A's epoch row, so the epochs table has an A row to hide.
@@ -224,7 +224,7 @@ async fn a_non_member_reads_no_row_of_a_team_map(pool: PgPool) {
 
     for (v, member) in [(&mv, true), (&sv, false)] {
         let mut read = scoped.read_as(v).await.expect("stamped read");
-        for table in ["atlas_map_runs", "atlas_map_levels", "atlas_map_epochs"] {
+        for table in ["atlas_map_runs", "atlas_map_levels", "readable_set_epochs"] {
             let n: i64 = sqlx::query_scalar(&format!(
                 "SELECT count(*) FROM {table} WHERE owner_group_id = $1"
             ))
@@ -326,7 +326,7 @@ async fn the_public_map_is_read_by_an_unstamped_session(pool: PgPool) {
 async fn moving_a_claim_into_a_team_bumps_that_team_only(pool: PgPool) {
     let a = team(&pool, "team-a").await;
     let b = team(&pool, "team-b").await;
-    let (m, home) = fixture::seed_agent_with_group(&pool, "map-sharer").await;
+    let (m, home) = fixture::seed_human_operator(&pool, "map-sharer").await;
     add_member(&pool, a, m, "writer").await;
     add_member(&pool, b, m, "writer").await;
     // Give B and the public map epoch rows, so "nobody else" is measurable.
@@ -342,7 +342,7 @@ async fn moving_a_claim_into_a_team_bumps_that_team_only(pool: PgPool) {
     let scoped = app_scoped(&pool).await;
     let v = Viewer::resolve(&pool, m).await.expect("viewer");
     let mut tx = scoped.begin_as(&v).await.expect("stamped tx");
-    ClaimRepository::share_with_team_conn(&mut tx, &[c], a, "share the draft")
+    ClaimRepository::share_with_team_conn(&mut tx, &[c], a, "share the draft", true)
         .await
         .expect("shared into A");
     tx.commit().await.expect("commit");
@@ -360,7 +360,7 @@ async fn moving_a_claim_into_a_team_bumps_that_team_only(pool: PgPool) {
 async fn moving_a_claim_out_of_a_team_bumps_that_team_only(pool: PgPool) {
     let a = team(&pool, "team-a").await;
     let b = team(&pool, "team-b").await;
-    let (m, home) = fixture::seed_agent_with_group(&pool, "map-mover").await;
+    let (m, home) = fixture::seed_human_operator(&pool, "map-mover").await;
     let c = fixture::seed_group_claim(&pool, m, a, "a's claim").await;
     let other = fixture::seed_group_claim(&pool, m, home, "other").await;
     retenant(&pool, &[other], "group", b).await;
@@ -387,7 +387,7 @@ async fn moving_a_claim_between_teams_bumps_both_and_no_other(pool: PgPool) {
     let a = team(&pool, "team-a").await;
     let b = team(&pool, "team-b").await;
     let cc = team(&pool, "team-c").await;
-    let (m, _) = fixture::seed_agent_with_group(&pool, "map-mover").await;
+    let (m, _) = fixture::seed_human_operator(&pool, "map-mover").await;
     let c = fixture::seed_group_claim(&pool, m, a, "a's claim").await;
     let p = fixture::seed_group_claim(&pool, m, cc, "c's claim").await;
     retenant(&pool, &[p], "public", cc).await;
@@ -420,7 +420,7 @@ async fn moving_a_claim_between_teams_bumps_both_and_no_other(pool: PgPool) {
 async fn publicize_bumps_the_source_team_and_the_public_map(pool: PgPool) {
     let a = team(&pool, "team-a").await;
     let b = team(&pool, "team-b").await;
-    let (admin, _) = fixture::seed_agent_with_group(&pool, "map-admin").await;
+    let (admin, _) = fixture::seed_human_operator(&pool, "map-admin").await;
     add_member(&pool, b, admin, "admin").await;
     let c = fixture::seed_group_claim(&pool, admin, b, "b's finding").await;
     let other = fixture::seed_group_claim(&pool, admin, b, "elsewhere").await;
@@ -451,7 +451,7 @@ async fn publicize_bumps_the_source_team_and_the_public_map(pool: PgPool) {
 async fn a_thousand_row_move_bumps_each_epoch_once(pool: PgPool) {
     let a = team(&pool, "team-a").await;
     let b = team(&pool, "team-b").await;
-    let (m, _) = fixture::seed_agent_with_group(&pool, "map-bulk").await;
+    let (m, _) = fixture::seed_human_operator(&pool, "map-bulk").await;
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
                              visibility, owner_group_id) \
@@ -482,7 +482,7 @@ async fn a_thousand_row_move_bumps_each_epoch_once(pool: PgPool) {
 async fn a_tenancy_free_update_and_a_public_reowning_bump_nothing(pool: PgPool) {
     let a = team(&pool, "team-a").await;
     let b = team(&pool, "team-b").await;
-    let (m, _) = fixture::seed_agent_with_group(&pool, "map-quiet").await;
+    let (m, _) = fixture::seed_human_operator(&pool, "map-quiet").await;
     let c = fixture::seed_group_claim(&pool, m, a, "a's claim").await;
     let p = fixture::seed_group_claim(&pool, m, a, "to publish").await;
     retenant(&pool, &[p], "public", a).await;
@@ -510,7 +510,7 @@ async fn a_tenancy_free_update_and_a_public_reowning_bump_nothing(pool: PgPool) 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_level_is_served_only_from_a_finished_run_and_goes_stale_on_a_move(pool: PgPool) {
     let a = team(&pool, "team-a").await;
-    let (m, home) = fixture::seed_agent_with_group(&pool, "map-reader").await;
+    let (m, home) = fixture::seed_human_operator(&pool, "map-reader").await;
     add_member(&pool, a, m, "reader").await;
     let theme = seed_theme(&pool).await;
     let g = Uuid::new_v4();
@@ -650,7 +650,7 @@ async fn a_level_is_served_only_from_a_finished_run_and_goes_stale_on_a_move(poo
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_direct_edge_narrowing_is_a_public_departure(pool: PgPool) {
     let a = team(&pool, "team-a").await;
-    let (m, _) = fixture::seed_agent_with_group(&pool, "map-edger").await;
+    let (m, _) = fixture::seed_human_operator(&pool, "map-edger").await;
     let s = fixture::seed_public_claim(&pool, m, "public source").await;
     let t = fixture::seed_public_claim(&pool, m, "public target").await;
     let e = fixture::seed_edge(&pool, s, t).await;
@@ -680,7 +680,7 @@ async fn a_direct_edge_narrowing_is_a_public_departure(pool: PgPool) {
 /// every map's public half, and a personal group has no map.
 #[sqlx::test(migrations = "../../migrations")]
 async fn hiding_evidence_is_a_public_departure(pool: PgPool) {
-    let (m, home) = fixture::seed_agent_with_group(&pool, "map-hider").await;
+    let (m, home) = fixture::seed_human_operator(&pool, "map-hider").await;
     let c = fixture::seed_public_claim(&pool, m, "a public claim").await;
     let ev = fixture::seed_evidence(&pool, c, "document").await;
     let before = epochs(&pool).await;
@@ -716,7 +716,7 @@ async fn hiding_evidence_is_a_public_departure(pool: PgPool) {
 async fn an_edge_gaining_a_co_owner_is_a_departure_from_its_owner(pool: PgPool) {
     let a = team(&pool, "team-a").await;
     let cc = team(&pool, "team-c").await;
-    let (m, _) = fixture::seed_agent_with_group(&pool, "map-coowner").await;
+    let (m, _) = fixture::seed_human_operator(&pool, "map-coowner").await;
     let s = fixture::seed_group_claim(&pool, m, a, "a's source").await;
     let t = fixture::seed_public_claim(&pool, m, "public target").await;
     let e = fixture::seed_edge(&pool, s, t).await;
@@ -750,7 +750,7 @@ async fn an_edge_gaining_a_co_owner_is_a_departure_from_its_owner(pool: PgPool) 
 async fn a_cascaded_move_bumps_each_map_once(pool: PgPool) {
     let a = team(&pool, "team-a").await;
     let b = team(&pool, "team-b").await;
-    let (m, _) = fixture::seed_agent_with_group(&pool, "map-cascade").await;
+    let (m, _) = fixture::seed_human_operator(&pool, "map-cascade").await;
     let c = fixture::seed_group_claim(&pool, m, a, "a's claim").await;
     let ev = fixture::seed_evidence(&pool, c, "document").await;
     let t = fixture::seed_public_claim(&pool, m, "public target").await;
@@ -788,7 +788,7 @@ async fn a_cascaded_move_bumps_each_map_once(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn one_transaction_bumps_each_counter_at_most_once(pool: PgPool) {
     let a = team(&pool, "team-a").await;
-    let (m, home) = fixture::seed_agent_with_group(&pool, "map-tx").await;
+    let (m, home) = fixture::seed_human_operator(&pool, "map-tx").await;
     let c1 = fixture::seed_group_claim(&pool, m, home, "draft 1").await;
     let c2 = fixture::seed_group_claim(&pool, m, a, "a's claim 2").await;
     let c3 = fixture::seed_group_claim(&pool, m, a, "a's claim 3").await;

@@ -284,9 +284,7 @@ pub async fn docket_record_ruling(
     // principal is a registered human operator.
     let in_person = crate::caller_authority::CallerAuthority::of(auth)
         .auth()
-        .is_some_and(|token| {
-            token.client_type == epigraph_auth::ClientType::Human && token.delegated_by.is_none()
-        });
+        .is_some_and(epigraph_auth::AuthContext::is_persons_own_token);
     if !in_person {
         return Err(from_docket(record::not_the_operator(TOOL)));
     }

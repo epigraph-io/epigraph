@@ -690,6 +690,7 @@ async fn explicit_3072_is_refused_even_with_a_populated_column(pool: PgPool) {
     };
 
     let params = RecallWithContextParams {
+        space: None,
         query: "anything".to_string(),
         limit: Some(10),
         min_truth: None,
@@ -1164,6 +1165,7 @@ fn diverse_params_with_pool(
 ) -> epigraph_mcp::tools::recall::RecallWithContextParams {
     use epigraph_mcp::tools::recall::RecallWithContextParams;
     RecallWithContextParams {
+        space: None,
         query: "ignored — pgvec is passed directly".to_string(),
         limit: Some(limit),
         min_truth: Some(0.0),

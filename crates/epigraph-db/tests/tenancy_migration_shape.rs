@@ -913,8 +913,27 @@ async fn no_public_hnsw_index_exists(pool: PgPool) {
 /// that after the undos of the later re-statements, newest first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn migration_062_is_idempotent(pool: PgPool) {
+    // 456 re-states 455's share, so its undo runs first of all.
+    let undo_456 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/456-undo.sql"),
+    )
+    .expect("456-undo.sql");
+    sqlx::raw_sql(&undo_456)
+        .execute(&pool)
+        .await
+        .expect("the 456 undo applies at head");
+    // 455 re-states 430's share, 413's publicize and 396's narrow, so its undo
+    // runs before theirs (its runbook's ORDER note).
+    let undo_455 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/455-undo.sql"),
+    )
+    .expect("455-undo.sql");
+    sqlx::raw_sql(&undo_455)
+        .execute(&pool)
+        .await
+        .expect("the 455 undo applies next");
     // 430 re-states 406's share (and 253's legacy re-own), and 406's undo
-    // refuses a share body that is not 406's, so 430's undo runs first (its
+    // refuses a share body that is not 406's, so 430's undo runs next (its
     // runbook's ORDER note).
     let undo_430 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/430-undo.sql"),
@@ -923,7 +942,7 @@ async fn migration_062_is_idempotent(pool: PgPool) {
     sqlx::raw_sql(&undo_430)
         .execute(&pool)
         .await
-        .expect("the 430 undo applies at head");
+        .expect("the 430 undo applies next");
     // 426 re-states 405's `epigraph_node_tenancy` (the experiment arms),
     // whose body 405's undo checks, so its undo runs before 405's.
     let undo_426 = std::fs::read_to_string(
@@ -934,6 +953,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 426 undo applies at head");
+    // 457's INSERT trigger on `provenance_log` reads a column 421's undo drops,
+    // so 457's undo runs before it.
+    let undo_457 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/457-undo.sql"),
+    )
+    .expect("457-undo.sql");
+    sqlx::raw_sql(&undo_457)
+        .execute(&pool)
+        .await
+        .expect("the 457 undo applies at head");
     // 421's follow arm on `agents` names 405's `scope_group_id`, which 405's
     // undo drops, so 421's undo runs first.
     let undo_421 = std::fs::read_to_string(
@@ -944,6 +973,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 421 undo applies at head");
+    // 449's `evidence_embeddings` references 420's `embedding_spaces`, which
+    // 420's undo drops, so 449's undo runs first.
+    let undo_449 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/449-undo.sql"),
+    )
+    .expect("449-undo.sql");
+    sqlx::raw_sql(&undo_449)
+        .execute(&pool)
+        .await
+        .expect("the 449 undo applies at head");
     // 420 re-states 405's propagation (the vector store in its derived
     // list), whose body 405's undo checks, so its undo runs first.
     let undo_420 = std::fs::read_to_string(
@@ -1322,7 +1361,10 @@ async fn every_tier_a_table_has_both_columns(pool: PgPool) {
         .chain(std::iter::once("workflows"))
         // Plus migration 210's Atlas team-map tables (backlog 77f4bf09): new
         // tables declared at creation, so there is nothing to backfill.
-        .chain(["atlas_map_epochs", "atlas_map_runs", "atlas_map_levels"])
+        .chain(["atlas_map_runs", "atlas_map_levels"])
+        // Plus migration 452's `readable_set_epochs` (backlog f5b980b5), 210's
+        // `atlas_map_epochs` until then: the same, its rows carried over whole.
+        .chain(std::iter::once("readable_set_epochs"))
         // Plus migration 240's `behavioral_executions` (backlog 88cf603b): its
         // runs are derived from their workflow by that migration itself, which
         // refuses when it cannot, so it has no ledger row either.
@@ -1343,6 +1385,10 @@ async fn every_tier_a_table_has_both_columns(pool: PgPool) {
         // 75d6dd3c): each row takes its parent's pair from that migration
         // itself, which refuses when it cannot, so neither has a ledger row.
         .chain(["experiments", "experiment_results"])
+        // Plus migration 449's `evidence_embeddings` (backlog 770e32e0): the
+        // table is created empty and each row takes its evidence row's pair at
+        // INSERT, so there is nothing to back-fill and no ledger row.
+        .chain(std::iter::once("evidence_embeddings"))
         .collect();
     assert_eq!(
         observed, expected,

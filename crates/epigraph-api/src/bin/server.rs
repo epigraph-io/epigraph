@@ -683,14 +683,28 @@ async fn main() {
         // logged once; set but unusable = refuse to start. And while it
         // serves: a key the verifier stops admitting (revoked, rotated out,
         // window closed) stops the process, as it would refuse the boot.
-        // A borrowed key (another agent's) is refused unless the operator
-        // overrides it (backlog d03c7e78). The binary reads the variables;
-        // the library takes their values.
+        // A borrowed key (another agent's, or not the named signer's) is
+        // refused unless the operator overrides it (backlog d03c7e78). The
+        // binary reads the variables; the library takes their values.
+        let expected_signer = match epigraph_api::edge_signer::parse_expected_signer(
+            // Lossy, so a value that is not UTF-8 fails the parse instead of
+            // reading as unset.
+            std::env::var_os(epigraph_api::edge_signer::ENV_SIGNER_AGENT_ID)
+                .map(|v| v.to_string_lossy().into_owned())
+                .as_deref(),
+        ) {
+            Ok(expected) => expected,
+            Err(refusal) => {
+                eprintln!("ERROR: refusing to start: {refusal}");
+                std::process::exit(1);
+            }
+        };
         let edge_signer = epigraph_api::edge_signer::boot(
             scoped.inner(),
             std::env::var(epigraph_api::edge_signer::ENV_KEY_FILE)
                 .ok()
                 .as_deref(),
+            expected_signer,
             epigraph_api::edge_signer::BorrowedSigner::from_env_value(
                 std::env::var(epigraph_api::edge_signer::ENV_ALLOW_BORROWED_SIGNER)
                     .ok()

@@ -129,7 +129,19 @@ pub fn embedding_service_from_env() -> (
             let config = epigraph_embeddings::EmbeddingConfig::openai(dimension);
             match epigraph_embeddings::OpenAiProvider::new(config, api_key) {
                 Ok(provider) => {
-                    tracing::info!(dim = dimension, "Embedding service: OpenAI (text-only)");
+                    // The space is the registered one only at its own dimension.
+                    let space =
+                        if dimension == epigraph_embeddings::config::DEFAULT_OPENAI_DIMENSION {
+                            epigraph_embeddings::config::OPENAI_SMALL_SPACE
+                        } else {
+                            "unregistered"
+                        };
+                    tracing::info!(
+                        provider = "openai",
+                        space,
+                        dim = dimension,
+                        "Embedding service: OpenAI (text-only)"
+                    );
                     return (std::sync::Arc::new(provider), EmbeddingProviderKind::OpenAi);
                 }
                 Err(e) => {

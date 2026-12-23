@@ -72,6 +72,7 @@ async fn seed_claim(pool: &PgPool, agent: Uuid, content: &str) -> Uuid {
 
 fn params(query: &str) -> RecallParams {
     RecallParams {
+        space: None,
         query: query.to_string(),
         min_truth: Some(0.0),
         limit: Some(10),

@@ -33,14 +33,22 @@
 //!    *which* claims a private cluster or neighborhood contains even where the
 //!    claim rows themselves were withheld.
 //!
-//! 3. **Cluster/run/neighborhood metadata — NOT filtered, and correctly so.**
-//!    `graph_cluster_runs`, `graph_clusters`, `graph_neighborhoods`,
-//!    `cluster_edges` and `neighborhood_edges` are absent from the `tier_a`
-//!    array — they have no `owner_group_id` column to filter on — and they hold
-//!    precomputed layout aggregates, not claim content. They stay in the
-//!    handlers. Note this is a different set of tables from group 2 despite the
-//!    similar names; `claim_clusters` (tenancy-bearing) is not `graph_clusters`
-//!    (not tenancy-bearing).
+//! 3. **Cluster/run/neighborhood metadata — no column to filter on, so its
+//!    aggregates are NOT served.** `graph_cluster_runs`, `graph_clusters`,
+//!    `graph_neighborhoods`, `cluster_edges` and `neighborhood_edges` are
+//!    absent from the `tier_a` array. They hold no claim content, but their
+//!    `size`, `mean_betp`, `dominant_frame_id`, `label` and `weight` are
+//!    computed over EVERY member and edge, so serving one tells a viewer how
+//!    many private members a group has and what they are believed to be. The
+//!    routes therefore recompute them per viewer from groups 1 and 2:
+//!    [`cluster_overview`], [`cluster_overview_edges`] and
+//!    [`cluster_visible_size`] for clusters (backlog 82d84fc9),
+//!    [`theme_neighborhoods`] and [`theme_neighborhood_edges`] for
+//!    neighbourhoods (backlog 01e0b839). Only a run's id, time and `degraded`
+//!    flag, and the ids of groups with a readable member, are served as stored.
+//!    Note this is a different set of tables from group 2 despite the similar
+//!    names; `claim_clusters` (tenancy-bearing) is not `graph_clusters` (not
+//!    tenancy-bearing).
 //!
 //! # The `edges` traversals — filtered
 //!
@@ -82,6 +90,11 @@
 //!   `visibility.rs` module doc warns about, where a filtered `LEFT JOIN` is
 //!   used to SUPPRESS a row that must stay suppressed.
 //!
+//! [`cluster_overview`]: GraphViewRepository::cluster_overview
+//! [`cluster_overview_edges`]: GraphViewRepository::cluster_overview_edges
+//! [`cluster_visible_size`]: GraphViewRepository::cluster_visible_size
+//! [`theme_neighborhoods`]: GraphViewRepository::theme_neighborhoods
+//! [`theme_neighborhood_edges`]: GraphViewRepository::theme_neighborhood_edges
 //! [`subgraph_edges`]: GraphViewRepository::subgraph_edges
 //! [`expand_cluster_nodes`]: GraphViewRepository::expand_cluster_nodes
 //! [`neighborhood_compound_nodes`]: GraphViewRepository::neighborhood_compound_nodes
@@ -112,6 +125,65 @@ pub struct GraphNodeRow {
     pub frame_id: Option<Uuid>,
     pub cluster_id: Option<Uuid>,
     pub conflict_k: Option<f64>,
+}
+
+/// One cluster of a Louvain run, aggregated over the members the viewer can
+/// read (backlog 82d84fc9). No field is the stored `graph_clusters` value.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct ClusterSummaryRow {
+    pub cluster_id: Uuid,
+    /// The dominant frame id as text, else `unframed` in a degraded run, else
+    /// `cluster-K`, K being the cluster's position in THIS viewer's list. The
+    /// spellings are the clustering job's; the stored label is computed over
+    /// every member, so it is never returned.
+    pub label: String,
+    /// Members the viewer can read; always >= 1.
+    pub size: i32,
+    /// Mean `pignistic_prob` of those members that have one.
+    pub mean_betp: Option<f64>,
+    /// The frame most of those members carry, each member counted under its
+    /// lowest readable frame id, as the clustering job does.
+    pub dominant_frame_id: Option<Uuid>,
+}
+
+/// The clusters [`GraphViewRepository::cluster_overview`] selected.
+#[derive(Debug, Clone)]
+pub struct ClusterOverviewPage {
+    pub clusters: Vec<ClusterSummaryRow>,
+    /// Every cluster of the run with a readable member, before `min_size` and
+    /// `limit`.
+    pub total: i64,
+}
+
+/// [`GraphViewRepository::cluster_overview`]'s SQL row: a cluster, or the
+/// all-NULL sentinel that carries `total` when no cluster was selected.
+#[derive(Debug, sqlx::FromRow)]
+struct ClusterOverviewSqlRow {
+    total: i64,
+    cluster_id: Option<Uuid>,
+    label: Option<String>,
+    size: Option<i32>,
+    mean_betp: Option<f64>,
+    dominant_frame_id: Option<Uuid>,
+}
+
+/// An inter-cluster edge: `a < b`, and `weight` counts the edges the viewer
+/// can read between members of `a` and `b` the viewer can read.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ClusterEdgeRow {
+    pub a: Uuid,
+    pub b: Uuid,
+    pub weight: i32,
+}
+
+/// An edge between two nodes of a cluster expansion.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ClusterNodeEdgeRow {
+    pub source_id: Uuid,
+    pub target_id: Uuid,
+    pub relationship: String,
+    /// Whether `relationship` is in the caller's allowlist.
+    pub is_allowed: bool,
 }
 
 /// A node of an atomic (claim-level) neighborhood expansion.
@@ -359,6 +431,267 @@ pub struct GqlWalk<'a> {
 pub struct GraphViewRepository;
 
 impl GraphViewRepository {
+    /// The clusters of run `run_id` that hold at least one member the viewer
+    /// can read, by `size DESC, cluster_id`, every aggregate recomputed over
+    /// those members (backlog 82d84fc9).
+    ///
+    /// `graph_clusters` is not read: its `size`, `mean_betp`,
+    /// `dominant_frame_id` and `label` are computed by the clustering job over
+    /// EVERY member. `min_size` and `limit` compare the recomputed size, so
+    /// neither which clusters come back nor their order depends on a member
+    /// the viewer cannot read, and a cluster with no readable member is absent
+    /// and not in `total`.
+    ///
+    /// The members are the run's own: a claim superseded since the run still
+    /// counts, as it is still a node of [`Self::expand_cluster_nodes`].
+    /// `degraded` is the run's flag; it only picks the frameless label.
+    ///
+    /// With a `limit`, counting the readable members chooses the page, and only
+    /// the page's members are then read for `mean_betp` and
+    /// `dominant_frame_id`; without one, a single pass aggregates everything.
+    /// Both give the same rows. The stored `graph_clusters.size` does not
+    /// preselect candidates: `total` needs the count over every readable
+    /// member anyway, and a stored size below the readable one would drop a
+    /// cluster that belongs on the page. The LEFT JOIN from a one-row relation
+    /// keeps `total` when `min_size` selects nothing.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn cluster_overview<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        run_id: Uuid,
+        degraded: bool,
+        min_size: Option<i32>,
+        limit: Option<i64>,
+    ) -> Result<ClusterOverviewPage, DbError> {
+        let sql = if limit.is_some() {
+            viewer.splice(
+                "WITH sizes AS MATERIALIZED (
+                    SELECT m.cluster_id, COUNT(*)::int4 AS size
+                    FROM claim_cluster_membership m
+                    JOIN claims c ON c.id = m.claim_id
+                    WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
+                    GROUP BY m.cluster_id
+                ),
+                page AS MATERIALIZED (
+                    SELECT cluster_id, size,
+                           row_number() OVER (ORDER BY size DESC, cluster_id) AS pos
+                    FROM (
+                        SELECT cluster_id, size FROM sizes
+                        WHERE $3::int4 IS NULL OR size >= $3::int4
+                        ORDER BY size DESC, cluster_id
+                        LIMIT $4::int8
+                    ) top
+                ),
+                by_frame AS (
+                    SELECT p.cluster_id, p.size, p.pos, f.frame_id,
+                           COUNT(*) AS members,
+                           SUM(c.pignistic_prob) AS betp_sum,
+                           COUNT(c.pignistic_prob) AS betp_count
+                    FROM page p
+                    JOIN claim_cluster_membership m ON m.cluster_id = p.cluster_id
+                    JOIN claims c ON c.id = m.claim_id
+                    LEFT JOIN LATERAL (
+                        SELECT cf.frame_id
+                        FROM claim_frames cf
+                        WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                        ORDER BY cf.frame_id
+                        LIMIT 1
+                    ) f ON true
+                    WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
+                    GROUP BY p.cluster_id, p.size, p.pos, f.frame_id
+                ),
+                agg AS (
+                    SELECT cluster_id, size, pos,
+                           (SUM(betp_sum) / NULLIF(SUM(betp_count), 0)::float8)::float8 AS mean_betp,
+                           (array_agg(frame_id ORDER BY members DESC, frame_id)
+                                FILTER (WHERE frame_id IS NOT NULL))[1] AS dominant_frame_id
+                    FROM by_frame
+                    GROUP BY cluster_id, size, pos
+                )
+                SELECT (SELECT COUNT(*) FROM sizes)::int8 AS total,
+                       a.cluster_id,
+                       CASE WHEN a.cluster_id IS NULL THEN NULL
+                            WHEN a.dominant_frame_id IS NOT NULL THEN a.dominant_frame_id::text
+                            WHEN $2::bool THEN 'unframed'
+                            ELSE 'cluster-' || a.pos
+                       END AS label,
+                       a.size, a.mean_betp, a.dominant_frame_id
+                FROM (SELECT 1) AS one
+                LEFT JOIN agg a ON true
+                ORDER BY a.pos",
+                5,
+            )
+        } else {
+            // Every cluster is on the page, so choosing it first only adds a
+            // second read of the members. `LIMIT NULL` is `LIMIT ALL`.
+            viewer.splice(
+                "WITH by_frame AS (
+                    SELECT m.cluster_id, f.frame_id,
+                           COUNT(*) AS members,
+                           SUM(c.pignistic_prob) AS betp_sum,
+                           COUNT(c.pignistic_prob) AS betp_count
+                    FROM claim_cluster_membership m
+                    JOIN claims c ON c.id = m.claim_id
+                    LEFT JOIN (
+                        SELECT DISTINCT ON (cf.claim_id) cf.claim_id, cf.frame_id
+                        FROM claim_frames cf
+                        WHERE true /* {VISIBILITY:cf} */
+                        ORDER BY cf.claim_id, cf.frame_id
+                    ) f ON f.claim_id = c.id
+                    WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
+                    GROUP BY m.cluster_id, f.frame_id
+                ),
+                agg AS (
+                    SELECT cluster_id,
+                           SUM(members)::int4 AS size,
+                           (SUM(betp_sum) / NULLIF(SUM(betp_count), 0)::float8)::float8 AS mean_betp,
+                           (array_agg(frame_id ORDER BY members DESC, frame_id)
+                                FILTER (WHERE frame_id IS NOT NULL))[1] AS dominant_frame_id
+                    FROM by_frame
+                    GROUP BY cluster_id
+                ),
+                ranked AS (
+                    SELECT cluster_id, size, mean_betp, dominant_frame_id,
+                           row_number() OVER (ORDER BY size DESC, cluster_id) AS pos
+                    FROM agg
+                ),
+                page AS (
+                    SELECT * FROM ranked
+                    WHERE $3::int4 IS NULL OR size >= $3::int4
+                    ORDER BY pos
+                    LIMIT $4::int8
+                )
+                SELECT (SELECT COUNT(*) FROM ranked)::int8 AS total,
+                       p.cluster_id,
+                       CASE WHEN p.cluster_id IS NULL THEN NULL
+                            WHEN p.dominant_frame_id IS NOT NULL THEN p.dominant_frame_id::text
+                            WHEN $2::bool THEN 'unframed'
+                            ELSE 'cluster-' || p.pos
+                       END AS label,
+                       p.size, p.mean_betp, p.dominant_frame_id
+                FROM (SELECT 1) AS one
+                LEFT JOIN page p ON true
+                ORDER BY p.pos",
+                5,
+            )
+        };
+        let mut q = sqlx::query_as::<_, ClusterOverviewSqlRow>(&sql)
+            .bind(run_id)
+            .bind(degraded)
+            .bind(min_size)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let rows = q.fetch_all(executor).await?;
+        let total = rows.first().map_or(0, |r| r.total);
+        let clusters = rows
+            .into_iter()
+            .filter_map(|r| match (r.cluster_id, r.label, r.size) {
+                (Some(cluster_id), Some(label), Some(size)) => Some(ClusterSummaryRow {
+                    cluster_id,
+                    label,
+                    size,
+                    mean_betp: r.mean_betp,
+                    dominant_frame_id: r.dominant_frame_id,
+                }),
+                // The empty-page sentinel of the LEFT JOIN.
+                _ => None,
+            })
+            .collect();
+        Ok(ClusterOverviewPage { clusters, total })
+    }
+
+    /// Edges between the clusters of run `run_id`, heaviest first, counted
+    /// live over what the viewer can read: both endpoint claims and their
+    /// membership rows carry a claim marker and the edge an edge marker. The
+    /// stored `cluster_edges` is NOT read; its weights count every edge
+    /// (backlog 82d84fc9).
+    ///
+    /// `relationships` is the clustering job's edge set, so a viewer who can
+    /// read everything gets the weights the job stored. The job stores none
+    /// for a degraded run; do not call this for one. `among` keeps only the
+    /// edges between two of the given clusters.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, relationships, among))]
+    pub async fn cluster_overview_edges<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        run_id: Uuid,
+        relationships: &[&str],
+        among: Option<&[Uuid]>,
+        limit: Option<i64>,
+    ) -> Result<Vec<ClusterEdgeRow>, DbError> {
+        let sql = viewer.splice(
+            "SELECT LEAST(ma.cluster_id, mb.cluster_id) AS a,
+                    GREATEST(ma.cluster_id, mb.cluster_id) AS b,
+                    COUNT(*)::int4 AS weight
+             FROM edges e
+             JOIN claim_cluster_membership ma ON ma.claim_id = e.source_id AND ma.run_id = $1
+             JOIN claims ca ON ca.id = ma.claim_id
+             JOIN claim_cluster_membership mb ON mb.claim_id = e.target_id AND mb.run_id = $1
+             JOIN claims cb ON cb.id = mb.claim_id
+             WHERE e.relationship = ANY($2)
+               AND ma.cluster_id <> mb.cluster_id
+               AND ($3::uuid[] IS NULL
+                    OR (ma.cluster_id IN (SELECT unnest($3::uuid[]))
+                        AND mb.cluster_id IN (SELECT unnest($3::uuid[]))))
+               /* {VISIBILITY:ma} */ /* {VISIBILITY:ca} */
+               /* {VISIBILITY:mb} */ /* {VISIBILITY:cb} */
+               /* {EDGE_VISIBILITY:e} */
+             GROUP BY 1, 2
+             ORDER BY weight DESC, a, b
+             LIMIT $4::int8",
+            5,
+        );
+        let mut q = sqlx::query_as::<_, ClusterEdgeRow>(&sql)
+            .bind(run_id)
+            .bind(relationships)
+            .bind(among)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
+    }
+
+    /// How many members of `cluster_id` in run `run_id` the viewer can read:
+    /// the size [`Self::cluster_overview`] reports, and the number of nodes
+    /// [`Self::expand_cluster_nodes`] returns under an unlimited budget. `0`
+    /// covers an unknown cluster and one with no readable member alike, so a
+    /// caller that answers 404 on it discloses neither.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn cluster_visible_size<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        cluster_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<i64, DbError> {
+        let sql = viewer.splice(
+            "SELECT COUNT(*)::int8
+             FROM claim_cluster_membership m
+             JOIN claims c ON c.id = m.claim_id
+             WHERE m.cluster_id = $1 AND m.run_id = $2
+               /* {VISIBILITY:m} */ /* {VISIBILITY:c} */",
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, i64>(&sql)
+            .bind(cluster_id)
+            .bind(run_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
+
     /// Nodes of one cluster in the latest graph-cluster run, ordered by
     /// allowlisted-relationship degree then pignistic probability.
     ///
@@ -404,7 +737,9 @@ impl GraphViewRepository {
                    COALESCE(c.content, c.id::text) AS label,
                    'claim'::text AS entity_type,
                    c.pignistic_prob,
-                   (SELECT cf.frame_id FROM claim_frames cf WHERE cf.claim_id = c.id LIMIT 1) AS frame_id,
+                   (SELECT cf.frame_id FROM claim_frames cf
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    ORDER BY cf.frame_id LIMIT 1) AS frame_id,
                    $1::uuid AS cluster_id,
                    NULL::float8 AS conflict_k
             FROM degree d
@@ -419,6 +754,40 @@ impl GraphViewRepository {
             .bind(run_id)
             .bind(degree_relationships)
             .bind(budget);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
+    }
+
+    /// Every edge the viewer can read between two of `node_ids`, each tagged
+    /// with whether its relationship is in `allowlist` (`None` allows all).
+    ///
+    /// The edge carries its own marker: an edge between two readable claims
+    /// can itself be private, and then neither the edge nor its count may be
+    /// served. Pass the ids [`Self::expand_cluster_nodes`] returned; the
+    /// endpoints are not checked here.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, node_ids, allowlist))]
+    pub async fn cluster_node_edges<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        node_ids: &[Uuid],
+        allowlist: Option<&[String]>,
+    ) -> Result<Vec<ClusterNodeEdgeRow>, DbError> {
+        let sql = viewer.splice(
+            "SELECT e.source_id, e.target_id, e.relationship,
+                    ($2::text[] IS NULL OR e.relationship = ANY($2::text[])) AS is_allowed
+             FROM edges e
+             WHERE e.source_id = ANY($1) AND e.target_id = ANY($1)
+               /* {EDGE_VISIBILITY:e} */",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, ClusterNodeEdgeRow>(&sql)
+            .bind(node_ids)
+            .bind(allowlist);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
@@ -576,6 +945,43 @@ impl GraphViewRepository {
             q = q.bind(g);
         }
         Ok(q.fetch_all(executor).await?)
+    }
+
+    /// Whether `neighborhood_id` belongs to run `run_id` and holds at least one
+    /// member the viewer can read. `false` covers an unknown neighborhood and
+    /// an unreadable one alike, so a caller that answers 404 on it gives one
+    /// answer for both.
+    ///
+    /// Both the membership row and the claim carry a marker, as in the node
+    /// projections below.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn neighborhood_is_readable<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        neighborhood_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM graph_neighborhoods n
+                JOIN claim_neighborhood_membership m ON m.neighborhood_id = n.id
+                JOIN claims c ON c.id = m.claim_id
+                WHERE n.id = $1 AND n.run_id = $2
+                  /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
+             )",
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql)
+            .bind(neighborhood_id)
+            .bind(run_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
     }
 
     /// Compound-mode nodes of one precomputed neighborhood: each compound that

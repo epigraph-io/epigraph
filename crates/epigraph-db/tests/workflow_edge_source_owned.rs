@@ -372,10 +372,14 @@ async fn the_413_undo_refuses_a_foreign_body(pool: PgPool) {
         .await
         .expect("a re-statement made after 413");
     let at = facts(&pool).await;
+    // On a connection of its own, never back in the pool: the refusal leaves
+    // the file's transaction open and aborted.
+    let mut conn = pool.acquire().await.expect("acquire");
     let e = sqlx::raw_sql(&undo_sql())
-        .execute(&pool)
+        .execute(&mut *conn)
         .await
         .expect_err("the undo refuses a foreign body");
+    drop(conn.detach());
     assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{e}");
     assert_eq!(facts(&pool).await, at, "nothing changed");
 }

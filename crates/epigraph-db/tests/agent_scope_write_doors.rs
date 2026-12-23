@@ -457,9 +457,9 @@ enum Door {
     WorldEdge,
     /// UPDATE `claim`'s labels.
     Label,
-    /// Publicize the unbound agent's draft.
+    /// Publicize the human's draft.
     Publicize,
-    /// Share the unbound agent's draft with its team.
+    /// Share the human's draft with their team.
     Share,
 }
 
@@ -637,7 +637,9 @@ fn team_of(w: &World, principal: Uuid) -> Uuid {
 /// its declared rows are granted in.
 fn subject(w: &World, door: Door) -> (Uuid, Vec<Uuid>, Uuid) {
     match door {
-        Door::Publicize | Door::Share => (w.unbound, vec![w.ug, w.team], w.ug),
+        // 455: only a registered person passes these two acts, whom the
+        // scopes never refuse.
+        Door::Publicize | Door::Share => (w.human, vec![w.g, w.human_team], w.g),
         _ => (w.operated, vec![w.g], w.g),
     }
 }
@@ -686,8 +688,6 @@ async fn armed_each_class_refuses_an_agent_without_its_row_and_admits_it_with(po
             Door::EdgeUpdate,
             Door::EdgeDelete,
             Door::Label,
-            Door::Publicize,
-            Door::Share,
         ] {
             // A fresh pair of agents per door would hide a leak between
             // doors; instead each door's agent starts with exactly the
@@ -714,6 +714,50 @@ async fn armed_each_class_refuses_an_agent_without_its_row_and_admits_it_with(po
             }
         }
     }
+}
+
+/// 455 (spec R1): a declared `share_publicize` scope admits no agent to
+/// either act. Disarmed, armed without the row and armed with it, the agent
+/// is answered `refused_not_human` and nothing moves.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_publicize_scope_admits_no_agent_to_either_act(pool: PgPool) {
+    let w = world(&pool).await;
+    for step in ["disarmed", "armed", "armed and granted"] {
+        match step {
+            "armed" => set_armed(&pool, true).await,
+            "armed and granted" => {
+                grant(&pool, w.unbound, w.ug, "share_publicize").await;
+            }
+            _ => {}
+        }
+        for share in [false, true] {
+            let mut conn = session(&pool, "epigraph_app").await;
+            stamp(&mut conn, w.unbound, &[w.ug, w.team]).await;
+            let out: String = if share {
+                sqlx::query_scalar(
+                    "SELECT outcome FROM public.epigraph_share_claims_with_team($1, $2, 't')",
+                )
+                .bind(vec![w.unbound_claim])
+                .bind(w.team)
+                .fetch_one(&mut *conn)
+                .await
+            } else {
+                sqlx::query_scalar("SELECT outcome FROM public.epigraph_publicize_claims($1, 't')")
+                    .bind(vec![w.unbound_claim])
+                    .fetch_one(&mut *conn)
+                    .await
+            }
+            .expect("the act answers");
+            assert_eq!(out, "refused_not_human", "{step}, share: {share}");
+            release(conn).await;
+        }
+    }
+    let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
+        .bind(w.unbound_claim)
+        .fetch_one(&pool)
+        .await
+        .expect("owner");
+    assert_eq!(owner, w.ug, "nothing moved");
 }
 
 /// An agent created WITHOUT an `agent_type` (001's default, 'human': what

@@ -183,6 +183,13 @@ const EXEMPT: &[(&str, &str)] = &[
          superuser. The screen under test runs on the maintenance login (tests/db_roles.py).",
     ),
     (
+        "scripts/tests/test_audit_claims_content_hash_agent_db.py",
+        "A test fixture, not a background process: it runs only with \
+         EPIGRAPH_PYTEST_REQUIRE_DB=1, on the database DEDUP_TEST_DATABASE_URL names, and \
+         connects as the fixture superuser because building an index on `claims` needs the \
+         table's owner. It removes its own rows and index.",
+    ),
+    (
         "scripts/tests/test_migrate_provenance_bba_db.py",
         "A pytest DB arm, not an operator script: it connects only to the CI-provisioned \
          disposable database named by DEDUP_TEST_DATABASE_URL, refuses any name not ending in \

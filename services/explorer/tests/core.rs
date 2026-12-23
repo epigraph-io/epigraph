@@ -7,12 +7,13 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use axum::Router;
 use common::{spawn, spawn_with, TestApp};
 use epigraph_explorer::config::{ENV_DEV_BEARER, ENV_PUBLIC_BASE_URL, ENV_UPSTREAM_TIMEOUT_MS};
+use epigraph_explorer::pages::core::landing_communities_budget;
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
@@ -1376,19 +1377,28 @@ async fn landing_shows_stats_themes_and_communities() {
     let app = spawn().await;
     mount_get(&app, "/api/v1/stats", 200, stats_json(), 1).await;
     mount_get(&app, "/api/v1/graph/themes/overview", 200, themes_json(), 1).await;
-    mount_get(
-        &app,
-        "/api/v1/graph/communities/overview",
-        200,
-        communities_json(),
-        1,
-    )
-    .await;
+    let mut communities = communities_json();
+    communities["total_supernodes"] = json!(812);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/communities/overview"))
+        .and(query_param("limit", "500"))
+        .and(query_param("include_edges", "false"))
+        // A third of the tests' 2 s upstream timeout: the landing budget.
+        .and(query_param("timeout_ms", "666"))
+        .and(header("authorization", "Bearer tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(communities))
+        .expect(1)
+        .mount(&app.upstream)
+        .await;
     let sid = app.sign_in("tok");
 
     let res = app.get_as("/explorer/", &sid).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.body);
     let body = &res.body;
+    assert!(
+        body.contains("The 2 largest of 812 communities."),
+        "upstream's count, not the page length"
+    );
     assert!(body.contains("<dt>Claims</dt><dd class=\"num\">343,000</dd>"));
     assert!(body.contains("<dt>Edges</dt><dd class=\"num\">1,200,000</dd>"));
     assert!(body.contains(&format!("<a href=\"/explorer/theme/{THEME}\">Thermodynamics</a> <span class=\"muted small\">40 claims</span>")));
@@ -1409,6 +1419,44 @@ async fn landing_shows_stats_themes_and_communities() {
     let res = app.get_as("/explorer/", &sid).await;
     assert_eq!(res.status, StatusCode::OK);
     assert_eq!(app.data_requests().await.len(), 3);
+}
+
+/// A communities overview slower than its budget costs the landing page that
+/// budget, not the whole upstream timeout, and the rest of the page renders.
+#[tokio::test]
+async fn landing_renders_without_a_slow_communities_overview() {
+    let upstream_timeout = Duration::from_secs(6);
+    let app = spawn_with(&[(ENV_UPSTREAM_TIMEOUT_MS, "6000")], Router::new()).await;
+    mount_get(&app, "/api/v1/stats", 200, stats_json(), 1).await;
+    mount_get(&app, "/api/v1/graph/themes/overview", 200, themes_json(), 1).await;
+    // Slower than the budget but within the upstream timeout, so an unbounded
+    // wait would show the communities.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/communities/overview"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(communities_json())
+                .set_delay(Duration::from_secs(4)),
+        )
+        .expect(1)
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+
+    let started = Instant::now();
+    let res = app.get_as("/explorer/", &sid).await;
+    let took = started.elapsed();
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body.contains("343,000"), "stats still render");
+    assert!(res.body.contains("Thermodynamics"), "themes still render");
+    assert!(!res.body.contains("cluster-2"));
+    assert!(res.body.contains(
+        "<p class=\"section-unavailable\">The EpiGraph API took too long to answer.</p>"
+    ));
+    assert!(
+        took >= landing_communities_budget(upstream_timeout) && took < Duration::from_secs(4),
+        "waited the budget, not the call: {took:?}"
+    );
 }
 
 /// Backlog 757d5cdb: the landing page's 60 s per-viewer entries are filed

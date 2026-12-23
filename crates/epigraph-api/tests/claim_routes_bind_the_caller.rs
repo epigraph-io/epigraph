@@ -60,7 +60,8 @@ use http_body_util::BodyExt;
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
-    as_role, database_url_for, downgraded_pool, seed_agent_with_group, seed_human_operator,
+    as_role, database_url_for, downgraded_pool, seed_agent_with_group, seed_group_claim,
+    seed_human_operator, seed_public_claim, set_claim_embedding,
 };
 
 async fn app_role_state(pool: &PgPool) -> AppState {
@@ -514,6 +515,90 @@ async fn create_hypothesis_persists_voi_without_the_orphan_policy(pool: PgPool) 
         stored,
         Some(answered),
         "properties.voi_score is stored and equals the answered score"
+    );
+}
+
+/// The VOI score is stored on a PUBLIC hypothesis, so it is computed from
+/// public neighbours only: the caller's own group claims, which the caller may
+/// read and the hypothesis's other readers may not, do not move it (backlog
+/// 2e64b8a2). On the application role, with a public neighbour beside the
+/// private one as the calibration that the read is not simply empty.
+///
+/// The orphan policy is installed so that row security does not hide the
+/// private claim by itself, and the grounding edges are public: the read's own
+/// predicate decides.
+///
+/// Verified to fail: the read filtered by the caller's viewer alone counts 2.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_hypothesis_voi_does_not_count_the_callers_private_neighbours(pool: PgPool) {
+    use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
+    let (a, a_group) = seed_human_operator(&pool, "human-a").await;
+    install_orphan_policy_and_arm(&pool).await;
+    sqlx::query(
+        "INSERT INTO frames (name, hypotheses, visibility, owner_group_id) \
+         VALUES ('hypothesis_assessment', ARRAY['true','false'], 'public', \
+                 '00000000-0000-0000-0000-000000000000'::uuid) \
+         ON CONFLICT (name) DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed the hypothesis_assessment frame");
+
+    let provider = MockProvider::new(EmbeddingConfig::openai(1536));
+    let statement = format!("hypothesis: voi audience {}", Uuid::new_v4());
+    let vector =
+        epigraph_db::pgvector_literal(&provider.generate(&statement).await.expect("mock embed"));
+    let public = seed_public_claim(&pool, a, &format!("{statement} public neighbour")).await;
+    let private =
+        seed_group_claim(&pool, a, a_group, &format!("{statement} private neighbour")).await;
+    for claim in [public, private] {
+        set_claim_embedding(&pool, claim, &vector).await;
+        let edge: Uuid = sqlx::query_scalar(
+            "WITH p AS (INSERT INTO papers (id, doi, title) \
+                        VALUES (gen_random_uuid(), '10.voi/' || gen_random_uuid()::text, 'voi') \
+                        RETURNING id) \
+             INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             SELECT p.id, 'paper', $1, 'claim', 'asserts' FROM p RETURNING id",
+        )
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("ground the neighbour");
+        sqlx::query(
+            "UPDATE edges SET visibility = 'public', \
+                    owner_group_id = '00000000-0000-0000-0000-000000000000' WHERE id = $1",
+        )
+        .bind(edge)
+        .execute(&pool)
+        .await
+        .expect("force the grounding edge public");
+    }
+
+    let embedder: std::sync::Arc<dyn EmbeddingService> = std::sync::Arc::new(provider);
+    let state = app_role_state(&pool).await.with_embedding_service(embedder);
+    let viewer = Viewer::resolve(&pool, a).await.expect("viewer");
+    let req: epigraph_api::routes::hypothesis::CreateHypothesisRequest = serde_json::from_value(
+        serde_json::json!({ "statement": statement, "agent_id": a, "search_radius": 0.99 }),
+    )
+    .expect("request");
+    let resp = epigraph_api::routes::hypothesis::create_hypothesis(
+        write_scope(),
+        ViewerExtractor(viewer),
+        State(state),
+        Json(req),
+    )
+    .await
+    .into_response();
+    let (status, body) = body_text(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).expect("json body");
+    assert_eq!(
+        (
+            body["neighborhood_size"].as_u64(),
+            body["voi"]["neighbor_count"].as_u64()
+        ),
+        (Some(1), Some(1)),
+        "only the public neighbour counts: {body}"
     );
 }
 

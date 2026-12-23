@@ -11,6 +11,9 @@
 //! 15f37caf): `ingest_walk.rs`, with the author resolution it runs in
 //! `ingest_authors.rs`. A front end runs it on a [`crate::Ctx`] through an
 //! [`IngestHost`]; the MCP crate keeps thin wrappers that answer as tool results.
+//! One ingest REQUEST (its parameters, preflight and waited or queued answer)
+//! is `ingest_request.rs` (backlog fff61b9e), run by the MCP tools and by
+//! `POST /api/v1/ingest/document` and `POST /api/v1/ingest/document/spine`.
 
 use epigraph_db::PaperRepository;
 use epigraph_ingest::document::schema::{
@@ -27,9 +30,15 @@ use crate::errors::{db_fault, ServiceError};
 
 #[path = "ingest_authors.rs"]
 pub(crate) mod authors;
+#[path = "ingest_request.rs"]
+mod request;
 #[path = "ingest_walk.rs"]
 mod walk;
 
+pub use request::{
+    ingest_document_spine_request, prepare_ingest, IngestDocumentInlineParams,
+    IngestDocumentSpineParams, IngestOptions, PreparedIngest, WaitedIngest,
+};
 pub use walk::{
     do_ingest_document, do_ingest_document_in_workflow, do_ingest_document_reporting,
     do_ingest_document_spine, ingest_claim_labels, ingest_document_walk, is_synthetic_key,

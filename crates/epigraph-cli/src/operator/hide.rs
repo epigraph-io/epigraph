@@ -852,7 +852,7 @@ async fn apply_in(
     // Migration 240: the recorded runs of a flat workflow claim this batch
     // re-tenants follow it, and the census accounts for them.
     let runs = tables::RunsFollow::before(conn, in_scope).await?;
-    // Migration 210's Atlas map epochs, as they stand before the write.
+    // The readable-set epochs (migration 452), as they stand before the write.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
 
     // ---- the write: pin, then hide ----
@@ -934,7 +934,7 @@ async fn apply_in(
     let mut expect: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
     expect.insert("evidence".into(), (0, n64, 0));
     expect.insert("evidence_visibility_pins".into(), (n64, 0, 0));
-    // Migration 210's map epochs: each evidence row's one change.
+    // The readable-set epochs (migration 452): each evidence row's one change.
     if let Some(me) = map_epochs.as_mut() {
         for (k, a) in &s0 {
             if let Some(got) = s2.get(k) {
@@ -1176,7 +1176,7 @@ pub async fn reverse_manifest(
     // Migration 240: the recorded runs of a flat workflow claim this batch
     // re-tenants follow it, and the census accounts for them.
     let runs = tables::RunsFollow::before(conn, &claims).await?;
-    // Migration 210's Atlas map epochs, as they stand before the write.
+    // The readable-set epochs (migration 452), as they stand before the write.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
     let ids: Vec<Uuid> = restore
         .iter()
@@ -1239,7 +1239,7 @@ pub async fn reverse_manifest(
     let mut expect: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
     expect.insert("evidence".into(), (0, n64, 0));
     expect.insert("evidence_visibility_pins".into(), (0, 0, n64));
-    // Migration 210's map epochs: each evidence row's one change.
+    // The readable-set epochs (migration 452): each evidence row's one change.
     if let Some(me) = map_epochs.as_mut() {
         for (k, a) in &s0 {
             if let Some(got) = s2.get(k) {

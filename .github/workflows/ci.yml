@@ -1007,7 +1007,7 @@ jobs:
     # for the image's system python3 (3.12; numpy 1.26.4 has none past cp312),
     # so a newer default image would turn the install into a source build.
     runs-on: ubuntu-24.04
-    # A cold debug build of the three binaries plus the suites; 60 cuts off a hang.
+    # A cold debug build of the seven binaries plus the suites; 60 cuts off a hang.
     timeout-minutes: 60
     services:
       postgres:
@@ -1053,8 +1053,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build epigraph-migrate and ingest_git
         # Also the API `server`, which tests/ci/with_test_api.sh serves the
-        # test database with for the executed-dedup arm (backlog 03fd7e00).
-        run: cargo build --locked -p epigraph-api --bin epigraph-migrate --bin server -p epigraph-cli --bin ingest_git
+        # test database with for the executed-dedup arm (backlog 03fd7e00), and
+        # the four maintenance binaries tests/theme drives a nightly theme
+        # split and its rebuild with (backlog 30633061).
+        run: cargo build --locked -p epigraph-api --bin epigraph-migrate --bin server --bin drain_jobs -p epigraph-cli --bin ingest_git --bin atlas_nightly --bin atlas_layout --bin enqueue_job
       - name: Install Python test dependencies
         # A venv, not the system interpreter (PEP 668), from a pinned file, and
         # no extra setup action (the trust surface stays the pinned actions).

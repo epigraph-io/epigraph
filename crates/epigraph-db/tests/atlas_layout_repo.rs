@@ -121,7 +121,7 @@ async fn narrow_claim(pool: &PgPool, claim: Uuid, group: Uuid) {
 }
 
 async fn epoch(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT n FROM atlas_layout_epoch WHERE singleton")
+    sqlx::query_scalar("SELECT narrowed_n FROM readable_set_epochs WHERE visibility = 'public'")
         .fetch_one(pool)
         .await
         .expect("epoch")
@@ -558,7 +558,7 @@ async fn a_bulk_narrowing_bumps_the_epoch_once_per_transaction(pool: PgPool) {
     // cannot suppress a later bump.
     let before = epoch(&pool).await;
     let mut conn = pool.acquire().await.unwrap();
-    sqlx::query("SET epigraph.atlas_layout_bumped_xact = '1'")
+    sqlx::query("SET epigraph.readable_set_narrowed_xact = '1'")
         .execute(&mut *conn)
         .await
         .unwrap();
@@ -568,7 +568,7 @@ async fn a_bulk_narrowing_bumps_the_epoch_once_per_transaction(pool: PgPool) {
         .execute(&mut *conn)
         .await
         .unwrap();
-    sqlx::query("RESET epigraph.atlas_layout_bumped_xact")
+    sqlx::query("RESET epigraph.readable_set_narrowed_xact")
         .execute(&mut *conn)
         .await
         .unwrap();
@@ -737,7 +737,7 @@ async fn narrowing_bump_is_a_pinned_definer(pool: PgPool) {
                 coalesce(array_to_string(p.proconfig, ';'), ''), \
                 has_function_privilege('public', p.oid, 'EXECUTE') \
            FROM pg_proc p \
-          WHERE p.oid = 'public.epigraph_atlas_layout_narrowed()'::regprocedure",
+          WHERE p.oid = 'public.epigraph_readable_set_narrowed()'::regprocedure",
     )
     .fetch_one(&pool)
     .await
@@ -756,17 +756,14 @@ async fn narrowing_bump_is_a_pinned_definer(pool: PgPool) {
     assert!(!public_exec, "PUBLIC must not execute the bump");
     let triggers: Vec<String> = sqlx::query_scalar(
         "SELECT tgname::text FROM pg_trigger \
-          WHERE tgfoid = 'public.epigraph_atlas_layout_narrowed()'::regprocedure ORDER BY 1",
+          WHERE tgfoid = 'public.epigraph_readable_set_narrowed()'::regprocedure ORDER BY 1",
     )
     .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(
         triggers,
-        vec![
-            "claims_atlas_layout_narrowed",
-            "edges_atlas_layout_narrowed"
-        ]
+        vec!["claims_audience_narrowed", "edges_audience_narrowed"]
     );
 }
 
@@ -787,8 +784,10 @@ async fn layout_tables_are_read_only_to_the_app_role(pool: PgPool) {
 
     if roles.iter().any(|r| r == "epigraph_app") {
         let attempts: Vec<String> = vec![
-            "INSERT INTO atlas_layout_epoch (singleton, n) VALUES (true, 5)".into(),
-            "UPDATE atlas_layout_epoch SET n = n + 1".into(),
+            "INSERT INTO readable_set_epochs (owner_group_id, visibility, n, left_n, narrowed_n, \
+             n_xact) VALUES ('00000000-0000-0000-0000-000000000000', 'public', 0, 0, 5, '0')"
+                .into(),
+            "UPDATE readable_set_epochs SET narrowed_n = narrowed_n + 1".into(),
             "INSERT INTO atlas_layout_runs (algo, visibility_epoch, theme_count, region_count, \
              public_claim_count, public_link_count, theme_set_digest) \
              VALUES ('x', 0, 0, 0, 0, 0, repeat('0', 64))"
@@ -824,7 +823,7 @@ async fn layout_tables_are_read_only_to_the_app_role(pool: PgPool) {
                         (SELECT COUNT(*) FROM atlas_layout_regions) + \
                         (SELECT COUNT(*) FROM atlas_layout_themes) + \
                         (SELECT COUNT(*) FROM atlas_layout_theme_links) + \
-                        (SELECT COUNT(*) FROM atlas_layout_epoch)",
+                        (SELECT COUNT(*) FROM readable_set_epochs)",
             )
             .fetch_one(&mut *conn)
             .await

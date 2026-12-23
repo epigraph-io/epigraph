@@ -102,6 +102,11 @@ const CLAUSES: &[(&str, &str, &str)] = &[
         "the refusal's machine-readable rule",
     ),
     (
+        "mark_duplicate",
+        "already retired (superseded, retracted or deprecated) is refused",
+        "a claim another act retired is not marked a duplicate",
+    ),
+    (
         "supersede_claim",
         "(authorship is not enough)",
         "authoring the claim does not admit the supersede",
@@ -110,6 +115,11 @@ const CLAUSES: &[(&str, &str, &str)] = &[
         "supersede_claim",
         "data.rule=\"not_claim_writer\"",
         "the refusal's machine-readable rule",
+    ),
+    (
+        "supersede_claim",
+        "data.error=\"borrow_server_cannot_write_group\"",
+        "a claims:admin borrow onto a group the server's agent cannot write either",
     ),
     (
         "find_agent",

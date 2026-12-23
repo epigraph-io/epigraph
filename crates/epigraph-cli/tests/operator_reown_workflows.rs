@@ -46,8 +46,12 @@
 //! it and no tool can put it back). `security_events` is compared on its own:
 //! an applied run and an applied reversal each add exactly one row there.
 
+mod follower_fixture;
 mod viewer_fixture;
 
+use follower_fixture::{
+    assert_every_follower_carries_its_parent, attach_to_every_parent, Follower,
+};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -625,7 +629,7 @@ const SNAPSHOT_TABLES: &[&str] = &[
     "groups",
     "group_memberships",
     "operator_links",
-    "atlas_layout_epoch",
+    "readable_set_epochs",
 ];
 
 async fn snapshot(pool: &PgPool) -> BTreeMap<String, Vec<String>> {
@@ -636,12 +640,18 @@ async fn snapshot(pool: &PgPool) -> BTreeMap<String, Vec<String>> {
         } else {
             ""
         };
-        let rows: Vec<String> = sqlx::query_scalar(&format!(
-            "SELECT (to_jsonb(x){strip})::text FROM {t} x ORDER BY 1"
-        ))
-        .fetch_all(pool)
-        .await
-        .unwrap_or_else(|e| panic!("snapshot {t}: {e}"));
+        // The narrowing counter alone: a shift bumps the other two on the way
+        // back as well, so the whole row never returns to what it was.
+        let sql = if *t == "readable_set_epochs" {
+            "SELECT narrowed_n::text FROM readable_set_epochs WHERE visibility = 'public'"
+                .to_string()
+        } else {
+            format!("SELECT (to_jsonb(x){strip})::text FROM {t} x ORDER BY 1")
+        };
+        let rows: Vec<String> = sqlx::query_scalar(&sql)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|e| panic!("snapshot {t}: {e}"));
         out.insert((*t).to_string(), rows);
     }
     out
@@ -674,10 +684,10 @@ async fn edge_writer(pool: &PgPool, id: Uuid) -> Option<Uuid> {
 }
 
 async fn epoch(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT n FROM atlas_layout_epoch")
+    sqlx::query_scalar("SELECT narrowed_n FROM readable_set_epochs WHERE visibility = 'public'")
         .fetch_one(pool)
         .await
-        .expect("atlas epoch")
+        .expect("narrowing epoch")
 }
 
 /// `(table, id, visibility)` of every row in the snapshot tables that carries
@@ -1003,7 +1013,7 @@ async fn apply_moves_only_the_source_groups_rows_and_keeps_visibility(pool: PgPo
     assert_eq!(
         epoch(&pool).await,
         epoch_before,
-        "a public-to-public move must not bump the atlas epoch (migration 197)"
+        "a public-to-public move must not bump the readable-set epoch (migration 452)"
     );
     assert_eq!(
         security_events(&pool, "operator.workflows_reowned").await,
@@ -1536,7 +1546,7 @@ async fn a_narrowing_reverse_refuses_after_the_team_evolved_a_moved_step(pool: P
 
 async fn snapshot_sans_epoch(pool: &PgPool) -> BTreeMap<String, Vec<String>> {
     let mut s = snapshot(pool).await;
-    s.remove("atlas_layout_epoch");
+    s.remove("readable_set_epochs");
     s
 }
 
@@ -1653,13 +1663,62 @@ async fn group_apply_narrows_every_moved_row_into_the_target_and_bumps_the_epoch
     assert_eq!(
         epoch(&pool).await,
         epoch_before + 1,
-        "a narrowing must bump the atlas epoch (migration 197): {}",
+        "a narrowing must bump the readable-set epoch (migration 452): {}",
         r.show()
     );
     assert_eq!(
         security_events(&pool, "operator.workflows_reowned").await,
         audits + 1
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Every moved table's rows as text, without the epoch tables: usable on a
+/// database that does not hold migration 452.
+async fn moved_rows(pool: &PgPool) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in ["workflows", "claims", "evidence", "mass_functions", "edges"] {
+        let rows: Vec<String> =
+            sqlx::query_scalar(&format!("SELECT t::text FROM {t} t ORDER BY t.id"))
+                .fetch_all(pool)
+                .await
+                .unwrap_or_else(|e| panic!("{t}: {e}"));
+        out.extend(rows.into_iter().map(|r| format!("{t}: {r}")));
+    }
+    out
+}
+
+/// This binary on a database that does not hold migration 452: the old
+/// triggers write `atlas_layout_epoch` and `atlas_map_epochs`, which the
+/// batch's expectations no longer name, so its census finds an unpredicted
+/// write and the batch rolls back. A refusal, never a narrowing the audit
+/// under-reports.
+#[sqlx::test(migrations = "../../migrations")]
+async fn on_a_database_without_452_a_narrowing_batch_is_refused_whole(pool: PgPool) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/452-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("undo 452");
+    let dir = scratch_dir();
+    let before = moved_rows(&pool).await;
+
+    let r = apply_to(
+        &pool,
+        &fx,
+        &dir,
+        &dir.join("m.jsonl"),
+        fx.target,
+        Some("group"),
+    )
+    .await;
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert!(
+        r.show().contains("atlas_layout_epoch"),
+        "refused for another reason: {}",
+        r.show()
+    );
+    assert_eq!(moved_rows(&pool).await, before, "a refused batch wrote");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -5278,4 +5337,85 @@ async fn an_outcome_report_the_follow_trigger_missed_rolls_the_batch_back(pool: 
     );
     assert_eq!(tenancy(&pool, "workflows", fx.w_a0).await.1, "public");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The followers of every row a workflow re-own and its reversal move.
+async fn followers_survive_a_workflow_reown_and_reverse(pool: PgPool, kind: Follower) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    attach_to_every_parent(&pool, kind).await;
+    let dir = scratch_dir();
+    let manifest = dir.join("m.jsonl");
+    let before = snapshot_sans_epoch(&pool).await;
+    let r = apply_to(&pool, &fx, &dir, &manifest, fx.target, Some("group")).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_ne!(
+        snapshot_sans_epoch(&pool).await,
+        before,
+        "the apply narrowed nothing"
+    );
+    assert_every_follower_carries_its_parent(&pool, "after the re-own").await;
+
+    let rev = reverse(&pool, &manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(snapshot_sans_epoch(&pool).await, before, "{}", rev.show());
+    assert_every_follower_carries_its_parent(&pool, "after the reversal").await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_reown_and_its_reversal_account_for_every_evidence_vector(pool: PgPool) {
+    followers_survive_a_workflow_reown_and_reverse(pool, Follower::Vector).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_reown_and_its_reversal_account_for_every_provenance_row(pool: PgPool) {
+    followers_survive_a_workflow_reown_and_reverse(pool, Follower::Provenance).await;
+}
+
+/// A stranger's public, writer-owned evidence on a moved step claim is carried
+/// along by the claims UPDATE and put back by the reversal's own write, so each
+/// follower of that row moves twice in one batch. Both runs must account for it.
+async fn followers_of_a_strangers_evidence_survive_a_workflow_reown_and_reverse(
+    pool: PgPool,
+    kind: Follower,
+) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    sqlx::query(
+        "UPDATE evidence \
+            SET owner_group_id = $2, visibility = 'public', writer_owned = true \
+          WHERE id = $1",
+    )
+    .bind(fx.ev_s1)
+    .bind(fx.stranger_group)
+    .execute(&pool)
+    .await
+    .expect("the stranger's writer-owned evidence");
+    attach_to_every_parent(&pool, kind).await;
+    let dir = scratch_dir();
+    let manifest = dir.join("m.jsonl");
+    let before = snapshot_sans_epoch(&pool).await;
+    let r = apply_to(&pool, &fx, &dir, &manifest, fx.target, Some("group")).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_every_follower_carries_its_parent(&pool, "after the re-own").await;
+
+    let rev = reverse(&pool, &manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(snapshot_sans_epoch(&pool).await, before, "{}", rev.show());
+    assert_every_follower_carries_its_parent(&pool, "after the reversal").await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_reown_accounts_for_the_vectors_of_a_strangers_evidence(pool: PgPool) {
+    followers_of_a_strangers_evidence_survive_a_workflow_reown_and_reverse(pool, Follower::Vector)
+        .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_reown_accounts_for_the_provenance_of_a_strangers_evidence(pool: PgPool) {
+    followers_of_a_strangers_evidence_survive_a_workflow_reown_and_reverse(
+        pool,
+        Follower::Provenance,
+    )
+    .await;
 }

@@ -58,7 +58,7 @@ const QUERY_ONLY: &[(&str, usize, &str)] = &[
     (
         "routes/hypothesis.rs",
         1,
-        "the neighbourhood query; the INSERT binds the vector only under \
+        "the neighbourhood query; the shared create stores the vector only under \
          may_store_embeddings() (checked below)",
     ),
     (
@@ -87,12 +87,6 @@ struct Store {
 }
 
 const STORES: &[Store] = &[
-    Store {
-        file: "routes/conventions.rs",
-        call: "ClaimRepository::store_embedding(",
-        gate: Some("storing_embedding_service()"),
-        why: "embed_created_claim (share_skill's shared copy)",
-    },
     Store {
         file: "routes/claims.rs",
         call: "store_embedding_if_unsealed(",
@@ -134,14 +128,20 @@ const STORES: &[Store] = &[
     },
 ];
 
-/// The four store calls the register covers, matched as written (each is a
+/// The store calls the register covers, matched as written (each is a
 /// distinct token: `store_embedding_if_unsealed(` does not match its
 /// `_and_missing(` sibling).
 const STORE_CALLS: &[&str] = &[
     "ClaimRepository::store_embedding(",
+    // The per-space store: no call site in this crate yet, so a first one fails
+    // here until it is registered with the gate that binds its provider to its space.
+    "ClaimVectorRepository::store_if_missing(",
     "store_embedding_if_unsealed(",
     "store_embedding_if_unsealed_and_missing(",
     "EvidenceRepository::store_embedding_as(",
+    // Migration 449's per-space store: no call yet, so the first one has to
+    // be registered with its gate.
+    "EvidenceRepository::store_embedding_in_space_as(",
 ];
 
 fn src_dir() -> PathBuf {

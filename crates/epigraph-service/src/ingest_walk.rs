@@ -19,7 +19,7 @@ use epigraph_crypto::ContentHasher;
 use epigraph_db::{
     ClaimRepository, EdgeRepository, EvidenceRepository, PaperRepository, ReasoningTraceRepository,
 };
-use epigraph_ingest::common::licence::passage_retention_permitted;
+use epigraph_ingest::common::licence::{passage_retention_permitted, withheld_passage_body};
 use epigraph_ingest::common::plan::{IngestPlan, PlannedClaim};
 use epigraph_ingest::document::builder::{
     adopt_recorded_ids, build_ingest_plan, build_ingest_plan_scoped,
@@ -296,19 +296,13 @@ pub fn literature_evidence_body(
         .supporting_locator
         .clone()
         .unwrap_or_else(|| format!("level_{}", planned.level));
-    let mut body = format!(
-        "Source: {paper_title} (DOI: {doi}). Locator: {locator}. Passage BLAKE3: {passage_hash}."
-    );
     match licence {
-        Some(licence) if passage_retention_permitted(Some(licence)) => {
-            body.push_str(&format!(" Licence: {licence}. Passage: '{passage}'"));
-        }
-        Some(licence) => {
-            body.push_str(&format!(" Passage not retained (licence: {licence})."));
-        }
-        None => body.push_str(" Passage not retained (licence unknown)."),
+        Some(licence) if passage_retention_permitted(Some(licence)) => format!(
+            "Source: {paper_title} (DOI: {doi}). Locator: {locator}. Passage BLAKE3: \
+             {passage_hash}. Licence: {licence}. Passage: '{passage}'"
+        ),
+        _ => withheld_passage_body(paper_title, doi, &locator, &passage_hash, licence),
     }
-    body
 }
 
 /// Resolve an ingest's visibility for its author: whose the claims are, and
@@ -606,7 +600,7 @@ impl IngestTx<'_> {
                 author = %agent_id,
                 "{why}"
             );
-            crate::errors::internal_error_text(format!("{tool_name}: {why}"))
+            ServiceError::NoWriteAuthority(format!("{tool_name}: {why}"))
         };
         // 1. The claims trigger's first question, asked of EVERY author: is it
         //    bound to a registered human operator? OPL01 by name once armed.
@@ -1683,7 +1677,8 @@ async fn walk_document(
     let recorded_authors: Vec<Uuid> = recorded_authors.into_iter().map(|(_, a)| a).collect();
     for r in resolved {
         let author = &authors[r.idx];
-        let (_row, _was_created) = epigraph_db::create_ingest_written_edge_if_absent_conn(
+        let authored = super::authors::authored_edge_properties(&r, author, agent_id);
+        let (_row, was_created) = epigraph_db::create_ingest_written_edge_if_absent_conn(
             &mut tx,
             edge_key,
             tool_name,
@@ -1693,12 +1688,22 @@ async fn walk_document(
             paper_id,
             "paper",
             "authored",
-            Some(super::authors::authored_edge_properties(
-                &r, author, agent_id,
-            )),
+            Some(authored.clone()),
         )
         .await
         .map_err(internal_error)?;
+        // An operator replacement by an author who already had an `authored`
+        // edge here: that edge is signed and was not written now, so it does
+        // not say whom the author replaced. The replacement gets a signed
+        // record of its own (backlog 4b7c8b12), or, beside a row no ingest
+        // marked, this ingest's own marked `authored` row.
+        if let (false, Some(replaced)) = (was_created, r.replaced_author()) {
+            epigraph_db::record_author_replacement_signed_conn(
+                &mut tx, edge_key, tool_name, agent_id, paper_id, r.agent_id, replaced, authored,
+            )
+            .await
+            .map_err(internal_error)?;
+        }
         // The plan's per-claim `asserts` edges come from this map: an author
         // the ingester does not speak for is not in it, so it gets `authored`
         // only (`tools::ingest_authors`, the explicit-author rule).

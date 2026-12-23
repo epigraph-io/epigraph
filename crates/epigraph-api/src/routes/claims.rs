@@ -243,6 +243,13 @@ pub struct ClaimResponse {
     /// `POST /api/v1/claims/batch-get` items included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authored_by: Option<AuthoredByView>,
+    /// How the claim was retired, as the caller may see it. Present on
+    /// `GET /api/v1/claims/:id` only, and only for a claim whose retirement
+    /// carries a typed record; `POST /api/v1/claims/batch-get` items omit it.
+    /// Its absence does not prove the claim current: a claim retired before
+    /// typed records existed may have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<RetirementView>,
     /// On a create: where the claim landed, `team`, `private` or `public`
     /// (docs/tenancy/claim-visibility-controls.md). Omitted elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -254,6 +261,39 @@ pub struct ClaimResponse {
     /// existing claim of another visibility was returned unchanged (D-V4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility_note: Option<String>,
+}
+
+/// A retired claim's typed retirement record (migration 398), the fields MCP
+/// `get_claim` answers as `retirement`.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct RetirementView {
+    /// Why the claim was retired: `retraction`, `revision`, `replaced` (an
+    /// older retirement known only from another claim's `supersedes` edge),
+    /// `identity` (a duplicate), `merge` or `withdrawal`.
+    pub kind: String,
+    /// The claim the retirement points at: the retracting claim, the
+    /// successor, the canonical or the merged claim. Read an omission with
+    /// `kind`. For `withdrawal` it means no such claim is recorded (an older
+    /// retirement whose reason was not recorded is also typed `withdrawal`).
+    /// Every other kind is recorded with one, so there it means the caller may
+    /// not read that claim, or it has since been deleted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retired_into: Option<Uuid>,
+    /// When the claim was retired. Omitted when no exact time is recorded, as
+    /// for some claims retired before typed records existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[cfg(feature = "db")]
+impl From<epigraph_db::repos::claim_retraction::RetirementRecord> for RetirementView {
+    fn from(r: epigraph_db::repos::claim_retraction::RetirementRecord) -> Self {
+        Self {
+            kind: r.kind,
+            retired_into: r.retired_into,
+            retired_at: r.retired_at,
+        }
+    }
 }
 
 /// A claim's `authored_by` block (`epigraph_db::authored_by`), tagged by
@@ -540,6 +580,7 @@ impl From<Claim> for ClaimResponse {
             labels: Vec::new(),
             was_created: false,
             authored_by: None,
+            retirement: None,
             visibility: None,
             owner_group_id: None,
             visibility_note: None,
@@ -890,13 +931,11 @@ pub(crate) async fn create_claim_core(
     // author signed this content". With no key the row stays unsigned, as
     // before (no fail-closed boot), and `system_stats` counts it in
     // `claims_unsigned`.
-    let attest = state.edge_signing_key();
-    let row_key = attest.map_or(public_key, |k| k.signer.public_key());
     let mut claim = if let Some(trace_uuid) = request.trace_id {
         Claim::new_with_trace(
             content_for_db,
             AgentId::from_uuid(request.agent_id),
-            row_key,
+            public_key,
             TraceId::from_uuid(trace_uuid),
             truth_value,
         )
@@ -904,26 +943,19 @@ pub(crate) async fn create_claim_core(
         Claim::new(
             content_for_db,
             AgentId::from_uuid(request.agent_id),
-            row_key,
+            public_key,
             truth_value,
         )
     };
     // BLAKE3 of the STORED content (`content_for_db`), computed ONCE and
-    // reused by the attestation below, the provenance row, the
-    // (content_hash, agent_id) duplicate check and the `content_hash`
-    // override check (backlog 90e994f0). It is NOT written to
+    // reused by the provenance row, the (content_hash, agent_id) duplicate
+    // check and the `content_hash` override check (backlog 90e994f0;
+    // `attest_claim` takes the same digest itself). It is NOT written to
     // `claim.content_hash` here: `Claim::new` leaves that [0u8; 32] and only
     // the attest path fills it, so the override must be compared against this
     // digest, never against `claim.content_hash` (which would accept 64 zeros).
     let content_digest = epigraph_crypto::ContentHasher::hash(claim.content.as_bytes());
-    let attest_signer_id = attest.map(|k| {
-        claim.content_hash = content_digest;
-        claim.signature = Some(
-            k.signer
-                .sign_entity(epigraph_crypto::SignedEntity::Claim, &content_digest),
-        );
-        k.signer_id
-    });
+    let attest_signer_id = crate::edge_signer::attest_claim(state.edge_signing_key(), &mut claim);
 
     // Use a transaction for the claim and its labels and properties, STAMPED
     // with the authenticated viewer: migration 122's claims trigger binds the
@@ -1492,6 +1524,7 @@ pub async fn create_claim(
         labels: Vec::new(),
         was_created: false,
         authored_by: None,
+        retirement: None,
         visibility: None,
         owner_group_id: None,
         visibility_note: None,
@@ -1635,6 +1668,11 @@ pub async fn get_claim(
     )
     .await?;
 
+    // How it was retired, if it was (backlog 5f0c974a): the read MCP
+    // `get_claim` makes, on the same stamped connection. The claim the
+    // retirement points at is named only to a caller who may read it.
+    let retirement = ClaimRepository::retirement_record(&mut *read, &viewer, id).await?;
+
     // Whether the caller may read the trace the claim names, on the same
     // stamped connection: a claim's `trace_id` is a bare FK, and a trace
     // private to another group can hang off a public claim. Unreadable, the
@@ -1655,8 +1693,9 @@ pub async fn get_claim(
 
     let mut response = claim_response_for_read(claim, labels, encryption, trace_readable);
     // GET only: `POST /api/v1/claims/batch-get` shares the body above and
-    // carries no `authored_by` (the field is omitted there).
+    // carries neither field (both are omitted there).
     response.authored_by = Some(authored_by.into());
+    response.retirement = retirement.map(Into::into);
 
     // No redaction pass. `get_by_id_with_labels` above already ran under `&viewer`,
     // so reaching this line means the claim is readable; the post-pass that
@@ -1726,6 +1765,7 @@ pub async fn get_claim(
         labels: Vec::new(),
         was_created: false,
         authored_by: None,
+        retirement: None,
         visibility: None,
         owner_group_id: None,
         visibility_note: None,

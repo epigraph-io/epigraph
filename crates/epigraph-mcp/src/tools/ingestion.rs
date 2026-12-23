@@ -13,7 +13,9 @@ use epigraph_ingest::document::schema::DocumentExtraction;
 pub use epigraph_service::ingest::{
     check_already_ingested_on, refuse_placeholder_document_key, structure_source_extraction,
 };
-use epigraph_service::ingest::{other_scope_copy_warning, paper_already_ingested_on, DocumentCopy};
+use epigraph_service::ingest::{
+    ingest_document_spine_request, paper_already_ingested_on, prepare_ingest, IngestOptions,
+};
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -61,430 +63,85 @@ pub async fn ingest_document(
     let extraction: DocumentExtraction =
         serde_json::from_str(&data).map_err(|e| invalid_params(format!("invalid JSON: {e}")))?;
 
-    let doi = resolve_doi(&extraction);
-    let title = extraction.source.title.clone();
-    // The label set is validated before ANY write, here in the handler: the walk
-    // runs detached, so a refusal there would reach only the server log after
-    // the caller was told `queued`. The core re-derives (and re-checks) the
-    // same set.
-    ingest_claim_labels(&extraction, &doi)?;
-    refuse_lineage_relationships(&extraction)?;
-    refuse_corroborated_relationships(&extraction)?;
-    refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
-    refuse_bad_author_ids(&extraction)?;
-    refuse_out_of_range_confidences(&extraction)?;
-    let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
-    let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
-
-    // The ingest is handed to a task DETACHED from this request, so it needs an
-    // owned viewer: a spawned task is `'static` and cannot borrow the caller's.
-    // `Viewer` is not `Clone`; `detach_scoped` is the narrow replacement, and
-    // what it yields is the caller's own scoped read authority and nothing
-    // wider. THAT IS THE WHOLE OF THE CLAIM, said narrowly because the obvious
-    // over-reading is wrong: it constrains the VIEWER the detached task holds,
-    // not the task's database reach. `do_ingest_document` spends this `&Viewer`
-    // on its DS reads; its WRITES are authorised by the transaction it stamps
-    // from the ingesting agent (`begin_author_stamped_tx`), not by this viewer.
-    //
-    // Before any DB read or write, which is the file's own stated convention
-    // two guards up in `do_ingest_document`: fail closed first. On the refusal
-    // arm nothing has been written, so no `papers` row survives an ingest that
-    // was refused. `request_viewer` resolves an
-    // `agents.id` on both transports, so the arm is not reachable today — it is
-    // written as a refusal rather than an `expect` because the state it would
-    // represent is a widening, and those fail closed. `invalid_request` rather
-    // than `internal_error` for the same reason `request_viewer` uses it one
-    // frame up: a denial of authority is not a server fault, and classifying it
-    // as one would send an operator hunting a crash.
-    //
-    // An ELEVATED request is refused before the detach: `detach_scoped`
-    // downgrades it to the principal's scoped viewer, so nothing after this
-    // line could still see that the request was elevated (and read-only).
-    crate::write_identity::refuse_elevated(viewer)?;
-    let viewer = viewer.detach_scoped().ok_or_else(|| {
-        McpError::invalid_request(
-            "ingest_document requires the caller's own read authority",
-            None,
-        )
-    })?;
-
-    let strict = params.refuse_other_scope_copy.unwrap_or(false);
-    let (paper, copies) = preflight_write_authority(
+    ingest_answer(
         server,
-        &viewer,
+        viewer,
         "ingest_document",
+        extraction,
+        IngestOptions {
+            wait: params.wait,
+            visibility: params.visibility,
+            group_id: params.group_id,
+            workflow_id: params.workflow_id,
+            refuse_other_scope_copy: params.refuse_other_scope_copy,
+        },
         auth,
-        &extraction.source,
-        &doi,
-        choice,
-        strict,
     )
-    .await?;
-    preflight_workflow(server, &viewer, "ingest_document", workflow_id).await?;
-    // Warn-only, from the payload, before the walk detaches (backlog 72850d43).
-    let atomicity = extraction_atomicity(&extraction);
-    // `wait` defaults to TRUE (backlog 81d8afe0): a detached walk's failure
-    // reaches only the server log, so the queued answer is the explicit
-    // `wait: false` opt-in, never what a caller gets by naming nothing.
-    if params.wait.unwrap_or(true) {
-        return ingest_in_request(
-            server,
-            &viewer,
-            &extraction,
-            auth,
-            &doi,
-            choice,
-            workflow_id,
-            strict,
-        )
-        .await
-        .map(|r| with_atomicity(r, atomicity));
-    }
-    // Nothing is written before the walk (backlog b995f117): the walk writes the
-    // `papers` row on its own transaction, under the id announced here.
-    let paper_id = paper.id;
-    // A CLONE of the parent, not a fresh `new_shared`: it must carry the
-    // parent's `agent_db_id` cache, `ScopedPool` and `privileged_pool` — the
-    // exact state the preflight above was run against.
-    //
-    // The cache is the load-bearing part. A fresh server has an EMPTY
-    // `agent_db_id`, so the task's `agent_id()` re-ran PR-09's
-    // `ensure_personal_group` on the unstamped pool — the reviving `ON
-    // CONFLICT` — once per ingest rather than once per process. MEASURED by
-    // review (SQL trace of the detached task): agents lookup ->
-    // `epigraph_ensure_personal_group` -> the revoked personal membership is
-    // live again -> `INSERT INTO claims`.
-    let bg = server.clone();
-    let doi_log = doi.clone();
-    // Owned, for the same `'static` reason as the viewer: the detached walk
-    // authors as the request's principal (batch H-b, D1), so it needs the
-    // request's token, not a borrow of it.
-    let auth = auth.cloned();
-    // Tracked, so a stdio process waits for the walk before it exits
-    // (`crate::background`, backlog b928ccc1).
-    server.background.spawn(async move {
-        if let Err(e) = crate::errors::with_correlation_id(
-            "ingest_document",
-            ingest_document_walk(
-                &bg,
-                &viewer,
-                &extraction,
-                auth.as_ref(),
-                choice,
-                Some(paper_id),
-                workflow_id,
-                strict,
-            ),
-        )
-        .await
-        {
-            tracing::error!(
-                target: "tenancy.scoped_write",
-                doi = doi_log,
-                "background ingest_document failed and wrote NOTHING, its papers row \
-                 included (the walk is one transaction): {e:?}"
-            );
-        }
-    });
-    success_json(&queued_response(
-        &doi,
-        paper.title.as_deref().unwrap_or(&title),
-        paper_id,
-        atomicity,
-        &copies,
-    ))
+    .await
 }
 
 /// Inline (typed-param) counterpart to [`ingest_document`]. Takes a
-/// `DocumentExtraction` directly instead of a file path and routes it through
-/// the same [`do_ingest_document`] core, so an MCP client can produce the
-/// hierarchy in-band — without first writing a file it then can't reference.
-/// Identical graph result and idempotency gate as the file-path path.
+/// `DocumentExtraction` directly instead of a file path and runs the same
+/// request ([`epigraph_service::ingest::prepare_ingest`]), so an MCP client can
+/// produce the hierarchy in-band, without first writing a file it then can't
+/// reference. `POST /api/v1/ingest/document` runs it too.
 pub async fn ingest_document_inline(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: IngestDocumentInlineParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
-    // Defaults to TRUE, as in `ingest_document` above (backlog 81d8afe0).
-    let wait = params.wait.unwrap_or(true);
-    let strict = params.refuse_other_scope_copy.unwrap_or(false);
-    let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
-    let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
-    let extraction = params.extraction;
-    let doi = resolve_doi(&extraction);
-    let title = extraction.source.title.clone();
-    // Before any write, for the reason given in `ingest_document` above.
-    ingest_claim_labels(&extraction, &doi)?;
-    refuse_lineage_relationships(&extraction)?;
-    refuse_corroborated_relationships(&extraction)?;
-    refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
-    refuse_bad_author_ids(&extraction)?;
-    refuse_out_of_range_confidences(&extraction)?;
-
-    // Same detached-task ownership requirement, the same refusals (an elevated
-    // request first, before the detach downgrades it) and the same
-    // before-any-DB-write placement as `ingest_document` above.
-    crate::write_identity::refuse_elevated(viewer)?;
-    let viewer = viewer.detach_scoped().ok_or_else(|| {
-        McpError::invalid_request(
-            "ingest_document_inline requires the caller's own read authority",
-            None,
-        )
-    })?;
-
-    let (paper, copies) = preflight_write_authority(
+    let (extraction, options) = params.into_parts();
+    ingest_answer(
         server,
-        &viewer,
+        viewer,
         "ingest_document_inline",
+        extraction,
+        options,
         auth,
-        &extraction.source,
-        &doi,
-        choice,
-        strict,
     )
-    .await?;
-    preflight_workflow(server, &viewer, "ingest_document_inline", workflow_id).await?;
-    // Warn-only, from the payload, before the walk detaches (backlog 72850d43).
-    let atomicity = extraction_atomicity(&extraction);
-    if wait {
-        return ingest_in_request(
-            server,
-            &viewer,
-            &extraction,
-            auth,
-            &doi,
-            choice,
-            workflow_id,
-            strict,
-        )
-        .await
-        .map(|r| with_atomicity(r, atomicity));
-    }
-    // Nothing is written before the walk; see `ingest_document` above.
-    let paper_id = paper.id;
-    // A clone of the parent, sharing its `agent_db_id` cache; see
-    // `ingest_document` above for why a fresh `new_shared` revived revoked
-    // memberships.
-    let bg = server.clone();
-    let doi_log = doi.clone();
-    // Owned, for the same `'static` reason as the viewer: the detached walk
-    // authors as the request's principal (batch H-b, D1), so it needs the
-    // request's token, not a borrow of it.
-    let auth = auth.cloned();
-    // Tracked, so a stdio process waits for the walk before it exits
-    // (`crate::background`, backlog b928ccc1).
-    server.background.spawn(async move {
-        if let Err(e) = crate::errors::with_correlation_id(
-            "ingest_document",
-            ingest_document_walk(
-                &bg,
-                &viewer,
-                &extraction,
-                auth.as_ref(),
-                choice,
-                Some(paper_id),
-                workflow_id,
-                strict,
-            ),
-        )
-        .await
-        {
-            tracing::error!(
-                target: "tenancy.scoped_write",
-                doi = doi_log,
-                "background ingest_document_inline failed and wrote NOTHING, its papers row \
-                 included (the walk is one transaction): {e:?}"
-            );
-        }
-    });
-    success_json(&queued_response(
-        &doi,
-        paper.title.as_deref().unwrap_or(&title),
-        paper_id,
-        atomicity,
-        &copies,
-    ))
+    .await
 }
 
-/// The `wait: true` arm of the two document ingest handlers, which is their
-/// DEFAULT (backlog 81d8afe0): run the walk IN the request and hand its
-/// result, or its error, to the caller. Only an explicit `wait: false`
-/// detaches it.
+/// The two full-document ingest tools' answer: the request the service crate
+/// prepares, then its walk waited for (the DEFAULT, backlog 81d8afe0) or
+/// detached (an explicit `wait: false`).
 ///
-/// Detached, a walk that fails past [`preflight_write_authority`] (a constraint
-/// on one of the document's rows, a refused trace, a malformed axis) reaches
-/// only the server log, and the caller, already told `queued`, can infer it
-/// only from `query_paper`'s claim_count staying 0 (backlog b1924b39). Waiting
-/// is what `ingest_document_spine` already does.
-///
-/// Called AFTER the same `refuse_elevated` / `detach_scoped` / preflight the
-/// detached arm runs, so both modes author under exactly the same authority.
-/// `do_ingest_document` gets-or-creates the `papers` row on the walk's own
-/// transaction, after its verbatim and axis guards, so a walk that fails at
-/// any point leaves no `papers` row, and the error says so.
-#[allow(clippy::too_many_arguments)]
-async fn ingest_in_request(
+/// A waited walk's failure reaches the caller with a correlation id
+/// (`errors::with_correlation_id`) and the note that nothing was written;
+/// detached, it reaches only the server log, and the caller can infer it only
+/// from `query_paper`'s claim_count staying 0 (backlog b1924b39).
+async fn ingest_answer(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
-    extraction: &DocumentExtraction,
+    tool: &'static str,
+    extraction: DocumentExtraction,
+    options: IngestOptions,
     auth: Option<&epigraph_auth::AuthContext>,
-    doi: &str,
-    choice: epigraph_core::VisibilityChoice,
-    workflow_id: Option<Uuid>,
-    strict: bool,
 ) -> Result<CallToolResult, McpError> {
-    crate::errors::with_correlation_id(
-        "ingest_document",
-        ingest_document_walk(
-            server,
-            viewer,
-            extraction,
-            auth,
-            choice,
-            None,
-            workflow_id,
-            strict,
-        ),
-    )
+    let (prepared, viewer) = prepare_ingest(server, viewer, tool, extraction, options, auth)
+        .await
+        .map_err(from_service)?;
+    if !prepared.waits() {
+        return success_json(&prepared.queue(server, viewer, auth, ()));
+    }
+    let answer = crate::errors::with_correlation_id("ingest_document", async {
+        prepared
+            .run(server, &viewer, auth)
+            .await
+            .map_err(from_service)
+    })
     .await
     .map_err(|e| McpError {
         code: e.code,
         message: std::borrow::Cow::from(format!(
-            "{}. The ingest walk is one transaction, so no papers row, claims or edges \
-                 were written for document_key {doi:?}. Fix the cause and retry: a retry is \
-                 safe and converges on existing nodes.",
-            e.message
+            "{}. {}",
+            e.message,
+            prepared.nothing_written_note()
         )),
         data: e.data,
-    })
-}
-
-/// Shared response body for the two queued ingest entry points.
-/// Examples [`extraction_atomicity`] lists; the counts cover every atom.
-const ATOMICITY_EXAMPLES: usize = 10;
-/// Characters of an example atom's text the warning quotes.
-const ATOMICITY_EXAMPLE_CHARS: usize = 200;
-
-/// The warn-only atomicity gate at document ingest (backlog `72850d43`):
-/// every `sections[].paragraphs[].atoms[]` entry is run through
-/// `epigraph_core::atomicity::conjunct_screen`, and the ones that screen
-/// compound are reported. `None` when none does. Paragraph text is not
-/// screened: a paragraph is compound by design, its atoms are not.
-///
-/// Computed from the payload before the walk detaches, so the queued
-/// response carries it too; nothing is refused on it.
-fn extraction_atomicity(extraction: &DocumentExtraction) -> Option<serde_json::Value> {
-    let mut screened = 0usize;
-    let mut compound = 0usize;
-    let mut examples = Vec::new();
-    for (si, section) in extraction.sections.iter().enumerate() {
-        for (pi, paragraph) in section.paragraphs.iter().enumerate() {
-            for (ai, atom) in paragraph.atoms.iter().enumerate() {
-                screened += 1;
-                let screen = epigraph_core::atomicity::conjunct_screen(atom);
-                if !screen.is_compound() {
-                    continue;
-                }
-                compound += 1;
-                if examples.len() < ATOMICITY_EXAMPLES {
-                    examples.push(serde_json::json!({
-                        "section": si,
-                        "paragraph": pi,
-                        "atom": ai,
-                        "sentences": screen.sentences,
-                        "clause_joins": screen.clause_joins,
-                        "quantities": screen.quantities,
-                        "conjunct_count": screen.conjunct_count,
-                        "text": atom.chars().take(ATOMICITY_EXAMPLE_CHARS).collect::<String>(),
-                    }));
-                }
-            }
-        }
-    }
-    (compound > 0).then(|| {
-        serde_json::json!({
-            "atoms_screened": screened,
-            "compound_atoms": compound,
-            "examples": examples,
-            "note": "These atoms appear to assert several independent things (conjunct_count \
-                     >= 2). The ingest proceeds exactly as it would without this warning; \
-                     nothing is refused. Split them \
-                     in the extraction, or later with decompose_claims --redecompose, so a \
-                     dispute can target the one assertion it disputes.",
-        })
-    })
-}
-
-/// `result` with `atomicity` added to its JSON body under `"atomicity"`.
-/// A body that is not one JSON object is returned unchanged.
-fn with_atomicity(
-    mut result: CallToolResult,
-    atomicity: Option<serde_json::Value>,
-) -> CallToolResult {
-    let Some(atomicity) = atomicity else {
-        return result;
-    };
-    let body = result
-        .content
-        .first()
-        .and_then(|c| c.as_text())
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t.text).ok());
-    if let Some(serde_json::Value::Object(mut map)) = body {
-        map.insert("atomicity".to_string(), atomicity);
-        if let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(map)) {
-            result.content[0] = ContentBlock::text(text);
-        }
-    }
-    result
-}
-
-fn queued_response(
-    doi: &str,
-    title: &str,
-    paper_id: Uuid,
-    atomicity: Option<serde_json::Value>,
-    copies: &[DocumentCopy],
-) -> serde_json::Value {
-    let mut note = String::from(
-        "wait=false: DB writes are running as a detached background task, as ONE transaction \
-         that also writes the papers row: for a new document, query_paper(`document_key`) finds \
-         nothing until the walk commits, and a document that never appears means the walk \
-         failed (see the server log); resubmit with wait omitted (it defaults to true) to see \
-         the error. Confirm the writes \
-         landed by query_paper's claim_count rising, not with check_already_ingested, which is \
-         already true after ingest_document_spine or any earlier ingest of this document. \
-         `title` is the title the papers row holds, which an earlier ingest may have set.",
-    );
-    if is_synthetic_key(doi) {
-        note.push_str(
-            " This document has no DOI, so `document_key` was SYNTHESIZED from its identity \
-             — it is the key to poll and label with, not a real DOI. Set source.external_id \
-             to pin the key to your own run id so re-ingests converge on this same node.",
-        );
-    }
-    let mut body = serde_json::json!({
-        "status": "queued",
-        // `paper_id` is the addressable node; `document_key` is what `papers.doi`,
-        // the `doi:<key>` claim label, and check_already_ingested are keyed on.
-        "paper_id": paper_id,
-        "document_key": doi,
-        "synthesized_key": is_synthetic_key(doi),
-        // Retained under its original name for callers that already read it.
-        "doi": doi,
-        "title": title,
-        "note": note,
-    });
-    if let (Some(a), Some(map)) = (atomicity, body.as_object_mut()) {
-        map.insert("atomicity".to_string(), a);
-    }
-    if let (Some(warning), Some(map)) =
-        (other_scope_copy_warning(doi, copies), body.as_object_mut())
-    {
-        map.insert("other_scope_copies".to_string(), serde_json::json!(copies));
-        map.insert("other_scope_warning".to_string(), warning.into());
-    }
-    body
+    })?;
+    success_json(&answer)
 }
 
 /// Gate check: returns `Some(paper_id)` iff a paper of `doi` that `viewer` can
@@ -557,67 +214,13 @@ pub async fn ingest_document_spine(
     params: IngestDocumentSpineParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
-    let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
-    let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
-    crate::errors::with_correlation_id(
-        "ingest_document_spine",
-        spine_walk(
-            server,
-            viewer,
-            &params.extraction,
-            auth,
-            choice,
-            workflow_id,
-            params.refuse_other_scope_copy.unwrap_or(false),
-        ),
-    )
-    .await
-}
-
-/// Parse an ingest's optional `workflow_id` (backlog b7354adc): the
-/// `workflows` row the ingest follows, recorded on the paper's ingest entry.
-/// Whether the caller may read it is checked on a connection
-/// ([`preflight_workflow`], and again in the walk).
-fn parse_ingest_workflow(workflow_id: Option<&str>) -> Result<Option<Uuid>, McpError> {
-    workflow_id
-        .map(|w| {
-            Uuid::parse_str(w.trim())
-                .map_err(|_| invalid_params(format!("workflow_id {w:?} is not a UUID")))
-        })
-        .transpose()
-}
-
-/// Refuse, before anything is written or detached, a `workflow_id` the
-/// caller may not read, on the caller's own stamped read: the ingest is
-/// authored by the request's principal, so its reads are the caller's. The
-/// walk checks again on its own transaction, and migration 366's recorder a
-/// third time.
-async fn preflight_workflow(
-    server: &EpiGraphMcpFull,
-    viewer: &epigraph_db::visibility::Viewer,
-    tool_name: &'static str,
-    workflow_id: Option<Uuid>,
-) -> Result<(), McpError> {
-    let Some(workflow_id) = workflow_id else {
-        return Ok(());
-    };
-    let mut read = server.read_as(viewer, tool_name).await?;
-    let readable = epigraph_db::WorkflowRepository::readable_ids(&mut read, viewer, &[workflow_id])
-        .await
-        .map_err(internal_error)?;
-    if readable.contains(&workflow_id) {
-        Ok(())
-    } else {
-        Err(unreadable_workflow(workflow_id))
-    }
-}
-
-/// Parse an ingest's `visibility` / `group_id` (docs/tenancy/claim-visibility-controls.md).
-fn parse_ingest_visibility(
-    visibility: Option<&str>,
-    group_id: Option<&str>,
-) -> Result<epigraph_core::VisibilityChoice, McpError> {
-    epigraph_core::VisibilityChoice::parse_str(visibility, group_id).map_err(invalid_params)
+    let answer = crate::errors::with_correlation_id("ingest_document_spine", async {
+        ingest_document_spine_request(server, viewer, params, auth)
+            .await
+            .map_err(from_service)
+    })
+    .await?;
+    success_json(&answer)
 }
 
 /// The retention policy lives in `epigraph-ingest` so every ingest path (this
@@ -637,7 +240,6 @@ pub use epigraph_ingest::common::licence::passage_retention_permitted;
 // `from_service` maps it.
 // ────────────────────────────────────────────────────────────────────────────
 
-use epigraph_service::ingest::{is_synthetic_key, resolve_doi, IngestLevels};
 pub use epigraph_service::ingest::{literature_evidence_body, IngestTenancy};
 
 /// The MCP server's embedder is the walk's.
@@ -738,114 +340,6 @@ pub async fn do_ingest_document_spine(
     .await
     .map_err(from_service)?;
     success_json(&response)
-}
-
-/// The handlers' walk ([`epigraph_service::ingest::ingest_document_walk`]),
-/// as the tool's answer.
-#[allow(clippy::too_many_arguments)]
-async fn ingest_document_walk(
-    server: &EpiGraphMcpFull,
-    viewer: &epigraph_db::visibility::Viewer,
-    extraction: &DocumentExtraction,
-    auth: Option<&epigraph_auth::AuthContext>,
-    choice: epigraph_core::VisibilityChoice,
-    group_copy_id: Option<Uuid>,
-    workflow_id: Option<Uuid>,
-    strict: bool,
-) -> Result<CallToolResult, McpError> {
-    let response = epigraph_service::ingest::ingest_document_walk(
-        server,
-        viewer,
-        extraction,
-        auth,
-        choice,
-        group_copy_id,
-        workflow_id,
-        strict,
-    )
-    .await
-    .map_err(from_service)?;
-    success_json(&response)
-}
-
-/// The spine handler's walk ([`epigraph_service::ingest::spine_walk`]), as
-/// the tool's answer.
-async fn spine_walk(
-    server: &EpiGraphMcpFull,
-    viewer: &epigraph_db::visibility::Viewer,
-    extraction: &DocumentExtraction,
-    auth: Option<&epigraph_auth::AuthContext>,
-    choice: epigraph_core::VisibilityChoice,
-    workflow_id: Option<Uuid>,
-    strict: bool,
-) -> Result<CallToolResult, McpError> {
-    let response = epigraph_service::ingest::spine_walk(
-        server,
-        viewer,
-        extraction,
-        auth,
-        choice,
-        workflow_id,
-        strict,
-    )
-    .await
-    .map_err(from_service)?;
-    success_json(&response)
-}
-
-/// [`epigraph_service::ingest::preflight_write_authority`], refusing as the
-/// tool does.
-#[allow(clippy::too_many_arguments)]
-async fn preflight_write_authority(
-    server: &EpiGraphMcpFull,
-    viewer: &epigraph_db::visibility::Viewer,
-    tool_name: &'static str,
-    auth: Option<&epigraph_auth::AuthContext>,
-    source: &epigraph_ingest::document::schema::DocumentSource,
-    doi: &str,
-    choice: epigraph_core::VisibilityChoice,
-    strict: bool,
-) -> Result<(epigraph_db::repos::paper::PlannedPaper, Vec<DocumentCopy>), McpError> {
-    epigraph_service::ingest::preflight_write_authority(
-        server, viewer, tool_name, auth, source, doi, choice, strict,
-    )
-    .await
-    .map_err(from_service)
-}
-
-fn ingest_claim_labels(
-    extraction: &DocumentExtraction,
-    doi: &str,
-) -> Result<Vec<String>, McpError> {
-    epigraph_service::ingest::ingest_claim_labels(extraction, doi).map_err(from_service)
-}
-
-fn refuse_lineage_relationships(extraction: &DocumentExtraction) -> Result<(), McpError> {
-    epigraph_service::ingest::refuse_lineage_relationships(extraction).map_err(from_service)
-}
-
-fn refuse_corroborated_relationships(extraction: &DocumentExtraction) -> Result<(), McpError> {
-    epigraph_service::ingest::refuse_corroborated_relationships(extraction).map_err(from_service)
-}
-
-fn refuse_unresolved_relationship_paths(
-    extraction: &DocumentExtraction,
-    levels: IngestLevels,
-) -> Result<(), McpError> {
-    epigraph_service::ingest::refuse_unresolved_relationship_paths(extraction, levels)
-        .map_err(from_service)
-}
-
-fn refuse_bad_author_ids(extraction: &DocumentExtraction) -> Result<(), McpError> {
-    epigraph_service::ingest::refuse_bad_author_ids(extraction).map_err(from_service)
-}
-
-fn refuse_out_of_range_confidences(extraction: &DocumentExtraction) -> Result<(), McpError> {
-    epigraph_service::ingest::refuse_out_of_range_confidences(extraction).map_err(from_service)
-}
-
-fn unreadable_workflow(workflow_id: Uuid) -> McpError {
-    from_service(epigraph_service::ingest::unreadable_workflow(workflow_id))
 }
 
 #[cfg(test)]
@@ -977,75 +471,5 @@ mod tests {
         .await
         .expect("gate query");
         assert_eq!(hit, Some(paper_id));
-    }
-
-    // --- the warn-only atomicity gate at ingest (backlog 72850d43) ---
-
-    fn extraction_with_atoms(atoms: &[&[&str]]) -> DocumentExtraction {
-        serde_json::from_value(serde_json::json!({
-            "source": {"title": "b42 atomicity"},
-            "sections": [{
-                "title": "s",
-                "paragraphs": atoms.iter().map(|a| serde_json::json!({
-                    // Compound by design: the paragraph is never screened.
-                    "text": "One. Two. Three; four.",
-                    "atoms": a,
-                })).collect::<Vec<_>>(),
-            }],
-        }))
-        .expect("extraction")
-    }
-
-    #[test]
-    fn ingest_atomicity_reports_only_compound_atoms() {
-        let none = extraction_with_atoms(&[&["The pump failed.", "The backup took over."]]);
-        assert!(
-            extraction_atomicity(&none).is_none(),
-            "atomic atoms: no field"
-        );
-
-        let mixed = extraction_with_atoms(&[
-            &["The pump failed."],
-            &[
-                "The pump failed, but the backup took over.",
-                "The alarm rang.",
-            ],
-        ]);
-        let a = extraction_atomicity(&mixed).expect("a compound atom is reported");
-        assert_eq!(a["atoms_screened"], 3);
-        assert_eq!(a["compound_atoms"], 1);
-        let ex = &a["examples"][0];
-        assert_eq!(
-            (
-                ex["section"].clone(),
-                ex["paragraph"].clone(),
-                ex["atom"].clone()
-            ),
-            (0.into(), 1.into(), 0.into())
-        );
-        assert_eq!(ex["conjunct_count"], 2);
-    }
-
-    #[test]
-    fn ingest_atomicity_is_added_to_the_response_body() {
-        let body = queued_response(
-            "10.1/b42",
-            "t",
-            Uuid::nil(),
-            Some(serde_json::json!({"compound_atoms": 1})),
-            &[],
-        );
-        assert_eq!(body["atomicity"]["compound_atoms"], 1);
-        assert_eq!(body["status"], "queued");
-        assert!(queued_response("10.1/b42", "t", Uuid::nil(), None, &[])
-            .get("atomicity")
-            .is_none());
-
-        let result = CallToolResult::success(vec![ContentBlock::text(r#"{"status":"ok"}"#)]);
-        let out = with_atomicity(result, Some(serde_json::json!({"compound_atoms": 2})));
-        let text = out.content[0].as_text().unwrap().text.clone();
-        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["status"], "ok");
-        assert_eq!(v["atomicity"]["compound_atoms"], 2);
     }
 }

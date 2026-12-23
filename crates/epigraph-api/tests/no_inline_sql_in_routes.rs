@@ -98,15 +98,10 @@ const REGISTER: &[(&str, usize)] = &[
     ("belief.rs", 7),
     ("claims.rs", 3),
     ("computation.rs", 4),
-    ("conventions.rs", 2),
+    ("conventions.rs", 1),
     ("cross_source.rs", 1),
     ("crud.rs", 1),
     ("edges.rs", 6),
-    ("experiment_loop.rs", 1),
-    ("graph.rs", 8),
-    ("graph_neighborhood.rs", 1),
-    ("hypothesis.rs", 9),
-    ("papers.rs", 4),
     ("revoke_signature.rs", 6),
     ("search.rs", 2),
     ("submit.rs", 5),
@@ -115,7 +110,7 @@ const REGISTER: &[(&str, usize)] = &[
 /// Total of [`REGISTER`]. Never raise this; lower it with the [`REGISTER`]
 /// row in the same commit. The commit that lowers it says which statements
 /// moved where (`git log -G 'HIGH_WATER: usize =' -- <this file>`).
-const HIGH_WATER: usize = 62;
+const HIGH_WATER: usize = 38;
 
 /// The token that marks an inline query. `sqlx::query`, `sqlx::query_as`,
 /// `sqlx::query_scalar` and their `!` macro forms all start with it. Same

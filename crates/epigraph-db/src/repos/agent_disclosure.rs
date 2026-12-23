@@ -109,10 +109,11 @@ pub const AUTHORED_IDENTITY_KEYS: [&str; 2] = [
 ];
 
 /// Does this edge carry an author's spelling of a name on an agent's
-/// `authored` edge?
+/// `authored` edge, or name the author an operator replaced on its
+/// [`crate::AUTHOR_REPLACEMENT_RELATIONSHIP`] record?
 fn carries_author_identity(source_type: &str, relationship: &str, props: &JsonValue) -> bool {
     source_type == "agent"
-        && relationship == "authored"
+        && (relationship == "authored" || relationship == crate::AUTHOR_REPLACEMENT_RELATIONSHIP)
         && AUTHORED_IDENTITY_KEYS
             .iter()
             .any(|k| props.get(*k).is_some())
@@ -291,6 +292,11 @@ mod tests {
         let plain = serde_json::json!({"position": 0});
         assert!(carries_author_identity("agent", "authored", &named));
         assert!(carries_author_identity("agent", "authored", &replaced));
+        assert!(carries_author_identity(
+            "agent",
+            "author_replacement",
+            &replaced
+        ));
         assert!(!carries_author_identity("agent", "authored", &plain));
         assert!(!carries_author_identity("claim", "authored", &named));
         assert!(!carries_author_identity("agent", "asserts", &named));

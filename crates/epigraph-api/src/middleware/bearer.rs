@@ -381,7 +381,27 @@ macro_rules! require_scope_extractor {
         /// caller has the required scope. Returns 401 if no `AuthContext` is
         /// present (i.e., bearer middleware did not run / inject one), 403 if
         /// the context is present but lacks the scope.
+        ///
+        /// The field is public so a handler can destructure it. To build one
+        /// outside a request, call [`Self::check`]: the bare constructor
+        /// checks nothing.
         pub struct $name(pub AuthContext);
+
+        impl $name {
+            /// The extractor for `auth`, if it holds the required scope.
+            ///
+            /// # Errors
+            /// [`ApiError::Forbidden`] naming the scope, the refusal a request
+            /// gets.
+            pub fn check(auth: AuthContext) -> Result<Self, ApiError> {
+                if !auth.has_scope($scope) {
+                    return Err(ApiError::Forbidden {
+                        reason: format!("Missing required scope: {}", $scope),
+                    });
+                }
+                Ok(Self(auth))
+            }
+        }
 
         #[axum::async_trait]
         impl<S: Send + Sync> axum::extract::FromRequestParts<S> for $name {
@@ -396,12 +416,7 @@ macro_rules! require_scope_extractor {
                         reason: "authentication required".into(),
                     },
                 )?;
-                if !auth.has_scope($scope) {
-                    return Err(ApiError::Forbidden {
-                        reason: format!("Missing required scope: {}", $scope),
-                    });
-                }
-                Ok(Self(auth))
+                Self::check(auth)
             }
         }
     };
@@ -410,6 +425,8 @@ macro_rules! require_scope_extractor {
 require_scope_extractor!(RequireScopeAdmin, "claims:admin");
 require_scope_extractor!(RequireScopeWrite, "claims:write");
 require_scope_extractor!(RequireScopeWebhooksWrite, "webhooks:write");
+require_scope_extractor!(RequireScopeAgentsRead, "agents:read");
+require_scope_extractor!(RequireScopeAgentsWrite, "agents:write");
 // Group management. `groups:write` creates a group (the creator becomes its sole
 // admin); `groups:admin` manages an EXISTING keyed or community group's
 // membership and is checked alongside a live `role='admin'` membership in that
@@ -1032,6 +1049,19 @@ mod require_scope_tests {
             .await
             .expect("should succeed");
         assert!(r.0.has_scope("claims:admin"));
+    }
+
+    #[test]
+    fn check_refuses_a_context_without_the_scope() {
+        let without = parts_with_scopes(&["claims:read", "edges:write"]);
+        let auth = without.extensions.get::<AuthContext>().cloned().unwrap();
+        assert!(matches!(
+            RequireScopeWrite::check(auth),
+            Err(ApiError::Forbidden { reason }) if reason == "Missing required scope: claims:write"
+        ));
+        let with = parts_with_scopes(&["claims:write"]);
+        let auth = with.extensions.get::<AuthContext>().cloned().unwrap();
+        assert!(RequireScopeWrite::check(auth).is_ok());
     }
 
     #[tokio::test]

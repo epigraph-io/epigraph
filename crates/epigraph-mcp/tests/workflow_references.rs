@@ -420,6 +420,7 @@ async fn find_flat_and_hierarchical(
         server,
         viewer,
         FindWorkflowParams {
+            space: None,
             portability: None,
             goal: goal.to_string(),
             min_truth: None,

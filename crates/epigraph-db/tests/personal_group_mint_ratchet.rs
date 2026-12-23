@@ -354,17 +354,12 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
          answer: a revoked or reader membership is refused, never revived (migration 105).",
     ),
     (
-        "epigraph-api/src/routes/conventions.rs",
-        "default_decl_for_author_pool",
-        1,
-        "`share_skill`'s shared copy on `state.db_pool` (unstamped), as the system agent. \
-         Definer answer.",
-    ),
-    (
         "epigraph-api/src/routes/hypothesis.rs",
-        "default_decl_for_author_pool",
+        "default_decl_for_author",
         1,
-        "Hypothesis route on `state.db_pool` (unstamped). Definer answer.",
+        "Hypothesis route, the CALLER's own declaration on a `state.db_pool` connection \
+         (unstamped) it keeps only to resolve the caller's viewer again when the call created \
+         the group. Definer answer: a revoked membership is refused, never revived.",
     ),
     (
         "epigraph-api/src/routes/papers.rs",

@@ -1167,7 +1167,16 @@ pub const SEAL_DELETE_TABLES: &[&str] = &[
     "reasoning_traces",
     "challenges",
     "experiment_triples",
+    "claim_embeddings",
 ];
+
+/// Tables keyed on an EVIDENCE row whose rows a seal deletes, for the evidence
+/// rows it encrypts.
+///
+/// `evidence_embeddings` (migration 449) holds vectors computed from evidence
+/// plaintext. Another group's evidence on the claim is not sealed
+/// ([`SEAL_EVIDENCE_OWNER_PREDICATE`]) and keeps its vectors.
+pub const SEAL_DELETE_EVIDENCE_TABLES: &[&str] = &["evidence_embeddings"];
 
 /// The [`SEAL_DELETE_TABLES`] whose WRITER-OWNED rows a seal KEEPS.
 ///
@@ -3969,6 +3978,8 @@ impl PrivatizationRepository {
     ///    this table omits and the applied schema requires. Only the rows the
     ///    claim's owner holds ([`SEAL_EVIDENCE_OWNER_PREDICATE`], ruling R-78),
     ///    selected by one read first, whatever evidence the commit names.
+    ///    Then the rows of [`SEAL_DELETE_EVIDENCE_TABLES`] for the same
+    ///    evidence, which the blanking UPDATE does not reach.
     /// 7. The derived-extraction DELETEs, over
     ///    [`SEAL_DELETE_TABLES`], keeping the writer-owned rows of
     ///    [`SEAL_KEEPS_WRITER_OWNED`] (an outsider's challenge, ruling R-5).
@@ -4213,8 +4224,8 @@ impl PrivatizationRepository {
         //     with `recompute_centroid_for_theme`'s definitions. Written
         //     unconditionally, so a theme left with no embedded member gets a
         //     NULL centroid and a zero count rather than keeping the sealed
-        //     vector (it is unassignable until re-seeded, which the
-        //     alternative would not be, and the alternative is the leak).
+        //     vector (it is unassignable until it is settled, below, which
+        //     the alternative would not be, and the alternative is the leak).
         //     `centroid_3072` is the same channel one column over (backlog
         //     288801f8): `scripts/seed_themes_from_textbooks.py` seeds it as
         //     the mean of the L1 claim's and its `decomposes_to` descendants'
@@ -4236,8 +4247,11 @@ impl PrivatizationRepository {
         //     vector is diluted by the other members there, but it is the same
         //     class of leak and needs a one-off recompute of seeded centroids
         //     from their current members.
-        //     Nothing retires or re-seeds a theme this leaves with no embedded
-        //     member; that is a maintenance decision, not the seal's.
+        //     A theme this leaves with no embedded member is re-seeded or
+        //     retired by maintenance, not here (deleting a theme takes the
+        //     maintenance role): the Atlas nightly runs
+        //     `ClaimThemeRepository::settle_seal_emptied_themes`, which finds
+        //     it through the record written below.
         //     An unseal does not restore `theme_id`; the unthemed-assignment
         //     sweep re-themes the claim once it is re-embedded.
         let themes: Vec<Uuid> = sqlx::query_scalar::<_, Uuid>(
@@ -4290,8 +4304,9 @@ impl PrivatizationRepository {
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
             // Reported, not retired: a theme left with no embedded member is
-            // unassignable until it is re-seeded or retired, and which of the
-            // two is a maintenance decision (backlog 288801f8). A theme that
+            // unassignable until the nightly's
+            // `ClaimThemeRepository::settle_seal_emptied_themes` re-seeds or
+            // retires it (backlog 288801f8). A theme that
             // keeps a 1536-d centroid but loses its 3072-d one is reported
             // too: it drops out of the count the search route uses to pick
             // the 3072 index.
@@ -4307,7 +4322,8 @@ impl PrivatizationRepository {
                 tracing::warn!(
                     themes = ?emptied,
                     "this seal's transaction leaves these themes with no embedded member \
-                     (if it commits): no centroid, so unassignable until re-seeded or retired"
+                     (if it commits): no centroid, so unassignable until the Atlas nightly re-seeds or \
+                     retires them"
                 );
             }
             if !lost_3072.is_empty() {
@@ -4487,6 +4503,22 @@ impl PrivatizationRepository {
             .execute(&mut *conn)
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
+
+            // The per-space vectors of the same rows (migration 449), which
+            // the blanking above does not reach. AFTER it, on purpose: a
+            // vector writer holds the evidence row's lock until it commits,
+            // so the UPDATE waits for it and this statement's snapshot then
+            // sees its row. The other way round the row would be missed and
+            // 449's commit-time check would abort the seal.
+            for table in SEAL_DELETE_EVIDENCE_TABLES {
+                sqlx::query(&format!(
+                    "DELETE FROM public.{table} WHERE evidence_id = ANY($1)"
+                ))
+                .bind(&evidence_ids)
+                .execute(&mut *conn)
+                .await
+                .map_err(|source| DbError::QueryFailed { source })?;
+            }
         }
 
         // 7. The derived extractions. Deleted, not encrypted. EXCEPT an

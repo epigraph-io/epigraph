@@ -3,6 +3,8 @@
 -- `search_path` lists `pg_temp` last; every trigger function pins one) back
 -- out, in ONE transaction, on the migration (superuser) DSN.
 --
+-- IF MIGRATION 447 IS APPLIED, run docs/runbooks/447-undo.sql FIRST (its ORDER note says what fails otherwise).
+--
 -- READ FIRST: no binary depends on 271, so nothing needs rolling back first.
 -- Undoing it RE-OPENS the defect 271 closes: the nine functions below whose
 -- path omits `pg_temp` search the caller's temporary schema first again, and

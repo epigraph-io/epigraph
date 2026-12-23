@@ -20,6 +20,7 @@ use axum::Extension;
 use axum::Json;
 use epigraph_api::errors::ApiError;
 use epigraph_api::middleware::bearer::AuthContext;
+use epigraph_api::middleware::bearer::RequireScopeWrite;
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::middleware::ClientType;
 use epigraph_api::routes::edges::{create_edge, CreateEdgeRequest};
@@ -173,7 +174,8 @@ async fn the_supersede_route_still_writes_its_lineage_edge(pool: PgPool) {
     let (_, Json(resp)) = supersede_claim(
         ViewerExtractor(viewer(&pool, h).await),
         State(state.clone()),
-        auth(h, &["claims:write"]),
+        RequireScopeWrite::check(auth(h, &["claims:write"]).expect("a token").0)
+            .expect("the token holds claims:write"),
         Path(old),
         Json(SupersedeRequest {
             content: "k12a the restated claim".to_string(),

@@ -33,8 +33,8 @@ def maintenance_dsn():
     neither is set — lives in `scripts/maintenance_dsn.py` and is stated once
     there, because nineteen scripts share it and nineteen copies of a guard is
     nineteen places for it to drift. Read that module for why the precedence
-    needs a guard at all and why privilege is deliberately not asserted in
-    Python.
+    needs a guard at all. Privilege is checked on the connection, by the
+    scripts that write (`maintenance_dsn.require_maintenance_session`).
 
     Why the theme pipeline in particular needs it: it enumerates, re-clusters
     and UPDATEs the whole claim corpus, so once RLS is active (PR-17) an

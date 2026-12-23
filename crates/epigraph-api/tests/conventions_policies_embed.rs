@@ -13,13 +13,11 @@
 //! `claim_routes_bind_the_caller.rs` do, in the deployment shape each one
 //! works in:
 //!
-//! * `share_skill` writes on the raw `db_pool` and embeds through
-//!   `conventions.rs::embed_created_claim` on it, so its state's raw pool is
-//!   the harness superuser (a deployment on a privileged DSN);
-//! * `learn_convention` writes on a transaction stamped with its caller and
-//!   embeds after the commit through `AppState::embed_claim_as` on the
-//!   caller's stamp (backlog 1c822492). It runs on both shapes: on the
-//!   application role the vector must land through the stamped pool alone;
+//! * `share_skill` and `learn_convention` write on a transaction stamped with
+//!   their caller and embed after the commit through `AppState::embed_claim_as`
+//!   on the caller's stamp (backlogs d7368e01, 1c822492). `share_skill` runs on
+//!   the application role, where the vector must land through the stamped pool
+//!   alone; `learn_convention` runs there and on a privileged raw pool too;
 //! * `create_challenge` writes on a transaction stamped with the caller, so it
 //!   runs on the application role, as a human whose agent is the system agent.
 //!
@@ -48,7 +46,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
     as_role, database_url_for, downgraded_pool, seed_agent_with_group, seed_human_operator,
-    seed_public_claim,
+    seed_public_claim, verb_team_group,
 };
 
 fn mock_embedder() -> std::sync::Arc<dyn EmbeddingService> {
@@ -142,12 +140,30 @@ async fn assert_learn_convention_embeds(pool: PgPool, state: AppState) {
     );
 }
 
+/// A public claim labelled `workflow`, the only kind `share_skill` copies.
+async fn public_workflow(pool: &PgPool, author: Uuid, content: &str) -> Uuid {
+    let id = seed_public_claim(pool, author, content).await;
+    sqlx::query("UPDATE claims SET labels = ARRAY['workflow'] WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("label the workflow");
+    id
+}
+
+/// A sharer and the one team it writes, which `share_skill` then implies.
+async fn sharer_with_a_team(pool: &PgPool) -> Uuid {
+    let (sharer, _) = seed_human_operator(pool, "sharer").await;
+    verb_team_group(pool, "sharer team", sharer).await;
+    sharer
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn share_skill_embeds_the_shared_copy(pool: PgPool) {
-    let state = privileged_raw_state(&pool).await;
+    let state = app_role_state(&pool).await;
     let (author, _) = seed_agent_with_group(&pool, "workflow-author").await;
-    let (sharer, _) = seed_agent_with_group(&pool, "sharer").await;
-    let workflow = seed_public_claim(&pool, author, "a workflow worth sharing").await;
+    let sharer = sharer_with_a_team(&pool).await;
+    let workflow = public_workflow(&pool, author, "a workflow worth sharing").await;
 
     let Some(Extension(write)) = token(sharer, ClientType::Service, "claims:write") else {
         unreachable!("token always returns a context")
@@ -160,6 +176,7 @@ async fn share_skill_embeds_the_shared_copy(pool: PgPool) {
         State(state),
         Json(ShareSkillRequest {
             workflow_id: workflow,
+            group_id: None,
         }),
     )
     .await
@@ -182,16 +199,16 @@ async fn share_skill_embeds_the_shared_copy(pool: PgPool) {
 async fn share_skill_stores_a_vector_only_from_the_owning_provider(pool: PgPool) {
     use epigraph_api::embedding_restore::EmbeddingProviderKind;
     let (author, _) = seed_agent_with_group(&pool, "gate-workflow-author").await;
-    let (sharer, _) = seed_agent_with_group(&pool, "gate-sharer").await;
+    let sharer = sharer_with_a_team(&pool).await;
     for (provider, stores) in [
         (EmbeddingProviderKind::Mock, false),
         (EmbeddingProviderKind::Jina, false),
         (EmbeddingProviderKind::OpenAi, true),
     ] {
-        let state = privileged_raw_state(&pool)
+        let state = app_role_state(&pool)
             .await
             .with_embedding_provider(provider);
-        let workflow = seed_public_claim(
+        let workflow = public_workflow(
             &pool,
             author,
             &format!("a workflow shared under {provider:?}"),
@@ -206,6 +223,7 @@ async fn share_skill_stores_a_vector_only_from_the_owning_provider(pool: PgPool)
             State(state),
             Json(ShareSkillRequest {
                 workflow_id: workflow,
+                group_id: None,
             }),
         )
         .await

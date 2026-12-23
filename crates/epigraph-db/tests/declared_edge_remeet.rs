@@ -357,7 +357,7 @@ async fn the_propagation_agrees_with_the_privatization_re_meet(pool: PgPool) {
 /// re-tenant, goes back on its exact declaration `(W)`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn publicize_never_widens_a_declared_edge(pool: PgPool) {
-    let (x, p) = fixture::seed_agent_with_group(&pool, "publicizer-p").await;
+    let (x, p) = fixture::seed_human_operator(&pool, "publicizer-p").await;
     let (w, h) = fixture::seed_agent_with_group(&pool, "writer-h").await;
     let a = fixture::seed_public_claim(&pool, x, "public A, to publicize").await;
     let a2 = fixture::seed_public_claim(&pool, x, "public A2, to publicize").await;
@@ -430,7 +430,7 @@ async fn publicize_never_widens_a_declared_edge(pool: PgPool) {
 /// A T-only reader reads none of them.
 #[sqlx::test(migrations = "../../migrations")]
 async fn share_never_re_owns_a_declared_edge_to_the_team(pool: PgPool) {
-    let (x, p) = fixture::seed_agent_with_group(&pool, "sharer-p").await;
+    let (x, p) = fixture::seed_human_operator(&pool, "sharer-p").await;
     let (w, h) = fixture::seed_agent_with_group(&pool, "writer-h").await;
     let team = team_with_writer(&pool, x).await;
     let a = fixture::seed_public_claim(&pool, x, "public A, to share").await;
@@ -812,7 +812,7 @@ async fn the_284_repair_narrows_what_the_old_re_meets_exposed(pool: PgPool) {
     let (w, h) = fixture::seed_agent_with_group(&pool, "writer-h").await;
     let (_g_agent, g) = fixture::seed_agent_with_group(&pool, "group-g").await;
     let (_g2_agent, g2) = fixture::seed_agent_with_group(&pool, "group-g2").await;
-    let (x, p) = fixture::seed_agent_with_group(&pool, "publicizer-p").await;
+    let (x, p) = fixture::seed_human_operator(&pool, "publicizer-p").await;
     let claim = |label: &'static str, who: Uuid| {
         let pool = pool.clone();
         async move { fixture::seed_public_claim(&pool, who, label).await }

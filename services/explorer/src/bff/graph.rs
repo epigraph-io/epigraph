@@ -62,8 +62,8 @@ pub const VISIBLE_NODE_CAP: usize = 150;
 /// Per-viewer cache lifetime of `/bff/themes` and `/bff/communities`.
 pub const OVERVIEW_TTL: Duration = Duration::from_secs(60);
 /// Most themes / supernodes an overview returns (themes: upstream pages at
-/// 200 and `/bff/themes` walks at most 3 pages; supernodes: upstream is
-/// unbounded).
+/// 200 and `/bff/themes` walks at most 3 pages; supernodes: the `limit`
+/// `/bff/communities` sends).
 pub const OVERVIEW_ITEM_CAP: usize = 500;
 /// Most cluster edges an overview returns.
 pub const OVERVIEW_EDGE_CAP: usize = 2000;
@@ -455,7 +455,8 @@ pub struct CommunitiesBody {
     pub supernodes: Vec<SupernodeItem>,
     /// Only edges between returned supernodes, ≤ [`OVERVIEW_EDGE_CAP`].
     pub cluster_edges: Vec<WeightedEdge>,
-    /// Supernodes upstream returned, before [`OVERVIEW_ITEM_CAP`].
+    /// Supernodes the viewer can read a member of, before
+    /// [`OVERVIEW_ITEM_CAP`]: upstream's `total_supernodes`.
     pub total: usize,
     pub truncated: bool,
 }
@@ -473,7 +474,11 @@ pub struct SupernodeItem {
 }
 
 pub fn communities_body(o: CommunitiesOverview, links: &Links) -> CommunitiesBody {
-    let total = o.supernodes.len();
+    let delivered = o.supernodes.len();
+    let total = o
+        .total_supernodes
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(delivered);
     let supernodes: Vec<SupernodeItem> = o
         .supernodes
         .into_iter()
@@ -502,7 +507,9 @@ pub fn communities_body(o: CommunitiesOverview, links: &Links) -> CommunitiesBod
         generated_at: o.generated_at,
         degraded: o.degraded,
         status: o.status,
-        truncated: total > OVERVIEW_ITEM_CAP || cluster_edges.len() < edges_total,
+        truncated: o.truncated == Some(true)
+            || total > supernodes.len()
+            || cluster_edges.len() < edges_total,
         supernodes,
         cluster_edges,
         total,
@@ -614,7 +621,11 @@ async fn communities(State(state): State<AppState>, user: SignedIn) -> Result<Re
     {
         return Ok(private_json(&*hit));
     }
-    let body = communities_body(api.communities_overview().await?, &state.links);
+    let body = communities_body(
+        api.communities_overview(OVERVIEW_ITEM_CAP, OVERVIEW_EDGE_CAP)
+            .await?,
+        &state.links,
+    );
     if let Some(k) = key {
         state.cache.insert(k, Arc::new(body.clone()), OVERVIEW_TTL);
     }
@@ -934,5 +945,20 @@ mod tests {
             "edge to an unreturned supernode"
         );
         assert!(body.truncated);
+        assert_eq!(body.total, 1, "no upstream total: the count returned");
+
+        // `total` is upstream's count before the limit, and either upstream
+        // signal of a cut is a truncation.
+        for (total, cut, truncated) in [(1, false, false), (1, true, true), (900, true, true)] {
+            let body = communities_body(
+                serde_json::from_value(json!({
+                    "supernodes": [{"cluster_id": uuid(1), "size": 3}],
+                    "cluster_edges": [], "total_supernodes": total, "truncated": cut
+                }))
+                .unwrap(),
+                &links(),
+            );
+            assert_eq!((body.total, body.truncated), (total, truncated));
+        }
     }
 }

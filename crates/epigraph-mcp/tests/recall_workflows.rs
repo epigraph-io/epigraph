@@ -96,6 +96,7 @@ async fn recall_include_workflows_true_returns_matching_workflow(pool: PgPool) {
 
     let server = build_test_server(pool);
     let params = RecallParams {
+        space: None,
         query: "zylophonic beacon".to_string(),
         min_truth: Some(0.0),
         limit: Some(10),
@@ -166,6 +167,7 @@ async fn recall_include_workflows_false_excludes_workflow_only_match(pool: PgPoo
 
     let server = build_test_server(pool);
     let params = RecallParams {
+        space: None,
         query: "zylophonic beacon".to_string(),
         min_truth: Some(0.0),
         limit: Some(10),

@@ -276,6 +276,24 @@ const DELIBERATELY_UNCOVERED: &[(&str, &str, &str)] = &[
          DELETE policy default-denies every non-superuser role, and 130 grants DELETE to \
          nobody.",
     ),
+    // ---- Migration 459: a prompt snapshot's named parts. ---------------------
+    (
+        "agent_prompt_snapshot_parts",
+        "UPDATE",
+        "A prompt snapshot's part (459) is the record of what an agent ran; a changed prompt is \
+         a new snapshot. Under FORCE the absent UPDATE policy default-denies every \
+         non-superuser role, 459 grants UPDATE to nobody, and its append-only guards refuse \
+         UPDATE, DELETE and TRUNCATE for every role, a superuser included, short of disabling \
+         triggers.",
+    ),
+    (
+        "agent_prompt_snapshot_parts",
+        "DELETE",
+        "A prompt snapshot's part (459) is never deleted, as its snapshot (161). Under FORCE \
+         the absent DELETE policy default-denies every non-superuser role, 459 grants DELETE to \
+         nobody, and its append-only guards refuse UPDATE, DELETE and TRUNCATE for every role, \
+         a superuser included, short of disabling triggers.",
+    ),
     // ---- Migration 161: agent identity lineage. -----------------------------
     (
         "agent_prompt_blobs",
@@ -532,11 +550,13 @@ const PROTECTED: &[&str] = &[
     "pending_admin_acts",
     "agent_prompt_blobs",
     "agent_prompt_snapshots",
+    // The parts of a snapshot (459), as 161's three.
+    "agent_prompt_snapshot_parts",
     "agent_succession",
     "group_role_bindings",
     "role_agents",
     "workflows",
-    "atlas_map_epochs",
+    "readable_set_epochs",
     "atlas_map_runs",
     "atlas_map_levels",
     "workflow_outcome_reports",
@@ -568,6 +588,9 @@ const PROTECTED: &[&str] = &[
     // Migration 442 (backlog 15fc940e): maintenance-only, one bypass-only policy
     // for every command.
     "experiment_entities",
+    // Migration 449 (backlog 770e32e0): a vector carries its evidence row's
+    // tenancy.
+    "evidence_embeddings",
 ];
 
 // ===========================================================================
@@ -1983,6 +2006,16 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              077's attribution arms; a seal's touched-theme record needs one of the two session \
              arms beside it (`epigraph_bypass()` / `epigraph_definer_bypass()`).",
         ),
+        (
+            "security_events_claim_reopen_privileged",
+            "claim.reopen.transitional",
+            "446's RESTRICTIVE insert policy: its row-only arm (the event type is not \
+             `claim.reopen.transitional`) says WHICH rows the restriction applies to, and grants \
+             nothing. A restrictive policy is AND-ed with the permissive `security_events_append`, \
+             so every other row still needs 077's attribution arms; a reopen's audit row needs one \
+             of the two session arms beside it (`epigraph_bypass()` / `epigraph_definer_bypass()`, \
+             each with `created_at = now()`), i.e. the maintenance session or 446's audit trigger.",
+        ),
     ];
 
     let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
@@ -2398,6 +2431,13 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
         "migration 371 (backlog 44146638): which ingest author record an admin linked to \
          which person; REVOKE ALL from epigraph_app, written through the two admin verbs and \
          read through epigraph_agent_identity_links_of only",
+    ),
+    (
+        "provenance_log_written_tenancy",
+        "migration 457 (backlog 4e88eb1c): the pair each provenance_log row with a payload was \
+         written under, which names a record's former group; REVOKE ALL from epigraph_app, \
+         written by the provenance_log AFTER INSERT definer and read by its follow definer and \
+         the epigraph-operator follow check only",
     ),
     (
         "team_authority_readers",

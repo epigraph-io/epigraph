@@ -113,6 +113,9 @@ pub mod mcp_tools;
 /// HTTP twins of MCP read tools that had no route (backlog fff61b9e).
 #[cfg(feature = "db")]
 pub mod mcp_twins;
+/// HTTP twins of MCP write tools that had no route (backlog fff61b9e).
+#[cfg(feature = "db")]
+pub mod mcp_write_twins;
 #[cfg(feature = "db")]
 pub mod methods;
 #[cfg(test)]
@@ -138,6 +141,7 @@ pub mod reasoning;
 /// The caller's own recall history (`GET /api/v1/recall-events`).
 #[cfg(feature = "db")]
 pub mod recall_events;
+pub mod records;
 pub mod revoke_signature;
 /// The Rulings Docket read API (`GET /api/v1/rulings/...`).
 #[cfg(feature = "db")]
@@ -1218,6 +1222,8 @@ pub fn create_router_with_extensions(
         )
         .route("/api/v1/evidence", get(crud::list_evidence))
         .route("/api/v1/evidence/:id", get(edges::get_evidence))
+        // The record addresses the provenance exports mint.
+        .route("/r/:kind/:id", get(records::see_record))
         .route(
             "/api/v1/claims/:id/provenance",
             get(edges::claim_provenance),
@@ -1366,6 +1372,16 @@ pub fn create_router_with_extensions(
         // available to an authenticated caller over MCP `list_tools`, so an
         // anonymous copy only gave a scanner a free capability map.
         .route("/api/v1/mcp/tools", get(mcp_tools::list_mcp_tools))
+        // HTTP twins of MCP write tools (backlog fff61b9e): the caller is the
+        // author, the API's own key signs. See `routes/mcp_write_twins.rs`.
+        .route(
+            "/api/v1/ingest/document",
+            post(mcp_write_twins::ingest_document_inline),
+        )
+        .route(
+            "/api/v1/ingest/document/spine",
+            post(mcp_write_twins::ingest_document_spine),
+        )
         // HTTP twins of MCP read tools (backlog fff61b9e): each runs the
         // tool's own function on the caller's stamped read, under the tool's
         // scope. See `routes/mcp_twins.rs`.

@@ -217,10 +217,10 @@ fn held(meet: &BoundaryMeet) -> Vec<(Uuid, String, bool)> {
 // 1. The record (migration 260's trigger)
 // ===========================================================================
 
-/// A declaration is recorded from what `edges_tenancy` KEPT, never from what
-/// the caller bound: a group edge between two public claims records its
-/// tuple; a forged declaration on a derived edge (public, or a mixed edge the
-/// meet re-owns) records nothing.
+/// A declaration is recorded from the TUPLE the INSERT bound, never from the
+/// `declared_*` columns a caller bound: a group edge records its tuple, between
+/// two public claims (260) and on a private one (450); a public edge records
+/// nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_trigger_records_a_declaration_and_never_a_forged_one(pool: PgPool) {
     let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
@@ -271,8 +271,9 @@ async fn the_trigger_records_a_declaration_and_never_a_forged_one(pool: PgPool) 
     assert_eq!(tuple(&pool, mixed_forged).await, t(h, "group", None));
     assert_eq!(
         declaration(&pool, mixed_forged).await,
-        (None, None),
-        "a mixed edge takes the meet: derived, whatever the caller bound"
+        (Some(h), None),
+        "the tuple the INSERT declared is recorded on a private end too (450), \
+         and never the caller's own `declared_*`"
     );
 
     // A co-owned declaration records its co-owner (privileged: no single

@@ -348,7 +348,7 @@ const SNAPSHOT_TABLES: &[&str] = &[
     "mass_functions",
     "groups",
     "group_memberships",
-    "atlas_layout_epoch",
+    "readable_set_epochs",
 ];
 
 async fn snapshot(pool: &PgPool) -> BTreeMap<String, Vec<String>> {
@@ -359,12 +359,18 @@ async fn snapshot(pool: &PgPool) -> BTreeMap<String, Vec<String>> {
         } else {
             ""
         };
-        let rows: Vec<String> = sqlx::query_scalar(&format!(
-            "SELECT (to_jsonb(x){strip})::text FROM {t} x ORDER BY 1"
-        ))
-        .fetch_all(pool)
-        .await
-        .unwrap_or_else(|e| panic!("snapshot {t}: {e}"));
+        // The narrowing counter alone: a shift bumps the other two on the way
+        // back as well, so the whole row never returns to what it was.
+        let sql = if *t == "readable_set_epochs" {
+            "SELECT narrowed_n::text FROM readable_set_epochs WHERE visibility = 'public'"
+                .to_string()
+        } else {
+            format!("SELECT (to_jsonb(x){strip})::text FROM {t} x ORDER BY 1")
+        };
+        let rows: Vec<String> = sqlx::query_scalar(&sql)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|e| panic!("snapshot {t}: {e}"));
         out.insert((*t).to_string(), rows);
     }
     out

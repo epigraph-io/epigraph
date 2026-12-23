@@ -29,7 +29,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use epigraph_cli::embed_backfill::{backfill_claims, backfill_workflow_goal_embeddings};
 use epigraph_cli::reembed::{run, ReembedConfig, ReembedTarget};
+use epigraph_db::{ClaimRepository, WorkflowRepository};
 use epigraph_embeddings::{
     EmbeddingConfig, EmbeddingError, EmbeddingService, MockProvider, TokenUsage,
 };
@@ -359,6 +361,130 @@ async fn reembed_rechecks_the_opt_out_at_write_time(pool: PgPool) {
         summary.rows_written, 1,
         "only the still-owed claim is written"
     );
+}
+
+/// A provider that records what it is sent and runs `sql` during its first
+/// request.
+struct ChangesRowsOnce {
+    pool: PgPool,
+    sql: std::sync::Mutex<Vec<String>>,
+    sent: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl EmbeddingService for ChangesRowsOnce {
+    async fn generate(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        self.sent.lock().expect("sent").push(text.to_string());
+        let sql = std::mem::take(&mut *self.sql.lock().expect("sql"));
+        for statement in sql {
+            sqlx::query(&statement)
+                .execute(&self.pool)
+                .await
+                .expect("change the row");
+        }
+        Ok(vec![0.01; 1536])
+    }
+
+    async fn batch_generate(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        unreachable!("the backfill sends one text at a time")
+    }
+
+    fn dimension(&self) -> usize {
+        1536
+    }
+
+    fn token_usage(&self) -> TokenUsage {
+        TokenUsage::default()
+    }
+
+    fn reset_token_usage(&self) {}
+
+    async fn health_check(&self) -> Result<(), EmbeddingError> {
+        Ok(())
+    }
+}
+
+/// Both legs read each text just before they send it: a claim retired, sealed,
+/// marked as telemetry or opted out after the selection, and a goal opted out
+/// or filled by another writer after it, are not sent. They count as neither
+/// written nor failed, so they do not make the run exit 2.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_backfill_does_not_send_what_changed_after_the_selection(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "backfill-turn").await;
+    let opted_out = seed_workflow(&pool, "opted-out goal", true).await;
+    let mut claims = Vec::new();
+    for text in ["first", "retired", "telemetry", "opted out", "sealed"] {
+        claims.push(viewer_fixture::seed_group_claim(&pool, agent, group, text).await);
+    }
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let rows = ClaimRepository::find_claims_needing_embeddings(&pool, &viewer, 100)
+        .await
+        .expect("select claims");
+    assert_eq!(rows.len(), 5, "CALIBRATION: all five are owed a vector");
+    let provider = ChangesRowsOnce {
+        pool: pool.clone(),
+        sql: std::sync::Mutex::new(vec![
+            format!(
+                "UPDATE claims SET is_current = false WHERE id = '{}'",
+                claims[1]
+            ),
+            format!(
+                "UPDATE claims SET labels = ARRAY['telemetry'] WHERE id = '{}'",
+                claims[2]
+            ),
+            format!(
+                "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                 relationship) VALUES (gen_random_uuid(), '{opted_out}', 'workflow', '{}', \
+                 'claim', 'executes')",
+                claims[3]
+            ),
+            format!(
+                "INSERT INTO group_key_epochs (group_id, epoch, status) \
+                 VALUES ('{group}', 0, 'active')"
+            ),
+            format!(
+                "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, \
+                 encrypted_content) VALUES ('{}', '{group}', 0, 'fully_private', ''::bytea)",
+                claims[4]
+            ),
+        ]),
+        sent: std::sync::Mutex::default(),
+    };
+    let done = backfill_claims(&pool, &viewer, &provider, rows).await;
+    assert_eq!(*provider.sent.lock().expect("sent"), ["first"]);
+    assert_eq!(done, (1, 0));
+    for (i, claim) in claims.iter().enumerate() {
+        assert_eq!(has(&pool, "embedding", *claim).await, i == 0, "claim {i}");
+    }
+
+    let goals = [
+        seed_workflow(&pool, "goal one", false).await,
+        seed_workflow(&pool, "goal two", false).await,
+        seed_workflow(&pool, "goal three", false).await,
+    ];
+    let rows = WorkflowRepository::find_needing_goal_embedding(&pool, 100)
+        .await
+        .expect("select goals");
+    assert_eq!(rows.len(), 3, "CALIBRATION: all three are owed a vector");
+    let provider = ChangesRowsOnce {
+        pool: pool.clone(),
+        sql: std::sync::Mutex::new(vec![
+            format!(
+                "UPDATE workflows SET embed_opt_out = true WHERE id = '{}'",
+                goals[1]
+            ),
+            format!(
+                "UPDATE workflows SET goal_embedding = array_fill(0.02::real, ARRAY[1536])::vector \
+                  WHERE id = '{}'",
+                goals[2]
+            ),
+        ]),
+        sent: std::sync::Mutex::default(),
+    };
+    let done = backfill_workflow_goal_embeddings(&pool, &provider, rows).await;
+    assert_eq!(*provider.sent.lock().expect("sent"), ["goal one"]);
+    assert_eq!((done.candidates, done.written, done.failed), (3, 1, 0));
+    assert!(!has_goal(&pool, goals[1]).await);
 }
 
 /// The `live_missing` audit query in CLAUDE.md ("Auditing the gap"), read

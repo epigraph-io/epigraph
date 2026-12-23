@@ -29,7 +29,7 @@ use viewer_fixture as fixture;
 
 const BIN: &str = env!("CARGO_BIN_EXE_epigraph-operator");
 const DSN_ENV: &str = "EPIGRAPH_OPERATOR_MAINTENANCE_DSN";
-const ALL: &str = "A,A2,B,C1,C2,C3,D,E";
+const ALL: &str = "A,A2,B,C1,C2,C3,D,D2,E";
 
 struct Run {
     code: i32,
@@ -93,6 +93,18 @@ fn scratch_dir() -> PathBuf {
 
 /// A dry run (`apply = None`) or an apply of the reviewed dry run.
 fn audit(dsn: &str, operator: Uuid, classes: &str, out: &Path, apply: Option<&Path>) -> Run {
+    audit_with(dsn, operator, classes, out, apply, &[])
+}
+
+/// [`audit`] with more options.
+fn audit_with(
+    dsn: &str,
+    operator: Uuid,
+    classes: &str,
+    out: &Path,
+    apply: Option<&Path>,
+    extra: &[&str],
+) -> Run {
     let op = operator.to_string();
     let mut args = vec![
         "factor-audit",
@@ -116,10 +128,16 @@ fn audit(dsn: &str, operator: Uuid, classes: &str, out: &Path, apply: Option<&Pa
             "pre-217 factor audit",
         ]);
     }
+    args.extend(extra);
     run_op(dsn, &args)
 }
 
 fn reverse(dsn: &str, operator: Uuid, manifest: &Path, apply: bool) -> Run {
+    reverse_with(dsn, operator, manifest, apply, &[])
+}
+
+/// [`reverse`] with more options.
+fn reverse_with(dsn: &str, operator: Uuid, manifest: &Path, apply: bool, extra: &[&str]) -> Run {
     let op = operator.to_string();
     let mut args = vec![
         "factor-audit-reverse",
@@ -133,6 +151,7 @@ fn reverse(dsn: &str, operator: Uuid, manifest: &Path, apply: bool) -> Run {
     if apply {
         args.push("--apply");
     }
+    args.extend(extra);
     run_op(dsn, &args)
 }
 
@@ -438,6 +457,11 @@ fn manifest_line(path: &Path, id: Uuid) -> serde_json::Value {
         .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("a manifest line"))
         .find(|v| v["id"] == id.to_string())
         .unwrap_or_else(|| panic!("factor {id} is not in {}", path.display()))
+}
+
+fn manifest_header(path: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(path).expect("read the manifest");
+    serde_json::from_str(text.lines().next().expect("a header")).expect("a JSON header")
 }
 
 fn line_with(stdout: &str, prefix: &str, needles: &[&str]) -> bool {
@@ -758,4 +782,1002 @@ async fn factor_audit_reverse_refuses_when_a_minted_row_changed(pool: PgPool) {
     assert_eq!(events(&pool, "operator.factors_audit_reversed").await, 0);
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &fx.role).await;
+}
+
+/// The factor `id`: `(source_edge_id, potential, whole row)`.
+async fn factor_row(pool: &PgPool, id: Uuid) -> (String, serde_json::Value, serde_json::Value) {
+    sqlx::query_as(
+        "SELECT properties->>'source_edge_id', potential, to_jsonb(f) FROM factors f WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("factor {id}: {e}"))
+}
+
+async fn retract(pool: &PgPool, edge: Uuid) {
+    exec(
+        pool,
+        "UPDATE edges SET valid_to = now() - interval '1 hour' WHERE id = $1",
+        edge,
+    )
+    .await;
+}
+
+/// Backlog fc6578c3. A factor keyed on a retracted edge whose pair has
+/// another in-force edge of the same factor type is that edge's only
+/// coupling: class D does not select it and a class D apply leaves it, while
+/// D still takes a factor whose pair has only edges that couple nothing of
+/// its type (a contradiction, a decomposition). Class D2 re-keys it in place
+/// (id, frame, `bp_messages` kept) to the in-force edge with that edge's own
+/// potential, refuses when the target changed since the review, and reverses
+/// exactly.
+#[sqlx::test(migrations = "../../migrations")]
+#[allow(clippy::too_many_lines)]
+async fn factor_audit_rekeys_a_stranded_factor_and_class_d_never_deletes_it(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let mut k = Vec::new();
+    for i in 0..6 {
+        k.push(fixture::seed_public_claim(&pool, author, &format!("stranded claim {i}")).await);
+    }
+    // Two directional relationships on one pair: one slot, keyed on the first.
+    let old = edge(&pool, k[0], k[1], "supports", "{}").await;
+    let live = edge(&pool, k[1], k[0], "refines", "{}").await;
+    let (stranded, _) = factor_of(&pool, old).await;
+    // A framed factor, stranded the same way.
+    let old_framed = edge(&pool, k[2], k[3], "corroborates", "{}").await;
+    let live_framed = edge(
+        &pool,
+        k[3],
+        k[2],
+        "corroborates",
+        r#"{"source": "cross_source_matcher", "score": 0.42}"#,
+    )
+    .await;
+    let (framed, _) = factor_of(&pool, old_framed).await;
+    exec(
+        &pool,
+        "UPDATE factors SET frame_id = (SELECT id FROM frames ORDER BY id LIMIT 1) WHERE id = $1",
+        framed,
+    )
+    .await;
+    // Nothing in force on this pair couples as `directional_support`.
+    let lone = edge(&pool, k[4], k[5], "supports", "{}").await;
+    edge(&pool, k[4], k[5], "decomposes_to", "{}").await;
+    edge(&pool, k[5], k[4], "contradicts", "{}").await;
+    let (dead, _) = factor_of(&pool, lone).await;
+    let keyed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM factors WHERE properties->>'source_edge_id' = ANY($1)",
+    )
+    .bind(vec![live.to_string(), live_framed.to_string()])
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(keyed, 0, "PREMISE: the in-force edges have no factor");
+    for e in [old, old_framed, lone] {
+        retract(&pool, e).await;
+    }
+    let message: Uuid = sqlx::query_scalar(
+        "INSERT INTO bp_messages (direction, factor_id, variable_id, message) \
+         VALUES ('factor_to_var', $1, $2, '{\"belief\": 0.5}'::jsonb) RETURNING id",
+    )
+    .bind(stranded)
+    .bind(k[0])
+    .fetch_one(&pool)
+    .await
+    .expect("a BP message");
+    let before_d = (
+        factor_row(&pool, stranded).await,
+        factor_row(&pool, framed).await,
+    );
+
+    // ---- class D: only the dead one ----
+    let dir = scratch_dir();
+    let dry = dir.join("d.jsonl");
+    let r = audit(&dsn, operator, "D", &dry, None);
+    assert!(
+        r.code == 0
+            && r.stdout.contains("SELECTED-FACTORS\t1\n")
+            && r.stdout.contains("FREED-SLOT-EDGES\t0\t")
+            && r.stdout
+                .contains(&format!("SAMPLE\tD_edge_retracted\t{dead}")),
+        "{}",
+        r.show()
+    );
+    let r = audit(&dsn, operator, "D", &dir.join("d-apply.jsonl"), Some(&dry));
+    assert!(
+        r.code == 0 && r.stdout.contains("deleted: 1"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        (
+            factor_row(&pool, stranded).await,
+            factor_row(&pool, framed).await
+        ),
+        before_d,
+        "a class D apply leaves the stranded factors as they were"
+    );
+
+    // ---- class D2: the review, then a target that moved ----
+    let before = factors(&pool).await;
+    let dry = dir.join("d2.jsonl");
+    let r = audit(&dsn, operator, "D2", &dry, None);
+    assert!(
+        r.code == 0
+            && r.stdout
+                .contains("CLASS\tD2_edge_retracted_pair_live\t2\tre-key")
+            && r.stdout
+                .contains("MEASURED-AS\tD2_edge_retracted_pair_live\tD_edge_retracted\t2\t")
+            && r.stdout.contains("REKEY\tsupports -> refines\t1\t1 with")
+            && line_with(
+                &r.stdout,
+                "WITH-FRAME\tD2_edge_retracted_pair_live\t1\t",
+                &["kept"],
+            )
+            && !r.stdout.contains("before deleting them")
+            && r.stdout
+                .contains("REKEY\tcorroborates -> corroborates\t1\t1 with")
+            && r.stdout.contains("FREED-SLOT-EDGES\t0\t"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "a dry run writes nothing");
+    assert_eq!(
+        manifest_line(&dry, stranded)["rekey_to"],
+        live.to_string(),
+        "the review names the target"
+    );
+    retract(&pool, live).await;
+    let next = edge(&pool, k[0], k[1], "refines", "{}").await;
+    let refused = dir.join("refused.jsonl");
+    let r = audit(&dsn, operator, "D2", &refused, Some(&dry));
+    assert!(
+        r.code == 1
+            && r.stderr
+                .contains("1 reviewed factor(s) would be re-keyed to another edge"),
+        "{}",
+        r.show()
+    );
+    assert!(!refused.exists(), "no apply manifest");
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+
+    // ---- the re-key ----
+    let dry = dir.join("d2-again.jsonl");
+    assert_eq!(audit(&dsn, operator, "D2", &dry, None).code, 0);
+    let applied = dir.join("d2-apply.jsonl");
+    let r = audit(&dsn, operator, "D2", &applied, Some(&dry));
+    assert!(
+        r.code == 0 && r.stdout.contains("deleted: 0") && r.stdout.contains("re-keyed: 2"),
+        "{}",
+        r.show()
+    );
+    let (key, potential, row) = factor_row(&pool, stranded).await;
+    assert_eq!(key, next.to_string());
+    assert_eq!(
+        potential,
+        serde_json::json!({
+            "forward_strength": 0.6, "reverse_strength": 0.2, "source_var": k[0].to_string(),
+        }),
+        "the in-force edge's own potential"
+    );
+    assert_eq!(row["properties"]["edge_source_id"], k[0].to_string());
+    assert_eq!(row["properties"]["relationship"], "refines");
+    let (key, potential, row) = factor_row(&pool, framed).await;
+    assert_eq!(key, live_framed.to_string());
+    assert_eq!(potential, serde_json::json!({"strength": 0.42}));
+    assert_eq!(
+        row["frame_id"], before_d.1 .2["frame_id"],
+        "the frame stays"
+    );
+    assert!(
+        bp_message_exists(&pool, message).await,
+        "a re-key is in place: the factor's messages stay"
+    );
+    let again = audit(&dsn, operator, ALL, &dir.join("again.jsonl"), None);
+    assert!(
+        again.code == 0 && again.stdout.contains("SELECTED-FACTORS\t0\n"),
+        "{}",
+        again.show()
+    );
+
+    let rev = reverse(&dsn, operator, &applied, true);
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(
+        factors(&pool).await,
+        before,
+        "the reversal restores every factor byte-for-byte"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+/// Backlog e5d08af5. `--class A --unframed-only` selects the unframed rows of
+/// class A alone; an apply without the option its review had (or the other
+/// way round) is refused; the framed row stays; the reversal is exact; and no
+/// other class takes the option.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_unframed_only_leaves_framed_rows(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let framed = fx.forged.iter().find(|f| f.0 == "A").unwrap().1;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "unframed author").await;
+    let k = [
+        fixture::seed_public_claim(&pool, author, "an unframed claim").await,
+        fixture::seed_public_claim(&pool, author, "another unframed claim").await,
+    ];
+    let unframed = forge_factor(&pool, k, "{}", "a hand-written unframed factor").await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let only = ["--unframed-only"];
+
+    for classes in ["B", "A,B"] {
+        let out = dir.join("bad.jsonl");
+        let r = audit_with(&fx.dsn, fx.operator, classes, &out, None, &only);
+        assert!(
+            r.code == 1 && r.stderr.contains("narrows class A alone") && !out.exists(),
+            "{classes}: {}",
+            r.show()
+        );
+    }
+
+    let whole = dir.join("whole.jsonl");
+    let r = audit(&fx.dsn, fx.operator, "A", &whole, None);
+    assert!(r.stdout.contains("SELECTED-FACTORS\t2\n"), "{}", r.show());
+    let dry = dir.join("dry.jsonl");
+    let r = audit_with(&fx.dsn, fx.operator, "A", &dry, None, &only);
+    assert!(
+        r.code == 0
+            && r.stdout.contains("SELECTED-FACTORS\t1\n")
+            && r.stdout.contains("FRAMED-KEPT\tA_null_source_edge\t1\t")
+            && r.stdout
+                .contains(&format!("SAMPLE\tA_null_source_edge\t{unframed}"))
+            && !r.stdout.contains(&framed.to_string()),
+        "{}",
+        r.show()
+    );
+
+    // The option is part of the review, both ways.
+    let refused = dir.join("refused.jsonl");
+    for (reviewed, extra) in [(&dry, &[][..]), (&whole, &only[..])] {
+        let r = audit_with(&fx.dsn, fx.operator, "A", &refused, Some(reviewed), extra);
+        assert!(
+            r.code == 1
+                && r.stderr
+                    .contains("the reviewed dry run had --unframed-only"),
+            "{}",
+            r.show()
+        );
+        assert!(!refused.exists(), "no apply manifest");
+    }
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+
+    let applied = dir.join("apply.jsonl");
+    let r = audit_with(&fx.dsn, fx.operator, "A", &applied, Some(&dry), &only);
+    assert!(
+        r.code == 0 && r.stdout.contains("deleted: 1"),
+        "{}",
+        r.show()
+    );
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM factors WHERE id = ANY($1)")
+        .bind(vec![framed, unframed])
+        .fetch_all(&pool)
+        .await
+        .expect("read");
+    assert_eq!(left, vec![framed], "the framed row stays");
+    let header: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(&applied)
+            .expect("manifest")
+            .lines()
+            .next()
+            .expect("header"),
+    )
+    .expect("json");
+    assert_eq!(header["unframed_only"], true);
+    let audited: bool = sqlx::query_scalar(
+        "SELECT (details->>'unframed_only')::boolean FROM security_events \
+          WHERE event_type = 'operator.factors_audited'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the audit row");
+    assert!(audited, "the audit row names the narrowing");
+
+    let rev = reverse(&fx.dsn, fx.operator, &applied, true);
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(factors(&pool).await, before, "restored byte-for-byte");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &fx.role).await;
+}
+
+/// Make a committed row a candidate. The state machine only goes the other
+/// way (417), so its trigger is off for this one statement.
+async fn as_candidate(pool: &PgPool, table: &str, id: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "UPDATE {table} SET candidate_state = 'candidate' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .expect("candidate row");
+    tx.commit().await.unwrap();
+}
+
+/// Review of #1422, finding 5: an edge the mint would not couple is no re-key
+/// target. Three pairs, each with one other in-force edge, uncommitted in a
+/// different way (the edge itself, its source claim, its target claim), so
+/// each condition alone decides one pair; the fourth pair is the control.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_never_rekeys_to_an_uncommitted_edge_or_endpoint(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let mut rows = Vec::new();
+    for case in ["edge", "source", "target", "committed"] {
+        let a = fixture::seed_public_claim(&pool, author, &format!("{case} a")).await;
+        let b = fixture::seed_public_claim(&pool, author, &format!("{case} b")).await;
+        let old = edge(&pool, a, b, "corroborates", "{}").await;
+        let other = edge(&pool, b, a, "corroborates", "{}").await;
+        let factor = factor_of(&pool, old).await.0;
+        retract(&pool, old).await;
+        match case {
+            "edge" => as_candidate(&pool, "edges", other).await,
+            "source" => as_candidate(&pool, "claims", b).await,
+            "target" => as_candidate(&pool, "claims", a).await,
+            _ => {}
+        }
+        rows.push((case, factor));
+    }
+    let dir = scratch_dir();
+    let dry = dir.join("candidates.jsonl");
+    let r = audit(&dsn, operator, "D,D2", &dry, None);
+    assert!(
+        r.code == 0
+            && r.stdout.contains("FREED-SLOT-EDGES\t0\t")
+            && r.stdout.contains("INELIGIBLE-SLOT-EDGES\t3\t"),
+        "an edge that can hold no factor loses none: {}",
+        r.show()
+    );
+    for (case, factor) in rows {
+        let want = if case == "committed" {
+            "D2_edge_retracted_pair_live"
+        } else {
+            "D_edge_retracted"
+        };
+        assert_eq!(manifest_line(&dry, factor)["class"], want, "{case}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+/// Review of #1422, finding 2: a re-key hands the factor to the in-force
+/// edge's readers. The dry run counts and names the wider and the narrower
+/// ones, the manifest records both edges' visibility and groups, and an apply
+/// refuses, writing nothing, when the target's readers changed since the
+/// review, whichever way.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_shows_who_reads_a_rekeyed_factor_and_refuses_a_change(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, other) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, group) = fixture::seed_agent_with_group(&pool, "author").await;
+    let mut rows = Vec::new();
+    for (change, from, to) in [
+        ("same", "public", "public"),
+        ("wider", "group", "public"),
+        ("narrower", "public", "group"),
+    ] {
+        let a = fixture::seed_public_claim(&pool, author, &format!("{change} a")).await;
+        let b = fixture::seed_public_claim(&pool, author, &format!("{change} b")).await;
+        let old = edge(&pool, a, b, "corroborates", "{}").await;
+        let live = edge(&pool, b, a, "corroborates", "{}").await;
+        let factor = factor_of(&pool, old).await.0;
+        set_readers(&pool, old, from, group).await;
+        set_readers(&pool, live, to, group).await;
+        retract(&pool, old).await;
+        rows.push((change, factor, live, to, old));
+    }
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    let r = audit(&dsn, operator, "D2", &dry, None);
+    assert_eq!(r.code, 0, "{}", r.show());
+    for (change, factor, live, to, _) in &rows {
+        assert!(
+            r.stdout.contains(&format!("REKEY-READERS\t{change}\t1\t")),
+            "{change}: {}",
+            r.show()
+        );
+        assert_eq!(
+            r.stdout.contains(&format!(
+                "REKEY-READERS-SAMPLE\t{change}\t{factor}\tto edge {live}"
+            )),
+            *change != "same",
+            "{}",
+            r.show()
+        );
+        let line = manifest_line(&dry, *factor);
+        assert_eq!(line["readers"]["change"], *change);
+        assert_eq!(line["readers"]["to"]["visibility"], *to);
+        assert_eq!(line["readers"]["to"]["owner_group_id"], group.to_string());
+    }
+    assert!(
+        r.stdout.contains("REKEY-READERS\tdifferent\t0\t"),
+        "{}",
+        r.show()
+    );
+
+    // Since the review, the target of the first narrows, of the third widens;
+    // then the same of the edge the first and the second are keyed on, and
+    // that second one goes to another group: still "wider", for others.
+    for (changed, was, since, to_group) in [
+        (rows[0].2, "public", "group", group),
+        (rows[2].2, "group", "public", group),
+        (rows[0].4, "public", "group", group),
+        (rows[1].4, "group", "public", group),
+        (rows[1].4, "group", "group", other),
+    ] {
+        set_readers(&pool, changed, since, to_group).await;
+        let refused = dir.join("refused.jsonl");
+        let r = audit(&dsn, operator, "D2", &refused, Some(&dry));
+        assert!(
+            r.code == 1
+                && r.stderr
+                    .contains("the visibility or groups of an edge 1 reviewed")
+                && !refused.exists(),
+            "{since}: {}",
+            r.show()
+        );
+        assert_eq!(factors(&pool).await, before, "nothing is written");
+        set_readers(&pool, changed, was, group).await;
+    }
+
+    let r = audit(&dsn, operator, "D2", &dir.join("apply.jsonl"), Some(&dry));
+    assert!(
+        r.code == 0 && r.stdout.contains("re-keyed: 3"),
+        "the review's own readers apply: {}",
+        r.show()
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+async fn set_readers(pool: &PgPool, edge: Uuid, visibility: &str, group: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE edges SET visibility = $2, owner_group_id = $3 WHERE id = $1")
+        .bind(edge)
+        .bind(visibility)
+        .bind(group)
+        .execute(&mut *tx)
+        .await
+        .expect("edge tenancy");
+    tx.commit().await.unwrap();
+}
+
+/// Review of #1422, finding 7: the edges a delete leaves with no factor are
+/// part of the review. An edge written on the row's slot since (its trigger
+/// lost the slot to the row) refuses the apply; a new dry run counts and names
+/// it, and an apply of THAT review goes ahead.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_refuses_an_edge_stranded_since_the_review(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let k = [
+        fixture::seed_public_claim(&pool, author, "a slot claim").await,
+        fixture::seed_public_claim(&pool, author, "another slot claim").await,
+    ];
+    let forged = forge_factor(&pool, k, "{}", "a hand-written factor").await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    let r = audit(&dsn, operator, "A", &dry, None);
+    assert!(
+        r.code == 0 && r.stdout.contains("FREED-SLOT-EDGES\t0\t"),
+        "{}",
+        r.show()
+    );
+    let late = edge(&pool, k[0], k[1], "corroborates", "{}").await;
+    let before = factors(&pool).await;
+    assert_eq!(before.len(), 1, "PREMISE: the new edge lost the slot");
+    let refused = dir.join("refused.jsonl");
+    let r = audit(&dsn, operator, "A", &refused, Some(&dry));
+    assert!(
+        r.code == 1 && r.stderr.contains("(freed_slot_edge_ids)") && !refused.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+
+    let dry = dir.join("dry-again.jsonl");
+    let r = audit(&dsn, operator, "A", &dry, None);
+    assert!(
+        r.code == 0 && r.stdout.contains("FREED-SLOT-EDGES\t1\t"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        manifest_line(&dry, forged)["freed_slot_edge_ids"],
+        serde_json::json!([late.to_string()])
+    );
+    assert!(r.stdout.contains("UNCOUPLED-EDGES\t0\t"), "{}", r.show());
+    let r = audit(&dsn, operator, "A", &dir.join("apply.jsonl"), Some(&dry));
+    assert!(
+        r.code == 0
+            && r.stdout.contains("deleted: 1")
+            && r.stdout.contains("UNCOUPLED-EDGES-AFTER\t1\t(0 before)")
+            && r.stdout.contains(&format!("UNCOUPLED-NEW\t{late}\t")),
+        "{}",
+        r.show()
+    );
+    // No class shows that edge now; the count of uncoupled edges does. An
+    // edge that can hold no factor (its claim a candidate) is not in it.
+    let c = fixture::seed_public_claim(&pool, author, "a candidate claim").await;
+    as_candidate(&pool, "claims", c).await;
+    edge(&pool, k[0], c, "corroborates", "{}").await;
+    let after = dir.join("after.jsonl");
+    let r = audit(&dsn, operator, ALL, &after, None);
+    assert!(
+        r.code == 0
+            && r.stdout.contains("SELECTED-FACTORS\t0\n")
+            && r.stdout.contains("FREED-SLOT-EDGES\t0\t")
+            && r.stdout.contains("UNCOUPLED-EDGES\t1\t"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        manifest_header(&after)["uncoupled_edge_ids"],
+        serde_json::json!([late.to_string()])
+    );
+
+    // Nor is an edge that is no longer in force: this one is counted until
+    // it is retracted.
+    let d = fixture::seed_public_claim(&pool, author, "a third slot claim").await;
+    let gone = edge(&pool, k[0], d, "corroborates", "{}").await;
+    let minted = factor_of(&pool, gone).await.0;
+    exec(&pool, "DELETE FROM factors WHERE id = $1", minted).await;
+    let r = audit(&dsn, operator, ALL, &dir.join("in-force.jsonl"), None);
+    assert!(
+        r.code == 0 && r.stdout.contains("UNCOUPLED-EDGES\t2\t"),
+        "{}",
+        r.show()
+    );
+    retract(&pool, gone).await;
+    let after = dir.join("retracted.jsonl");
+    let r = audit(&dsn, operator, ALL, &after, None);
+    assert!(
+        r.code == 0 && r.stdout.contains("UNCOUPLED-EDGES\t1\t"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        manifest_header(&after)["uncoupled_edge_ids"],
+        serde_json::json!([late.to_string()])
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+/// `--lock-timeout` and `--statement-timeout` bound a run: a dry run past its
+/// statement bound, and an apply waiting on a locked factor, fail and write
+/// nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_stops_at_its_timeouts(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let out = dir.join("slow.jsonl");
+    let bound = ["--statement-timeout", "1ms"];
+    let r = audit_with(&fx.dsn, fx.operator, "B", &out, None, &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("statement timeout") && !out.exists(),
+        "{}",
+        r.show()
+    );
+
+    let dry = dir.join("dry.jsonl");
+    assert_eq!(audit(&fx.dsn, fx.operator, "B", &dry, None).code, 0);
+    let b = fx.forged.iter().find(|f| f.0 == "B").unwrap().1;
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM factors WHERE id = $1 FOR UPDATE")
+        .bind(b)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let out = dir.join("blocked.jsonl");
+    let bound = ["--lock-timeout", "200ms"];
+    let r = audit_with(&fx.dsn, fx.operator, "B", &out, Some(&dry), &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("lock timeout") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    holder.rollback().await.unwrap();
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &fx.role).await;
+}
+
+/// Review of #1422, finding 3: an edge whose transaction is still open when a
+/// class D apply starts minted nothing, because the factor to delete holds its
+/// slot. The apply waits for that writer (here: past its lock timeout, and
+/// writes nothing); once the edge is committed, the factor is that edge's only
+/// coupling and the review no longer holds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_does_not_strand_an_edge_being_written(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let a = fixture::seed_public_claim(&pool, author, "a racing claim").await;
+    let b = fixture::seed_public_claim(&pool, author, "another racing claim").await;
+    let old = edge(&pool, a, b, "corroborates", "{}").await;
+    retract(&pool, old).await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    let r = audit(&dsn, operator, "D", &dry, None);
+    assert!(r.stdout.contains("SELECTED-FACTORS\t1\n"), "{}", r.show());
+
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'corroborates')",
+    )
+    .bind(b)
+    .bind(a)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let out = dir.join("apply.jsonl");
+    let bound = ["--lock-timeout", "300ms"];
+    let r = audit_with(&dsn, operator, "D", &out, Some(&dry), &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking edges") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    writer.commit().await.unwrap();
+    let r = audit(&dsn, operator, "D", &out, Some(&dry));
+    assert!(
+        r.code == 1 && r.stderr.contains("1 missing") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+/// The other order: a writer that starts while an apply is waiting for
+/// `edges` is not in the apply's snapshot unless the lock comes before it. The
+/// apply blocks on an open writer, which then commits; the apply must see that
+/// edge and refuse, not delete the factor.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_sees_the_writer_it_waited_for(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let a = fixture::seed_public_claim(&pool, author, "a waited claim").await;
+    let b = fixture::seed_public_claim(&pool, author, "another waited claim").await;
+    let old = edge(&pool, a, b, "corroborates", "{}").await;
+    retract(&pool, old).await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    assert_eq!(audit(&dsn, operator, "D", &dry, None).code, 0);
+
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'corroborates')",
+    )
+    .bind(b)
+    .bind(a)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let out = dir.join("apply.jsonl");
+    let apply = {
+        let (dsn, dry, out) = (dsn.clone(), dry.clone(), out.clone());
+        std::thread::spawn(move || {
+            let bound = ["--lock-timeout", "60s"];
+            audit_with(&dsn, operator, "D", &out, Some(&dry), &bound)
+        })
+    };
+    let mut waiting = false;
+    for _ in 0..300 {
+        waiting = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND mode = 'ShareLock' \
+                              AND relation = 'public.edges'::regclass \
+                              AND database = (SELECT oid FROM pg_database \
+                                               WHERE datname = current_database()))",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    writer.commit().await.unwrap();
+    let r = apply.join().expect("the apply's thread");
+    assert!(waiting, "PREMISE: the apply waited: {}", r.show());
+    assert!(
+        r.code == 1 && r.stderr.contains("1 missing") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+/// Re-check of #1422, finding A: a class E factor sits on a retired claim. A
+/// writer makes the claim current again and mints for its edge, which finds
+/// the slot held. An apply that did not wait would delete the factor and leave
+/// the edge, able to couple once the writer commits, with none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_waits_for_a_claim_being_made_current(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let a = fixture::seed_public_claim(&pool, author, "a retired claim").await;
+    let b = fixture::seed_public_claim(&pool, author, "its neighbour").await;
+    let live = edge(&pool, b, a, "corroborates", "{}").await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(a)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    let r = audit(&dsn, operator, "E", &dry, None);
+    assert!(r.stdout.contains("SELECTED-FACTORS\t1\n"), "{}", r.show());
+
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE claims SET is_current = true WHERE id = $1")
+        .bind(a)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let minted = epigraph_db::ClaimRepository::regenerate_superseded_edge_factors_conn(
+        &mut writer,
+        b,
+        &[live],
+    )
+    .await
+    .unwrap();
+    assert!(minted.is_empty(), "PREMISE: the factor holds the slot");
+    let out = dir.join("apply.jsonl");
+    let bound = ["--lock-timeout", "300ms"];
+    let r = audit_with(&dsn, operator, "E", &out, Some(&dry), &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking the factors' claims") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    writer.commit().await.unwrap();
+    let r = audit(&dsn, operator, "E", &out, Some(&dry));
+    assert!(
+        r.code == 1 && r.stderr.contains("1 missing") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+/// Re-check of #1422, finding D: a reversal waits for an open edge writer and
+/// for a locked factor only as long as its bounds, writing nothing past them,
+/// and names the edges it leaves with no factor: the regenerated one, which
+/// had none before the run either, and one written since on its slot.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_reverse_is_bounded_and_names_the_edges_it_uncouples(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let original = factors(&pool).await;
+    let dir = scratch_dir();
+    let (dry, out) = (dir.join("dry.jsonl"), dir.join("apply.jsonl"));
+    assert_eq!(audit(&fx.dsn, fx.operator, "C1", &dry, None).code, 0);
+    let r = audit(&fx.dsn, fx.operator, "C1", &out, Some(&dry));
+    assert_eq!(r.code, 0, "{}", r.show());
+    let regenerated = fx.regen[0].0;
+    let minted = factor_of(&pool, regenerated).await.0;
+    let applied = factors(&pool).await;
+    let (source, target): (Uuid, Uuid) =
+        sqlx::query_as("SELECT source_id, target_id FROM edges WHERE id = $1")
+            .bind(regenerated)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let bound = ["--lock-timeout", "300ms"];
+    let mut writer = pool.begin().await.unwrap();
+    let late: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'contradicts') RETURNING id",
+    )
+    .bind(target)
+    .bind(source)
+    .fetch_one(&mut *writer)
+    .await
+    .unwrap();
+    let r = reverse_with(&fx.dsn, fx.operator, &out, true, &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking edges"),
+        "{}",
+        r.show()
+    );
+    writer.commit().await.unwrap();
+
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM factors WHERE id = $1 FOR UPDATE")
+        .bind(minted)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let r = reverse_with(&fx.dsn, fx.operator, &out, true, &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking the factors the run minted"),
+        "{}",
+        r.show()
+    );
+    holder.rollback().await.unwrap();
+
+    // A writer of one of that factor's claims is waited for as well.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(source)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let r = reverse_with(&fx.dsn, fx.operator, &out, true, &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking the factors' claims"),
+        "{}",
+        r.show()
+    );
+    holder.rollback().await.unwrap();
+    let r = reverse_with(
+        &fx.dsn,
+        fx.operator,
+        &out,
+        true,
+        &["--statement-timeout", "1ms"],
+    );
+    assert!(
+        r.code == 1 && r.stderr.contains("statement timeout"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, applied, "nothing is written");
+
+    let r = reverse(&fx.dsn, fx.operator, &out, true);
+    assert!(
+        r.code == 0
+            && r.stdout.contains(&format!(
+                "UNCOUPLED-NEW\t{regenerated}\t(left with no factor, as before the reversed run)"
+            ))
+            && r.stdout.contains(&format!(
+                "UNCOUPLED-NEW\t{late}\t(left with no factor by these writes)"
+            ))
+            && r.stdout.matches("UNCOUPLED-NEW").count() == 2,
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, original, "restored byte-for-byte");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &fx.role).await;
+}
+
+/// Re-check of #1422, mutation N1: ONE deleting class is enough for the
+/// `edges` lock. A mixed A,D2 apply waits for an open edge writer; D2 alone,
+/// which frees no slot, goes ahead beside it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_locks_edges_for_a_mixed_apply_and_not_for_d2_alone(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let mut k = Vec::new();
+    for i in 0..4 {
+        k.push(fixture::seed_public_claim(&pool, author, &format!("mixed claim {i}")).await);
+    }
+    let old = edge(&pool, k[0], k[1], "corroborates", "{}").await;
+    edge(&pool, k[1], k[0], "corroborates", "{}").await;
+    retract(&pool, old).await;
+    forge_factor(&pool, [k[0], k[2]], "{}", "a hand-written factor").await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let (mixed, alone) = (dir.join("mixed.jsonl"), dir.join("alone.jsonl"));
+    for (classes, dry, n) in [("A,D2", &mixed, 2), ("D2", &alone, 1)] {
+        let r = audit(&dsn, operator, classes, dry, None);
+        assert!(
+            r.stdout.contains(&format!("SELECTED-FACTORS\t{n}\n")),
+            "{}",
+            r.show()
+        );
+    }
+
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'corroborates')",
+    )
+    .bind(k[2])
+    .bind(k[3])
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let bound = ["--lock-timeout", "300ms"];
+    let out = dir.join("mixed-apply.jsonl");
+    let r = audit_with(&dsn, operator, "A,D2", &out, Some(&mixed), &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking edges") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    let out = dir.join("alone-apply.jsonl");
+    let r = audit_with(&dsn, operator, "D2", &out, Some(&alone), &bound);
+    assert!(
+        r.code == 0 && r.stdout.contains("re-keyed: 1"),
+        "{}",
+        r.show()
+    );
+    writer.rollback().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+/// Re-check of #1422, mutation N2: the review names the edges a delete leaves
+/// with no factor, it does not count them. One such edge retracted and another
+/// written since is the same number and another review.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_refuses_one_stranded_edge_in_place_of_another(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let a = fixture::seed_public_claim(&pool, author, "a swapped claim").await;
+    let b = fixture::seed_public_claim(&pool, author, "another swapped claim").await;
+    forge_factor(&pool, [a, b], "{}", "a hand-written factor").await;
+    let first = edge(&pool, a, b, "corroborates", "{}").await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    let r = audit(&dsn, operator, "A", &dry, None);
+    assert!(r.stdout.contains("FREED-SLOT-EDGES\t1\t"), "{}", r.show());
+    retract(&pool, first).await;
+    edge(&pool, b, a, "corroborates", "{}").await;
+    let again = audit(&dsn, operator, "A", &dir.join("again.jsonl"), None);
+    assert!(
+        again.stdout.contains("FREED-SLOT-EDGES\t1\t"),
+        "PREMISE: the same number: {}",
+        again.show()
+    );
+    let out = dir.join("apply.jsonl");
+    let r = audit(&dsn, operator, "A", &out, Some(&dry));
+    assert!(
+        r.code == 1 && r.stderr.contains("(freed_slot_edge_ids)") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
 }

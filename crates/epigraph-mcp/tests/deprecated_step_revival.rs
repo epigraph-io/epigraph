@@ -409,23 +409,34 @@ async fn a_superseded_step_is_not_revived(pool: PgPool) {
 }
 
 /// A marked step that a later `mark_duplicate` folded into another claim is
-/// not revived. The dedup act writes the canonical into the RETIRED row's own
-/// `supersedes` and requires only the canonical to be current, so it accepts a
-/// step a deprecation already retired and leaves the marker in place. Reviving
-/// it would put a deduplicated claim back into search with `supersedes` still
-/// naming its canonical.
+/// not revived. The dedup act now refuses a step a deprecation already retired
+/// (backlog 5f0c974a), but it used to accept one, write the canonical into the
+/// RETIRED row's own `supersedes` and leave the marker in place, so stored rows
+/// can hold that state. It is planted directly; reviving it would put a
+/// deduplicated claim back into search with `supersedes` still naming its
+/// canonical.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_marked_step_folded_into_a_duplicate_is_not_revived(pool: PgPool) {
     let w = World::new(pool, "no-revive-dedup").await;
     let (_gen1, dropped) = w.retire_drop_under_a_live_head().await;
     let canonical = w.unrelated_current_claim().await;
-    ClaimRepository::mark_duplicate(
+    let refused = ClaimRepository::mark_duplicate(
         &w.pool,
         ClaimId::from_uuid(dropped),
         ClaimId::from_uuid(canonical),
     )
     .await
-    .expect("mark_duplicate onto a current canonical");
+    .expect_err("a retired step is no longer marked");
+    assert!(
+        refused.to_string().contains("already retired"),
+        "{refused:?}"
+    );
+    sqlx::query("UPDATE claims SET supersedes = $2 WHERE id = $1")
+        .bind(dropped)
+        .bind(canonical)
+        .execute(&w.pool)
+        .await
+        .expect("plant the folded row an earlier act left");
     assert_eq!(
         (w.state(dropped).await, w.supersedes_of(dropped).await),
         ((false, 0.05, false, true), Some(canonical)),

@@ -14,6 +14,7 @@ mod fixture;
 
 mod common;
 use common::*;
+use std::collections::BTreeMap;
 
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
@@ -84,16 +85,12 @@ async fn get_claim_names_the_agent_the_human_and_the_snapshot_by_audience(pool: 
         parent_agent_id: None,
         model: "test-model-9".to_string(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
-        group_folder: "g-mcp-authored".to_string(),
+        context_key: "g-mcp-authored".to_string(),
         group_id: None,
         signing_pubkey: Some(random32()),
-        identity_md: PromptFile::Absent,
-        global_claude_md: PromptFile::Absent,
-        group_claude_md: PromptFile::Absent,
-        learned_md: PromptFile::Absent,
+        parts: BTreeMap::from([("learned_md".to_string(), PromptFile::Absent)]),
         in_prompt: json!({}),
-        runner_version: None,
-        host_sha: None,
+        host_meta: json!({}),
     };
     let reg_out = fixture::as_role(&pool, "epigraph_identity_attestor", |mut conn| async move {
         let r = AgentIdentityRepository::register(&mut conn, &reg).await;

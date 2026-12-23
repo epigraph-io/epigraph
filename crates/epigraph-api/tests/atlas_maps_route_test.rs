@@ -41,9 +41,12 @@ use epigraph_atlas_contract::{
     Breadcrumb, Child, ChildKind, ClaimNode, Edge, FlowBasis, GroupLevel, Hierarchy, LeafLevel,
     LevelDocument, MapScope, Node, PlainNode, Switch, BUDGET_GZIP_BYTES, SCHEMA_VERSION,
 };
+use epigraph_db::repos::atlas_layout::{LayoutBuild, LayoutRegionOut, LayoutThemeOut};
 use epigraph_db::repos::atlas_map::{AtlasHierarchy, AtlasMap, LevelDoc, NewMapRun};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{AtlasMapRepository, AtlasServeRepository, ScopedPool, SessionGucMode};
+use epigraph_db::{
+    AtlasLayoutRepository, AtlasMapRepository, AtlasServeRepository, ScopedPool, SessionGucMode,
+};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -758,7 +761,7 @@ async fn a_stale_run_with_nothing_left_is_served(pool: PgPool) {
             .await
             .unwrap();
     let (n, left_n): (i64, i64) =
-        sqlx::query_as("SELECT n, left_n FROM atlas_map_epochs WHERE owner_group_id = $1")
+        sqlx::query_as("SELECT n, left_n FROM readable_set_epochs WHERE owner_group_id = $1")
             .bind(w.a)
             .fetch_one(&pool)
             .await
@@ -1990,4 +1993,421 @@ async fn co_owned_leaf_edges_leaves_the_callers_transaction_as_it_was(pool: PgPo
     tx.rollback()
         .await
         .expect("roll back the caller's transaction");
+}
+
+// ---- a change of readers withholds what counted the row (migration 452) ------------
+
+/// One change of who may read a row, made by a single statement that touches
+/// nothing else: the claim has no edge and no evidence, the edge's ends and
+/// the evidence's claim keep their readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    /// The public claim both maps draw goes to team B.
+    PublicClaim,
+    /// Team A's claim X2 goes to team B.
+    TeamClaim,
+    /// A public edge between two public claims goes to team B.
+    PublicEdge,
+    /// An edge between two of team A's claims goes to team B.
+    TeamEdge,
+    /// The public evidence of a public claim goes to team B.
+    PublicEvidence,
+    /// The evidence of team A's claim X1 goes to team B.
+    TeamEvidence,
+}
+
+/// Which of the three stored aggregates the routes serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Served {
+    layout: bool,
+    public_map: bool,
+    team_map: bool,
+}
+
+const ALL: Served = Served {
+    layout: true,
+    public_map: true,
+    team_map: true,
+};
+const NONE: Served = Served {
+    layout: false,
+    public_map: false,
+    team_map: false,
+};
+
+/// [`World`] plus a layout run built from the same rows, and the rows each
+/// [`Change`] moves.
+struct EpochWorld {
+    w: World,
+    ra: Uuid,
+    rb: Uuid,
+    public_edge: Uuid,
+    team_edge: Uuid,
+    public_evidence: Uuid,
+}
+
+impl EpochWorld {
+    async fn seed(pool: &PgPool) -> Self {
+        // The rows first, then the runs, each recording the counters its own
+        // build snapshot reads.
+        let (author, _) = fixture::seed_agent_with_group(pool, "layout-author").await;
+        let t2 = seed_theme(pool).await;
+        let q1 = fixture::seed_public_claim(pool, author, "a public claim q1").await;
+        let q2 = fixture::seed_public_claim(pool, author, "a public claim q2").await;
+        for c in [q1, q2] {
+            set_theme(pool, c, t2).await;
+        }
+        let public_edge = insert_edge(
+            pool,
+            ("claim", q1),
+            ("claim", q2),
+            "supports",
+            serde_json::json!({}),
+        )
+        .await;
+        let public_evidence = fixture::seed_evidence(pool, q1, "document").await;
+        let w = World::seed(pool).await;
+        let team_edge = insert_edge(
+            pool,
+            ("claim", w.x1),
+            ("claim", w.x2),
+            "supports",
+            serde_json::json!({}),
+        )
+        .await;
+        let (ra, rb) = (Uuid::new_v4(), Uuid::new_v4());
+        let (_scoped, system) = fixture::bypass(pool).await;
+        let mut tx = pool.begin().await.expect("begin the layout build");
+        let inputs = AtlasLayoutRepository::read_public_inputs(&mut tx, &system)
+            .await
+            .expect("the layout build's inputs");
+        let build = LayoutBuild {
+            algo: "epoch-test".into(),
+            params: serde_json::json!({}),
+            cluster_run_id: None,
+            visibility_epoch: inputs.visibility_epoch,
+            public_claim_count: 3,
+            public_link_count: 1,
+            theme_set_digest: "0".repeat(64),
+            regions: [(ra, 0), (rb, 1)]
+                .into_iter()
+                .map(|(id, i)| {
+                    let mut centroid = vec![0.0_f32; 1536];
+                    centroid[i] = 1.0;
+                    LayoutRegionOut {
+                        id,
+                        ordinal: i32::try_from(i).unwrap(),
+                        label: format!("Region {i}"),
+                        x: 300.0 * i as f64,
+                        y: 0.0,
+                        r: 100.0,
+                        centroid,
+                    }
+                })
+                .collect(),
+            themes: [(w.theme, ra, 1), (t2, rb, 2)]
+                .into_iter()
+                .map(|(theme_id, region_id, n)| LayoutThemeOut {
+                    theme_id,
+                    region_id,
+                    rank_in_region: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    public_member_count: n,
+                })
+                .collect(),
+            theme_links: vec![],
+        };
+        AtlasLayoutRepository::write_run(&mut tx, &build)
+            .await
+            .expect("write the layout run");
+        tx.commit().await.expect("commit the layout build");
+        Self {
+            w,
+            ra,
+            rb,
+            public_edge,
+            team_edge,
+            public_evidence,
+        }
+    }
+
+    async fn apply(&self, pool: &PgPool, change: Change) {
+        let (table, id) = match change {
+            Change::PublicClaim => ("claims", self.w.p),
+            Change::TeamClaim => ("claims", self.w.x2),
+            Change::PublicEdge => ("edges", self.public_edge),
+            Change::TeamEdge => ("edges", self.team_edge),
+            Change::PublicEvidence => ("evidence", self.public_evidence),
+            Change::TeamEvidence => ("evidence", self.w.e),
+        };
+        // The premise of an isolated arm: which side of the change the row is
+        // on, and, for a claim, that no edge or evidence follows it.
+        let was: String = sqlx::query_scalar(&format!(
+            "SELECT visibility::text FROM {table} WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("the row");
+        let public = matches!(
+            change,
+            Change::PublicClaim | Change::PublicEdge | Change::PublicEvidence
+        );
+        assert_eq!(was == "public", public, "{change:?} starts {was}");
+        if change == Change::TeamClaim {
+            // X2's one edge would follow it; without it only the claim moves.
+            sqlx::query("DELETE FROM edges WHERE id = $1")
+                .bind(self.team_edge)
+                .execute(pool)
+                .await
+                .expect("drop X2's edge");
+        }
+        if table == "claims" {
+            let followers: i64 = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM edges WHERE source_id = $1 OR target_id = $1) \
+                      + (SELECT count(*) FROM evidence WHERE claim_id = $1)",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("followers");
+            assert_eq!(followers, 0, "{change:?} moves the claim alone");
+        }
+        let n = sqlx::query(&format!(
+            "UPDATE {table} SET visibility = 'group', owner_group_id = $2 WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(self.w.b)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("{change:?}: {e}"))
+        .rows_affected();
+        assert_eq!(n, 1);
+    }
+
+    /// What the routes serve M, a member of team A. Every route that reads an
+    /// aggregate must agree on it.
+    async fn served(&self, r: &Router, what: &str) -> Served {
+        let w = &self.w;
+        // The layout: the overview and a region drill-down.
+        let l = get(r, "/api/v1/graph/themes/layout", w.m).await;
+        assert_eq!(l.status, StatusCode::OK, "{what}: {}", l.text());
+        let l = l.json();
+        let layout = l["status"] == Value::Null;
+        if layout {
+            assert_eq!(
+                l["regions"].as_array().map(Vec::len),
+                Some(2),
+                "{what}: {l}"
+            );
+        } else {
+            assert_eq!(l["status"], "layout_invalidated", "{what}: {l}");
+            assert_eq!(l["regions"], serde_json::json!([]), "{what}: {l}");
+            assert_eq!(l["run"], Value::Null, "{what}: {l}");
+        }
+        let d = get(
+            r,
+            &format!("/api/v1/graph/links?from={}&to={}", self.ra, self.rb),
+            w.m,
+        )
+        .await;
+        assert_eq!(d.status, StatusCode::OK, "{what}: {}", d.text());
+        let d = d.json();
+        assert_eq!(
+            d["status"] == Value::Null,
+            layout,
+            "{what}: the region drill-down agrees with the overview: {d}"
+        );
+
+        // The maps: the list, the themes, a level, and a claim's leaf.
+        let list = get(r, "/api/v1/atlas/maps", w.m).await.json();
+        let listed: Vec<String> = list["maps"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{what}: {list}"))
+            .iter()
+            .map(|m| m["map"].as_str().unwrap().to_string())
+            .collect();
+        let mut maps = [false; 2];
+        for (i, (map, root, claim)) in [
+            (AtlasMap::Public, w.prm, None),
+            (w.team(), w.rm, Some(w.x1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            maps[i] = listed.contains(&seg(map));
+            let mut paths = vec![
+                format!("/api/v1/atlas/maps/{}/themes", seg(map)),
+                level_path(map, "meaning", root),
+            ];
+            paths.extend(claim.map(|c| leaf_path(map, "meaning", c)));
+            for path in paths {
+                let got = get(r, &path, w.m).await;
+                let want = if maps[i] {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                assert_eq!(
+                    got.status,
+                    want,
+                    "{what}: {path} disagrees with the map list {listed:?}: {}",
+                    got.text()
+                );
+            }
+        }
+        Served {
+            layout,
+            public_map: maps[0],
+            team_map: maps[1],
+        }
+    }
+}
+
+/// After any change of readers that takes a counted row away from someone, no
+/// aggregate built before it is served to anyone, on any route. The layout
+/// counts public claims and edges; the public map draws the public rows; a
+/// team's map draws its own rows and the public ones.
+///
+/// Mutations: each comparison in `atlas_layout.rs::run`,
+/// `atlas_map.rs::level_for_viewer`, `atlas_serve.rs::served_runs` and
+/// `atlas_serve.rs::served_run` replaced by `true`, a side at a time. Each
+/// trigger's removal is the next test.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_of_readers_withholds_every_aggregate_that_counted_the_row(pool: PgPool) {
+    let r = router(&pool).await;
+    let team_only = Served {
+        team_map: false,
+        ..ALL
+    };
+    for (change, want) in [
+        (Change::PublicClaim, NONE),
+        (Change::PublicEdge, NONE),
+        // No layout count is taken from evidence.
+        (
+            Change::PublicEvidence,
+            Served {
+                layout: true,
+                ..NONE
+            },
+        ),
+        (Change::TeamClaim, team_only),
+        (Change::TeamEdge, team_only),
+        (Change::TeamEvidence, team_only),
+    ] {
+        let e = EpochWorld::seed(&pool).await;
+        assert_eq!(
+            e.served(&r, &format!("before {change:?}")).await,
+            ALL,
+            "calibration: everything is served before {change:?}"
+        );
+        e.apply(&pool, change).await;
+        assert_eq!(
+            e.served(&r, &format!("after {change:?}")).await,
+            want,
+            "after {change:?}"
+        );
+    }
+}
+
+/// Each of the five triggers is what withholds: with it disabled, and nothing
+/// else changed, the same statement leaves the aggregate SERVED with a row its
+/// readers lost. So the test above cannot pass on another trigger's bump.
+#[sqlx::test(migrations = "../../migrations")]
+async fn without_its_trigger_the_same_change_leaves_the_aggregate_served(pool: PgPool) {
+    let r = router(&pool).await;
+    let maps_only = Served {
+        layout: false,
+        ..ALL
+    };
+    let layout_only = Served {
+        layout: true,
+        ..NONE
+    };
+    for (table, trigger, change, still_served) in [
+        (
+            "claims",
+            "claims_audience_narrowed",
+            Change::PublicClaim,
+            layout_only,
+        ),
+        (
+            "claims",
+            "claims_audience_shifted",
+            Change::PublicClaim,
+            maps_only,
+        ),
+        ("claims", "claims_audience_shifted", Change::TeamClaim, ALL),
+        (
+            "edges",
+            "edges_audience_narrowed",
+            Change::PublicEdge,
+            layout_only,
+        ),
+        (
+            "edges",
+            "edges_audience_shifted",
+            Change::PublicEdge,
+            maps_only,
+        ),
+        ("edges", "edges_audience_shifted", Change::TeamEdge, ALL),
+        (
+            "evidence",
+            "evidence_audience_shifted",
+            Change::PublicEvidence,
+            ALL,
+        ),
+        (
+            "evidence",
+            "evidence_audience_shifted",
+            Change::TeamEvidence,
+            ALL,
+        ),
+    ] {
+        let e = EpochWorld::seed(&pool).await;
+        assert_eq!(e.served(&r, trigger).await, ALL, "calibration: {trigger}");
+        let switch = |on: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(&format!("ALTER TABLE {table} {on} TRIGGER {trigger}"))
+                    .execute(&pool)
+                    .await
+                    .unwrap_or_else(|err| panic!("{on} {trigger}: {err}"));
+            }
+        };
+        switch("DISABLE").await;
+        e.apply(&pool, change).await;
+        assert_eq!(
+            e.served(&r, trigger).await,
+            still_served,
+            "{change:?} without {trigger}"
+        );
+        switch("ENABLE").await;
+    }
+}
+
+/// A counter that cannot be read is a changed one: with the public row gone,
+/// or its narrowing counter NULL, nothing built on it is served.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unreadable_public_epoch_withholds(pool: PgPool) {
+    let r = router(&pool).await;
+    let e = EpochWorld::seed(&pool).await;
+    assert_eq!(e.served(&r, "calibration").await, ALL);
+    sqlx::query("UPDATE readable_set_epochs SET narrowed_n = NULL WHERE visibility = 'public'")
+        .execute(&pool)
+        .await
+        .expect("a NULL narrowing counter");
+    assert_eq!(
+        e.served(&r, "narrowed_n NULL").await,
+        Served {
+            layout: false,
+            ..ALL
+        }
+    );
+    sqlx::query("DELETE FROM readable_set_epochs WHERE visibility = 'public'")
+        .execute(&pool)
+        .await
+        .expect("no public row");
+    assert_eq!(e.served(&r, "no public row").await, NONE);
 }

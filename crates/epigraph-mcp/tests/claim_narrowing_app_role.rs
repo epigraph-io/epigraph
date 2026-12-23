@@ -17,6 +17,12 @@
 //!   claim, its evidence or an edge on that evidence;
 //! * another agent's claim is refused, and so is an operated agent narrowing
 //!   its human's claim;
+//! * a claim someone else wrote is taken back by whoever shared or published
+//!   it, inside the window, and by nobody else: not its author, not another
+//!   admin, not once built on, and not once a later act has replaced theirs
+//!   (share-with-team ruling R12, migration 455);
+//! * taking back a share or a publicize asks for the caller the act asked
+//!   for, a registered person's own sign-in; a claim never shared does not;
 //! * the window cannot be forged: an application session may not write the
 //!   acts' audit rows itself;
 //! * inside the window, a claim someone outside the narrower audience has
@@ -192,6 +198,18 @@ async fn narrow(
     ids: &[Uuid],
     to: &str,
 ) -> Result<serde_json::Value, epigraph_mcp::errors::McpError> {
+    narrow_with(pool, s, agent, ids, to, Some(&token(agent))).await
+}
+
+/// [`narrow`] with the given request context: `None` is a stdio session.
+async fn narrow_with(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    ids: &[Uuid],
+    to: &str,
+    auth: Option<&AuthContext>,
+) -> Result<serde_json::Value, epigraph_mcp::errors::McpError> {
     narrow_claims(
         &s.server,
         &viewer(pool, agent).await,
@@ -200,7 +218,7 @@ async fn narrow(
             to: to.to_string(),
             reason: "pulled back: not ready".to_string(),
         },
-        Some(&token(agent)),
+        auth,
     )
     .await
     .map(|r| first_text(&r))
@@ -214,6 +232,7 @@ async fn share(pool: &PgPool, s: &AppRole, agent: Uuid, ids: &[Uuid], team: Uuid
             claim_ids: ids.iter().map(Uuid::to_string).collect(),
             group_id: team.to_string(),
             reason: "share the draft".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&token(agent)),
@@ -229,6 +248,7 @@ async fn publicize(pool: &PgPool, s: &AppRole, agent: Uuid, ids: &[Uuid]) {
         PublicizeClaimsParams {
             claim_ids: ids.iter().map(Uuid::to_string).collect(),
             reason: "ready for the open-science core".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&token(agent)),
@@ -494,6 +514,317 @@ async fn another_agents_claim_is_refused(pool: PgPool) {
         ("group".to_string(), t)
     );
     assert!(narrowed_events(&pool).await.is_empty(), "nothing audited");
+}
+
+/// Whoever published or shared a claim someone else wrote takes it back,
+/// inside the window: each undo restores the audience the claim had before
+/// that act, in turn. The author has no window (it is the actor's).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_person_takes_back_their_own_act_on_a_claim_someone_else_wrote(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (h, home) = fixture::seed_human_operator(&pool, "undo-actor").await;
+    let (author, _) = fixture::seed_human_operator(&pool, "undo-author").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "undo-bob").await;
+    add_member(&pool, t, h, "admin").await;
+    add_member(&pool, t, author, "writer").await;
+    add_member(&pool, t, bob, "reader").await;
+    add_member(&pool, home, author, "writer").await;
+
+    let c = fixture::seed_group_claim(&pool, author, home, "the author's, in h's space").await;
+    share(&pool, &s, h, &[c], t).await;
+    publicize(&pool, &s, h, &[c]).await;
+
+    let err = narrow(&pool, &s, author, &[c], "group")
+        .await
+        .expect_err("the window is the actor's, not the author's");
+    assert!(err.message.contains("SHR11"), "{err:?}");
+    assert_eq!(
+        tenancy(&pool, "claims", c).await,
+        ("public".to_string(), t),
+        "nothing changed"
+    );
+
+    for (to, owner) in [("group", t), ("private", home)] {
+        let body = narrow(&pool, &s, h, &[c], to)
+            .await
+            .expect("h takes back h's own act");
+        assert_eq!(
+            only_result(&body)["admitted_by"],
+            "undo_window",
+            "{to}: {body}"
+        );
+        assert_eq!(
+            tenancy(&pool, "claims", c).await,
+            ("group".to_string(), owner),
+            "{to}"
+        );
+    }
+    assert!(!reads(&pool, &s, bob, c).await, "bob lost it");
+    assert!(reads(&pool, &s, author, c).await, "its author reads it");
+    let events = narrowed_events(&pool).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events.iter().all(|e| e.0 == Some(h)
+        && e.1["undo_event_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.len() == 1)));
+}
+
+/// The exception reaches only the caller's own, live act: another admin's
+/// publicize, a closed window (even when no reader would lose the claim), a
+/// claim built on since, and an act a later one replaced are each refused
+/// with nothing changed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn someone_elses_claim_is_refused_without_a_live_act_of_the_callers(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (h, home) = fixture::seed_human_operator(&pool, "undo-limits").await;
+    let (author, _) = fixture::seed_human_operator(&pool, "undo-limits-author").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "undo-limits-carol").await;
+    add_member(&pool, t, h, "admin").await;
+    add_member(&pool, t, author, "admin").await;
+    add_member(&pool, home, author, "writer").await;
+    let seed = |label: &'static str, group: Uuid| {
+        let pool = pool.clone();
+        async move { fixture::seed_group_claim(&pool, author, group, label).await }
+    };
+    let refused =
+        |claim: Uuid, to: &'static str, why: &'static str, state: (&'static str, Uuid)| {
+            let (pool, s) = (&pool, &s);
+            async move {
+                let err = narrow(pool, s, h, &[claim], to).await.expect_err(why);
+                let want = if why == "built on" {
+                    "SHR13"
+                } else {
+                    "not yours"
+                };
+                assert!(err.message.contains(want), "{why}: {err:?}");
+                assert_eq!(
+                    tenancy(pool, "claims", claim).await,
+                    (state.0.to_string(), state.1),
+                    "{why}: nothing changed"
+                );
+            }
+        };
+
+    // The author published it, not h.
+    let c = seed("published by its author", t).await;
+    publicize(&pool, &s, author, &[c]).await;
+    refused(c, "group", "another person's act", ("public", t)).await;
+
+    // h published it and took it back; its author then published it. h's
+    // first act is still in the window, and is not what made it public now.
+    let c = seed("published twice", t).await;
+    publicize(&pool, &s, h, &[c]).await;
+    narrow(&pool, &s, h, &[c], "group")
+        .await
+        .expect("h takes back h's act");
+    publicize(&pool, &s, author, &[c]).await;
+    refused(c, "group", "a later act replaced it", ("public", t)).await;
+
+    // Someone outside the team built on it.
+    let c = seed("published, then challenged", t).await;
+    publicize(&pool, &s, h, &[c]).await;
+    sqlx::query(
+        "INSERT INTO challenges (claim_id, challenger_id, challenge_type, explanation) \
+         VALUES ($1, $2, 'factual_error', 'carol disagrees')",
+    )
+    .bind(c)
+    .bind(carol)
+    .execute(&pool)
+    .await
+    .expect("seed challenge");
+    refused(c, "group", "built on", ("public", t)).await;
+
+    // The window closed. Everyone in the team reads h's space, so no reader
+    // would lose the claim: that admits only a claim of the caller's own.
+    let c = seed("shared, window closed", home).await;
+    let own = fixture::seed_group_claim(&pool, h, home, "h's own, window closed").await;
+    share(&pool, &s, h, &[c, own], t).await;
+    sqlx::query("UPDATE share_settings SET undo_window = interval '0'")
+        .execute(&pool)
+        .await
+        .expect("close the window");
+    refused(c, "private", "outside the window", ("group", t)).await;
+    let body = narrow(&pool, &s, h, &[own], "private")
+        .await
+        .expect("h's own claim: no reader loses it");
+    assert_eq!(
+        only_result(&body)["admitted_by"],
+        "undo_no_reader_loses",
+        "{body}"
+    );
+}
+
+/// The claims of [`only_the_persons_own_sign_in_takes_back_an_act`], each
+/// written by `p`, and what `p`'s own sign-in answers for each.
+struct Undos {
+    /// Shared into a team nobody else reads.
+    alone: Uuid,
+    /// Shared into a team a teammate reads, inside the window.
+    read: Uuid,
+    /// Published from that team, inside the window.
+    public: Uuid,
+    /// Written into the first team; no act moved it.
+    written: Uuid,
+}
+
+async fn undos(pool: &PgPool, s: &AppRole, p: Uuid, home: Uuid) -> (Undos, Uuid, Uuid) {
+    let solo = team(pool, "nobody else").await;
+    let shared = team(pool, "with a teammate").await;
+    let (bob, _) = fixture::seed_agent_with_group(pool, "a teammate").await;
+    add_member(pool, solo, p, "admin").await;
+    add_member(pool, shared, p, "admin").await;
+    add_member(pool, shared, bob, "reader").await;
+    let u = Undos {
+        alone: fixture::seed_group_claim(pool, p, home, "shared, read by nobody else").await,
+        read: fixture::seed_group_claim(pool, p, home, "shared, read by bob").await,
+        public: fixture::seed_group_claim(pool, p, shared, "published").await,
+        written: fixture::seed_group_claim(pool, p, solo, "written into the team").await,
+    };
+    share(pool, s, p, &[u.alone], solo).await;
+    share(pool, s, p, &[u.read], shared).await;
+    publicize(pool, s, p, &[u.public]).await;
+    (u, solo, shared)
+}
+
+/// Every undo in `u`, and a batch holding one, is refused `p` on `auth`,
+/// saying how to sign in, with nothing moved and nothing audited.
+async fn assert_no_undo(
+    pool: &PgPool,
+    s: &AppRole,
+    who: &str,
+    p: Uuid,
+    auth: Option<&AuthContext>,
+    (u, solo, shared): &(Undos, Uuid, Uuid),
+) {
+    let audited = narrowed_events(pool).await.len();
+    for (ids, to, refused) in [
+        (vec![u.alone], "private", u.alone),
+        (vec![u.read], "private", u.read),
+        (vec![u.public], "group", u.public),
+        (vec![u.written, u.alone], "private", u.alone),
+    ] {
+        let err = narrow_with(pool, s, p, &ids, to, auth)
+            .await
+            .expect_err(who);
+        assert!(
+            err.message.contains("Sign in as yourself")
+                && err.message.contains(&refused.to_string()),
+            "{who}, {to}: {err:?}"
+        );
+    }
+    for (id, state) in [
+        (u.alone, ("group", *solo)),
+        (u.written, ("group", *solo)),
+        (u.read, ("group", *shared)),
+        (u.public, ("public", *shared)),
+    ] {
+        assert_eq!(
+            tenancy(pool, "claims", id).await,
+            (state.0.to_string(), state.1),
+            "{who}: nothing moved"
+        );
+    }
+    assert_eq!(narrowed_events(pool).await.len(), audited, "{who}: audited");
+}
+
+/// Taking back a share or a publicize needs the sign-in the act itself needs.
+/// The registered person who made the acts is refused over stdio, on an agent
+/// client's token naming them and on a delegated run token, whether or not a
+/// reader would lose the claim; their own token then takes each back. The
+/// person is this server's own agent, so the stdio call is made as them too.
+/// Their claim that no act shared moves on any of these sign-ins.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_the_persons_own_sign_in_takes_back_an_act(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let p = s.server.server_agent_id().await.expect("server agent");
+    fixture::make_human_operator(&pool, p).await;
+    let home = {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::ensure_personal_group(&mut conn, p)
+            .await
+            .expect("home group")
+    };
+    let agent_client = AuthContext {
+        client_type: ClientType::Agent,
+        ..token(p)
+    };
+    let delegated = AuthContext {
+        delegated_by: Some(Uuid::new_v4()),
+        ..token(p)
+    };
+    let made = undos(&pool, &s, p, home).await;
+    for (who, auth) in [
+        ("stdio", None),
+        ("an agent client's token", Some(&agent_client)),
+        ("a delegated run token", Some(&delegated)),
+    ] {
+        assert_no_undo(&pool, &s, who, p, auth, &made).await;
+        let kept = fixture::seed_group_claim(&pool, p, made.1, &format!("written, {who}")).await;
+        let body = narrow_with(&pool, &s, p, &[kept], "private", auth)
+            .await
+            .unwrap_or_else(|e| panic!("{who}: no act to take back: {e:?}"));
+        assert_eq!(
+            only_result(&body)["admitted_by"],
+            "no_reader_loses",
+            "{who}"
+        );
+    }
+    let (u, _, shared) = made;
+    for (id, to, by, state) in [
+        (u.alone, "private", "undo_no_reader_loses", home),
+        (u.read, "private", "undo_window", home),
+        (u.public, "group", "undo_window", shared),
+    ] {
+        let body = narrow(&pool, &s, p, &[id], to)
+            .await
+            .expect("their own token takes it back");
+        assert_eq!(only_result(&body)["admitted_by"], by, "{body}");
+        assert_eq!(
+            tenancy(&pool, "claims", id).await,
+            ("group".to_string(), state)
+        );
+    }
+}
+
+/// The database holds the other half: a person whose sign-in is suspended,
+/// and one no longer registered, take nothing back on their own token, though
+/// both still count as a person. Neither does the share's age matter: with the
+/// window closed the claim nobody else reads is refused the same way. What no
+/// act shared they still take private.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_suspended_or_unregistered_person_takes_back_no_act(pool: PgPool) {
+    let s = app_role(&pool).await;
+    for (who, sql) in [
+        (
+            "suspended",
+            "UPDATE oauth_clients SET status = 'suspended' WHERE agent_id = $1",
+        ),
+        (
+            "unregistered",
+            "UPDATE human_operators SET revoked_at = now(), revoked_by = session_user, \
+                    revoked_reason = 'test' \
+              WHERE agent_id = $1",
+        ),
+    ] {
+        let (p, home) = fixture::seed_human_operator(&pool, who).await;
+        let made = undos(&pool, &s, p, home).await;
+        sqlx::query(sql)
+            .bind(p)
+            .execute(&pool)
+            .await
+            .expect("no longer a registered, active person");
+        assert_no_undo(&pool, &s, who, p, Some(&token(p)), &made).await;
+        let body = narrow(&pool, &s, p, &[made.0.written], "private")
+            .await
+            .expect("no act shared it");
+        assert_eq!(
+            only_result(&body)["admitted_by"],
+            "no_reader_loses",
+            "{who}"
+        );
+    }
 }
 
 /// The window cannot be forged: an application session stamped as the person

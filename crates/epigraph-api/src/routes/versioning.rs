@@ -272,17 +272,10 @@ pub struct VersionHistoryResponse {
 pub async fn supersede_claim(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
     Path(claim_id): Path<Uuid>,
     Json(request): Json<SupersedeRequest>,
 ) -> Result<(StatusCode, Json<SupersessionResponse>), ApiError> {
-    let auth = auth_ctx
-        .ok_or(ApiError::Unauthorized {
-            reason: "supersede requires authentication".into(),
-        })?
-        .0;
-    crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
-
     // 1. Validate content is not empty
     if request.content.trim().is_empty() {
         return Err(ApiError::ValidationError {
@@ -792,8 +785,8 @@ pub async fn supersede_claim(
 ///   own authority refusal (FA04/FA07), with its reason
 /// - 404 Not Found: the claim or the canonical does not exist, or the caller
 ///   cannot read it (the two are indistinguishable)
-/// - 409 Conflict: the duplicate is already superseded, or the canonical is
-///   not current (operator ruling R-55: a state refusal, with its reason)
+/// - 409 Conflict: the duplicate is already superseded or already retired, or
+///   the canonical is not current (operator ruling R-55: a state refusal, with its reason)
 /// - 500: the database failed (a lock timeout, a lost connection); nothing was
 ///   written, and the detail is in the server log
 /// - 200 OK: duplicate marked successfully
@@ -818,22 +811,15 @@ pub async fn supersede_claim(
 pub async fn mark_duplicate(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
-    Path(dup_id): Path<Uuid>,
-    Json(req): Json<DedupRequest>,
-) -> Result<Json<DedupResponse>, ApiError> {
-    let auth = auth_ctx
-        .ok_or(ApiError::Unauthorized {
-            reason: "dedup requires authentication".into(),
-        })?
-        .0;
     // `claims:write`, not `claims:admin` (batch OA1, operator decision D1):
     // marking a claim a duplicate is the caller's own write to that claim; the
     // cascade that re-points OTHER writers' edges is administrative, runs on the
     // maintenance connection and is deferred to the replay timer. Who may ask is
     // the per-claim rule below.
-    crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
-
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
+    Path(dup_id): Path<Uuid>,
+    Json(req): Json<DedupRequest>,
+) -> Result<Json<DedupResponse>, ApiError> {
     let principal = auth.owner_id.unwrap_or(auth.client_id);
     tracing::info!(
         principal = %principal,
@@ -1248,7 +1234,7 @@ fn retract_act_error(e: epigraph_db::DbError, claim_id: Uuid) -> ApiError {
 /// - row security refused the write (42501): the group-write 403;
 /// - a claim is missing or unreadable: 404;
 /// - the act's designed refusal by its kind (FA04/FA07 are 403, a retired
-///   canonical or an already-superseded duplicate 409), a reviewed coded
+///   canonical or an already-retired duplicate 409), a reviewed coded
 ///   refusal with its code, and the coded denials (OPL01, OPL02, ROL01, the
 ///   personal-group and elevation denials, a row-security write refusal) as
 ///   `From<DbError>` answers them;
@@ -1357,16 +1343,9 @@ pub fn unmark_refusal(e: epigraph_engine::admin_cascade::UnmarkRefusal) -> ApiEr
 pub async fn unmark_duplicate(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
     Path(dup_id): Path<Uuid>,
 ) -> Result<Json<UndedupResponse>, ApiError> {
-    let auth = auth_ctx
-        .ok_or(ApiError::Unauthorized {
-            reason: "undedup requires authentication".into(),
-        })?
-        .0;
-    crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
-
     let db = |e: epigraph_db::DbError| ApiError::InternalError {
         message: format!("DB error: {e}"),
     };

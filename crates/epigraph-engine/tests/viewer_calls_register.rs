@@ -340,6 +340,71 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "export_provenance_prov_o",
         &["AgentDisclosureRepository::names"],
     ),
+    // write, on the caller's transaction (a route's is stamped with this
+    // viewer, a command's is the maintenance connection; backlog 2e64b8a2):
+    // the evidence row, the analysis node (`analyses` is untenanted), its
+    // three edges, its BBA and the two statuses, on the hypothesis the
+    // caller's gate read. keyed: `result_row` reads the one result the caller
+    // named, which carries its experiment's tenancy under forced row security
+    // (migration 426).
+    (
+        "hypothesis_loop.rs",
+        "analyze",
+        &[
+            "AnalysisRepository::insert",
+            "EdgeRepository::create_signed_conn",
+            "EdgeRepository::create_signed_conn",
+            "EdgeRepository::create_signed_conn",
+            "ExperimentRepository::update_status",
+            "ExperimentResultRepository::update_status",
+            "MassFunctionRepository::store_in_slot",
+            "result_row",
+        ],
+    ),
+    // write: the hypothesis this act creates, its frame bind and its prior.
+    // The neighbourhood read, the vector and the score are handed the viewer.
+    (
+        "hypothesis_loop.rs",
+        "create_hypothesis",
+        &[
+            "ClaimRepository::create_with_id_if_absent_signed_conn",
+            "ClaimRepository::set_properties_conn",
+            "HypothesisRepository::bind_frame_conn",
+            "MassFunctionRepository::store_with_perspective",
+        ],
+    ),
+    // write: the result's evidence row; the duplicate lookup is handed the
+    // viewer.
+    (
+        "hypothesis_loop.rs",
+        "file_result_evidence",
+        &["EvidenceRepository::create"],
+    ),
+    // keyed: a count of the experiments, and one boolean about the analyses,
+    // of the hypothesis just read through the viewer. `experiments` and
+    // `edges` carry its tenancy under forced row security; `analyses` has
+    // none (`F-SHARD6-A1`).
+    (
+        "hypothesis_loop.rs",
+        "hypothesis_status",
+        &[
+            "ExperimentRepository::get_for_hypothesis",
+            "HypothesisRepository::has_explicit_scope",
+        ],
+    ),
+    // write: the promoted hypothesis's frame bind and the two definers
+    // (migrations 422 and 345) that move its BBAs and factors, after the
+    // standing and the status write, both handed the viewer. Each definer
+    // refuses a session that does not write the promoted claim.
+    (
+        "hypothesis_loop.rs",
+        "promote",
+        &[
+            "FactorRepository::promote_hypothesis_factors",
+            "HypothesisRepository::bind_frame_conn",
+            "MassFunctionRepository::promote_hypothesis_bbas",
+        ],
+    ),
     // audit: the caller's own recall event, written as its own principal.
     (
         "recall.rs",
@@ -489,6 +554,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "stored_and_roles",
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
+    // write: 396's definer decides which of the claims the stamped session may
+    // take back; the revisions left behind are read through the viewer.
+    (
+        "visibility_act.rs",
+        "narrow_claims",
+        &["ClaimRepository::narrow_conn"],
+    ),
     // write: the act, after `scoped_keys` read the claims through the viewer;
     // the repo act decides the caller's authority itself.
     (
@@ -506,7 +578,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "visibility_act.rs",
         "plan",
-        &["preview", "preview", "preview"],
+        &[
+            "classify_for_walk",
+            "classify_for_walk",
+            "preview",
+            "preview",
+        ],
     ),
     // session: the savepoint a dry run's trial of the act runs in, always
     // rolled back and released (backlog 02d9e9a1); the act and the reads
@@ -536,11 +613,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "refold_moved",
         &["ClaimRepository::claims_not_writable_on_session"],
     ),
-    // write
+    // write, after the act's own preview names the revisions it will take
+    // (their scoped keys are read through the viewer before it runs).
     (
         "visibility_act.rs",
         "share_claims_with_team",
-        &["ClaimRepository::share_with_team_conn"],
+        &[
+            "ClaimRepository::preview_share_with_team_conn",
+            "ClaimRepository::share_with_team_conn",
+        ],
     ),
 ];
 

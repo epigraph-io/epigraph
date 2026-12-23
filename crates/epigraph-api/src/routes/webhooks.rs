@@ -45,8 +45,9 @@
 //! a schema change: scan the serialised payload for uuid-shaped tokens
 //! (`routes/events.rs::payload_uuids`) and ask
 //! `ClaimRepository::hidden_claim_ids` which of them name claims that exist and
-//! are invisible. Over-collecting is safe in that direction — a token naming no
-//! `claims` row cannot suppress anything. PR-09's commit body makes the
+//! are invisible (since migration 450, `EdgeRepository::hidden_edge_ids` the
+//! same for edges). Over-collecting is safe in that direction — a token naming
+//! no such row cannot suppress anything. PR-09's commit body makes the
 //! argument in the other direction verbatim ("any key allowlist is a rule the
 //! next emitter escapes"), and a per-variant `owner_group_id` is a key
 //! allowlist with extra steps.
@@ -55,8 +56,8 @@
 //!
 //! ## What this filter does NOT decide — stated, not glossed
 //!
-//! The predicate implemented here is exactly "the payload names no claim this
-//! subscriber cannot read". Two things follow that an earlier draft of this
+//! The predicate implemented here is exactly "the payload names no claim and no
+//! edge this subscriber cannot read". Two things follow that an earlier draft of this
 //! doc asserted its way past, and both are recorded in
 //! `docs/tenancy/progress.json` under `open_findings` with owner PRs rather
 //! than fixed here:
@@ -1090,7 +1091,8 @@ pub fn subscriptions_matching(
         .collect()
 }
 
-/// Drop every subscription whose owner cannot read a claim the payload names.
+/// Drop every subscription whose owner cannot read a claim or an edge the
+/// payload names.
 ///
 /// The webhook half of PR-09's event-visibility rule, applied per subscriber
 /// instead of per request:
@@ -1104,8 +1106,8 @@ pub fn subscriptions_matching(
 ///    [`epigraph_db::Viewer`] — the subscriber's own reading authority, from
 ///    their own group memberships. One resolve per distinct agent per event,
 ///    not per subscription.
-/// 3. If any payload uuid names a claim that viewer cannot read, the
-///    subscription does not receive the event.
+/// 3. If any payload uuid names a claim or an edge (migration 450) that viewer
+///    cannot read, the subscription does not receive the event.
 ///
 /// # Cost
 ///
@@ -1114,14 +1116,15 @@ pub fn subscriptions_matching(
 ///
 /// * one round trip always — the principal-existence probe, which runs whether
 ///   or not the payload names a uuid;
-/// * two more when the payload names at least one uuid (`Viewer::resolve`, then
-///   one batched `hidden_claim_ids` over every uuid in the payload).
+/// * three more when the payload names at least one uuid (`Viewer::resolve`,
+///   then one batched `hidden_claim_ids` and one batched `hidden_edge_ids`
+///   over every uuid in the payload).
 ///
 /// An earlier revision said "and zero when the payload names no uuid at all".
 /// That early-out is still here and still skips the *visibility* work, but it no
 /// longer skips the *authority* work. In practice the distinction costs nothing:
 /// every `EpiGraphEvent` variant serialises at least one uuid, so no real event
-/// takes the early-out and the per-agent cost is three round trips either way.
+/// takes the early-out and the per-agent cost is four round trips either way.
 ///
 /// # Everything here fails closed
 ///
@@ -1148,7 +1151,7 @@ pub fn subscriptions_matching(
 ///   delivering to a deleted agent's endpoint, as a public-only subscriber,
 ///   until it restarted.
 /// * `Viewer::resolve` errors → **dropped**, logged at error.
-/// * `hidden_claim_ids` errors → **dropped**, logged at error.
+/// * `hidden_claim_ids` or `hidden_edge_ids` errors → **dropped**, logged at error.
 /// * the existence probe errors → **dropped**, logged at error, and
 ///   distinguished in the log from "the principal does not exist". A database
 ///   outage is not evidence that an agent was deleted.
@@ -1432,15 +1435,31 @@ async fn agent_may_receive(pool: &sqlx::PgPool, agent_id: Uuid, ids: &[Uuid]) ->
         }
     };
 
-    match epigraph_db::ClaimRepository::hidden_claim_ids(pool, &viewer, ids).await {
-        Ok(hidden) if hidden.is_empty() => true,
-        Ok(hidden) => {
+    // Two probes, one rule: an edge is the other thing a payload can name that
+    // has readers of its own (migration 450). No `EpiGraphEvent` variant is an
+    // edge event, so `EventRepository::list_query`'s rule for an `edge.*` event
+    // whose edge is gone has no counterpart to apply here.
+    let hidden = async {
+        let claims = epigraph_db::ClaimRepository::hidden_claim_ids(pool, &viewer, ids).await?;
+        let edges = epigraph_db::EdgeRepository::hidden_edge_ids(pool, &viewer, ids).await?;
+        Ok::<_, epigraph_db::DbError>((claims.len(), edges.len()))
+    }
+    .await;
+    match hidden {
+        Ok((0, 0)) => true,
+        Ok((claims, edges)) => {
             tracing::warn!(
                 target: "webhook.delivery.suppressed",
                 agent_id = %agent_id,
-                hidden = hidden.len(),
-                reason = "payload_names_invisible_claim",
-                "webhook suppressed: event payload names a claim this subscriber cannot read"
+                hidden = claims,
+                hidden_edges = edges,
+                reason = if claims > 0 {
+                    "payload_names_invisible_claim"
+                } else {
+                    "payload_names_invisible_edge"
+                },
+                "webhook suppressed: event payload names a claim or an edge this subscriber \
+                 cannot read"
             );
             false
         }

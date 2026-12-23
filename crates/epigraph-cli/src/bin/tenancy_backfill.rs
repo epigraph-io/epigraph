@@ -2177,23 +2177,6 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // update policy (42501): nothing is ever confirmed or declined that the
     // owner could not see.
     ("epigraph_countersign_authorship", 208),
-    // 210 (Atlas W2, backlog 77f4bf09), the per-team Atlas map staleness
-    // epochs. The bump is the only writer of the FORCEd `atlas_map_epochs`
-    // (the application role holds SELECT only), and the two triggers call it
-    // on every claims, edges and evidence UPDATE that changes a row's
-    // signature. Under an owner without the epochs grant (the application
-    // role) every such UPDATE (a share, a publicize, a narrowing, a
-    // re-tenant) fails LOUD with 42501, an outage of those writes; so does a
-    // trigger whose owner cannot EXECUTE the bump (210 revokes it from
-    // PUBLIC). Under a non-member owner that holds the grant the definer
-    // bypass is false: the bump's `groups` join is filtered to the session's
-    // read set, so a departure from a group the session cannot read bumps
-    // nothing and that map keeps being served as current with a row its
-    // viewers lost (fails OPEN, silently); a readable group the session
-    // cannot write is refused by the epochs WITH CHECK (loud).
-    ("epigraph_atlas_map_bump", 210),
-    ("epigraph_atlas_map_stale", 210),
-    ("epigraph_atlas_map_stale_row", 210),
     // 217, the two factor triggers (backlog a2c5f714): the application role
     // holds no INSERT / DELETE on `factors`, so they write it as their owner.
     // Under a non-member owner without the `factors` grant the edge mint
@@ -2726,14 +2709,6 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // every retire is refused (42501, loud) and nothing is written: fail
     // CLOSED.
     ("epigraph_retire_operator_link", 191),
-    // 197 (Atlas P3a), the layout epoch bump fired by the claims and edges
-    // narrowing triggers. It reads no tenanted table. Under a non-member owner
-    // it fails CLOSED: such an owner holds no UPDATE on `atlas_layout_epoch`
-    // (only `epigraph_maintenance` does), so every UPDATE that turns a public
-    // claim or edge non-public errors 42501 with nothing written (loud). Under
-    // the migration runner's superuser it keeps working with more authority
-    // than intended, which only this check reports.
-    ("epigraph_atlas_layout_narrowed", 197),
     // 198, the agent-lookup card's disclosed roles (find_agent / get_agent).
     // Its read of the FORCEd `role_assignments` is admitted by
     // `epigraph_definer_bypass()` (the owner). Under a non-member owner the
@@ -3224,6 +3199,12 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_provenance_record_tenancy", 421),
     ("epigraph_provenance_log_inherit_tenancy", 421),
     ("epigraph_provenance_log_follow", 421),
+    // 457 (backlog 4e88eb1c), the pair a payload row was written under. It
+    // INSERTs into `provenance_log_written_tenancy`, whose only grants are
+    // `epigraph_maintenance`'s. Under an owner without them every INSERT of a
+    // provenance row with a payload is refused 42501 (loud). 421's follow,
+    // re-stated by 457, reads the table under the same owner.
+    ("epigraph_provenance_log_record_written_tenancy", 457),
     // 423 (backlog 16f30831), the external-identity crosswalk's sync trigger
     // on `claims`, `edges` and `papers`. It DELETEs and INSERTs rows of the
     // FORCEd `external_identifiers`, whose only write policy admits
@@ -3271,6 +3252,22 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // CLIs' `tables::RunsFollow` check would notice.
     ("epigraph_claim_experiments_follow", 426),
     ("epigraph_experiment_results_follow", 426),
+    // 449 (backlog 770e32e0), the per-space evidence vector store's row guard,
+    // its commit-time seal check, its stamp and its follow. Each reads or
+    // writes the FORCEd `evidence`, `evidence_encryption` and
+    // `evidence_embeddings` through `epigraph_definer_bypass()` (the owner).
+    // Under a non-member owner the stamp does not find evidence the writing
+    // session cannot read, so that INSERT is refused 23503: fail CLOSED
+    // (loud). The rest fail OPEN (quiet): the guard misses a ciphertext row
+    // the session cannot read and admits a vector on sealed evidence, the
+    // seal check misses vector rows the sealing session cannot read, and the
+    // follow matches only rows its session may write, so narrowed evidence's
+    // vectors can keep the old pair. Only this entry, and for the follow
+    // `tables::RunsFollow`, reports them.
+    ("epigraph_evidence_embedding_guard", 449),
+    ("epigraph_sealed_evidence_has_no_embeddings", 449),
+    ("epigraph_evidence_embedding_inherit_tenancy", 449),
+    ("epigraph_evidence_embeddings_follow", 449),
     // 431 (backlog 2e2c3ec3), the team-scoped authority read and its reader
     // registry. The read is the control: under a non-member owner its reads of
     // the FORCEd `operator_links` and membership tables are filtered, so a
@@ -3309,6 +3306,48 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // SILENTLY records the lending server agent as `claims.retired_by`, which
     // this entry reports.
     ("epigraph_admin_borrow_caller", 440),
+    // 446, the audit of a reopened retired claim. Its
+    // `claim.reopen.transitional` INSERT is admitted by 446's restrictive
+    // policy through `epigraph_definer_bypass()` (the owner). Under a
+    // non-member owner it is refused on every session but a maintenance one,
+    // so each reopen of a retired claim that carries a record (the workflow
+    // revival, for one) fails CLOSED (loud, 42501).
+    ("epigraph_claims_reopen_audit", 446),
+    // 450, 086's function for `edges`: what the event list and the webhook
+    // fan-out classify an event's edges by. Under a non-member owner it is
+    // RLS-filtered and returns FEWER rows with no error, so an event naming a
+    // private edge in a field other than an `edge.*` event's own `edge_id` is
+    // delivered: fail OPEN (quiet), which only this entry reports.
+    ("epigraph_edge_tenancy_by_ids", 450),
+    // 450, the declared-edge guard. It calls `epigraph_edge_declared_meet`,
+    // revoked from PUBLIC: under a non-member owner every UPDATE that changes
+    // a declared edge's tenancy is refused 42501 (loud, fail CLOSED).
+    ("epigraph_edges_declared_guard", 450),
+    // 452 (backlog f5b980b5), the readable-set epochs (197's and 210's bumps
+    // before it). These are the only writers of the FORCEd
+    // `readable_set_epochs` (the application role holds SELECT only). Under an
+    // owner without the epochs grant (the application role) every claims,
+    // edges or evidence UPDATE that changes a row's signature (a share, a
+    // publicize, a narrowing, a re-tenant) fails LOUD with 42501, an outage of
+    // those writes; so does a trigger whose owner cannot EXECUTE the bump (452
+    // revokes it from PUBLIC). Under a non-member owner that holds the grant
+    // the definer bypass is false: the bump's `groups` join is filtered to the
+    // session's read set, so a departure from a group the session cannot read
+    // bumps nothing and an aggregate built from that group's rows keeps being
+    // served as current with a row its viewers lost (fails OPEN, silently); a
+    // readable group the session cannot write is refused by the epochs WITH
+    // CHECK (loud). The narrowing bump writes only the public row, which that
+    // WITH CHECK then refuses (loud).
+    ("epigraph_readable_set_narrowed", 452),
+    ("epigraph_readable_set_bump", 452),
+    ("epigraph_readable_set_shifted", 452),
+    ("epigraph_readable_set_shifted_row", 452),
+    // 459 (backlog e869518f), the deferred check that a prompt snapshot is
+    // committed with the parts its key names. It reads the FORCEd
+    // `agent_prompt_snapshot_parts`; under a non-member owner it sees no part,
+    // so every registration that stores one is refused 55000 at commit: fail
+    // CLOSED (loud).
+    ("epigraph_agent_prompt_snapshot_has_its_parts", 459),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4254,6 +4293,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_share_claims_with_team(uuid[], uuid, text)",
         true,
     ),
+    // 456: the act itself; the three-argument form above is its wrapper for
+    // an older binary.
+    (
+        "epigraph_share_claims_with_team",
+        "public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)",
+        true,
+    ),
     // 209: the private-default read runs on every claim write that names
     // no visibility (a missing grant is 42501 on every default write); the
     // setter is the API, MCP and operator-CLI default surface.
@@ -4613,14 +4659,6 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_workflow_name_has_hidden_rows",
         "public.epigraph_workflow_name_has_hidden_rows(text)",
         true,
-    ),
-    // 210: the atlas map's epoch bump is reached only from its maintenance-
-    // owned stale triggers; an app grant would let the request DSN mark any
-    // team's map stale.
-    (
-        "epigraph_atlas_map_bump",
-        "public.epigraph_atlas_map_bump(uuid[], uuid[])",
-        false,
     ),
     // 236: the unbound live-membership read answers for ANY agent, so the
     // request DSN must never execute it (that is the whole of 236); only
@@ -5148,6 +5186,21 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_revoke_team_authority_reader",
         "public.epigraph_revoke_team_authority_reader(uuid, text)",
+        false,
+    ),
+    // 450: the event list and the webhook fan-out call it as the request DSN;
+    // without EXECUTE every event read fails (42501).
+    (
+        "epigraph_edge_tenancy_by_ids",
+        "public.epigraph_edge_tenancy_by_ids(uuid[])",
+        true,
+    ),
+    // 452: the readable-set epoch bump is reached only from its maintenance-
+    // owned triggers; an app grant would let the request DSN mark any group's
+    // stored aggregates stale.
+    (
+        "epigraph_readable_set_bump",
+        "public.epigraph_readable_set_bump(uuid[], uuid[])",
         false,
     ),
 ];
@@ -5909,6 +5962,9 @@ mod definer_register_tests {
         // trigger, propagation, publicize and share definers. EXECUTE is the
         // maintenance role's alone.
         "epigraph_edge_declared_meet",
+        // 450: the declaration capture. It reads the row being inserted and
+        // nothing else; its owner changes no answer.
+        "epigraph_edges_capture_declaration",
         // 319: the role projection edge guard. It MUST run as the caller: it
         // admits a write when the session is a maintenance member or the
         // current frame is a maintenance-owned definer, which a definer body
@@ -5933,6 +5989,12 @@ mod definer_register_tests {
         // shape); EXECUTE is revoked from PUBLIC and the application role.
         "epigraph_operator_team_claim_guard",
         "epigraph_operator_team_bba_guard",
+        // 455: what may not go along with a share or publicize, and who would
+        // lose the claim to a share. Both run as the maintenance owner of the
+        // act that calls them (share and publicize, both registered above);
+        // no other role holds EXECUTE.
+        "epigraph_visibility_act_block",
+        "epigraph_share_readers_losing",
     ];
 
     /// `SECURITY DEFINER` bodies re-owned ONLY by migrations at or below 110,
@@ -5989,6 +6051,12 @@ mod definer_register_tests {
         ("epigraph_inherit_fragment_tenancy_stmt", 354),
         ("epigraph_audit_report_inherit_tenancy", 354),
         ("epigraph_fragment_audit_reports_follow", 354),
+        // 197's and 210's Atlas-named epoch bumps; 452 replaces them with the
+        // `epigraph_readable_set_*` functions.
+        ("epigraph_atlas_layout_narrowed", 452),
+        ("epigraph_atlas_map_bump", 452),
+        ("epigraph_atlas_map_stale", 452),
+        ("epigraph_atlas_map_stale_row", 452),
     ];
 
     struct Migration {
@@ -7040,16 +7108,9 @@ mod definer_register_tests {
         "epigraph_role_agents_guard_update",
         "epigraph_role_agents_audit",
         "epigraph_role_agents_follow_lineage",
-        // 197: the atlas layout narrowing guard.
-        "epigraph_atlas_layout_narrowed",
         // 200: the passkey act-confirmer guard and the anchored revoke.
         "epigraph_person_authenticators_guard_act_confirmer",
         "epigraph_person_authenticators_revoke_anchored",
-        // 210: the atlas map's statement and row stale markers (the bump
-        // they call, `epigraph_atlas_map_bump`, is a plain function and is
-        // registered).
-        "epigraph_atlas_map_stale",
-        "epigraph_atlas_map_stale_row",
         // 212: the sealed-row vector guards.
         "epigraph_refuse_sealed_claim_vector",
         "epigraph_refuse_sealed_evidence_vector",
@@ -7067,6 +7128,8 @@ mod definer_register_tests {
         "epigraph_events_assessment_guard",
         // 260: the edge declaration recorder.
         "epigraph_edges_record_declaration",
+        // 450: the declared-edge guard.
+        "epigraph_edges_declared_guard",
         // 285: an anchored passkey's anchor, recorded and kept.
         "epigraph_person_authenticators_anchor",
         // 315: the binding trigger that re-owns a role's projection edges.
@@ -7093,6 +7156,8 @@ mod definer_register_tests {
         // 421: the provenance row's tenancy stamp and its per-kind follow.
         "epigraph_provenance_log_inherit_tenancy",
         "epigraph_provenance_log_follow",
+        // 457: the pair a payload row was written under.
+        "epigraph_provenance_log_record_written_tenancy",
         // 423: the external-identity crosswalk's sync trigger.
         "epigraph_sync_external_identifiers",
         // 426: the experiment and result tenancy stamps and their follows.
@@ -7100,11 +7165,26 @@ mod definer_register_tests {
         "epigraph_experiment_result_inherit_tenancy",
         "epigraph_claim_experiments_follow",
         "epigraph_experiment_results_follow",
+        // 449: the evidence-vector guard, its seal check, its stamp and follow.
+        "epigraph_evidence_embedding_guard",
+        "epigraph_sealed_evidence_has_no_embeddings",
+        "epigraph_evidence_embedding_inherit_tenancy",
+        "epigraph_evidence_embeddings_follow",
         // 431: the reader registry's guards and audit.
         "epigraph_team_authority_readers_guard_insert",
         "epigraph_team_authority_readers_guard_update",
         "epigraph_team_authority_readers_refuse_delete",
         "epigraph_team_authority_readers_audit",
+        // 446: the audit of a reopened retired claim.
+        "epigraph_claims_reopen_audit",
+        // 452: the readable-set epochs' narrowing, statement and row triggers
+        // (the bump they call, `epigraph_readable_set_bump`, is a plain
+        // function and is registered).
+        "epigraph_readable_set_narrowed",
+        "epigraph_readable_set_shifted",
+        "epigraph_readable_set_shifted_row",
+        // 459: the deferred check that a prompt snapshot has its parts.
+        "epigraph_agent_prompt_snapshot_has_its_parts",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each
@@ -7239,7 +7319,7 @@ mod definer_register_tests {
 
     /// The expectations the completeness ratchet added (backlog a2b079a1) are
     /// checked by `verify`: at head they all pass; a stray application-role
-    /// grant on a maintenance-only one (194's purge, 210's epoch bump) is
+    /// grant on a maintenance-only one (194's purge, 452's epoch bump) is
     /// reported, and so is a revoked grant on an app-callable one (193's role
     /// read).
     #[sqlx::test(migrations = "../../migrations")]
@@ -7254,7 +7334,7 @@ mod definer_register_tests {
         for (n, stmt) in [
             "GRANT EXECUTE ON FUNCTION public.epigraph_purge_mass_functions(uuid[], text) \
              TO epigraph_app",
-            "GRANT EXECUTE ON FUNCTION public.epigraph_atlas_map_bump(uuid[], uuid[]) \
+            "GRANT EXECUTE ON FUNCTION public.epigraph_readable_set_bump(uuid[], uuid[]) \
              TO epigraph_app",
             "REVOKE EXECUTE ON FUNCTION public.epigraph_claim_is_compound(uuid) \
              FROM PUBLIC, epigraph_app",

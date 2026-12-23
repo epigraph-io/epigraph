@@ -504,8 +504,10 @@ What the trigger does not cover, so the path itself must:
   exits 4 (`docs/deploy.md`, the `drain_jobs` row).
 
 CLI claim writers go through `ClaimRepository`, never their own `INSERT INTO claims`. Exemption: maintenance-DSN operator bins classified `one-shot` or `admin` (the README's ceremony class) in `crates/epigraph-cli/README.md` may use reviewed SQL. `crates/epigraph-cli/tests/readme_bin_classification.rs` enforces the class half: it fails on a claim INSERT in the production code of `crates/epigraph-cli/src` (`tests/` and `#[cfg(test)]` module bodies are not scanned) unless the file is the root source of a `[[bin]]` classified `one-shot` or `admin`. That such a bin runs on the maintenance DSN is checked in review, not by the scan.
-The canonical CLI claim writer is `crates/epigraph-cli/src/bin/hypothesis.rs::create`
-(and `method_search.rs::insert_unless_hash_exists`): the claim is created through
+The canonical CLI claim writer is `crates/epigraph-cli/src/bin/hypothesis.rs::create`,
+through `epigraph_engine::hypothesis_loop::create_hypothesis` (which
+`POST /api/v1/hypothesis` runs too), and `method_search.rs::insert_unless_hash_exists`:
+the claim is created through
 `ClaimRepository` (`create_with_id_if_absent_conn` with a fresh id, then
 `set_properties_conn`), and its vector is stored by
 `ClaimRepository::store_embedding_if_unsealed` in the SAME transaction, so the
@@ -546,7 +548,13 @@ dimension but `ONLINE_RECALL_DIM` (1536): online recall and search read
 offline comparison (fine-grained clustering and cross-source matching). Do
 not add an online reader of it without also giving it an online writer.
 
-The retirement paths, all in `crates/epigraph-db/src/repos/claim.rs`:
+**Per-space vectors (migration 420).** The same statement also deletes the
+claim's `claim_embeddings` rows: it starts with
+`claim_embedding::drop_space_vectors_cte`. A retirement without it aborts at
+COMMIT with 23514 for a claim that has such a row. The seal deletes them too
+(`SEAL_DELETE_TABLES`).
+
+The retirement paths, in `crates/epigraph-db/src/repos/claim/` unless named:
 
 - **`ClaimRepository::supersede_act_conn`** — `"UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL"`
 - **`ClaimRepository::evolve_step_conn`** — same statement, under `if edge_type == "supersedes"`
@@ -554,6 +562,7 @@ The retirement paths, all in `crates/epigraph-db/src/repos/claim.rs`:
 - **`ClaimRepository::retire_for_workflow_deprecation`** — the same `SET` list plus a `workflow_deprecation_retired` marker in `properties` (the hierarchical `deprecate_workflow`); `revive_workflow_deprecation_retired` undoes a marked retirement when a later generation or `add_step` reuses the claim, and the caller re-embeds it
 - **`ClaimRepository::consolidate_act_conn`** — `SET supersedes = $1, is_current = false, embedding = NULL, embedding_3072 = NULL` (mode `merge` only: `abstract` retires nothing, and `identity` goes through `mark_duplicate_act` below)
 - **`mark_duplicate_act`** (free fn behind `ClaimRepository::mark_duplicate_act_conn` / `mark_duplicate_with_repair_conn`) — `SET supersedes = $1, is_current = false, embedding = NULL,`
+- **`ClaimRepository::retract_act_conn`** (`repos/claim_retraction.rs`) — `SET is_current = false, embedding = NULL, embedding_3072 = NULL`
 
 `scripts/fuzzy_dedup_claims.py` marks through `POST /api/v1/claims/:id/dedup`
 (the act above, with its identity edge and cascade) and only reads the
@@ -568,8 +577,9 @@ reconstruct is refused with the reason. On the re-embed side,
 (`ReembedTarget::eligible_predicate`), so `epigraph-cli reembed` never writes a
 3072 vector back onto a retired claim.
 
-If you add another path that flips `is_current = false`, null both columns in
-that same statement and add it to this list.
+If you add another path that flips `is_current = false`, null both columns and
+delete the per-space vectors in that same statement, and add it to this list
+and to `crates/epigraph-db/tests/claim_embeddings_retirement.rs`.
 
 ### Auditing the gap
 
@@ -666,7 +676,21 @@ FROM claims;
 SELECT COUNT(*) FROM evidence e
  WHERE (e.embedding IS NOT NULL OR e.embedding_3072 IS NOT NULL)
    AND EXISTS (SELECT 1 FROM evidence_encryption ee WHERE ee.evidence_id = e.id);
+
+-- AND THE PER-SPACE EVIDENCE STORE (migration 449), under the same key. Must be 0.
+SELECT COUNT(*) FROM evidence_embeddings v
+ WHERE EXISTS (SELECT 1 FROM evidence_encryption ee WHERE ee.evidence_id = v.evidence_id);
 ```
+
+**Per space.** The statements above read the two columns. Vectors of any other
+registered embedding space are rows of `claim_embeddings`
+(`docs/architecture/embedding-spaces.md`), which they cannot see. `embedding_audit`
+(`epigraph-cli`, on the maintenance login; `--json`) reports `live_missing`,
+`stale_present`, `sealed_with_embedding` and the evidence count for each space
+on its own, and exits 3 when any sealed row carries a vector. A space that
+holds evidence (`embedding_spaces.holds`) is owed no claim vector, so its
+`live_missing` is n/a. The
+`live_missing` for `openai-3-small-1536` is the number above.
 
 `live_missing` and `stale_present` should trend toward zero. `live_missing`
 growing means a write path is bypassing the embedder; `stale_present` growing

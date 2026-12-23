@@ -219,6 +219,23 @@ impl TenancyDecl {
         }
     }
 
+    /// The one group whose private rows every reader of this row may also
+    /// read: `Some(owner)` for a `'group'` row, `None` for a public one and for
+    /// one whose tenancy is not known yet.
+    ///
+    /// For a number stored ON the row and derived from other rows: only rows
+    /// that are public or this group's may feed it.
+    #[must_use]
+    pub const fn audience_group(&self) -> Option<Uuid> {
+        match self {
+            Self::Declared {
+                visibility: Visibility::Group,
+                owner_group_id,
+            } => Some(*owner_group_id),
+            Self::Declared { .. } | Self::Inherited => None,
+        }
+    }
+
     /// True when the caller named both columns.
     #[must_use]
     pub const fn is_declared(&self) -> bool {
@@ -481,6 +498,14 @@ mod tests {
             assert!(VisibilityChoice::parse(Some(bad), None).is_err(), "{bad}");
         }
         assert!(VisibilityChoice::parse_str(Some("team"), Some("not-a-uuid")).is_err());
+    }
+
+    #[test]
+    fn only_a_group_row_has_an_audience_group() {
+        assert_eq!(TenancyDecl::group(g(1)).audience_group(), Some(g(1)));
+        // A public row's OWNER is not its audience: everyone reads it.
+        assert_eq!(TenancyDecl::public(g(1)).audience_group(), None);
+        assert_eq!(TenancyDecl::inherited().audience_group(), None);
     }
 
     #[test]

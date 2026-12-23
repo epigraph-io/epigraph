@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use epigraph_core::ClaimId;
-use epigraph_db::{ClaimRepository, HybridHit, WorkflowRepository};
+use epigraph_db::{ClaimRepository, HybridHit, StoredSpace, WorkflowRepository};
 use epigraph_engine::recall::{ann_page_is_sparse, rrf_merge, theme_leg_on, RecallRoute, ThemeLeg};
 
 use crate::errors::{Fault, ServiceError};
@@ -330,6 +330,12 @@ pub struct RecallParams {
     )]
     #[serde(default)]
     pub retention_diagnostics: Option<bool>,
+
+    #[schemars(
+        description = "Embedding space the dense leg searches, by registered name. Omit for the default, openai-3-small-1536. Another space is searched only when this server has its embedding provider (rejected otherwise, never answered from the default), and it is echoed as `space`. route other than \"similarity\" and include_workflows=true read theme centroids and workflow goal vectors, which only the default space has, so they are rejected with another space."
+    )]
+    #[serde(default)]
+    pub space: Option<String>,
 }
 
 /// `recall`'s default `half_life_days` (backlog 86516894).
@@ -903,6 +909,7 @@ pub async fn recall_post_embed(
     host: &impl RecallHost,
     viewer: &epigraph_db::visibility::Viewer,
     params: RecallParams,
+    space: Option<&StoredSpace>,
     pgvec_opt: Option<String>,
 ) -> Result<RecallEnvelope, ServiceError> {
     let limit = params.limit.unwrap_or(10).clamp(1, 50);
@@ -919,6 +926,19 @@ pub async fn recall_post_embed(
         .route
         .map(Into::into)
         .unwrap_or(RecallRoute::Similarity);
+    crate::spaces::require_named_space(params.space.as_deref(), space)?;
+    crate::spaces::refuse_default_space_only(
+        space,
+        route != RecallRoute::Similarity,
+        "route other than \"similarity\"",
+        "theme centroids",
+    )?;
+    crate::spaces::refuse_default_space_only(
+        space,
+        params.include_workflows,
+        "include_workflows=true",
+        "workflow goal vectors",
+    )?;
     if route != RecallRoute::Similarity {
         refuse_unscoped_theme_route(
             route,
@@ -1071,9 +1091,10 @@ pub async fn recall_post_embed(
             // No hybrid pool ran, so there is no coverage to report.
             Some(_) if theme_leg.is_some() => (Vec::new(), None),
             Some(pgvec) => {
-                let page = ClaimRepository::search_hybrid_page_conn(
+                let page = ClaimRepository::search_hybrid_page_in_space_conn(
                     &mut read,
                     viewer,
+                    space,
                     pgvec,
                     &params.query,
                     HYBRID_CANDIDATE_POOL,
@@ -1601,15 +1622,23 @@ pub async fn recall_post_embed(
             .filter(|r| r.result_type.is_none())
             .filter_map(|r| uuid::Uuid::parse_str(&r.claim_id).ok())
             .collect();
-        // `recall`'s claims legs search `claims.embedding`, the 1536d column,
-        // on both the hybrid and the lexical-fallback path — there is no
-        // runtime dim choice here (nor, since backlog c54590e7, in
-        // `recall_with_context`).
-        match ClaimRepository::pairwise_cosine_distance_at_dim(
-            &mut *read, viewer, &claim_ids, radius, 1536,
-        )
-        .await
-        {
+        // Measured in the space the dense leg searched: `claims.embedding`,
+        // the 1536d column, unless the caller named another.
+        let pairs = match space {
+            None => {
+                ClaimRepository::pairwise_cosine_distance_at_dim(
+                    &mut *read, viewer, &claim_ids, radius, 1536,
+                )
+                .await
+            }
+            Some(space) => {
+                ClaimRepository::pairwise_cosine_distance_in_space(
+                    &mut *read, viewer, &claim_ids, radius, space,
+                )
+                .await
+            }
+        };
+        match pairs {
             Ok(pairs) => {
                 // The repo already applied the `< radius` cut in SQL, so every
                 // returned pair IS a too-similar pair.
@@ -1762,7 +1791,7 @@ pub async fn recall_post_embed(
         let principal = viewer.principal();
         let query_text = params.query.clone();
         let query_pgvector = pgvec_opt.clone();
-        let params_json = serde_json::json!({
+        let mut params_json = serde_json::json!({
             "limit": limit,
             "min_truth": min_truth,
             "tags": tags,
@@ -1811,6 +1840,11 @@ pub async fn recall_post_embed(
             "retention_diagnostics": want_retention,
             "evicted_claim_ids": retention.as_ref().map(|d| d.top_evicted_ids.clone()),
         });
+        // The space changes which claims came back. A row without the key
+        // searched the default, as every row before the parameter existed did.
+        if let Some(space) = space {
+            params_json["space"] = space.name().into();
+        }
         let scoped = host.audit_scoped();
         // Tracked, like `recall_with_context`'s (backlog 8a23217d): the stdio
         // entry point drains the server's background set before it exits.
@@ -1930,6 +1964,7 @@ pub async fn recall_post_embed(
         // Echoed when either parameter was passed, so a recall without them
         // is byte-identical to before they existed.
         retention_diagnostics: retention,
+        space: space.map(|s| s.name().to_string()),
         recency: (params.recency_weight.is_some() || params.half_life_days.is_some()).then_some(
             RecencyOut {
                 recency_weight,
@@ -2267,6 +2302,11 @@ pub struct RecallEnvelope {
     /// (backlog bd1ab376); see [`RetentionDiagnostics`].
     #[serde(skip_serializing_if = "Option::is_none")]
     retention_diagnostics: Option<RetentionDiagnostics>,
+    /// The embedding space the dense leg searched. Present exactly when it is
+    /// not the default, so a recall in the default space is byte-identical to
+    /// before the parameter existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    space: Option<String>,
 }
 
 /// `recency` in a recall response: the weight and half-life applied.

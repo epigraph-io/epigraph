@@ -356,6 +356,14 @@ pub struct AppState {
     /// `bin/server.rs` sets it from [`BP_MAX_CONCURRENT_ENV`] at boot.
     #[cfg(feature = "db")]
     pub bp_runs: Arc<tokio::sync::Semaphore>,
+    /// The document walks the write twins have in flight
+    /// (`routes::mcp_write_twins`, backlog fff61b9e), waited for and queued
+    /// alike: at most [`ingest_walk_limit`] of the pool in all, and one per
+    /// author. A walk holds one request-pool connection from its first write to
+    /// its commit; past either limit a walk is refused (503 with `Retry-After`)
+    /// rather than queued.
+    #[cfg(feature = "db")]
+    pub ingest_walks: crate::ingest_walks::IngestWalks,
     /// What a textless BBA write aimed at a compound does
     /// (`EPIGRAPH_COMPOUND_WRITE_GUARD`, `epigraph_engine::compound_write_guard`;
     /// read by `POST /api/v1/frames/:id/evidence` and
@@ -592,6 +600,28 @@ fn bp_runs_semaphore(limit: usize) -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(
         limit.min(tokio::sync::Semaphore::MAX_PERMITS),
     ))
+}
+
+/// How many document walks may run at once over a request pool of
+/// `pool_size` connections ([`AppState::ingest_walks`]): a quarter of it, and
+/// at least one, so 2 of the default 10.
+///
+/// A walk keeps one connection for its whole transaction, which for a large
+/// document is minutes, and the same pool answers every other request. A
+/// quarter leaves at least half of a default pool free even while each running
+/// walk briefly takes a second connection (its preflight reads, an embedding
+/// store). It follows the pool's size, so there is no second setting to keep
+/// in step with `EPIGRAPH_DB_MAX_CONNECTIONS`.
+#[cfg(feature = "db")]
+#[must_use]
+pub fn ingest_walk_limit(pool_size: u32) -> usize {
+    (pool_size / 4).max(1) as usize
+}
+
+/// [`AppState::ingest_walks`] for `pool`.
+#[cfg(feature = "db")]
+fn ingest_walks_for(pool: &PgPool) -> crate::ingest_walks::IngestWalks {
+    crate::ingest_walks::IngestWalks::new(ingest_walk_limit(pool.options().get_max_connections()))
 }
 
 /// The environment variable that switches the guest reads on:
@@ -858,6 +888,8 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // same precedent.
     "agent_prompt_blobs",
     "agent_prompt_snapshots",
+    // The named parts of a prompt snapshot (459), on the same precedent.
+    "agent_prompt_snapshot_parts",
     "agent_succession",
     // The role-to-group bindings (165), FORCEd by the migration that creates
     // them, on the same precedent.
@@ -868,9 +900,12 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // Workflow rows (183, ruling R-74): given tenancy columns and FORCEd by
     // that migration, on the same precedent.
     "workflows",
+    // The readable-set epochs (452, backlog f5b980b5; 210's
+    // `atlas_map_epochs` before it), FORCEd by the migration that creates
+    // them, on the same precedent.
+    "readable_set_epochs",
     // Atlas team maps (210, backlog 77f4bf09): created with tenancy columns
     // and FORCEd by that migration, on the same precedent.
-    "atlas_map_epochs",
     "atlas_map_runs",
     "atlas_map_levels",
     // Hierarchical outcome reports (221, backlog 9928b61f), FORCEd by the
@@ -900,6 +935,10 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // names.
     "experiments",
     "experiment_results",
+    // The per-space evidence vector store (449, backlog 770e32e0): created
+    // with its evidence row's tenancy columns and FORCEd by that migration, on
+    // the same precedent. Apply 449 before a binary carrying this name.
+    "evidence_embeddings",
     // Declared agent scopes (356, backlog d7ee64a6), FORCEd by the migration
     // that creates them, on the same precedent; privileged policies only. Inert
     // on a database below 356 (the count is over relations that exist).
@@ -1304,6 +1343,10 @@ const TENANCY_TRIGGERS_074: &[(&str, &str)] = &[
 /// unconditional entry would refuse every database that has not reached 210.
 /// The marker is a FUNCTION, not a trigger: a gate keyed on the trigger would
 /// vanish with the very trigger whose absence it exists to catch.
+///
+/// Migration 452 replaces these triggers and drops the markers, so this tier
+/// is live only on a database between the two; [`TENANCY_TRIGGERS_452`] takes
+/// over.
 #[cfg(feature = "db")]
 const TENANCY_TRIGGERS_210: &[(&str, &str)] = &[
     ("atlas_map_epochs", "atlas_map_epochs_require_tenancy"),
@@ -1314,9 +1357,9 @@ const TENANCY_TRIGGERS_210: &[(&str, &str)] = &[
     ("evidence", "evidence_atlas_map_stale"),
 ];
 
-/// The markers that migration 210 has run: the three functions its staleness
-/// triggers use. Any one present means 210 ran; its documented undo
-/// (`docs/runbooks/210-undo.sql`) drops all three.
+/// The markers that migration 210 has run and 452 has not: the three functions
+/// 210's staleness triggers use. Its documented undo
+/// (`docs/runbooks/210-undo.sql`) and 452 each drop all three.
 #[cfg(feature = "db")]
 const MIGRATION_210_MARKERS: &[&str] = &[
     "epigraph_atlas_map_bump",
@@ -1457,6 +1500,25 @@ const MIGRATION_421_MARKERS: &[&str] = &[
     "epigraph_provenance_log_follow",
 ];
 
+/// The tenancy trigger **migration 457** (backlog 4e88eb1c) adds, as
+/// `(relation, trigger)`: the AFTER INSERT trigger that records the tenancy a
+/// `provenance_log` payload row was written under. Dropped, it errors nowhere:
+/// rows written meanwhile have no recorded tenancy, which cannot be computed
+/// later, so they stay behind when their record returns to their group.
+///
+/// Its name matches neither pattern of the boot probe, so the probe names it.
+///
+/// Required **only when one of [`MIGRATION_457_MARKERS`] exists**, for the
+/// reasons [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_457: &[(&str, &str)] =
+    &[("provenance_log", "provenance_log_record_written_tenancy")];
+
+/// The marker that migration 457 has run: the function its trigger uses. Its
+/// documented undo (`docs/runbooks/457-undo.sql`) drops both.
+#[cfg(feature = "db")]
+const MIGRATION_457_MARKERS: &[&str] = &["epigraph_provenance_log_record_written_tenancy"];
+
 /// The tenancy triggers **migration 426** (backlog 75d6dd3c) adds, as
 /// `(relation, trigger)`: the stamps that give an `experiments` row its
 /// hypothesis claim's pair and an `experiment_results` row its experiment's
@@ -1488,6 +1550,63 @@ const MIGRATION_426_MARKERS: &[&str] = &[
     "epigraph_experiment_result_inherit_tenancy",
     "epigraph_claim_experiments_follow",
     "epigraph_experiment_results_follow",
+];
+
+/// The tenancy triggers **migration 449** (backlog 770e32e0) adds, as
+/// `(relation, trigger)`: the stamp that gives an `evidence_embeddings` row
+/// its evidence row's pair at INSERT, and the follow that re-stamps it when
+/// the evidence row changes its pair. A dropped stamp leaves the pair its
+/// writer declared; a dropped follow is the silent case: the vectors of
+/// narrowed evidence stay readable to its old readers, and nothing errors.
+///
+/// Required **only when one of [`MIGRATION_449_MARKERS`] exists**, for the
+/// reasons [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_449: &[(&str, &str)] = &[
+    ("evidence_embeddings", "evidence_embeddings_inherit_tenancy"),
+    ("evidence", "evidence_evidence_embeddings_inherit_tenancy"),
+];
+
+/// The markers that migration 449 has run: the two functions its tenancy
+/// triggers use. Any one present means 449 ran; its documented undo
+/// (`docs/runbooks/449-undo.sql`) drops both.
+#[cfg(feature = "db")]
+const MIGRATION_449_MARKERS: &[&str] = &[
+    "epigraph_evidence_embedding_inherit_tenancy",
+    "epigraph_evidence_embeddings_follow",
+];
+
+/// The triggers **migration 452** (backlog f5b980b5, the readable-set epochs)
+/// leaves in place of 197's and 210's, as `(relation, trigger)`: the
+/// require-tenancy root triggers of the epochs and of the two Atlas map
+/// tables, the narrowing triggers on `claims` and `edges`, and the shift
+/// triggers on `claims`, `edges` and `evidence`. A dropped or disabled one of
+/// the last five is the silent case: a row leaves a readable set, no epoch
+/// moves, and a stored aggregate that still counts it goes on being served.
+///
+/// Required **only when one of [`MIGRATION_452_MARKERS`] exists**, for the
+/// reasons [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_452: &[(&str, &str)] = &[
+    ("readable_set_epochs", "readable_set_epochs_require_tenancy"),
+    ("atlas_map_runs", "atlas_map_runs_require_tenancy"),
+    ("atlas_map_levels", "atlas_map_levels_require_tenancy"),
+    ("claims", "claims_audience_narrowed"),
+    ("edges", "edges_audience_narrowed"),
+    ("claims", "claims_audience_shifted"),
+    ("edges", "edges_audience_shifted"),
+    ("evidence", "evidence_audience_shifted"),
+];
+
+/// The markers that migration 452 has run: the four functions its epoch
+/// triggers use. Any one present means 452 ran; its documented undo
+/// (`docs/runbooks/452-undo.sql`) drops all four.
+#[cfg(feature = "db")]
+const MIGRATION_452_MARKERS: &[&str] = &[
+    "epigraph_readable_set_narrowed",
+    "epigraph_readable_set_bump",
+    "epigraph_readable_set_shifted",
+    "epigraph_readable_set_shifted_row",
 ];
 
 impl AppState {
@@ -1536,6 +1655,8 @@ impl AppState {
     #[cfg(feature = "db")]
     pub fn with_db(db_pool: PgPool, config: ApiConfig) -> Self {
         Self {
+            #[cfg(feature = "db")]
+            ingest_walks: ingest_walks_for(&db_pool),
             db_pool,
             scoped: None,
             #[cfg(feature = "db")]
@@ -2182,6 +2303,8 @@ impl AppState {
         propagation_config: PropagationConfig,
     ) -> Self {
         Self {
+            #[cfg(feature = "db")]
+            ingest_walks: ingest_walks_for(&db_pool),
             db_pool,
             scoped: None,
             #[cfg(feature = "db")]
@@ -2375,6 +2498,14 @@ impl AppState {
     ///   * [`TENANCY_TRIGGERS_426`] is required only once any of
     ///     [`MIGRATION_426_MARKERS`] — 426's experiment stamps and follow
     ///     functions — is present.
+    ///   * [`TENANCY_TRIGGERS_449`] is required only once any of
+    ///     [`MIGRATION_449_MARKERS`] — 449's evidence-vector stamp and follow
+    ///     functions — is present.
+    ///   * [`TENANCY_TRIGGERS_452`] is required only once any of
+    ///     [`MIGRATION_452_MARKERS`] — 452's epoch functions — is present.
+    ///   * [`TENANCY_TRIGGERS_457`] is required only once
+    ///     [`MIGRATION_457_MARKERS`] — 457's written-tenancy recorder — is
+    ///     present.
     ///
     /// A trigger whose *table* does not exist is not required — 070 and 074
     /// both guard their `CREATE TRIGGER` with `IF EXISTS (… relkind = 'r')`, so
@@ -2396,7 +2527,11 @@ impl AppState {
                      OR t.tgname LIKE '%\\_inherit\\_tenancy' \
                      OR t.tgname IN ('edges_tenancy','claims_propagate_tenancy', \
                                      'claims_block_widening', 'claims_atlas_map_stale', \
-                                     'edges_atlas_map_stale', 'evidence_atlas_map_stale')) \
+                                     'edges_atlas_map_stale', 'evidence_atlas_map_stale', \
+                                     'claims_audience_narrowed', 'edges_audience_narrowed', \
+                                     'claims_audience_shifted', 'edges_audience_shifted', \
+                                     'evidence_audience_shifted', \
+                                     'provenance_log_record_written_tenancy')) \
               ORDER BY c.relname, t.tgname",
         )
         .fetch_all(pool)
@@ -2429,6 +2564,9 @@ impl AppState {
                 .chain(TENANCY_TRIGGERS_420.iter())
                 .chain(TENANCY_TRIGGERS_421.iter())
                 .chain(TENANCY_TRIGGERS_426.iter())
+                .chain(TENANCY_TRIGGERS_449.iter())
+                .chain(TENANCY_TRIGGERS_452.iter())
+                .chain(TENANCY_TRIGGERS_457.iter())
                 .map(|(rel, _)| (*rel).to_string())
                 .collect::<Vec<_>>(),
         )
@@ -2444,8 +2582,8 @@ impl AppState {
         // the trigger actually lives in, and a hand-edited migrations table
         // would otherwise decide a safety check.
         // One read for every marker-gated tier (210's, 240's, 363's, 368's,
-        // 420's, 421's and 426's), so the boot check keeps a single catalog
-        // probe.
+        // 420's, 421's, 426's, 449's, 452's and 457's), so the boot check keeps a
+        // single catalog probe.
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT p.proname::text FROM pg_proc p \
                JOIN pg_namespace n ON n.oid = p.pronamespace \
@@ -2461,6 +2599,9 @@ impl AppState {
                 .chain(MIGRATION_420_MARKERS.iter().copied())
                 .chain(MIGRATION_421_MARKERS.iter().copied())
                 .chain(MIGRATION_426_MARKERS.iter().copied())
+                .chain(MIGRATION_449_MARKERS.iter().copied())
+                .chain(MIGRATION_452_MARKERS.iter().copied())
+                .chain(MIGRATION_457_MARKERS.iter().copied())
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         )
@@ -2487,6 +2628,15 @@ impl AppState {
         let migration_426_applied = markers
             .iter()
             .any(|m| MIGRATION_426_MARKERS.contains(&m.as_str()));
+        let migration_449_applied = markers
+            .iter()
+            .any(|m| MIGRATION_449_MARKERS.contains(&m.as_str()));
+        let migration_452_applied = markers
+            .iter()
+            .any(|m| MIGRATION_452_MARKERS.contains(&m.as_str()));
+        let migration_457_applied = markers
+            .iter()
+            .any(|m| MIGRATION_457_MARKERS.contains(&m.as_str()));
 
         // 074 ran iff `claims_block_widening` is installed. It is created in
         // section 4, ahead of section 5's `DROP DEFAULT`, so this marker cannot
@@ -2517,6 +2667,24 @@ impl AppState {
         }
         if migration_426_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_426);
+        }
+        if migration_449_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_449);
+        } else if !existing.contains("evidence_embeddings") {
+            // Behind, not broken, so it serves; but this binary's seal deletes
+            // from the table, and the route hides the database's 42P01.
+            tracing::warn!(
+                table = "evidence_embeddings",
+                migration = 449,
+                "table missing: migration 449 has not run here, and every privatization seal \
+                 will fail until it has. Run epigraph-migrate."
+            );
+        }
+        if migration_452_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_452);
+        }
+        if migration_457_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_457);
         }
 
         let mut missing: Vec<String> = Vec::new();
@@ -2573,6 +2741,7 @@ impl AppState {
             migration_074_applied,
             migration_210_applied,
             migration_240_applied,
+            migration_452_applied,
             "tenancy triggers armed"
         );
         Ok(())
@@ -3098,6 +3267,16 @@ impl Default for ApiConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quarter of the pool, so the walks never hold most of it, and never
+    /// zero, which would refuse every ingest.
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_walk_limit_is_a_quarter_of_the_pool_and_at_least_one() {
+        for (pool, walks) in [(1, 1), (3, 1), (5, 1), (10, 2), (40, 10)] {
+            assert_eq!(ingest_walk_limit(pool), walks, "a pool of {pool}");
+        }
+    }
 
     #[test]
     fn test_default_config() {

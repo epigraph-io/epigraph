@@ -26,14 +26,14 @@
 //! * `--visibility keep`: `('public', target)`. Every row this writes is public
 //!   before and after, and a public row is readable through every tenancy
 //!   policy's `visibility = 'public'` arm whoever owns it: no reader gains or
-//!   loses a row, and migration 197's atlas epoch (bumped only by a
+//!   loses a row, and migration 452's narrowing epoch (bumped only by a
 //!   public-to-non-public narrowing) never moves. Every batch asserts both.
 //! * `--visibility group`: `('group', target)`, a NARROWING through the
 //!   database's own narrowing path. The `workflows` rows are written directly
 //!   (migration 183: a maintenance session re-tenants them); the plan claims go
 //!   through one `UPDATE claims SET owner_group_id, visibility = 'group'`, so
 //!   `epigraph_propagate_tenancy` narrows their derived rows and
-//!   re-meets every edge with a claim endpoint, and migration 197's trigger
+//!   re-meets every edge with a claim endpoint, and migration 452's trigger
 //!   bumps the atlas epoch once in the batch's transaction. Every batch asserts
 //!   the bump, and that an unstamped `epigraph_app` session lost EXACTLY the
 //!   rows that went public to group. Re-run `atlas_layout --apply` afterwards.
@@ -2972,18 +2972,20 @@ async fn other_plan_runs(conn: &mut PgConnection, comps: &[&Component]) -> anyho
     .context("counting behavioral_executions of other plans naming a narrowed step")
 }
 
-async fn atlas_epoch(conn: &mut PgConnection) -> anyhow::Result<Option<i64>> {
+async fn narrowed_epoch(conn: &mut PgConnection) -> anyhow::Result<Option<i64>> {
     let exists: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.atlas_layout_epoch') IS NOT NULL")
+        sqlx::query_scalar("SELECT to_regclass('public.readable_set_epochs') IS NOT NULL")
             .fetch_one(&mut *conn)
             .await?;
     if !exists {
         return Ok(None);
     }
     Ok(Some(
-        sqlx::query_scalar("SELECT n FROM atlas_layout_epoch")
-            .fetch_one(&mut *conn)
-            .await?,
+        sqlx::query_scalar(
+            "SELECT narrowed_n FROM readable_set_epochs WHERE visibility = 'public'",
+        )
+        .fetch_one(&mut *conn)
+        .await?,
     ))
 }
 
@@ -3445,15 +3447,15 @@ pub async fn run_batch(
             .await?,
         ));
     }
-    let epoch_before = atlas_epoch(conn).await?;
+    let epoch_before = narrowed_epoch(conn).await?;
     let bump_due = tables::layout_epoch_bump_due(conn).await?;
     let counters_before = xact_counters(conn).await?;
-    // Migration 210's Atlas map epochs, as they stand before the first write.
+    // The readable-set epochs (migration 452), as they stand before the first write.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
     // Migration 240: the recorded runs of every generation and plan claim
     // this batch may re-tenant follow it, and the census accounts for them.
     let parents: Vec<Uuid> = wf_ids.iter().chain(claim_ids.iter()).copied().collect();
-    let runs = tables::RunsFollow::before(conn, &parents).await?;
+    let mut runs = tables::RunsFollow::before(conn, &parents).await?;
 
     // Each row compare-and-swapped on the prior the plan read (the FROM state,
     // or under --catch-up the source's private state).
@@ -3479,6 +3481,7 @@ pub async fn run_batch(
     .await
     .context("UPDATE workflows")?
     .rows_affected();
+    tables::RunsFollow::step(&mut runs, conn).await?;
     caller_remeets_workflow_edges(conn, false).await?;
     let claim_payload: Vec<Value> = comps
         .iter()
@@ -3497,6 +3500,7 @@ pub async fn run_batch(
     .await
     .context("UPDATE claims")?
     .rows_affected();
+    tables::RunsFollow::step(&mut runs, conn).await?;
     // The edges this tool writes itself, compare-and-swapped on their prior.
     let payload: Vec<Value> = explicit
         .iter()
@@ -3521,7 +3525,7 @@ pub async fn run_batch(
     .rows_affected();
 
     let counters_after = xact_counters(conn).await?;
-    let epoch_after = atlas_epoch(conn).await?;
+    let epoch_after = narrowed_epoch(conn).await?;
     let wf_after = workflow_tenancy(conn, &wf_ids).await?;
     let claims_after = fetch_claims(conn, &claim_ids, false).await?;
     let attached_after = fetch_attached(conn, ctx.specs, &claim_ids).await?;
@@ -3731,13 +3735,16 @@ pub async fn run_batch(
     for (t, n) in &planned_rows {
         expect.entry(t.clone()).or_default().1 += as_i64(*n);
     }
-    // Migration 197: one bump for the transaction's first public-to-non-public
+    // Migration 452: one narrowing bump for the transaction's first public-to-non-public
     // narrowing of a claim or an edge (workflows carry no trigger).
     let bump = act.narrows() && bump_due && (!public_claims.is_empty() || narrowed_edge);
     if bump {
-        expect.insert("atlas_layout_epoch".to_string(), (0, 1, 0));
+        expect
+            .entry(tables::EPOCHS_TABLE.to_string())
+            .or_default()
+            .1 += 1;
     }
-    // Migration 210's map epochs: the claims statement, each cascaded row and
+    // The readable-set epochs (migration 452): the claims statement, each cascaded row and
     // each moving edge in the one step counted above (workflows carry no
     // trigger).
     if let Some(me) = map_epochs.as_mut() {
@@ -3778,8 +3785,8 @@ pub async fn run_batch(
     };
     if epoch_after != epoch_want {
         v.push(format!(
-            "atlas_layout_epoch moved {epoch_before:?} -> {epoch_after:?}, expected \
-             {epoch_want:?} (migration 197: a narrowing bumps it once, a public-to-public move \
+            "readable_set_epochs.narrowed_n moved {epoch_before:?} -> {epoch_after:?}, expected \
+             {epoch_want:?} (migration 452: a narrowing bumps it once, a public-to-public move \
              never)"
         ));
     }
@@ -5305,19 +5312,19 @@ async fn reverse_tx(
     let attached_keys: BTreeSet<RowKey> = attached_now.keys().cloned().collect();
     let readable_before =
         readable(conn, specs, &claim_ids, &attached_keys, &wf_ids, &edge_ids).await?;
-    let epoch_before = atlas_epoch(conn).await?;
+    let epoch_before = narrowed_epoch(conn).await?;
     let edges_pre: BTreeMap<Uuid, Tenancy> = fetch_edges(conn, &claim_ids, &wf_ids)
         .await?
         .into_iter()
         .map(|e| (e.id, e.tenancy))
         .collect();
     let counters_before = xact_counters(conn).await?;
-    // Migration 210's Atlas map epochs, as they stand before the first write.
+    // The readable-set epochs (migration 452), as they stand before the first write.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
     // Migration 240: the recorded runs of every generation and plan claim
     // this batch may re-tenant follow it, and the census accounts for them.
     let parents: Vec<Uuid> = wf_ids.iter().chain(claim_ids.iter()).copied().collect();
-    let runs = tables::RunsFollow::before(conn, &parents).await?;
+    let mut runs = tables::RunsFollow::before(conn, &parents).await?;
     let claims_prior = fetch_claims(conn, &claim_ids, false).await?;
 
     let to_vis = act.to_vis();
@@ -5351,6 +5358,7 @@ async fn reverse_tx(
     .await
     .context("restoring workflows")?
     .rows_affected();
+    tables::RunsFollow::step(&mut runs, conn).await?;
     caller_remeets_workflow_edges(conn, false).await?;
     // The one widening statement on claims (074's guard), armed around it only.
     // A private move's reversal moves claims group to group: it widens no
@@ -5373,6 +5381,7 @@ async fn reverse_tx(
     .await
     .context("restoring claims")?
     .rows_affected();
+    tables::RunsFollow::step(&mut runs, conn).await?;
     if widens {
         sqlx::query("SELECT set_config('epigraph.allow_declassify', '', true)")
             .execute(&mut *conn)
@@ -5421,6 +5430,7 @@ async fn reverse_tx(
             .await
             .map_err(BatchError::Db)?;
         restored_writes.insert(t.clone(), i64::try_from(n).unwrap_or(i64::MAX));
+        tables::RunsFollow::step(&mut runs, conn).await?;
     }
     // Recorded edges back on their recorded tuple.
     let edges_mid: BTreeMap<Uuid, Tenancy> = fetch_edges_by_id(conn, &edge_ids)
@@ -5457,7 +5467,7 @@ async fn reverse_tx(
     }
 
     let counters_after = xact_counters(conn).await?;
-    let epoch_after = atlas_epoch(conn).await?;
+    let epoch_after = narrowed_epoch(conn).await?;
     let wf_after = workflow_tenancy(conn, &wf_ids).await?;
     let claims_after: BTreeMap<Uuid, Tenancy> = fetch_claims(conn, &claim_ids, false)
         .await?
@@ -5547,7 +5557,7 @@ async fn reverse_tx(
     for (t, n) in trigger_changed.iter().chain(restored_writes.iter()) {
         expect.entry(t.clone()).or_default().1 += n;
     }
-    // Migration 210's map epochs: the claims statement, the cascade's edges
+    // The readable-set epochs (migration 452): the claims statement, the cascade's edges
     // (recorded above) and rows, then the restores, each in the step counted
     // above.
     if let Some(me) = map_epochs.as_mut() {
@@ -5580,8 +5590,8 @@ async fn reverse_tx(
     ));
     if epoch_before != epoch_after {
         v.push(format!(
-            "atlas_layout_epoch moved {epoch_before:?} -> {epoch_after:?}; a reversal never \
-             narrows (migration 197)"
+            "readable_set_epochs.narrowed_n moved {epoch_before:?} -> {epoch_after:?}; a reversal never \
+             narrows (migration 452)"
         ));
     }
     v.extend(readability_violations(

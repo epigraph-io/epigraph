@@ -118,8 +118,8 @@ use std::path::Path;
 ///   `behavioral_executions`,
 ///   `match_candidates`, `entities`, `claim_themes`, `graph_cluster_runs`,
 ///   `claim_encryption`, `atlas_layout_runs`, `atlas_layout_regions`,
-///   `atlas_layout_themes`, `atlas_layout_theme_links`, `atlas_layout_epoch`),
-///   or the read is the caller's own membership.
+///   `atlas_layout_themes`, `atlas_layout_theme_links`), or the read is the
+///   public row of `readable_set_epochs`, or the caller's own membership.
 ///   `workflows` left this list with migration 183 (ruling R-74): a row
 ///   carries its plan's tenancy under forced row security, so a `workflows`
 ///   read is **stamped**, never untenanted. `experiments` and
@@ -466,22 +466,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &["ChallengeWithdrawal::decide"],
     ),
     // write: claim_visibility.rs (docs/tenancy/claim-visibility-controls.md).
-    // The publicize and share handlers hand their viewer to
+    // The publicize, share and narrow handlers hand their viewer to
     // `epigraph_engine::visibility_act` (the act plus the moved claims'
-    // cached-belief refold, migration 215), so they have no unviewed call.
+    // cached-belief refold, migration 215; for narrow, 396's definer and the
+    // revisions left behind), so they have no unviewed call.
     // The two default-group handlers (206's `me`, 209's `:id`) pass their
     // viewer to `set_default_for`, which spends it on `write_as` and calls 209's
     // setter definer on that stamped transaction; the definer decides whether
     // the caller is the agent or its live operator. `writable_teams` reports
-    // the agent's teams back. The narrow handler (migration 396) spends its
-    // viewer on `write_as` and calls 396's definer on that stamped transaction
-    // through `visibility_act::narrow_claims`; the definer decides whose
-    // claims the caller may narrow.
-    (
-        "claim_visibility.rs",
-        "narrow_claims",
-        &["visibility_act::narrow_claims"],
-    ),
+    // the agent's teams back.
     (
         "claim_visibility.rs",
         "set_default_for",
@@ -690,23 +683,21 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ReasoningTraceRepository::create",
         ],
     ),
-    // `embed_created_claim` (backlog 56d2430b): the best-effort embed of the
-    // shared copy this request just created. It cannot take the caller's
-    // viewer: the copy is authored by the system agent and owned by that
-    // agent's group, which the sharer does not write, so it is stored where
-    // `ClaimRepository::create` above wrote the row (the raw pool), through
-    // `ClaimRepository::store_embedding` and its "not sealed" predicate.
+    // The source is read through the viewer. The copy, its labels and edges
+    // are ONE transaction stamped with the sharer's viewer (backlog d7368e01),
+    // so the claims trigger and WITH CHECK decide the write; the writable team
+    // comes from a definer bound to that principal.
     (
         "conventions.rs",
         "share_skill",
         &[
-            "AgentRepository::create",
-            "AgentRepository::get_by_public_key",
-            "ClaimRepository::create",
-            "ClaimRepository::default_decl_for_author_pool",
+            "AgentRepository::get_by_id",
+            "ClaimRepository::create_strict_signed",
+            "ClaimRepository::lock_content_hash_agents",
+            "ClaimRepository::resolve_visibility_choice",
+            "ClaimRepository::update_labels_conn",
             "EdgeRepository::create_signed_conn",
-            "embed_created_claim",
-            "sqlx::query(UPDATE).execute",
+            "EdgeRepository::create_signed_conn",
         ],
     ),
     // stamped + write (backlog 04c02296): the transaction is stamped from the
@@ -824,8 +815,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // read of tenant content: is the caller the agent an asserts/AUTHORED
     // edge comes from, or its human through a live binding (migration 149's
     // binding records, identity data every session reads). write: the
-    // `edge.added` event, one `events` insert on that transaction (backlog
-    // 8fcc36a0).
+    // `edge.added` event and the edge's `provenance_log` row, appended on that
+    // transaction (`WriteRecord`, backlogs 8fcc36a0, 49efaec1).
     (
         "edges.rs",
         "create_edge",
@@ -835,7 +826,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_symmetric_if_absent_row_signed_conn",
             "EdgeRepository::owned_by_session",
-            "EventRepository::publish_or_log_conn",
+            "WriteRecord::edge_created",
             // backlog b4c2fc2f: the compound-target decomposition test for a
             // `contradicts` / `refutes` edge, read on the caller-stamped
             // transaction before any write, over a target the handler has
@@ -859,14 +850,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // gated (`EdgeRepository::refusal_for`) then write; the `edge.deleted`
-    // event is one `events` insert on the same transaction (backlog 8fcc36a0).
+    // event and the `provenance_log` row are appended on the same transaction
+    // (backlogs 8fcc36a0, 49efaec1).
     (
         "edges.rs",
         "delete_edge",
         &[
             "EdgeRepository::retract_by_id",
             "EdgeRepository::withdraw_edge_bbas_conn",
-            "EventRepository::publish_or_log_conn",
+            "WriteRecord::edge_deleted",
         ],
     ),
     // stamped: the claim edge naming an evidence row already read through
@@ -877,16 +869,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "get_evidence",
         &["sqlx::query_as(SELECT).fetch_optional"],
     ),
-    // write: the `edge.updated` / `edge.retired` events are `events` inserts
-    // on the patch's transaction (backlog 8fcc36a0).
+    // write: the `edge.updated` / `edge.retired` events and the
+    // `provenance_log` row are appended on the patch's transaction (backlogs
+    // 8fcc36a0, 49efaec1).
     (
         "edges.rs",
         "patch_edge",
         &[
             "EdgeRepository::update_valid_to_and_properties",
             "EdgeRepository::withdraw_edge_bbas_conn",
-            "EventRepository::publish_or_log_conn",
-            "EventRepository::publish_or_log_conn",
+            "WriteRecord::edge_patched",
         ],
     ),
     // gated (both claims through the viewer) then write.
@@ -896,6 +888,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_signed_conn",
+            "WriteRecord::edge_created",
         ],
     ),
     // gated (`require_writable_targets`) then write.
@@ -930,63 +923,25 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // gated (operator ruling R-51: `require_experiment_hypothesis` reads the
     // experiment's hypothesis through the viewer, requires it writable and the
-    // result to belong to `:eid`) then the result row it named (its experiment's tenancy since 426), on
+    // result to belong to `:eid`) then the shared loop's write (backlog
+    // 2e64b8a2) on that result row (its experiment's tenancy since 426), on
     // the caller's stamped transaction (backlog 30c84267).
     (
         "experiment_loop.rs",
         "add_measurements",
-        &[
-            "ExperimentResultRepository::add_measurements",
-            "ExperimentResultRepository::get",
-        ],
-    ),
-    // gated (`require_experiment_hypothesis` with the result: the result must
-    // belong to the named experiment, and that experiment's hypothesis is read
-    // through the viewer and required writable, so a hidden hypothesis is the
-    // same `result` 404 as a missing result, before anything is written) then
-    // a read of experiment_results (row-policy filtered since 426) and writes against it, all on ONE
-    // stamped transaction, so the edges and the BBA, which take the
-    // hypothesis's tenancy, are checked against the caller's writable set. The
-    // hypothesis id is the gate's answer, not a second `experiments` read. The
-    // BBA is stored in the result's analysis slot (`store_in_slot`, migration
-    // 422) on that same transaction.
-    (
-        "experiment_loop.rs",
-        "analyze_result",
-        &[
-            "EdgeRepository::create_signed_conn",
-            "EdgeRepository::create_signed_conn",
-            "EdgeRepository::create_signed_conn",
-            "ExperimentRepository::update_status",
-            "ExperimentRepository::update_status",
-            "ExperimentResultRepository::get",
-            "ExperimentResultRepository::update_status",
-            "MassFunctionRepository::store_in_slot",
-            "sqlx::query_as(INSERT).fetch_one",
-        ],
-    ),
-    // stamped / write (backlog 6e68279f): `analyze_result`'s helper filing the
-    // analyzed result as an evidence row on the hypothesis, on the handler's
-    // stamped transaction after its hypothesis gate. The INSERT is decided by
-    // `evidence`'s `WITH CHECK` against the caller's writable set (the row
-    // takes the hypothesis's tenancy); the duplicate lookup receives the
-    // viewer.
-    (
-        "experiment_loop.rs",
-        "file_result_evidence",
-        &["EvidenceRepository::create"],
+        &["hypothesis_loop::add_measurements"],
     ),
     // gated (R-51: `require_hypothesis` reads the body's hypothesis through
-    // the viewer and requires it writable) then write: the experiment row
-    // (its hypothesis's tenancy since migration 426) and its `tests_hypothesis` edge onto that hypothesis, on
-    // ONE stamped transaction (backlog 30c84267).
+    // the viewer and requires it writable) then write: the shared loop's
+    // experiment row (its hypothesis's tenancy since migration 426) and its
+    // `tests_hypothesis` edge onto that hypothesis, on ONE stamped transaction
+    // (backlog 30c84267). `analyze_result`, `promote_hypothesis` and
+    // `hypothesis_status` hand the loop their viewer and have no row; what the
+    // loop does with it is `epigraph-engine/tests/viewer_calls_register.rs`'s.
     (
         "experiment_loop.rs",
         "create_experiment",
-        &[
-            "EdgeRepository::create_signed_conn",
-            "ExperimentRepository::create",
-        ],
+        &["hypothesis_loop::create_experiment"],
     ),
     // gated (`require_hypothesis`, read access), then read under the
     // row policy: since migration 426 experiments carry their hypothesis's
@@ -1004,18 +959,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "start_experiment",
         &["ExperimentRepository::update_status"],
     ),
-    // gated (R-51: `require_experiment_hypothesis`, write access) then writes
-    // on rows carrying the hypothesis's tenancy (since migration 426): the result, its `result_of` edge to the experiment,
-    // and the experiment's status, on ONE stamped transaction (backlog
-    // 30c84267).
+    // gated (R-51: `require_experiment_hypothesis`, write access) then the
+    // shared loop's writes on rows carrying the hypothesis's tenancy (since
+    // migration 426): the result, its `result_of` edge to the experiment, and
+    // the experiment's status, on ONE stamped transaction (backlog 30c84267).
     (
         "experiment_loop.rs",
         "submit_results",
-        &[
-            "EdgeRepository::create_signed_conn",
-            "ExperimentRepository::update_status",
-            "ExperimentResultRepository::create",
-        ],
+        &["hypothesis_loop::submit_results"],
     ),
     // untenanted: the method catalog (`methods`, `method_capabilities`), on
     // the caller's stamped transaction (backlog 30c84267).
@@ -1048,17 +999,21 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "method_gap_analysis",
         &["MethodRepository::get_methods_for_capability"],
     ),
-    // stamped: cluster-run metadata (untenanted; the latest run now comes from
-    // `ClusterRunRepository::latest`, the lookup `/claims/:id/placement` shares)
-    // and the edges among nodes the viewer already read (F-edges-unfiltered owns
-    // their predicate).
+    // untenanted: the latest cluster run (`ClusterRunRepository::latest`, the
+    // lookup `/claims/:id/placement` shares); the members and the edges among
+    // them are read through the viewer.
+    ("graph.rs", "expand", &["ClusterRunRepository::latest"]),
+    // untenanted: the latest cluster run, as `expand`; the clusters and the
+    // edges between them are recomputed through the viewer (backlog 82d84fc9).
+    // `begin` and the timeout read no table: they put the request's
+    // `timeout_ms` on a transaction of the already stamped connection.
     (
         "graph.rs",
-        "expand",
+        "overview",
         &[
+            "Acquire::begin",
             "ClusterRunRepository::latest",
-            "fetch_subgraph_edges",
-            "sqlx::query_as(SELECT).fetch_optional",
+            "epigraph_db::lower_local_statement_timeout",
         ],
     ),
     // untenanted: the latest cluster run (`ClusterRunRepository::latest`, shared
@@ -1090,14 +1045,11 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // untenanted: the latest cluster run (`ClusterRunRepository::latest`, shared
-    // with `/claims/:id/placement`) and the neighborhood id in that run.
+    // with `/claims/:id/placement`).
     (
         "graph_neighborhood.rs",
         "expand",
-        &[
-            "ClusterRunRepository::latest",
-            "sqlx::query_as(SELECT).fetch_optional",
-        ],
+        &["ClusterRunRepository::latest"],
     ),
     // stamped: `groups`, `group_memberships` and `group_key_epochs` have row
     // security (077), and each route runs on ONE connection stamped with the
@@ -1157,55 +1109,23 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "group_authz::require_group_admin_conn",
         ],
     ),
-    // write on a transaction stamped with the caller's viewer (the new claim
-    // and its frame binding); the neighbourhood read is viewer-spliced.
+    // the caller's own declaration (the owner group of the row it creates); the
+    // shared loop, handed the viewer, does the rest on a transaction stamped
+    // with it.
     (
         "hypothesis.rs",
         "create_hypothesis",
         &[
-            "ClaimRepository::default_decl_for_author_pool",
-            "MassFunctionRepository::store_with_perspective",
-            "sqlx::query(INSERT).execute",
-            "sqlx::query(UPDATE).execute",
-            "sqlx::query_as(INSERT).fetch_one",
-            "sqlx::query_as(SELECT).fetch_one",
-        ],
-    ),
-    // gated (`content_and_properties`): experiments (row-policy filtered since 426), the frame by
-    // name, and an EXISTS over the gated claim's analyses, all stamped.
-    (
-        "hypothesis.rs",
-        "hypothesis_status",
-        &[
-            "ExperimentRepository::get_for_hypothesis",
-            "sqlx::query_as(SELECT).fetch_one",
-            "sqlx::query_as(SELECT).fetch_optional",
-        ],
-    ),
-    // gated: the status re-check calls `hypothesis_status` with a scoped copy
-    // of the caller's own viewer (`detach_scoped`), then writes on ONE
-    // transaction stamped with that viewer (`write_as`, backlog b9c4e809), so
-    // row security decides every statement below; the SELECT is the target
-    // frame by name. The factor move (migration 345, backlog 9a9d6850) and the BBA
-    // move (migration 422, backlog 4146768d) are definers that read that
-    // stamp: each refuses a session that does not write the promoted claim.
-    (
-        "hypothesis.rs",
-        "promote_hypothesis",
-        &[
-            "FactorRepository::promote_hypothesis_factors",
-            "MassFunctionRepository::promote_hypothesis_bbas",
-            "hypothesis_status",
-            "sqlx::query(INSERT).execute",
-            "sqlx::query(UPDATE).execute",
-            "sqlx::query_as(SELECT).fetch_one",
+            "ClaimRepository::default_decl_for_author",
+            "Viewer::resolve_conn",
+            "db_pool.acquire",
         ],
     ),
     // untenanted: methods.
     ("methods.rs", "get_method", &["MethodRepository::get"]),
     // (`papers.rs::list_papers` left this list with backlog 34864fb5's review:
-    // its four `papers` statements now bind the viewer's predicate as well as
-    // running on the caller's stamped connection.)
+    // its `papers` reads bind the viewer's predicate as well as running on the
+    // caller's stamped connection, in `PaperRepository::list_visible*`.)
     // stamped write (migration 246): the caller's home group (a definer
     // answer on the pool, as every claim-writing handler resolves it), then
     // the public paper row written and read back on the caller's stamped
@@ -1433,6 +1353,19 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "mcp_twins.rs",
         "recall_with_context",
         &["recall_with_context_query_embedding"],
+    ),
+    // no SQL: `from_state` only gathers the pools and the signing key the
+    // write core runs on (backlog fff61b9e). The core then takes the viewer,
+    // and its writes run on a transaction stamped with the token's agent.
+    (
+        "mcp_write_twins.rs",
+        "ingest_document_inline",
+        &["McpWriteHost::from_state"],
+    ),
+    (
+        "mcp_write_twins.rs",
+        "ingest_document_spine",
+        &["McpWriteHost::from_state"],
     ),
     // The Rulings Docket write path (backlog f717ae8c) left this directory
     // for `epigraph-service`'s `rulings_docket::record` (backlog 3ed8be55),

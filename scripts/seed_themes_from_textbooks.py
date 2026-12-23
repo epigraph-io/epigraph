@@ -64,7 +64,11 @@ import psycopg2
 import psycopg2.extras
 
 import theme_lib
-from maintenance_dsn import maintenance_dsn
+from maintenance_dsn import (
+    maintenance_dsn,
+    require_maintenance_session,
+    warn_unless_maintenance_session,
+)
 
 
 LABEL_PROMPT = """\
@@ -301,6 +305,10 @@ def main() -> int:
     # final --drop-auto-after audit. Each worker opens its own connection.
     main_conn = psycopg2.connect(args.database_url)
     main_conn.autocommit = False
+    if args.dry_run:
+        warn_unless_maintenance_session(main_conn)
+    else:
+        require_maintenance_session(main_conn)  # the workers use the same login
 
     sections = fetch_textbook_l1_claims(main_conn, args.limit)
     if not sections:
@@ -337,6 +345,11 @@ def main() -> int:
                 n_err += 1
 
     print(f"\nSeeded {n_created} themes; skipped {n_skipped}; errors {n_err}.")
+    if n_err and not n_created:
+        # Not a successful seed run, so --drop-auto-after must not run either.
+        print("ERROR: no section was seeded and at least one failed.", file=sys.stderr)
+        main_conn.close()
+        return 1
 
     if args.drop_auto_after and not args.dry_run:
         # Capture audit first

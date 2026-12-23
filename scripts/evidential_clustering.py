@@ -39,7 +39,7 @@ import psycopg2.extras
 from sklearn.cluster import MiniBatchKMeans
 
 import theme_lib  # noqa: E402  (scripts/ is on sys.path when run as a script)
-from maintenance_dsn import maintenance_dsn
+from maintenance_dsn import maintenance_dsn, require_maintenance_session
 
 psycopg2.extras.register_uuid()
 
@@ -399,6 +399,7 @@ def main():
     args.database_url = args.database_url or maintenance_dsn()
 
     conn = psycopg2.connect(args.database_url)
+    require_maintenance_session(conn)
     run_id = str(uuid.uuid4())
 
     print("Loading atomic claims with parent structure...", file=sys.stderr)

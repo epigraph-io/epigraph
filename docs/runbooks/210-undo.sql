@@ -3,6 +3,11 @@
 -- staleness triggers, Atlas W2) back out, in ONE transaction, on the
 -- migration (superuser) DSN.
 --
+-- ORDER WITH 452. Migration 452 replaced the epochs table, the triggers and the
+-- functions this file drops. On a database that has 452, run 452-undo.sql
+-- first. Without that this file drops the runs and levels only, and 452's
+-- `readable_set_epochs` and its triggers stay, counting for nothing 210 made.
+--
 -- READ FIRST. Roll every binary that reads or writes the atlas_map_* tables
 -- (`AtlasMapRepository`, the Atlas nightly once it builds team maps) back
 -- BEFORE this runs; a unit left serving them answers with an error (42P01).

@@ -27,6 +27,7 @@ use epigraph_mcp::types::{SubmitClaimParams, VerifyClaimParams};
 use epigraph_mcp::EpiGraphMcpFull;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const ATTESTOR: &str = "epigraph_identity_attestor";
@@ -42,16 +43,21 @@ async fn register(pool: &PgPool, identity: [u8; 32], signing: [u8; 32], group: &
         parent_agent_id: None,
         model: "test-model-s2".to_string(),
         prompt_hash: blake3::hash(&identity).to_hex().to_string(),
-        group_folder: group.to_string(),
+        context_key: group.to_string(),
         group_id: None,
         signing_pubkey: Some(signing),
-        identity_md: PromptFile::Absent,
-        global_claude_md: PromptFile::Absent,
-        group_claude_md: PromptFile::Stored(b"group rules\n".to_vec()),
-        learned_md: PromptFile::Stored(b"a lesson\n".to_vec()),
+        parts: BTreeMap::from([
+            (
+                "group_claude_md".to_string(),
+                PromptFile::Stored(b"group rules\n".to_vec()),
+            ),
+            (
+                "learned_md".to_string(),
+                PromptFile::Stored(b"a lesson\n".to_vec()),
+            ),
+        ]),
         in_prompt: json!({"group_claude_md": true, "learned_md": true}),
-        runner_version: Some("runner-test".to_string()),
-        host_sha: None,
+        host_meta: json!({"runner_version": "runner-test"}),
     };
     fixture::as_role(pool, ATTESTOR, |mut conn| async move {
         let r = AgentIdentityRepository::register(&mut conn, &reg).await;

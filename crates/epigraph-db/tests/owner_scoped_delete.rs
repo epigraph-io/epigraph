@@ -1926,7 +1926,8 @@ async fn every_public_admitting_table_has_a_restrictive_delete_policy(pool: PgPo
     // 26 -> 27 (ruling R-74): migration 183's `workflows`, with
     // `workflows_delete_owner` and `workflows_owner_immutable`.
     // 27 -> 30 (Atlas W2, backlog 77f4bf09): migration 210's three
-    // `atlas_map_*` tables, each with `<t>_delete_owner` and `<t>_owner_immutable`.
+    // `atlas_map_*` tables, each with `<t>_delete_owner` and `<t>_owner_immutable`. (Migration 452 replaces
+    // `atlas_map_epochs` with `readable_set_epochs`, the same pair.)
     // 30 -> 31 (backlog 88cf603b): migration 240's `behavioral_executions`, with
     // `behavioral_executions_delete_owner` and `behavioral_executions_owner_immutable`.
     // 31 -> 32 (backlog 34864fb5): migration 246's `papers`, with
@@ -1945,9 +1946,12 @@ async fn every_public_admitting_table_has_a_restrictive_delete_policy(pool: PgPo
     // 31 -> 33 (backlog 75d6dd3c): migration 426's `experiments` and
     // `experiment_results`, each with `<t>_delete_owner` and
     // `<t>_owner_immutable`.
+    // 33 -> 34 (backlog 770e32e0): migration 449's `evidence_embeddings`, with
+    // `evidence_embeddings_delete_owner` and
+    // `evidence_embeddings_owner_immutable`.
     assert_eq!(
         rows.len(),
-        33,
+        34,
         "the tier-A set changed size; decide its DELETE rule: {rows:?}"
     );
     let missing: Vec<&String> = rows
@@ -1985,6 +1989,7 @@ async fn every_public_admitting_table_has_a_restrictive_delete_policy(pool: PgPo
     .expect("delete policy quals");
     // 26 -> 27 (ruling R-74): migration 183's `workflows_delete_owner`.
     // 27 -> 30 (Atlas W2): migration 210's three `atlas_map_*_delete_owner`.
+    // (452: `readable_set_epochs_delete_owner` for the epochs one.)
     // 30 -> 31 (backlog 88cf603b): migration 240's `behavioral_executions_delete_owner`.
     // 31 -> 32 (backlog 34864fb5): migration 246's `papers_delete_owner`.
     // 32 -> 33 (backlog f214b84e): migration 347's
@@ -1996,7 +2001,9 @@ async fn every_public_admitting_table_has_a_restrictive_delete_policy(pool: PgPo
     // 30 -> 31 (backlog 95c3f4fc): migration 421's `provenance_log_delete_owner`.
     // 31 -> 33 (backlog 75d6dd3c): migration 426's `experiments_delete_owner`
     // and `experiment_results_delete_owner`.
-    assert_eq!(quals.len(), 33, "{quals:?}");
+    // 33 -> 34 (backlog 770e32e0): migration 449's
+    // `evidence_embeddings_delete_owner`.
+    assert_eq!(quals.len(), 34, "{quals:?}");
     for (table, qual) in &quals {
         assert!(
             qual.contains("owner_group_id = ANY") && qual.contains("epigraph_writable_groups()"),

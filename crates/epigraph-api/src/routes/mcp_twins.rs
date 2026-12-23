@@ -482,6 +482,25 @@ async fn recall_query_embedding(state: &AppState, query: &str) -> Option<String>
     }
 }
 
+/// Refuse a `space` other than the default: this server's one embedding
+/// service is the default space's (or none that may rank stored vectors, see
+/// [`claims_space_embedding_service`]), so it can embed a query into no other.
+/// A name the registry does not hold gets the tool's own text.
+async fn refuse_other_space(
+    state: &AppState,
+    viewer: &epigraph_db::visibility::Viewer,
+    name: Option<&str>,
+) -> Result<(), ApiError> {
+    use epigraph_service::spaces::{no_provider, resolve_space};
+    match resolve_space(state, viewer, name)
+        .await
+        .map_err(from_service)?
+    {
+        None => Ok(()),
+        Some(space) => Err(from_service(no_provider(&space))),
+    }
+}
+
 /// `POST /api/v1/recall`: MCP `recall`. The body is the tool's
 /// `RecallParams`, the answer the tool's envelope, both from the core they
 /// share (`epigraph_service::recall::recall_post_embed`).
@@ -501,8 +520,9 @@ pub async fn recall(
     Json(params): Json<RecallParams>,
 ) -> Result<Json<RecallEnvelope>, ApiError> {
     require_claims_read(auth_ctx, "recall")?;
+    refuse_other_space(&state, &viewer, params.space.as_deref()).await?;
     let pgvec = recall_query_embedding(&state, &params.query).await;
-    epigraph_service::recall::recall_post_embed(&state, &viewer, params, pgvec)
+    epigraph_service::recall::recall_post_embed(&state, &viewer, params, None, pgvec)
         .await
         .map(Json)
         .map_err(from_service)
@@ -559,10 +579,11 @@ pub async fn recall_with_context(
     require_claims_read(auth_ctx, "recall_with_context")?;
     core::reject_diverse_with_paper_doi_filter(&params).map_err(from_service)?;
     let centroid_dim = core::resolve_centroid_dim(&params).map_err(from_service)?;
+    refuse_other_space(&state, &viewer, params.space.as_deref()).await?;
     let pgvec = recall_with_context_query_embedding(&state, &params.query)
         .await
         .map_err(from_service)?;
-    core::recall_with_context_post_embed(&state, &viewer, &params, centroid_dim, &pgvec)
+    core::recall_with_context_post_embed(&state, &viewer, &params, centroid_dim, None, &pgvec)
         .await
         .map(Json)
         .map_err(from_service)

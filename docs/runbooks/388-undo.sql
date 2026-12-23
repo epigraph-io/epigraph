@@ -1,3 +1,7 @@
+-- IF MIGRATION 459 IS APPLIED, run docs/runbooks/459-undo.sql FIRST: 459 re-states
+-- bodies this file restores or drops, over columns it renamed, and its undo refuses
+-- to run once they have changed.
+--
 -- Undo migration 388 (prompt_snapshot_group_scope): restore the five bodies
 -- 388 re-stated, then drop `agent_prompt_snapshots.group_id`.
 --

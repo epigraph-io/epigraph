@@ -96,7 +96,10 @@
 //!   recorded this claim through it at or after X's latest retraction, names
 //!   X under `replaces_author` (a reserved key only that replacement writes,
 //!   in the transaction that retracts X), Y stands in the record in
-//!   X's place (`PaperRepository::recorded_author_replacements_conn`), with
+//!   X's place (`PaperRepository::recorded_author_replacements_conn`). When
+//!   Y already had a row by that ingest, the key is on a separate signed
+//!   `author_replacement` edge of the same ingest instead, which counts while
+//!   that row is in force. Y is listed with
 //!   `replaces` naming X for a privileged session only (the edge key ties Y
 //!   to X's name, so it is withheld as on the edge itself): under `authors`,
 //!   or under `pending_authors` while Y's row awaits Y's countersignature

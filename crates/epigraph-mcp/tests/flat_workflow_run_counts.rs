@@ -129,6 +129,7 @@ async fn two_reports_on_a_flat_workflow_count_two_uses(pool: PgPool) {
         &server,
         &viewer,
         FindWorkflowParams {
+            space: None,
             portability: None,
             goal: "flat run counter probe".to_string(),
             limit: Some(5),

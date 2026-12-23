@@ -56,9 +56,11 @@
 //!      with no key configured (it writes unsigned), or one signing as a
 //!      borrowed agent (its boot warns).
 //!    * `http_provenance`: a `provenance_log` row (`record_type = 'edge'`,
-//!      `action = 'create'`), which only `POST /edges` and
-//!      `POST /claims/:id/relate` write, and MCP never does. Best-effort:
-//!      written after the commit, a failure only logged.
+//!      `action = 'create'`) on an edge that carries no signature or an API
+//!      signer's. `POST /edges` and `POST /claims/:id/relate` write the row,
+//!      and since backlog 49efaec1 so do the MCP link tools, which always sign
+//!      with the MCP server's own key: a row on an edge another agent signed
+//!      says nothing about HTTP. Best-effort: a failed append is only logged.
 //!
 //!    So the HTTP count is a LOWER BOUND on edges created over HTTP; the
 //!    all-origins count is the upper one. And `source_state` replays the
@@ -274,7 +276,8 @@ pub struct Report {
     pub edges_without_bba_http: Category,
     /// Of category (3), the edges signed by an API signer agent.
     pub edges_without_bba_http_signed: u64,
-    /// Of category (3), the edges with an HTTP create provenance row.
+    /// Of category (3), the edges with a create provenance row and no other
+    /// agent's signature.
     pub edges_without_bba_http_provenance: u64,
     /// Category (3) by [`SourceState`].
     pub edges_without_bba_by_source_state: BTreeMap<String, u64>,
@@ -715,13 +718,15 @@ async fn audit_edges(
                 .entry(source_state.label().to_string())
                 .or_default() += 1;
             let signed = signer.is_some_and(|s| signers.binary_search(&s).is_ok());
+            // The MCP link tools write the row too, on an edge they sign.
+            let provenance = *provenance && (signed || signer.is_none());
             if signed {
                 report.edges_without_bba_http_signed += 1;
             }
-            if *provenance {
+            if provenance {
                 report.edges_without_bba_http_provenance += 1;
             }
-            let http = signed || *provenance;
+            let http = signed || provenance;
             if http {
                 report.edges_without_bba_http.add(*edge_id, opts.sample);
                 if source_state == SourceState::WouldWire {
@@ -737,7 +742,7 @@ async fn audit_edges(
                     relationship: relationship.clone(),
                     http_created: http,
                     http_signed: signed,
-                    http_provenance: *provenance,
+                    http_provenance: provenance,
                     source_state,
                 },
             )?;

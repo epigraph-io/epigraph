@@ -279,9 +279,8 @@ async fn frames_of_evidence_bbas(pool: &PgPool, claim: Uuid) -> Vec<String> {
 /// claim, and no reader of a PROMOTED hypothesis reads that frame: the status
 /// reads the latest `research_validity` BBA. So the evidence never reached the
 /// displayed belief. It is now filed on `research_validity` for a promoted
-/// hypothesis, INSTEAD of `binary_truth`. The cache fold reads every
-/// two-hypothesis frame, so filing it on both would count it twice there, the
-/// double read the promotion's move (846b808e) removed.
+/// hypothesis, INSTEAD of `binary_truth`, and on `hypothesis_assessment` for an
+/// unpromoted one (backlog 4146768d).
 #[sqlx::test(migrations = "../../migrations")]
 async fn update_with_evidence_on_a_promoted_hypothesis_lands_on_research_validity(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
@@ -291,11 +290,11 @@ async fn update_with_evidence_on_a_promoted_hypothesis_lands_on_research_validit
     let promoted = hypothesis(&pool, "promoted").await;
     let active = hypothesis(&pool, "active").await;
 
-    // CALIBRATION: an unpromoted claim's evidence goes on binary_truth.
+    // An unpromoted hypothesis's evidence goes on hypothesis_assessment.
     update_with_evidence(&server, &viewer, active).await;
     assert_eq!(
         frames_of_evidence_bbas(&pool, active).await,
-        vec!["binary_truth".to_string()]
+        vec!["hypothesis_assessment".to_string()]
     );
 
     let out = update_with_evidence(&server, &viewer, promoted).await;
@@ -423,7 +422,7 @@ async fn a_non_owners_update_on_a_promoted_world_hypothesis_lands_on_research_va
     assert_eq!(truth_after, truth_before, "the claim row is not written");
 }
 
-/// The two refusals `promoted_hypothesis_filing_frame` makes, through
+/// The two refusals `hypothesis_filing_frame` makes, through
 /// `update_with_evidence`: a promoted hypothesis's evidence is filed on
 /// `research_validity`, so when that frame does not exist, or is not a
 /// two-hypothesis frame the binary evidence can address, the call is a CALLER
@@ -524,11 +523,106 @@ async fn update_with_evidence_refuses_a_promoted_hypothesis_without_a_binary_res
     let promoted = hypothesis(&pool, "promoted").await;
     refused(&pool, &server, &viewer, promoted, "three-hypothesis frame").await;
 
-    // CALIBRATION: the same call on an unpromoted claim is accepted.
+    // CALIBRATION: the same call on an unpromoted hypothesis is accepted.
     let active = hypothesis(&pool, "active").await;
     update_with_evidence(&server, &viewer, active).await;
     assert_eq!(
         frames_of_evidence_bbas(&pool, active).await,
-        vec!["binary_truth".to_string()]
+        vec!["hypothesis_assessment".to_string()]
+    );
+}
+
+/// Backlog 4146768d: evidence added to an UNPROMOTED hypothesis with
+/// `update_with_evidence` and what `get_belief` serves are one number. The
+/// status and the promotion gate read `preview_claim_belief_on_frame` on
+/// `hypothesis_assessment`; the BBA used to go on `binary_truth` (with a
+/// `truth_value` seed beside it), which took the cache, so the two readers
+/// disagreed. A second, refuting submission moves both alike, and an owner-rule
+/// recompute reproduces the cache.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_on_an_unpromoted_hypothesis_is_one_fold_for_get_belief_and_status(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(pool.clone()).await;
+    let ha_frame = ensure_frame(&pool, "hypothesis_assessment").await;
+    let claim = hypothesis(&pool, "active").await;
+    // An authored prior that is not 0.5, so a seed would be visible.
+    sqlx::query("UPDATE claims SET truth_value = 0.7 WHERE id = $1")
+        .bind(claim)
+        .execute(&pool)
+        .await
+        .expect("authored truth");
+
+    for supports in [true, false] {
+        let out = first_text(
+            &tools::claims::update_with_evidence(
+                &server,
+                &viewer,
+                epigraph_mcp::types::UpdateWithEvidenceParams {
+                    canonical_name: None,
+                    step_index: None,
+                    claim_id: claim.to_string(),
+                    evidence_type: "empirical".into(),
+                    evidence_data: format!("4146768d bench result {}", Uuid::new_v4()),
+                    source_url: None,
+                    supports,
+                    strength: 0.8,
+                    labels: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .expect("update_with_evidence accepted"),
+        );
+        let mut conn = pool.acquire().await.unwrap();
+        let status = epigraph_engine::edge_factor::preview_claim_belief_on_frame(
+            &mut conn, &viewer, claim, ha_frame,
+        )
+        .await
+        .expect("status fold")
+        .expect("the status frame holds the evidence");
+        let served =
+            epigraph_engine::belief_query::get_belief_conn(&mut conn, &viewer, claim, None)
+                .await
+                .expect("get_belief");
+        assert_eq!(served.source, "cached");
+        assert!(
+            (served.belief - status.belief).abs() < 1e-9
+                && (served.plausibility - status.plausibility).abs() < 1e-9,
+            "supports={supports}: get_belief [{}, {}] is the status fold [{}, {}]",
+            served.belief,
+            served.plausibility,
+            status.belief,
+            status.plausibility
+        );
+        assert!(
+            (out["pignistic_prob"].as_f64().unwrap() - status.pignistic_prob).abs() < 1e-9,
+            "the response reports that fold: {out}"
+        );
+        assert!(epigraph_engine::edge_factor::recompute_claim_cached_belief(
+            &mut conn, &viewer, claim
+        )
+        .await
+        .expect("owner recompute"),);
+        let owner_belief: (f64, Option<Uuid>) =
+            sqlx::query_as("SELECT belief, belief_frame_id FROM claims WHERE id = $1")
+                .bind(claim)
+                .fetch_one(&mut *conn)
+                .await
+                .expect("cache");
+        assert!((owner_belief.0 - status.belief).abs() < 1e-9);
+        assert_eq!(owner_belief.1, Some(ha_frame), "the status frame owns it");
+    }
+    let frames: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT f.name FROM mass_functions mf JOIN frames f ON f.id = mf.frame_id \
+          WHERE mf.claim_id = $1",
+    )
+    .bind(claim)
+    .fetch_all(&pool)
+    .await
+    .expect("frames");
+    assert_eq!(
+        frames,
+        vec!["hypothesis_assessment".to_string()],
+        "nothing, no seed included, lands on binary_truth"
     );
 }

@@ -26,8 +26,11 @@
 --   * `provenance_log` in `docs/runbooks/079-undo.sql`'s list: `NO FORCE` on a
 --     table that is not FORCEd is a no-op.
 --
--- ORDER: run it before any older undo it shares an object with (405's undo
--- drops `agents.scope_group_id`, which 421's `agents` follow trigger names).
+-- ORDER: run docs/runbooks/457-undo.sql FIRST where migration 457 has run. 457
+-- re-states `epigraph_provenance_log_follow()` and adds an INSERT trigger that
+-- reads `tenancy_basis`, so this file refuses there (2BP01) and changes
+-- nothing. Run this file before any older undo it shares an object with (405's
+-- undo drops `agents.scope_group_id`, which 421's `agents` follow trigger names).
 -- ===================================================================
 
 BEGIN;

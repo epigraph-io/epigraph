@@ -367,7 +367,7 @@ fn audited_ids(details: &serde_json::Value) -> BTreeSet<Uuid> {
 async fn a_share_selection_moves_the_closure_and_stops_at_boundaries(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "sel-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "sel-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "sel-bob").await;
     let (carol, carols) = fixture::seed_agent_with_group(&pool, "sel-carol").await;
     add_member(&pool, t, alice, "writer").await;
@@ -492,7 +492,7 @@ async fn a_share_selection_moves_the_closure_and_stops_at_boundaries(pool: PgPoo
 async fn direction_and_depth_bound_the_walk(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "sel-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "sel-alice").await;
     add_member(&pool, t, alice, "writer").await;
     let r = claim(&pool, alice, home, "group", "root").await;
     let a = claim(&pool, alice, home, "group", "child").await;
@@ -567,7 +567,7 @@ async fn a_publicize_selection_stops_at_a_claim_the_caller_does_not_administer(p
     let s = app_role(&pool).await;
     let t = team(&pool, "admin-team").await;
     let u = team(&pool, "writer-team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "sel-eve").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "sel-eve").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "sel-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     add_member(&pool, u, eve, "writer").await;
@@ -676,7 +676,7 @@ async fn a_dry_run_names_no_group_the_caller_is_not_in(pool: PgPool) {
     let ct = team(&pool, "carols-team").await;
     let et = team(&pool, "eves-team").await;
     let (carol, carols) = fixture::seed_agent_with_group(&pool, "sel-carol").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "sel-eve").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "sel-eve").await;
     add_member(&pool, ct, carol, "admin").await;
     add_member(&pool, et, eve, "admin").await;
     let p = claim(&pool, carol, ct, "public", "carol's public claim").await;
@@ -806,7 +806,7 @@ async fn a_dry_run_names_no_group_the_caller_is_not_in(pool: PgPool) {
 async fn a_superseded_root_is_a_boundary_and_the_act_is_refused(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "sel-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "sel-alice").await;
     add_member(&pool, t, alice, "writer").await;
     let old = claim(&pool, alice, home, "group", "a superseded root").await;
     let a = claim(&pool, alice, home, "group", "its child").await;
@@ -850,7 +850,7 @@ async fn an_unreadable_root_answers_as_missing_and_a_refused_root_is_refused(poo
     let s = app_role(&pool).await;
     let ct = team(&pool, "carols-team").await;
     let at = team(&pool, "alices-team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "sel-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "sel-alice").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "sel-carol").await;
     add_member(&pool, ct, carol, "writer").await;
     add_member(&pool, at, alice, "writer").await;
@@ -912,7 +912,7 @@ async fn an_unreadable_root_answers_as_missing_and_a_refused_root_is_refused(poo
 async fn a_selection_over_the_cap_is_refused_whole(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "sel-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "sel-alice").await;
     add_member(&pool, t, alice, "writer").await;
     let r = claim(&pool, alice, home, "group", "a very wide root").await;
     sqlx::query(
@@ -956,7 +956,7 @@ async fn a_selection_over_the_cap_is_refused_whole(pool: PgPool) {
 async fn a_malformed_selection_is_refused(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "sel-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "sel-alice").await;
     add_member(&pool, t, alice, "writer").await;
     let r = claim(&pool, alice, home, "group", "root").await;
     let bad = [
@@ -1011,6 +1011,7 @@ async fn a_malformed_selection_is_refused(pool: PgPool) {
             selection: Some(selection(r)),
             group_id: t.to_string(),
             reason: "both".to_string(),
+            dry_run: Some(false),
             ..ShareClaimsWithTeamParams::default()
         },
         Some(&token(alice)),
@@ -1034,7 +1035,7 @@ async fn an_engine_dry_run_committed_by_its_caller_changes_nothing(pool: PgPool)
     use epigraph_engine::visibility_act::{act, ActTarget, Selection, WideningAct};
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "sel-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "sel-alice").await;
     add_member(&pool, t, alice, "writer").await;
     let r = claim(&pool, alice, home, "group", "root").await;
     let a = claim(&pool, alice, home, "group", "child").await;
@@ -1046,7 +1047,10 @@ async fn an_engine_dry_run_committed_by_its_caller_changes_nothing(pool: PgPool)
     let report = act(
         &mut tx,
         &v,
-        WideningAct::ShareWithTeam { group_id: t },
+        WideningAct::ShareWithTeam {
+            group_id: t,
+            hull: true,
+        },
         &ActTarget::Selection(Selection::new(r, None, None, None).expect("selection")),
         "a dry run its caller commits",
         true,

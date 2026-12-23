@@ -37,6 +37,8 @@
 //!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
 //!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`;
+//! * a licence repair with no reverse (the source is read again):
+//!   `strip-evidence-passages`, checked by `verify-evidence-strip`;
 //! * dedup repairs: `legacy-dedup-residue` / `reverse-legacy-dedup-residue`
 //!   (a conversion is reversed by `unmark_duplicate`),
 //!   `reconcile-hash-agent-duplicates`;
@@ -67,6 +69,8 @@
 //! `arm-operator-binding --apply` exits 1 when the census of unbound
 //! recent writers refused it. `verify-confirmations` exits 2 when at least one
 //! stored confirmation does not verify (each is recorded).
+//! `verify-evidence-strip` exits 3 when a recorded row does not verify or a
+//! row is left to strip.
 //! `allow-author-binding-client` exits 3 when the allowance is recorded but
 //! does not bind (ALLOWED-BUT-INEFFECTIVE); `revoke-author-binding-client`
 //! exits 1 when no allowance row names the client (NOT-ALLOWED: nothing to
@@ -284,11 +288,11 @@ use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, authority_scope, backfill_markers, bind,
     binding_client, clear_belief_cache, client_scope, client_status, confirmations, custodian,
-    dcr_sweep, default_group, delete_frames, elevation, evidence_edges, factor_audit,
-    frame_belief_profile, group_role, hallucination_screen, hash_agent_duplicates, hide, human,
-    legacy, legacy_dedup_residue, link, merge_papers, paper_correct, passkey, privatization,
-    reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
-    retire_link, reverse, role_agent, role_restore, split_paper, system_agent,
+    dcr_sweep, default_group, delete_frames, elevation, evidence_edges, evidence_strip,
+    factor_audit, frame_belief_profile, group_role, hallucination_screen, hash_agent_duplicates,
+    hide, human, legacy, legacy_dedup_residue, link, merge_papers, paper_correct, passkey,
+    privatization, reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows,
+    restrict, retire_link, reverse, role_agent, role_restore, split_paper, system_agent,
     team_authority_reader, team_group, type_retirements, withdraw_claims, workflow_edges,
     workflow_submitter, write_scopes,
 };
@@ -1269,17 +1273,22 @@ enum Command {
     },
     /// Classify the belief-propagation factors that do not match the edge
     /// they name (A null source edge, A2 unparseable, B dangling, C1 pair, C2
-    /// type, C3 potential mismatch, D retracted edge, E a missing or retired
-    /// claim; the decomposition rows are never touched), and, with `--apply`,
-    /// delete the selected classes (C1-C3: delete, then mint the edge's factor
-    /// afresh with the edge trigger's mapping). A dry run writes the review
+    /// type, C3 potential mismatch, D retracted edge, D2 retracted edge whose
+    /// pair has an in-force edge of the same factor type, E a missing or
+    /// retired claim; the decomposition rows are never touched), and, with
+    /// `--apply`, delete the selected classes (C1-C3: delete, then mint the
+    /// edge's factor afresh with the edge trigger's mapping; D2: keep, re-keyed
+    /// to the in-force edge). A dry run writes the review
     /// manifest; an apply deletes exactly what that reviewed dry run listed,
     /// or nothing. Reversed exactly by `factor-audit-reverse`.
     FactorAudit {
         /// The classes to select (repeatable, or comma-separated): A, A2, B,
-        /// C1, C2, C3, D, E, or their full names.
+        /// C1, C2, C3, D, D2, E, or their full names.
         #[arg(long = "class", required = true)]
         classes: Vec<String>,
+        /// With `--class A` alone: select only the rows with no frame.
+        #[arg(long)]
+        unframed_only: bool,
         /// The person's agent id the act is attributed to (the audit row).
         #[arg(long)]
         operator: Uuid,
@@ -1303,6 +1312,12 @@ enum Command {
         /// How many ids per class the run prints.
         #[arg(long, default_value_t = 3)]
         sample: usize,
+        /// `lock_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
     },
     /// Reverse one applied `factor-audit` manifest exactly (remove the
     /// factors it minted, put back every factor it deleted, whole), or refuse
@@ -1319,6 +1334,12 @@ enum Command {
         /// Perform the reversal (otherwise it runs and rolls back).
         #[arg(long)]
         apply: bool,
+        /// `lock_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
     },
     /// Move listed workflow LINEAGES (every generation, the plan claims they
     /// execute, the rows those carry, and their plan edges) out of the source
@@ -1568,6 +1589,86 @@ enum Command {
         /// `lock_timeout` for each batch.
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
+    },
+    /// Replace the verbatim source passage in old literature evidence rows of
+    /// papers whose licence does not permit keeping it with its locator and
+    /// BLAKE3 hash, and re-sign each row with the server signer (backlog
+    /// a27d2afa). The dry run (default) is a read-only census. `--apply`
+    /// needs --expect-count (its `to_strip`), --confirm-strip (its digest of
+    /// the rows), --manifest-out (ids, hashes and the replaced signatures
+    /// only), --reason, --signing-key-file and --signer.
+    /// A row is taken only when its old signature proves its signer, and a bare
+    /// `Page <n>` body only from a --bare-signer.
+    /// Pause ingest and licence work first: a batch stops the run (exit 2)
+    /// while another session has an open write on papers or edges, or when
+    /// what its rows rest on changed before its commit.
+    /// NOT REVERSIBLE: ingesting the source again does not restore a stripped
+    /// passage on a claim that already exists, only on claims it creates.
+    /// Claims and figure rows are never touched.
+    StripEvidencePassages {
+        /// Perform the writes. Without it, the census only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_strip`, repeated back.
+        #[arg(long)]
+        expect_count: Option<u64>,
+        /// Under `--apply`, the digest the dry run prints over the rows to
+        /// strip: their texts and new bodies, what says no licence permits
+        /// them, their signers, and the papers and licences read for them.
+        #[arg(long)]
+        confirm_strip: Option<String>,
+        /// Where to write the manifest (must not exist). Required under
+        /// `--apply`; fsynced before each batch's commit.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// The server signer's Ed25519 private key: a file of 64 hex
+        /// characters only its owner can read. Required under `--apply`.
+        #[arg(long)]
+        signing_key_file: Option<PathBuf>,
+        /// The agent that key signs for; refused unless the database admits
+        /// the key for it now. Required under `--apply`.
+        #[arg(long)]
+        signer: Option<Uuid>,
+        /// An agent whose bare `Page <n>` / `Full document` bodies are source
+        /// passages (the literature CLI's signer). Repeatable; every other
+        /// signer's are listed with sample ids and left alone.
+        #[arg(long = "bare-signer")]
+        bare_signers: Vec<Uuid>,
+        /// Literature rows read per transaction.
+        #[arg(long, default_value_t = 1000)]
+        batch_size: usize,
+        /// Stop after this many committed batches.
+        #[arg(long)]
+        max_batches: Option<usize>,
+        /// `lock_timeout` for each batch (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for each statement.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
+    },
+    /// Check a `strip-evidence-passages` run from its manifest, read-only:
+    /// every recorded row's body, content hash and signature under the
+    /// recorded signer, then the census. Exits 3 unless every row verifies and
+    /// none is left to strip; else 4 while a row the strip leaves alone still
+    /// holds text no licence is shown to permit and --accept-held does not name
+    /// that row and that text (each is printed with its text's hash); else 0.
+    VerifyEvidenceStrip {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Held rows accepted as they are: a file of
+        /// `<evidence id><TAB><hash><TAB><reason>` lines, the hash being the
+        /// one this verb prints for the row (`#` comments and blank lines
+        /// skipped).
+        #[arg(long)]
+        accept_held: Option<PathBuf>,
+        /// `statement_timeout` for the read-only census.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
     },
     /// Move the world-owned public edges with a WORKFLOW end (migration 413's
     /// measure) to the owner group of the workflow they belong to: a workflow
@@ -2086,12 +2187,22 @@ enum Command {
         /// Write the proposed works file here (a new file).
         #[arg(long)]
         works_out: Option<PathBuf>,
+        /// The tenancy of each work's new row: the merged row's (`--apply`
+        /// then refuses a work holding a claim narrower than it), or the
+        /// narrowest its claims need, never wider than the merged row
+        /// (backlog 4ab3dd6b).
+        #[arg(long, value_enum, default_value_t)]
+        work_visibility: split_paper::WorkVisibility,
         /// Split. Without it, the plan only (read-only).
         #[arg(long)]
         apply: bool,
         /// Under `--apply`, the dry run's `to_move` (same works file).
         #[arg(long)]
         confirm_count: Option<u64>,
+        /// Under `--apply`, the digest the dry run printed of each work's
+        /// new row: its title and who may read it.
+        #[arg(long)]
+        confirm_tenancy: Option<String>,
         /// Where to write the undo manifest (must not exist).
         #[arg(long)]
         manifest_out: Option<PathBuf>,
@@ -3064,6 +3175,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     // factor-audit's options, refused before any connection.
     if let Command::FactorAudit {
         classes,
+        unframed_only,
         operator: op,
         manifest_out,
         apply,
@@ -3071,10 +3183,13 @@ async fn main_inner() -> anyhow::Result<i32> {
         ruling,
         reason,
         sample,
+        lock_timeout,
+        statement_timeout,
     } = &cli.command
     {
         factor_audit::validate(&factor_audit::Options {
             classes: factor_audit::parse_classes(classes)?,
+            unframed_only: *unframed_only,
             manifest_out: manifest_out.clone(),
             apply: *apply,
             reviewed: reviewed.clone(),
@@ -3082,6 +3197,8 @@ async fn main_inner() -> anyhow::Result<i32> {
             ruling: ruling.clone(),
             reason: reason.clone(),
             sample: *sample,
+            lock_timeout: lock_timeout.clone(),
+            statement_timeout: statement_timeout.clone(),
         })?;
     }
     // A grant names its window explicitly; refused before any connection.
@@ -3348,6 +3465,41 @@ async fn main_inner() -> anyhow::Result<i32> {
     } else {
         None
     };
+    // strip-evidence-passages' options, likewise refused before any connection.
+    let evidence_strip_opts = if let Command::StripEvidencePassages {
+        apply,
+        expect_count,
+        confirm_strip,
+        manifest_out,
+        reason,
+        signing_key_file,
+        signer,
+        bare_signers,
+        batch_size,
+        max_batches,
+        lock_timeout,
+        statement_timeout,
+    } = &cli.command
+    {
+        let o = evidence_strip::Options {
+            apply: *apply,
+            expect_count: *expect_count,
+            confirm_strip: confirm_strip.clone(),
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            signing_key_file: signing_key_file.clone(),
+            signer: *signer,
+            bare_signers: bare_signers.iter().copied().collect(),
+            batch_size: *batch_size,
+            max_batches: *max_batches,
+            lock_timeout: lock_timeout.clone(),
+            statement_timeout: statement_timeout.clone(),
+        };
+        evidence_strip::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
     // legacy-dedup-residue's and reconcile-hash-agent-duplicates' options,
     // likewise refused before any connection.
     let residue_opts = if let Command::LegacyDedupResidue {
@@ -3470,8 +3622,10 @@ async fn main_inner() -> anyhow::Result<i32> {
         paper,
         works,
         works_out,
+        work_visibility,
         apply,
         confirm_count,
+        confirm_tenancy,
         manifest_out,
         reason,
         lock_timeout,
@@ -3481,8 +3635,10 @@ async fn main_inner() -> anyhow::Result<i32> {
             paper: *paper,
             works: works.clone(),
             works_out: works_out.clone(),
+            work_visibility: *work_visibility,
             apply: *apply,
             confirm_count: *confirm_count,
+            confirm_tenancy: confirm_tenancy.clone(),
             manifest_out: manifest_out.clone(),
             reason: reason.clone(),
             lock_timeout: lock_timeout.clone(),
@@ -4876,6 +5032,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         },
         Command::FactorAudit {
             classes,
+            unframed_only,
             operator: op,
             manifest_out,
             apply,
@@ -4883,9 +5040,12 @@ async fn main_inner() -> anyhow::Result<i32> {
             ruling,
             reason,
             sample,
+            lock_timeout,
+            statement_timeout,
         } => {
             let opts = factor_audit::Options {
                 classes: factor_audit::parse_classes(&classes)?,
+                unframed_only,
                 manifest_out,
                 apply,
                 reviewed,
@@ -4893,6 +5053,8 @@ async fn main_inner() -> anyhow::Result<i32> {
                 ruling,
                 reason,
                 sample,
+                lock_timeout,
+                statement_timeout,
             };
             factor_audit::validate(&opts)?;
             factor_audit::run(&mut conn, &opts, &mut stdout).await?;
@@ -4903,12 +5065,16 @@ async fn main_inner() -> anyhow::Result<i32> {
             operator: op,
             reason,
             apply,
+            lock_timeout,
+            statement_timeout,
         } => {
             let opts = factor_audit::ReverseOptions {
                 manifest,
                 apply,
                 operator: op,
                 reason,
+                lock_timeout,
+                statement_timeout,
             };
             factor_audit::reverse(&mut conn, &opts, &mut stdout).await?;
             Ok(0)
@@ -4957,6 +5123,34 @@ async fn main_inner() -> anyhow::Result<i32> {
             let report =
                 evidence_edges::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
             Ok(if report.batch_failure.is_none() { 0 } else { 2 })
+        }
+        Command::StripEvidencePassages { .. } => {
+            let opts = evidence_strip_opts.expect("built above");
+            let report =
+                evidence_strip::run(db.pool(), &opts, &db.session_user, &mut stdout).await?;
+            Ok(if report.batch_failure.is_none() { 0 } else { 2 })
+        }
+        Command::VerifyEvidenceStrip {
+            manifest,
+            accept_held,
+            statement_timeout,
+        } => {
+            let accepted = match &accept_held {
+                Some(path) => evidence_strip::parse_accepted(
+                    &std::fs::read_to_string(path)
+                        .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?,
+                )?,
+                None => evidence_strip::Accepted::new(),
+            };
+            let r = evidence_strip::verify(
+                db.pool(),
+                &manifest,
+                &accepted,
+                &statement_timeout,
+                &mut stdout,
+            )
+            .await?;
+            Ok(r.exit_code())
         }
         Command::ReverseEvidenceEdges {
             manifest,

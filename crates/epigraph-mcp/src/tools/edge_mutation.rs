@@ -30,7 +30,7 @@
 //! Events mirror the routes' emissions (`edge.updated` always on patch,
 //! `edge.retired` additionally when the patch closes the lifecycle window,
 //! `edge.deleted` on delete) and travel through
-//! `EventRepository::publish_or_log_conn` on the mutation's own transaction —
+//! `WriteRecord` on the mutation's own transaction —
 //! the durable path `link_epistemic` and, since backlog 8fcc36a0, the HTTP
 //! routes use too, so both transports write the same `events` rows.
 //!
@@ -78,14 +78,12 @@
 //! instant the call's events carry. Any other value must still parse as
 //! RFC3339.
 //!
-//! # Deferred, matching `link_epistemic`'s precedent
+//! # The record a call leaves
 //!
-//! * **Per-edge provenance.** The routes call
-//!   `epigraph-api::middleware::provenance::record_provenance`, which lives in
-//!   the API crate and is keyed on an HTTP `AuthContext`. `link_epistemic`
-//!   already documents per-edge provenance as deferred for MCP writes; these
-//!   tools follow that precedent rather than inventing a second provenance
-//!   path.
+//! Both tools record through `epigraph_db::WriteRecord`, as the HTTP routes do
+//! (backlog 49efaec1): the domain events above and one `provenance_log` row
+//! naming the caller's token, on the mutation's own transaction. Over stdio
+//! there is no token, hence no row.
 //!
 //! # BBA cleanup on withdrawal (migration 120)
 //!
@@ -107,7 +105,7 @@ use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::{DeleteEdgeParams, DeleteEdgeResponse, PatchEdgeParams, PatchEdgeResponse};
 
-use epigraph_db::{DbError, EdgeRepository, EventRepository};
+use epigraph_db::{DbError, EdgeRepository, WriteRecord};
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -261,7 +259,7 @@ pub async fn do_patch_edge(
     //
     // The events used to be separate auto-committing statements after the
     // UPDATE. They now ride the UPDATE's transaction, each SAVEPOINT-wrapped
-    // inside `publish_or_log_conn`: a refused event cannot abort the patch, and
+    // inside `WriteRecord`: a refused event cannot abort the patch, and
     // no `edge.updated` is emitted for a patch that was rolled back.
     let actor = server.write_identity(auth, viewer).await?;
     let actor_id = actor.agent_id();
@@ -275,6 +273,8 @@ pub async fn do_patch_edge(
         .await
         .map_err(internal_error)?;
     let valid_to = requested_valid_to.map(|v| v.at(now));
+    // Kept for the provenance row: the repo call below consumes the original.
+    let patched_properties = params.properties.clone();
     let updated = match EdgeRepository::update_valid_to_and_properties(
         &mut tx,
         edge_id,
@@ -304,36 +304,17 @@ pub async fn do_patch_edge(
         None
     };
 
-    // Best-effort durable events, mirroring the HTTP route's pair.
-    let _ = EventRepository::publish_or_log_conn(
+    // `edge.updated`, `edge.retired` when this call set `valid_to`, and the
+    // patch's `provenance_log` row, as `PATCH /api/v1/edges/:id` records them.
+    let recorded = crate::write_identity::write_actor(Some(actor_id), auth);
+    WriteRecord::edge_patched(
         &mut tx,
-        "edge.updated",
-        Some(actor_id),
-        &serde_json::json!({
-            "edge_id": updated.id,
-            "source_type": updated.source_type,
-            "source_id": updated.source_id,
-            "target_type": updated.target_type,
-            "target_id": updated.target_id,
-            "relationship": updated.relationship,
-        }),
+        &recorded,
+        &updated,
+        valid_to,
+        patched_properties.as_ref(),
     )
     .await;
-
-    // `edge.retired` is the more specific signal — fired only when this call
-    // closed the lifecycle window.
-    if valid_to.is_some() {
-        let _ = EventRepository::publish_or_log_conn(
-            &mut tx,
-            "edge.retired",
-            Some(actor_id),
-            &serde_json::json!({
-                "edge_id": updated.id,
-                "valid_to": updated.valid_to,
-            }),
-        )
-        .await;
-    }
     // `retired` reports the ROW, not the request: a properties-only patch of
     // an edge retired earlier is still retired, and a `valid_to` in the future
     // schedules a retirement without taking the edge out of force yet. Judged
@@ -410,15 +391,11 @@ pub async fn do_delete_edge(
     .await
     .map_err(crate::errors::db_caller_error)?;
 
-    // SAVEPOINT-wrapped inside `publish_or_log_conn`: a refused event cannot
-    // abort the retraction, and it shares the retraction's fate.
-    let _ = EventRepository::publish_or_log_conn(
-        &mut tx,
-        "edge.deleted",
-        Some(actor_id),
-        &serde_json::json!({ "edge_id": edge_id }),
-    )
-    .await;
+    // `edge.deleted` and the retraction's `provenance_log` row, sharing the
+    // retraction's fate: a refused one cannot abort it (SAVEPOINTs inside
+    // `WriteRecord`).
+    let recorded = crate::write_identity::write_actor(Some(actor_id), auth);
+    WriteRecord::edge_deleted(&mut tx, &recorded, edge_id).await;
     tx.commit().await.map_err(internal_error)?;
 
     success_json(&DeleteEdgeResponse {

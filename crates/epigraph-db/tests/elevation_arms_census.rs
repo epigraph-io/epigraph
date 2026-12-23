@@ -33,6 +33,9 @@ const ARMED_READ_WRITE: &[(&str, &str)] = &[
     // T-DER (migration 420, backlog 19eebcc5): a claim's per-space vectors
     // carry its tenancy, with 126's T-DER policy block.
     ("claim_embeddings", "T-DER"),
+    // T-DER (migration 449, backlog 770e32e0): an evidence row's per-space
+    // vectors carry its tenancy, with the same policy block.
+    ("evidence_embeddings", "T-DER"),
     ("claim_clusters", "T-DER"),
     ("claim_frames", "T-DER"),
     ("claim_neighborhood_membership", "T-DER"),
@@ -125,6 +128,7 @@ const ARMED_AFTER_126: &[&str] = &[
     "workflow_runs",
     "experiments",
     "experiment_results",
+    "evidence_embeddings",
 ];
 
 /// No elevated policy, each for a reason. None grants the application a write
@@ -154,6 +158,12 @@ const EXCLUDED: &[(&str, &str)] = &[
         "agent_prompt_snapshots",
         "agent prompt snapshots (161): written only by the attestor's registration definer, \
          read only through the prompt-history definer, which has its own admin arm",
+    ),
+    (
+        "agent_prompt_snapshot_parts",
+        "the parts of an agent prompt snapshot (459): written only by the attestor's \
+         registration definer, read only through the prompt-history definers, which have their \
+         own admin arm",
     ),
     (
         "agent_succession",
@@ -230,10 +240,9 @@ const EXCLUDED: &[(&str, &str)] = &[
         "bypass-only boot canary: the application reads and writes no row",
     ),
     (
-        "atlas_map_epochs",
-        "Atlas team maps (210): the application role holds SELECT only (the nightly writes on \
-         the maintenance connection, the staleness epochs are written by a maintenance-owned \
-         definer trigger), and no elevated read arm is added, so an elevated session reads only \
+        "readable_set_epochs",
+        "readable-set epochs (452): the application role holds SELECT only (every write is a \
+         maintenance-owned definer trigger's), and no elevated read arm is added, so an elevated session reads only \
          what its tenancy admits",
     ),
     (
@@ -760,8 +769,27 @@ async fn disarm(conn: &mut sqlx::PgConnection) {
 /// 370 re-states two of 354's bodies, so its undo runs first; the later
 /// re-statements' undos run before that, newest first.
 async fn restore_126_tables(pool: &PgPool) {
+    // 456 re-states 455's share, so its undo runs first of all.
+    let undo_456 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/456-undo.sql"),
+    )
+    .expect("456-undo.sql");
+    sqlx::raw_sql(&undo_456)
+        .execute(pool)
+        .await
+        .expect("the 456 undo applies at head");
+    // 455 re-states 430's share, 413's publicize and 396's narrow, so its undo
+    // runs before theirs (its runbook's ORDER note).
+    let undo_455 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/455-undo.sql"),
+    )
+    .expect("455-undo.sql");
+    sqlx::raw_sql(&undo_455)
+        .execute(pool)
+        .await
+        .expect("the 455 undo applies next");
     // 430 re-states 406's share (and 253's legacy re-own), and 406's undo
-    // refuses a share body that is not 406's, so 430's undo runs first (its
+    // refuses a share body that is not 406's, so 430's undo runs next (its
     // runbook's ORDER note).
     let undo_430 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/430-undo.sql"),
@@ -770,7 +798,7 @@ async fn restore_126_tables(pool: &PgPool) {
     sqlx::raw_sql(&undo_430)
         .execute(pool)
         .await
-        .expect("the 430 undo applies at head");
+        .expect("the 430 undo applies next");
     // 426 re-states 405's `epigraph_node_tenancy` (the experiment arms),
     // whose body 405's undo checks, so its undo runs before 405's.
     let undo_426 = std::fs::read_to_string(
@@ -781,6 +809,16 @@ async fn restore_126_tables(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("the 426 undo applies at head");
+    // 457's INSERT trigger on `provenance_log` reads a column 421's undo drops,
+    // so 457's undo runs before it.
+    let undo_457 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/457-undo.sql"),
+    )
+    .expect("457-undo.sql");
+    sqlx::raw_sql(&undo_457)
+        .execute(pool)
+        .await
+        .expect("the 457 undo applies at head");
     // 421's follow arm on `agents` names 405's `scope_group_id`, which 405's
     // undo drops, so 421's undo runs first.
     let undo_421 = std::fs::read_to_string(
@@ -791,6 +829,16 @@ async fn restore_126_tables(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("the 421 undo applies at head");
+    // 449's `evidence_embeddings` references 420's `embedding_spaces`, which
+    // 420's undo drops, so 449's undo runs first.
+    let undo_449 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/449-undo.sql"),
+    )
+    .expect("449-undo.sql");
+    sqlx::raw_sql(&undo_449)
+        .execute(pool)
+        .await
+        .expect("the 449 undo applies at head");
     // 420 re-states 405's propagation (the vector store in its derived
     // list), whose body 405's undo checks, so its undo runs first.
     let undo_420 = std::fs::read_to_string(
@@ -877,10 +925,11 @@ async fn rerunning_126_changes_nothing(pool: PgPool) {
         .into_iter()
         .filter(|(t, _)| !t.starts_with("harvester_"))
         .collect();
-    // `restore_126_tables` runs 430's undo, which changes no policy, then
+    // `restore_126_tables` runs 455's and 430's undos, which change no policy, then
     // 426's, which drops the `experiments` and `experiment_results` policies,
-    // then 421's, which drops `provenance_log`'s, and 420's, which drops
-    // `claim_embeddings` with its policies; the rest of head's census holds.
+    // then 421's, which drops `provenance_log`'s, 449's, which drops
+    // `evidence_embeddings` with its policies, and 420's, which drops
+    // `claim_embeddings` with its own; the rest of head's census holds.
     assert_eq!(
         before,
         expected()
@@ -893,6 +942,7 @@ async fn rerunning_126_changes_nothing(pool: PgPool) {
                             | "provenance_log"
                             | "experiments"
                             | "experiment_results"
+                            | "evidence_embeddings"
                     )
             })
             .collect()

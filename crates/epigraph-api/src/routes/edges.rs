@@ -61,13 +61,11 @@
 //! own answers `403 not_owner` naming the rule ([`ApiError::EdgeNotOwned`]).
 //! An invisible edge still answers 404.
 //!
-//! NOT converted (4 sites, `no_unscoped_pool.rs`): the post-commit side
-//! effects of those handlers, which run on the raw pool after the commit as
-//! they did before: `create_edge`'s DS recomputation and provenance row, and
-//! the provenance rows of `delete_edge`, `patch_edge` and `relate_claims`.
-//! Stamping them is follow-up work. (`create_edge`'s own BP factor INSERT, the
-//! fifth, is gone: it fed only BP, and atom-level belief removed it, SPEC
-//! §4.1 W10. The `edges_auto_factor` trigger still keys a factor to each edge.)
+//! Each of the five first records its call (`record_write_call`), and all but
+//! `create_hierarchical_edge` leave their events and `provenance_log` row on the
+//! write's own transaction through `epigraph_db::WriteRecord`, the helper the
+//! MCP edge tools use (backlog 49efaec1). `create_edge`'s DS recomputation runs
+//! after the commit on a second caller-stamped transaction.
 //!
 //! The five converted handlers take `ViewerExtractor`, which refuses a request
 //! with no `AuthContext`; their `edges:write` scope check and their provenance
@@ -770,8 +768,9 @@ pub struct NeighborhoodResponse {
 ///   equivalence, which gets an `evidential_support` BP factor)
 ///   (`epigraph_core::edge::relationships::EQUIVALENT_TO_NOT_WRITTEN`, 400)
 /// - the document ingest's own provenance (a paper's `asserts` or
-///   `authored`, `authored` into a paper, `ingested_claim`), in any
-///   spelling, is refused by name (`epigraph_db::INGEST_ONLY_REFUSAL`, 400)
+///   `authored`, `authored` into a paper, `ingested_claim`,
+///   `author_replacement`), in any spelling, is refused by name
+///   (`epigraph_db::INGEST_ONLY_REFUSAL`, 400)
 /// - a WORKFLOW source, in any case, is refused by name: every edge from a
 ///   workflow is written only through the workflow tools
 ///   (`epigraph_db::workflow_source_edge_refusal`, `WSE01`, 403)
@@ -806,6 +805,7 @@ pub async fn create_edge(
         });
     };
     crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
+    crate::middleware::provenance::record_write_call(&state, &viewer, auth, "create_edge").await;
     // An edge whose SOURCE is a workflow, by name and before anything is
     // read or written (operator ruling 2026-12-07, option a): it is the
     // workflow group's (migration 413) and only the workflow tools, which
@@ -1162,27 +1162,15 @@ pub async fn create_edge(
     // edge, which this caller can neither patch, retract nor delete. Say so.
     let owned_by_caller = EdgeRepository::owned_by_session(&mut *tx, edge_id).await?;
 
-    // The `edge.added` staleness event (Task 0.3 / Phase 0), persisted on THIS
-    // transaction (backlog 8fcc36a0): there is no `edge.added` for an edge that
-    // rolled back, and the event survives a restart. SAVEPOINT-wrapped inside
-    // `publish_or_log_conn`, so a refused event cannot abort the edge. A dedup
-    // hit (`was_created` false) emits nothing: see the block after the commit.
-    // Same type and payload as MCP `link_epistemic`'s durable event.
+    // The `edge.added` staleness event (Task 0.3 / Phase 0) and the edge's
+    // `provenance_log` row, on THIS transaction (backlogs 8fcc36a0, 49efaec1):
+    // neither exists for an edge that rolled back, and a refused one cannot
+    // abort the edge (SAVEPOINTs inside `WriteRecord`). A dedup hit
+    // (`was_created` false) leaves neither. MCP `link_epistemic` records
+    // through the same helper.
+    let actor = crate::middleware::provenance::write_actor(auth);
     if was_created {
-        let _ = epigraph_db::EventRepository::publish_or_log_conn(
-            &mut tx,
-            "edge.added",
-            auth.agent_id,
-            &serde_json::json!({
-                "edge_id": edge_row.id,
-                "source_type": edge_row.source_type,
-                "source_id": edge_row.source_id,
-                "target_type": edge_row.target_type,
-                "target_id": edge_row.target_id,
-                "relationship": edge_row.relationship,
-            }),
-        )
-        .await;
+        epigraph_db::WriteRecord::edge_created(&mut tx, &actor, &edge_row).await;
     }
 
     // COMMIT before the side effects below: each acquires its own connection
@@ -1266,38 +1254,6 @@ pub async fn create_edge(
         );
     }
 
-    // ── Remaining side effects: only run when we actually created a new edge ──
-    // A dedup hit (was_created=false) is by design semantically idempotent for
-    // these; re-running provenance / events would defeat the
-    // whole purpose of if_not_exists for drainer retries. DS recomputation
-    // (above) is the one exception — see its comment for why.
-    if was_created {
-        // Record provenance (always authenticated here: see the scope check).
-        {
-            let hash_input = format!(
-                "{}:{}:{}",
-                request.source_id, request.relationship, request.target_id
-            );
-            let content_hash = blake3::hash(hash_input.as_bytes());
-            if let Err(e) = crate::middleware::provenance::record_provenance(
-                &state,
-                crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
-                auth,
-                "edge",
-                edge_id,
-                "create",
-                content_hash.as_bytes(),
-                &[],
-                None,
-            )
-            .await
-            {
-                tracing::warn!(edge_id = %edge_id, error = %e, "Failed to record edge provenance");
-            }
-        }
-        // The `edge.added` event is on the edge's own transaction, above.
-    }
-
     let status = if was_created {
         StatusCode::CREATED
     } else {
@@ -1345,6 +1301,7 @@ pub async fn delete_edge(
         });
     };
     crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
+    crate::middleware::provenance::record_write_call(&state, &viewer, auth, "delete_edge").await;
 
     // Stamped with the CALLER's viewer (migration 120): the edge's owner or
     // co-owner retracts it; anybody else who can read it is refused by name.
@@ -1379,40 +1336,14 @@ pub async fn delete_edge(
         epigraph_db::EDGE_RETRACT_DEFERRAL_REASON,
     )
     .await?;
-    // The `edge.deleted` staleness event (Task 0.3 / Phase 0), persisted on the
-    // retraction's own transaction (backlog 8fcc36a0), as MCP `delete_edge`
-    // does: it shares the retraction's fate, and a refused event cannot abort
-    // it (SAVEPOINT inside `publish_or_log_conn`).
-    let _ = epigraph_db::EventRepository::publish_or_log_conn(
-        &mut tx,
-        "edge.deleted",
-        auth.agent_id,
-        &serde_json::json!({ "edge_id": id }),
-    )
-    .await;
+    // The `edge.deleted` staleness event (Task 0.3 / Phase 0) and the
+    // retraction's `provenance_log` row, on its own transaction (backlogs
+    // 8fcc36a0, 49efaec1), as MCP `delete_edge` records them.
+    let actor = crate::middleware::provenance::write_actor(auth);
+    epigraph_db::WriteRecord::edge_deleted(&mut tx, &actor, id).await;
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the retraction: {e}"),
     })?;
-
-    // Record provenance (always authenticated here: see the scope check).
-    {
-        let content_hash = blake3::hash(id.as_bytes());
-        if let Err(e) = crate::middleware::provenance::record_provenance(
-            &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
-            auth,
-            "edge",
-            id,
-            "delete",
-            content_hash.as_bytes(),
-            &[],
-            None,
-        )
-        .await
-        {
-            tracing::warn!(edge_id = %id, error = %e, "Failed to record edge delete provenance");
-        }
-    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1508,6 +1439,13 @@ pub async fn create_hierarchical_edge(
         });
     };
     crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
+    crate::middleware::provenance::record_write_call(
+        &state,
+        &viewer,
+        auth,
+        "create_hierarchical_edge",
+    )
+    .await;
     // The reserved keys (`epigraph_db::RESERVED_EDGE_PROPERTIES`: the act
     // marker, the dedup identity, the ingest record) are written only by the
     // act or the ingest, as on `POST /api/v1/edges` (backlog 3676c459).
@@ -1663,6 +1601,7 @@ pub async fn patch_edge(
         });
     };
     crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
+    crate::middleware::provenance::record_write_call(&state, &viewer, auth, "patch_edge").await;
 
     if request.is_empty() {
         return Err(ApiError::ValidationError {
@@ -1695,13 +1634,8 @@ pub async fn patch_edge(
         }
     }
 
-    // Build the diff payload BEFORE handing `request.properties` to the repo
-    // (which moves the JSON value). The diff is what we hash and record in
-    // provenance — see I1 fix below for context.
-    let diff = serde_json::json!({
-        "valid_to": request.valid_to,
-        "properties": request.properties,
-    });
+    // Kept for the provenance row: the repo call below consumes the original.
+    let patched_properties = request.properties.clone();
 
     // Stamped with the CALLER's viewer (migration 120): the edge's owner or
     // co-owner patches it; anybody else who can read it is refused by name.
@@ -1739,73 +1673,23 @@ pub async fn patch_edge(
         )
         .await?;
     }
-    // Emit edge.updated (and edge.retired when valid_to is set). Mirrors
-    // the staleness-trigger pattern used by create_edge (edge.added) and
-    // delete_edge (edge.deleted) — Phase 0 / Task 0.3. Pre-fix, PATCH was
-    // a state change with no event emission, so downstream caches /
-    // staleness watchers never observed in-place lifecycle updates.
-    //
-    // Persisted on the patch's own transaction (backlog 8fcc36a0), as MCP
-    // `patch_edge` does: they share the patch's fate, and a refused event
-    // cannot abort it (SAVEPOINT inside `publish_or_log_conn`).
-    let _ = epigraph_db::EventRepository::publish_or_log_conn(
+    // `edge.updated` (and `edge.retired` when the patch sets `valid_to`), and
+    // the patch's `provenance_log` row, on its own transaction (backlogs
+    // 8fcc36a0, 49efaec1), as MCP `patch_edge` records them. The row carries
+    // and hashes the DIFF, not the bare edge id, so two different patches of
+    // one edge are told apart.
+    let actor = crate::middleware::provenance::write_actor(auth);
+    epigraph_db::WriteRecord::edge_patched(
         &mut tx,
-        "edge.updated",
-        auth.agent_id,
-        &serde_json::json!({
-            "edge_id": updated.id,
-            "source_type": updated.source_type,
-            "source_id": updated.source_id,
-            "target_type": updated.target_type,
-            "target_id": updated.target_id,
-            "relationship": updated.relationship,
-        }),
+        &actor,
+        &updated,
+        request.valid_to,
+        patched_properties.as_ref(),
     )
     .await;
-    // edge.retired is the more specific signal: the lifecycle window
-    // closed. Fires only when the patch sets `valid_to`.
-    if request.valid_to.is_some() {
-        let _ = epigraph_db::EventRepository::publish_or_log_conn(
-            &mut tx,
-            "edge.retired",
-            auth.agent_id,
-            &serde_json::json!({
-                "edge_id": updated.id,
-                "valid_to": updated.valid_to,
-            }),
-        )
-        .await;
-    }
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the patch: {e}"),
     })?;
-
-    // Record provenance when OAuth2-authenticated.
-    //
-    // Content-hash the DIFF (not the bare edge id). Pre-fix the hash was
-    // blake3(id.as_bytes()) and patch_payload was None — same edge always
-    // produced the same hash no matter what changed. The provenance log was
-    // reduced to "this edge was patched at some point," losing all diff
-    // information. Always authenticated here: see the scope check.
-    {
-        let diff_bytes = serde_json::to_vec(&diff).unwrap_or_default();
-        let content_hash = blake3::hash(&diff_bytes);
-        if let Err(e) = crate::middleware::provenance::record_provenance(
-            &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
-            auth,
-            "edge",
-            id,
-            "patch",
-            content_hash.as_bytes(),
-            &[],
-            Some(&diff),
-        )
-        .await
-        {
-            tracing::warn!(edge_id = %id, error = %e, "Failed to record edge patch provenance");
-        }
-    }
 
     let response = EdgeResponse {
         id: updated.id,
@@ -1862,6 +1746,7 @@ pub async fn relate_claims(
         });
     };
     crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
+    crate::middleware::provenance::record_write_call(&state, &viewer, auth, "relate_claims").await;
     // The reserved keys (`epigraph_db::RESERVED_EDGE_PROPERTIES`: the act
     // marker, the dedup identity, the ingest record) are written only by the
     // act or the ingest, as on `POST /api/v1/edges` (backlog 3676c459).
@@ -1913,6 +1798,7 @@ pub async fn relate_claims(
             ApiError::from(e)
         }
     };
+    let relation_properties = request.properties.clone().unwrap_or(serde_json::json!({}));
     // Create bidirectional edges
     let edge1 = EdgeRepository::create_signed_conn(
         &mut tx,
@@ -1943,33 +1829,30 @@ pub async fn relate_claims(
     )
     .await
     .map_err(refused)?;
+    // Each edge announces itself and leaves its `provenance_log` row as one
+    // created by `POST /api/v1/edges` does, on this transaction (backlog
+    // 49efaec1).
+    let actor = crate::middleware::provenance::write_actor(auth);
+    for (id, source_id, target_id) in [
+        (edge1, source_id, request.target_claim_id),
+        (edge2, request.target_claim_id, source_id),
+    ] {
+        let edge = epigraph_db::EdgeRow {
+            id,
+            source_id,
+            source_type: "claim".to_string(),
+            target_id,
+            target_type: "claim".to_string(),
+            relationship: "RELATES_TO".to_string(),
+            properties: relation_properties.clone(),
+            valid_from: None,
+            valid_to: None,
+        };
+        epigraph_db::WriteRecord::edge_created(&mut tx, &actor, &edge).await;
+    }
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the relation: {e}"),
     })?;
-
-    // Record provenance for both edges (always authenticated here: see the
-    // scope check).
-    {
-        for eid in [edge1, edge2] {
-            let hash_input = format!("{}:RELATES_TO:{}", source_id, request.target_claim_id);
-            let content_hash = blake3::hash(hash_input.as_bytes());
-            if let Err(e) = crate::middleware::provenance::record_provenance(
-                &state,
-                crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
-                auth,
-                "edge",
-                eid,
-                "create",
-                content_hash.as_bytes(),
-                &[],
-                None,
-            )
-            .await
-            {
-                tracing::warn!(edge_id = %eid, error = %e, "Failed to record relate_claims provenance");
-            }
-        }
-    }
 
     Ok((
         StatusCode::CREATED,

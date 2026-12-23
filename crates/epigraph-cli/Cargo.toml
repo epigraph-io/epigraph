@@ -12,6 +12,7 @@ default = ["db"]
 db = [
     "dep:epigraph-db",
     "dep:sqlx",
+    "dep:regex",
     "dep:epigraph-passkey",
     "dep:epigraph-jobs",
     "dep:epigraph-atlas",
@@ -254,6 +255,11 @@ path = "src/bin/embed_backfill.rs"
 required-features = ["db"]
 
 [[bin]]
+name = "embedding_audit"
+path = "src/bin/embedding_audit.rs"
+required-features = ["db"]
+
+[[bin]]
 name = "cross_source_sweep"
 path = "src/bin/cross_source_sweep.rs"
 required-features = ["genai"]
@@ -399,6 +405,13 @@ required-features = ["db"]
 [[test]]
 name = "embed_backfill_opt_out"
 path = "tests/embed_backfill_opt_out.rs"
+required-features = ["db"]
+
+# Drives the `db`-gated `embedding_audit` bin and the repo audit under it
+# (backlog e54da21d).
+[[test]]
+name = "embedding_audit_per_space"
+path = "tests/embedding_audit_per_space.rs"
 required-features = ["db"]
 
 # Atlas W6: positions filled into a synthetic map and stored through W2's
@@ -673,6 +686,8 @@ epigraph-atlas = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4", "v5"] }
 epigraph-db = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
+# `strip-evidence-passages` reads a body with migration 349's own pattern.
+regex = { workspace = true, optional = true }
 # `epigraph-operator verify-confirmations` (elevation plan EL-13): re-verifies
 # every stored passkey assertion offline. Links OpenSSL (webauthn-rs-core);
 # only behind `db`, which every operator verb already needs.
@@ -743,8 +758,8 @@ ciborium = "0.2"
 url = { workspace = true }
 # The `table_graph` example (and its two `tests/table_graph_*` targets, which
 # `#[path]`-include its source): migration DDL scans and the dossier walk.
-# It moved here from the retired `epigraph-tools` crate; a dev-dependency, so
-# the library and its bins do not link either crate.
+# It moved here from the retired `epigraph-tools` crate; `walkdir` is a
+# dev-dependency only, so the library and its bins do not link it.
 regex = { workspace = true }
 walkdir = { workspace = true }
 # `tests/readme_bin_classification.rs` reads every `[[bin]]` name with a real

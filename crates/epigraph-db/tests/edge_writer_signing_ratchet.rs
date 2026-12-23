@@ -105,6 +105,8 @@ const CALLS: &[&str] = &[
     // The document ingest's marked writer's primitive: one row of a fact per
     // ingest principal (`ingest_written.rs`).
     "EdgeRepository::create_if_absent_for_ingest_principal_signed_conn(",
+    // The operator's author replacement record: takes the walk's key.
+    "epigraph_db::record_author_replacement_signed_conn(",
     // A public plan's `executes` edge through migration 414's definer
     // (`add_step` when the caller does not write the plan's group): a signed
     // twin taking the transport's key.
@@ -307,7 +309,11 @@ const fn site(file: &'static str, func: &'static str, count: usize, status: Stat
 // database function with no key; backlog 2d60f619, merged on staging batch 4).
 // The evidence -> claim edge backfill writes through the signed
 // `EvidenceRepository::link_to_claims_signed_conn`, so it adds no site.
-const UNSIGNED_SITES_HIGH_WATER: usize = 26;
+// 22: the `experiment` command's four sites are gone; it runs the shared loop
+// (`epigraph_engine::hypothesis_loop`, backlog 2e64b8a2), whose five sites take
+// the caller's key. Not changed: the command's own edges, which it writes with
+// no key to pass.
+const UNSIGNED_SITES_HIGH_WATER: usize = 22;
 
 /// A database-side edge writer: the migration holding the function's LIVE
 /// definition, the function, and its `INSERT INTO edges` count.
@@ -412,10 +418,12 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // 1 -> 2 (backlog d7368e01): the sharer's AUTHORED edge onto its copy
+    // joins the SHARED_BY edge, both signed.
     site(
         "crates/epigraph-api/src/routes/conventions.rs",
         "share_skill",
-        1,
+        2,
         Signed,
     ),
     site(
@@ -437,24 +445,6 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     site(
-        "crates/epigraph-api/src/routes/experiment_loop.rs",
-        "create_experiment",
-        1,
-        Signed,
-    ),
-    site(
-        "crates/epigraph-api/src/routes/experiment_loop.rs",
-        "submit_results",
-        1,
-        Signed,
-    ),
-    site(
-        "crates/epigraph-api/src/routes/experiment_loop.rs",
-        "analyze_result",
-        3,
-        Signed,
-    ),
-    site(
         "crates/epigraph-api/src/routes/perspective.rs",
         "create_perspective",
         1,
@@ -470,6 +460,27 @@ const REGISTER: &[Site] = &[
         "crates/epigraph-api/src/routes/submit.rs",
         "persist_packet",
         4,
+        Signed,
+    ),
+    // The shared hypothesis and experiment loop (backlog 2e64b8a2) takes its
+    // key from the caller: a route passes its request's, and the `experiment`
+    // command, which holds none, passes `None` (NO_KEY_CLI).
+    site(
+        "crates/epigraph-engine/src/hypothesis_loop.rs",
+        "create_experiment",
+        1,
+        Signed,
+    ),
+    site(
+        "crates/epigraph-engine/src/hypothesis_loop.rs",
+        "submit_results",
+        1,
+        Signed,
+    ),
+    site(
+        "crates/epigraph-engine/src/hypothesis_loop.rs",
+        "analyze",
+        3,
         Signed,
     ),
     // The legacy ingest-marker backfill's creation records: written on the
@@ -492,24 +503,6 @@ const REGISTER: &[Site] = &[
         "crates/epigraph-cli/src/bin/dekg.rs",
         "handle_migrate",
         3,
-        Unsigned(NO_KEY_CLI),
-    ),
-    site(
-        "crates/epigraph-cli/src/bin/experiment.rs",
-        "run",
-        1,
-        Unsigned(NO_KEY_CLI),
-    ),
-    site(
-        "crates/epigraph-cli/src/bin/experiment.rs",
-        "submit_results",
-        1,
-        Unsigned(NO_KEY_CLI),
-    ),
-    site(
-        "crates/epigraph-cli/src/bin/experiment.rs",
-        "analyze",
-        2,
         Unsigned(NO_KEY_CLI),
     ),
     site(
@@ -657,6 +650,14 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // The operator's author replacement on an edge of its own, when the
+    // replacing author's signed `authored` edge already existed.
+    site(
+        "crates/epigraph-db/src/repos/ingest_written.rs",
+        "record_author_replacement_signed_conn",
+        1,
+        Signed,
+    ),
     // Was `promote_if_pending`; the body moved into its connection form in the
     // raw-pool residual review (the pool form now acquires and delegates), so
     // the MCP promote can write the matcher edge on its author-stamped
@@ -717,12 +718,13 @@ const REGISTER: &[Site] = &[
     // The one document walk (the full and the spine ingests, backlog
     // 3716a30b; in the service crate since 15f37caf): its two unmarked edge writes (an unmapped plan edge and the
     // processed_by stamp), plus the ingest record after the paper's asserts
-    // edge on the created and on the converged branch. The marked edges go
+    // edge on the created and on the converged branch, and the operator's
+    // author replacement record. The marked edges go
     // through `create_ingest_written_edge_if_absent_conn`.
     site(
         "crates/epigraph-service/src/ingest_walk.rs",
         "walk_document",
-        4,
+        5,
         Signed,
     ),
     // The same walk's claim-to-claim `decomposes_to` plan edge, under its own

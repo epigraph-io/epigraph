@@ -1,8 +1,18 @@
 # Embedding spaces: a per-space vector store
 
-**Status:** Proposed design (backlog a5589fe9, 2026-12-05). Not implemented, and it binds no code
-until the operator signs it off. Nothing in this note matches the current schema; the "Today"
-section is the only part that does.
+**Status:** Option (a) is adopted (backlog a5589fe9) and partly built.
+
+- Built: the registry, `claim_embeddings` and its guards (migration 420, whose text is the
+  authority on the schema); the retirement and seal deletes; the local provider and its per-space
+  backfill, `embed_backfill --space` (backlog a05fa2ba, see "Running a local space"); the readers'
+  `space` parameter and the audits per space (backlog e54da21d; "What the readers accept today" and
+  "Audits per space" below); and the table for evidence vectors (migration 449).
+- Not built: a server that searches a local space (the readers accept one, but no server
+  configures a provider for it yet, so its vectors are stored and not searched), online writes into
+  a local space, the outbox `space_id`, the copy of today's columns, and the tables that would hold
+  theme centroids and workflow goal vectors per space.
+
+"Today" describes the columns, which every default read still uses.
 
 ## Why
 
@@ -60,11 +70,10 @@ The rules a new store has to keep:
 - **Audits** (CLAUDE.md, "Auditing the gap"): `live_missing`, `stale_present` and
   `sealed_with_embedding` read `claims.embedding` and `claims.embedding_3072` by name.
 
-Providers in `crates/epigraph-embeddings/src/providers/`: `openai.rs`, `jina.rs` and `mock.rs`. No
-local model exists yet. The MCP server still has its own OpenAI client (`McpEmbedder`,
-`crates/epigraph-mcp/src/embed.rs`), which backlog ef32cdeb replaces with a delegate to
-`EmbeddingService`. This design depends on that: a write path that bypasses `EmbeddingService`
-cannot be routed to a configured space.
+Providers in `crates/epigraph-embeddings/src/providers/`: `openai.rs`, `jina.rs`, `mock.rs` and
+`loopback.rs` (the local model). The MCP server's `McpEmbedder` (`crates/epigraph-mcp/src/embed.rs`)
+generates through `OpenAiProvider` and implements `EmbeddingService` (backlog ef32cdeb), so no
+write path bypasses that trait.
 
 ## The design
 
@@ -79,9 +88,13 @@ CREATE TABLE embedding_spaces (
     dimension     integer NOT NULL CHECK (dimension > 0),
     weights_hash  text,                      -- required for a local model, NULL for an API model
     created_at    timestamptz NOT NULL DEFAULT now(),
-    retired_at    timestamptz
+    retired_at    timestamptz,
+    holds         text NOT NULL DEFAULT 'claims'   -- 'claims' | 'evidence' (migration 449)
 );
 ```
+
+`holds` says what the space's vectors are computed from, and so which store has them. A job that
+walks the registry reads it and skips the other kind; it is never inferred from an empty space.
 
 A space is immutable once it holds a vector: a new model, a new dimension or new weights is a new
 row. `weights_hash` is what makes a local space reproducible: the provider refuses to start when
@@ -114,6 +127,14 @@ index. HNSW indexes `vector` up to 2,000 dimensions, which is why 027's 3072 col
 a 3072 space would index as `halfvec(3072)` instead (up to 4,000). The same shape applies to
 `evidence_embeddings` and, for the goal vectors, `workflow_goal_embeddings`; the claim table is the
 first.
+
+**Evidence (migration 449).** `evidence_embeddings` exists, with the first image space,
+`jina-v4-1024`. It differs from the claim table in two ways. Its rows carry the EVIDENCE row's
+tenancy, not the claim's, because the two can differ (pinned evidence, writer-owned evidence), and
+"sealed" means the evidence row's own `evidence_encryption` row. And it has no retirement check:
+evidence has no retired state of its own, so readers exclude a retired claim's evidence through
+`is_current`, as they do for `evidence.embedding`. Caption vectors stay in `evidence.embedding`. No
+route or tool uses the table yet.
 
 The rows carry the claim's tenancy the same way every tier-A table does (a declared row, or the
 inherited arm from the claim); the migration that adds the table declares it in the tenancy
@@ -157,6 +178,36 @@ Every reader of a vector takes a space, not a dimension:
 - A space the viewer's policy does not allow is not searched, and recall says which space it
   searched.
 
+#### What the readers accept today
+
+`recall`, `recall_with_context`, `list_themes`, `get_theme` and `find_workflow` take an optional
+`space`, a registered name (`epigraph_service::spaces::resolve_space`).
+
+- **Omitted, or `openai-3-small-1536`:** the statements and the response are the ones that were
+  there before the parameter. The registry is not read.
+- **`openai-3-large-3072`, a retired space, an unknown name:** rejected.
+- **Any other space:** searched in `claim_embeddings`, with the query embedded by the provider this
+  process holds for that space (`EpiGraphMcpFull::with_space_embedder`). The provider declares the
+  model and weights it runs, and one that differs from the registry row in model, weights or
+  dimension is an error. That identity is what the provider declared at start-up; nothing re-checks
+  a model server that later loads another model. A provider that fails on the query is an error too:
+  no reader answers with text matches instead. With no provider, the call is rejected; it is never answered from the default.
+  `epigraph-mcp-full` configures none yet, and `POST /api/v1/recall` and `/recall/context` have only
+  the default's provider, so both reject every other space until a provider exists. The response
+  echoes `space`, and so does the audit row.
+
+What a space does not have is rejected or left out, not borrowed from the default:
+
+| Reader | In a space other than the default |
+|---|---|
+| `recall` | `route` other than `similarity` and `include_workflows` are rejected (theme centroids and goal vectors). Lexical matches and `diversity_radius` work; distances are the space's. |
+| `recall_with_context` | `diverse` and `centroid_dim` are rejected. |
+| `list_themes`, `get_theme` | Embed nothing, so need no provider. They add `space_member_count` and, per member, `in_space`; `centroid_dim` is null. |
+| `find_workflow` | A hierarchical workflow is ranked by its thesis claim's vector, a flat one by its claim's. No behavioral affinity, which is measured on default goal vectors. Only workflows with a vector in the space are returned: the default's fallback to text matches does not run. A failed or timed-out hierarchical search, or a failed read of a workflow it found, is an error, where the default space logs it and returns the rest. |
+
+The minimum similarity that counts as a match in `recall`'s coverage numbers was chosen on the
+default model and is not recalibrated per space.
+
 ### Choosing the space
 
 The provider is chosen by configuration and never by fallback. Today the provider chain falls
@@ -178,6 +229,61 @@ have no semantic neighbourhoods, and recall over them is noise.
   for it;
 - `stale_present(space)`: rows of `space` whose claim is not current;
 - `sealed_with_embedding(space)`: rows of `space` whose claim is sealed. Must be zero, as today.
+
+`embedding_audit` (`epigraph-cli`) reports them (`EmbeddingSpaceRepository::audit`). Which groups are
+configured for which space is not recorded anywhere yet, so its `live_missing` for a space other
+than the default counts EVERY embeddable claim, and is null for a retired space and for a
+space that holds evidence. For the two column
+spaces, stale and sealed rows are counted in the column and in `claim_embeddings`; missing is
+counted in the column, which is what their readers read.
+
+The report also counts sealed evidence that still has a vector: in `evidence.embedding` or
+`embedding_3072` for a column space, and in `evidence_embeddings` for any other.
+
+## Running a local space
+
+`LoopbackProvider` talks to a Text-Embeddings-Inference (TEI) server on this host. An in-process
+runtime (ONNX Runtime, candle) would have added native or large dependencies; the server adds none.
+
+1. Start the server on a loopback address, with the model stored on disk.
+2. Register the space on the maintenance login. `model` must equal the `model_id` the server
+   reports at `GET /info`, and `weights_hash` is the SHA-256 of the weights file it loaded:
+
+   ```sql
+   INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash)
+   VALUES (gen_random_uuid(), '<name>', 'local', '<model_id>', <dimension>, 'sha256:<hex>');
+   ```
+
+3. Fill it: `embed_backfill --space <name> --local-embedding-url http://127.0.0.1:<port>
+   --local-embedding-weights <path>`. A space that holds evidence is refused, by a dry run too.
+   `--dry-run` counts the claims without contacting the server.
+   Each claim's text is read just before its request, under the same conditions as the selection, so
+   a claim retired, sealed, marked as telemetry or opted out of embedding before its turn is not
+   sent. A window of one request remains: a claim that changes while its own request is running has
+   been sent to the local server. The store checks the same conditions, so its vector is not kept.
+   Both cases count as skipped, not failed. `--limit` counts stored
+   vectors: a claim that fails is named on stderr and the run goes on to the claims after it, so it
+   is tried again by every run but holds up none. A run ends early, with exit code 2, when the
+   space is retired or the server stops answering (three requests in a row with no answer, or a
+   whole failed page, and then a failed probe).
+
+Retiring or sealing a claim deletes its vectors. A claim made current again (`unmark_duplicate`, an
+unseal, a revived workflow step) has none until the next `--space` run.
+
+What the provider checks before it embeds anything: the endpoint is `http` on a loopback IP address
+(a hostname, `localhost` included, is refused); the weights file has the space's hash; the server
+reports the space's model; a probe vector has the space's dimension. It ignores proxy settings and
+follows no redirect. Any failure ends the run with nothing written; no other provider is tried.
+
+After every embedding request it asks for the model again before it returns the vectors, so a server
+restarted with another model is refused even when both models have the same dimension.
+
+What it does not prove: that the server loaded the file that was hashed (it checks the name the
+server reports, so other weights served under the same name go unnoticed), or that the tokenizer and
+pooling settings are the pinned ones. It pins one weights file, not a sharded set. It adds no query
+or passage prefix, so a model that needs one is not supported yet.
+
+A space has no vector index until a migration adds its partial HNSW index (see "The store").
 
 ## Migration path from today's columns
 

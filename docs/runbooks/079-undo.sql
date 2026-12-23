@@ -126,6 +126,8 @@ DECLARE t text;
           -- ---- agent identity lineage (161) -----------------------------
           -- FORCEd by 161 at creation, same precedent and reason.
           'agent_prompt_blobs','agent_prompt_snapshots','agent_succession',
+          -- FORCEd by 459 at creation, the same kind.
+          'agent_prompt_snapshot_parts',
           -- ---- role-to-group bindings (165) ------------------------------
           -- FORCEd by 165 at creation, same precedent and reason.
           'group_role_bindings',
@@ -141,7 +143,11 @@ DECLARE t text;
           'workflows',
           -- ---- Atlas team maps (210) -------------------------------------
           -- FORCEd by 210 at creation, same precedent and reason.
-          'atlas_map_epochs','atlas_map_runs','atlas_map_levels',
+          'atlas_map_runs','atlas_map_levels',
+          -- ---- readable-set epochs (452; 210's atlas_map_epochs before) ---
+          -- FORCEd by 452 at creation, same precedent and reason. A table
+          -- this database does not have is skipped.
+          'readable_set_epochs','atlas_map_epochs',
           -- ---- hierarchical outcome reports (221) ------------------------
           -- FORCEd by 221 at creation, same precedent and reason.
           'workflow_outcome_reports',
@@ -190,7 +196,10 @@ DECLARE t text;
           'admin_borrow_acts',
           -- ---- the experiment entity registry (442) ----------------------
           -- FORCEd by 442, maintenance-only, same precedent and reason.
-          'experiment_entities'];
+          'experiment_entities',
+          -- ---- per-space evidence vectors (449) --------------------------
+          -- FORCEd by 449 at creation, same precedent and reason.
+          'evidence_embeddings'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

@@ -5,6 +5,10 @@
 //! The API gets a separate key, held by a separate signer agent, so an HTTP
 //! edge is attested too and an API signature is never an MCP one.
 //!
+//! The HTTP twins of the MCP write tools (`crate::mcp_write_host`, backlog
+//! fff61b9e) sign with this key too, their CLAIMS as well as their edges, and
+//! answer a 503 when it is not configured.
+//!
 //! # Configuration
 //!
 //! [`ENV_KEY_FILE`] (`EPIGRAPH_API_SIGNING_KEY_FILE`) names a file holding the
@@ -32,12 +36,10 @@
 //!
 //! 1. the key is carried by an attested `agent_keys` row: it must be an ACTIVE `signing`
 //!    key, inside its window now, of exactly one agent, and that agent signs
-//!    (the separate-signing-key shape the MCP server uses). Step 1 does NOT
-//!    check that the agent is the API's own: another server's active
-//!    `signing` key (the MCP server's separate key) resolves to that server's
-//!    agent with no refusal and no warning, because an API signer provisioned
-//!    with a `signing` row looks the same in the database. Only a distinct key
-//!    keeps the attribution apart (backlog d03c7e78 stays open for it);
+//!    (the separate-signing-key shape the MCP server uses). An API signer
+//!    provisioned with a `signing` row and another server's signer look the
+//!    same in the database, so which one it is comes from
+//!    [`ENV_SIGNER_AGENT_ID`] (below);
 //! 2. otherwise the agent whose `agents.public_key` is the key. When that is
 //!    not a signer agent step 3 registered (display name
 //!    [`SIGNER_DISPLAY_NAME`]), the key is BORROWED: another agent's (the MCP
@@ -49,6 +51,15 @@
 //!    server does for its own key), named [`SIGNER_DISPLAY_NAME`], and boot
 //!    logs a WARNING ([`REGISTERED_A_SIGNER`]), so an unplanned rotation that
 //!    mints a second signer agent is visible.
+//!
+//! [`ENV_SIGNER_AGENT_ID`] (`EPIGRAPH_API_SIGNER_AGENT_ID`) names the agent the
+//! key must sign for. With it set, it alone decides which signer is the API's
+//! own: a key that resolves to any other agent, by step 1 or step 2 and
+//! whatever that agent's name, is borrowed and refused as above; the named
+//! agent starts with no warning; and a key no agent has is refused rather than
+//! registered (step 3 would mint a signer that is not the named one). Unset, a
+//! step-1 agent not named [`SIGNER_DISPLAY_NAME`] starts with a WARNING
+//! ([`SIGNER_NOT_CONFIRMED`]), because nothing says whose signer it is.
 //!
 //! Rotation needs no code change, but it is a maintenance act (`signing` rows
 //! are attested state, refused to the application role by migration 161).
@@ -109,19 +120,26 @@ use uuid::Uuid;
 /// The variable naming the API's signing key file.
 pub const ENV_KEY_FILE: &str = "EPIGRAPH_API_SIGNING_KEY_FILE";
 
+/// The variable naming the agent (its id, a UUID) the API's key must sign for.
+/// The binary reads it and passes [`parse_expected_signer`] of it to [`boot`].
+pub const ENV_SIGNER_AGENT_ID: &str = "EPIGRAPH_API_SIGNER_AGENT_ID";
+
 /// The display name of a signer agent this module registers (step 3).
 pub const SIGNER_DISPLAY_NAME: &str = "epigraph-api-signer";
 
 /// The boot line when no key is configured.
 pub const UNSIGNED_AT_BOOT: &str = "EPIGRAPH_API_SIGNING_KEY_FILE is not set: HTTP edge \
-     writers insert their edges UNSIGNED, and POST /api/v1/claims inserts its claims \
-     UNSIGNED. Provision the API's own signing key to attest them \
-     (ruling R-50).";
+     writers insert their edges UNSIGNED, and the HTTP claim writers (claims, signed packets, \
+     hypotheses, conventions, shared skills) insert their claims UNSIGNED. The document-ingest \
+     routes (POST /api/v1/ingest/document and /api/v1/ingest/document/spine) sign what they \
+     write, so they answer 503. Provision the API's own signing key to attest them (ruling R-50).";
 
 /// The API's edge signing key: its signer and the agent recorded as
 /// `edges.signer_id`.
 pub struct ApiEdgeSigner {
-    signer: AgentSigner,
+    // Shared, so the write context the HTTP twins of the MCP write tools run on
+    // (`crate::mcp_write_host`) can hold the same key without a second copy.
+    signer: Arc<AgentSigner>,
     signer_id: Uuid,
 }
 
@@ -140,7 +158,10 @@ impl ApiEdgeSigner {
     /// [`load`] construct it.
     #[must_use]
     pub fn new(signer: AgentSigner, signer_id: Uuid) -> Self {
-        Self { signer, signer_id }
+        Self {
+            signer: Arc::new(signer),
+            signer_id,
+        }
     }
 
     /// The key the edge insert primitives take.
@@ -152,11 +173,41 @@ impl ApiEdgeSigner {
         }
     }
 
+    /// The key itself, shared: what a [`epigraph_service::Ctx`] signs with.
+    #[must_use]
+    pub(crate) fn shared_key(&self) -> Arc<AgentSigner> {
+        Arc::clone(&self.signer)
+    }
+
     /// The agent recorded as `edges.signer_id`.
     #[must_use]
     pub fn signer_id(&self) -> Uuid {
         self.signer_id
     }
+}
+
+/// Attest `claim` with the API's key before a writer INSERTs it (backlog
+/// 953d5707), and return the `signer_id` its `ClaimRepository::*_signed*`
+/// create takes. With no key the claim is left as it is and stored unsigned.
+///
+/// The claim carries the SIGNER's public key, because the repo's store gate
+/// verifies the signature under it; `claims` has no public-key column, and
+/// `claims.agent_id` stays the author. The signature says "this server
+/// recorded this row", not "the author signed this content". Call it last,
+/// after the content is final: the digest is taken here.
+pub fn attest_claim(
+    key: Option<EdgeSigningKey<'_>>,
+    claim: &mut epigraph_core::Claim,
+) -> Option<Uuid> {
+    let key = key?;
+    let digest = epigraph_crypto::ContentHasher::hash(claim.content.as_bytes());
+    claim.public_key = key.signer.public_key();
+    claim.content_hash = digest;
+    claim.signature = Some(
+        key.signer
+            .sign_entity(epigraph_crypto::SignedEntity::Claim, &digest),
+    );
+    Some(key.signer_id)
 }
 
 /// Parse a key file's text: 64 hex characters, surrounding whitespace ignored.
@@ -186,7 +237,10 @@ pub fn parse_key_text(text: &str) -> Result<AgentSigner, String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignerResolution {
     /// Step 1: the key is an active, in-window `signing` row of one agent.
-    SigningKeyRow,
+    /// `dedicated` as in [`AgentPublicKey`](Self::AgentPublicKey); when it is
+    /// not, the row may be the API's own under another name or another
+    /// server's, and the database does not say which.
+    SigningKeyRow { dedicated: bool },
     /// Step 2: the agent whose `agents.public_key` is the key. `dedicated`
     /// when it is a signer agent this module registered (display name
     /// [`SIGNER_DISPLAY_NAME`]); otherwise the key is some other agent's
@@ -214,6 +268,24 @@ pub async fn resolve_signer(
     pool: &PgPool,
     signer: &AgentSigner,
 ) -> Result<(Uuid, SignerResolution), String> {
+    if let Some(found) = find_signer(pool, signer).await? {
+        return Ok(found);
+    }
+    let created = AgentRepository::create(
+        pool,
+        &epigraph_core::Agent::new(signer.public_key(), Some(SIGNER_DISPLAY_NAME.to_string())),
+    )
+    .await
+    .map_err(|e| format!("{ENV_KEY_FILE}: could not register the signer agent: {e}"))?;
+    Ok((created.id.as_uuid(), SignerResolution::Created))
+}
+
+/// Steps 1 and 2 of [`resolve_signer`]: the agent that already has the key, or
+/// `None`. Writes nothing.
+async fn find_signer(
+    pool: &PgPool,
+    signer: &AgentSigner,
+) -> Result<Option<(Uuid, SignerResolution)>, String> {
     let public_key = signer.public_key();
     // Only ATTESTED rows (`signing`, `identity-legacy`) are a key's recorded
     // lifecycle: a row of any other type is application-insertable, and the
@@ -239,7 +311,16 @@ pub async fn resolve_signer(
         agents.sort_unstable();
         agents.dedup();
         return match agents.as_slice() {
-            [agent] => Ok((*agent, SignerResolution::SigningKeyRow)),
+            [agent] => {
+                let named = AgentRepository::get_by_id(pool, (*agent).into())
+                    .await
+                    .map_err(|e| format!("{ENV_KEY_FILE}: could not read agents: {e}"))?;
+                let dedicated = named.is_some_and(|a| is_dedicated(&a));
+                Ok(Some((
+                    *agent,
+                    SignerResolution::SigningKeyRow { dedicated },
+                )))
+            }
             [] => Err(format!(
                 "{ENV_KEY_FILE}: the key ({}) is registered in agent_keys but is not an \
                  active, in-window signing key of any agent; register it as the signer \
@@ -254,23 +335,37 @@ pub async fn resolve_signer(
             )),
         };
     }
-    if let Some(agent) = AgentRepository::get_by_public_key(pool, &public_key)
+    let agent = AgentRepository::get_by_public_key(pool, &public_key)
         .await
-        .map_err(|e| format!("{ENV_KEY_FILE}: could not read agents: {e}"))?
-    {
-        let dedicated = agent.display_name.as_deref() == Some(SIGNER_DISPLAY_NAME);
-        return Ok((
-            agent.id.as_uuid(),
+        .map_err(|e| format!("{ENV_KEY_FILE}: could not read agents: {e}"))?;
+    Ok(agent.map(|a| {
+        let dedicated = is_dedicated(&a);
+        (
+            a.id.as_uuid(),
             SignerResolution::AgentPublicKey { dedicated },
-        ));
-    }
-    let created = AgentRepository::create(
-        pool,
-        &epigraph_core::Agent::new(public_key, Some(SIGNER_DISPLAY_NAME.to_string())),
-    )
-    .await
-    .map_err(|e| format!("{ENV_KEY_FILE}: could not register the signer agent: {e}"))?;
-    Ok((created.id.as_uuid(), SignerResolution::Created))
+        )
+    }))
+}
+
+/// Whether `agent` carries the name step 3 registers a signer under.
+fn is_dedicated(agent: &epigraph_core::Agent) -> bool {
+    agent.display_name.as_deref() == Some(SIGNER_DISPLAY_NAME)
+}
+
+/// The value of [`ENV_SIGNER_AGENT_ID`]: unset or blank names no agent, so a
+/// blank value turns the check off.
+///
+/// # Errors
+/// When it is set and not a UUID: an operator who named the signer believes
+/// the key is checked against it.
+pub fn parse_expected_signer(value: Option<&str>) -> Result<Option<Uuid>, String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            Uuid::parse_str(v).map_err(|_| format!("{ENV_SIGNER_AGENT_ID}: not an agent id (UUID)"))
+        })
+        .transpose()
 }
 
 /// What the server does about its edge signing key at boot: the signer (or
@@ -282,16 +377,29 @@ pub struct BootDecision {
     pub warnings: Vec<String>,
 }
 
-/// The refusal when the key resolves to an agent that is not a dedicated API
-/// signer (step 2 with `dedicated: false`): a BORROWED key (backlog
-/// d03c7e78). With [`ENV_ALLOW_BORROWED_SIGNER`] set to `1` it is a warning
+/// Logged beside [`UNSIGNED_AT_BOOT`] when [`ENV_SIGNER_AGENT_ID`] names a
+/// signer but no key is configured: the name checks nothing.
+pub const SIGNER_NAME_IGNORED: &str = "EPIGRAPH_API_SIGNER_AGENT_ID is set but IGNORED: with no \
+     EPIGRAPH_API_SIGNING_KEY_FILE there is no key to check against the agent it names";
+
+/// The refusal when the key signs for an agent other than the one
+/// [`ENV_SIGNER_AGENT_ID`] names, whatever that agent is called: a BORROWED
+/// key, handled as [`NOT_A_DEDICATED_SIGNER`] is.
+pub const NOT_THE_NAMED_SIGNER: &str = "is not the agent EPIGRAPH_API_SIGNER_AGENT_ID names: the \
+     API would sign its HTTP edges AS that agent. Ruling R-50 gives the API a SEPARATE signer \
+     agent; configure that agent's key, or correct the id";
+
+/// The refusal when no signer is named and the key resolves to an agent that
+/// is not a dedicated API signer (step 2 with `dedicated: false`): a BORROWED
+/// key (backlog d03c7e78). With
+/// [`ENV_ALLOW_BORROWED_SIGNER`] set to `1` it is a warning
 /// instead, and [`BORROWED_SIGNER_ALLOWED`] follows it.
 pub const NOT_A_DEDICATED_SIGNER: &str = "is not a dedicated API signer agent: the API signs its \
      HTTP edges AS that agent. Ruling R-50 gives the API a SEPARATE signer agent; point the \
      variable at a key of the API's own";
 
-/// The variable that lets the server start on a borrowed key (one that is
-/// another agent's `agents.public_key`). Only the exact value `1` allows it;
+/// The variable that lets the server start on a borrowed key
+/// ([`NOT_A_DEDICATED_SIGNER`]). Only the exact value `1` allows it;
 /// anything else, or unset, refuses the boot (backlog d03c7e78). The binary
 /// reads it and passes [`BorrowedSigner::from_env_value`] of it to [`boot`].
 pub const ENV_ALLOW_BORROWED_SIGNER: &str = "EPIGRAPH_API_ALLOW_BORROWED_SIGNER";
@@ -335,9 +443,24 @@ pub const REGISTERED_A_SIGNER: &str = "registered a NEW signer agent for the con
      signer agents: register the new key as the existing signer's active signing row first \
      (docs/architecture/noun-claims-and-verb-edges.md, rotation)";
 
+/// The warning when the key is an active `signing` row of an agent that is not
+/// named as an API signer and [`ENV_SIGNER_AGENT_ID`] is unset.
+pub const SIGNER_NOT_CONFIRMED: &str = "is not known to be the API's own: the key is its active \
+     signing row, which another server's signer has too, and the API signs its HTTP edges AS \
+     that agent. If it is the API's signer, set EPIGRAPH_API_SIGNER_AGENT_ID to its id; if not, \
+     give the API a key of its own (ruling R-50)";
+
+/// The refusal when [`ENV_SIGNER_AGENT_ID`] names a signer and no agent has the
+/// configured key: registering one would mint a second signer.
+pub const KEY_NOT_REGISTERED: &str = "no agent has the configured key, so it is not the key of \
+     the agent EPIGRAPH_API_SIGNER_AGENT_ID names. Register it as that agent's active signing \
+     row first (docs/architecture/noun-claims-and-verb-edges.md, rotation), or unset the \
+     variable to register a new signer";
+
 /// The boot decision for `key_file` (the value of [`ENV_KEY_FILE`]; unset or
-/// empty means no key). `borrowed` says what to do with a borrowed key (step 2
-/// of the module docs, [`NOT_A_DEDICATED_SIGNER`]).
+/// empty means no key). `expected` is the agent [`ENV_SIGNER_AGENT_ID`] names;
+/// `borrowed` says what to do with a borrowed key
+/// ([`NOT_A_DEDICATED_SIGNER`], [`NOT_THE_NAMED_SIGNER`]).
 ///
 /// # Errors
 /// When a key is configured and cannot be used (see the module docs),
@@ -345,12 +468,17 @@ pub const REGISTERED_A_SIGNER: &str = "registered a NEW signer agent for the con
 pub async fn decide(
     pool: &PgPool,
     key_file: Option<&str>,
+    expected: Option<Uuid>,
     borrowed: BorrowedSigner,
 ) -> Result<BootDecision, String> {
     let Some(path) = key_file.map(str::trim).filter(|p| !p.is_empty()) else {
+        let mut warnings = vec![UNSIGNED_AT_BOOT.to_string()];
+        if expected.is_some() {
+            warnings.push(SIGNER_NAME_IGNORED.to_string());
+        }
         return Ok(BootDecision {
             signer: None,
-            warnings: vec![UNSIGNED_AT_BOOT.to_string()],
+            warnings,
         });
     };
     let mut text = std::fs::read_to_string(path)
@@ -362,7 +490,12 @@ pub async fn decide(
     text.clear();
     text.extend(std::iter::repeat_n('0', len));
     let signer = signer?;
-    let (signer_id, how) = resolve_signer(pool, &signer).await?;
+    let (signer_id, how) = match expected {
+        None => resolve_signer(pool, &signer).await?,
+        Some(_) => find_signer(pool, &signer)
+            .await?
+            .ok_or_else(|| format!("{ENV_KEY_FILE}: {KEY_NOT_REGISTERED}"))?,
+    };
     // The running watch's own verdict, so a key that passes boot is never one
     // the watch stops at once (a key whose window ends within the stop lead
     // would restart the unit in a loop until the end).
@@ -376,25 +509,38 @@ pub async fn decide(
             hex::encode(public_key)
         ));
     }
+    // Whose key it is, when it is not the API's own. The operator's name for
+    // the signer decides alone; without one, the agent's does.
+    let borrowed_from = match (expected, how) {
+        (Some(named), _) if named != signer_id => Some(format!(
+            "the key signs for agent {signer_id}, which {NOT_THE_NAMED_SIGNER} (it names {named})"
+        )),
+        (None, SignerResolution::AgentPublicKey { dedicated: false }) => Some(format!(
+            "the key is the public key of agent {signer_id}, which {NOT_A_DEDICATED_SIGNER}"
+        )),
+        _ => None,
+    };
     let mut warnings = Vec::new();
-    match how {
-        SignerResolution::AgentPublicKey { dedicated: false } => match borrowed {
+    if let Some(whose) = borrowed_from {
+        match borrowed {
             BorrowedSigner::Refuse => {
                 return Err(format!(
-                    "{ENV_KEY_FILE}: the key is the public key of agent {signer_id}, which \
-                     {NOT_A_DEDICATED_SIGNER}. Set {ENV_ALLOW_BORROWED_SIGNER}=1 to start \
-                     anyway"
+                    "{ENV_KEY_FILE}: {whose}. Set \
+                     {ENV_ALLOW_BORROWED_SIGNER}=1 to start anyway"
                 ))
             }
             BorrowedSigner::Allow => warnings.push(format!(
-                "{ENV_KEY_FILE}: the key is the public key of agent {signer_id}, which \
-                 {NOT_A_DEDICATED_SIGNER}. {BORROWED_SIGNER_ALLOWED}"
+                "{ENV_KEY_FILE}: {whose}. {BORROWED_SIGNER_ALLOWED}"
             )),
-        },
-        SignerResolution::Created => warnings.push(format!(
+        }
+    } else if how == SignerResolution::Created {
+        warnings.push(format!(
             "{ENV_KEY_FILE}: {REGISTERED_A_SIGNER} (agent {signer_id})"
-        )),
-        SignerResolution::SigningKeyRow | SignerResolution::AgentPublicKey { dedicated: true } => {}
+        ));
+    } else if expected.is_none() && how == (SignerResolution::SigningKeyRow { dedicated: false }) {
+        warnings.push(format!(
+            "{ENV_KEY_FILE}: agent {signer_id} {SIGNER_NOT_CONFIRMED}"
+        ));
     }
     Ok(BootDecision {
         signer: Some(ApiEdgeSigner::new(signer, signer_id)),
@@ -482,29 +628,32 @@ pub fn spawn_admission_watch(pool: PgPool, signer: Arc<ApiEdgeSigner>, recheck_s
 }
 
 /// The API's signer from `key_file` (the value of [`ENV_KEY_FILE`]).
-/// `Ok(None)` when unset or empty. [`decide`] without its warnings, and with
-/// no override: a borrowed key is refused.
+/// `Ok(None)` when unset or empty. [`decide`] without its warnings, with no
+/// named signer and no override: a borrowed key is refused.
 ///
 /// # Errors
 /// When a key is configured and cannot be used (see the module docs).
 pub async fn load(pool: &PgPool, key_file: Option<&str>) -> Result<Option<ApiEdgeSigner>, String> {
-    decide(pool, key_file, BorrowedSigner::Refuse)
+    decide(pool, key_file, None, BorrowedSigner::Refuse)
         .await
         .map(|d| d.signer)
 }
 
 /// [`decide`] on `key_file` (the value of [`ENV_KEY_FILE`], which
-/// `bin/server.rs` reads from the environment) and `borrowed` (from
-/// [`ENV_ALLOW_BORROWED_SIGNER`], read there too), for `bin/server.rs`: logs
+/// `bin/server.rs` reads from the environment), `expected` (from
+/// [`ENV_SIGNER_AGENT_ID`]) and `borrowed` (from
+/// [`ENV_ALLOW_BORROWED_SIGNER`]), both read there too, for `bin/server.rs`:
+/// logs
 /// the outcome and each warning once, and exits the process non-zero on a
 /// configured key it cannot use. The only part not under test: the logging and
 /// the exit.
 pub async fn boot(
     pool: &PgPool,
     key_file: Option<&str>,
+    expected: Option<Uuid>,
     borrowed: BorrowedSigner,
 ) -> Option<Arc<ApiEdgeSigner>> {
-    match decide(pool, key_file, borrowed).await {
+    match decide(pool, key_file, expected, borrowed).await {
         Ok(decision) => {
             for w in &decision.warnings {
                 tracing::warn!("{w}");
@@ -569,6 +718,21 @@ mod tests {
             );
         }
         assert_eq!(BorrowedSigner::default(), BorrowedSigner::Refuse);
+    }
+
+    /// Backlog d03c7e78: a value that names no agent must refuse, not read as
+    /// unset, or the check the operator asked for is silently off.
+    #[test]
+    fn an_expected_signer_is_a_uuid_or_a_refusal() {
+        assert_eq!(parse_expected_signer(None), Ok(None));
+        assert_eq!(parse_expected_signer(Some("  ")), Ok(None));
+        let id = Uuid::from_u128(7);
+        assert_eq!(
+            parse_expected_signer(Some(&format!(" {id}\n"))),
+            Ok(Some(id))
+        );
+        let err = parse_expected_signer(Some("epigraph-api-signer")).expect_err("a name");
+        assert!(err.contains(ENV_SIGNER_AGENT_ID), "{err}");
     }
 
     #[test]

@@ -840,22 +840,30 @@ pub async fn xact_counters(
         .collect())
 }
 
+/// The kernel table of readable-set epochs (migration 452): every counter a
+/// batch's tenancy changes move is a write to it, so it is one entry of the
+/// batch's census.
+pub const EPOCHS_TABLE: &str = "readable_set_epochs";
+
 /// Whether narrowing a public claim or edge in this transaction would bump
-/// `atlas_layout_epoch`: migration 197's trigger bumps it once per
-/// transaction, on the first public-to-non-public narrowing, guarded by the
-/// transaction-local `epigraph.atlas_layout_bumped_xact`. False on a database
-/// without the table (before migration 197), where nothing is bumped.
+/// the public row's `narrowed_n` in [`EPOCHS_TABLE`]: migration 452's trigger
+/// (197's before it) bumps it once per transaction, on the first
+/// public-to-non-public narrowing, guarded by the transaction-local
+/// `epigraph.readable_set_narrowed_xact`. False on a database without the
+/// table. Below 452 the old counters still move and no expectation names them,
+/// so a mover's census refuses the batch.
 ///
 /// A census that must account for every row its transaction changed reads
-/// this before its first narrowing write and, when it is true, expects that
-/// one update on `atlas_layout_epoch`.
+/// this before its first narrowing write and, when it is true, ADDS one update
+/// to its [`EPOCHS_TABLE`] entry, which [`MapEpochs::expect_into`] also adds
+/// to.
 ///
 /// # Errors
 /// The query fails.
 pub async fn layout_epoch_bump_due(conn: &mut PgConnection) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
-        "SELECT to_regclass('public.atlas_layout_epoch') IS NOT NULL \
-            AND current_setting('epigraph.atlas_layout_bumped_xact', true) \
+        "SELECT to_regclass('public.readable_set_epochs') IS NOT NULL \
+            AND current_setting('epigraph.readable_set_narrowed_xact', true) \
                 IS DISTINCT FROM txid_current()::text",
     )
     .fetch_one(&mut *conn)
@@ -887,8 +895,14 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 ///
 /// A batch takes [`RunsFollow::before`] with its `counters_before` (before its
 /// first write), naming every parent it may re-tenant (a superset is fine: the
-/// count is a before/after difference, not a prediction), and adds
-/// [`RunsFollow::expect_into`] to its expected counts. That also CHECKS the
+/// count is a before/after difference, not a prediction), calls
+/// [`RunsFollow::step`] after each statement that may move one of them, and
+/// adds [`RunsFollow::expect_into`] to its expected counts. The steps matter
+/// because a batch may move one row twice: the claims UPDATE carries a claim's
+/// evidence along, and a keep-writer restore or a reversal then puts some of it
+/// back. The follow trigger fires both times, so one before/after difference
+/// over the whole batch counts such a follower once, or not at all when it ends
+/// where it began, and the batch rolls back. The last call also CHECKS the
 /// follow: each of those runs and reports must now carry its parent's pair,
 /// so a row left behind (a follow trigger lost or disabled) fails the batch
 /// rather than staying readable to its parent's old readers. A no-op on a
@@ -904,7 +918,11 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// parents or their evidence (a superset of what a batch re-tenants), and
 /// each must afterwards carry its record's pair (with an edge's co-owner).
 /// An orphan row (`tenancy_basis = 'orphan'`) has no record and no follow
-/// moves it. The provenance half is a no-op before 421.
+/// moves it. The provenance half is a no-op before 421. Since migration 457
+/// (backlog 4e88eb1c) a group-visible row that carries a `patch_payload` is
+/// not widened with its record, and once left behind does not follow it: such
+/// a row may stand where it stood before the batch ([`stayed_behind`]), unless
+/// its record ends at the pair the row was written under: then it returns.
 ///
 /// Since migration 426 (backlog 75d6dd3c) an `experiments` row carries its
 /// hypothesis claim's pair and an `experiment_results` row its experiment's;
@@ -912,6 +930,11 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// results, when the parent's pair changes. The snapshot names the experiments
 /// of the parents and their results, and each must afterwards carry its
 /// parent's pair. The experiment halves are a no-op before 426.
+///
+/// Since migration 449 (backlog 770e32e0) an `evidence_embeddings` row carries
+/// its EVIDENCE row's pair, and 449's follow trigger on `evidence` re-stamps
+/// it when that pair changes. The snapshot names the rows of the parents'
+/// evidence. That half is a no-op before 449.
 #[derive(Debug, Default)]
 pub struct RunsFollow {
     /// Run id -> `(owner_group_id, visibility)` before the batch's first write.
@@ -922,12 +945,28 @@ pub struct RunsFollow {
     /// Provenance row id -> `(owner_group_id, visibility, co_owner_group_id)`
     /// before the batch's first write; empty before migration 421.
     provenance_before: BTreeMap<Uuid, ProvenancePair>,
+    /// The payload rows of `provenance_before` that already stood apart from
+    /// their record before the batch's first write (migration 457).
+    provenance_apart: BTreeSet<Uuid>,
+    /// Payload rows that a closed step moved to a pair that is not their
+    /// record's: a follow either brings such a row to its record or leaves it
+    /// where it stood, so these are never read as left behind.
+    provenance_misplaced: BTreeSet<Uuid>,
     /// Experiment id -> `(owner_group_id, visibility)` before the batch's
     /// first write; empty before migration 426.
     experiments_before: BTreeMap<Uuid, (Uuid, String)>,
     /// Experiment result id -> `(owner_group_id, visibility)` before the
     /// batch's first write; empty before migration 426.
     experiment_results_before: BTreeMap<Uuid, (Uuid, String)>,
+    /// `(evidence id, space id)` -> `(owner_group_id, visibility)` of each
+    /// evidence vector before the batch's first write; empty before migration
+    /// 449.
+    evidence_embeddings_before: BTreeMap<(Uuid, Uuid), (Uuid, String)>,
+    /// The parents the snapshot was taken for.
+    parents: Vec<Uuid>,
+    /// Table -> rows re-stamped in the steps already taken. The `*_before`
+    /// maps then hold the pairs as the last of those steps left them.
+    stepped: BTreeMap<&'static str, i64>,
 }
 
 /// A `provenance_log` row's `(owner_group_id, visibility, co_owner_group_id)`.
@@ -952,13 +991,15 @@ const PROVENANCE_OF_PARENTS_SQL: &str = "\
          OR (p.record_type = 'edge' AND p.record_id IN (SELECT id FROM ed)))";
 
 /// `provenance_log` rows by id with their record's CURRENT pair, or NULLs
-/// when the record no longer exists (or is of a kind a batch never moves).
+/// when the record no longer exists (or is of a kind a batch never moves), and
+/// whether the row carries a payload (migration 457).
 const PROVENANCE_AND_RECORD_SQL: &str = "\
     SELECT p.id, p.owner_group_id, p.visibility::text, p.co_owner_group_id, \
            COALESCE(c.owner_group_id, e.owner_group_id, t.owner_group_id, g.owner_group_id), \
            COALESCE(c.visibility::text, e.visibility::text, t.visibility::text, \
                     g.visibility::text), \
-           g.co_owner_group_id \
+           g.co_owner_group_id, \
+           p.patch_payload IS NOT NULL \
       FROM provenance_log p \
       LEFT JOIN claims c ON p.record_type = 'claim' AND c.id = p.record_id \
       LEFT JOIN evidence e ON p.record_type = 'evidence' AND e.id = p.record_id \
@@ -975,7 +1016,69 @@ type ProvenanceAndRecord = (
     Option<Uuid>,
     Option<String>,
     Option<Uuid>,
+    bool,
 );
+
+/// The pair each payload row was written under (migration 457). A row written
+/// before 457 has none.
+const PROVENANCE_WRITTEN_SQL: &str = "\
+    SELECT provenance_id, written_owner_group_id, written_visibility::text, \
+           written_co_owner_group_id \
+      FROM provenance_log_written_tenancy WHERE provenance_id = ANY($1)";
+
+/// The written pairs of `ids`; empty on a database without migration 457, where
+/// every row follows its record and none is read as kept because of it.
+///
+/// `to_regclass`, not `information_schema`, which hides a table from a login
+/// without privileges on it: such a login must fail here, not pass for a
+/// database without 457.
+///
+/// # Errors
+/// The table exists and this login may not read it, or a query fails.
+async fn written_pairs(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+) -> anyhow::Result<BTreeMap<Uuid, ProvenancePair>> {
+    let present: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.provenance_log_written_tenancy') IS NOT NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !present {
+        return Ok(BTreeMap::new());
+    }
+    let rows: Vec<(Uuid, Uuid, String, Option<Uuid>)> = sqlx::query_as(PROVENANCE_WRITTEN_SQL)
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await
+        .context("reading the pairs the batch's provenance rows were written under")?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, g, v, co)| (id, (g, v, co)))
+        .collect())
+}
+
+/// Whether migration 457 leaves a group-visible payload row at `row` when its
+/// record ends at `record`: the record is public, or was co-owned by two groups
+/// and is now one of them's alone, or the row stood `apart` from it already.
+/// Never when `record` is the pair the row was `written` under: it returns.
+fn stayed_behind(
+    row: &ProvenancePair,
+    record: &ProvenancePair,
+    apart: bool,
+    written: Option<&ProvenancePair>,
+) -> bool {
+    if written == Some(record) {
+        return false;
+    }
+    let (owner, visibility, co_owner) = row;
+    let (now_owner, now_visibility, now_co_owner) = record;
+    visibility == "group"
+        && (apart
+            || now_visibility == "public"
+            || (now_co_owner.is_none()
+                && co_owner.is_some_and(|co| *now_owner == co || now_owner == owner)))
+}
 
 impl RunsFollow {
     /// The current pair of every run of `parents` (claim or workflow ids)
@@ -1024,6 +1127,23 @@ impl RunsFollow {
             } else {
                 Vec::new()
             };
+        // 457: a payload row already apart from its record stays there.
+        let provenance_ids: Vec<Uuid> = provenance.iter().map(|(id, ..)| *id).collect();
+        let provenance_apart: BTreeSet<Uuid> = if provenance_ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            let rows: Vec<ProvenanceAndRecord> = sqlx::query_as(PROVENANCE_AND_RECORD_SQL)
+                .bind(&provenance_ids)
+                .fetch_all(&mut *conn)
+                .await
+                .context("reading the records of the batch's provenance rows")?;
+            rows.into_iter()
+                .filter(|(_, g, vis, co, rg, rv, rco, payload)| {
+                    *payload && (Some(*g), Some(vis), *co) != (*rg, rv.as_ref(), *rco)
+                })
+                .map(|(id, ..)| id)
+                .collect()
+        };
         // 426: a claim's experiments and their results follow the claim.
         let (experiments, experiment_results): (Vec<(Uuid, Uuid, String)>, Vec<_>) =
             if has_column(conn, "experiments", "owner_group_id").await? {
@@ -1049,6 +1169,22 @@ impl RunsFollow {
             } else {
                 (Vec::new(), Vec::new())
             };
+        // 449: an evidence row's vectors follow the evidence row.
+        let evidence_embeddings: Vec<(Uuid, Uuid, Uuid, String)> =
+            if has_column(conn, "evidence_embeddings", "owner_group_id").await? {
+                sqlx::query_as(
+                    "SELECT v.evidence_id, v.space_id, v.owner_group_id, v.visibility::text \
+                       FROM evidence_embeddings v \
+                       JOIN evidence e ON e.id = v.evidence_id \
+                      WHERE e.claim_id = ANY($1)",
+                )
+                .bind(parents)
+                .fetch_all(&mut *conn)
+                .await
+                .context("reading the evidence vectors of the batch's parents")?
+            } else {
+                Vec::new()
+            };
         Ok(Some(Self {
             before: rows.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
             reports_before: reports.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
@@ -1056,6 +1192,8 @@ impl RunsFollow {
                 .into_iter()
                 .map(|(id, g, v, co)| (id, (g, v, co)))
                 .collect(),
+            provenance_apart,
+            provenance_misplaced: BTreeSet::new(),
             experiments_before: experiments
                 .into_iter()
                 .map(|(id, g, v)| (id, (g, v)))
@@ -1064,12 +1202,83 @@ impl RunsFollow {
                 .into_iter()
                 .map(|(id, g, v)| (id, (g, v)))
                 .collect(),
+            evidence_embeddings_before: evidence_embeddings
+                .into_iter()
+                .map(|(e, s, g, v)| ((e, s), (g, v)))
+                .collect(),
+            parents: parents.to_vec(),
+            stepped: BTreeMap::new(),
         }))
     }
 
-    /// Add the runs, reports, provenance rows, experiments and experiment
-    /// results whose pair changed to `expected[<table>]` (one UPDATE each), and
-    /// return one violation per row that does not now carry its parent's pair.
+    /// Close one write step: count every follower whose pair changed since the
+    /// previous step (one UPDATE each), and measure the next step from here.
+    /// Call it after each statement that may move a parent, an evidence row, a
+    /// trace or an edge. Missing one can only fail the batch, never pass it: a
+    /// follower that moved twice is then counted at most once. A no-op on
+    /// `None` (before migration 240).
+    ///
+    /// # Errors
+    /// A query fails.
+    pub async fn step(follow: &mut Option<Self>, conn: &mut PgConnection) -> anyhow::Result<()> {
+        let Some(f) = follow else {
+            return Ok(());
+        };
+        let Some(now) = Self::before(conn, &f.parents).await? else {
+            return Ok(());
+        };
+        let mut add = |table: &'static str, n: i64| {
+            if n > 0 {
+                *f.stepped.entry(table).or_default() += n;
+            }
+        };
+        add("behavioral_executions", moved(&f.before, &now.before));
+        add(
+            "workflow_outcome_reports",
+            moved(&f.reports_before, &now.reports_before),
+        );
+        add(
+            "provenance_log",
+            moved(&f.provenance_before, &now.provenance_before),
+        );
+        add(
+            "experiments",
+            moved(&f.experiments_before, &now.experiments_before),
+        );
+        add(
+            "experiment_results",
+            moved(&f.experiment_results_before, &now.experiment_results_before),
+        );
+        add(
+            "evidence_embeddings",
+            moved(
+                &f.evidence_embeddings_before,
+                &now.evidence_embeddings_before,
+            ),
+        );
+        // Before the maps are overwritten: afterwards nothing says the row moved
+        // inside this batch. `provenance_apart` itself is not refreshed, which
+        // would excuse a row that missed its follow.
+        f.provenance_misplaced.extend(
+            now.provenance_apart
+                .iter()
+                .copied()
+                .filter(|id| f.provenance_before.get(id) != now.provenance_before.get(id)),
+        );
+        f.before = now.before;
+        f.reports_before = now.reports_before;
+        f.provenance_before = now.provenance_before;
+        f.experiments_before = now.experiments_before;
+        f.experiment_results_before = now.experiment_results_before;
+        f.evidence_embeddings_before = now.evidence_embeddings_before;
+        Ok(())
+    }
+
+    /// Add the runs, reports, provenance rows, experiments, experiment
+    /// results and evidence vectors whose pair changed to `expected[<table>]`
+    /// (one UPDATE each per step, the closed steps plus whatever moved since
+    /// the last), and return one violation per row that does not now carry its
+    /// parent's pair.
     ///
     /// # Errors
     /// A query fails.
@@ -1079,6 +1288,9 @@ impl RunsFollow {
         expected: &mut BTreeMap<String, (i64, i64, i64)>,
     ) -> anyhow::Result<Vec<String>> {
         let mut v = Vec::new();
+        for (table, n) in &self.stepped {
+            expected.entry((*table).to_string()).or_default().1 += n;
+        }
         if !self.before.is_empty() {
             let ids: Vec<Uuid> = self.before.keys().copied().collect();
             let rows: Vec<RowAndParentPair> = sqlx::query_as(
@@ -1134,21 +1346,35 @@ impl RunsFollow {
                 .fetch_all(&mut *conn)
                 .await
                 .context("re-reading the provenance rows of the batch's parents")?;
+            let written = written_pairs(conn, &ids).await?;
             let mut changed = 0_i64;
-            for (id, g, vis, co, rg, rv, rco) in rows {
+            for (id, g, vis, co, rg, rv, rco, payload) in rows {
                 let now = (g, vis, co);
-                if self.provenance_before.get(&id) != Some(&now) {
+                let moved = self.provenance_before.get(&id) != Some(&now);
+                if moved {
                     changed += 1;
                 }
-                if let (Some(rg), Some(rv)) = (rg, rv) {
-                    let (g, vis, co) = now;
-                    if (rg, rv.as_str(), rco) != (g, vis.as_str(), co) {
-                        v.push(format!(
-                            "provenance_log {id}: the row carries ({vis}, {g}, co-owner {co:?}) \
-                             but its record is ({rv}, {rg}, co-owner {rco:?}); migration 421's \
-                             follow trigger did not re-stamp it"
-                        ));
-                    }
+                let (Some(rg), Some(rv)) = (rg, rv) else {
+                    continue;
+                };
+                let record = (rg, rv, rco);
+                let kept = payload
+                    && !moved
+                    && !self.provenance_misplaced.contains(&id)
+                    && stayed_behind(
+                        &now,
+                        &record,
+                        self.provenance_apart.contains(&id),
+                        written.get(&id),
+                    );
+                if now != record && !kept {
+                    let ((g, vis, co), (rg, rv, rco)) = (now, record);
+                    v.push(format!(
+                        "provenance_log {id}: the row carries ({vis}, {g}, co-owner {co:?}) \
+                         but its record is ({rv}, {rg}, co-owner {rco:?}); the row neither \
+                         followed its record nor may stay behind it (the follow function of \
+                         migrations 421 and 457)"
+                    ));
                 }
             }
             if changed > 0 {
@@ -1201,8 +1427,55 @@ impl RunsFollow {
                 &mut v,
             );
         }
+        if !self.evidence_embeddings_before.is_empty() {
+            let ids: Vec<Uuid> = self
+                .evidence_embeddings_before
+                .keys()
+                .map(|(e, _)| *e)
+                .collect();
+            let rows: Vec<(Uuid, Uuid, Uuid, String, Uuid, String)> = sqlx::query_as(
+                "SELECT v.evidence_id, v.space_id, v.owner_group_id, v.visibility::text, \
+                        e.owner_group_id, e.visibility::text \
+                   FROM evidence_embeddings v \
+                   JOIN evidence e ON e.id = v.evidence_id \
+                  WHERE v.evidence_id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await
+            .context("re-reading the evidence vectors of the batch's parents")?;
+            let mut changed = 0_i64;
+            for (e, s, g, vis, eg, ev) in rows {
+                if (eg, ev.as_str()) != (g, vis.as_str()) {
+                    v.push(format!(
+                        "evidence_embeddings ({e}, {s}): the vector carries ({vis}, {g}) but \
+                         its evidence row is ({ev}, {eg}); migration 449's follow trigger did \
+                         not re-stamp it"
+                    ));
+                }
+                if self.evidence_embeddings_before.get(&(e, s)) != Some(&(g, vis)) {
+                    changed += 1;
+                }
+            }
+            if changed > 0 {
+                expected
+                    .entry("evidence_embeddings".to_string())
+                    .or_default()
+                    .1 += changed;
+            }
+        }
         Ok(v)
     }
+}
+
+/// How many rows of `before` stand elsewhere in `now`. A row in only one of
+/// the two is not a move.
+fn moved<K: Ord, P: PartialEq>(before: &BTreeMap<K, P>, now: &BTreeMap<K, P>) -> i64 {
+    let n = before
+        .iter()
+        .filter(|(k, was)| now.get(k).is_some_and(|is| is != *was))
+        .count();
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 /// One half of [`RunsFollow::expect_into`]: count the rows of `table` whose
@@ -1237,14 +1510,16 @@ fn tally(
     }
 }
 
-/// The world group: the key of the public Atlas map (migration 210).
+/// The world group: the key of the public row's epochs (migration 452).
 const WORLD_GROUP: Uuid = Uuid::from_u128(0);
 
-/// The `atlas_map_epochs` rows a batch's tenancy changes write (migration
-/// 210), accounted as precisely as [`layout_epoch_bump_due`] accounts 197's.
+/// The `n` and `left_n` writes to `readable_set_epochs` a batch's tenancy
+/// changes make (migration 452, 210's rules), accounted as precisely as
+/// [`layout_epoch_bump_due`] accounts `narrowed_n`.
 ///
-/// 210's triggers bump the staleness counters of every Atlas map whose half of
-/// the readable set a claim, edge or evidence row enters or leaves: `n` for
+/// The triggers bump the counters of every group (a "map" below, for the
+/// Atlas maps first built on them) whose readable set a claim, edge or
+/// evidence row enters or leaves: `n` for
 /// every key of the row's old and new SIGNATURE, `left_n` for every key of the
 /// old one unless the row became public. Each counter moves at most once per
 /// map per transaction, and the bump writes `n` and `left_n` in separate
@@ -1271,13 +1546,13 @@ pub struct MapEpochs {
 
 impl MapEpochs {
     /// The epoch rows as this transaction sees them now; `None` on a database
-    /// without migration 210, where nothing is bumped.
+    /// without the table (below migration 452).
     ///
     /// # Errors
     /// The query fails.
     pub async fn before(conn: &mut PgConnection) -> anyhow::Result<Option<Self>> {
         let present: bool =
-            sqlx::query_scalar("SELECT to_regclass('public.atlas_map_epochs') IS NOT NULL")
+            sqlx::query_scalar("SELECT to_regclass('public.readable_set_epochs') IS NOT NULL")
                 .fetch_one(&mut *conn)
                 .await?;
         if !present {
@@ -1287,18 +1562,18 @@ impl MapEpochs {
             "SELECT owner_group_id, \
                     n_xact IS NOT DISTINCT FROM pg_current_xact_id(), \
                     left_xact IS NOT DISTINCT FROM pg_current_xact_id() \
-               FROM atlas_map_epochs",
+               FROM readable_set_epochs",
         )
         .fetch_all(&mut *conn)
         .await
-        .context("reading atlas_map_epochs")?;
+        .context("reading readable_set_epochs")?;
         Ok(Some(Self {
             rows: rows.into_iter().map(|(g, n, l)| (g, (n, l))).collect(),
             ..Self::default()
         }))
     }
 
-    /// A claim's `(visibility, owner)` changed in one statement: 210's
+    /// A claim's `(visibility, owner)` changed in one statement: the
     /// statement trigger keys a claim by world when it is public, else by its
     /// owner, and bumps only when that key changes.
     pub fn claim(&mut self, old: (&str, Uuid), new: (&str, Uuid)) {
@@ -1314,7 +1589,7 @@ impl MapEpochs {
     }
 
     /// One row of `table` went from `old` to `new` in one statement. Only
-    /// `edges` and `evidence` carry 210's row trigger; it compares whole
+    /// `edges` and `evidence` carry the row trigger; it compares whole
     /// signatures (the visibility, and the owner and co-owner when not public).
     pub fn row(&mut self, table: &str, old: &Tenancy, new: &Tenancy) {
         if table != "edges" && table != "evidence" {
@@ -1364,7 +1639,7 @@ impl MapEpochs {
         .bind(&keys)
         .fetch_all(&mut *conn)
         .await
-        .context("reading the kinds of the bumped Atlas maps")?;
+        .context("reading the kinds of the groups whose epochs moved")?;
         let (mut ins, mut upd) = (0i64, 0i64);
         for k in &maps {
             let row = self.rows.get(k);
@@ -1378,7 +1653,7 @@ impl MapEpochs {
             }
         }
         if (ins, upd) != (0, 0) {
-            let e = expect.entry("atlas_map_epochs".into()).or_default();
+            let e = expect.entry(EPOCHS_TABLE.into()).or_default();
             e.0 += ins;
             e.1 += upd;
         }

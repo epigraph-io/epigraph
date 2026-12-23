@@ -6,19 +6,28 @@
 //!   team admins only (owner decision D-V2), never an operated agent
 //!   (migration 242);
 //! * `POST /api/v1/claims/share-with-team`
-//!   `{claim_ids | selection, dry_run?, group_id, reason}`:
+//!   `{claim_ids | selection, dry_run?, hull?, group_id, reason}`:
 //!   private → a team the caller writes by its own membership, never by an
 //!   operated agent (migration 242);
 //! * `POST /api/v1/claims/narrow` `{claim_ids, to: group | private, reason}`:
-//!   a person takes their OWN claims back from public to their group, or
-//!   from a team to their home group, admitted only when no current reader
-//!   loses them or inside the undo window of their own publicize or share
-//!   (migration 396; refused `SHR11` / `SHR13` otherwise);
+//!   a person takes claims back from public to their group, or from a team
+//!   to their home group, admitted when the claims are their own and no
+//!   current reader loses them, or inside the undo window of their own
+//!   publicize or share (migration 396; refused `SHR11` / `SHR13` otherwise).
+//!   Taking a publicize or a share back needs a registered person's own
+//!   sign-in, as those acts do (migration 455);
 //! * `PUT /api/v1/agents/me/default-group` `{group_id}` | `{private: true}` |
 //!   `{}` / `null`: the caller's default (D-V1; private since migration 209);
 //! * `PUT /api/v1/agents/:id/default-group`, the same body: the default of an
 //!   agent the caller operates through a live, non-retired operator link (or
 //!   of the caller itself), migration 209.
+//!
+//! Publicize and share PREVIEW by default: they act only on `dry_run: false`.
+//!
+//! A share lets the team read the EARLIER values of everything shared, not only
+//! the current text. Earlier versions are included by default; `hull: false`
+//! leaves them out, and the shared claims' own old values are still readable
+//! then. Undoing the share ends that access.
 //!
 //! Each runs ONE transaction stamped as the caller (`AppState::write_as`) and
 //! calls the migration-206 (or 209) definer on it. The definer makes the authority
@@ -41,6 +50,10 @@ use epigraph_engine::visibility_act::{
     self, ActReport, ActTarget, NarrowTo, Selection, WideningAct,
 };
 
+const fn yes() -> bool {
+    true
+}
+
 /// `POST /api/v1/claims/publicize`.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct PublicizeClaimsRequest {
@@ -51,14 +64,19 @@ pub struct PublicizeClaimsRequest {
     /// 02d9e9a1).
     #[serde(default)]
     pub selection: Option<SelectionRequest>,
-    /// `true`: change nothing, return the plan.
-    #[serde(default)]
+    /// `true` (the default): change nothing, return the plan. `false`: act.
+    #[serde(default = "yes")]
     pub dry_run: bool,
     /// Required; recorded in the `claim.publicized` audit event.
     pub reason: String,
 }
 
 /// `POST /api/v1/claims/share-with-team`.
+///
+/// The team will be able to read the earlier values of everything shared (what
+/// each edit replaced), not only the current text. Earlier versions are
+/// included by default; `hull: false` leaves them out, and the shared claims'
+/// own old values are still readable then. Undoing the share ends that access.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ShareClaimsWithTeamRequest {
     /// 1 to 500 private claim ids. All or nothing. Omit when giving
@@ -69,9 +87,15 @@ pub struct ShareClaimsWithTeamRequest {
     /// 02d9e9a1).
     #[serde(default)]
     pub selection: Option<SelectionRequest>,
-    /// `true`: change nothing, return the plan.
-    #[serde(default)]
+    /// `true` (the default): change nothing, return the plan. `false`: act.
+    #[serde(default = "yes")]
     pub dry_run: bool,
+    /// `true` (the default): the claims' saved revisions private to the same
+    /// home group move with them. `false`: only the claims named. Either way
+    /// the team can read the earlier values that edits replaced in every claim
+    /// that moves.
+    #[serde(default = "yes")]
+    pub hull: bool,
     /// The team to move them into.
     pub group_id: Uuid,
     /// Required; recorded in the `claim.shared_with_team` audit event.
@@ -98,7 +122,7 @@ pub struct NarrowClaimsItem {
     pub outcome: String,
     /// The readers the act removed.
     pub readers_losing: Option<i64>,
-    /// `no_reader_loses` or `undo_window`.
+    /// `no_reader_loses`, `undo_window` or `undo_no_reader_loses`.
     pub admitted_by: Option<String>,
 }
 
@@ -106,6 +130,9 @@ pub struct NarrowClaimsItem {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NarrowClaimsResponse {
     pub results: Vec<NarrowClaimsItem>,
+    /// Saved revisions of these claims still with the wider audience.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub revisions_left_behind: Vec<Uuid>,
 }
 
 /// A root claim and the closure to walk from it
@@ -164,6 +191,9 @@ pub struct VisibilityActItem {
     pub claim_id: Uuid,
     /// `publicized` / `already_public`, or `shared`.
     pub outcome: String,
+    /// Set for a saved revision that moved along: the claim it belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_of: Option<Uuid>,
 }
 
 /// The response of both claim acts.
@@ -180,6 +210,19 @@ pub struct VisibilityActResponse {
     pub plan: Option<serde_json::Value>,
     /// Empty on a dry run.
     pub results: Vec<VisibilityActItem>,
+    /// Whether anything was changed.
+    pub changed: bool,
+    /// On a dry run, how to go ahead or why the call would be refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<&'static str>,
+    /// The `POST /api/v1/claims/narrow` body (less its reason) that takes the
+    /// act back (`epigraph_engine::visibility_act::Undo`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub undo: Option<visibility_act::Undo>,
+    /// Saved revisions the caller reads that the new audience cannot open.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub revisions_left_behind: Vec<Uuid>,
 }
 
 /// The response of both default-group routes.
@@ -207,6 +250,30 @@ fn require_write(
         })?
         .0;
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])
+}
+
+/// Whether the request carries a person's own token.
+fn is_own_sign_in(
+    auth_ctx: Option<&axum::Extension<crate::middleware::bearer::AuthContext>>,
+) -> bool {
+    auth_ctx.is_some_and(|a| a.0.is_persons_own_token())
+}
+
+/// Refuse a request that is not a person making the call themselves
+/// (spec ruling R1): a human client's own token, not an agent client's and
+/// not a delegated run's. The act's definer then confirms the principal is a
+/// registered human operator.
+fn require_person(
+    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    act: &str,
+) -> Result<(), ApiError> {
+    if is_own_sign_in(auth_ctx.as_ref()) {
+        Ok(())
+    } else {
+        Err(ApiError::from(
+            epigraph_db::repos::claim_visibility::not_a_persons_request(act),
+        ))
+    }
 }
 
 fn bounded(ids: &[Uuid]) -> Result<(), ApiError> {
@@ -248,6 +315,8 @@ fn target_of(
 }
 
 fn respond(report: ActReport, dry_run: bool) -> Result<Json<VisibilityActResponse>, ApiError> {
+    let changed = report.changed();
+    let next_step = report.next_step(dry_run);
     let plan = report
         .plan
         .map(serde_json::to_value)
@@ -264,8 +333,13 @@ fn respond(report: ActReport, dry_run: bool) -> Result<Json<VisibilityActRespons
             .map(|o| VisibilityActItem {
                 claim_id: o.claim_id,
                 outcome: o.outcome,
+                revision_of: o.revision_of,
             })
             .collect(),
+        changed,
+        next_step,
+        undo: report.undo,
+        revisions_left_behind: report.revisions_left_behind,
     }))
 }
 
@@ -282,8 +356,8 @@ fn act_error(e: epigraph_engine::visibility_act::VisibilityActError) -> ApiError
 }
 
 /// `POST /api/v1/claims/publicize`: by `claim_ids`, or by a `selection`
-/// walked from a root (backlog 02d9e9a1); `dry_run` returns the plan and
-/// changes nothing.
+/// walked from a root (backlog 02d9e9a1); `dry_run`, the default, returns the
+/// plan and changes nothing.
 ///
 /// # Errors
 /// 400 bad request (or a selection over 500 claims), 404 a claim (or root)
@@ -295,7 +369,8 @@ pub async fn publicize_claims(
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Json(body): Json<PublicizeClaimsRequest>,
 ) -> Result<Json<VisibilityActResponse>, ApiError> {
-    require_write(auth_ctx, "POST /api/v1/claims/publicize")?;
+    require_write(auth_ctx.clone(), "POST /api/v1/claims/publicize")?;
+    require_person(auth_ctx, "publicize_claims")?;
     let target = target_of(&body.claim_ids, body.selection.as_ref())?;
     let mut tx = state.write_as(&viewer, "publicize_claims").await?;
     // The act and the moved claims' cached-belief refold, in this transaction
@@ -323,13 +398,15 @@ pub async fn publicize_claims(
 }
 
 /// `POST /api/v1/claims/narrow` (migration 396, backlog c83619e4): the
-/// definer decides who may narrow what; this route only stamps the caller.
+/// definer decides who may narrow what; this route stamps the caller and
+/// says whether the request is the person's own, which taking back a share or
+/// a publicize needs.
 ///
 /// # Errors
 /// 400 bad request, 404 a claim the caller cannot read, 403 `SHR11` (current
 /// readers would lose it outside the undo window), `SHR13` (built on inside
-/// it), not a person, not the caller's own claim or not a member of its
-/// group, 409 a claim not in the state the narrowing leaves or sealed;
+/// it), not a person, an undo that is not a registered person's own request,
+/// neither the caller's claim nor its act, or not a member of its group, 409 a claim not in the state the narrowing leaves or sealed;
 /// nothing changes on any of them.
 pub async fn narrow_claims(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -337,6 +414,7 @@ pub async fn narrow_claims(
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Json(body): Json<NarrowClaimsRequest>,
 ) -> Result<Json<NarrowClaimsResponse>, ApiError> {
+    let own_sign_in = is_own_sign_in(auth_ctx.as_ref());
     require_write(auth_ctx, "POST /api/v1/claims/narrow")?;
     bounded(&body.claim_ids)?;
     let to = NarrowTo::parse(&body.to).ok_or_else(|| ApiError::ValidationError {
@@ -344,14 +422,23 @@ pub async fn narrow_claims(
         reason: "\"group\" (leave public) or \"private\" (leave a team)".to_string(),
     })?;
     let mut tx = state.write_as(&viewer, "narrow_claims").await?;
-    let outcomes = visibility_act::narrow_claims(&mut tx, &body.claim_ids, to, &body.reason)
-        .await
-        .map_err(act_error)?;
+    let report = visibility_act::narrow_claims(
+        &mut tx,
+        &viewer,
+        &body.claim_ids,
+        to,
+        &body.reason,
+        own_sign_in,
+    )
+    .await
+    .map_err(act_error)?;
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit: {e}"),
     })?;
     Ok(Json(NarrowClaimsResponse {
-        results: outcomes
+        revisions_left_behind: report.revisions_left_behind,
+        results: report
+            .results
             .into_iter()
             .map(|o| NarrowClaimsItem {
                 claim_id: o.claim_id,
@@ -373,7 +460,8 @@ pub async fn share_claims_with_team(
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Json(body): Json<ShareClaimsWithTeamRequest>,
 ) -> Result<Json<VisibilityActResponse>, ApiError> {
-    require_write(auth_ctx, "POST /api/v1/claims/share-with-team")?;
+    require_write(auth_ctx.clone(), "POST /api/v1/claims/share-with-team")?;
+    require_person(auth_ctx, "share_claims_with_team")?;
     let target = target_of(&body.claim_ids, body.selection.as_ref())?;
     let mut tx = state.write_as(&viewer, "share_claims_with_team").await?;
     let report = visibility_act::act(
@@ -381,6 +469,7 @@ pub async fn share_claims_with_team(
         &viewer,
         WideningAct::ShareWithTeam {
             group_id: body.group_id,
+            hull: body.hull,
         },
         &target,
         &body.reason,

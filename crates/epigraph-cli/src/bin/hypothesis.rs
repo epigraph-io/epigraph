@@ -3,8 +3,12 @@
 //! hypothesis create "statement" (--public | --group UUID) [--search-radius 0.3] [--agent-id UUID]
 //! hypothesis status <id>
 //! hypothesis promote <id>
+//!
+//! Each command runs `epigraph_engine::hypothesis_loop`, as the HTTP routes do
+//! (backlog 2e64b8a2), on the operator's maintenance connection.
 
 use clap::{Parser, Subcommand};
+use epigraph_engine::hypothesis_loop;
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -164,10 +168,6 @@ async fn create(
         .await
         .map_err(|e| format!("Embedding failed: {e}"))?;
 
-    // 2. Create claim
-    let content_hash = epigraph_crypto::ContentHasher::hash(statement.as_bytes());
-    let embedding_str = epigraph_db::pgvector_literal(&embedding);
-
     // Everything from here on is ONE transaction (backlog 2e64b8a2): the
     // claim, its frame row, the cached VOI score and the vacuous prior commit
     // together or not at all. Each used to run on the pool by itself, so a
@@ -187,132 +187,29 @@ async fn create(
         }
     };
 
-    // The claim goes through `ClaimRepository` (backlog 832e89a8): CLI claim
-    // writers do not carry their own claim INSERT. A fresh id, so the create
-    // never collapses onto an existing row: the legacy content-hash dedup of
-    // `create_conn` would hand back ANOTHER claim with the same text (any
-    // author's), and the frame row, prior and VOI below would land on it.
-    let claim_id = (Uuid::new_v4(),);
-    let created = epigraph_db::ClaimRepository::create_with_id_if_absent_conn(
-        &mut tx,
-        claim_id.0,
-        statement,
-        &content_hash,
-        agent_id,
-        epigraph_core::TruthValue::new(0.5)?,
-        &["hypothesis".to_string()],
-        decl,
-    )
-    .await?;
-    if !created {
-        return Err(format!("hypothesis claim {} was not created", claim_id.0).into());
-    }
-    epigraph_db::ClaimRepository::set_properties_conn(
-        &mut tx,
-        claim_id.0.into(),
-        serde_json::json!({
-            "hypothesis_status": "active",
-            "research_question": research_question,
-            "search_radius": search_radius,
-        }),
-    )
-    .await?;
-    // The vector rides the same transaction, so the claim never commits
-    // without it, as when it was part of the row's own INSERT.
-    let embedded = epigraph_db::ClaimRepository::store_embedding_if_unsealed(
+    let created = hypothesis_loop::create_hypothesis(
         &mut tx,
         viewer,
-        claim_id.0,
-        &embedding_str,
-    )
-    .await?;
-    if !embedded {
-        return Err(format!("the embedding of hypothesis {} was not stored", claim_id.0).into());
-    }
-
-    // 3. Add to hypothesis_assessment frame
-    let frame_id: (Uuid,) =
-        sqlx::query_as("SELECT id FROM frames WHERE name = 'hypothesis_assessment'")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| format!("hypothesis_assessment frame not found: {e}"))?;
-
-    sqlx::query(
-        "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 0)",
-    )
-    .bind(claim_id.0)
-    .bind(frame_id.0)
-    .execute(&mut *tx)
-    .await?;
-
-    // 4. Compute VOI
-    #[allow(clippy::type_complexity)]
-    let neighbors: Vec<(Uuid, Option<f64>, Option<f64>, Option<f64>)> = sqlx::query_as(
-        r#"
-        SELECT c.id, c.belief, c.plausibility,
-               1 - (c.embedding <=> $1::vector) AS similarity
-        FROM claims c
-        WHERE c.embedding IS NOT NULL
-          AND c.id != $2
-          AND 1 - (c.embedding <=> $1::vector) >= $3
-          AND EXISTS (
-              SELECT 1 FROM edges e
-              WHERE e.target_id = c.id AND e.target_type = 'claim'
-                AND e.source_type IN ('paper', 'evidence', 'analysis')
-                AND e.relationship IN ('asserts', 'SUPPORTS', 'supports', 'concludes', 'provides_evidence')
-          )
-        ORDER BY similarity DESC LIMIT 50
-        "#,
-    )
-    .bind(&embedding_str)
-    .bind(claim_id.0)
-    .bind(search_radius)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    let voi_neighbors: Vec<epigraph_engine::Neighbor> = neighbors
-        .iter()
-        .map(|(_, b, p, s)| epigraph_engine::Neighbor {
-            belief: b.unwrap_or(0.0),
-            plausibility: p.unwrap_or(1.0),
-            similarity: s.unwrap_or(0.0),
-        })
-        .collect();
-
-    let voi = epigraph_engine::compute_voi(&voi_neighbors);
-
-    // 5. Cache VOI. Its error is the command's error: it used to be
-    //    discarded (`.ok()`), so the command printed a score it never stored.
-    sqlx::query("UPDATE claims SET properties = properties || $2 WHERE id = $1")
-        .bind(claim_id.0)
-        .bind(serde_json::json!({"voi_score": voi.score}))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("caching the VOI score failed: {e}"))?;
-
-    // 6. Submit vacuous prior
-    let vacuous_masses = serde_json::json!({"0,1": 1.0});
-    epigraph_db::MassFunctionRepository::store_with_perspective(
-        &mut *tx,
-        claim_id.0,
-        frame_id.0,
-        Some(agent_id),
-        None, // no perspective
-        &vacuous_masses,
-        None,
-        Some("prior"),
-        None,      // no source-strength discount
-        None,      // vacuous prior: not evidence, so no evidence type (bc06ec6f)
-        "unknown", // vacuous prior; no evidence yet (issue #197)
-        None,      // vacuous prior — no evidence row (issue #197 Phase 3)
+        &hypothesis_loop::NewHypothesis {
+            statement,
+            research_question,
+            search_radius,
+            agent_id,
+            decl,
+            vector: &epigraph_db::pgvector_literal(&embedding),
+            // `epigraph_cli::embedding_service` is the provider that owns
+            // `claims.embedding`.
+            store_vector: true,
+            key: None,
+        },
     )
     .await?;
 
     tx.commit().await?;
 
-    println!("Hypothesis created: {}", claim_id.0);
-    println!("VOI score: {:.3}", voi.score);
-    println!("Grounded neighbors: {}", neighbors.len());
+    println!("Hypothesis created: {}", created.id);
+    println!("VOI score: {:.3}", created.voi.score);
+    println!("Grounded neighbors: {}", created.voi.neighbor_count);
 
     Ok(())
 }
@@ -322,109 +219,30 @@ async fn status(
     viewer: &epigraph_db::visibility::Viewer,
     id: Uuid,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Load claim
-    let (content, properties): (String, serde_json::Value) =
-        sqlx::query_as("SELECT content, properties FROM claims WHERE id = $1")
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .map_err(|_| format!("Hypothesis {id} not found"))?;
-
-    // Experiments
-    let experiments = epigraph_db::ExperimentRepository::get_for_hypothesis(pool, id).await?;
-    let completed_with_analysis =
-        epigraph_db::ExperimentRepository::count_completed_with_analysis(pool, viewer, id)
-            .await
-            .unwrap_or(0);
-
-    // Mass functions: on `research_validity` once promoted, where the
-    // promotion moved them (backlog 090221d9).
-    let belief_frame = epigraph_engine::promotion::status_belief_frame(
-        properties
-            .get("hypothesis_status")
-            .and_then(serde_json::Value::as_str),
-    );
-    let frame_id: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM frames WHERE name = $1")
-        .bind(belief_frame)
-        .fetch_optional(pool)
-        .await?;
-
-    // The FOLD of every BBA on the frame (backlog 4146768d), by the pipeline
-    // that writes the cache, as the HTTP status reads it; not the latest row.
-    let (bel_supported, bel_unsupported) = if let Some((fid,)) = frame_id {
-        hypothesis_fold(pool, viewer, id, fid).await?
-    } else {
-        (0.0, 0.0)
-    };
-
-    // Scope check
-    let has_scope: (bool,) = sqlx::query_as(
-        r#"
-        SELECT EXISTS (
-            SELECT 1 FROM analyses a
-            JOIN edges e ON e.source_id = a.id AND e.source_type = 'analysis'
-                        AND e.target_id = $1 AND e.target_type = 'claim'
-                        -- `concludes` from the API's analyze since backlog
-                        -- 6e68279f; `provides_evidence` before it and from
-                        -- this CLI's `experiment analyze`.
-                        AND e.relationship IN ('concludes', 'provides_evidence')
-            WHERE a.properties->>'scope_limitations' IS NOT NULL
-              AND a.properties->'scope_limitations' != '[]'::jsonb
-              -- Only an analysis of one of this hypothesis's experiments: the
-              -- edge route admits `concludes` from any analysis, but not the
-              -- `analyzes` edge only the experiment loop writes.
-              AND EXISTS (
-                  SELECT 1 FROM edges az
-                  JOIN experiment_results er ON er.id = az.target_id
-                  JOIN experiments x ON x.id = er.experiment_id
-                  WHERE az.source_id = a.id AND az.source_type = 'analysis'
-                    AND az.target_type = 'experiment_result'
-                    AND az.relationship = 'analyzes'
-                    AND x.hypothesis_id = $1
-              )
-        )
-        "#,
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or((false,));
-
-    let promotion_input = epigraph_engine::PromotionInput {
-        bel_supported,
-        bel_unsupported,
-        completed_experiments_with_analysis: completed_with_analysis as usize,
-        has_explicit_scope: has_scope.0,
-    };
-    let promotion = epigraph_engine::evaluate_promotion(&promotion_input);
-
-    let status_str = properties
-        .get("hypothesis_status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+    let mut conn = pool.acquire().await?;
+    let status = hypothesis_loop::hypothesis_status(&mut conn, viewer, id).await?;
 
     println!("Hypothesis: {id}");
-    println!("Status: {status_str}");
-    println!("Statement: {content}");
+    println!("Status: {}", status.status.as_deref().unwrap_or("unknown"));
+    println!("Statement: {}", status.content);
     println!("\nBelief:");
-    println!("  Supported:   {bel_supported:.4}");
-    println!("  Unsupported: {bel_unsupported:.4}");
+    println!("  Supported:   {:.4}", status.bel_supported);
+    println!("  Unsupported: {:.4}", status.bel_unsupported);
     println!(
         "\nExperiments: {} total, {} with analysis",
-        experiments.len(),
-        completed_with_analysis
+        status.experiments, status.completed_with_analysis
     );
     println!(
         "\nPromotion: {}",
-        if promotion.ready {
+        if status.promotion.ready {
             "READY"
         } else {
             "NOT READY"
         }
     );
-    if !promotion.failures.is_empty() {
+    if !status.promotion.failures.is_empty() {
         println!("Failures:");
-        for f in &promotion.failures {
+        for f in &status.promotion.failures {
             println!("  - {f:?}");
         }
     }
@@ -432,159 +250,21 @@ async fn status(
     Ok(())
 }
 
-/// `(Bel(supported), Bel(unsupported))` of the fold of every BBA of
-/// hypothesis `id` on frame `fid` (backlog 4146768d): the pipeline that
-/// writes the cache, so the CLI status and promotion gate read what
-/// `get_belief` serves. `(0, 0)` when the frame holds none.
-async fn hypothesis_fold(
-    pool: &sqlx::PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
-    id: Uuid,
-    fid: Uuid,
-) -> Result<(f64, f64), Box<dyn std::error::Error>> {
-    let mut conn = pool.acquire().await?;
-    Ok(
-        epigraph_engine::edge_factor::preview_claim_belief_on_frame(&mut conn, viewer, id, fid)
-            .await?
-            .map_or((0.0, 0.0), |fold| (fold.belief, fold.disbelief)),
-    )
-}
-
 async fn promote(
     pool: &sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,
     id: Uuid,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Promoted once, as the HTTP route refuses it (409, backlog 03b1508f): the
-    // gate below reads `hypothesis_assessment` only, so a BBA filed there
-    // after the promotion could pass it, and a second promotion would move
-    // that BBA onto `research_validity` beside the first one's.
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT properties->>'hypothesis_status' FROM claims WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?
-            .flatten();
-    if status.as_deref() == Some(epigraph_engine::promotion::PROMOTED_STATUS) {
-        return Err(format!("hypothesis {id} is already promoted; nothing was written").into());
-    }
-
-    // Re-check gate (inline the logic from status)
-    let completed_with_analysis =
-        epigraph_db::ExperimentRepository::count_completed_with_analysis(pool, viewer, id)
-            .await
-            .unwrap_or(0);
-
-    let hyp_frame: (Uuid,) =
-        sqlx::query_as("SELECT id FROM frames WHERE name = 'hypothesis_assessment'")
-            .fetch_one(pool)
-            .await?;
-
-    let (bel_supported, bel_unsupported) = hypothesis_fold(pool, viewer, id, hyp_frame.0).await?;
-
-    let has_scope: (bool,) = sqlx::query_as(
-        r#"
-        SELECT EXISTS (
-            SELECT 1 FROM analyses a
-            JOIN edges e ON e.source_id = a.id AND e.source_type = 'analysis'
-                        AND e.target_id = $1 AND e.target_type = 'claim'
-                        -- `concludes` from the API's analyze since backlog
-                        -- 6e68279f; `provides_evidence` before it and from
-                        -- this CLI's `experiment analyze`.
-                        AND e.relationship IN ('concludes', 'provides_evidence')
-            WHERE a.properties->>'scope_limitations' IS NOT NULL
-              AND a.properties->'scope_limitations' != '[]'::jsonb
-              -- Only an analysis of one of this hypothesis's experiments: the
-              -- edge route admits `concludes` from any analysis, but not the
-              -- `analyzes` edge only the experiment loop writes.
-              AND EXISTS (
-                  SELECT 1 FROM edges az
-                  JOIN experiment_results er ON er.id = az.target_id
-                  JOIN experiments x ON x.id = er.experiment_id
-                  WHERE az.source_id = a.id AND az.source_type = 'analysis'
-                    AND az.target_type = 'experiment_result'
-                    AND az.relationship = 'analyzes'
-                    AND x.hypothesis_id = $1
-              )
-        )
-        "#,
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or((false,));
-
-    let promotion_input = epigraph_engine::PromotionInput {
-        bel_supported,
-        bel_unsupported,
-        completed_experiments_with_analysis: completed_with_analysis as usize,
-        has_explicit_scope: has_scope.0,
+    let status = {
+        let mut conn = pool.acquire().await?;
+        hypothesis_loop::hypothesis_status(&mut conn, viewer, id).await?
     };
-    let promotion = epigraph_engine::evaluate_promotion(&promotion_input);
-
-    if !promotion.ready {
-        return Err(format!(
-            "Hypothesis not ready for promotion: {:?}",
-            promotion.failures
-        )
-        .into());
-    }
-
-    // Execute promotion transaction
-    let rv_frame: (Uuid,) =
-        sqlx::query_as("SELECT id FROM frames WHERE name = 'research_validity'")
-            .fetch_one(pool)
-            .await?;
-
     let mut tx = pool.begin().await?;
-
-    // The status write comes FIRST and is conditional, so the gate is atomic
-    // (backlog 03b1508f): the gate above ran before this transaction, so two
-    // concurrent promotions could both pass it. This UPDATE takes the claim
-    // row's lock; a promotion that waited on another one that has since
-    // committed re-checks the row, changes nothing and is refused before
-    // anything else is written (the transaction rolls back on drop).
-    let flipped = sqlx::query(
-        "UPDATE claims SET properties = properties || '{\"hypothesis_status\": \"promoted\"}' \
-          WHERE id = $1 AND properties->>'hypothesis_status' IS DISTINCT FROM 'promoted'",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if flipped != 1 {
-        return Err(format!(
-            "hypothesis {id} is already promoted (a concurrent promotion committed first), \
-             or its status could not be written; nothing was written"
-        )
-        .into());
-    }
-
-    // MOVE every BBA from hypothesis_assessment to research_validity
-    // (backlog 4146768d), through migration 422's definer as the HTTP route
-    // does: each row's frame is updated in place, so every input of the fold
-    // the gate read moves, not only the latest row.
-    epigraph_db::MassFunctionRepository::promote_hypothesis_bbas(&mut tx, id).await?;
-
-    // Add to research_validity frame
-    sqlx::query("INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 0) ON CONFLICT DO NOTHING")
-        .bind(id).bind(rv_frame.0).execute(&mut *tx).await?;
-
-    // Move factors
-    sqlx::query("UPDATE factors SET frame_id = $3 WHERE frame_id = $1 AND $2 = ANY(variable_ids)")
-        .bind(hyp_frame.0)
-        .bind(id)
-        .bind(rv_frame.0)
-        .execute(&mut *tx)
-        .await?;
-
-    // Refold the cache by the owner rule, so `get_belief` serves the moved fold.
-    epigraph_engine::edge_factor::recompute_claim_cached_belief(&mut tx, viewer, id).await?;
-
+    let frame_id = hypothesis_loop::promote(&mut tx, viewer, &status).await?;
     tx.commit().await?;
 
     println!("Hypothesis {id} promoted to research_validity");
-    println!("Research validity frame: {}", rv_frame.0);
+    println!("Research validity frame: {frame_id}");
 
     Ok(())
 }
@@ -664,6 +344,16 @@ mod tests {
         statement: &str,
         tenancy: TenancyChoice,
     ) -> Result<(), String> {
+        run_create_within(pool, agent, statement, tenancy, 0.3).await
+    }
+
+    async fn run_create_within(
+        pool: &PgPool,
+        agent: Uuid,
+        statement: &str,
+        tenancy: TenancyChoice,
+        search_radius: f64,
+    ) -> Result<(), String> {
         let (_scoped, viewer) = viewer_fixture::bypass(pool).await;
         create(
             pool,
@@ -671,7 +361,7 @@ mod tests {
             &embedder(),
             statement,
             tenancy,
-            0.3,
+            search_radius,
             agent,
             None,
         )
@@ -826,5 +516,104 @@ mod tests {
             (0, 0, 0),
             "a failed create writes nothing"
         );
+    }
+
+    /// A grounded neighbour (public `asserts` edge from a paper) carrying
+    /// `statement`'s own vector, with the interval `[belief, plausibility]`,
+    /// so it adds `plausibility - belief` to the mean. The edge is public so
+    /// that only the claim's own scope can keep it out.
+    async fn seed_neighbour(
+        pool: &PgPool,
+        statement: &str,
+        agent: Uuid,
+        group: Option<Uuid>,
+        (belief, plausibility): (f64, f64),
+    ) {
+        let content = format!("{statement} neighbour {}", Uuid::new_v4());
+        let claim = match group {
+            Some(g) => viewer_fixture::seed_group_claim(pool, agent, g, &content).await,
+            None => viewer_fixture::seed_public_claim(pool, agent, &content).await,
+        };
+        let vector = embedder().generate(statement).await.expect("embed");
+        viewer_fixture::set_claim_embedding(pool, claim, &epigraph_db::pgvector_literal(&vector))
+            .await;
+        sqlx::query("UPDATE claims SET belief = $2, plausibility = $3 WHERE id = $1")
+            .bind(claim)
+            .bind(belief)
+            .bind(plausibility)
+            .execute(pool)
+            .await
+            .expect("set the neighbour's interval");
+        let edge: Uuid = sqlx::query_scalar(
+            "WITH p AS (INSERT INTO papers (id, doi, title) \
+                        VALUES (gen_random_uuid(), '10.voi/' || gen_random_uuid()::text, 'voi') \
+                        RETURNING id) \
+             INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             SELECT p.id, 'paper', $1, 'claim', 'asserts' FROM p RETURNING id",
+        )
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("ground the neighbour");
+        sqlx::query(
+            "UPDATE edges SET visibility = 'public', \
+                    owner_group_id = '00000000-0000-0000-0000-000000000000' WHERE id = $1",
+        )
+        .bind(edge)
+        .execute(pool)
+        .await
+        .expect("force the grounding edge public");
+    }
+
+    async fn cached_voi(pool: &PgPool, statement: &str) -> f64 {
+        sqlx::query_scalar(
+            "SELECT (properties->>'voi_score')::float8 FROM claims WHERE content = $1",
+        )
+        .bind(statement)
+        .fetch_one(pool)
+        .await
+        .expect("read the cached score")
+    }
+
+    /// The cached score is read by everyone who reads the hypothesis, so it is
+    /// computed from neighbours they may all read (backlog 2e64b8a2): a public
+    /// hypothesis counts public neighbours only, a `--group` one also its own
+    /// group's, and never another group's. Each neighbour adds a different gap,
+    /// so the mean says which were counted.
+    ///
+    /// Verified to fail: with the unscoped inline read, or with `audience`
+    /// dropped from `grounded_neighborhood`, both scores are the mean of all
+    /// three gaps.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_cached_voi_counts_only_neighbours_the_hypothesis_readers_may_read(pool: PgPool) {
+        let (agent, own) = viewer_fixture::seed_agent_with_group(&pool, "voi-own").await;
+        let (other_agent, other) = viewer_fixture::seed_agent_with_group(&pool, "voi-other").await;
+        hypothesis_frame(&pool).await;
+
+        for (statement, tenancy, expected) in [
+            (
+                "2e64b8a2 public hypothesis",
+                TenancyChoice::Public,
+                0.2, // the public neighbour alone
+            ),
+            (
+                "2e64b8a2 group hypothesis",
+                TenancyChoice::Group(own),
+                0.3, // mean of the public (0.2) and its own group's (0.4)
+            ),
+        ] {
+            seed_neighbour(&pool, statement, agent, None, (0.5, 0.7)).await;
+            seed_neighbour(&pool, statement, agent, Some(own), (0.5, 0.9)).await;
+            seed_neighbour(&pool, statement, other_agent, Some(other), (0.0, 1.0)).await;
+            // A radius only this statement's own neighbours are inside.
+            run_create_within(&pool, agent, statement, tenancy, 0.99)
+                .await
+                .expect("create succeeds");
+            let score = cached_voi(&pool, statement).await;
+            assert!(
+                (score - expected).abs() < 1e-6,
+                "{statement}: cached VOI {score}, expected {expected}"
+            );
+        }
     }
 }

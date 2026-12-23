@@ -138,6 +138,10 @@ pub struct Ctx {
     /// Written only on success, so a failed resolution is retried on the next
     /// call. Shared by every clone.
     agent_db_id: Arc<Mutex<Option<uuid::Uuid>>>,
+    /// This process only ATTESTS ([`Self::for_attesting_signer`]): its own
+    /// agent signs and is never an author, so every path that would author as
+    /// it is refused ([`Self::refuse_own_authorship`]).
+    attests_only: bool,
 }
 
 impl Ctx {
@@ -160,7 +164,50 @@ impl Ctx {
             identity_public_key: None,
             llm_identity,
             agent_db_id: Arc::new(Mutex::new(None)),
+            attests_only: false,
         }
+    }
+
+    /// The context of a front end that authors NOTHING as itself (the HTTP
+    /// API, ruling becec449): every write it makes is the authenticated
+    /// caller's, and `signer` only attests it, as the agent `signer_id`.
+    ///
+    /// The resolved-agent cell is filled here, because that front end already
+    /// resolved which agent holds the key, by the edge verifier's admission
+    /// rule (`epigraph-api`'s `edge_signer::resolve_signer_agent`).
+    /// [`Self::agent_id`] would look the agent up by the key as an IDENTITY key
+    /// instead, and for a key registered as a separate `agent_keys` signing
+    /// key it would find no agent and create one, which would then sign under
+    /// the wrong id.
+    ///
+    /// [`Self::write_identity`] with no token, and
+    /// [`Self::admin_borrowed_server_identity`], are refused on this context:
+    /// both would answer the SIGNER. The one caller outside this crate is
+    /// pinned by the MCP crate's `tests/write_identity_ratchet.rs`.
+    #[must_use]
+    pub fn for_attesting_signer(
+        pool: PgPool,
+        scoped: epigraph_db::ScopedPool,
+        signer: Arc<AgentSigner>,
+        signer_id: uuid::Uuid,
+    ) -> Self {
+        let mut ctx = Self::new(pool, signer, None).with_scoped_pool(scoped);
+        ctx.agent_db_id = Arc::new(Mutex::new(Some(signer_id)));
+        ctx.attests_only = true;
+        ctx
+    }
+
+    /// Refuse a write that would be authored by this process's own agent when
+    /// that agent only attests ([`Self::for_attesting_signer`]).
+    fn refuse_own_authorship(&self) -> Result<(), ServiceError> {
+        if self.attests_only {
+            return Err(ServiceError::Denied(
+                "this server signs writes and authors none, so a write needs the caller's own \
+                 token; nothing was written"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Attach a [`epigraph_db::ScopedPool`]: the only way `self.scoped`
@@ -201,7 +248,8 @@ impl Ctx {
 
     /// Fill the resolved-agent cell as a successful [`Self::agent_id`] would,
     /// without a database. Test builds only (`test-support`): production code
-    /// resolves the agent from its identity key, never from a caller's id.
+    /// resolves the agent from its identity key, or, for a front end that only
+    /// attests, names it at construction ([`Self::for_attesting_signer`]).
     #[cfg(feature = "test-support")]
     pub async fn seed_agent_id_for_tests(&self, id: uuid::Uuid) {
         *self.agent_db_id.lock().await = Some(id);
@@ -224,7 +272,8 @@ impl Ctx {
     ///   is named there, so there is no author to write as (batch HTTP-id,
     ///   backlog 1646c653).
     /// * `None` (stdio, and the operator CLIs that drive the tool functions
-    ///   directly): this server's own agent, exactly as before batch H-b.
+    ///   directly): this server's own agent, exactly as before batch H-b. A
+    ///   context that only attests ([`Self::for_attesting_signer`]) refuses.
     ///
     /// `viewer` is the request's own viewer, and over HTTP it MUST name the same
     /// principal: `request_viewer` resolved it from the same `auth`, so a
@@ -235,7 +284,8 @@ impl Ctx {
     ///
     /// # Errors
     ///
-    /// [`ServiceError::Denied`] for a token with no agent principal,
+    /// [`ServiceError::Denied`] for a token with no agent principal, or for no
+    /// token on a context that only attests,
     /// [`ServiceError::Internal`] when `viewer`'s principal is not the token's, and
     /// whatever [`Self::agent_id`] returns on stdio.
     pub async fn write_identity(
@@ -247,6 +297,7 @@ impl Ctx {
         // transport, before anything else: nothing below would see it.
         crate::write_identity::refuse_elevated(viewer)?;
         let Some(auth) = auth else {
+            self.refuse_own_authorship()?;
             return Ok(crate::write_identity::WriteIdentity::from_resolved(
                 self.agent_id().await?,
             ));
@@ -300,7 +351,8 @@ impl Ctx {
     ///
     /// # Errors
     ///
-    /// [`ServiceError::Denied`] when `auth` does not carry `claims:admin`,
+    /// [`ServiceError::Denied`] on a context that only attests
+    /// ([`Self::for_attesting_signer`]), when `auth` does not carry `claims:admin`,
     /// names no agent principal, or its client record grants no live
     /// `claims:admin` to that principal (`ADM02`); [`ServiceError::InternalLogged`]
     /// when the grant cannot be read; and whatever [`Self::agent_id`] returns.
@@ -309,6 +361,7 @@ impl Ctx {
         auth: &epigraph_auth::AuthContext,
         conn: &mut sqlx::PgConnection,
     ) -> Result<crate::write_identity::WriteIdentity, ServiceError> {
+        self.refuse_own_authorship()?;
         if !auth.has_scope("claims:admin") {
             return Err(ServiceError::Denied(
                 "only a claims:admin caller may act under this server's own agent's stamp; \
@@ -633,7 +686,7 @@ impl Ctx {
 /// * `ServiceError::Internal` if this process was not built from a
 ///   [`epigraph_db::ScopedPool`] — never a fallback to the unstamped pool.
 /// * `ServiceError::Internal` if the author's viewer cannot be resolved.
-/// * `ServiceError::Internal` if that viewer has no writable group.
+/// * `ServiceError::NoWriteAuthority` if that viewer has no writable group.
 pub async fn author_write_authority<'p>(
     scoped: Option<&'p epigraph_db::ScopedPool>,
     pool: &sqlx::PgPool,
@@ -683,7 +736,7 @@ pub async fn author_write_authority<'p>(
              `admin`/`writer` membership in a group the submission's rows would be owned by. \
              Nothing was written."
         );
-        return Err(ServiceError::Internal(format!(
+        return Err(ServiceError::NoWriteAuthority(format!(
             "{tool_name}: the author ({author_agent_id}) has no live writable group membership, \
              so no connection can be stamped with write authority for the rows this submission \
              would own. Nothing was written."
@@ -782,8 +835,10 @@ pub async fn author_write_authority<'p>(
 /// # Errors
 /// * `ServiceError::Internal` if this process was not built from a
 ///   [`epigraph_db::ScopedPool`].
-/// * `ServiceError::Internal` if the author's viewer cannot be resolved, if
-///   that viewer has no writable group, or if `BEGIN` / the GUC stamp fails.
+/// * `ServiceError::NoWriteAuthority` if the author's viewer has no writable
+///   group.
+/// * `ServiceError::Internal` if the author's viewer cannot be resolved, or if
+///   `BEGIN` / the GUC stamp fails.
 pub async fn begin_author_stamped_tx<'p, H: ServiceHost + Sync + ?Sized>(
     host: &'p H,
     author: crate::write_identity::WriteIdentity,

@@ -143,6 +143,10 @@ const CLOSED: &[&str] = &[
     "oauth_authorize_sessions",
     "oauth_clients",
     "provenance_log",
+    // Migration 457: the pair each payload row was written under, which decides
+    // where the row returns; written only by the `provenance_log` AFTER INSERT
+    // definer, and the application role holds no privilege on it.
+    "provenance_log_written_tenancy",
     "refresh_tokens",
     // Migration 141: written only through `epigraph_access_token_revoke`.
     "revoked_access_tokens",

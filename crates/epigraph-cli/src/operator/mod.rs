@@ -233,7 +233,8 @@
 //!   earlier-to-later edge of every reciprocal claim pair (later paper, then
 //!   later claim, then the larger id as a recorded tie), dry run by default,
 //!   through the edge writer's retraction, with a manifest and an audit row;
-//!   `reverse-reciprocal-edges` puts exactly those edges back.
+//!   the pair's factor is re-keyed to the kept edge ([`factor_rekey`]);
+//!   `reverse-reciprocal-edges` puts exactly those edges and keys back.
 //!
 //! And a paper repair (backlog 4ef74e83; see [`split_paper`]):
 //!
@@ -325,7 +326,9 @@ pub mod default_group;
 pub mod delete_frames;
 pub mod elevation;
 pub mod evidence_edges;
+pub mod evidence_strip;
 pub mod factor_audit;
+pub mod factor_rekey;
 pub mod frame_belief_profile;
 pub mod group_role;
 pub mod hallucination_screen;
@@ -334,6 +337,7 @@ pub mod hide;
 pub mod human;
 pub mod legacy;
 pub mod legacy_dedup_residue;
+pub mod licence_text;
 pub mod link;
 pub mod manifest;
 pub mod merge_papers;
@@ -588,4 +592,19 @@ pub async fn operator_of_author(
             .fetch_optional(&mut *conn)
             .await?,
     )
+}
+
+/// Create a file a run writes about its rows (a manifest): new, and readable
+/// by its owner only, whatever the umask. It names rows, and may carry titles,
+/// that other users of the host may not read in the graph.
+///
+/// # Errors
+/// The file exists or cannot be created.
+pub(crate) fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
 }

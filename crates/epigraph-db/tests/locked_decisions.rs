@@ -2001,10 +2001,15 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
     // experiment's at INSERT, and `claims_experiments_inherit_tenancy` and
     // `experiments_experiment_results_inherit_tenancy` re-stamp them when the
     // parent changes its pair.
+    // 39 SINCE MIGRATION 449 (backlog 770e32e0), arm (c)'s set unmoved:
+    // `evidence_embeddings_inherit_tenancy` stamps an evidence row's per-space
+    // vector with the evidence row's pair at INSERT, and
+    // `evidence_evidence_embeddings_inherit_tenancy` re-stamps it when the
+    // evidence row changes its pair.
     assert_eq!(
         rows.len(),
-        37,
-        "expected 37 tenancy triggers — 3 named (claims_require_tenancy, \
+        39,
+        "expected 39 tenancy triggers — 3 named (claims_require_tenancy, \
          edges_tenancy, claims_propagate_tenancy) plus one \
          *_inherit_tenancy per claim-derived tier-A table (16 since migration 354 \
          dropped the harvester tables, and 089's and 173's stamps with them; 17 \
@@ -2017,9 +2022,10 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
          workflows_edges_inherit_tenancy, plus migration 421's \
          provenance_log_inherit_tenancy and its six \
          <table>_provenance_log_inherit_tenancy follow arms, plus migration 426's \
-         two experiment stamps and two follows. Found {}: \
+         two experiment stamps and two follows, plus migration 449's \
+         evidence-vector stamp and its follow. Found {}: \
          {rows:?}. A different count means migration 070 arm (c)'s table set \
-         moved or a 240, 363, 368, 421 or 426 trigger is gone, which is a D1 change and needs a \
+         moved or a 240, 363, 368, 421, 426 or 449 trigger is gone, which is a D1 change and needs a \
          decision, not a silent edit.",
         rows.len()
     );
@@ -2056,13 +2062,16 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
     // 173's and 347's roots).
     // 28 -> 29 (backlog 19eebcc5): migration 420's
     // `claim_embeddings_require_tenancy`, a seventeenth claim-derived table.
+    // 29 unchanged (backlog f5b980b5): migration 452 replaces 210's
+    // `atlas_map_epochs_require_tenancy` with `readable_set_epochs_require_tenancy`.
     assert_eq!(
         pr16.len(),
         29,
         "expected 29: after migration 074, *_require_tenancy on claims, the 17 \
          claim-derived tables and the 5 parentless roots migration 354 leaves, plus \
          claims_block_widening; migration 183 workflows_require_tenancy, migration \
-         210 the three atlas_map_* triggers and migration 246 papers_require_tenancy. \
+         210 the two atlas_map_* triggers, migration 452 \
+         readable_set_epochs_require_tenancy and migration 246 papers_require_tenancy. \
          Found {}: {pr16:?}",
         pr16.len()
     );
@@ -2429,6 +2438,7 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     "pending_admin_acts",
     "agent_prompt_blobs",
     "agent_prompt_snapshots",
+    "agent_prompt_snapshot_parts",
     "agent_succession",
     "group_role_bindings",
     "role_agents",
@@ -2436,10 +2446,12 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // FORCEs the table itself; reached through `tier_a` in the test below.
     "workflows",
     // Atlas team maps (210, backlog 77f4bf09): tier-A since that migration,
-    // which FORCEs all three itself; reached through `tier_a` below.
-    "atlas_map_epochs",
+    // which FORCEs them itself; reached through `tier_a` below.
     "atlas_map_runs",
     "atlas_map_levels",
+    // The readable-set epochs (452, backlog f5b980b5), 210's
+    // `atlas_map_epochs` before it: the same, reached through `tier_a`.
+    "readable_set_epochs",
     // Hierarchical outcome reports (221): FORCEd by the migration that creates
     // them; since 363 (backlog 1b2a760b) they carry their own tenancy columns
     // and are reached through `tier_a` in the test below.
@@ -2460,6 +2472,10 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // and FORCEs both tables itself; reached through `tier_a` below.
     "experiments",
     "experiment_results",
+    // The per-space evidence vectors (449, backlog 770e32e0): tier-A since
+    // that migration, which gives each row its evidence row's tenancy and
+    // FORCEs the table itself; reached through `tier_a` below.
+    "evidence_embeddings",
     // Team-group invitations (263, backlog triage T75): FORCEd by the
     // migration that creates them; no tenancy columns, so reached through
     // GROUP_INVITATION_TABLES below.
@@ -2591,6 +2607,9 @@ const AGENT_IDENTITY_TABLES: &[&str] = &[
     // Migration 371 (backlog 44146638): the admin-approved links from an
     // ingest author record to its human, FORCEd at creation, the same kind.
     "agent_identity_links",
+    // Migration 459 (backlog e869518f): a snapshot's named parts, FORCEd at
+    // creation, the same kind.
+    "agent_prompt_snapshot_parts",
 ];
 
 /// The role-to-group bindings, which migration 165 creates and FORCEs. An
@@ -2704,14 +2723,18 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
     // 32 -> 34 (backlog 75d6dd3c): migration 426 gives `experiments` (its
     // hypothesis's pair) and `experiment_results` (its experiment's) both
     // columns and FORCEs them.
+    // 34 unchanged (backlog f5b980b5): migration 452 replaces 210's
+    // `atlas_map_epochs` with `readable_set_epochs`.
+    // 34 -> 35 (backlog 770e32e0): migration 449 creates
+    // `evidence_embeddings` with both columns and FORCEs it.
     assert_eq!(
         tier_a.len(),
-        34,
+        35,
         "migration 062's tier_a is 25 relations less the two harvester tables 354 drops, \
-         183 adds workflows, 210 the three atlas_map_* tables, 240 \
+         183 adds workflows, 210 the two atlas_map_* tables, 452 readable_set_epochs, 240 \
          behavioral_executions, 246 papers, 363 workflow_outcome_reports, 420 \
-         claim_embeddings, 421 provenance_log and 426 experiments and \
-         experiment_results; got {}: \
+         claim_embeddings, 421 provenance_log, 426 experiments and \
+         experiment_results and 449 evidence_embeddings; got {}: \
          {tier_a:?}",
         tier_a.len()
     );

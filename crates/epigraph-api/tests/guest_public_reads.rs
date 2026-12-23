@@ -469,10 +469,12 @@ async fn layout_world(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
     claim_in(pool, owner, None, t1, "public t1 member", 0).await;
     claim_in(pool, owner, Some(group), t1, "private t1 member", 0).await;
     claim_in(pool, owner, Some(group), t6, "private t6 member", 0).await;
-    let epoch: i64 = sqlx::query_scalar("SELECT n FROM atlas_layout_epoch")
-        .fetch_one(pool)
-        .await
-        .unwrap();
+    let epoch: i64 = sqlx::query_scalar(
+        "SELECT narrowed_n FROM readable_set_epochs WHERE visibility = 'public'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
     let ra = Uuid::new_v4();
     let theme = |t: Uuid, k: i32| LayoutThemeOut {
         theme_id: t,

@@ -2440,6 +2440,10 @@ async fn an_operator_replacement_is_never_undone_by_a_later_ingester(pool: PgPoo
         0,
         "CALIBRATION: replaced"
     );
+    assert!(
+        replacement_records(&pool, human, d).await.is_empty(),
+        "the new authored edge itself records the replacement: no separate record"
+    );
     let key_asserts = asserts_on_doc(&pool, key, d).await;
 
     let json = text(
@@ -2828,4 +2832,592 @@ async fn paper_authorship_stays_the_lower_case_authored_edge_on_a_re_ingest(pool
             .all(|(r, _)| !r.eq_ignore_ascii_case(epigraph_db::CORROBORATED_RELATIONSHIP)),
         "{again:?}"
     );
+}
+
+/// `do_ingest_document` through `server` as `viewer`, publicly.
+async fn core_ingest(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    extraction: DocumentExtraction,
+) -> Value {
+    text(
+        &tools::ingestion::do_ingest_document(
+            server,
+            viewer,
+            &extraction,
+            None,
+            epigraph_core::VisibilityChoice::Public,
+        )
+        .await
+        .expect("the core ingests"),
+    )
+}
+
+/// `(edge id, properties)` of the separate replacement records from `agent`
+/// onto the paper keyed `doi`.
+async fn replacement_records(pool: &PgPool, agent: Uuid, doi: &str) -> Vec<(Uuid, Value)> {
+    sqlx::query_as(
+        "SELECT e.id, e.properties FROM edges e JOIN papers p ON p.id = e.target_id \
+          WHERE e.source_id = $1 AND e.source_type = 'agent' AND e.target_type = 'paper' \
+            AND e.relationship = $3 AND p.doi = $2 ORDER BY e.created_at",
+    )
+    .bind(agent)
+    .bind(doi)
+    .bind(epigraph_db::AUTHOR_REPLACEMENT_RELATIONSHIP)
+    .fetch_all(pool)
+    .await
+    .expect("replacement records")
+}
+
+/// Whether `edge` carries a signature that verifies over the row as stored.
+async fn verifies(
+    pool: &PgPool,
+    viewer: &epigraph_db::visibility::Viewer,
+    edge: Uuid,
+) -> (bool, Option<bool>) {
+    let mut conn = pool.acquire().await.expect("conn");
+    let check = epigraph_db::repos::EdgeSignatureRepository::verify_conn(&mut conn, viewer, edge)
+        .await
+        .expect("verify")
+        .expect("the edge is readable");
+    (check.signed && check.signature_valid, check.content_matches)
+}
+
+/// Backlog 4b7c8b12. The operator replaces a name-derived author by an agent
+/// that ALREADY has an `authored` edge here, so the walk writes no new
+/// `authored` edge and the existing one is signed and cannot be edited. The
+/// replacement is recorded on a separate signed edge: the existing edge
+/// stays byte for byte, a later name-only ingest does not credit the removed
+/// author again, `get_claim` shows the replacing author in its place, a
+/// re-run records nothing more, and the record stops counting once the
+/// replacing author's own authorship is retracted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replacement_by_an_agent_already_an_author_here_is_recorded_on_its_own_signed_edge(
+    pool: PgPool,
+) {
+    let cli = privileged_server(&pool);
+    let other = app_role_server(&pool).await;
+    let (_maintenance, viewer) = fixture::bypass(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let name = "Wilhelmina Torvaldsen";
+    let human = human_named(&pool, name).await;
+    let d = "10.9999/author-replace-already-attached";
+    let atom = "An atom the later ingester created.";
+    let by_id = json!([{"name": name, "agent_id": human.to_string()}]);
+
+    // The operator attaches the person; another ingester's name-only ingest
+    // attaches the name-derived node beside them and creates a claim.
+    core_ingest(
+        &cli,
+        &viewer,
+        doc_with_atoms(d, by_id.clone(), &["The operator's atom."]),
+    )
+    .await;
+    core_ingest(
+        &other,
+        &public,
+        doc_with_atoms(d, json!([{"name": name}]), &[atom]),
+    )
+    .await;
+    let key = name_key_node(&pool, name).await.expect("name-key node");
+    assert_eq!(authored_in_force(&pool, key, d).await, 1, "CALIBRATION");
+    let claim = claim_of(&pool, d, atom).await;
+    assert_eq!(
+        listed_ids(&authored_by_block(&other, &pool, claim).await, "authors"),
+        vec![key.to_string()],
+        "CALIBRATION: the claim's recorded author is the name-derived node"
+    );
+    let authored_row = || async {
+        sqlx::query_as::<_, (Uuid, Value, Option<Vec<u8>>)>(
+            "SELECT e.id, e.properties, e.signature FROM edges e JOIN papers p \
+                 ON p.id = e.target_id \
+              WHERE e.source_id = $1 AND e.relationship = 'authored' AND p.doi = $2",
+        )
+        .bind(human)
+        .bind(d)
+        .fetch_all(&pool)
+        .await
+        .expect("the person's authored edges")
+    };
+    let before = authored_row().await;
+    assert_eq!(before.len(), 1, "CALIBRATION: {before:?}");
+    assert!(replacement_records(&pool, human, d).await.is_empty());
+
+    // The replacement, over the claim the other ingester recorded.
+    let json = core_ingest(&cli, &viewer, doc_with_atoms(d, by_id.clone(), &[atom])).await;
+    assert_eq!(
+        json["authors"][0]["replaced"]["agent_id"],
+        key.to_string(),
+        "CALIBRATION: {json}"
+    );
+    assert_eq!(authored_in_force(&pool, key, d).await, 0, "CALIBRATION");
+    assert_eq!(
+        authored_row().await,
+        before,
+        "the person's signed authored edge is neither edited nor duplicated"
+    );
+    let records = replacement_records(&pool, human, d).await;
+    assert_eq!(records.len(), 1, "one record: {records:?}");
+    let (record, props) = &records[0];
+    assert_eq!(props["replaces_author"], key.to_string(), "{props}");
+    let cli_agent = cli.server_agent_id().await.expect("cli agent");
+    assert_eq!(
+        props["ingest_written"]["by"],
+        cli_agent.to_string(),
+        "{props}"
+    );
+    assert_eq!(
+        verifies(&pool, &viewer, *record).await,
+        (true, Some(true)),
+        "the record is signed over the row as stored"
+    );
+    assert_eq!(
+        verifies(&pool, &viewer, before[0].0).await,
+        (true, Some(true)),
+        "the authored edge still verifies"
+    );
+
+    // get_claim: the person stands in the removed node's place, pending; the
+    // replaced agent is not named to an ordinary reader.
+    let block = authored_by_block(&other, &pool, claim).await;
+    assert_eq!(
+        listed_ids(&block, "pending_authors"),
+        vec![human.to_string()],
+        "{block}"
+    );
+    assert!(listed_ids(&block, "authors").is_empty(), "{block}");
+    assert!(!block.to_string().contains(&key.to_string()), "{block}");
+    // The record is no authorship: the paper is on the card once.
+    assert_eq!(
+        card_counts(&other, &pool, human).await["pending_authored_papers"],
+        1
+    );
+
+    // A later ingester's name-only re-ingest does not credit the node again.
+    let asserted = asserts_on_doc(&pool, key, d).await;
+    let json = core_ingest(
+        &other,
+        &public,
+        doc_with_atoms(d, json!([{"name": name}]), &[atom, "A later atom."]),
+    )
+    .await;
+    let report = &json["authors"][0];
+    assert_eq!(report["agent_id"], key.to_string(), "{json}");
+    assert_eq!(report["action"], "retracted_name_key", "{json}");
+    assert_eq!(report["asserts_claims"], false, "{json}");
+    assert_eq!(asserts_on_doc(&pool, key, d).await, asserted, "{json}");
+    assert_eq!(authored_in_force(&pool, key, d).await, 0, "{json}");
+
+    // A re-run replaces nothing, so it records nothing.
+    core_ingest(&cli, &viewer, doc_with_atoms(d, by_id, &[atom])).await;
+    assert_eq!(replacement_records(&pool, human, d).await.len(), 1);
+
+    // The record counts only while the person's authorship stands.
+    sqlx::query("UPDATE edges SET valid_to = now() WHERE id = $1")
+        .bind(before[0].0)
+        .execute(&pool)
+        .await
+        .expect("retract the person's authorship");
+    let json = core_ingest(
+        &other,
+        &public,
+        doc_with_atoms(d, json!([{"name": name}]), &[atom]),
+    )
+    .await;
+    assert_eq!(json["authors"][0]["action"], "reused_name_key", "{json}");
+    let block = authored_by_block(&other, &pool, claim).await;
+    assert!(
+        !block.to_string().contains(&human.to_string()),
+        "a retracted authorship replaces nobody: {block}"
+    );
+}
+
+/// Both replacement readers on the paper keyed `doi`, for the pair (`human`
+/// replaces `key`): whether the name path withholds `key`'s credit, and
+/// whether a claim `creator`'s ingest recorded lists `human` in its place.
+async fn replacement_counts(
+    pool: &PgPool,
+    viewer: &epigraph_db::visibility::Viewer,
+    doi: &str,
+    (human, key): (Uuid, Uuid),
+    creator: Uuid,
+    replacer: Uuid,
+) -> (bool, bool) {
+    let paper: Uuid = sqlx::query_scalar("SELECT id FROM papers WHERE doi = $1")
+        .bind(doi)
+        .fetch_one(pool)
+        .await
+        .expect("paper");
+    let mut conn = pool.acquire().await.expect("conn");
+    let withheld =
+        epigraph_db::PaperRepository::retracted_author_ids_conn(&mut conn, viewer, paper)
+            .await
+            .expect("withheld authors")
+            .contains(&key);
+    let listed = epigraph_db::PaperRepository::recorded_author_replacements_conn(
+        &mut conn,
+        viewer,
+        paper,
+        creator,
+        &[key],
+        &[creator, replacer],
+    )
+    .await
+    .expect("recorded replacements")
+    .iter()
+    .any(|r| r.replacing == human && r.replaced == key);
+    (withheld, listed)
+}
+
+/// The two readers of a replacement count its separate record under ONE
+/// condition: the same ingest's own `authored` row of the replacing author
+/// is in force. When that row is retracted while ANOTHER ingest's row of the
+/// author stays in force, the record counts for neither reader; if only one
+/// of them still counted it, a later ingest would withhold the replaced
+/// author's credit while `get_claim` lists nobody in its place.
+#[sqlx::test(migrations = "../../migrations")]
+async fn both_replacement_readers_count_a_record_under_the_same_condition(pool: PgPool) {
+    let cli = privileged_server(&pool);
+    let other = app_role_server(&pool).await;
+    let third = app_role_server(&pool).await;
+    let (_maintenance, viewer) = fixture::bypass(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let name = "Leopoldine Ashgrove";
+    let human = human_named(&pool, name).await;
+    let d = "10.9999/author-replace-readers-agree";
+    let atom = "An atom of the document with a replaced author.";
+    let by_id = json!([{"name": name, "agent_id": human.to_string()}]);
+    core_ingest(
+        &cli,
+        &viewer,
+        doc_with_atoms(d, by_id.clone(), &["The operator's atom."]),
+    )
+    .await;
+    core_ingest(
+        &other,
+        &public,
+        doc_with_atoms(d, json!([{"name": name}]), &[atom]),
+    )
+    .await;
+    let key = name_key_node(&pool, name).await.expect("name-key node");
+    core_ingest(&cli, &viewer, doc_with_atoms(d, by_id.clone(), &[atom])).await;
+    assert_eq!(
+        replacement_records(&pool, human, d).await.len(),
+        1,
+        "CALIBRATION: the replacement is on a separate record"
+    );
+    // Another ingest names the person too, on an authored row of its own.
+    core_ingest(&third, &public, doc_with_atoms(d, by_id, &[atom])).await;
+    assert_eq!(authored_in_force(&pool, human, d).await, 2, "CALIBRATION");
+
+    let creator = other.server_agent_id().await.expect("other agent");
+    let replacer = cli.server_agent_id().await.expect("cli agent");
+    let pair = (human, key);
+    assert_eq!(
+        replacement_counts(&pool, &viewer, d, pair, creator, replacer).await,
+        (true, true),
+        "while the replacing ingest's own row stands, both count the record"
+    );
+    let closed = sqlx::query(
+        "UPDATE edges e SET valid_to = now() FROM papers p \
+          WHERE p.id = e.target_id AND p.doi = $2 AND e.source_id = $1 \
+            AND e.relationship = 'authored' \
+            AND e.properties -> 'ingest_written' ->> 'by' = $3",
+    )
+    .bind(human)
+    .bind(d)
+    .bind(replacer.to_string())
+    .execute(&pool)
+    .await
+    .expect("retract the replacing ingest's row")
+    .rows_affected();
+    assert_eq!(closed, 1, "CALIBRATION");
+    assert_eq!(authored_in_force(&pool, human, d).await, 1, "CALIBRATION");
+    assert_eq!(
+        replacement_counts(&pool, &viewer, d, pair, creator, replacer).await,
+        (false, false),
+        "neither reader counts the record once the replacing ingest's own row is retracted"
+    );
+}
+
+/// The replacing agent's only authorship here is a legacy row no ingest
+/// marked. No reader lists an unmarked author, so the replacement is written
+/// as the operator's own marked `authored` row beside it: `get_claim` lists
+/// the person in the removed author's place, and a later name-only ingest
+/// does not credit the removed author again. The legacy row is untouched and
+/// a re-run writes nothing more.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replacement_by_an_agent_with_only_an_unmarked_authorship_lists_that_agent(pool: PgPool) {
+    let cli = privileged_server(&pool);
+    let other = app_role_server(&pool).await;
+    let (_maintenance, viewer) = fixture::bypass(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let name = "Evangeline Marchbanks";
+    let human = human_named(&pool, name).await;
+    let d = "10.9999/author-replace-legacy-row";
+    let atom = "An atom of the document with a legacy authorship.";
+    core_ingest(
+        &other,
+        &public,
+        doc_with_atoms(d, json!([{"name": name}]), &[atom]),
+    )
+    .await;
+    let key = name_key_node(&pool, name).await.expect("name-key node");
+    let claim = claim_of(&pool, d, atom).await;
+    let legacy: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         SELECT $1, 'agent', p.id, 'paper', 'authored' FROM papers p WHERE p.doi = $2 \
+         RETURNING id",
+    )
+    .bind(human)
+    .bind(d)
+    .fetch_one(&pool)
+    .await
+    .expect("a legacy unmarked authorship");
+
+    let replace = || {
+        doc_with_atoms(
+            d,
+            json!([{"name": name, "agent_id": human.to_string()}]),
+            &[atom],
+        )
+    };
+    let json = core_ingest(&cli, &viewer, replace()).await;
+    assert_eq!(
+        json["authors"][0]["replaced"]["agent_id"],
+        key.to_string(),
+        "CALIBRATION: {json}"
+    );
+    let rows = || async {
+        sqlx::query_as::<_, (Uuid, Value, bool)>(
+            "SELECT e.id, e.properties, (e.valid_to IS NULL OR e.valid_to > now()) \
+               FROM edges e JOIN papers p ON p.id = e.target_id \
+              WHERE e.source_id = $1 AND e.relationship = 'authored' AND p.doi = $2 \
+              ORDER BY e.created_at",
+        )
+        .bind(human)
+        .bind(d)
+        .fetch_all(&pool)
+        .await
+        .expect("the person's authored rows")
+    };
+    let after = rows().await;
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[0], (legacy, json!({}), true), "the legacy row stands");
+    let cli_agent = cli.server_agent_id().await.expect("cli agent");
+    assert_eq!(after[1].1["replaces_author"], key.to_string(), "{after:?}");
+    assert_eq!(
+        after[1].1["ingest_written"]["by"],
+        cli_agent.to_string(),
+        "{after:?}"
+    );
+    assert_eq!(after[1].1["pending_countersign"], true, "{after:?}");
+    assert_eq!(
+        verifies(&pool, &viewer, after[1].0).await,
+        (true, Some(true)),
+        "signed over the row as stored"
+    );
+    assert!(replacement_records(&pool, human, d).await.is_empty());
+
+    let block = authored_by_block(&other, &pool, claim).await;
+    assert_eq!(
+        listed_ids(&block, "pending_authors"),
+        vec![human.to_string()],
+        "get_claim lists the replacing person: {block}"
+    );
+    let json = core_ingest(
+        &other,
+        &public,
+        doc_with_atoms(d, json!([{"name": name}]), &[atom]),
+    )
+    .await;
+    assert_eq!(
+        json["authors"][0]["action"], "retracted_name_key",
+        "the removed author is not credited again: {json}"
+    );
+    core_ingest(&cli, &viewer, replace()).await;
+    assert_eq!(rows().await, after, "a re-run writes nothing more");
+    assert!(replacement_records(&pool, human, d).await.is_empty());
+}
+
+/// How the replacing person's earlier marked authorship ended.
+#[derive(Clone, Copy, PartialEq)]
+enum Ended {
+    Declined,
+    Retracted,
+}
+
+/// An operator replacement by a person who has an in-force legacy row no
+/// ingest marked and an EARLIER marked row, by the operator's own ingest
+/// (`own`) or another's, that `ended`. When `blocks`, the replacement writes
+/// no new authorship: the person's rows stay as they were, no reader lists
+/// the person, and the separate record it writes counts for neither reader,
+/// so a later name-only ingest takes the name path as usual. Otherwise the
+/// operator's own pending row is written and the replacement counts.
+async fn replacement_beside_an_ended_authorship(
+    pool: &PgPool,
+    slug: &str,
+    own: bool,
+    ended: Ended,
+    blocks: bool,
+) {
+    let cli = privileged_server(pool);
+    let namer = app_role_server(pool).await;
+    let other = app_role_server(pool).await;
+    let (_maintenance, viewer) = fixture::bypass(pool).await;
+    let public = fixture::public_viewer(pool).await;
+    let name = "Rosamund Calloway";
+    let human = human_named(pool, name).await;
+    let d = format!("10.9999/author-replace-{slug}");
+    let atom = "An atom of the document with an ended authorship.";
+    let by_id = json!([{"name": name, "agent_id": human.to_string()}]);
+    let naming = doc_with_atoms(&d, by_id.clone(), &["The naming ingest's atom."]);
+    if own {
+        core_ingest(&cli, &viewer, naming).await;
+    } else {
+        core_ingest(&namer, &public, naming).await;
+    }
+    let paper: Uuid = sqlx::query_scalar("SELECT id FROM papers WHERE doi = $1")
+        .bind(&d)
+        .fetch_one(pool)
+        .await
+        .expect("paper");
+    if ended == Ended::Declined {
+        let as_human = epigraph_db::visibility::Viewer::resolve(pool, human)
+            .await
+            .expect("resolve the person");
+        tools::agent_lookup::countersign_authorship(
+            &other,
+            &as_human,
+            epigraph_mcp::types::CountersignAuthorshipParams {
+                paper_id: paper.to_string(),
+                decision: "decline".to_string(),
+                agent_id: None,
+                ingested_by: None,
+            },
+        )
+        .await
+        .expect("the person declines");
+    } else {
+        sqlx::query(
+            "UPDATE edges SET valid_to = now() \
+              WHERE source_id = $1 AND target_id = $2 AND relationship = 'authored'",
+        )
+        .bind(human)
+        .bind(paper)
+        .execute(pool)
+        .await
+        .expect("retract");
+    }
+    assert_eq!(
+        authored_in_force(pool, human, &d).await,
+        0,
+        "CALIBRATION: the marked authorship ended"
+    );
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'agent', $2, 'paper', 'authored')",
+    )
+    .bind(human)
+    .bind(paper)
+    .execute(pool)
+    .await
+    .expect("a legacy unmarked authorship");
+    core_ingest(
+        &other,
+        &public,
+        doc_with_atoms(&d, json!([{"name": name}]), &[atom]),
+    )
+    .await;
+    let key = name_key_node(pool, name).await.expect("name-key node");
+    let claim = claim_of(pool, &d, atom).await;
+    let rows = || async {
+        sqlx::query_as::<_, (Uuid, Value, Vec<String>, bool)>(
+            "SELECT id, properties, labels, (valid_to IS NULL OR valid_to > now()) FROM edges \
+              WHERE source_id = $1 AND target_id = $2 AND relationship = 'authored' \
+              ORDER BY created_at, id",
+        )
+        .bind(human)
+        .bind(paper)
+        .fetch_all(pool)
+        .await
+        .expect("the person's authored rows")
+    };
+    let before = rows().await;
+    assert_eq!(before.len(), 2, "CALIBRATION: {before:?}");
+
+    let json = core_ingest(&cli, &viewer, doc_with_atoms(&d, by_id, &[atom])).await;
+    assert_eq!(
+        json["authors"][0]["replaced"]["agent_id"],
+        key.to_string(),
+        "CALIBRATION: {json}"
+    );
+    assert_eq!(authored_in_force(pool, key, &d).await, 0, "{json}");
+    let after = rows().await;
+    let records = replacement_records(pool, human, &d).await;
+    let block = authored_by_block(&other, pool, claim).await;
+    let creator = other.server_agent_id().await.expect("other agent");
+    let replacer = cli.server_agent_id().await.expect("cli agent");
+    let counts = replacement_counts(pool, &viewer, &d, (human, key), creator, replacer).await;
+    if blocks {
+        assert_eq!(after, before, "no authorship is written again");
+        assert_eq!(records.len(), 1, "the separate record is: {records:?}");
+        assert!(
+            !block.to_string().contains(&human.to_string()),
+            "no reader lists the person: {block}"
+        );
+        assert_eq!(counts, (false, false), "the record counts for no reader");
+    } else {
+        assert_eq!(after.len(), 3, "{after:?}");
+        assert_eq!(after[..2], before[..], "the earlier rows stand");
+        assert_eq!(after[2].1["replaces_author"], key.to_string(), "{after:?}");
+        assert_eq!(after[2].1["pending_countersign"], true, "{after:?}");
+        assert!(records.is_empty(), "{records:?}");
+        assert_eq!(
+            listed_ids(&block, "pending_authors"),
+            vec![human.to_string()],
+            "{block}"
+        );
+        assert!(listed_ids(&block, "authors").is_empty(), "{block}");
+        assert_eq!(counts, (true, true));
+    }
+    let json = core_ingest(
+        &other,
+        &public,
+        doc_with_atoms(&d, json!([{"name": name}]), &[atom]),
+    )
+    .await;
+    let action = if blocks {
+        "reused_name_key"
+    } else {
+        "retracted_name_key"
+    };
+    assert_eq!(json["authors"][0]["agent_id"], key.to_string(), "{json}");
+    assert_eq!(json["authors"][0]["action"], action, "{json}");
+    assert_eq!(json["authors"][0]["asserts_claims"], blocks, "{json}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replacement_never_rewrites_an_authorship_the_person_declined(pool: PgPool) {
+    replacement_beside_an_ended_authorship(&pool, "own-declined", true, Ended::Declined, true)
+        .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replacement_never_rewrites_the_same_ingesters_retracted_authorship(pool: PgPool) {
+    replacement_beside_an_ended_authorship(&pool, "own-retracted", true, Ended::Retracted, true)
+        .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replacement_never_rewrites_another_ingesters_retracted_authorship(pool: PgPool) {
+    replacement_beside_an_ended_authorship(&pool, "other-retracted", false, Ended::Retracted, true)
+        .await;
+}
+
+/// A declined naming by ANOTHER ingester stops no one, as for any ingest.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_ingesters_declined_naming_does_not_stop_a_replacement(pool: PgPool) {
+    replacement_beside_an_ended_authorship(&pool, "other-declined", false, Ended::Declined, false)
+        .await;
 }

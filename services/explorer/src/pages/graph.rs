@@ -402,10 +402,9 @@ pub struct ClaimRow {
     pub betp: String,
 }
 
-/// `total_size` is deliberately absent. Upstream reads it from the cluster
-/// metadata tables, which carry no tenancy columns and are NOT
-/// viewer-filtered, while `nodes` is read as the caller's `Viewer`.
-/// Publishing the pair — as a "N of M" heading or as a derived "there is
+/// `total_size` is deliberately absent. An API from before backlog 82d84fc9
+/// reads it from the cluster metadata tables, which are NOT viewer-filtered,
+/// while `nodes` is read as the caller's `Viewer`. Publishing that pair — as a "N of M" heading or as a derived "there is
 /// more" notice — hands the viewer `M - N`: a count of the members of this
 /// community they may not see. `truncated` is taken from upstream alone.
 #[derive(askama::Template)]
@@ -482,9 +481,9 @@ async fn community(
     page.edges = edge_rows(&graph);
     page.more_edges = graph.edges.len().saturating_sub(page.edges.len());
     page.filtered_edge_count = expand.filtered_edge_count;
-    // Upstream's flag alone. `expand.total_size > nodes.len()` is now true
-    // whenever a member is invisible to this viewer, which would turn an
-    // honest "there is more" notice into a count of what they cannot see.
+    // Upstream's flag alone: from an API before backlog 82d84fc9,
+    // `expand.total_size > nodes.len()` is true whenever a member is invisible
+    // to this viewer.
     page.truncated = expand.truncated;
     Ok(with_status(StatusCode::OK, render(&page)?))
 }

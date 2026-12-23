@@ -106,7 +106,7 @@ use std::path::{Path, PathBuf};
 /// Three categories, all reviewed:
 ///
 /// * **Corpus-wide maintenance enumerators** — `find_claims_needing_embeddings`,
-///   `list_claim_ids`, the three `claim_theme` centroid functions. A `Scoped`
+///   its per-space form `find_claims_missing`, `list_claim_ids`, the three `claim_theme` centroid functions. A `Scoped`
 ///   viewer here is not safer, it is WRONG: the enumerator would silently skip
 ///   every other tenant's rows, leaving them unembedded or their beliefs stale
 ///   forever, and report success. A theme centroid computed per-viewer would
@@ -121,6 +121,8 @@ use std::path::{Path, PathBuf};
 /// exemption appearing on a READ path is almost always a leak being annotated.
 const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     ("claim.rs", "find_claims_needing_embeddings"),
+    // Its per-space form (backlog a05fa2ba): same population, same reason.
+    ("claim_embedding.rs", "find_claims_missing"),
     ("claim_theme.rs", "assign_unthemed_batch"),
     ("claim_theme.rs", "recompute_all_centroids"),
     ("claim_theme.rs", "recompute_centroid_for_theme"),
@@ -129,6 +131,9 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // there is nothing to filter on. Corpus cardinality, same category as
     // `triple.rs::index_counts`; one scalar leaves the function.
     ("corpus_stats.rs", "agent_count"),
+    // Backlog e54da21d: the embedding audits per space, corpus-wide on a
+    // maintenance connection. Counts per space leave the function.
+    ("embedding_space.rs", "audit"),
     ("evidence.rs", "delete"),
     // Backlog 16f30831 (K9 import), WRITE paths on the caller's stamped
     // transaction. `import_claim_conn`'s reads (the identity's current holder
@@ -774,6 +779,37 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "claim_theme.rs",
+        "seal_emptied_themes",
+        "Classifies `claim_themes` rows (no tenancy columns) by whether ANY member has an \
+         embedding, and returns theme ids only. A Viewer filter would fail unsafe: a theme whose \
+         embedded members the caller cannot see would be listed for retirement. The body refuses \
+         a session that is not privileged instead, so it always reads the whole corpus.",
+    ),
+    (
+        "claim_theme.rs",
+        "existing_split_parts",
+        "READ of `claim_themes` ids only (no tenancy columns): which of the ids a theme-cap \
+         split's manifest names exist. It returns a subset of the ids it was given, no label, \
+         no count and nothing of any claim.",
+    ),
+    (
+        "job.rs",
+        "insert_unless_pending_of_type",
+        "INSERT into `jobs` unless one of its type is pending. `jobs` has no visibility or \
+         owner_group_id column; migration 119's `jobs_app` policy refuses an application \
+         session's INSERT. It took a pool until the Atlas nightly needed it on its one \
+         connection (backlog 30633061).",
+    ),
+    (
+        "hypothesis.rs",
+        "bind_frame_conn",
+        "WRITE: one `claim_frames` INSERT, ON CONFLICT DO NOTHING, for a hypothesis that \
+         `epigraph_engine::hypothesis_loop` just created or passed `promotion_standing_of` for, on \
+         the caller's transaction: the row takes its claim's tenancy and the table's WITH CHECK \
+         admits only a writer of that group. It returns nothing.",
+    ),
+    (
         "candidate_state.rs",
         "arm_candidate_writes",
         "No table read or write: one `set_config` of the transaction-local \
@@ -1325,6 +1361,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          transaction-local pgvector knob (`ivfflat.iterative_scan`) for the viewer-spliced kNN \
          read its caller runs next (backlog b00aa40e); it reads and writes no table, so there is \
          nothing to filter.",
+    ),
+    (
+        "vector_scan.rs",
+        "begin_bounded_scan",
+        "NO ROW READ. A crate-private helper that opens a savepoint and sets a capped \
+         `statement_timeout` for the viewer-spliced distance scan its caller runs next (backlog \
+         e54da21d). Its one read is `pg_settings`, for the caller's own timeout; it reads and \
+         writes no table, so there is nothing to filter.",
     ),
     (
         "vector_scan.rs",
@@ -1909,6 +1953,31 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          same answer.",
     ),
     (
+        "write_record.rs",
+        "append",
+        "WRITE, append-only (backlog 49efaec1): the module-private step of the three below that \
+         appends the `provenance_log` row. Returns nothing.",
+    ),
+    (
+        "write_record.rs",
+        "edge_created",
+        "WRITE, append-only (backlog 49efaec1): the `edge.added` event and the `provenance_log` row of \
+         an edge the caller has just inserted in the same transaction, through \
+         `publish_or_log_conn` and `append_conn`, each under a SAVEPOINT. Returns nothing.",
+    ),
+    (
+        "write_record.rs",
+        "edge_patched",
+        "WRITE, append-only (backlog 49efaec1): as `edge_created`, for an edge the caller has just \
+         patched. Returns nothing.",
+    ),
+    (
+        "write_record.rs",
+        "edge_deleted",
+        "WRITE, append-only (backlog 49efaec1): as `edge_created`, for an edge the caller has just \
+         retracted. Returns nothing.",
+    ),
+    (
         "provenance.rs",
         "append_conn",
         "WRITE, append-only, into `provenance_log`. It records who authorised a write that the \
@@ -2028,7 +2097,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          epigraph_app and its owner revoked): the CONNECTION's role is the authorisation, \
          precisely because a session principal is forgeable, so there is nothing for a Viewer \
          to filter. Writes agents, agent_succession, agent_prompt_snapshots, \
-         agent_prompt_blobs, agent_keys and an inherited link; returns only the outcome for the \
+         agent_prompt_snapshot_parts, agent_prompt_blobs, agent_keys and an inherited link; returns only the outcome for the \
          named identity.",
     ),
     (
@@ -2046,7 +2115,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "agent_identity.rs",
         "prompt_history",
         "READ through migration 161's `epigraph_agent_prompt_history` SECURITY DEFINER function, \
-         the only reader of agent_prompt_snapshots / agent_prompt_blobs / agent_succession \
+         the only reader of agent_prompt_snapshots / agent_prompt_snapshot_parts / \
+         agent_prompt_blobs / agent_succession \
          (FORCE RLS, no application policy). It gates on the SESSION principal itself (the \
          agent's operator or an admin, else AID06) and withholds content of lineage members \
          the principal does not operate, so the caller's stamped connection is what is spent; \
@@ -2350,7 +2420,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "preview_share_with_team_conn",
         "CLASSIFY through 206's definer `epigraph_share_claims_with_team`, as \
          `preview_publicize_conn`: never acting, always rolled back, the definer's own \
-         classification of the ids the caller passed.",
+         classification of the ids the caller passed and, on request (456), of their saved \
+         revisions private to the caller's own home group.",
     ),
     (
         "claim_visibility.rs",
@@ -2961,7 +3032,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `UPDATE claims … WHERE id = $1 AND is_current RETURNING` that retires the old claim \
          (nulling both vectors) and returns what the replacement inherits, then the replacement \
          INSERT, the `supersedes` edge and the actor's `AUTHORED` edge; authorised by \
-         claims_tenancy's / edges_tenancy's USING and WITH CHECK. Its one read runs only when \
+         claims_tenancy's / edges_tenancy's USING and WITH CHECK. A row lock of the old claim \
+         runs first and returns nothing to the caller. Its one read runs only when \
          that UPDATE matched no row: `SELECT is_current` of the old claim under the caller's \
          row security, to classify the refusal. No row is NotFound, so a claim the caller \
          cannot read refuses exactly as a missing one; a readable retired claim is the State \
@@ -3560,6 +3632,22 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          nothing a viewer could filter; the walk spends its viewer on the stamp.",
     ),
     (
+        "ingest_written.rs",
+        "record_author_replacement_signed_conn",
+        "WRITE. One signed, marked `agent -author_replacement-> paper` (or, beside a legacy \
+         unmarked row, `agent -authored-> paper`) INSERT through \
+         EdgeRepository::create_signed_conn on the document walk's own transaction, authorised \
+         by edges_tenancy's WITH CHECK. Its one read is the dedup probe that picks the shape; \
+         its answer is not returned.",
+    ),
+    (
+        "ingest_written.rs",
+        "declare_ingest_authorship",
+        "SESSION SETTING. Sets or clears migration 399's transaction-local declaration \
+         `INGEST_AUTHORSHIP_SETTING` around record_author_replacement_signed_conn's INSERT; \
+         touches no table, so there is nothing a viewer could filter.",
+    ),
+    (
         "claim_ingest.rs",
         "declare_ingest_record",
         "SESSION SETTING. Sets or clears migration 399's transaction-local declaration \
@@ -4104,6 +4192,27 @@ fn every_conn_taking_repo_fn_takes_a_viewer_or_is_exempt() {
 /// [`CONN_WITHOUT_VIEWER`] are, so each entry is a visible diff naming the
 /// function.
 const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
+    (
+        "hypothesis.rs",
+        "has_explicit_scope",
+        "READ of one boolean: whether an analysis of this hypothesis's own experiments states \
+         `scope_limitations`. `analyses` has no tenancy columns and no row security \
+         (`F-SHARD6-A1`), so there is no predicate to splice on it; `edges` is under forced row \
+         security, so the stamped connection its one caller passes \
+         (`epigraph_engine::hypothesis_loop::hypothesis_status`, after reading the hypothesis \
+         through the viewer) decides which edges it sees. Moved from the route and the \
+         `hypothesis` command (backlog 2e64b8a2).",
+    ),
+    (
+        "analysis.rs",
+        "insert",
+        "INSERT of one `analyses` row. `analyses` has no tenancy columns and no row security \
+         (`F-SHARD6-A1`), so there is no predicate for a viewer to add; the caller gates on the \
+         hypothesis first. Widened from `&PgPool` so \
+         `epigraph_engine::hypothesis_loop::analyze` files the analysis on the transaction that \
+         writes its evidence, edges and BBA (backlog 2e64b8a2). SCOPE: executor only; the SQL is \
+         unchanged.",
+    ),
     // Backlog 30c84267: the activity and conflict routes moved off the raw pool.
     (
         "activity.rs",
@@ -4139,6 +4248,42 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "INSERT INTO `learning_events` (no tenancy columns, no row security). The route writes \
          it on the stamped transaction that filed the challenge it names, and `list` filters by \
          the challenge and claims with the viewer (backlog 30c84267).",
+    ),
+    (
+        "embedding_space.rs",
+        "list",
+        "READ of `embedding_spaces`, the deployment's registry of embedding spaces (migration 420): \
+         a name, a model, its dimension and weights hash, and whether it is retired. It has no tenancy columns and no row \
+         security, and says nothing about any claim or group.",
+    ),
+    // Backlog a05fa2ba: the per-space vector store (migration 420).
+    (
+        "embedding_space.rs",
+        "by_name",
+        "READ of `embedding_spaces`, the registry of embedding models. It has no tenancy columns \
+         and holds no tenant data (migration 420's table comment); the application role may read \
+         every row.",
+    ),
+    (
+        "embedding_space.rs",
+        "is_live",
+        "READ of `embedding_spaces`, as `by_name`: whether one space is registered and not \
+         retired. The registry has no tenancy columns and holds no tenant data.",
+    ),
+    (
+        "claim_embedding.rs",
+        "store_if_missing",
+        "WRITE of one `claim_embeddings` row, returning only whether it was stored. It locks the \
+         claim first and stores nothing for one it can see is not to be embedded. Its authority \
+         is the database's: 420's row guard refuses (42501) a session that neither writes the \
+         claim's owning group nor is a maintenance session.",
+    ),
+    (
+        "workflow.rs",
+        "goal_to_backfill",
+        "READ of one workflow's goal by id, for the `embed_backfill` CLI on its maintenance \
+         connection, as `find_needing_goal_embedding` lists them. `workflows` has row security \
+         (migration 183), so an application-role session would read public rows only.",
     ),
     // Backlog 57943a39: a verifier holding key BYTES asks whether they are a
     // signature verifier.
@@ -4216,13 +4361,13 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "atlas_layout.rs",
         "run",
-        "Reads one `atlas_layout_runs` row (the named run or the latest) joined to the one-row \
-         `atlas_layout_epoch`, with a staleness probe over `claim_themes.created_at` and the \
-         run's own `atlas_layout_themes` count. None of these tables has a visibility or \
-         owner_group_id column, the row carries no claim content or claim id, and the epoch \
-         number itself is not returned (only whether it still equals the run's). Same reason \
-         class as cluster_run.rs `latest`; the layout routes then read the run's contents \
-         through the caller's viewer.",
+        "Reads one `atlas_layout_runs` row (the named run or the latest) with the public row of \
+         `readable_set_epochs`, a staleness probe over `claim_themes.created_at` and the run's \
+         own `atlas_layout_themes` count. The `atlas_layout_*` tables have no visibility or \
+         owner_group_id column, the public epoch row is readable by every caller, the run row \
+         carries no claim content or claim id, and the epoch number itself is not returned \
+         (only whether it still equals the run's). Same reason class as cluster_run.rs \
+         `latest`; the layout routes then read the run's contents through the caller's viewer.",
     ),
     (
         "atlas_layout.rs",
@@ -4621,7 +4766,7 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          carries its parent's tenancy under FORCEd row security, and the UPDATE is admitted \
          only for a session that writes the row's owner group, so a `&Viewer` would add nothing \
          the policy does not already apply; the API's callers gate on the hypothesis first. \
-         Widened from `&PgPool` so `bin/experiment.rs::analyze` marks the result and the \
+         Widened from `&PgPool` so `epigraph_engine::hypothesis_loop::analyze` marks the result and the \
          experiment complete on the transaction that files the analysis and its BBA \
          (backlog 2e64b8a2). The SQL is unchanged; every `&PgPool` caller is unchanged.",
     ),
@@ -4634,14 +4779,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          column to attach a predicate to. Since migration 426 (backlog 75d6dd3c) each row \
          carries its hypothesis's tenancy under FORCEd row security, so the session stamp's \
          policy filters the read and a `&Viewer` would repeat it. THE VISIBLE ROW SET WAS \
-         UNCHANGED BY THE CONVERSION, which is the honest statement: its caller `routes/hypothesis.rs::hypothesis_status` reads this beside four \
+         UNCHANGED BY THE CONVERSION, which is the honest statement: its caller `hypothesis_loop::hypothesis_status` reads this beside four \
          tenancy-carrying reads, and the reason it now shares their connection is that the \
          handler's answer should be assembled under ONE tenancy stamp, not that this read was \
          leaking. SCOPE: \
          conversion shard 6 widened the executor only. The SQL, its single bind and the \
          projected row shape are unchanged and were not re-derived here. REACH IS WIDER THAN \
-         MOTIVATION: five other production call sites -- the `method_search`, `experiment`, \
-         `protocol_gen` and `hypothesis` binaries in `epigraph-cli`, and \
+         MOTIVATION: other production call sites -- the `method_search`, `experiment` and \
+         `protocol_gen` binaries in `epigraph-cli`, and \
          `epigraph-api/src/routes/experiment_loop.rs` -- still pass `&PgPool`, which satisfies \
          `E: PgExecutor<'e>`, and none was edited.",
     ),
@@ -4959,7 +5104,8 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "UPDATE `claims` SET `is_current = false`, `truth_value = 0.05`, `embedding = NULL`. A \
          write, so the control is `claims_tenancy`'s `WITH CHECK` against the connection's GUCs; \
          a `&Viewer` would be spendable only through `splice_write`, which is PR-16's marker and \
-         not this change's, and the UPDATE is by primary key. WHY THE EXECUTOR MOVED: \
+         not this change's, and the UPDATE is by primary key, after a lock of the same row in one \
+         transaction (hence `sqlx::Acquire`). WHY THE EXECUTOR MOVED: \
          `deprecate_workflow` calls this once per node while CASCADING over a variant tree, so a \
          refusal partway through left a HALF-DEPRECATED hierarchy — some variants flipped, some \
          still current, and `find_workflow_hierarchical` returning the ones that were missed. One \
@@ -5362,6 +5508,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          no visibility or owner_group_id column and this function reads nothing, so there is no \
          predicate a Viewer could be spent on; reads of `events` go through `list_events`, which \
          applies the viewer.",
+    ),
+    (
+        "write_record.rs",
+        "record_call",
+        "WRITE, append-only (backlog 49efaec1): one `tool.invoked` row through `insert_on` above, \
+         for the same reason. Returns nothing.",
     ),
     (
         "paper.rs",
@@ -6117,6 +6269,13 @@ fn last_binding(window: &str, alias: &str) -> Option<String> {
         if tbl.is_empty() {
             continue;
         }
+        // Migration 450's definer returns `edges`' own tenancy columns, the
+        // co-owner included, so its rows take the EDGE predicate too.
+        let tbl = if tbl.starts_with("epigraph_edge_tenancy_by_ids") {
+            "edges"
+        } else {
+            tbl
+        };
         // `FROM edges` with no alias: the marker alias is the table itself.
         if tbl == alias {
             found = Some(tbl.to_string());
@@ -6231,16 +6390,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // untenanted: `Self::run` reads the `atlas_layout_runs` row; the placement itself is
     // spliced.
     ("atlas_layout.rs", "placement_layout", &["Self::run"]),
-    // session: the REPEATABLE READ setting; untenanted: the one-row `atlas_layout_epoch`
-    // counter and the latest `graph_cluster_runs` row.
+    // session: the REPEATABLE READ setting; untenanted: the latest `graph_cluster_runs` row.
+    // (The epoch read names the public row of `readable_set_epochs` in its own statement.)
     (
         "atlas_layout.rs",
         "read_public_inputs",
-        &[
-            "ClusterRunRepository::latest",
-            "sqlx::query(SET).execute",
-            "sqlx::query_scalar(SELECT).fetch_one",
-        ],
+        &["ClusterRunRepository::latest", "sqlx::query(SET).execute"],
     ),
     // untenanted: region, link and theme-label rows of `atlas_layout_*` / `claim_themes`, for
     // regions and themes `visible_themes` admitted.
@@ -6324,6 +6479,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "find_claims_needing_embeddings",
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
+    // exempt: a corpus-wide maintenance enumerator in EXPECTED_EXEMPTIONS.
+    (
+        "claim_embedding.rs",
+        "find_claims_missing",
+        &["sqlx::query_as(dynamic).fetch_all"],
+    ),
     // privileged: refuses unless the session is the privileged maintenance session, then
     // re-points the superseded claim's edges to the head of the chain the spliced read admitted.
     (
@@ -6331,7 +6492,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "migrate_superseded_edges_to_head_conn",
         &["migrate_superseded_edges", "require_privileged_session"],
     ),
-    // session: as `search_by_embedding_scoped` (below): the novelty gate's kNN (backlog
+    // session: as `search_by_embedding_scoped_in_space` (below): the novelty gate's kNN (backlog
     // b00aa40e).
     (
         "claim.rs",
@@ -6349,7 +6510,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // not see through it): the iterative scan, then the exact retry of a short dense leg.
     (
         "claim.rs",
-        "search_by_embedding_scoped",
+        "search_by_embedding_scoped_in_space",
         &[
             "?.fetch_all",
             "?.fetch_all",
@@ -6357,10 +6518,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
-    // session: as `search_by_embedding_scoped`.
+    // session: as `search_by_embedding_scoped_in_space`.
     (
         "claim.rs",
-        "search_by_embedding_since_conn",
+        "search_by_embedding_from",
         &[
             "?.fetch_all",
             "?.fetch_all",
@@ -6368,10 +6529,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
-    // session: as `search_by_embedding_scoped`.
+    // session: as `search_by_embedding_scoped_in_space`.
     (
         "claim.rs",
-        "search_hybrid_page_conn",
+        "search_hybrid_page_in_space_conn",
         &[
             "?.fetch_all",
             "?.fetch_all",
@@ -6379,7 +6540,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
-    // session: as `search_by_embedding_scoped`, plus a third `build!()` run of the same spliced
+    // session: as `search_by_embedding_scoped_in_space`, plus a third `build!()` run of the same spliced
     // `sql` on the caller's connection for the unranked path (`semantic_search_flat` delegates
     // here).
     (
@@ -6461,6 +6622,24 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query(dynamic).fetch_optional",
         ],
     ),
+    // session: `begin_batch_conn` touches no table; it sets the two `SET LOCAL` timeouts and
+    // takes the global privatization batch lock ('epigraph.privatization'), so a settle never
+    // runs beside a batch (its CONN_WITHOUT_VIEWER row).
+    // privileged: `seal_emptied_themes` refuses a session that is not privileged, and lists
+    // unfiltered on purpose (its CONN_WITHOUT_VIEWER row). untenanted: the re-seed and the
+    // delete write `claim_themes` only, on the ids that listing returned; the re-seed averages
+    // every member's embedding, as `recompute_centroid_for_theme` does. The one `claims` write
+    // spends the viewer through `{WRITABLE:c}`.
+    (
+        "claim_theme.rs",
+        "settle_seal_emptied_themes",
+        &[
+            "PrivatizationRepository::begin_batch_conn",
+            "Self::seal_emptied_themes",
+            "sqlx::query_scalar(DELETE).fetch_all",
+            "sqlx::query_scalar(UPDATE).fetch_all",
+        ],
+    ),
     // untenanted: the latest `graph_cluster_runs` row, after the claim was read through the
     // viewer.
     ("cluster_run.rs", "claim_placement", &["Self::latest"]),
@@ -6488,6 +6667,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // disclosure on the caller's stamped connection (a definer that applies
     // its own audience).
     ("ego.rs", "hydrate", &["AgentDisclosureRepository::names"]),
+    // untenanted: `Self::list` reads the space registry. exempt: the audit's counts, in
+    // EXPECTED_EXEMPTIONS.
+    (
+        "embedding_space.rs",
+        "audit",
+        &[
+            "Self::list",
+            "sqlx::query_as(dynamic).fetch_one",
+            "sqlx::query_scalar(SELECT).fetch_one",
+            "sqlx::query_scalar(SELECT).fetch_one",
+        ],
+    ),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     ("evidence.rs", "delete", &["sqlx::query!(WITH).fetch_one"]),
     // write: the evidence insert, its tenancy dedup probe and its link edge, all for a parent
@@ -6501,7 +6692,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_scalar(INSERT).fetch_one",
         ],
     ),
-    // session: as `claim.rs::search_by_embedding_scoped`: the evidence kNN behind
+    // session: as `claim.rs::search_by_embedding_scoped_in_space`: the evidence kNN behind
     // `GET /api/v1/search/evidence` (backlogs b00aa40e, 28b79b1e).
     (
         "evidence.rs",
@@ -6513,7 +6704,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
-    // session: as `claim.rs::search_by_embedding_scoped`: the figure-evidence kNN behind the
+    // session: as `claim.rs::search_by_embedding_scoped_in_space`: the figure-evidence kNN behind the
     // image query route (backlog c5f3bf83). The two `?.fetch_all` are `build!()` runs of the
     // viewer-spliced `sql` (`{VISIBILITY:c}` and `{VISIBILITY:e}`, `viewer.group_bind()` bound
     // inside the macro); the scan helpers are named by path here, hence the `vector_scan::` prefix.
@@ -6527,10 +6718,28 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "vector_scan::begin_iterative_hnsw",
         ],
     ),
+    // The same read over one space of `evidence_embeddings` (449): both `?.fetch_all` run the
+    // spliced `sql` (`{VISIBILITY:c}`, `{VISIBILITY:e}`, `{VISIBILITY:v}`).
+    (
+        "evidence.rs",
+        "search_figure_claims_in_space",
+        &[
+            "?.fetch_all",
+            "?.fetch_all",
+            "begin_exact_vector_scan",
+            "begin_iterative_hnsw",
+        ],
+    ),
     // write: the `FOR UPDATE` row lock before the `{WRITABLE}` update; it returns nothing.
     (
         "evidence.rs",
         "store_embedding_as",
+        &["sqlx::query(SELECT).fetch_optional"],
+    ),
+    // write: the same lock before the per-space store's `{WRITABLE}` INSERT.
+    (
+        "evidence.rs",
+        "store_embedding_in_space_as",
         &["sqlx::query(SELECT).fetch_optional"],
     ),
     // write: the previous content hash, read inside the write's own transaction and only
@@ -6655,7 +6864,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Self::max_generation_by_canonical",
         ],
     ),
-    // session: as `claim.rs::search_by_embedding_scoped`, on the IVFFlat goal index:
+    // session: as `claim.rs::search_by_embedding_scoped_in_space`, on the IVFFlat goal index:
     // `begin_iterative_ivfflat` / `begin_exact_vector_scan` open the transaction and set the
     // vector scan; the two `?.fetch_all` are `build!()` runs of the viewer-spliced `sql`
     // (backlog b00aa40e).
@@ -6680,6 +6889,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_exact_vector_scan",
             "begin_iterative_ivfflat",
         ],
+    ),
+    // session: `begin_bounded_scan` opens the transaction and sets its timeout; the one read
+    // after it is the viewer-spliced `sql`.
+    (
+        "workflow.rs",
+        "search_hierarchical_by_thesis_in_space",
+        &["begin_bounded_scan"],
     ),
 ];
 

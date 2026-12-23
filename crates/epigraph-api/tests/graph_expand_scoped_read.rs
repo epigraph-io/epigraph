@@ -283,14 +283,10 @@ async fn seed_decomposes_to(pool: &PgPool, compound: Uuid, atom: Uuid) -> Uuid {
 /// `graph::expand` — its node projection is `GraphViewRepository::expand_cluster_nodes`,
 /// which marks BOTH `claim_cluster_membership` and `claims`.
 ///
-/// `total_size` is asserted at 3 on purpose, and it is NOT a bug. It comes from
-/// `graph_clusters.size`, raw cluster metadata on a table with no tenancy
-/// columns, and main deliberately stopped deriving `truncated` from it
-/// (`truncated` is now `nodes.len() >= budget`) precisely because
-/// `total_size - nodes.len()` was an exact count of the claims the caller
-/// cannot see. Pinning the number here records that the residual is KNOWN and
-/// bounded to one integer on untenanted metadata, rather than letting a future
-/// change quietly turn it back into a per-viewer count.
+/// `total_size` is 2, while the stored `graph_clusters.size` is 3: the route
+/// counts the members the caller can read (backlog 82d84fc9). It used to serve
+/// the stored number, and `total_size - nodes.len()` was then an exact count of
+/// the claims the caller cannot see.
 #[sqlx::test(migrations = "../../migrations")]
 async fn communities_expand_omits_a_stranger_claim_and_serves_the_viewers_own(pool: PgPool) {
     let (viewer_agent, viewer_group) = seed_agent_with_group(&pool, "gx-expand-mine").await;
@@ -372,10 +368,105 @@ async fn communities_expand_omits_a_stranger_claim_and_serves_the_viewers_own(po
         "two nodes against a budget of 200 is not budget-truncation"
     );
     assert_eq!(
-        out.total_size, 3,
-        "`total_size` is raw `graph_clusters` metadata and is deliberately NOT \
-         viewer-filtered; this pins the known residual rather than asserting it away"
+        out.total_size, 2,
+        "`total_size` counts the members the viewer can read, not the stored \
+         `graph_clusters.size` of 3, which counts the stranger's claim"
     );
+}
+
+/// An edge private to a stranger's group between two members the viewer can
+/// read is neither in `edges` nor counted in `filtered_edge_count`, which
+/// would tell the viewer that it exists (backlog 82d84fc9). The same edges
+/// private to the viewer's own group are.
+#[sqlx::test(migrations = "../../migrations")]
+async fn communities_expand_neither_serves_nor_counts_a_private_edge(pool: PgPool) {
+    let (viewer_agent, viewer_group) = seed_agent_with_group(&pool, "gx-edge-mine").await;
+    let (_, stranger_group) = seed_agent_with_group(&pool, "gx-edge-theirs").await;
+    let x = seed_public_claim(&pool, viewer_agent, "gx edge: x").await;
+    let y = seed_public_claim(&pool, viewer_agent, "gx edge: y").await;
+    let run = seed_run(&pool, 2).await;
+    join_cluster(&pool, &run, x).await;
+    join_cluster(&pool, &run, y).await;
+    // `supports` is in the default allowlist; `same_source` is only counted.
+    for relationship in ["supports", "same_source"] {
+        edge_owned(&pool, x, y, relationship, "group", viewer_group).await;
+        edge_owned(&pool, y, x, relationship, "group", stranger_group).await;
+    }
+
+    let out = communities_expand(
+        ViewerExtractor(viewer_for(&pool, viewer_agent).await),
+        State(split_state(&pool).await),
+        Path(run.cluster_id),
+        Query(ExpandParams {
+            budget: 200,
+            relationships: None,
+        }),
+    )
+    .await
+    .expect("both members are public")
+    .0;
+    assert_eq!(out.nodes.len(), 2);
+    let edges: Vec<_> = out.edges.iter().map(|e| (e.source, e.target)).collect();
+    assert_eq!(edges, vec![(x, y)]);
+    assert_eq!(out.filtered_edge_count, 1);
+}
+
+/// `graph::expand`'s edges (`GraphViewRepository::cluster_node_edges`): an edge only
+/// another group can read, between two served nodes, is neither returned nor
+/// counted in `filtered_edge_count`.
+///
+/// Both claims are public and the state's scoped pool bypasses row security,
+/// so only the edge predicate can withhold the hidden edge. Two edges private
+/// to the VIEWER's own group are the calibration: one the allowlist admits is
+/// served, one it does not is counted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn communities_expand_neither_serves_nor_counts_a_hidden_edge(pool: PgPool) {
+    let (viewer_agent, viewer_group) = seed_agent_with_group(&pool, "gx-ce-mine").await;
+    let (_stranger, stranger_group) = seed_agent_with_group(&pool, "gx-ce-theirs").await;
+    let x = seed_public_claim(&pool, viewer_agent, "gx ce: member x").await;
+    let y = seed_public_claim(&pool, viewer_agent, "gx ce: member y").await;
+    edge_owned(&pool, x, y, "supports", "group", viewer_group).await;
+    edge_owned(&pool, x, y, "refines", "group", viewer_group).await;
+    edge_owned(&pool, y, x, "supports", "group", stranger_group).await;
+    edge_owned(&pool, y, x, "refines", "group", stranger_group).await;
+    // A readable edge that leaves, or enters, the cluster is not among its
+    // members: neither served nor counted.
+    let outside = seed_public_claim(&pool, viewer_agent, "gx ce: outside").await;
+    for relationship in ["supports", "refines"] {
+        edge_owned(&pool, x, outside, relationship, "group", viewer_group).await;
+        edge_owned(&pool, outside, x, relationship, "group", viewer_group).await;
+    }
+    let run = seed_run(&pool, 2).await;
+    join_cluster(&pool, &run, x).await;
+    join_cluster(&pool, &run, y).await;
+
+    for (allowlist, served, counted) in [
+        ("supports", vec!["supports"], 1),
+        ("all", vec!["refines", "supports"], 0),
+    ] {
+        let out = communities_expand(
+            ViewerExtractor(viewer_for(&pool, viewer_agent).await),
+            State(split_state(&pool).await),
+            Path(run.cluster_id),
+            Query(ExpandParams {
+                budget: 200,
+                relationships: Some(allowlist.to_string()),
+            }),
+        )
+        .await
+        .expect("both members are public, so this must SERVE")
+        .0;
+        assert_eq!(out.nodes.len(), 2, "CALIBRATION: both members are served");
+        let mut edges: Vec<(Uuid, Uuid, &str)> = out
+            .edges
+            .iter()
+            .map(|e| (e.source, e.target, e.relationship.as_str()))
+            .collect();
+        edges.sort_by_key(|e| e.2);
+        let expected: Vec<(Uuid, Uuid, &str)> = served.into_iter().map(|r| (x, y, r)).collect();
+        assert_eq!(edges, expected, "allowlist {allowlist:?}");
+        assert_eq!(out.filtered_edge_count, counted, "allowlist {allowlist:?}");
+    }
 }
 
 // ── arm 2: GET /api/v1/graph/neighborhoods/:id/expand, both modes ──

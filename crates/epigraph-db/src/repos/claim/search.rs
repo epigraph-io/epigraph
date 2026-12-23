@@ -385,6 +385,49 @@ impl ClaimRepository {
         theme_id: Option<Uuid>,
         match_min_similarity: f64,
     ) -> Result<HybridPage, DbError> {
+        Self::search_hybrid_page_in_space_conn(
+            conn,
+            viewer,
+            None,
+            query_embedding_pgvector,
+            query_text,
+            candidate_pool,
+            k_rrf,
+            limit,
+            offset,
+            tags,
+            agent_id,
+            since,
+            theme_id,
+            match_min_similarity,
+        )
+        .await
+    }
+
+    /// [`Self::search_hybrid_page_conn`] with the dense leg over `space`'s
+    /// vectors instead of `claims.embedding` (`None`, the default space, runs
+    /// that function's statement unchanged). The query vector must be from
+    /// the same space; the lexical leg does not depend on it.
+    ///
+    /// # Errors
+    /// As [`Self::search_hybrid_scoped_since_in_theme`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_hybrid_page_in_space_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        space: Option<&StoredSpace>,
+        query_embedding_pgvector: &str,
+        query_text: &str,
+        candidate_pool: i64,
+        k_rrf: i64,
+        limit: i64,
+        offset: i64,
+        tags: Option<&[String]>,
+        agent_id: Option<Uuid>,
+        since: Option<DateTime<Utc>>,
+        theme_id: Option<Uuid>,
+        match_min_similarity: f64,
+    ) -> Result<HybridPage, DbError> {
         let tags_owned: Option<Vec<String>> = match tags {
             Some(t) if !t.is_empty() => Some(t.to_vec()),
             _ => None,
@@ -394,18 +437,25 @@ impl ClaimRepository {
         // only `dense` would let `lex` re-admit a row the viewer cannot read,
         // and the FULL OUTER JOIN would surface it. `splice` asserts both
         // markers resolve to the same bind ($12).
+        let source = VectorSource::of(space);
+        let (from, vector, present) = (
+            source.relation_sql(),
+            source.vector_sql(),
+            source.present_sql(),
+        );
         let sql = viewer.splice(
-            r#"
+            &format!(
+                r#"
             WITH dense_scan AS (
-                SELECT c.id, c.embedding <=> $1::vector AS dist
-                FROM claims c
-                WHERE c.embedding IS NOT NULL AND c.is_current
+                SELECT c.id, {vector} <=> $1::vector AS dist
+                FROM {from}
+                WHERE {present} AND c.is_current
                   AND ($6::text[] IS NULL OR c.labels @> $6::text[])
                   AND ($7::uuid IS NULL OR c.agent_id = $7::uuid)
                   AND ($8::timestamptz IS NULL OR c.created_at >= $8::timestamptz)
                   AND ($10::uuid IS NULL OR c.theme_id = $10::uuid)
-                  /* {VISIBILITY:c} */
-                ORDER BY c.embedding <=> $1::vector
+                  /* {{VISIBILITY:c}} */
+                ORDER BY {vector} <=> $1::vector
                 FETCH FIRST $3 ROWS WITH TIES
             ),
             dense AS (
@@ -426,7 +476,7 @@ impl ClaimRepository {
                   AND ($7::uuid IS NULL OR c.agent_id = $7::uuid)
                   AND ($8::timestamptz IS NULL OR c.created_at >= $8::timestamptz)
                   AND ($10::uuid IS NULL OR c.theme_id = $10::uuid)
-                  /* {VISIBILITY:c} */
+                  /* {{VISIBILITY:c}} */
                 ORDER BY ts_rank_cd(c.content_tsv, q) DESC, c.id
                 LIMIT $3
             ),
@@ -460,7 +510,8 @@ impl ClaimRepository {
             FROM (SELECT 1) one
             LEFT JOIN fused f ON true
             ORDER BY f.rrf_score DESC, f.claim_id
-            "#,
+            "#
+            ),
             12,
         );
         // A macro, not a closure: a closure returning a query that borrows its

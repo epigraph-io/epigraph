@@ -260,3 +260,43 @@ async fn the_group_filter_narrows_to_the_callers_group_and_refuses_a_strangers(p
         "the refusal must be the designed text and name no claim. Got {err:?}"
     );
 }
+
+/// Migration 450: an event about a private agent -> agent link, which names no
+/// claim, is served to a member of the link's group and not to a stranger; the
+/// group filter does not bring it back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_links_event_is_served_to_its_group_only(pool: PgPool) {
+    let server = build_test_server(pool.clone());
+    let (member, g) = fixture::seed_agent_with_group(&pool, "evedge-member").await;
+    let (stranger, h) = fixture::seed_agent_with_group(&pool, "evedge-stranger").await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id) \
+         VALUES ($1, 'agent', $2, 'agent', 'relates_to', 'group', $3) RETURNING id",
+    )
+    .bind(member)
+    .bind(stranger)
+    .bind(g)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the link");
+    let mut expected = Vec::new();
+    for event_type in ["edge.added", "edge.deleted"] {
+        expected.push(
+            EventRepository::insert(&pool, event_type, None, &json!({ "edge_id": edge }))
+                .await
+                .expect("insert"),
+        );
+    }
+    let start = json!({ "since": "1970-01-01T00:00:00Z", "limit": 500 });
+    let m = Viewer::resolve(&pool, member).await.expect("resolve");
+    let s = Viewer::resolve(&pool, stranger).await.expect("resolve");
+    let served = ids(&page(&server, &m, start.clone()).await);
+    assert!(expected.iter().all(|e| served.contains(e)), "the member");
+    let mut in_h = start.clone();
+    in_h["group_id"] = json!(h);
+    for request in [start, in_h] {
+        let served = ids(&page(&server, &s, request).await);
+        assert!(!expected.iter().any(|e| served.contains(e)), "a stranger");
+    }
+}

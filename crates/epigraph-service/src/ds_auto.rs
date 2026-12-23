@@ -841,14 +841,20 @@ pub async fn auto_wire_ds_update(
 }
 
 /// [`auto_wire_ds_update`], with the evidence BBA filed on `file_on` instead
-/// of `binary_truth` when it is `Some`: a two-hypothesis frame the claim's
-/// readers read (a promoted hypothesis's `research_validity`, operator ruling
-/// R-17; `epigraph_engine::promotion::promoted_hypothesis_filing_frame`), whose
-/// index 0 is the claim's own hypothesis, as on `binary_truth`. The claim is
-/// bound to it at index 0. Only the row's frame changes: the truth_value seed,
-/// the frame-scoped calibration and the cache (`belief_frame_id`) stay on
-/// `binary_truth`, and the fold below reads every two-hypothesis frame, so the
-/// evidence is combined exactly once either way.
+/// of `binary_truth` when it is `Some`: a hypothesis's status frame
+/// (`epigraph_engine::promotion::hypothesis_filing_frame`:
+/// `hypothesis_assessment`, or `research_validity` once promoted), a
+/// two-hypothesis frame whose index 0 is the claim's own hypothesis, as on
+/// `binary_truth`.
+///
+/// With `file_on` the call touches that one frame only (backlog 4146768d): the
+/// claim is bound to it at index 0, the BBA is stored on it, and the cache
+/// is that frame's own fold, the number the hypothesis's status and promotion
+/// gate read. Nothing is written on `binary_truth`, and two steps of the
+/// plain update do not apply: no `truth_value` seed (an authored scalar would
+/// count toward the promotion gate) and no monotonicity clamp (a clamped
+/// cache would be no fold, so `get_belief` and the status would differ).
+/// `seed_truth_prior` is ignored.
 #[allow(clippy::too_many_arguments)]
 pub async fn auto_wire_ds_update_filed_on(
     conn: &mut sqlx::PgConnection,
@@ -863,9 +869,23 @@ pub async fn auto_wire_ds_update_filed_on(
     seed_truth_prior: bool,
     file_on: Option<Uuid>,
 ) -> Result<DsAutoResult, String> {
+    if let Some(status_frame) = file_on {
+        return wire_evidence_on_status_frame(
+            conn,
+            viewer,
+            claim_id,
+            agent_id,
+            confidence,
+            weight,
+            supports,
+            evidence_type_str,
+            evidence_id,
+            status_frame,
+        )
+        .await;
+    }
     let frame_id = ensure_binary_frame(&mut *conn, viewer).await?;
     let frame = binary_frame()?;
-    let store_frame_id = file_on.unwrap_or(frame_id);
 
     // Build BBA for this evidence
     let bba = build_binary_bba(&frame, confidence, supports)?;
@@ -875,11 +895,6 @@ pub async fn auto_wire_ds_update_filed_on(
     FrameRepository::assign_claim(&mut *conn, claim_id, frame_id, Some(0))
         .await
         .map_err(|e| format!("assign_claim: {e}"))?;
-    if store_frame_id != frame_id {
-        FrameRepository::assign_claim(&mut *conn, claim_id, store_frame_id, Some(0))
-            .await
-            .map_err(|e| format!("assign_claim: {e}"))?;
-    }
 
     // The canonical key: callers pass a DB-vocab tag of the evidence row they
     // wrote or linked (`observation`, `reference`, ...) or a caller-cased
@@ -988,7 +1003,7 @@ pub async fn auto_wire_ds_update_filed_on(
     let mass_function_id = MassFunctionRepository::store_for_evidence(
         &mut *conn,
         claim_id,
-        store_frame_id, // binary_truth, or the frame the caller files on (R-17)
+        frame_id,
         Some(agent_id),
         evidence_id, // C-1: the evidence row's own slot prevents overwrite
         &masses_json,
@@ -1156,30 +1171,17 @@ pub async fn auto_wire_ds_update_filed_on(
     .await
     .map_err(|e| format!("update_claim_belief: {e}"))?;
 
-    // Backlog 8ff648c9: when this write took the cache, say where it departs
-    // from the owner recompute's frame. Read AFTER the write, so the owner is
-    // the one every later recompute elects (this call's BBA included).
-    // Both reads below only feed these notes, so each is OPTIONAL: run under
-    // a savepoint, and a failure omits its note instead of rolling back the
-    // submission.
     if cache_written {
         let recorded_before = claim_prior.and_then(|(_, _, _, recorded)| recorded);
-        if let Some(from) = recorded_before.filter(|recorded| *recorded != frame_id) {
-            // The recorded frame's id is disclosed only to a caller who can
-            // see that frame (frames are tenanted). An invisible frame, or a
-            // failed read, still reports the re-point, without the id.
-            let visible = frame_visible_to(&mut *conn, viewer, from).await?;
-            notes.repointed_from = Some(if visible {
-                RepointedFrom::Frame(from)
-            } else {
-                RepointedFrom::Hidden
-            });
-        }
-        if let Some(owner) = cache_owner_frame_optional(&mut *conn, viewer, claim_id).await? {
-            if owner != Some(frame_id) {
-                notes.owner_elsewhere = Some(owner);
-            }
-        }
+        note_cache_frame(
+            &mut *conn,
+            viewer,
+            claim_id,
+            recorded_before,
+            frame_id,
+            &mut notes,
+        )
+        .await?;
     }
 
     Ok(DsAutoResult {
@@ -1194,6 +1196,132 @@ pub async fn auto_wire_ds_update_filed_on(
         mass_function_id,
         cache_notes: notes,
     })
+}
+
+/// [`auto_wire_ds_update_filed_on`]'s `file_on` arm: store the evidence BBA on
+/// `frame_id` (a hypothesis's status frame) and write that frame's fold to the
+/// claim's cache, as the edge wire and the analyze route do.
+///
+/// # Errors
+/// A string naming the failing step, including when the derivation scope rule
+/// admits none of the frame's BBAs to the claim's cache.
+#[allow(clippy::too_many_arguments)]
+async fn wire_evidence_on_status_frame(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+    agent_id: Uuid,
+    confidence: f64,
+    weight: f64,
+    supports: bool,
+    evidence_type_str: Option<&str>,
+    evidence_id: Option<Uuid>,
+    frame_id: Uuid,
+) -> Result<DsAutoResult, String> {
+    let bba = build_binary_bba(&binary_frame()?, confidence, supports)?;
+    let evidence_type = epigraph_engine::calibration::canonical_evidence_type(evidence_type_str);
+
+    // Read before anything below writes the cache, so the response can say
+    // when this write re-points it.
+    let recorded_before =
+        MassFunctionRepository::recorded_cache_frame(&mut *conn, viewer, claim_id)
+            .await
+            .map_err(|e| format!("recorded cache frame: {e}"))?;
+
+    FrameRepository::assign_claim(&mut *conn, claim_id, frame_id, Some(0))
+        .await
+        .map_err(|e| format!("assign_claim: {e}"))?;
+    let mass_function_id = MassFunctionRepository::store_for_evidence(
+        &mut *conn,
+        claim_id,
+        frame_id,
+        Some(agent_id),
+        evidence_id,
+        &mass_to_json(&bba)?,
+        None,
+        Some("auto_wire"),
+        Some(weight),
+        evidence_type.as_deref(),
+        "unknown",
+        evidence_id,
+    )
+    .await
+    .map_err(|e| format!("store BBA: {e}"))?;
+
+    let fold = epigraph_engine::edge_factor::preview_claim_belief_on_frame(
+        &mut *conn, viewer, claim_id, frame_id,
+    )
+    .await?
+    .ok_or_else(|| {
+        format!(
+            "none of claim {claim_id}'s BBAs is derived only from sources as widely readable \
+             as the claim (the cited evidence is narrower), so no cached belief can be written \
+             from them"
+        )
+    })?;
+    let cache_written = epigraph_engine::edge_factor::recompute_claim_belief_on_frame(
+        &mut *conn, viewer, claim_id, frame_id,
+    )
+    .await
+    .map_err(|e| format!("update_claim_belief: {e}"))?;
+
+    let mut notes = CacheWriteNotes::default();
+    if cache_written {
+        note_cache_frame(
+            &mut *conn,
+            viewer,
+            claim_id,
+            recorded_before,
+            frame_id,
+            &mut notes,
+        )
+        .await?;
+    }
+
+    Ok(DsAutoResult {
+        belief: fold.belief,
+        plausibility: fold.plausibility,
+        pignistic_prob: fold.pignistic_prob,
+        mass_on_conflict: fold.conflict_k,
+        mass_on_missing: fold.missing_mass,
+        frame_id,
+        cache_written,
+        evidence_bba: bba,
+        mass_function_id,
+        cache_notes: notes,
+    })
+}
+
+/// Record in `notes` where a cache write on `frame_id` departs from the owner
+/// recompute's frame (backlog 8ff648c9). Call it AFTER the write, so the owner
+/// is the one every later recompute elects. Both reads only feed the notes, so
+/// each is OPTIONAL: run under a savepoint, and a failure omits its note
+/// instead of rolling back the submission.
+async fn note_cache_frame(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+    recorded_before: Option<Uuid>,
+    frame_id: Uuid,
+    notes: &mut CacheWriteNotes,
+) -> Result<(), String> {
+    if let Some(from) = recorded_before.filter(|recorded| *recorded != frame_id) {
+        // The recorded frame's id is disclosed only to a caller who can
+        // see that frame (frames are tenanted). An invisible frame, or a
+        // failed read, still reports the re-point, without the id.
+        let visible = frame_visible_to(&mut *conn, viewer, from).await?;
+        notes.repointed_from = Some(if visible {
+            RepointedFrom::Frame(from)
+        } else {
+            RepointedFrom::Hidden
+        });
+    }
+    if let Some(owner) = cache_owner_frame_optional(&mut *conn, viewer, claim_id).await? {
+        if owner != Some(frame_id) {
+            notes.owner_elsewhere = Some(owner);
+        }
+    }
+    Ok(())
 }
 
 /// Auto-wire DS for a **batch** of new claims (used by ingestion).

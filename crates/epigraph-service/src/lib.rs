@@ -54,7 +54,9 @@
 //! * [`ingest`]: the cores of the MCP tools `structure_source` and
 //!   `check_already_ingested`, which their HTTP twins (`epigraph-api`'s
 //!   `routes::mcp_twins`) run too, with their parameter and response types
-//!   (backlog 22c9321e). The document walkers stay in `epigraph-mcp`.
+//!   (backlog 22c9321e); the document walk; and the request around it, which
+//!   MCP `ingest_document_inline` and `ingest_document_spine` share with
+//!   their HTTP twins (`routes::mcp_write_twins`, backlog fff61b9e).
 //! * [`claims_read`]: the cores of `query_undecomposed_claims` and
 //!   `verify_claim` with their types (and `ClaimResponse`, the claim row every
 //!   MCP claim read answers with), and [`key_binding`], the claim-signature
@@ -71,6 +73,8 @@
 //!   run by the MCP tool and by `POST /api/v1/recall` (backlog 6c79d2df),
 //!   with the read-lens ([`lens`]) and theme-selector ([`themes`]) checks it
 //!   shares with other read tools.
+//! * [`spaces`]: the embedding readers' `space` parameter, resolved against the
+//!   registry (backlog e54da21d).
 //! * [`recall_context`]: the `recall_with_context` core, its batched structural
 //!   context and its parameter and answer types, run by the MCP
 //!   `recall_with_context` and `claim_context` tools and by
@@ -121,6 +125,7 @@ pub mod operator_link;
 pub mod recall;
 pub mod recall_context;
 pub mod rulings_docket;
+pub mod spaces;
 pub mod themes;
 pub mod workflow_outcome;
 pub mod write_identity;

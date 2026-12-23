@@ -202,17 +202,9 @@ async fn audit_admin_key_change(
 #[cfg(feature = "db")]
 pub async fn list_agent_keys(
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    crate::middleware::bearer::RequireScopeAgentsRead(_auth): crate::middleware::bearer::RequireScopeAgentsRead,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<KeyResponse>>, ApiError> {
-    // Scope is enforced unconditionally; no AuthContext is a 401.
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".to_string(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["agents:read"])?;
-
     let agent_id = AgentId::from_uuid(id);
 
     let rows = AgentKeyRepository::list_by_agent(&state.db_pool, agent_id).await?;
@@ -342,24 +334,18 @@ fn key_write_refusal(e: epigraph_db::DbError) -> ApiError {
 /// - 404 Not Found: The agent has no active signing key
 /// - 422 Unprocessable Entity: the body does not deserialize (missing field
 ///   or wrong JSON type); refused by the extractor, the same for every caller
+///   that holds the scope (a caller without it is a 403, malformed or not)
 /// - 500 Internal Server Error: the old key left `active` under the request
 ///   (a concurrent rotation; the rotation definer refuses with `AK01`)
 #[cfg(feature = "db")]
 pub async fn rotate_agent_key(
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    crate::middleware::bearer::RequireScopeAgentsWrite(auth): crate::middleware::bearer::RequireScopeAgentsWrite,
     Path(id): Path<Uuid>,
     Json(request): Json<RotateKeyRequest>,
 ) -> Result<Json<KeyResponse>, ApiError> {
-    // Enforce scope unconditionally: a request with no AuthContext is refused
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".to_string(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["agents:write"])?;
-    let admin = require_self_or_admin(auth, id)?;
+    let admin = require_self_or_admin(&auth, id)?;
 
     // Decode the new public key from hex
     let new_key_bytes =
@@ -487,7 +473,7 @@ pub async fn rotate_agent_key(
     if let Some(admin) = admin {
         audit_admin_key_change(
             &mut tx,
-            auth,
+            &auth,
             admin,
             ADMIN_ROTATE_EVENT,
             serde_json::json!({
@@ -555,19 +541,12 @@ pub async fn rotate_agent_key(
 #[cfg(feature = "db")]
 pub async fn revoke_agent_key(
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    crate::middleware::bearer::RequireScopeAgentsWrite(auth): crate::middleware::bearer::RequireScopeAgentsWrite,
     Path((id, key_id)): Path<(Uuid, Uuid)>,
     Json(request): Json<RevokeKeyRequest>,
 ) -> Result<Json<KeyResponse>, ApiError> {
-    // Enforce scope unconditionally: a request with no AuthContext is refused
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".to_string(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["agents:write"])?;
-    let admin = require_self_or_admin(auth, id)?;
+    let admin = require_self_or_admin(&auth, id)?;
 
     // The lookup, the revocation and (on the admin override) its admin audit
     // row share ONE transaction stamped with the caller's viewer, so an admin
@@ -607,7 +586,7 @@ pub async fn revoke_agent_key(
     if let Some(admin) = admin {
         audit_admin_key_change(
             &mut tx,
-            auth,
+            &auth,
             admin,
             ADMIN_REVOKE_EVENT,
             serde_json::json!({

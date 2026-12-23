@@ -10,6 +10,28 @@
 //! `epigraph-mcp/tests/evidence_passage_licence_guard.rs` runs both over one
 //! corpus and fails when they disagree.
 
+/// The body a literature evidence row holds when its passage is not retained:
+/// the citation, the passage's `locator` and its BLAKE3 hash (64 lower-case
+/// hex characters). The one formatter of the shape migration 349's guard
+/// admits, for every writer of it.
+#[must_use]
+pub fn withheld_passage_body(
+    title: &str,
+    doi: &str,
+    locator: &str,
+    passage_hash: &str,
+    licence: Option<&str>,
+) -> String {
+    let why = licence.map_or_else(
+        || "licence unknown".to_string(),
+        |l| format!("licence: {l}"),
+    );
+    format!(
+        "Source: {title} (DOI: {doi}). Locator: {locator}. Passage BLAKE3: {passage_hash}. \
+         Passage not retained ({why})."
+    )
+}
+
 /// Whether a source under `licence` may have its verbatim text republished in
 /// `evidence.raw_content` (backlog 8709d128). An exact allowlist, matched
 /// case-insensitively with spaces and underscores read as hyphens:

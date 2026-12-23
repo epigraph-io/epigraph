@@ -289,6 +289,7 @@ async fn footprint(pool: &PgPool) -> Vec<(String, i64)> {
         "agents",
         "agent_succession",
         "agent_prompt_snapshots",
+        "agent_prompt_snapshot_parts",
         "agent_prompt_blobs",
         "agent_keys",
         "operator_links",
@@ -501,6 +502,7 @@ async fn the_attestor_role_holds_registration_and_nothing_else_it_could_abuse(po
         "agent_succession",
         "agent_prompt_blobs",
         "agent_prompt_snapshots",
+        "agent_prompt_snapshot_parts",
         "operator_links",
     ] {
         let can: bool = sqlx::query_scalar("SELECT has_table_privilege($1, $2, 'SELECT')")
@@ -1559,7 +1561,7 @@ async fn the_signing_key_is_bound_once_and_a_different_one_is_refused_aid08(pool
 }
 
 /// A file the host refused to store (a secret was found in it) is recorded BY
-/// NAME with no content: its blob column is NULL, no blob is written for it,
+/// NAME with no content: it has no part row, no blob is written for it,
 /// and a later start with the same refusal is the same snapshot.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_refused_file_is_recorded_by_name_with_no_content(pool: PgPool) {
@@ -1571,17 +1573,19 @@ async fn a_refused_file_is_recorded_by_name_with_no_content(pool: PgPool) {
         .expect("blobs");
     let id = new_identity();
     let r = register(&pool, &id, None, "g-r", snap.clone()).await;
-    let (refused, learned, group): (Vec<String>, Option<Vec<u8>>, Option<Vec<u8>>) = sqlx::query_as(
-        "SELECT blob_refused, learned_md, group_claude_md FROM agent_prompt_snapshots WHERE id = $1",
+    let (refused, parts): (Vec<String>, Vec<String>) = sqlx::query_as(
+        "SELECT blob_refused, ARRAY(SELECT p.part_name FROM agent_prompt_snapshot_parts p \
+                                     WHERE p.snapshot_id = s.id) \
+           FROM agent_prompt_snapshots s WHERE id = $1",
     )
     .bind(r.snapshot_id)
     .fetch_one(&pool)
     .await
     .expect("snapshot");
     assert_eq!(refused, vec!["learned_md".to_string()]);
-    assert_eq!(learned, None);
-    assert!(
-        group.is_some(),
+    assert_eq!(
+        parts,
+        vec!["group_claude_md".to_string()],
         "the files that were not refused are still stored"
     );
     let blobs_after: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_prompt_blobs")
@@ -1804,7 +1808,9 @@ async fn history_as(
             .await
             .expect("set principal");
         let r = sqlx::query_as::<_, HistoryRow>(
-            "SELECT agent_id, relation, readable, snapshot_id, learned_md_hash, learned_md \
+            "SELECT agent_id, relation, readable, snapshot_id, \
+                    part_hashes[array_position(part_names, 'learned_md')] AS learned_md_hash, \
+                    part_contents[array_position(part_names, 'learned_md')] AS learned_md \
                FROM public.epigraph_agent_prompt_history($1)",
         )
         .bind(agent)
@@ -2750,10 +2756,11 @@ async fn an_application_session_reads_and_writes_no_lineage_row_directly(pool: P
     )
     .await;
     let group = operator_group(&pool, operator).await;
-    const TABLES: [&str; 3] = [
+    const TABLES: [&str; 4] = [
         "agent_prompt_blobs",
         "agent_prompt_snapshots",
         "agent_succession",
+        "agent_prompt_snapshot_parts",
     ];
 
     let seen = fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
@@ -2788,15 +2795,19 @@ async fn an_application_session_reads_and_writes_no_lineage_row_directly(pool: P
             for stmt in [
                 "INSERT INTO agent_prompt_blobs (blob_hash, codec, raw_size, content) \
                  VALUES (decode(repeat('ab', 32), 'hex'), 'zstd', 0, '\\x28b52ffd00'::bytea)",
-                "INSERT INTO agent_prompt_snapshots (agent_id, group_folder, model, prompt_hash, \
+                "INSERT INTO agent_prompt_snapshots (agent_id, context_key, model, prompt_hash, \
                                                     in_prompt) \
                  SELECT $1, 'g-forged', 'm', repeat('a', 64), '{}'::jsonb",
                 "INSERT INTO agent_succession (child_agent_id, parent_agent_id, group_folder, \
                                               snapshot_id) \
                  SELECT $1, $2, 'g-forged', $3",
+                "INSERT INTO agent_prompt_snapshot_parts (snapshot_id, part_name, blob_hash) \
+                 SELECT $1, 'forged', decode(repeat('ab', 32), 'hex')",
             ] {
                 let mut q = sqlx::query(stmt);
-                if stmt.contains("$3") {
+                if stmt.contains("'forged'") {
+                    q = q.bind(snapshot_id);
+                } else if stmt.contains("$3") {
                     q = q.bind(child.agent_id).bind(parent).bind(snapshot_id);
                 } else if stmt.contains("$1") {
                     q = q.bind(child.agent_id);
@@ -2813,7 +2824,7 @@ async fn an_application_session_reads_and_writes_no_lineage_row_directly(pool: P
         .await;
     assert_eq!(
         counts,
-        vec![0, 0, 0],
+        vec![0, 0, 0, 0],
         "an application session reads no lineage row"
     );
     for (t, r) in TABLES.iter().zip(inserts) {
@@ -2963,7 +2974,7 @@ async fn a_snapshot_only_moves_last_seen_forward_and_succession_never_changes(po
     };
     let backward = "UPDATE agent_prompt_snapshots SET last_seen = last_seen - interval '1 hour' \
           WHERE id = $1 AND agent_id = $2";
-    let host = "UPDATE agent_prompt_snapshots SET host_sha = 'x' WHERE id = $1 AND agent_id = $2";
+    let host = "UPDATE agent_prompt_snapshots SET host_meta = '{}' WHERE id = $1 AND agent_id = $2";
     let succ_update = "UPDATE agent_succession SET group_folder = 'g-moved' \
                         WHERE snapshot_id = $1 AND child_agent_id = $2";
     let succ_delete = "DELETE FROM agent_succession WHERE snapshot_id = $1 AND child_agent_id = $2";

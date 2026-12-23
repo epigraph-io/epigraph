@@ -1,8 +1,10 @@
 //! Claim repository for database operations
 
 use crate::errors::DbError;
+use crate::repos::claim_embedding::{drop_space_vectors_cte, LOCK_CLAIM_TO_RETIRE};
 use crate::repos::claim_role::is_compound_sql;
 use crate::repos::edge_signature::EdgeSigningKey;
+use crate::repos::embedding_space::{StoredSpace, VectorSource};
 use crate::repos::vector_scan::{
     begin_exact_vector_scan, begin_iterative_hnsw, exact_retry_or_first_pass,
 };
@@ -130,7 +132,7 @@ macro_rules! claim_row_columns {
 /// both together: a write path that skipped less than this predicate would pay
 /// to embed claims the enumerator never would, and one that skipped more would
 /// leave a gap the enumerator then fills.
-const EMBEDDABLE_POPULATION: &str = "COALESCE(is_current, true) = true \
+pub(crate) const EMBEDDABLE_POPULATION: &str = "COALESCE(is_current, true) = true \
      AND NOT ('telemetry' = ANY(labels)) \
      AND (properties->>'event') IS NULL \
      AND NOT EXISTS ( \
@@ -1606,7 +1608,7 @@ pub const SUPERSEDE_ACT_KEY_RESERVED: &str =
 /// | `ingest_written` | 198/208 `edges_ingest_written_guard`, `IWE01` | [`crate::INGEST_WRITTEN_SETTING`] |
 /// | `supersede_act` | 399 `edges_reserved_act_keys_guard`, `REK01` | [`SUPERSEDE_ACT_SETTING`] |
 /// | `ingested_by`, `created_claim`, `ingest_authors` on `paper -ingested_claim-> claim` | 399, `REK02` | [`crate::INGEST_RECORD_SETTING`] |
-/// | `ingested_by`, `replaces_author` on `agent -authored-> paper` | 399, `REK03` | [`crate::INGEST_AUTHORSHIP_SETTING`] |
+/// | `ingested_by`, `replaces_author` on `agent -authored-> paper` (`replaces_author` also on `agent -author_replacement-> paper`) | 399, `REK03` | [`crate::INGEST_AUTHORSHIP_SETTING`] |
 ///
 /// Each owning act declares its setting with `set_config(.., true)` around its
 /// own INSERT, inside a savepoint of its own, and clears it again. KNOWN
@@ -1747,10 +1749,30 @@ pub(crate) const STEP_LINEAGE_FROZEN_RELATIONSHIPS: &[&str] =
 /// set is closed: `task`, `event`, `experiment` and `analysis` nodes are
 /// plans, announcements or interpretations, not records of one execution, and
 /// keep moving with the head until a decision names them. An execution record
-/// stored as a CLAIM (an actual, an observation) carries no row marker this
-/// rule can read; it is not covered here.
+/// stored as a CLAIM (an actual, an observation) is told by its label, and
+/// only on a workflow step: see [`EXECUTION_RECORD_CLAIM_LABELS`].
 pub(crate) const EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] =
     &["activity", "span", "experiment_result"];
+
+/// Labels that mark a CLAIM as the record of one execution: what was actually
+/// done (`actual`) and what was seen (`observation`). When the retired claim is
+/// a workflow STEP, [`migrate_superseded_edges`] leaves every edge between it
+/// and a claim carrying one of these labels on the retired step, in either
+/// direction and whatever the relationship (backlog 4cca5b35).
+///
+/// The rule is limited to steps, unlike [`EXECUTION_RECORD_ENDPOINT_TYPES`]:
+/// an observation also supports ordinary claims, and that support follows a
+/// restated hypothesis. A step is a claim with a `step_lineage_id`, or one a
+/// workflow `executes` (tested on the retired claim and its replacements,
+/// because a plain supersede moves that edge and a replay must classify the
+/// pair the same way). Superseding the record claim itself is not covered: its
+/// edges follow its revision, still pointing at the step that ran.
+pub(crate) const EXECUTION_RECORD_CLAIM_LABELS: &[&str] = &["actual", "observation"];
+
+/// Relationships that state how an execution differed from the step it ran.
+/// Left on a retired workflow step in either direction, whatever the other
+/// endpoint; the same step test as [`EXECUTION_RECORD_CLAIM_LABELS`].
+pub(crate) const STEP_EXECUTION_RECORD_RELATIONSHIPS: &[&str] = &["deviates_from"];
 
 /// Relationships every replacement of a NON-PUBLIC claim leaves on the retired
 /// claim, in either direction: a supersession ([`migrate_superseded_edges`]),
@@ -1854,7 +1876,7 @@ pub(crate) const INGEST_WRITTEN_FROZEN_LABEL: &str =
 /// other writers own; since migration 117 a non-privileged session's
 /// statements would match only its own rows and leave the rest behind with no
 /// error, so they refuse instead of doing part of the job.
-async fn require_privileged_session(
+pub(crate) async fn require_privileged_session(
     conn: &mut sqlx::PgConnection,
     what: &str,
 ) -> Result<(), DbError> {
@@ -2029,7 +2051,7 @@ pub struct PatchClaimDiff {
 /// [`ClaimRepository::create_with_id_if_absent_signed_conn`]). The caller
 /// vouches that `signer_id` is the agent whose registered key is
 /// `public_key`; `verify_claim` re-checks that pairing on every read.
-fn v1_claim_signature_to_store(
+pub(super) fn v1_claim_signature_to_store(
     public_key: &[u8; 32],
     digest: &[u8; 32],
     signature: Option<[u8; 64]>,
@@ -2519,6 +2541,17 @@ impl ClaimRepository {
     /// forces the grounding edge public, leaving the `claims` predicate as the
     /// only thing that can exclude the row.
     ///
+    /// # The audience, as well as the viewer
+    ///
+    /// The score computed from these rows is stored on the hypothesis, so
+    /// everyone who reads the hypothesis reads it. A neighbour therefore counts
+    /// only when the hypothesis's readers may read it too: `audience` is the
+    /// hypothesis's own scope, `None` for a public one (public neighbours and
+    /// public grounding edges only) and `Some(group)` for one private to
+    /// `group` (public, or that group's). It narrows what `viewer` admits and
+    /// never widens it, and it is what narrows an operator's maintenance
+    /// viewer, whose own predicate is empty (backlog 2e64b8a2).
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     pub async fn grounded_neighborhood<'e, E: sqlx::PgExecutor<'e>>(
@@ -2528,6 +2561,7 @@ impl ClaimRepository {
         exclude: Uuid,
         min_similarity: f64,
         limit: i64,
+        audience: Option<Uuid>,
     ) -> Result<Vec<GroundedNeighbor>, DbError> {
         let sql = viewer.splice(
             r#"
@@ -2544,6 +2578,10 @@ impl ClaimRepository {
                     AND e.source_type IN ('paper', 'evidence', 'analysis')
                     AND e.relationship IN ('asserts', 'SUPPORTS', 'supports', 'concludes', 'provides_evidence')
                     /* {EDGE_VISIBILITY:e} */
+                    AND (e.visibility = 'public'
+                         OR (e.owner_group_id = $5
+                             AND (e.co_owner_group_id IS NULL
+                                  OR e.co_owner_group_id = $5)))
                     AND NOT EXISTS (
                         SELECT 1 FROM evidence pe
                         WHERE e.source_type = 'evidence'
@@ -2552,17 +2590,19 @@ impl ClaimRepository {
                                OR pe.properties->>'source' = 'mcp-memorize')
                     )
               )
+              AND (c.visibility = 'public' OR c.owner_group_id = $5)
               /* {VISIBILITY:c} */
             ORDER BY similarity DESC
             LIMIT $4
             "#,
-            5,
+            6,
         );
         let mut q = sqlx::query_as::<_, GroundedNeighbor>(&sql)
             .bind(query_vector)
             .bind(exclude)
             .bind(min_similarity)
-            .bind(limit);
+            .bind(limit)
+            .bind(audience);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
@@ -4714,6 +4754,65 @@ impl ClaimRepository {
                 });
             }
         };
+        Self::search_by_embedding_from(
+            conn,
+            viewer,
+            VectorSource::Column(column),
+            query_embedding_pgvector,
+            limit,
+            paper_doi_filter,
+            since,
+            scope,
+        )
+        .await
+    }
+
+    /// [`Self::search_by_embedding_since_conn`] over `space`'s vectors. The
+    /// query vector must be from the same space.
+    ///
+    /// # Errors
+    /// As [`Self::search_by_embedding_since`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_by_embedding_in_space_since_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        space: &StoredSpace,
+        query_embedding_pgvector: &str,
+        limit: i64,
+        paper_doi_filter: Option<&str>,
+        since: Option<DateTime<Utc>>,
+        scope: EmbeddingSeedScope,
+    ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
+        Self::search_by_embedding_from(
+            conn,
+            viewer,
+            VectorSource::Space(space),
+            query_embedding_pgvector,
+            limit,
+            paper_doi_filter,
+            since,
+            scope,
+        )
+        .await
+    }
+
+    /// The one flat kNN statement behind both, reading `source`.
+    #[allow(clippy::too_many_arguments)]
+    async fn search_by_embedding_from(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        source: VectorSource<'_>,
+        query_embedding_pgvector: &str,
+        limit: i64,
+        paper_doi_filter: Option<&str>,
+        since: Option<DateTime<Utc>>,
+        scope: EmbeddingSeedScope,
+    ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
+        let (from, vector, present) = (
+            source.relation_sql(),
+            source.vector_sql(),
+            source.present_sql(),
+        );
 
         // Two query shapes — paper-filter vs no-filter — to keep both
         // index-friendly. In the `Paragraphs` scope the shared WHERE
@@ -4743,9 +4842,9 @@ impl ClaimRepository {
             format!(
                 r#"
                 SELECT c.id AS claim_id,
-                       1 - (c.{column} <=> $1::vector) AS similarity
-                FROM claims c
-                WHERE {level_clause} c.{column} IS NOT NULL
+                       1 - ({vector} <=> $1::vector) AS similarity
+                FROM {from}
+                WHERE {level_clause} {present}
                   AND c.is_current
                   AND ($3::timestamptz IS NULL OR c.created_at >= $3::timestamptz)
                   AND EXISTS (
@@ -4756,7 +4855,7 @@ impl ClaimRepository {
                         AND {doi_matches}
                   )
                   /* {{VISIBILITY:c}} */
-                ORDER BY c.{column} <=> $1::vector
+                ORDER BY {vector} <=> $1::vector
                 LIMIT $2
                 "#
             )
@@ -4764,13 +4863,13 @@ impl ClaimRepository {
             format!(
                 r#"
                 SELECT c.id AS claim_id,
-                       1 - (c.{column} <=> $1::vector) AS similarity
-                FROM claims c
-                WHERE {level_clause} c.{column} IS NOT NULL
+                       1 - ({vector} <=> $1::vector) AS similarity
+                FROM {from}
+                WHERE {level_clause} {present}
                   AND c.is_current
                   AND ($3::timestamptz IS NULL OR c.created_at >= $3::timestamptz)
                   /* {{VISIBILITY:c}} */
-                ORDER BY c.{column} <=> $1::vector
+                ORDER BY {vector} <=> $1::vector
                 LIMIT $2
                 "#
             )
@@ -4811,7 +4910,8 @@ impl ClaimRepository {
         let rows = fetched?;
         // See "Exact retry" above. The 3072d column has no ANN index, so its
         // first pass was already exact.
-        if column == "embedding" && (rows.len() as i64) < limit {
+        if !matches!(source, VectorSource::Column("embedding_3072")) && (rows.len() as i64) < limit
+        {
             let mut tx = begin_exact_vector_scan(&mut *conn).await?;
             let retried = build!().fetch_all(&mut *tx).await;
             tx.rollback().await?;
@@ -4895,6 +4995,33 @@ impl ClaimRepository {
         tags: Option<&[String]>,
         agent_id: Option<Uuid>,
     ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
+        Self::search_by_embedding_scoped_in_space(
+            conn,
+            viewer,
+            None,
+            query_embedding_pgvector,
+            limit,
+            tags,
+            agent_id,
+        )
+        .await
+    }
+
+    /// [`Self::search_by_embedding_scoped`] over `space`'s vectors (`None`,
+    /// the default space, runs that function's statement unchanged). The query
+    /// vector must be from the same space.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub async fn search_by_embedding_scoped_in_space(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        space: Option<&StoredSpace>,
+        query_embedding_pgvector: &str,
+        limit: i64,
+        tags: Option<&[String]>,
+        agent_id: Option<Uuid>,
+    ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
         // Empty tag slice scopes to nothing meaningful (`@> '{}'` is all rows);
         // collapse it to None so the IS NULL branch short-circuits.
         let tags_owned: Option<Vec<String>> = match tags {
@@ -4902,19 +5029,27 @@ impl ClaimRepository {
             _ => None,
         };
 
+        let source = VectorSource::of(space);
+        let (from, vector, present) = (
+            source.relation_sql(),
+            source.vector_sql(),
+            source.present_sql(),
+        );
         let sql = viewer.splice(
-            r#"
+            &format!(
+                r#"
             SELECT c.id AS claim_id,
-                   1 - (c.embedding <=> $1::vector) AS similarity
-            FROM claims c
-            WHERE c.embedding IS NOT NULL
+                   1 - ({vector} <=> $1::vector) AS similarity
+            FROM {from}
+            WHERE {present}
               AND c.is_current
               AND ($3::text[] IS NULL OR c.labels @> $3::text[])
               AND ($4::uuid IS NULL OR c.agent_id = $4::uuid)
-              /* {VISIBILITY:c} */
-            ORDER BY c.embedding <=> $1::vector
+              /* {{VISIBILITY:c}} */
+            ORDER BY {vector} <=> $1::vector
             LIMIT $2
-            "#,
+            "#
+            ),
             5,
         );
         // A macro, not a closure: a closure returning a query that borrows its
@@ -6835,6 +6970,40 @@ impl ClaimRepository {
         row.map(ClaimRow::into_claim).transpose()
     }
 
+    /// The id of a CURRENT claim with this `content_hash` owned by
+    /// `owner_group`, by any author, among those `viewer` may read. `None`
+    /// when there is none.
+    ///
+    /// The dedup probe of a write whose unit is the owning team, not the
+    /// author (`POST /api/v1/skills/share`). A caller that inserts on a miss
+    /// first takes [`Self::lock_content_hash_agents`] for `(hash, owner_group)`
+    /// and `(hash, author)`.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    pub async fn find_current_by_content_hash_and_owner(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        content_hash: &[u8],
+        owner_group: Uuid,
+    ) -> Result<Option<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT c.id FROM claims c \
+              WHERE c.content_hash = $1 AND c.owner_group_id = $2 \
+                AND COALESCE(c.is_current, true) \
+                /* {VISIBILITY:c} */ \
+              ORDER BY c.created_at, c.id LIMIT 1",
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(content_hash)
+            .bind(owner_group);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(&mut *conn).await?)
+    }
+
     /// Serialize every find-then-insert of one `(content_hash, agent_id)` for
     /// the rest of the caller's CURRENT TRANSACTION.
     ///
@@ -6879,10 +7048,13 @@ impl ClaimRepository {
     /// (`if_not_exists=false`), the legacy content-hash creates
     /// ([`Self::create_conn`], and [`Self::create`] / [`Self::create_with_tx`],
     /// which delegate to it), [`Self::consolidate_act_conn`]'s "identical
-    /// merged claim already exists" probe, and the `method_search` maintenance
-    /// binary in `epigraph-cli`. Each takes it BEFORE the find that decides its
-    /// insert, and before any row lock of its own. `create_conn` and
-    /// `method_search` first run an unlocked find that answers only a hit.
+    /// merged claim already exists" probe, the `method_search` maintenance
+    /// binary in `epigraph-cli`, and `POST /api/v1/skills/share`, which locks
+    /// its author's pair and, because its unit is the owning team, also the pair
+    /// with the TEAM's id in the agent's place.
+    /// Each takes it BEFORE the find that decides its insert, and before any row
+    /// lock of its own. `create_conn` and `method_search` first run an unlocked
+    /// find that answers only a hit.
     ///
     /// Writers that do not take it:
     ///
@@ -7691,6 +7863,42 @@ impl ClaimRepository {
 
         Ok(row.0)
     }
+
+    /// Whether everyone who may read claim `of` may also read `claim_id`, and
+    /// `viewer` reads both: `claim_id` is public, or `of` is private to the
+    /// group that owns `claim_id`. `false` for a missing claim.
+    ///
+    /// For naming one claim in a row stored on another, which every reader of
+    /// the second reads (the audience rule of [`Self::grounded_neighborhood`]).
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    pub async fn readable_by_readers_of<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+        of: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM claims c, claims h
+                WHERE c.id = $1
+                  AND h.id = $2
+                  AND (c.visibility = 'public'
+                       OR (h.visibility = 'group' AND c.owner_group_id = h.owner_group_id))
+                  /* {VISIBILITY:c} */
+                  /* {VISIBILITY:h} */
+            )
+            "#,
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(claim_id).bind(of);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
 }
 
 impl ClaimRepository {
@@ -7976,6 +8184,44 @@ impl ClaimRepository {
         }
         let row: Option<(String,)> = q.fetch_optional(executor).await?;
         Ok(row.map(|(content,)| content))
+    }
+
+    /// [`claim_text_if_embedding_missing`](Self::claim_text_if_embedding_missing)
+    /// for a bulk backfill, which also leaves out the plan of a workflow that
+    /// opted out of embedding: the condition of
+    /// [`find_claims_needing_embeddings`](Self::find_claims_needing_embeddings)
+    /// for one claim, as of now. A backfill reads each text here just before it
+    /// sends it, because its selection can be hours old by then.
+    ///
+    /// Maintenance only: under row security a hidden opted-out workflow would
+    /// not exclude its plan.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn claim_text_to_backfill<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<String>, DbError> {
+        debug_assert!(
+            viewer.is_bypass(),
+            "claim_text_to_backfill reads every workflow's opt-out; a Scoped viewer's row \
+             security would hide an opted-out plan from it"
+        );
+        let sql = viewer.splice(
+            &format!(
+                "SELECT content FROM claims WHERE id = $1 AND embedding IS NULL \
+                 AND {EMBEDDABLE_POPULATION} AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
+                 /* {{VISIBILITY:claims}} */"
+            ),
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, String>(&sql).bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?)
     }
 
     /// Read a claim's cached CDST classification label (`supported` |
@@ -8595,6 +8841,45 @@ impl ClaimRepository {
                 });
             }
         };
+        Self::pairwise_cosine_distance_from(
+            executor,
+            viewer,
+            claim_ids,
+            max_distance,
+            VectorSource::Column(column),
+        )
+        .await
+    }
+
+    /// [`Self::pairwise_cosine_distance_at_dim`] over `space`'s vectors.
+    ///
+    /// # Errors
+    /// As [`Self::pairwise_cosine_distance_at_dim`], minus the `dim` check.
+    pub async fn pairwise_cosine_distance_in_space<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_ids: &[Uuid],
+        max_distance: f64,
+        space: &StoredSpace,
+    ) -> Result<Vec<ClaimPairDistance>, DbError> {
+        Self::pairwise_cosine_distance_from(
+            executor,
+            viewer,
+            claim_ids,
+            max_distance,
+            VectorSource::Space(space),
+        )
+        .await
+    }
+
+    /// The one pairwise statement behind both, reading `source`.
+    async fn pairwise_cosine_distance_from<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_ids: &[Uuid],
+        max_distance: f64,
+        source: VectorSource<'_>,
+    ) -> Result<Vec<ClaimPairDistance>, DbError> {
         if claim_ids.len() < 2 {
             return Ok(vec![]);
         }
@@ -8611,6 +8896,22 @@ impl ClaimRepository {
             });
         }
 
+        // Each side's vector, whether it has one, and the join that brings a
+        // space's row into scope (none for a column).
+        let side = |n: u8| match source {
+            VectorSource::Column(column) => (
+                String::new(),
+                format!("c{n}.{column}"),
+                format!("c{n}.{column} IS NOT NULL"),
+            ),
+            VectorSource::Space(space) => (
+                format!(" JOIN claim_embeddings v{n} ON v{n}.claim_id = c{n}.id"),
+                space.vector_sql(&format!("v{n}")),
+                space.rows_sql(&format!("v{n}")),
+            ),
+        };
+        let ((join1, vector1, present1), (join2, vector2, present2)) = (side(1), side(2));
+
         // `{{VISIBILITY:…}}` is doubled because this is now a `format!`
         // template; see `search_by_embedding_since` for the same doubling and
         // why `visibility_lint.rs` normalises it before matching. Both aliases
@@ -8623,16 +8924,16 @@ impl ClaimRepository {
             SELECT
                 c1.id AS claim_a,
                 c2.id AS claim_b,
-                (c1.{column} <=> c2.{column})::float8 AS distance
+                ({vector1} <=> {vector2})::float8 AS distance
             FROM claims c1
-            JOIN claims c2 ON c1.id < c2.id
+            JOIN claims c2 ON c1.id < c2.id{join1}{join2}
             WHERE c1.id = ANY($1)
               AND c2.id = ANY($1)
-              AND c1.{column} IS NOT NULL
-              AND c2.{column} IS NOT NULL
-              AND (c1.{column} <=> c2.{column}) < $2
+              AND {present1}
+              AND {present2}
+              AND ({vector1} <=> {vector2}) < $2
               /* {{VISIBILITY:c1}} */ /* {{VISIBILITY:c2}} */
-            ORDER BY (c1.{column} <=> c2.{column})
+            ORDER BY ({vector1} <=> {vector2})
             "#
             ),
             3,
@@ -8822,8 +9123,10 @@ impl ClaimRepository {
             // `retired_into` is pointed at the successor once it exists, as
             // in `supersede_act_conn`.
             let retire_sql = format!(
-                "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
+                "{drop_space_vectors}\
+                 UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
                  {record}, updated_at = NOW() WHERE id = $1",
+                drop_space_vectors = drop_space_vectors_cte("= $1"),
                 record = retirement_record_set_sql("$2", "NULL", "$3"),
             );
             let retired = sqlx::query(&retire_sql)
@@ -9596,7 +9899,10 @@ impl ClaimRepository {
     /// between, or because the database refused the write.
     ///
     /// The writable test is `owner_group_id = ANY(viewer.writable_groups())`,
-    /// the rule `claims_tenancy`'s `WITH CHECK` applies to a stamped UPDATE.
+    /// the rule `claims_tenancy`'s `WITH CHECK` applies to a stamped UPDATE. A
+    /// maintenance viewer has no writable set to test and is not limited by
+    /// one ([`Viewer::writable_bind`](crate::visibility::Viewer::writable_bind)
+    /// is `None`), so its answer turns on the status alone.
     /// No row lock is taken: `FOR UPDATE` under row security would hide a row
     /// the viewer may read but not update, turning a 403 into a 404. The
     /// conditional write takes the lock.
@@ -9626,7 +9932,11 @@ impl ClaimRepository {
         }
         Ok(match q.fetch_optional(executor).await? {
             None => PromotionStanding::NotFound,
-            Some((owner_group_id, _)) if !viewer.writable_groups().contains(&owner_group_id) => {
+            Some((owner_group_id, _))
+                if viewer
+                    .writable_bind()
+                    .is_some_and(|w| !w.contains(&owner_group_id)) =>
+            {
                 PromotionStanding::NotWritable { owner_group_id }
             }
             Some((_, true)) => PromotionStanding::AlreadyPromoted,
@@ -10263,10 +10573,12 @@ impl ClaimRepository {
         // exists already) lands in the same statement.
         if mode.retires_sources() {
             let retire_sql = format!(
-                "UPDATE claims \
+                "{drop_space_vectors}\
+                 UPDATE claims \
                  SET supersedes = $1, is_current = false, embedding = NULL, \
                      embedding_3072 = NULL, {record}, updated_at = NOW() \
                  WHERE id = ANY($2)",
+                drop_space_vectors = drop_space_vectors_cte("= ANY($2)"),
                 record = retirement_record_set_sql("$3", "$1", "$4"),
             );
             sqlx::query(&retire_sql)

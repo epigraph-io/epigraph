@@ -310,6 +310,7 @@ async fn stdio_never_elevates(pool: PgPool) {
 
 fn recall_params(query: &str) -> epigraph_mcp::types::RecallParams {
     epigraph_mcp::types::RecallParams {
+        space: None,
         query: query.to_string(),
         min_truth: Some(0.0),
         limit: Some(10),

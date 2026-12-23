@@ -102,6 +102,11 @@ const BINS: &[(&str, Option<&str>, &str)] = &[
         "src/bin/embed_backfill.rs",
     ),
     (
+        "embedding_audit",
+        Some(env!("CARGO_BIN_EXE_embedding_audit")),
+        "src/bin/embedding_audit.rs",
+    ),
+    (
         "enqueue_job",
         Some(env!("CARGO_BIN_EXE_enqueue_job")),
         "src/bin/enqueue_job.rs",

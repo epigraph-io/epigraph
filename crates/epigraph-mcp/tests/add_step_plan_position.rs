@@ -124,6 +124,7 @@ async fn an_inserted_step_is_at_its_position_for_every_plan_order_reader(pool: P
         &server,
         &viewer,
         FindWorkflowParams {
+            space: None,
             portability: None,
             goal: goal.clone(),
             limit: Some(5),

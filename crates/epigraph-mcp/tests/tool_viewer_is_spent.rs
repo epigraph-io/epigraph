@@ -402,7 +402,8 @@ struct ViewerFn {
 // `recall_context.rs`: `tools::recall`'s `recall_with_context` core with its
 // batched context read (backlog e4437f4d); `ingest_walk.rs` and
 // `ingest_authors.rs`: `tools::ingestion`'s document walk and its author
-// resolution (backlog 15f37caf); `rulings_docket/read.rs` and
+// resolution (backlog 15f37caf); `ingest_request.rs`: its request, preflight
+// and waited or queued answer (backlog fff61b9e); `rulings_docket/read.rs` and
 // `rulings_docket/record.rs`: the Rulings Docket cores `tools::docket` and the
 // API's docket routes share (backlog 3ed8be55).
 const MOVED_TOOL_MODULES: &[&str] = &[
@@ -417,6 +418,7 @@ const MOVED_TOOL_MODULES: &[&str] = &[
     "recall_context.rs",
     "ingest_walk.rs",
     "ingest_authors.rs",
+    "ingest_request.rs",
     "rulings_docket/read.rs",
     "rulings_docket/record.rs",
 ];
@@ -1083,20 +1085,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `ClaimRepository::update_labels_conn`, `ClaimRepository::update_trace_id_conn`,
     // `EvidenceRepository::create_with_source_url`,
     // `ReasoningTraceRepository::create_with_reasoning_type`,
-    // `claim_helper::emit_verb_edge_best_effort`; authority:
-    // `claim_helper::claim_tenancy_report`; no SQL: `submission_evidence` (builds and signs
-    // the evidence row in memory).
+    // `emit_verb_edge_best_effort`; authority: `claim_tenancy_report`; no SQL:
+    // `submission_evidence` (builds and signs the evidence row in memory).
+    // (Keyed by its service-crate path since backlog 371bd58a moved it.)
     (
-        "claims.rs",
+        "epigraph-service/src/claims.rs",
         "write_submission",
         &[
             "ClaimRepository::update_labels_conn",
             "ClaimRepository::update_trace_id_conn",
             "EvidenceRepository::create_with_source_url",
             "ReasoningTraceRepository::create_with_reasoning_type",
-            "claim_helper::claim_tenancy_report",
-            "claim_helper::emit_verb_edge_best_effort",
-            "claim_helper::emit_verb_edge_best_effort",
+            "claim_tenancy_report",
+            "emit_verb_edge_best_effort",
+            "emit_verb_edge_best_effort",
             "submission_evidence",
         ],
     ),
@@ -1262,7 +1264,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "auto_wire_ds_update_filed_on",
         &[
             "FrameRepository::assign_claim",
-            "FrameRepository::assign_claim",
             "MassFunctionRepository::store_for_evidence",
             "MassFunctionRepository::store_with_perspective",
             "MassFunctionRepository::update_claim_belief",
@@ -1278,6 +1279,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "ensure_axis_frame",
         &["FrameRepository::create"],
     ),
+    // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_for_evidence`.
+    (
+        "epigraph-service/src/ds_auto.rs",
+        "wire_evidence_on_status_frame",
+        &[
+            "FrameRepository::assign_claim",
+            "MassFunctionRepository::store_for_evidence",
+        ],
+    ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`.
     (
         "epigraph-service/src/ds_auto.rs",
@@ -1289,20 +1299,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `EdgeRepository::retract_by_id`, `EdgeRepository::withdraw_edge_bbas_conn`;
     // opener: `claim_helper::begin_author_stamped_tx`; audit:
-    // `EventRepository::publish_or_log_conn`.
+    // `WriteRecord::edge_deleted`.
     (
         "edge_mutation.rs",
         "do_delete_edge",
         &[
             "EdgeRepository::retract_by_id",
             "EdgeRepository::withdraw_edge_bbas_conn",
-            "EventRepository::publish_or_log_conn",
+            "WriteRecord::edge_deleted",
             "claim_helper::begin_author_stamped_tx",
         ],
     ),
     // write: `EdgeRepository::update_valid_to_and_properties`,
     // `EdgeRepository::withdraw_edge_bbas_conn`; opener:
-    // `claim_helper::begin_author_stamped_tx`; audit: `EventRepository::publish_or_log_conn`;
+    // `claim_helper::begin_author_stamped_tx`; audit: `WriteRecord::edge_patched`;
     // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the database clock a
     // `valid_to: "now"` resolves to; it reads no row).
     (
@@ -1312,8 +1322,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::db_now",
             "EdgeRepository::update_valid_to_and_properties",
             "EdgeRepository::withdraw_edge_bbas_conn",
-            "EventRepository::publish_or_log_conn",
-            "EventRepository::publish_or_log_conn",
+            "WriteRecord::edge_patched",
             "claim_helper::begin_author_stamped_tx",
         ],
     ),
@@ -1494,6 +1503,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
+            "epigraph_db::record_author_replacement_signed_conn",
             "epigraph_ingest_executor::record_caller_authorship",
             "ingest_plan_for_scope",
             "label_resolved_claim",
@@ -1650,13 +1660,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // One batch row, the same steps as `do_link_epistemic`: write:
     // `upsert_link_edge`; authority: `EdgeRepository::owned_by_session`; audit:
-    // `announce_link_edge`. The wire and the refold take the viewer.
+    // `record_link_edge`. The wire and the refold take the viewer.
     (
         "batch_link_epistemic.rs",
         "write_row",
         &[
             "EdgeRepository::owned_by_session",
-            "announce_link_edge",
+            "record_link_edge",
             "upsert_link_edge",
         ],
     ),
@@ -1666,15 +1676,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // stamped: `screen_compound_target` (`contradiction_guard::decide`, backlog b4c2fc2f:
     // the compound-target decomposition test for a `contradicts` / `refutes` edge, read on the
     // author-stamped transaction before any write; the text it screens is the target the caller
-    // already read through the viewer); audit: `announce_link_edge`
-    // (`EventRepository::publish_or_log_conn`).
+    // already read through the viewer); audit: `record_link_edge`
+    // (`WriteRecord::edge_created`).
     (
         "link_epistemic.rs",
         "do_link_epistemic",
         &[
             "EdgeRepository::owned_by_session",
-            "announce_link_edge",
             "claim_helper::begin_author_stamped_tx",
+            "record_link_edge",
             "screen_compound_target",
             "upsert_link_edge",
         ],
@@ -1922,15 +1932,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `emit_verb_edge_best_effort` (the AUTHORED edge, with the novelty
     // gate's telemetry since backlog c9e81bb0; `create_claim_idempotent` now
-    // delegates here).
+    // delegates here). (This entry and the next are keyed by their
+    // service-crate path since backlog 371bd58a moved them.)
     (
-        "src/claim_helper.rs",
+        "epigraph-service/src/claims.rs",
         "create_claim_idempotent_gated",
         &["emit_verb_edge_best_effort"],
     ),
     // write: `ClaimRepository::update_truth_value_conn`.
     (
-        "src/claim_helper.rs",
+        "epigraph-service/src/claims.rs",
         "wire_ds_for_new_claim_in_tx",
         &["ClaimRepository::update_truth_value_conn"],
     ),
@@ -2118,16 +2129,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "PersonTeamGroupRepository::my_invitations_conn",
         ],
     ),
-    // write: `visibility_act::narrow_claims` (396's definer, on the stamped transaction: it
-    // classifies against the session's own readable groups and principal); opener:
-    // `claim_helper::begin_author_stamped_tx`.
+    // opener: `claim_helper::begin_author_stamped_tx`.
     (
         "visibility.rs",
         "narrow_claims",
-        &[
-            "claim_helper::begin_author_stamped_tx",
-            "visibility_act::narrow_claims",
-        ],
+        &["claim_helper::begin_author_stamped_tx"],
     ),
     // opener: `claim_helper::begin_author_stamped_tx`.
     (
@@ -2447,6 +2453,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "workflow_ingest::embed_created_workflow_claims",
             "workflow_ingest::store_workflow_goal_embedding",
         ],
+    ),
+    // untenanted: `EmbeddingSpaceRepository::list` reads `embedding_spaces`, the registry of
+    // embedding spaces, which names no claim and no group.
+    (
+        "epigraph-service/src/spaces.rs",
+        "resolve_space",
+        &["EmbeddingSpaceRepository::list"],
     ),
 ];
 

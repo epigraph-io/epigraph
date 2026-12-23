@@ -610,7 +610,7 @@ An APPLICATION session with NO principal (a write on an unstamped connection)
 is an unbound writer: refused `OPL01` once armed, so a path that forgot to
 stamp its viewer fails closed instead of writing as the author its request
 named (with the valve open, the author is then the one checked). The REST
-handlers that take the author from the request (`POST /api/v1/claims`,
+handlers whose request may name an author (`POST /api/v1/claims`,
 `/api/v1/submit/packet`, `/api/v1/hypothesis`, `/api/v1/policy-challenges`)
 write on a transaction stamped with the caller's viewer, so the caller is the
 writer the trigger binds; any other claim write on an unstamped application
@@ -2638,6 +2638,7 @@ a future change to any of these tables can be checked against it.
 | `claims.content_tsv` | follows `content` — `GENERATED ALWAYS`, no code | yes, the same way |
 | `claims.embedding` | → `NULL` | via an enqueued `embedding_generation` job, which a registered handler drains — but only on an instance whose embedding provider owns this column; see the gaps below |
 | `claims.embedding_3072` | → `NULL` | **not restored** — see the gap below |
+| `claim_embeddings` (per-space vectors, migration 420) | rows **DELETED** | **no**; the next `embed_backfill --space` run fills a local space again |
 | `claims.labels` | → `ARRAY[]::text[]`; ciphertext to `claim_encryption.encrypted_labels` | yes |
 | `claims.properties` | → `'{}'::jsonb`; ciphertext to `claim_encryption.encrypted_properties` | yes |
 | `claim_versions.content` | → sentinel; ciphertext to `claim_version_encryption` | yes |

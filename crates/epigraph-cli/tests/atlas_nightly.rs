@@ -2623,6 +2623,426 @@ async fn a_dry_run_never_calls_the_offbox_command(pool: PgPool) {
     }
 }
 
+/// The payload and `max_retries` of the pending `cluster_graph` jobs.
+async fn cluster_jobs(pool: &PgPool) -> Vec<(Value, i32)> {
+    sqlx::query_as(
+        "SELECT payload, max_retries FROM jobs WHERE job_type = 'cluster_graph' AND state = 'pending'",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the queue")
+}
+
+/// A fake split script: it signals `started`, waits for `go`, and then runs
+/// `end` (`$DIR` is the test's directory, `$MANIFEST` its manifest argument).
+fn waiting_split(dir: &std::path::Path, work: &std::path::Path, end: &str) -> OffBox {
+    let d = dir.display();
+    let python = dir.join("python.sh");
+    script(
+        &python,
+        &format!(
+            "DIR={d}\nMANIFEST=\"${{12}}\"\ntouch {d}/started\n\
+             while [ ! -f {d}/go ]; do sleep 0.1; done\n{end}"
+        ),
+    );
+    let mut hook = offbox(std::path::PathBuf::from("/bin/true"), work.to_path_buf());
+    hook.theme_cap_split = Some(ThemeCapSplit {
+        python,
+        script: std::path::PathBuf::from("theme_cap_split.py"),
+    });
+    hook
+}
+
+async fn split_started(dir: &std::path::Path) {
+    while !dir.join("started").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// The manifest `theme_cap_split.py` writes, as far as the nightly reads it.
+fn split_manifest(dir: &std::path::Path, parent: Uuid, part: Uuid) {
+    let doc = serde_json::json!({
+        "format": "theme-cap-manifest/1",
+        "themes": [{"parent_id": parent, "kept_claim_ids": [],
+                    "new_parts": [{"theme_id": part, "claim_ids": []}]}],
+        "touched_theme_ids": [parent, part],
+        "rebuild_next": ["the first step", "the second step"],
+    });
+    std::fs::write(dir.join("manifest.json"), doc.to_string()).unwrap();
+}
+
+/// What the night reports of a committed split with that manifest.
+fn rebuild_needed(parent: Uuid, part: Uuid) -> Value {
+    serde_json::json!({
+        "status": "needed",
+        "touched_theme_ids": [parent, part],
+        "rebuild_next": ["the first step", "the second step"],
+    })
+}
+
+/// A split script that fails after its commit reached the server still leaves
+/// stale neighbourhoods: the night reads the new part's id from the manifest,
+/// waits for the split's transaction to end, and finds the part in the
+/// database. The script here fails while the test, holding the locks its
+/// apply would, has not committed yet.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_split_that_commits_and_then_fails_is_found_committed(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    let (dir, work) = (private_dir(), private_dir());
+    let end = "cp $DIR/manifest.json \"$MANIFEST\"\ntouch $DIR/failed\nexit 1";
+    let o = NightOptions {
+        theme_cap: 80,
+        offbox: Some(waiting_split(&dir, &work, end)),
+        ..opts()
+    };
+    let commit = async {
+        split_started(&dir).await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM claim_themes WHERE id = $1 FOR UPDATE")
+            .bind(c.t1)
+            .execute(&mut *tx)
+            .await
+            .expect("lock the parent");
+        let part: Uuid = sqlx::query_scalar(
+            "INSERT INTO claim_themes (label, centroid) \
+             SELECT 'nightly t1 part 2', centroid FROM claim_themes WHERE id = $1 RETURNING id",
+        )
+        .bind(c.t1)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("create the part");
+        split_manifest(&dir, c.t1, part);
+        std::fs::write(dir.join("go"), b"").unwrap();
+        while !dir.join("failed").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // The night looks while this transaction is still open.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tx.commit().await.unwrap();
+        part
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    // The check pins its own isolation level.
+    sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let backend = namer();
+    let (outcome, part) = tokio::join!(run_night(&mut conn, &viewer, &backend, &o), commit);
+    let (s, ok) = outcome.unwrap();
+    let split = &s["themes"]["split"];
+    assert!(!ok, "a failed split must fail the night's status");
+    assert_eq!(split["status"], "failed", "{s:#}");
+    assert_eq!(split["committed"], true, "{s:#}");
+    assert_eq!(split["rebuild"], rebuild_needed(c.t1, part), "{s:#}");
+    for d in [&dir, &work] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// A split that wrote its manifest and then did not commit is not taken for a
+/// committed one, although an unrelated change brought its theme under the
+/// cap meanwhile.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_split_that_did_not_commit_is_not_reported_committed(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    let (dir, work) = (private_dir(), private_dir());
+    let end = "cp $DIR/manifest.json \"$MANIFEST\"\nexit 1";
+    let o = NightOptions {
+        theme_cap: 80,
+        offbox: Some(waiting_split(&dir, &work, end)),
+        ..opts()
+    };
+    let change = async {
+        split_started(&dir).await;
+        split_manifest(&dir, c.t1, Uuid::new_v4());
+        sqlx::query("UPDATE claims SET theme_id = $1 WHERE id = ANY($2)")
+            .bind(c.t2)
+            .bind(&c.b)
+            .execute(&pool)
+            .await
+            .expect("move some members elsewhere");
+        std::fs::write(dir.join("go"), b"").unwrap();
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let backend = namer();
+    let (outcome, ()) = tokio::join!(run_night(&mut conn, &viewer, &backend, &o), change);
+    let (s, ok) = outcome.unwrap();
+    let split = &s["themes"]["split"];
+    assert!(!ok);
+    assert_eq!(split["still_over_cap"], serde_json::json!([]), "{s:#}");
+    assert_eq!(split["committed"], false, "{s:#}");
+    assert!(split.get("rebuild").is_none(), "{s:#}");
+    assert_eq!(cluster_jobs(&pool).await, vec![]);
+    for d in [&dir, &work] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// An error in either read of the themes over the cap is reported and fails
+/// the night's status; the night still returns its summary, with what the
+/// split did when it is the read after it that fails.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_over_cap_read_does_not_lose_the_summary(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    let (dir, work) = (private_dir(), private_dir());
+    let part = theme(&pool, "nightly t1 part 2", 100).await;
+    split_manifest(&dir, c.t1, part);
+    let end = "cp $DIR/manifest.json \"$MANIFEST\"\necho '{\"status\": \"applied\"}'";
+    let o = NightOptions {
+        maps: Some(Vec::new()),
+        theme_cap: 80,
+        offbox: Some(waiting_split(&dir, &work, end)),
+        ..opts()
+    };
+    let break_the_read = async {
+        split_started(&dir).await;
+        sqlx::query("ALTER TABLE claims RENAME COLUMN is_current TO is_current_away")
+            .execute(&pool)
+            .await
+            .expect("break the read after the split");
+        std::fs::write(dir.join("go"), b"").unwrap();
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let backend = namer();
+    let (outcome, ()) = tokio::join!(run_night(&mut conn, &viewer, &backend, &o), break_the_read);
+    let (s, ok) = outcome.expect("the night returns its summary");
+    let split = &s["themes"]["split"];
+    assert!(!ok);
+    assert_eq!(split["status"], "applied", "{s:#}");
+    assert_eq!(split["committed"], true, "{s:#}");
+    assert!(split["still_over_cap_error"].is_string(), "{s:#}");
+
+    // The next night: the first read fails, so nothing is split.
+    std::fs::remove_file(dir.join("started")).unwrap();
+    let (s, ok) = run_night(&mut conn, &viewer, &backend, &o)
+        .await
+        .expect("the night returns its summary");
+    assert!(!ok);
+    assert!(s["themes"]["over_cap_error"].is_string(), "{s:#}");
+    assert!(s["themes"].get("split").is_none(), "{s:#}");
+    assert!(!dir.join("started").exists(), "nothing was split");
+    for d in [&dir, &work] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// Leave `theme` as a seal of its embedded members does: no embedded member,
+/// no centroid, and the seal's record naming it (the seal itself is tested in
+/// epigraph-db's seal_side_channels).
+async fn empty_by_seal(pool: &PgPool, theme: Uuid) {
+    use epigraph_db::repos::privatization::{
+        SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
+    };
+    for sql in [
+        "UPDATE claims SET embedding = NULL WHERE theme_id = $1",
+        "UPDATE claim_themes SET centroid = NULL, claim_count = 0 WHERE id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(theme)
+            .execute(pool)
+            .await
+            .expect("empty the theme");
+    }
+    let mut details = serde_json::Map::new();
+    details.insert(
+        SEAL_TOUCHED_THEME_IDS_KEY.to_string(),
+        serde_json::json!([theme]),
+    );
+    sqlx::query("INSERT INTO security_events (event_type, success, details) VALUES ($1, true, $2)")
+        .bind(SEAL_THEMES_TOUCHED_EVENT)
+        .bind(Value::Object(details))
+        .execute(pool)
+        .await
+        .expect("record the seal");
+}
+
+/// Backlog 288801f8: a theme a seal emptied (no centroid, no embedded member,
+/// named by the seal's record) is retired by the night, before the maps are
+/// read: team A's map, which drew it, is written without it, and its waiting
+/// members are unthemed. A dry run only lists it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_theme_a_seal_emptied_is_retired_and_leaves_the_map(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    build_all(&pool, &viewer, &c).await;
+    let a_map = AtlasMap::Team(c.a_team);
+    let t2_root = ("meaning".to_string(), root_id(a_map, M, c.t2));
+    assert!(
+        levels(&pool, latest(&pool, a_map).await)
+            .await
+            .contains_key(&t2_root),
+        "CALIBRATION: the map draws the theme before the seal"
+    );
+    empty_by_seal(&pool, c.t2).await;
+    let exists = || async {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM claim_themes WHERE id = $1)")
+            .bind(c.t2)
+            .fetch_one(&pool)
+            .await
+            .expect("look the theme up")
+    };
+
+    let dry = NightOptions {
+        apply: false,
+        ..opts()
+    };
+    let s = night(&pool, &viewer, &namer(), &dry).await;
+    let e = &s["themes"]["seal_emptied"];
+    assert_eq!(e["status"], "dry_run", "{s:#}");
+    assert_eq!(e["would_retire"], serde_json::json!([c.t2]), "{s:#}");
+    assert!(exists().await, "a dry run deletes nothing");
+
+    let s = night(&pool, &viewer, &namer(), &opts()).await;
+    let e = &s["themes"]["seal_emptied"];
+    assert_eq!(e["status"], "applied", "{s:#}");
+    assert_eq!(e["retired"], serde_json::json!([c.t2]), "{s:#}");
+    assert_eq!(
+        serde_json::from_value::<BTreeSet<Uuid>>(e["unthemed_claims"].clone()).unwrap(),
+        set(&c.t2c),
+        "{s:#}"
+    );
+    assert!(!exists().await, "the emptied theme is retired");
+    let themed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM claims WHERE id = ANY($1) AND theme_id IS NOT NULL",
+    )
+    .bind(&c.t2c)
+    .fetch_one(&pool)
+    .await
+    .expect("count the themed members");
+    assert_eq!(themed, 0, "its waiting members are unthemed");
+    assert_eq!(map_report(&s, a_map)["status"], "written", "{s:#}");
+    let after = levels(&pool, latest(&pool, a_map).await).await;
+    assert!(!after.contains_key(&t2_root));
+    assert!(
+        after.contains_key(&("meaning".to_string(), root_id(a_map, M, c.t1))),
+        "the map's other theme is still drawn"
+    );
+}
+
+/// A night with more emptied themes to retire than `max_retired_themes`
+/// retires none, names them and fails its status, and still builds its maps;
+/// a dry run says so too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_night_over_the_retire_limit_retires_nothing_and_fails(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    build_all(&pool, &viewer, &c).await;
+    empty_by_seal(&pool, c.t2).await;
+    empty_by_seal(&pool, c.t3).await;
+    let mut both = vec![c.t2, c.t3];
+    both.sort_unstable();
+    let o = NightOptions {
+        max_retired_themes: 1,
+        ..opts()
+    };
+    let dry = NightOptions {
+        apply: false,
+        ..o.clone()
+    };
+    let s = night(&pool, &viewer, &namer(), &dry).await;
+    assert_eq!(s["themes"]["seal_emptied"]["over_limit"], true, "{s:#}");
+
+    let mut conn = pool.acquire().await.unwrap();
+    let (s, ok) = run_night(&mut conn, &viewer, &namer(), &o).await.unwrap();
+    assert!(!ok, "a night over the limit must fail its status");
+    let e = &s["themes"]["seal_emptied"];
+    assert_eq!(e["status"], "over_limit", "{s:#}");
+    assert_eq!(e["not_retired"], serde_json::json!(both), "{s:#}");
+    assert_eq!(e["retired"], serde_json::json!([]), "{s:#}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM claim_themes WHERE id = ANY($1)")
+        .bind(&both)
+        .fetch_one(&pool)
+        .await
+        .expect("count the themes");
+    assert_eq!(left, 2);
+    assert_eq!(
+        map_report(&s, AtlasMap::Team(c.a_team))["status"],
+        "written",
+        "{s:#}"
+    );
+}
+
+/// A settle that fails (here: another session holds the batch lock past the
+/// settle's timeout) is reported and fails the night's status; the maps are
+/// still built.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_settle_fails_the_night_and_the_maps_are_still_built(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    build_all(&pool, &viewer, &c).await;
+    let mut batch = pool.begin().await.unwrap();
+    epigraph_db::repos::privatization::PrivatizationRepository::begin_batch_conn(&mut batch)
+        .await
+        .expect("take the batch lock");
+    let mut conn = pool.acquire().await.unwrap();
+    let backend = namer();
+    let o = opts();
+    let (s, ok) = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        run_night(&mut conn, &viewer, &backend, &o),
+    )
+    .await
+    .expect("the settle's wait for the batch lock is bounded")
+    .unwrap();
+    assert!(!ok, "a failed settle must fail the night's status");
+    assert_eq!(s["themes"]["seal_emptied"]["status"], "failed", "{s:#}");
+    for m in s["maps"].as_array().unwrap() {
+        assert_eq!(m["status"], "written", "{s:#}");
+    }
+    batch.rollback().await.unwrap();
+}
+
+/// The real binary, with the assignment step after the settle made to fail:
+/// no summary is printed, and stderr still names the retired theme and the
+/// unthemed claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_settles_record_survives_a_later_failure(pool: PgPool) {
+    use epigraph_cli::atlas_nightly::build::SETTLED_RECORD;
+    let c = Corpus::new(&pool).await;
+    empty_by_seal(&pool, c.t2).await;
+    claims(&pool, None, c.fa, None, 1, 0).await;
+    for sql in [
+        "CREATE FUNCTION refuse_assignment() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'no assignment tonight'; END $$",
+        "CREATE TRIGGER refuse_assignment BEFORE UPDATE OF theme_id ON claims \
+         FOR EACH ROW WHEN (NEW.theme_id IS NOT NULL) EXECUTE FUNCTION refuse_assignment()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect("arm the trap");
+    }
+    let url = fixture::database_url_for(&pool).await;
+    let done = tokio::process::Command::new(env!("CARGO_BIN_EXE_atlas_nightly"))
+        .args(["--apply", "--claude-bin", "/bin/false"])
+        .env("DATABASE_URL", &url)
+        .env("MAINTENANCE_DATABASE_URL", &url)
+        .output()
+        .await
+        .expect("run the binary");
+    let stderr = String::from_utf8_lossy(&done.stderr);
+    assert!(!done.status.success());
+    assert!(
+        done.stdout.is_empty(),
+        "CALIBRATION: no summary was printed"
+    );
+    let line = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix(SETTLED_RECORD))
+        .unwrap_or_else(|| panic!("no record of the settle: {stderr}"));
+    let record: Value = serde_json::from_str(line).expect("one JSON object");
+    assert_eq!(record["retired"], serde_json::json!([c.t2]));
+    assert_eq!(
+        serde_json::from_value::<BTreeSet<Uuid>>(record["unthemed_claims"].clone()).unwrap(),
+        set(&c.t2c)
+    );
+    assert!(
+        !line.contains("nightly t2"),
+        "the record holds ids, no label"
+    );
+}
+
 /// With `--theme-cap-split`, the themes over the cap are split through W1's
 /// `theme_cap_split.py offbox` (export, the command, apply) before the maps
 /// are built: called with exactly those themes, the cap, the command and a
@@ -2642,11 +3062,13 @@ async fn themes_over_the_cap_are_split_through_the_theme_cap_script(pool: PgPool
     script(
         &python,
         &format!(
-            "printf '%s\\n' \"$@\" > {}/split-args\n\
+            "printf '%s\\n' \"$@\" > {d}/split-args\ncp {d}/manifest.json \"${{12}}\"\n\
              echo '{{\"status\": \"applied\", \"manifest\": \"m.json\"}}'",
-            dir.display()
+            d = dir.display()
         ),
     );
+    let part = theme(&pool, "nightly t1 part 2", 100).await;
+    split_manifest(&dir, c.t1, part);
     let script_path = std::path::PathBuf::from("/opt/epigraph/scripts/theme_cap_split.py");
     let mut hook = offbox(cmd.clone(), work.clone());
     hook.theme_cap_split = Some(ThemeCapSplit {
@@ -2672,10 +3094,39 @@ async fn themes_over_the_cap_are_split_through_the_theme_cap_script(pool: PgPool
         serde_json::json!([c.t1])
     );
     assert!(!dir.join("split-args").exists());
+    assert_eq!(cluster_jobs(&pool).await, vec![]);
 
+    // By default a split's rebuild (backlog 30633061) is reported, not
+    // enqueued.
     let s = night(&pool, &viewer, &namer(), &o).await;
     assert_eq!(s["themes"]["split"]["status"], "applied", "{s:#}");
     assert_eq!(s["themes"]["split"]["report"]["manifest"], "m.json");
+    assert_eq!(
+        s["themes"]["split"]["rebuild"],
+        rebuild_needed(c.t1, part),
+        "{s:#}"
+    );
+    assert!(s["themes"]["split"].get("cluster_graph").is_none(), "{s:#}");
+    assert_eq!(cluster_jobs(&pool).await, vec![]);
+
+    // Asked for, its clustering run is enqueued, for one attempt.
+    let o = NightOptions {
+        enqueue_cluster_graph: true,
+        ..o
+    };
+    let s = night(&pool, &viewer, &namer(), &o).await;
+    assert_eq!(
+        s["themes"]["split"]["cluster_graph"]["status"], "enqueued",
+        "{s:#}"
+    );
+    assert_eq!(
+        s["themes"]["split"]["rebuild"],
+        rebuild_needed(c.t1, part),
+        "{s:#}"
+    );
+    let payload = serde_json::json!({"ClusterGraph": {"resolution": 1.0, "retain_runs": 3}});
+    let one = vec![(payload, 1)];
+    assert_eq!(cluster_jobs(&pool).await, one);
     let args: Vec<String> = std::fs::read_to_string(dir.join("split-args"))
         .unwrap()
         .lines()
@@ -2707,12 +3158,49 @@ async fn themes_over_the_cap_are_split_through_the_theme_cap_script(pool: PgPool
         "no theme needed a meaning tree"
     );
 
-    // A split that fails: reported, the night not ok, every map still built.
+    // The next split finds that job still pending and does not stack another.
+    let s = night(&pool, &viewer, &namer(), &o).await;
+    assert_eq!(
+        s["themes"]["split"]["cluster_graph"]["status"], "already_pending",
+        "{s:#}"
+    );
+    assert_eq!(cluster_jobs(&pool).await, one);
+    sqlx::query("DELETE FROM jobs")
+        .execute(&pool)
+        .await
+        .expect("clear the queue");
+
+    // One that cannot be enqueued: reported, and the night not ok.
+    sqlx::query(
+        "ALTER TABLE jobs ADD CONSTRAINT refuse_clustering CHECK (job_type <> 'cluster_graph')",
+    )
+    .execute(&pool)
+    .await
+    .expect("refuse the job");
+    {
+        let mut conn = pool.acquire().await.unwrap();
+        let (s, ok) = run_night(&mut conn, &viewer, &namer(), &o).await.unwrap();
+        assert!(!ok, "a rebuild that was not enqueued must fail the status");
+        assert_eq!(s["themes"]["split"]["status"], "applied", "{s:#}");
+        assert_eq!(
+            s["themes"]["split"]["cluster_graph"]["status"], "failed",
+            "{s:#}"
+        );
+    }
+    sqlx::query("ALTER TABLE jobs DROP CONSTRAINT refuse_clustering")
+        .execute(&pool)
+        .await
+        .expect("accept the job again");
+
+    // A split that fails: reported, the night not ok, every map still built,
+    // and nothing enqueued, since no theme was split.
     script(&python, "exit 1");
     let mut conn = pool.acquire().await.unwrap();
     let (s, ok) = run_night(&mut conn, &viewer, &namer(), &o).await.unwrap();
     assert!(!ok, "a failed split must fail the night's status");
     assert_eq!(s["themes"]["split"]["status"], "failed", "{s:#}");
+    assert!(s["themes"]["split"].get("cluster_graph").is_none(), "{s:#}");
+    assert_eq!(cluster_jobs(&pool).await, vec![]);
     for m in s["maps"].as_array().unwrap() {
         assert_ne!(m["status"], "failed", "{s:#}");
     }
@@ -2803,9 +3291,12 @@ async fn the_split_runs_before_the_maps_build_new_themes_through_the_hook(pool: 
         &python,
         &format!(
             "[ -f {d}/meaning-ran ] && exit 5\ntouch {d}/split-ran\n\
+             cp {d}/manifest.json \"${{12}}\"\n\
              echo '{{\"status\": \"applied\", \"manifest\": \"m.json\"}}'"
         ),
     );
+    let part = theme(&pool, "nightly t1 part 2", 100).await;
+    split_manifest(&dir, c.t1, part);
     let mut hook = offbox(cmd, work.clone());
     hook.theme_cap_split = Some(ThemeCapSplit {
         python,
@@ -2857,6 +3348,11 @@ async fn a_split_that_split_nothing_is_not_reported_applied(pool: PgPool) {
     };
     let s = night(&pool, &viewer, &namer(), &o).await;
     assert_eq!(s["themes"]["split"]["status"], "nothing to split", "{s:#}");
+    assert_eq!(
+        cluster_jobs(&pool).await,
+        vec![],
+        "a night that split nothing must not ask for a whole-graph re-cluster"
+    );
     for d in [&dir, &work] {
         std::fs::remove_dir_all(d).ok();
     }

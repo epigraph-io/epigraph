@@ -30,8 +30,12 @@
 //! comparisons that span an apply (migration 001's trigger stamps it, and no
 //! tool can put it back). `security_events` is compared on its own.
 
+mod follower_fixture;
 mod viewer_fixture;
 
+use follower_fixture::{
+    assert_every_follower_carries_its_parent, attach_to_every_parent, Follower,
+};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1381,6 +1385,91 @@ async fn linked_claims_across_batches_move_and_reverse_exactly(pool: PgPool) {
         &snapshot(&pool, true).await,
         "batch-size 1 reverse",
     );
+}
+
+/// Migration 457 (backlog 4e88eb1c): the same round trip, and the patches of
+/// the edge between the two claims. Between batches the edge is co-owned, so
+/// its patch stays with members of both groups; reversed, SRC alone reads it
+/// again, as before the move.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_linked_pairs_patch_returns_after_a_batch_size_1_reverse(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let client = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, created_at, updated_at) \
+         VALUES ($1, $1::text, '4e88eb1c-regroup-client', 'human', ARRAY['claims:write'], \
+                 ARRAY['claims:write'], 'active', now(), now())",
+    )
+    .bind(client)
+    .execute(&pool)
+    .await
+    .expect("an oauth client");
+    let mut rows = Vec::new();
+    for (action, payload) in [("create", None), ("patch", Some("{\"before\": \"x\"}"))] {
+        rows.push(
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO provenance_log \
+                   (record_type, record_id, action, submitted_by, principal_id, \
+                    authorization_chain, authorization_type, content_hash, provenance_sig, \
+                    token_jti, scopes_used, patch_payload) \
+                 VALUES ('edge', $1, $2, $3, $3, \
+                         ARRAY['00000000-0000-0000-0000-000000000001'::uuid], 'auto_policy', \
+                         '\\x00'::bytea, '\\x'::bytea, gen_random_uuid(), \
+                         ARRAY['claims:write'], $4::jsonb) RETURNING id",
+            )
+            .bind(fx.e_bs)
+            .bind(action)
+            .bind(client)
+            .bind(payload)
+            .fetch_one(&pool)
+            .await
+            .expect("a provenance row"),
+        );
+    }
+    let (create, both) = (vec![rows[0]], sorted(rows.clone()));
+    assert_eq!(
+        reads_as(&pool, &[fx.src], "provenance_log", &rows).await,
+        both
+    );
+
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.b, fx.s]);
+    let mf = dir.join("m.jsonl");
+    let r = regroup(
+        &pool,
+        Regroup {
+            ids: &ids,
+            src: fx.src,
+            dst: fx.dst,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(2),
+            extra: &["--batch-size", "1"],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(
+        reads_as(&pool, &[fx.dst], "provenance_log", &rows).await,
+        create,
+        "moved one end at a time, the patch stays with members of both groups"
+    );
+    assert_eq!(
+        reads_as(&pool, &[fx.src, fx.dst], "provenance_log", &rows).await,
+        both
+    );
+
+    let rv = reverse(&pool, &[&mf], &["--batch-size", "1"], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(
+        reads_as(&pool, &[fx.src], "provenance_log", &rows).await,
+        both,
+        "reversed, the source group reads its patch again"
+    );
+    assert!(reads_as(&pool, &[fx.dst], "provenance_log", &rows)
+        .await
+        .is_empty());
 }
 
 /// A re-run of the same list finds every claim already moved: nothing is
@@ -3264,4 +3353,59 @@ async fn every_batch_reports_how_long_it_held_the_instance_wide_locks(pool: PgPo
     );
     assert_eq!(transactions, 2, "{}", dry.show());
     assert!(dry.stdout.contains("at --batch-size 1"), "{}", dry.show());
+}
+
+/// The followers of every row a regroup and its reversal move. Here each moves
+/// once per batch, so this pins the count, not the per-step accounting (the
+/// re-own and restrict tests do that).
+async fn followers_survive_regroup_and_reverse(pool: PgPool, kind: Follower) {
+    let fx = seed(&pool).await;
+    // An edge whose other endpoint is not a claim, so the batch, not only the
+    // trigger, settles its tenancy.
+    let node = seed_node(&pool, "workflow", fx.src, "group").await;
+    typed_edge(&pool, fx.a, "claim", node, "workflow").await;
+    attach_to_every_parent(&pool, kind).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a, fx.b]);
+    let mf = dir.join("m.jsonl");
+    let before = snapshot(&pool, true).await;
+    let r = regroup(
+        &pool,
+        Regroup {
+            ids: &ids,
+            src: fx.src,
+            dst: fx.dst,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(2),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_ne!(
+        snapshot(&pool, true).await["evidence"],
+        before["evidence"],
+        "nothing moved"
+    );
+    assert_every_follower_carries_its_parent(&pool, "after the regroup").await;
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_same(
+        &before,
+        &snapshot(&pool, true).await,
+        "regroup then reverse",
+    );
+    assert_every_follower_carries_its_parent(&pool, "after the reversal").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn regroup_and_its_reversal_account_for_every_evidence_vector(pool: PgPool) {
+    followers_survive_regroup_and_reverse(pool, Follower::Vector).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn regroup_and_its_reversal_account_for_every_provenance_row(pool: PgPool) {
+    followers_survive_regroup_and_reverse(pool, Follower::Provenance).await;
 }

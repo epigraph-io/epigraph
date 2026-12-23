@@ -8,6 +8,7 @@
 //! |--------------------------------------|---------------------|----------------------|
 //! | [`InvalidParams`](ServiceError::InvalidParams) | `INVALID_PARAMS` | 400 |
 //! | [`Denied`](ServiceError::Denied)     | `INVALID_REQUEST`   | 403                  |
+//! | [`NoWriteAuthority`](ServiceError::NoWriteAuthority) | `INTERNAL_ERROR` | 403 |
 //! | [`Internal`](ServiceError::Internal), [`InternalLogged`](ServiceError::InternalLogged), [`Fault`](ServiceError::Fault) | `INTERNAL_ERROR` | 500 |
 //! | [`Repository`](ServiceError::Repository) | by the repository error | by [`repository_class`] |
 //! | [`Write`](ServiceError::Write)    | by the write's error (`db_caller_error`) | by [`write_class`] |
@@ -49,6 +50,12 @@ pub enum ServiceError {
     /// fixes.
     #[error("{0}")]
     Denied(String),
+    /// The author holds no live write authority over the group its rows would
+    /// belong to (its membership was revoked, or is read-only). Designed text,
+    /// sent as written. A denial, so an HTTP front end answers a 403; the MCP
+    /// server has always answered it `INTERNAL_ERROR`, and keeps that code.
+    #[error("{0}")]
+    NoWriteAuthority(String),
     /// A server fault whose message is designed text, sent as written.
     #[error("{0}")]
     Internal(String),
@@ -97,13 +104,16 @@ pub enum Fault {
 }
 
 impl ServiceError {
-    /// The designed, caller-facing message, for the four variants that carry
+    /// The designed, caller-facing message, for the five variants that carry
     /// one; `None` for [`Repository`](Self::Repository) and
     /// [`Fault`](Self::Fault), whose text is the server log's.
     #[must_use]
     pub fn message(&self) -> Option<&str> {
         match self {
-            Self::InvalidParams(m) | Self::Denied(m) | Self::Internal(m) => Some(m),
+            Self::InvalidParams(m)
+            | Self::Denied(m)
+            | Self::NoWriteAuthority(m)
+            | Self::Internal(m) => Some(m),
             Self::InternalLogged { message, .. } => Some(message),
             Self::Repository(_) | Self::Write(_) | Self::Fault(_) => None,
         }
@@ -114,7 +124,7 @@ impl ServiceError {
     pub fn http_class(&self) -> HttpClass {
         match self {
             Self::InvalidParams(_) => HttpClass::BadRequest,
-            Self::Denied(_) => HttpClass::Forbidden,
+            Self::Denied(_) | Self::NoWriteAuthority(_) => HttpClass::Forbidden,
             Self::Internal(_) | Self::InternalLogged { .. } | Self::Fault(_) => HttpClass::Internal,
             Self::Repository(e) => repository_class(e),
             Self::Write(e) => write_class(e),
@@ -191,8 +201,8 @@ pub enum HttpClass {
     /// [`ServiceError::InvalidParams`] (`INVALID_PARAMS`): the caller's input
     /// is wrong; a 400.
     BadRequest,
-    /// [`ServiceError::Denied`] (`INVALID_REQUEST`): a denial of authority; a
-    /// 403.
+    /// [`ServiceError::Denied`] (`INVALID_REQUEST`) or
+    /// [`ServiceError::NoWriteAuthority`]: a denial of authority; a 403.
     Forbidden,
     /// A server fault, and every code a front end does not classify; a 500.
     Internal,
@@ -440,6 +450,7 @@ mod tests {
         for e in [
             ServiceError::InvalidParams("a".into()),
             ServiceError::Denied("b".into()),
+            ServiceError::NoWriteAuthority("n".into()),
             ServiceError::Internal("c".into()),
             ServiceError::InternalLogged {
                 message: "d".into(),

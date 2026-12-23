@@ -205,6 +205,7 @@ async fn publicize(
         PublicizeClaimsParams {
             claim_ids: ids.iter().map(Uuid::to_string).collect(),
             reason: "publish the paper's reading".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&token(agent)),
@@ -247,7 +248,7 @@ async fn unauthenticated_reads(pool: &PgPool, claim: Uuid) -> bool {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_closed_licence_paragraph_is_not_publicized(pool: PgPool) {
     let server = app_role_server(&pool).await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "lic-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "lic-alice").await;
     for (doi, licence) in [
         ("10.9999/lic-unset", None),
         ("10.9999/lic-noncommercial", Some("CC-BY-NC-4.0")),
@@ -293,7 +294,7 @@ async fn a_closed_licence_paragraph_is_not_publicized(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_open_licence_paragraph_publicizes(pool: PgPool) {
     let server = app_role_server(&pool).await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "lic-open").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "lic-open").await;
     let doi = "10.9999/lic-cc-by";
     ingest(&pool, &server, alice, doi, VisibilityChoice::Private)
         .await
@@ -317,7 +318,7 @@ async fn an_open_licence_paragraph_publicizes(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_public_ingest_of_a_closed_paper_is_refused(pool: PgPool) {
     let server = app_role_server(&pool).await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "lic-public").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "lic-public").await;
 
     let closed = "10.9999/lic-public-closed";
     let err = ingest(&pool, &server, alice, closed, VisibilityChoice::Public)
@@ -352,7 +353,7 @@ async fn a_public_ingest_of_a_closed_paper_is_refused(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_converged_paragraph_and_the_other_levels_publicize(pool: PgPool) {
     let server = app_role_server(&pool).await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "lic-levels").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "lic-levels").await;
     let doi = "10.9999/lic-levels-closed";
     ingest(&pool, &server, alice, doi, VisibilityChoice::Private)
         .await
@@ -444,8 +445,8 @@ async fn a_converged_paragraph_and_the_other_levels_publicize(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_shared_paragraph_is_refused_to_the_teams_admin(pool: PgPool) {
     let server = app_role_server(&pool).await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "lic-sharer").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "lic-team-admin").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "lic-sharer").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "lic-team-admin").await;
     let team = Uuid::new_v4();
     let key: Vec<u8> = team.as_bytes().iter().copied().cycle().take(32).collect();
     sqlx::query(
@@ -481,6 +482,7 @@ async fn a_shared_paragraph_is_refused_to_the_teams_admin(pool: PgPool) {
             claim_ids: vec![paragraph.to_string()],
             group_id: team.to_string(),
             reason: "read it together".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&token(alice)),
@@ -516,7 +518,7 @@ async fn creating_record_of(pool: &PgPool, claim: Uuid) -> Uuid {
 #[sqlx::test(migrations = "../../migrations")]
 async fn retracting_the_creating_record_does_not_unblock_the_publicize(pool: PgPool) {
     let server = app_role_server(&pool).await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "lic-retract").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "lic-retract").await;
     for (doi, via_patch) in [
         ("10.9999/lic-retract-delete", false),
         ("10.9999/lic-retract-patch", true),

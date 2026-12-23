@@ -164,7 +164,8 @@ impl ClaimRepository {
 
     /// Mark `dup` as a duplicate of `canonical` without creating a new claim.
     /// Sets `supersedes = canonical, is_current = false` on `dup` only.
-    /// Refuses if `dup.supersedes` is already set.
+    /// Refuses if `dup.supersedes` is already set, or if `dup` is already
+    /// retired.
     ///
     /// Thin wrapper over [`ClaimRepository::mark_duplicate_with_repair`],
     /// discarding the repair report. Existing callers that do not need to run
@@ -338,8 +339,8 @@ impl ClaimRepository {
     /// # Errors
     /// `DbError::NotFound` for a missing canonical or duplicate;
     /// `DbError::Refused` (operator ruling R-55) of kind `Input` for
-    /// `dup == canonical`, `State` for a duplicate already superseded or a
-    /// canonical that is not current, and `Authority` for the FA04 and FA07
+    /// `dup == canonical`, `State` for a duplicate already superseded or
+    /// already retired or a canonical that is not current, and `Authority` for the FA04 and FA07
     /// refusals; `DbError::QueryFailed` for any refused statement.
     pub async fn mark_duplicate_act_conn(
         conn: &mut sqlx::PgConnection,
@@ -486,10 +487,10 @@ impl ClaimRepository {
     /// its canonical retired and refuses, rather than both committing a
     /// cycle with no current claim.
     ///
-    /// The re-check matters beyond the lock: [`Self::mark_duplicate_act_conn`]
-    /// refuses a duplicate that already supersedes a claim, but not one that
-    /// was retired with `supersedes` left NULL (a revision's predecessor, a
-    /// deprecated claim), which it would mark.
+    /// The re-check asks what [`Self::mark_duplicate_act_conn`] asks of each
+    /// duplicate (current, and superseding nothing), but of every source at
+    /// once and before the first mark, so the refusal names a change made
+    /// since the caller's checks.
     ///
     /// `FOR NO KEY UPDATE`, as [`Self::current_state_locked`]: it conflicts
     /// with every retirement (an `UPDATE` of `supersedes` / `is_current`) and
@@ -1444,14 +1445,14 @@ async fn mark_duplicate_act(
         }
         Some(true) => {}
     }
-    let row: Option<(Option<Uuid>,)> = sqlx::query_as(
+    let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
         r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
-        SELECT supersedes FROM claims WHERE id = $1 FOR UPDATE"#,
+        SELECT supersedes, COALESCE(is_current, true) FROM claims WHERE id = $1 FOR UPDATE"#,
     )
     .bind(dup_uuid)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((existing,)) = row else {
+    let Some((existing, dup_current)) = row else {
         return Err(DbError::NotFound {
             entity: "Claim".into(),
             id: dup_uuid,
@@ -1464,19 +1465,35 @@ async fn mark_duplicate_act(
             message: format!("Claim {dup_uuid} already superseded; refusing to overwrite"),
         });
     }
+    if !dup_current {
+        // State: the duplicate is already retired with `supersedes` left NULL
+        // (a retraction, a revision's predecessor, a deprecation or a
+        // withdrawal). A mark would assert a second reason for a retirement
+        // that has one, and its un-mark would then make the claim current
+        // again and clear the first act's record (backlog 5f0c974a). Read
+        // under the row lock above, so a retirement racing this mark is seen.
+        return Err(DbError::Refused {
+            kind: crate::RefusalKind::State,
+            message: format!(
+                "mark_duplicate: claim {dup_uuid} is already retired; refusing to mark a claim \
+                 that is not current as a duplicate"
+            ),
+        });
+    }
     // Null both embedding columns in the same statement as is_current=false
     // so the CHECK constraint chk_deprecated_no_embedding (migration 052)
     // is not violated mid-transaction. Dropping it from semantic search is
     // the same invariant as supersede() and deprecate_claim().
     //
     // The typed retirement record (an identity, into the canonical) lands in
-    // the same statement; a duplicate that was already retired (a revision
-    // predecessor has no `supersedes` of its own) keeps the record it has.
+    // the same statement.
     let retire_sql = format!(
-        "UPDATE claims \
+        "{drop_space_vectors}\
+         UPDATE claims \
          SET supersedes = $1, is_current = false, embedding = NULL, \
              embedding_3072 = NULL, {record}, updated_at = NOW() \
          WHERE id = $2",
+        drop_space_vectors = drop_space_vectors_cte("= $2"),
         record = retirement_record_set_sql("$3", "$1", "$4"),
     );
     sqlx::query(&retire_sql)
