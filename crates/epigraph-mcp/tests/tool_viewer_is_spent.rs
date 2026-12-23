@@ -1289,20 +1289,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `EdgeRepository::retract_by_id`, `EdgeRepository::withdraw_edge_bbas_conn`;
     // opener: `claim_helper::begin_author_stamped_tx`; audit:
-    // `EventRepository::publish_or_log_conn`.
+    // `WriteRecord::edge_deleted`.
     (
         "edge_mutation.rs",
         "do_delete_edge",
         &[
             "EdgeRepository::retract_by_id",
             "EdgeRepository::withdraw_edge_bbas_conn",
-            "EventRepository::publish_or_log_conn",
+            "WriteRecord::edge_deleted",
             "claim_helper::begin_author_stamped_tx",
         ],
     ),
     // write: `EdgeRepository::update_valid_to_and_properties`,
     // `EdgeRepository::withdraw_edge_bbas_conn`; opener:
-    // `claim_helper::begin_author_stamped_tx`; audit: `EventRepository::publish_or_log_conn`;
+    // `claim_helper::begin_author_stamped_tx`; audit: `WriteRecord::edge_patched`;
     // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the database clock a
     // `valid_to: "now"` resolves to; it reads no row).
     (
@@ -1312,8 +1312,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::db_now",
             "EdgeRepository::update_valid_to_and_properties",
             "EdgeRepository::withdraw_edge_bbas_conn",
-            "EventRepository::publish_or_log_conn",
-            "EventRepository::publish_or_log_conn",
+            "WriteRecord::edge_patched",
             "claim_helper::begin_author_stamped_tx",
         ],
     ),
@@ -1650,13 +1649,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // One batch row, the same steps as `do_link_epistemic`: write:
     // `upsert_link_edge`; authority: `EdgeRepository::owned_by_session`; audit:
-    // `announce_link_edge`. The wire and the refold take the viewer.
+    // `record_link_edge`. The wire and the refold take the viewer.
     (
         "batch_link_epistemic.rs",
         "write_row",
         &[
             "EdgeRepository::owned_by_session",
-            "announce_link_edge",
+            "record_link_edge",
             "upsert_link_edge",
         ],
     ),
@@ -1666,15 +1665,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // stamped: `screen_compound_target` (`contradiction_guard::decide`, backlog b4c2fc2f:
     // the compound-target decomposition test for a `contradicts` / `refutes` edge, read on the
     // author-stamped transaction before any write; the text it screens is the target the caller
-    // already read through the viewer); audit: `announce_link_edge`
-    // (`EventRepository::publish_or_log_conn`).
+    // already read through the viewer); audit: `record_link_edge`
+    // (`WriteRecord::edge_created`).
     (
         "link_epistemic.rs",
         "do_link_epistemic",
         &[
             "EdgeRepository::owned_by_session",
-            "announce_link_edge",
             "claim_helper::begin_author_stamped_tx",
+            "record_link_edge",
             "screen_compound_target",
             "upsert_link_edge",
         ],

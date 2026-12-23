@@ -51,8 +51,8 @@
 //!   8ef5cf61-7382-43a4-85cb-565d76ba3f06). Once a BBA exists for the edge,
 //!   further re-hits are stable no-ops again (`belief_wired=false`).
 //!
-//! Deferred vs the HTTP route (tracked as follow-ups): per-edge provenance
-//! recording, 1-hop `propagate_to_dependents` (an HTTP-only concern per the
+//! Deferred vs the HTTP route (tracked as follow-ups): 1-hop
+//! `propagate_to_dependents` (an HTTP-only concern per the
 //! engine comment), and the legacy BP `factors`-table INSERT (a separate
 //! subsystem from the CDST recompute that moves belief here).
 
@@ -63,7 +63,7 @@ use crate::server::EpiGraphMcpFull;
 use crate::types::{LinkEpistemicBelief, LinkEpistemicParams, LinkEpistemicResponse};
 
 use epigraph_core::ClaimId;
-use epigraph_db::{ClaimRepository, EdgeRepository, EventRepository, MassFunctionRepository};
+use epigraph_db::{ClaimRepository, EdgeRepository, MassFunctionRepository};
 use epigraph_engine::contradiction_guard::{ContradictionDecision, PartialContradictionRisk};
 use epigraph_engine::edge_factor::{
     auto_wire_edge_if_epistemic_with, EdgeFactorOutcome, TargetRefold,
@@ -576,37 +576,36 @@ pub(crate) async fn wire_link_belief(
     Ok(wire)
 }
 
-/// Emit the durable `edge.added` event of a NEWLY CREATED link edge on the
-/// caller's transaction. It is SAVEPOINT-wrapped inside
-/// `publish_or_log_conn`, so a refused event cannot abort the edge, and it
-/// shares the edge's fate: there is no `edge.added` for an edge that was
-/// rolled back. Actor = the MCP signer agent, the edge's signer (the call's
-/// `tool.invoked` event names the caller instead: `emit_tool_invoked`).
-/// Scoped to genuine creation only — a re-assertion of an existing edge
-/// (including a wake-up wire) must not re-emit `edge.added`.
-pub(crate) async fn announce_link_edge(
+/// Record a NEWLY CREATED link edge on the caller's transaction: the durable
+/// `edge.added` event and the edge's `provenance_log` row, as
+/// `POST /api/v1/edges` records one (`epigraph_db::WriteRecord`, backlog
+/// 49efaec1). Each is SAVEPOINT-wrapped there, so a refused one cannot abort
+/// the edge, and both share the edge's fate: an edge that was rolled back
+/// leaves neither. `recorded` is the write's author, with the caller's token
+/// when there is one (no token over stdio, hence no `provenance_log` row).
+/// Scoped to genuine creation only: a re-assertion of an existing edge
+/// (including a wake-up wire) must not record a second creation.
+pub(crate) async fn record_link_edge(
     conn: &mut sqlx::PgConnection,
-    actor_id: uuid::Uuid,
+    recorded: &epigraph_db::WriteActor<'_>,
     edge: &UpsertedLink,
-    relationship: &str,
+    link: &CheckedLink,
 ) {
     if !edge.was_created {
         return;
     }
-    let _ = EventRepository::publish_or_log_conn(
-        conn,
-        "edge.added",
-        Some(actor_id),
-        &serde_json::json!({
-            "edge_id": edge.edge_id,
-            "source_type": "claim",
-            "source_id": edge.wire_source,
-            "target_type": "claim",
-            "target_id": edge.wire_target,
-            "relationship": relationship,
-        }),
-    )
-    .await;
+    let row = epigraph_db::EdgeRow {
+        id: edge.edge_id,
+        source_id: edge.wire_source,
+        source_type: "claim".to_string(),
+        target_id: edge.wire_target,
+        target_type: "claim".to_string(),
+        relationship: link.relationship.clone(),
+        properties: link.properties.clone().unwrap_or(serde_json::json!({})),
+        valid_from: None,
+        valid_to: None,
+    };
+    epigraph_db::WriteRecord::edge_created(conn, recorded, &row).await;
 }
 
 /// Best-effort readback of a claim's cached DS columns — the ones the
@@ -742,7 +741,8 @@ pub async fn do_link_epistemic(
         TargetRefold::Immediate,
     )
     .await?;
-    announce_link_edge(&mut tx, actor_id, &edge, &link.relationship).await;
+    let recorded = crate::write_identity::write_actor(Some(actor_id), auth);
+    record_link_edge(&mut tx, &recorded, &edge, &link).await;
 
     // Keyed on `wire_target`, the claim the recompute actually touched, which
     // on a reverse symmetric dedup hit is the caller's SOURCE. The response

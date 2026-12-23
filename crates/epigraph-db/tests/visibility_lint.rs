@@ -1943,6 +1943,31 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          same answer.",
     ),
     (
+        "write_record.rs",
+        "append",
+        "WRITE, append-only (backlog 49efaec1): the module-private step of the three below that \
+         appends the `provenance_log` row. Returns nothing.",
+    ),
+    (
+        "write_record.rs",
+        "edge_created",
+        "WRITE, append-only (backlog 49efaec1): the `edge.added` event and the `provenance_log` row of \
+         an edge the caller has just inserted in the same transaction, through \
+         `publish_or_log_conn` and `append_conn`, each under a SAVEPOINT. Returns nothing.",
+    ),
+    (
+        "write_record.rs",
+        "edge_patched",
+        "WRITE, append-only (backlog 49efaec1): as `edge_created`, for an edge the caller has just \
+         patched. Returns nothing.",
+    ),
+    (
+        "write_record.rs",
+        "edge_deleted",
+        "WRITE, append-only (backlog 49efaec1): as `edge_created`, for an edge the caller has just \
+         retracted. Returns nothing.",
+    ),
+    (
         "provenance.rs",
         "append_conn",
         "WRITE, append-only, into `provenance_log`. It records who authorised a write that the \
@@ -5403,6 +5428,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          no visibility or owner_group_id column and this function reads nothing, so there is no \
          predicate a Viewer could be spent on; reads of `events` go through `list_events`, which \
          applies the viewer.",
+    ),
+    (
+        "write_record.rs",
+        "record_call",
+        "WRITE, append-only (backlog 49efaec1): one `tool.invoked` row through `insert_on` above, \
+         for the same reason. Returns nothing.",
     ),
     (
         "paper.rs",

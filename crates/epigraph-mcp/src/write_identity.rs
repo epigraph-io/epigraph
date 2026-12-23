@@ -83,6 +83,7 @@
 //! signer's key, so a claim authored by a caller and signed by the server
 //! verifies. See [`crate::server::EpiGraphMcpFull::signer_agent_id`].
 
+pub(crate) use epigraph_service::write_identity::write_actor;
 pub use epigraph_service::write_identity::WriteIdentity;
 
 use crate::errors::{from_service, McpError};

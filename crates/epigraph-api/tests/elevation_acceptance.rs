@@ -1026,6 +1026,93 @@ async fn writes_are_refused_while_elevated(pool: PgPool) {
         .expect("CALIBRATION: P's scoped viewer on the same pool writes P's own group");
 }
 
+/// Collects what a `tracing` subscriber writes.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `record_write_call` under an elevated viewer writes no `tool.invoked` event
+/// and does not try to: `write_as` would refuse it and log a refused write that
+/// nobody asked for (backlog 49efaec1).
+///
+/// Mutation: the `is_elevated` guard removed -> that refusal is logged.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_elevated_request_attempts_no_write_call_event(pool: PgPool) {
+    use epigraph_api::middleware::provenance::record_write_call;
+
+    let s = spawn(&pool).await;
+    let mut auth = SoftAuthenticator::new(MODEL);
+    let p = custodian(&pool, &s, "P", &mut auth).await;
+    let (session, _) = sudo(&pool, &s, &p, &mut auth).await;
+    let scoped = recording_pool(&pool, 2).await;
+    let elevated = Viewer::resolve_elevated(&scoped, p.person, Some(session), p.family)
+        .await
+        .expect("resolve");
+    assert!(elevated.is_elevated(), "CALIBRATION: elevated");
+    let plain = elevated.detach_scoped().expect("the scoped copy");
+    let state =
+        epigraph_api::AppState::with_scoped_pool(scoped, epigraph_api::ApiConfig::default());
+    let caller = epigraph_auth::AuthContext {
+        client_id: p.client,
+        agent_id: Some(p.person),
+        owner_id: None,
+        client_type: epigraph_auth::ClientType::Human,
+        scopes: vec!["edges:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: Some(p.family),
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    };
+    let calls = || async {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events \
+              WHERE event_type = 'tool.invoked' AND payload->>'transport' = 'rest'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+        n
+    };
+
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    assert!(state.write_as(&elevated, "calibration").await.is_err());
+    record_write_call(&state, &elevated, &caller, "create_edge").await;
+    drop(guard);
+    let log = String::from_utf8(captured.0.lock().unwrap().clone()).expect("utf-8");
+    assert!(
+        log.contains("calibration"),
+        "CALIBRATION: a refused elevated write is logged: {log}"
+    );
+    assert!(!log.contains("record_write_call"), "{log}");
+    assert_eq!(calls().await, 0);
+
+    record_write_call(&state, &plain, &caller, "create_edge").await;
+    assert_eq!(
+        calls().await,
+        1,
+        "CALIBRATION: the same call unelevated is recorded"
+    );
+}
+
 // =====================================================================
 // 5. One act runs only after its confirmation
 // =====================================================================

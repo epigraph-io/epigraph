@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::errors::{internal_error, internal_error_logged, invalid_params, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::tools::link_epistemic::{
-    announce_link_edge, check_link_request, is_symmetric_link, read_target_belief,
+    check_link_request, is_symmetric_link, read_target_belief, record_link_edge,
     screen_compound_target, upsert_link_edge, wire_link_belief, CheckedLink,
 };
 use crate::types::{
@@ -160,7 +160,7 @@ async fn write_row(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     edge_signing_key: epigraph_db::repos::EdgeSigningKey<'_>,
-    actor_id: Uuid,
+    recorded: &epigraph_db::WriteActor<'_>,
     v: &ValidRow,
     due: &DueRefolds,
     mode: BatchLinkMode,
@@ -199,7 +199,7 @@ async fn write_row(
         TargetRefold::Deferred,
     )
     .await?;
-    announce_link_edge(conn, actor_id, &edge, &v.link.relationship).await;
+    record_link_edge(conn, recorded, &edge, &v.link).await;
     let owned_by_caller = EdgeRepository::owned_by_session(&mut *conn, edge.edge_id)
         .await
         .map_err(internal_error)?;
@@ -299,6 +299,7 @@ pub async fn batch_link_epistemic(
     // run, rolls back once).
     let actor = server.write_identity(auth, viewer).await?;
     let actor_id = actor.agent_id();
+    let recorded = crate::write_identity::write_actor(Some(actor_id), auth);
     let mut tx = crate::claim_helper::begin_author_stamped_tx(server, actor, TOOL).await?;
 
     // Each distinct endpoint is read once, through the viewer: a claim the
@@ -374,10 +375,10 @@ pub async fn batch_link_epistemic(
         // any failure there drops the whole transaction, so a per-row
         // savepoint would only add a subtransaction per row.
         let outcome = if mode == BatchLinkMode::AllOrNothing {
-            write_row(&mut tx, viewer, key, actor_id, v, &due, mode).await
+            write_row(&mut tx, viewer, key, &recorded, v, &due, mode).await
         } else {
             let mut sp = (&mut *tx).begin().await.map_err(internal_error)?;
-            let outcome = write_row(&mut sp, viewer, key, actor_id, v, &due, mode).await;
+            let outcome = write_row(&mut sp, viewer, key, &recorded, v, &due, mode).await;
             if outcome.is_ok() {
                 sp.commit().await.map_err(internal_error)?;
             } else {

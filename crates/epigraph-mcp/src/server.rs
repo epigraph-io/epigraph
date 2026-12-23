@@ -470,16 +470,15 @@ impl EpiGraphMcpFull {
             ),
         };
 
-        let _ = epigraph_db::EventRepository::publish_or_log(
+        epigraph_db::WriteRecord::record_call(
             &self.pool,
-            "tool.invoked",
-            actor_id,
-            &serde_json::json!({
-                "tool": tool_name,
-                "read_only": self.read_only,
-                "transport": transport,
-                "client_id": client_id,
-            }),
+            &epigraph_db::CallRecord {
+                tool: tool_name,
+                transport,
+                read_only: self.read_only,
+                actor_id,
+                client_id,
+            },
         )
         .await;
     }

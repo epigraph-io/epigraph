@@ -36,7 +36,16 @@ impl ProvenanceRepository {
     /// Append a provenance log entry. This is the ONLY write operation —
     /// the table is append-only (UPDATE/DELETE blocked by trigger).
     #[allow(clippy::too_many_arguments)]
-    #[instrument(skip(pool, content_hash, provenance_sig))]
+    #[instrument(skip(
+        pool,
+        submitted_by,
+        principal_id,
+        content_hash,
+        provenance_sig,
+        token_jti,
+        scopes_used,
+        patch_payload
+    ))]
     pub async fn append(
         pool: &PgPool,
         record_type: &str,
@@ -82,7 +91,16 @@ impl ProvenanceRepository {
     /// Identical to `append()` but accepts `&mut sqlx::PgConnection` so the
     /// insert can participate in the caller's transaction.
     #[allow(clippy::too_many_arguments)]
-    #[instrument(skip(conn, content_hash, provenance_sig))]
+    #[instrument(skip(
+        conn,
+        submitted_by,
+        principal_id,
+        content_hash,
+        provenance_sig,
+        token_jti,
+        scopes_used,
+        patch_payload
+    ))]
     pub async fn append_conn(
         conn: &mut sqlx::PgConnection,
         record_type: &str,
