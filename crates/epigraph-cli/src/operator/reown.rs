@@ -202,6 +202,10 @@ pub enum Hold {
         table: String,
         id: String,
     },
+    /// A resolution claim ties it to something that does not move with it.
+    Resolution {
+        why: String,
+    },
 }
 
 impl fmt::Display for Hold {
@@ -251,6 +255,7 @@ impl fmt::Display for Hold {
                 "{table} {id} changed since the plan recorded it (another writer); its recorded \
                  prior state would be stale, so the claim is not moved in this run"
             ),
+            Self::Resolution { why } => write!(f, "{why}"),
         }
     }
 }
@@ -269,12 +274,31 @@ pub struct Classified {
     pub carried: BTreeMap<Uuid, usize>,
 }
 
+impl Classified {
+    /// Hold these eligible claims for the resolution that ties them, and drop
+    /// the rows only they carried.
+    pub fn hold_for_resolutions(&mut self, held: BTreeMap<Uuid, String>) {
+        self.eligible.retain(|c| !held.contains_key(&c.id));
+        self.carried.retain(|id, _| !held.contains_key(id));
+        let moving: BTreeSet<Uuid> = self.eligible.iter().map(|c| c.id).collect();
+        self.attached.retain(|_, a| !a.claims.is_disjoint(&moving));
+        self.held.extend(
+            held.into_iter()
+                .map(|(id, why)| (id, Hold::Resolution { why })),
+        );
+    }
+}
+
 /// Caches for the per-agent reads.
 #[derive(Default)]
 pub struct Caches {
     pub operator_of: BTreeMap<Uuid, Option<Uuid>>,
     pub personal: BTreeMap<Uuid, Option<Uuid>>,
     pub linked_writer: BTreeMap<Uuid, bool>,
+    /// The resolution claims (migration 461) the plan added because the claim
+    /// they settle moves. The [`Rule`] asks whose claim a claim is; these are
+    /// whoever's resolved, and go with the claim, so the rule is not asked.
+    pub followers: BTreeSet<Uuid>,
 }
 
 /// The state this run last knew each row and claim to be in: the plan's
@@ -358,9 +382,11 @@ pub async fn classify(
             out.already.push(c.id);
             continue;
         }
-        if let Some(h) = rule_hold(conn, rule, c, target, caches).await? {
-            out.held.push((c.id, h));
-            continue;
+        if !caches.followers.contains(id) {
+            if let Some(h) = rule_hold(conn, rule, c, target, caches).await? {
+                out.held.push((c.id, h));
+                continue;
+            }
         }
         if c.visibility != "public" {
             out.held.push((
@@ -871,6 +897,23 @@ pub async fn run_batch(
         out.held
             .push((id, Hold::ChangedSincePlan { table, id: row }));
     }
+    let left_behind = super::resolutions::held(
+        conn,
+        &super::resolutions::all_to(
+            eligible.iter().map(|r| r.id),
+            &(ctx.target, "public".to_string()),
+        ),
+    )
+    .await?;
+    let eligible: Vec<ClaimRow> = eligible
+        .into_iter()
+        .filter(|r| !left_behind.contains_key(&r.id))
+        .collect();
+    out.held.extend(
+        left_behind
+            .into_iter()
+            .map(|(id, why)| (id, Hold::Resolution { why })),
+    );
     if eligible.is_empty() {
         return Ok(out);
     }
@@ -1227,6 +1270,41 @@ pub async fn run(
         plan.already.extend(c.already);
         plan.attached.extend(c.attached);
     }
+    // The resolutions that follow a listed claim move as claims of this run.
+    let to = (target, "public".to_string());
+    let ids: Vec<Uuid> = plan.eligible.iter().map(|c| c.id).collect();
+    let links = super::resolutions::Links::load(conn, &ids).await?;
+    let listed = super::resolutions::all_to(ids, &to);
+    let mut with = links.settle(&listed, &BTreeMap::new(), Some(&to));
+    if !with.added.is_empty() {
+        caches.followers.extend(&with.added);
+        let rows = fetch_claims(conn, &with.added, false).await?;
+        let rule = Rule::Linked {
+            operator: opts.operator,
+        };
+        let c = classify(
+            conn,
+            &specs,
+            &with.added,
+            &rows,
+            rule,
+            target,
+            &no_carry,
+            &mut caches,
+        )
+        .await?;
+        let refused: BTreeMap<Uuid, String> =
+            c.held.iter().map(|(id, h)| (*id, h.to_string())).collect();
+        with = links.settle(&listed, &refused, Some(&to));
+        plan.eligible.extend(
+            c.eligible
+                .into_iter()
+                .filter(|r| with.added.contains(&r.id)),
+        );
+        plan.attached.extend(c.attached);
+    }
+    plan.hold_for_resolutions(with.held);
+    let resolutions_added = with.added.len();
     report.plan_eligible = plan.eligible.len();
     report.plan_already = plan.already.len();
     report.plan_held.clone_from(&plan.held);
@@ -1261,6 +1339,7 @@ pub async fn run(
     for (id, h) in &plan.held {
         writeln!(out, "HELD\t{id}\t{h}")?;
     }
+    write!(out, "{}", super::resolutions::plan_line(resolutions_added))?;
     if !unkeyed.is_empty() {
         writeln!(
             out,
@@ -1387,7 +1466,7 @@ pub async fn run(
     };
     let mut known = Known::from_plan(&plan);
     let eligible: Vec<Uuid> = plan.eligible.iter().map(|c| c.id).collect();
-    let batches: Vec<&[Uuid]> = eligible.chunks(opts.batch_size.max(1)).collect();
+    let batches: Vec<Vec<Uuid>> = links.batches(&eligible, |id| *id, opts.batch_size);
     let total = batches.len();
     if opts.apply {
         for (i, batch) in batches.iter().enumerate() {

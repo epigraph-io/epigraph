@@ -86,8 +86,9 @@ pub use corroborated_act::{
     CORROBORATED_ACT_ONLY_REFUSAL, CORROBORATED_RELATIONSHIP,
 };
 pub use errors::{
-    DbError, RefusalKind, OPERATOR_LINK_FIX, OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED,
-    PERSONAL_GROUP_NOT_OWNED, PERSONAL_MEMBERSHIP_REVOKED, ROLE_HOLDER_REQUIRED,
+    DbError, RefusalKind, DEADLOCK_RETRY, OPERATOR_LINK_FIX, OPERATOR_LINK_REQUIRED,
+    OPERATOR_SCOPE_REFUSED, PERSONAL_GROUP_NOT_OWNED, PERSONAL_MEMBERSHIP_REVOKED,
+    ROLE_HOLDER_REQUIRED,
 };
 pub use label_validation::{
     check_label_bounds, reject_unexpanded_labels, MAX_LABELS_PER_CLAIM, MAX_LABEL_CHARS,
@@ -177,9 +178,10 @@ pub use repos::{
     PromotionStanding, ProvenanceChain, ProvenanceChainRepository, ProvenanceEdge,
     ProvenanceLogRow, ProvenanceNode, ProvenanceRepository, ReasoningTraceRepository,
     RecallEventRepository, RecallEventRow, RefreshCheck, RefreshRevokeReason, RefreshRotateOutcome,
-    RefreshTokenRepository, RefreshTokenRow, RegisteredSpace, ReporterStanding, ResolvedStep,
-    RetiredLinkOutcome, Retraction, RevokeOutcome, RevokedAccessTokenRepository, RoleAgentRunGate,
-    RotateOutcome, ScopedBeliefRepository, ScoredHierarchicalWorkflowRow, SecurityEventRepository,
+    RefreshTokenRepository, RefreshTokenRow, RegisteredSpace, ReporterStanding, ResolutionPlan,
+    ResolutionRepository, ResolutionSubject, ResolutionView, ResolvedStep, RetiredLinkOutcome,
+    Retraction, RevokeOutcome, RevokedAccessTokenRepository, RoleAgentRunGate, RotateOutcome,
+    ScopedBeliefRepository, ScoredHierarchicalWorkflowRow, SecurityEventRepository,
     SecurityEventRow, SemanticFlatPage, SemanticSelectedClaim, SheafRepository, SortDirection,
     SupersedeActor, SupersedeEdgeMigration, SupersedeTool, SweepCandidate, TeamAuthority,
     TeamAuthorityOutcome, TenancyPrecondition, ThemeMemberRow, ThemeSummaryRow,

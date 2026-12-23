@@ -458,6 +458,15 @@ pub const REGISTRY: &[RefusalCode] = &[
     // state refusal answered by `MassFunctionRepository::promote_hypothesis_bbas`
     // (its family's one caller); BPB01 to BPB03 stay database errors.
     prefix("BPB04", STATE),
+    // Migration 461: resolution claims. RSV01 to RSV05 are answered by
+    // `ResolutionRepository`, the definers' one caller. The rest are raised by
+    // triggers on `claims` and `challenges`, which any caller can reach.
+    prefix("RSV01", AUTHORITY), prefix("RSV02", AUTHORITY), prefix("RSV03", STATE),
+    prefix("RSV04", STATE), prefix("RSV05", AUTHORITY),
+    in_42501("RSV06", Answer::Guard(RefusalKind::Authority)),
+    in_42501("RSV07", Answer::Guard(RefusalKind::Authority)),
+    prefix("RSV08", Answer::Guard(RefusalKind::State)),
+    prefix("RSV09", Answer::Guard(RefusalKind::State)),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and
@@ -482,6 +491,8 @@ pub enum Family {
     Ail,
     /// `BPBnn`, migration 422: the promoted hypothesis's BBA move.
     Bpb,
+    /// `RSVnn`, migration 461: resolution claims.
+    Resolution,
 }
 
 impl Family {
@@ -495,6 +506,7 @@ impl Family {
             Self::Psd => "PSD",
             Self::Ail => "AIL",
             Self::Bpb => "BPB",
+            Self::Resolution => "RSV",
         }
     }
 

@@ -953,14 +953,45 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx",
         ],
     ),
-    // write: `ChallengeRepository::resolve_as_claim_owner`; opener:
-    // `claim_helper::begin_author_stamped_tx`.
+    // opener: `claim_helper::begin_author_stamped_tx`. The act itself is
+    // `epigraph_service::resolutions`, which receives the viewer (rows below).
     (
         "challenges.rs",
         "resolve_challenge",
+        &["claim_helper::begin_author_stamped_tx"],
+    ),
+    // The resolution act shared by both transports (backlog 915dc064), on the
+    // caller's author-stamped transaction. write: the automatic challenge and
+    // the record row; `ResolutionRepository::record` is 461's definer, which
+    // re-derives the plan and the authority from the stamped principal.
+    (
+        "epigraph-service/src/resolutions.rs",
+        "resolve",
         &[
-            "ChallengeRepository::resolve_as_claim_owner",
-            "claim_helper::begin_author_stamped_tx",
+            "ChallengeRepository::create",
+            "ResolutionRepository::record",
+        ],
+    ),
+    // write: 461's `epigraph_resolution_begin` and 168's resolution definer,
+    // which refuse a session that cannot read or may not settle the challenge.
+    (
+        "epigraph-service/src/resolutions.rs",
+        "set_challenge_status",
+        &["mark_under_review"],
+    ),
+    // write: the labels, author edge, evidence and trace of the claim this fn
+    // just inserted with the viewer; `AgentRepository::get_by_id` reads the
+    // caller's own agent row for its public key.
+    (
+        "epigraph-service/src/resolutions.rs",
+        "write_claim",
+        &[
+            "AgentRepository::get_by_id",
+            "ClaimRepository::update_labels_conn",
+            "ClaimRepository::update_trace_id_conn",
+            "EdgeRepository::create_if_not_exists_signed_conn",
+            "EvidenceRepository::create",
+            "ReasoningTraceRepository::create",
         ],
     ),
     // opener: `claim_helper::begin_author_stamped_tx`. The read

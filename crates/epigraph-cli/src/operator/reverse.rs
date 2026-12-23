@@ -452,6 +452,18 @@ pub async fn run_batch(
     for (id, why) in drift {
         out.held.push((id, why));
     }
+    // A resolution written since that would follow one of these claims holds
+    // it (`resolutions`).
+    let to: BTreeMap<Uuid, super::resolutions::Pair> = work
+        .iter()
+        .map(|(id, r)| (*id, (r.owner_group_id, r.visibility.clone())))
+        .collect();
+    let left_behind = super::resolutions::held(conn, &to).await?;
+    let work: Vec<(Uuid, &Record)> = work
+        .into_iter()
+        .filter(|(id, _)| !left_behind.contains_key(id))
+        .collect();
+    out.held.extend(left_behind);
     if work.is_empty() {
         return Ok(out);
     }
@@ -925,7 +937,10 @@ pub async fn run(
             res.claim_posts.len(),
             res.rows.len()
         )?;
-        let batches: Vec<&[(Uuid, Record)]> = res.claims.chunks(opts.batch_size).collect();
+        let ids: Vec<Uuid> = res.claims.iter().map(|(id, _)| *id).collect();
+        let links = super::resolutions::Links::load(conn, &ids).await?;
+        let batches: Vec<Vec<(Uuid, Record)>> =
+            links.batches(&res.claims, |(id, _)| *id, opts.batch_size);
         let total = batches.len();
         for (i, batch) in batches.iter().enumerate() {
             let mut tx = sqlx::Connection::begin(&mut *conn).await?;

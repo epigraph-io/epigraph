@@ -199,7 +199,9 @@ DECLARE t text;
           'experiment_entities',
           -- ---- per-space evidence vectors (449) --------------------------
           -- FORCEd by 449 at creation, same precedent and reason.
-          'evidence_embeddings'];
+          'evidence_embeddings',
+          -- Migration 461 (backlog 915dc064).
+          'claim_resolutions'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

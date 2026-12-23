@@ -337,6 +337,10 @@ pub enum Hold {
     Irreversible {
         edges: Vec<String>,
     },
+    /// A resolution claim ties it to something that does not move with it.
+    Resolution {
+        why: String,
+    },
 }
 
 impl Hold {
@@ -356,6 +360,7 @@ impl Hold {
             Self::EdgeWouldWiden { .. } => "edge-would-widen",
             Self::ChangedSinceRecorded { .. } => "changed",
             Self::Irreversible { .. } => "irreversible",
+            Self::Resolution { .. } => "resolution",
         }
     }
 }
@@ -419,6 +424,7 @@ impl fmt::Display for Hold {
                  would hold this claim), so it is not moved",
                 edges.join(",")
             ),
+            Self::Resolution { why } => write!(f, "{why}"),
         }
     }
 }
@@ -1438,6 +1444,21 @@ async fn run_batch(
         .collect();
     out.held
         .extend(cl.hold.iter().map(|(c, h)| (*c, h.clone())));
+    let to = (ctx.target, GROUP.to_string());
+    let left_behind = super::resolutions::held(
+        conn,
+        &super::resolutions::all_to(eligible.iter().map(|c| c.id), &to),
+    )
+    .await?;
+    let eligible: Vec<ClaimRow> = eligible
+        .into_iter()
+        .filter(|c| !left_behind.contains_key(&c.id))
+        .collect();
+    out.held.extend(
+        left_behind
+            .into_iter()
+            .map(|(id, why)| (id, Hold::Resolution { why })),
+    );
     if eligible.is_empty() {
         return Ok(out);
     }
@@ -2100,7 +2121,26 @@ pub async fn run(
         lock_timeout: &opts.lock_timeout,
         sample: if opts.apply { 0 } else { opts.sample },
     };
-    let (eligible, already, held) = pre_pass(conn, &ctx, requested).await?;
+    let (mut eligible, already, mut held) = pre_pass(conn, &ctx, requested).await?;
+    // The resolutions that follow a listed claim move as claims of this run.
+    let to = (opts.target, GROUP.to_string());
+    let links = super::resolutions::Links::load(conn, &eligible).await?;
+    let listed = super::resolutions::all_to(eligible.iter().copied(), &to);
+    let mut with = links.settle(&listed, &BTreeMap::new(), Some(&to));
+    if !with.added.is_empty() {
+        let (_, _, refused) = pre_pass(conn, &ctx, &with.added).await?;
+        let refused: BTreeMap<Uuid, String> =
+            refused.iter().map(|(id, h)| (*id, h.to_string())).collect();
+        with = links.settle(&listed, &refused, Some(&to));
+        eligible.extend(&with.added);
+    }
+    eligible.retain(|id| !with.held.contains_key(id));
+    let resolutions_added = with.added.len();
+    held.extend(
+        with.held
+            .into_iter()
+            .map(|(id, why)| (id, Hold::Resolution { why })),
+    );
     report.eligible = eligible.len();
     report.already = already.len();
     report.held_at_plan.clone_from(&held);
@@ -2131,6 +2171,7 @@ pub async fn run(
     for (id, h) in &held {
         writeln!(out, "HELD\t{id}\t{}\t{h}", h.code())?;
     }
+    write!(out, "{}", super::resolutions::plan_line(resolutions_added))?;
     writeln!(
         out,
         "LOCKED-PER-BATCH\t{}\t(each batch holds SHARE ROW EXCLUSIVE on them: no concurrent \
@@ -2228,7 +2269,7 @@ pub async fn run(
     });
 
     let mut known = Known::default();
-    let batches: Vec<&[Uuid]> = eligible.chunks(opts.batch_size).collect();
+    let batches: Vec<Vec<Uuid>> = links.batches(&eligible, |id| *id, opts.batch_size);
     let total = batches.len();
     let mut sampled = 0usize;
     let mut co_owned: Vec<String> = Vec::new();
@@ -2880,6 +2921,18 @@ async fn reverse_batch(
         .filter(|(id, _)| !drift.contains_key(id))
         .collect();
     out.held.extend(drift);
+    // A resolution written since that would follow one of these claims holds
+    // it (`resolutions`).
+    let to: BTreeMap<Uuid, super::resolutions::Pair> = work
+        .iter()
+        .map(|(id, r)| (*id, (r.owner_group_id, r.visibility.clone())))
+        .collect();
+    let left_behind = super::resolutions::held(conn, &to).await?;
+    let work: Vec<(Uuid, &Record)> = work
+        .into_iter()
+        .filter(|(id, _)| !left_behind.contains_key(id))
+        .collect();
+    out.held.extend(left_behind);
     if work.is_empty() {
         return Ok(out);
     }
@@ -3213,7 +3266,10 @@ pub async fn reverse_manifest(
         source,
         lock_timeout: &opts.lock_timeout,
     };
-    let batches: Vec<&[(Uuid, Record)]> = res.claims.chunks(opts.batch_size).collect();
+    let ids: Vec<Uuid> = res.claims.iter().map(|(id, _)| *id).collect();
+    let links = super::resolutions::Links::load(conn, &ids).await?;
+    let batches: Vec<Vec<(Uuid, Record)>> =
+        links.batches(&res.claims, |(id, _)| *id, opts.batch_size);
     let total = batches.len();
     let mut audited = false;
     let mut still_deferred: BTreeSet<String> = BTreeSet::new();

@@ -158,6 +158,17 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
             "the kept-rows sentence must say {needle:?}: {kept}"
         );
     }
+    let blanked = effects
+        .blanks_resolutions
+        .expect("the seal preview must say which resolutions lose their words");
+    for needle in [
+        "whatever group",
+        "the losing claim when that challenge was accepted, the upheld one when it was rejected",
+        "goes with that claim only",
+        "stay in plaintext, readable to that side's readers",
+    ] {
+        assert!(blanked.contains(needle), "{needle:?}: {blanked}");
+    }
 
     let plan = preview.0.plan_id;
     let scoped = fx::scoped(pool).await;
@@ -3102,4 +3113,257 @@ async fn every_lifecycle_response_field_names_only_what_the_reader_can_read(pool
             forbidden.assert_names_none(&surface, &wire(audit));
         }
     }
+}
+
+// ── resolutions of what is sealed (migration 461) ─────────────────────────
+
+/// Every text and JSON value of every table a resolution writes to, as one
+/// string per row, on the superuser connection.
+async fn every_word(pool: &PgPool) -> Vec<String> {
+    let mut rows = Vec::new();
+    for table in [
+        "claims",
+        "claim_versions",
+        "evidence",
+        "reasoning_traces",
+        "challenges",
+        "claim_resolutions",
+        "learning_events",
+        "events",
+        "security_events",
+        "edges",
+    ] {
+        let of: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT '{table} ' || to_jsonb(t)::text FROM {table} t"
+        ))
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|e| panic!("read {table}: {e}"));
+        rows.extend(of);
+    }
+    rows
+}
+
+/// Sealing a claim takes the words of every resolution that names it, in
+/// whatever group it lives, and of the resolutions about those; the record,
+/// and which resolution stands, stay. What an outsider wrote stays too (ruling
+/// R-5), and a claim's resolution that names nothing sealed is not touched.
+#[sqlx::test(migrations = "../../migrations")]
+async fn nothing_a_resolution_said_of_a_sealed_claim_stays_readable(pool: PgPool) {
+    use epigraph_db::{ChallengeRepository, ResolutionRepository, ResolutionSubject};
+    use epigraph_service::resolutions::{resolve, Decision, Resolved};
+
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    // The application role, as served: an outsider's challenge is its own row.
+    let url = viewer_fixture::database_url_for(&pool).await;
+    let app = epigraph_db::ScopedPool::connect_downgraded_for_tests(
+        &url,
+        epigraph_db::SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role pool");
+    let (outsider, _) = viewer_fixture::seed_agent_with_group(&pool, "seal-outsider").await;
+    // The resolver of the conflict has a group of its own, where the seal
+    // leaves a resolution that names claims private in two groups.
+    let (colleague, _) = viewer_fixture::seed_human_operator(&pool, "seal-colleague").await;
+    let elsewhere = viewer_fixture::verb_team_group(&pool, "seal-elsewhere", colleague).await;
+    let own = |claim: Uuid| {
+        sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+            .bind(claim)
+            .bind(world.target_group)
+            .execute(&pool)
+    };
+    let sealed = seed_subject(&pool, &world, "the sealed words").await;
+    let bystander = seed_subject(&pool, &world, "another claim").await;
+    for claim in [sealed, bystander] {
+        own(claim).await.expect("own it");
+    }
+    let far =
+        viewer_fixture::seed_group_claim(&pool, world.actor, elsewhere, "of another group").await;
+
+    let challenge = |by: Uuid, claim: Uuid, words: &'static str| {
+        let (pool, app) = (&pool, &app);
+        async move {
+            let v = epigraph_db::visibility::Viewer::resolve(pool, by)
+                .await
+                .expect("viewer");
+            let mut tx = app.begin_as(&v).await.expect("begin");
+            let id = ChallengeRepository::create(&mut *tx, claim, Some(by), "factual_error", words)
+                .await
+                .expect("challenge");
+            tx.commit().await.expect("commit");
+            id
+        }
+    };
+    let act = |by: Uuid, subject: ResolutionSubject, verdict: &'static str| {
+        let (pool, app) = (&pool, &app);
+        async move {
+            let v = epigraph_db::visibility::Viewer::resolve(pool, by)
+                .await
+                .expect("viewer");
+            let mut tx = app.begin_as(&v).await.expect("begin");
+            let details = serde_json::json!({ "note": "LEAK in the details" });
+            let r: Resolved = resolve(
+                &mut tx,
+                &v,
+                None,
+                by,
+                subject,
+                Decision {
+                    verdict,
+                    reasoning: Some("LEAK in the reasons"),
+                    evidence: Some("LEAK in the evidence"),
+                    details: matches!(subject, ResolutionSubject::Challenge(_)).then_some(&details),
+                },
+            )
+            .await
+            .expect("resolves");
+            tx.commit().await.expect("commit");
+            r
+        }
+    };
+
+    // Answered before 461, by an insider and by an outsider; then twice more,
+    // and the dispute settled; then a conflict with another group's claim.
+    let insider = challenge(world.actor, sealed, "LEAK by an insider").await;
+    let outside = challenge(outsider, sealed, "kept: the outsider's own words").await;
+    sqlx::query(
+        "UPDATE challenges SET state = 'rejected', resolved_by = $2, resolved_at = now(), \
+                resolution_details = '{\"old\": \"LEAK from before\"}' WHERE id = $1",
+    )
+    .bind(insider)
+    .bind(world.actor)
+    .execute(&pool)
+    .await
+    .expect("an old answer");
+    act(
+        world.actor,
+        ResolutionSubject::Challenge(insider),
+        "accepted",
+    )
+    .await;
+    let first = act(
+        world.actor,
+        ResolutionSubject::Challenge(outside),
+        "accepted",
+    )
+    .await;
+    let second = act(
+        world.actor,
+        ResolutionSubject::Challenge(outside),
+        "rejected",
+    )
+    .await;
+    let dispute = second.filed_challenge_ids[0];
+    let judged = act(
+        world.actor,
+        ResolutionSubject::Challenge(dispute),
+        "accepted",
+    )
+    .await;
+    let on_it = challenge(
+        world.actor,
+        judged.resolution_claim_id,
+        "LEAK in a challenge",
+    )
+    .await;
+    act(
+        colleague,
+        ResolutionSubject::Conflict {
+            a: far,
+            b: sealed,
+            winner: sealed,
+        },
+        "accepted",
+    )
+    .await;
+    let about_bystander = challenge(outsider, bystander, "kept").await;
+    let untouched = act(
+        world.actor,
+        ResolutionSubject::Challenge(about_bystander),
+        "accepted",
+    )
+    .await;
+
+    let record = || async {
+        let states: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, state FROM challenges WHERE id <> $1 AND state <> 'withdrawn' ORDER BY id",
+        )
+        .bind(insider)
+        .fetch_all(&pool)
+        .await
+        .expect("states");
+        let v = epigraph_db::visibility::Viewer::resolve(&pool, world.actor)
+            .await
+            .expect("viewer");
+        let mut read = app.read_as(&v).await.expect("read");
+        let mut stands = Vec::new();
+        for r in [&first, &second, &judged, &untouched] {
+            let r = r.resolution_claim_id;
+            let shown = ResolutionRepository::for_claim(&mut read, &v, r)
+                .await
+                .expect("views");
+            stands.push((
+                r,
+                shown
+                    .iter()
+                    .find(|x| x.resolution_claim_id == r)
+                    .map(|x| (x.in_force, x.disputed)),
+            ));
+        }
+        (states, stands)
+    };
+    let before = record().await;
+    let named = every_word(&pool).await;
+    for what in [
+        "reasons",
+        "evidence",
+        "details",
+        "insider",
+        "before",
+        "a challenge",
+    ] {
+        assert!(
+            named.iter().any(|r| r.contains("LEAK") && r.contains(what)),
+            "CALIBRATION: {what} is there to lose"
+        );
+    }
+
+    let plan = applied_seal_plan(&pool, &world, &[sealed]).await;
+    seal_through_routes(&pool, &world, plan, 1).await;
+
+    let left: Vec<String> = every_word(&pool)
+        .await
+        .into_iter()
+        .filter(|r| {
+            // The bystander's resolution and challenge are not the seal's.
+            r.contains("LEAK")
+                && ![untouched.resolution_claim_id, about_bystander]
+                    .iter()
+                    .any(|id| r.contains(&id.to_string()))
+        })
+        .collect();
+    assert!(left.is_empty(), "{left:#?}");
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT explanation FROM challenges WHERE challenger_id = $1 ORDER BY explanation",
+    )
+    .bind(outsider)
+    .fetch_all(&pool)
+    .await
+    .expect("the outsider's");
+    assert_eq!(kept, ["kept", "kept: the outsider's own words"]);
+    assert!(
+        every_word(&pool)
+            .await
+            .iter()
+            .any(|r| r.contains("LEAK") && r.contains(&untouched.resolution_claim_id.to_string())),
+        "a resolution that names nothing sealed keeps its words"
+    );
+    assert_eq!(record().await, before, "the seal decides nothing");
+    assert!(before
+        .0
+        .iter()
+        .any(|(id, s)| *id == on_it && s == "pending"));
 }

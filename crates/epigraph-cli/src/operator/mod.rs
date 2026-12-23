@@ -355,6 +355,7 @@ pub mod reown;
 pub mod reown_linked;
 pub mod reown_seed;
 pub mod reown_workflows;
+pub mod resolutions;
 pub mod restrict;
 pub mod retire_link;
 pub mod reverse;

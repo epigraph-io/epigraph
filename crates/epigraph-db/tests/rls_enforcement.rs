@@ -591,6 +591,9 @@ const PROTECTED: &[&str] = &[
     // Migration 449 (backlog 770e32e0): a vector carries its evidence row's
     // tenancy.
     "evidence_embeddings",
+    // Migration 461 (backlog 915dc064): the record of a resolution claim
+    // carries that claim's tenancy.
+    "claim_resolutions",
 ];
 
 // ===========================================================================
@@ -1965,6 +1968,26 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
             "233's RESTRICTIVE update policy, the same arm in USING and WITH CHECK, for the same \
              reason as `edge_encryption_owner_scope_insert`: AND-ed with 077's permissive \
              `edge_encryption_tenancy`, it narrows and grants nothing.",
+        ),
+        (
+            "claim_resolutions_claims_readable",
+            "claim_resolutions.resolution_claim_id",
+            "461's RESTRICTIVE read policy: every claim the record names must be readable. The \
+             subselects on `claims` run as the reader, under `claims`' own row security, so they \
+             ARE the session test; and the policy is AND-ed with `claim_resolutions_tenancy`, so \
+             it narrows and grants nothing.",
+        ),
+        (
+            "claim_resolutions_claims_readable",
+            "claim_resolutions.claim_hi",
+            "the same policy's test of a conflict's second claim, split off by the ' OR ' of \
+             `claim_hi IS NULL OR EXISTS (..)`; as the entry above.",
+        ),
+        (
+            "claim_resolutions_claims_readable",
+            "claim_resolutions.winner_id",
+            "the same policy's test of the claim it was decided for, split off by the ' OR ' of \
+             `winner_id IS NULL OR EXISTS (..)`; as the first entry.",
         ),
         (
             "security_events_visibility_act_privileged",

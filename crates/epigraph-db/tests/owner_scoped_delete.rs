@@ -1949,9 +1949,11 @@ async fn every_public_admitting_table_has_a_restrictive_delete_policy(pool: PgPo
     // 33 -> 34 (backlog 770e32e0): migration 449's `evidence_embeddings`, with
     // `evidence_embeddings_delete_owner` and
     // `evidence_embeddings_owner_immutable`.
+    // 34 -> 35 (backlog 915dc064): migration 461's `claim_resolutions`, with
+    // `claim_resolutions_delete_owner` and `claim_resolutions_owner_immutable`.
     assert_eq!(
         rows.len(),
-        34,
+        35,
         "the tier-A set changed size; decide its DELETE rule: {rows:?}"
     );
     let missing: Vec<&String> = rows
@@ -2003,7 +2005,8 @@ async fn every_public_admitting_table_has_a_restrictive_delete_policy(pool: PgPo
     // and `experiment_results_delete_owner`.
     // 33 -> 34 (backlog 770e32e0): migration 449's
     // `evidence_embeddings_delete_owner`.
-    assert_eq!(quals.len(), 34, "{quals:?}");
+    // 34 -> 35 (backlog 915dc064): migration 461's `claim_resolutions_delete_owner`.
+    assert_eq!(quals.len(), 35, "{quals:?}");
     for (table, qual) in &quals {
         assert!(
             qual.contains("owner_group_id = ANY") && qual.contains("epigraph_writable_groups()"),
