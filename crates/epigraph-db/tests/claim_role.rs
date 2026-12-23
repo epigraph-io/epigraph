@@ -180,6 +180,23 @@ async fn force_edge_tenancy(pool: &PgPool, edge: Uuid, visibility: &str, group: 
     .expect("force edge tenancy");
 }
 
+/// Add `agent` to `group` as a `writer`, so a `decomposes_to` edge that group
+/// owns counts toward the compound role of a claim `agent` authored (the
+/// author-membership arm of `claim_role::has_decomposition`). Mirrors the
+/// membership row `viewer_fixture::seed_agent_with_group` writes for its own
+/// member.
+async fn join_group_as_writer(pool: &PgPool, group: Uuid, agent: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(group)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("join group as writer");
+}
+
 // ── reading ────────────────────────────────────────────────────────────────
 
 /// Run a closure read with a hard timeout: a closure that fails to terminate
@@ -592,6 +609,9 @@ async fn a_node_whose_whole_decomposition_is_hidden_is_a_leaf_for_that_viewer(po
     let (member, group) = fixture::seed_agent_with_group(&pool, "claim-role-owner").await;
     let anonymous = fixture::public_viewer(&pool).await;
     let owner = Viewer::resolve(&pool, member).await.expect("resolve owner");
+    // The author owns the group that privately decomposes its public claims, so
+    // the decomposition is its own side's and counts toward the compound role.
+    join_group_as_writer(&pool, group, s.agent).await;
 
     // K1 -> M1 -(forced public)-> private claim
     let k1 = claim(&pool, &s, "public root, claim-hidden arm").await;
@@ -668,6 +688,9 @@ async fn the_role_sql_is_unspliced_while_the_closure_is_spliced(pool: PgPool) {
     let (member, group) = fixture::seed_agent_with_group(&pool, "claim-role-owner").await;
     let anonymous = fixture::public_viewer(&pool).await;
     let owner = Viewer::resolve(&pool, member).await.expect("resolve owner");
+    // The author owns the group its public claim's private child sits in, so
+    // the decomposition counts; the unspliced role read sees the membership.
+    join_group_as_writer(&pool, group, s.agent).await;
 
     let k = claim(&pool, &s, "public compound, private child").await;
     let child = claim_full(
@@ -747,6 +770,11 @@ async fn on_an_app_session_row_security_hides_a_wholly_private_decomposition(poo
     let (member, group) = fixture::seed_agent_with_group(&pool, "claim-role-owner").await;
     let anonymous = fixture::public_viewer(&pool).await;
     let owner = Viewer::resolve(&pool, member).await.expect("resolve owner");
+    // The author owns the group its public claim's private child sits in. On
+    // the owner app session the membership row is visible (group in its read
+    // set) so the role is Compound; the anonymous session sees neither the
+    // private edge nor the membership, so the same claim reads Standalone.
+    join_group_as_writer(&pool, group, s.agent).await;
 
     let k = claim(&pool, &s, "public compound, private child").await;
     let child = claim_full(
