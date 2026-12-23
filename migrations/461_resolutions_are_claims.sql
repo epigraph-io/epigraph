@@ -745,7 +745,8 @@ REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_project(text[]) FROM PUBLI
 --        other claim of the conflict, and give its id;
 --   RSV02 (42501) it would change which resolution of ANOTHER subject stands,
 --        and the session does not write the group of the claim that one is
---        about: a dispute decides no more than its judge could;
+--        about: a dispute decides no more than its judge could. The message
+--        names no other claim, which the session may not be able to read;
 --   RSV05 (42501) the claim or a challenge is not what this resolution calls
 --        for.
 CREATE FUNCTION public.epigraph_resolution_record(
@@ -857,8 +858,7 @@ BEGIN
                  JOIN public.claims c ON c.id = r.settled_claim_id
                 WHERE r.resolution_claim_id = COALESCE(k.was, v_now)
                   AND c.owner_group_id = ANY (public.epigraph_writable_groups())) THEN
-            RAISE EXCEPTION 'RSV02: this would change the standing answer about a claim whose '
-                'group this session does not write; a writer of that group settles this dispute; '
+            RAISE EXCEPTION 'RSV02: this session cannot give this dispute that answer; '
                 'nothing was written' USING ERRCODE = '42501';
         END IF;
     END LOOP;

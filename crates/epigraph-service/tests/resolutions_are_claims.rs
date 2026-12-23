@@ -1752,7 +1752,10 @@ async fn a_dispute_decides_no_more_than_its_judge_could(pool: PgPool) {
         w.act(carol, ResolutionSubject::Challenge(ch), "accepted", "no")
             .await,
     );
-    assert!(e.contains("RSV02") && !e.contains(&open.to_string()), "{e}");
+    assert!(
+        e.contains("RSV02: this session cannot give this dispute that answer; nothing was written"),
+        "it speaks of no other claim: {e}"
+    );
     assert_eq!(w.sizes().await, before);
     assert_eq!(w.state(r.decided_challenge_id).await, "accepted");
     // An answer that changes nothing is hers to give, and alice may take it
