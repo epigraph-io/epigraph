@@ -73,7 +73,12 @@
 --
 -- `evidence_encryption_seal_needs_no_embeddings`: an evidence row that gains
 -- an `evidence_encryption` row must have no `evidence_embeddings` row when
--- the transaction commits (42501). The seal in this release deletes them,
+-- the transaction commits (42501). It locks the evidence row before it looks,
+-- the lock the row guard takes, so a vector still uncommitted when the seal
+-- commits is waited for and then seen; and a vector writer that comes later
+-- waits for the seal and reads the ciphertext row. A sealing path that only
+-- INSERTs the ciphertext row is therefore covered as well, not just one that
+-- also UPDATEs the evidence row. The seal in this release deletes them,
 -- AFTER it blanks the evidence row (that UPDATE is what waits for an
 -- in-flight vector writer). An older binary's seal does not delete them, so
 -- it aborts on evidence that has a row here: the safe direction, and
@@ -255,6 +260,8 @@ RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
+    PERFORM 1 FROM public.evidence e WHERE e.id = NEW.evidence_id
+       FOR NO KEY UPDATE;
     IF EXISTS (SELECT 1 FROM public.evidence_encryption ee
                 WHERE ee.evidence_id = NEW.evidence_id)
        AND EXISTS (SELECT 1 FROM public.evidence_embeddings v

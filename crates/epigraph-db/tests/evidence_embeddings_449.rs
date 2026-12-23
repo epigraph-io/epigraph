@@ -26,7 +26,7 @@
 mod viewer_fixture;
 
 use epigraph_core::EvidenceId;
-use epigraph_db::{EmbeddingSpace, EvidenceRepository, Viewer};
+use epigraph_db::{EmbeddingSpace, EvidenceEncryptionRepository, EvidenceRepository, Viewer};
 use sqlx::{Connection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
@@ -302,6 +302,65 @@ async fn an_in_flight_vector_makes_the_seals_update_wait(pool: PgPool) {
     assert_eq!(sqlstate(&r).as_deref(), Some("55P03"), "{r:?}");
     sealer.rollback().await.expect("rollback");
     writer.commit().await.expect("writer commits");
+}
+
+/// Poll `pg_stat_activity` until `n` sessions of this database wait on a lock.
+async fn lock_waiters_reach(pool: &PgPool, n: i64) -> bool {
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waiting >= n {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// A sealing path that only INSERTs the ciphertext row takes no lock a vector
+/// writer holds until the commit-time check does. Without that lock both
+/// commit, and the sealed row keeps a vector neither side saw.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_ciphertext_row_alone_still_waits_for_an_in_flight_vector(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "evemb-ct").await;
+    active_epoch(&pool, group).await;
+    let claim = viewer_fixture::seed_group_claim(&pool, agent, group, "evemb ct").await;
+    let ev = evidence(&pool, claim, "figure").await;
+
+    let mut writer = pool.begin().await.expect("begin writer");
+    embed(&mut *writer, ev, SPACE.id, &vec_angle(0.0))
+        .await
+        .expect("insert, uncommitted");
+    let sealer = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            EvidenceEncryptionRepository::insert(&pool, ev, group, 0, "fully_private", b"x", None)
+                .await
+        }
+    });
+    let waited = lock_waiters_reach(&pool, 1).await;
+    writer.commit().await.expect("the vector commits first");
+    let sealed = sealer.await.expect("the sealing task");
+    assert!(
+        waited,
+        "the seal committed beside the open writer: {sealed:?}"
+    );
+    assert!(
+        format!("{sealed:?}").contains("was sealed with rows still in"),
+        "the check sees the vector it waited for: {sealed:?}"
+    );
+    let both: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM evidence_embeddings JOIN evidence_encryption USING (evidence_id)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count sealed rows with a vector");
+    assert_eq!(both, 0);
 }
 
 /// Private evidence on a public claim, then the reverse: the row is stamped

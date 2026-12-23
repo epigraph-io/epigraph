@@ -761,6 +761,75 @@ async fn the_seal_deletes_its_evidences_per_space_vectors(pool: PgPool) {
     );
 }
 
+/// The seal waits for a vector writer that has not committed, and still leaves
+/// no vector. The DELETE has to come AFTER the UPDATE that blanks the evidence
+/// row: that UPDATE is what waits, and a DELETE run before it would not see the
+/// writer's row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_beside_an_uncommitted_vector_leaves_none(pool: PgPool) {
+    const VECTOR: &str = "INSERT INTO evidence_embeddings (evidence_id, space_id, vector) \
+         SELECT e.id, s.id, array_fill(0.5::real, ARRAY[s.dimension])::vector \
+           FROM evidence e \
+           JOIN embedding_spaces s ON s.id = '7275ad55-8832-471a-a56d-3ffe62e04846' \
+          WHERE e.claim_id = $1";
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "a racing figure").await;
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    let manifest = fetch_seal_manifest(&pool, &world, plan)
+        .await
+        .expect("seal manifest");
+    let body = seal_body(&manifest).await;
+
+    let mut writer = pool.begin().await.expect("begin the vector writer");
+    let wrote = sqlx::query(VECTOR)
+        .bind(claim)
+        .execute(&mut *writer)
+        .await
+        .expect("a vector, uncommitted");
+    assert_eq!(wrote.rows_affected(), 1);
+
+    let seal = post_seal_commit(&pool, &world, plan, body);
+    tokio::pin!(seal);
+    let mut waited = false;
+    for _ in 0..500 {
+        // Polls the seal and the lock table in turn.
+        if let Ok(done) =
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut seal).await
+        {
+            panic!(
+                "the seal did not wait for the vector writer: {:?}",
+                done.map(|r| r.committed)
+            );
+        }
+        waited = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waited {
+            break;
+        }
+    }
+    assert!(waited, "the seal never reached a lock");
+    writer.commit().await.expect("the vector commits first");
+    let sealed = seal.await.expect("the seal then succeeds");
+    assert_eq!(sealed.committed, 1);
+
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM evidence_embeddings")
+        .fetch_one(&pool)
+        .await
+        .expect("count vectors");
+    assert_eq!(left, 0, "sealed evidence kept its vector");
+    let late = sqlx::query(VECTOR).bind(claim).execute(&pool).await;
+    assert!(
+        format!("{late:?}").contains("SEALED"),
+        "a later vector is refused: {late:?}"
+    );
+}
+
 /// A sealed evidence row's `content_hash` is no longer a digest of its body,
 /// and unseal puts the original digest back (backlog 12b68201). Scoped to the
 /// column: a signature made over the pre-seal digest is a separate residual.
