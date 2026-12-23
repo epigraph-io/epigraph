@@ -83,8 +83,9 @@
 //! of the evidence can read, else [`NO_TITLE`]. The licence named is taken by
 //! the same rule. In one statement: body, `content_hash`, `signature` over it,
 //! `signer_id`, and both embedding columns set to NULL (a stored vector was
-//! derived from the removed text; `reembed` derives a new one). Id, claim,
-//! edges, tenancy and `created_at` stay.
+//! derived from the removed text; `reembed` derives a new one). In the same
+//! transaction the row's `evidence_embeddings` (migration 449) are deleted, for
+//! the same reason. Id, claim, edges, tenancy and `created_at` stay.
 //!
 //! `signer_id` becomes the server's: a row whose signer was another agent
 //! (the CLI's) reads as the server's from then on. The manifest keeps the
@@ -514,7 +515,9 @@ const COLUMNS: &str = "\
     ev.content_hash, ev.signature, ev.signer_id, ev.created_at, ev.visibility::text AS visibility, \
     ev.owner_group_id, ev.properties->>'doi' AS doi, \
     ev.properties->>'extraction_target' AS target, \
-    (ev.embedding IS NOT NULL OR ev.embedding_3072 IS NOT NULL) AS has_vector, \
+    (ev.embedding IS NOT NULL OR ev.embedding_3072 IS NOT NULL \
+     OR EXISTS (SELECT 1 FROM public.evidence_embeddings v WHERE v.evidence_id = ev.id)) \
+        AS has_vector, \
     (ev.raw_content IS NOT DISTINCT FROM '[sealed]' \
      OR EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = ev.claim_id) \
      OR EXISTS (SELECT 1 FROM public.evidence_encryption ee WHERE ee.evidence_id = ev.id)) \
@@ -1774,6 +1777,11 @@ async fn batch_from(
     if n != todo.len() as u64 {
         bail!("{n} of {} row(s) updated; rolled back", todo.len());
     }
+    // The rows are locked, so no vector of the removed text is added after this.
+    sqlx::query("DELETE FROM public.evidence_embeddings WHERE evidence_id = ANY($1)")
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
     if let Some(session_user) = audit {
         sqlx::query(
             "INSERT INTO public.security_events (event_type, agent_id, success, details) \

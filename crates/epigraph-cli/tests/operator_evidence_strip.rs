@@ -332,6 +332,25 @@ async fn an_unlicensed_passage_becomes_a_signed_locator_and_nothing_else_changes
     .expect("figure row");
     left.push(figure);
     guard(&pool, "ENABLE").await;
+    // A vector in an evidence space (migration 449) on every row to strip, and
+    // on the figure row, which keeps its own.
+    let mut with_vector: Vec<Uuid> = stripped.iter().map(|(id, _)| *id).collect();
+    with_vector.push(figure);
+    let attached = sqlx::query(
+        "INSERT INTO evidence_embeddings (evidence_id, space_id, vector) \
+         SELECT e.id, s.id, array_fill(0.5::real, ARRAY[s.dimension])::vector \
+           FROM unnest($1::uuid[]) AS e(id) \
+           JOIN embedding_spaces s ON s.id = '7275ad55-8832-471a-a56d-3ffe62e04846'",
+    )
+    .bind(&with_vector)
+    .execute(&pool)
+    .await
+    .expect("evidence vectors")
+    .rows_affected();
+    assert_eq!(
+        attached, 6,
+        "CALIBRATION: five rows to strip and the figure"
+    );
 
     let mut frames = Vec::new();
     for (id, _) in &stripped {
@@ -455,6 +474,15 @@ async fn an_unlicensed_passage_becomes_a_signed_locator_and_nothing_else_changes
         );
     }
     assert_eq!(claims().await, claims_before, "no claim changes");
+    let vectors: Vec<Uuid> = sqlx::query_scalar("SELECT evidence_id FROM evidence_embeddings")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        vectors,
+        [figure],
+        "the evidence-space vectors of the removed text are deleted, and no other"
+    );
 
     // Hashes only, and the replaced signature.
     assert_eq!(
