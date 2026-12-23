@@ -345,6 +345,11 @@ def main() -> int:
                 n_err += 1
 
     print(f"\nSeeded {n_created} themes; skipped {n_skipped}; errors {n_err}.")
+    if n_err and not n_created:
+        # Not a successful seed run, so --drop-auto-after must not run either.
+        print("ERROR: no section was seeded and at least one failed.", file=sys.stderr)
+        main_conn.close()
+        return 1
 
     if args.drop_auto_after and not args.dry_run:
         # Capture audit first
