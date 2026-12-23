@@ -953,10 +953,11 @@ pub async fn recall_with_context_core(
     // response and the audit row report.
     let centroid_dim = space.map_or(centroid_dim, StoredSpace::dimension);
 
-    // Every read of the pipeline on ONE connection stamped with the caller's
-    // viewer: on the plain pool row security admits public rows only, so a
-    // member's own group-private claims would never be seeds, context or
-    // corpus counts.
+    // Every read of the pipeline on a connection stamped with the caller's
+    // viewer, held throughout except across the rerank stage's outside calls
+    // (stage 4.5 gives it back and takes a new one): on the plain pool row
+    // security admits public rows only, so a member's own group-private claims
+    // would never be seeds, context or corpus counts.
     let mut read = host.read_as(viewer, "recall_with_context").await?;
 
     // Stage 3: candidate retrieval. Two paths:
@@ -1184,6 +1185,14 @@ pub async fn recall_with_context_core(
         match epigraph_engine::rerank::build_rerank_client_from_env() {
             Some(Ok(client)) => {
                 use epigraph_engine::rerank::RerankClient;
+                // Give the connection back before the reranker and the LLM are
+                // called (each may take tens of seconds): held across them, a
+                // pool's worth of slow reranks stalls every other read
+                // (backlog 99137fc5). Everything read again below applies the
+                // viewer's visibility itself, so a claim hidden or deleted in
+                // between drops out of the page as it does between any two
+                // reads here.
+                read.commit().await.map_err(crate::errors::db_fault)?;
                 match client.rerank(&params.query, &cands).await {
                     Ok(scores) => {
                         // No BetP belief is carried on this flat path yet, so
@@ -1246,6 +1255,7 @@ pub async fn recall_with_context_core(
                     }
                     Err(e) => tracing::warn!("rerank failed, using flat order: {e}"),
                 }
+                read = host.read_as(viewer, "recall_with_context").await?;
             }
             _ => tracing::warn!("rerank requested but RERANK_API_KEY absent/disabled; flat order"),
         }
