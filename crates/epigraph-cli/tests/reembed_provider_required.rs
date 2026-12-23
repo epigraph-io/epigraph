@@ -74,3 +74,11 @@ async fn mock_vectors_need_the_flag_and_a_test_database(pool: PgPool) {
     assert_eq!(r.code, Some(0), "{}", r.all);
     assert_eq!(vectors(&pool).await, 1, "{}", r.all);
 }
+
+/// A batch of none selects no row, so it reported a finished run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_of_zero_is_refused(pool: PgPool) {
+    seed(&pool).await;
+    let r = reembed(&pool, &["--batch", "0"], &[("EPIGRAPH_ENV", "test")]).await;
+    assert_eq!(r.code, Some(2), "{}", r.all);
+}

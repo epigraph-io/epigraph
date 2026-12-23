@@ -6562,6 +6562,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
+    // write: the `FOR UPDATE` row lock before the backfill's `{WRITABLE}` update; it returns
+    // nothing.
+    (
+        "claim.rs",
+        "store_backfilled_embedding",
+        &["sqlx::query(SELECT).fetch_optional"],
+    ),
     // write: the `FOR UPDATE` row lock before the `{WRITABLE}` update; it returns nothing.
     (
         "claim.rs",

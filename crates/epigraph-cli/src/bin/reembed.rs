@@ -32,8 +32,8 @@ struct Cli {
     #[arg(long)]
     target: String,
     /// Rows per batch
-    #[arg(long, default_value_t = 256)]
-    batch: usize,
+    #[arg(long, default_value = "256")]
+    batch: std::num::NonZeroUsize,
     /// Optional checkpoint file for resume
     #[arg(long)]
     checkpoint_file: Option<PathBuf>,
@@ -88,7 +88,7 @@ async fn main() {
         &pool,
         ReembedConfig {
             target,
-            batch_size: cli.batch,
+            batch_size: cli.batch.get(),
             embedding_provider: provider,
             checkpoint_path: cli.checkpoint_file,
         },
@@ -103,6 +103,13 @@ async fn main() {
         "reembed: {} rows in {} batches (target={:?})",
         summary.rows_written, summary.batches, target,
     );
+    if summary.rows_skipped > 0 {
+        println!(
+            "reembed: {} rows not written: changed, retired or sealed while they were being \
+             embedded. Run again without --checkpoint-file for those still owed a vector.",
+            summary.rows_skipped
+        );
+    }
 }
 
 /// Build the 3072d embedding provider. Prefers OpenAI text-embedding-3-large

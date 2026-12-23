@@ -8325,6 +8325,64 @@ impl ClaimRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// The store half of [`claim_text_to_backfill`](Self::claim_text_to_backfill):
+    /// store the vector computed from `text` only while the claim still says
+    /// `text` and is still owed one. The provider call between the two is a
+    /// window in which the claim can be edited, retired, sealed, opted out or
+    /// embedded by another writer.
+    ///
+    /// The row is locked first, in its own statement, for the reason
+    /// [`store_embedding_if_unsealed`](Self::store_embedding_if_unsealed) gives.
+    /// Maintenance only, as the read is.
+    ///
+    /// # Returns
+    /// `true` when the vector was written.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(pool, viewer, text, embedding_pgvector))]
+    pub async fn store_backfilled_embedding(
+        pool: &PgPool,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+        text: &str,
+        embedding_pgvector: &str,
+    ) -> Result<bool, DbError> {
+        let mut tx = pool.begin().await?;
+
+        // The lock, as its own statement.
+        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+        // The population excludes a sealed claim too; the clause is spelled out
+        // because every vector writer must show it.
+        let sql = viewer.splice_write(
+            &format!(
+                "UPDATE claims SET embedding = $2::vector \
+                  WHERE id = $1 AND content = $3 AND embedding IS NULL \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = claims.id \
+                    ) \
+                    AND {EMBEDDABLE_POPULATION} AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
+                    /* {{WRITABLE:claims}} */"
+            ),
+            4,
+        );
+        let mut q = sqlx::query(&sql)
+            .bind(id)
+            .bind(embedding_pgvector)
+            .bind(text);
+        // Conditional: a `Bypass` viewer renders `" "` and has no `$4`.
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        let result = q.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Store an embedding vector on a claim **only while that claim is not
     /// sealed**, and only on a row the viewer may write.
     ///

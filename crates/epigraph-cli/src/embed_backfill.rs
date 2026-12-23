@@ -31,7 +31,10 @@ use epigraph_embeddings::{
 ///
 /// Each text is read again just before it is sent, not taken from `rows`, which
 /// can be hours old by then. A claim no longer owed a vector is not sent, and
-/// counts as neither: another writer may have embedded it.
+/// counts as neither: another writer may have embedded it. So does one that
+/// was edited, retired or embedded while the provider answered: its vector is
+/// not stored ([`ClaimRepository::store_backfilled_embedding`]), and one still
+/// owed is selected by the next run.
 pub async fn backfill_claims(
     pool: &PgPool,
     viewer: &Viewer,
@@ -57,11 +60,14 @@ pub async fn backfill_claims(
         match provider.generate(&content).await {
             Ok(embedding) => {
                 let pgvec = epigraph_db::pgvector_literal(&embedding);
-                match ClaimRepository::store_embedding(pool, claim_id, &pgvec).await {
+                match ClaimRepository::store_backfilled_embedding(
+                    pool, viewer, claim_id, &content, &pgvec,
+                )
+                .await
+                {
                     Ok(true) => written += 1,
                     Ok(false) => {
-                        failed += 1;
-                        eprintln!("{claim_id}: store affected 0 rows");
+                        eprintln!("{claim_id}: not stored: changed while it was being embedded");
                     }
                     Err(e) => {
                         failed += 1;
