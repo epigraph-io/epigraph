@@ -51,11 +51,12 @@ enum Command {
         #[arg(long, default_value = "docs/protocols/generated-protocol.md")]
         output: String,
     },
-    /// Search web for method evidence to fill gaps
+    /// List the methods that lack evidence, with unverified leads (runs
+    /// method_search, which stores nothing). Fails when gaps remain
     SearchMethods {
         /// Hypothesis claim UUID
         hypothesis_id: Uuid,
-        /// Search for a specific gap
+        /// Ask about this gap instead of the detected ones
         #[arg(long)]
         gap: Option<String>,
     },
@@ -193,10 +194,12 @@ async fn run(
                 .status()
                 .await
                 .map_err(|e| format!("Failed to run method_search: {e}"))?;
-            if !status.success() {
-                return Err("method_search reported remaining gaps".into());
+            match status.code() {
+                Some(0) => Ok(()),
+                // `method_search`'s EXIT_GAPS_REMAIN
+                Some(3) => Err("method_search reported remaining gaps".into()),
+                _ => Err(format!("method_search failed ({status})").into()),
             }
-            Ok(())
         }
         Command::Start { experiment_id } => {
             // update_status already sets started_at when status = "running"
