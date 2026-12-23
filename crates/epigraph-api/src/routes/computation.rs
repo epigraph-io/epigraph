@@ -387,10 +387,10 @@ pub async fn sheaf_reconcile(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let threshold = 0.05_f64; // Use default cohomology threshold to discover obstructions.
 
-    // Step 1: fetch all epistemic edges and build CDST obstructions.
+    // Step 1: fetch all epistemic edges.
     //
     // A POST that writes nothing: reconciliation is computed in
-    // `epigraph_engine::reconcile` and returned as proposals, so this handler's
+    // `epigraph_engine::reconcile_edge_pairs` and returned as proposals, so this handler's
     // one statement is a read and `read_as` is the right mechanism for it.
     let mut read = state.read_as(&viewer).await.map_err(|e| {
         tracing::error!(
@@ -418,85 +418,21 @@ pub async fn sheaf_reconcile(
         _ => epigraph_engine::sheaf::RestrictionProfile::scientific(),
     };
 
-    let cdst_obstructions: Vec<epigraph_engine::CdstSheafObstruction> = edge_pairs
-        .iter()
-        .filter_map(|ep| {
-            let source_betp = ep.source_betp?;
-            let target_betp = ep.target_betp?;
-
-            let source_iv = epigraph_engine::EpistemicInterval::from_scalar(
-                source_betp,
-                ep.source_belief.unwrap_or(source_betp),
-                ep.source_plausibility.unwrap_or(source_betp),
-            );
-            let source_iv = epigraph_engine::EpistemicInterval::new(
-                source_iv.bel,
-                source_iv.pl,
-                ep.source_open_world.unwrap_or(source_iv.open_world),
-            );
-
-            let target_iv = epigraph_engine::EpistemicInterval::from_scalar(
-                target_betp,
-                ep.target_belief.unwrap_or(target_betp),
-                ep.target_plausibility.unwrap_or(target_betp),
-            );
-            let target_iv = epigraph_engine::EpistemicInterval::new(
-                target_iv.bel,
-                target_iv.pl,
-                ep.target_open_world.unwrap_or(target_iv.open_world),
-            );
-
-            Some(epigraph_engine::compute_cdst_edge_inconsistency(
-                ep.source_id,
-                ep.target_id,
-                source_iv,
-                target_iv,
-                &ep.relationship,
-                &profile,
-            ))
-        })
-        .collect();
-
-    // Step 2: build interval map from all nodes seen in edge_pairs.
-    let mut all_intervals: HashMap<Uuid, epigraph_engine::EpistemicInterval> = HashMap::new();
-    for ep in &edge_pairs {
-        if let Some(source_betp) = ep.source_betp {
-            let source_iv = epigraph_engine::EpistemicInterval::from_scalar(
-                source_betp,
-                ep.source_belief.unwrap_or(source_betp),
-                ep.source_plausibility.unwrap_or(source_betp),
-            );
-            let source_iv = epigraph_engine::EpistemicInterval::new(
-                source_iv.bel,
-                source_iv.pl,
-                ep.source_open_world.unwrap_or(source_iv.open_world),
-            );
-            all_intervals.entry(ep.source_id).or_insert(source_iv);
-        }
-        if let Some(target_betp) = ep.target_betp {
-            let target_iv = epigraph_engine::EpistemicInterval::from_scalar(
-                target_betp,
-                ep.target_belief.unwrap_or(target_betp),
-                ep.target_plausibility.unwrap_or(target_betp),
-            );
-            let target_iv = epigraph_engine::EpistemicInterval::new(
-                target_iv.bel,
-                target_iv.pl,
-                ep.target_open_world.unwrap_or(target_iv.open_world),
-            );
-            all_intervals.entry(ep.target_id).or_insert(target_iv);
-        }
-    }
-
-    // Step 3: build reconciliation config from request params.
-    let recon_config = epigraph_engine::ReconciliationConfig {
-        min_inconsistency: request.min_inconsistency.unwrap_or(0.15),
-        max_depth: request.max_depth.unwrap_or(3),
-        ..epigraph_engine::ReconciliationConfig::default()
-    };
-
-    // Step 4: run reconciliation (no DB-sourced factors — use empty list).
-    let result = epigraph_engine::reconcile(cdst_obstructions, &all_intervals, &[], &recon_config);
+    // Step 2: detect the obstructions, build the factors from the obstructed
+    // edges and run interval BP. CPU-bound over every epistemic edge the
+    // caller can read, so it runs off the async workers.
+    let recon_config = epigraph_engine::ReconciliationConfig::for_request(
+        request.min_inconsistency,
+        request.max_depth,
+    );
+    let (result, recon_config) = tokio::task::spawn_blocking(move || {
+        let result = epigraph_engine::reconcile_edge_pairs(&edge_pairs, &profile, &recon_config);
+        (result, recon_config)
+    })
+    .await
+    .map_err(|e| ApiError::InternalError {
+        message: format!("sheaf reconciliation did not complete: {e}"),
+    })?;
 
     // Serialize updated intervals (limit to 200 for response size).
     let updated: Vec<serde_json::Value> = result
@@ -549,6 +485,7 @@ pub async fn sheaf_reconcile(
         "updated_intervals": updated,
         "frame_evidence_proposals": proposals,
         "oversized_clusters": oversized,
+        "edges_without_factor": result.edges_without_factor,
         "min_inconsistency": recon_config.min_inconsistency,
         "max_depth": recon_config.max_depth,
         "cohomology_threshold": threshold,

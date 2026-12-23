@@ -3828,7 +3828,7 @@ pub struct ReconcileSheafParams {
     pub min_inconsistency: Option<f64>,
 
     #[schemars(
-        description = "Maximum outer reconciliation iterations (default 3). Each pass re-checks which obstructions remain after the previous BP run."
+        description = "Maximum outer reconciliation iterations (default 3, clamped to 1..=10; the response's max_depth is the value used). Each pass re-checks which obstructions remain after the previous BP run."
     )]
     pub max_depth: Option<usize>,
 
@@ -3942,6 +3942,9 @@ pub struct ReconcileSheafResponse {
     pub updated_intervals: Vec<UpdatedIntervalEntry>,
     pub frame_evidence_proposals: Vec<FrameEvidenceProposalEntry>,
     pub oversized_clusters: Vec<OversizedClusterEntry>,
+    /// Obstructed edges whose relationship constrains no belief
+    /// (`frame_validates`): left out of the clusters, not corrected.
+    pub edges_without_factor: usize,
     pub min_inconsistency: f64,
     pub max_depth: usize,
 }
