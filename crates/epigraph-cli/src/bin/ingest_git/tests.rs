@@ -387,8 +387,13 @@ fn pr_citation_matches_the_exact_number() {
     ]});
     assert_eq!(
         claim_ids_citing_pr(&resp, 8),
-        vec![Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap()]
+        Some(vec![Uuid::parse_str(
+            "00000000-0000-4000-8000-000000000002"
+        )
+        .unwrap()])
     );
+    let not_a_page = serde_json::json!({"error": "no list here"});
+    assert_eq!(claim_ids_citing_pr(&not_a_page, 8), None);
 }
 
 // Backlog 7d9e60c6 (6): per-author keys are derived from the email outside
@@ -3015,20 +3020,69 @@ fn test_individual_claim_provenance_fits_context_window() {
 // Reference-resolver tests (UUID trailers/free-text + PR-number)
 // -------------------------------------------------------------------------
 
+const U1: &str = "d531c585-0214-4fad-972b-10c7aa039984";
+const U2: &str = "9699e396-380b-4105-99c3-e4938dc3e156";
+
+#[track_caller]
+fn assert_refs(text: &str, claims: &[&str], prs: &[u64]) {
+    let expected = References {
+        claim_uuids: claims.iter().map(|c| c.parse().unwrap()).collect(),
+        pr_numbers: prs.to_vec(),
+    };
+    assert_eq!(extract_references(text), expected, "{text:?}");
+}
+
 #[test]
-fn extracts_uuid_and_pr_references() {
-    let text = "Resolves d531c585-0214-4fad-972b-10c7aa039984\n\
-                Resolves-Claim: 9699e396-380b-4105-99c3-e4938dc3e156\n\
-                see also PR #219 and #237";
-    let refs = extract_references(text);
-    assert!(refs
-        .claim_uuids
-        .contains(&"d531c585-0214-4fad-972b-10c7aa039984".parse().unwrap()));
-    assert!(refs
-        .claim_uuids
-        .contains(&"9699e396-380b-4105-99c3-e4938dc3e156".parse().unwrap()));
-    assert!(refs.pr_numbers.contains(&219));
-    assert!(refs.pr_numbers.contains(&237));
+fn a_resolving_word_names_the_references_listed_after_it() {
+    assert_refs("Fixes #12", &[], &[12]);
+    assert_refs("closed #12.", &[], &[12]);
+    assert_refs("This **resolves** `#12`!", &[], &[12]);
+    assert_refs("Fix: #12", &[], &[12]);
+    assert_refs(&format!("Resolves {U1}"), &[U1], &[]);
+    assert_refs(&format!("Resolves-Claim: {U1}"), &[U1], &[]);
+    assert_refs(&format!("resolves-claim:{U1}"), &[U1], &[]);
+    assert_refs(
+        &format!("Resolves backlog claims {U1}, {U2} and PR #219, #237."),
+        &[U1, U2],
+        &[219, 237],
+    );
+    assert_refs("Fixes #1, fixes #2; closes #1", &[], &[1, 2]);
+    // The list goes on after a line that ends in its middle.
+    assert_refs("Resolves #1,\n#2 and\n#3\n#4", &[], &[1, 2, 3]);
+    assert_refs("Resolves:\n#1", &[], &[1]);
+    assert_refs(
+        &format!("Resolves:\n\n- #1 the first crash (see #5)\n- {U1}\n\nRelated:\n- #6"),
+        &[U1],
+        &[1],
+    );
+}
+
+#[test]
+fn a_mention_without_a_resolving_word_names_nothing() {
+    for text in [
+        format!("see also PR #219 and {U1}"),
+        format!("Follow-up to #219. Based on {U1}."),
+        "Not fixed here: #8".to_string(),
+        "This does not resolve #8".to_string(),
+        "It doesn't fix #8, nor #9".to_string(),
+        "Does not\nresolve #8".to_string(),
+        "Partly resolves #8".to_string(),
+        "Left to be resolved by #8".to_string(),
+        "Fixes the crash reported in #8".to_string(),
+        "#8 was fixed, #9 is open".to_string(),
+        "Unresolved: #8".to_string(),
+        "This is fixed. #8 is not".to_string(),
+        "Resolves\n#8 is separate".to_string(),
+        "Resolves other/repo#8".to_string(),
+    ] {
+        assert_refs(&text, &[], &[]);
+    }
+    // What follows the list is a mention again.
+    assert_refs("Fixes #1 (split out of #2)", &[], &[1]);
+    assert_refs("Fixes #1 \u{2014} see #2", &[], &[1]);
+    assert_refs("Fixes #1. #2 stays open", &[], &[1]);
+    // A cancelling word does not reach past its own sentence.
+    assert_refs("Does not fix #1. Fixes #2", &[], &[2]);
 }
 
 // -------------------------------------------------------------------------
@@ -3390,7 +3444,7 @@ async fn stub_api(lookup: wiremock::ResponseTemplate) -> wiremock::MockServer {
         .await;
     Mock::given(method("GET"))
         .and(path("/api/v1/claims"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": []})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"claims": []})))
         .mount(&server)
         .await;
     server
