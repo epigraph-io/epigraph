@@ -9,10 +9,11 @@
 //! parameters, converting them into the service's
 //! [`SweepInput`](epigraph_service::dedup_sweep::SweepInput).
 
+use epigraph_db::repos::claim::KeysetPosition;
 use rmcp::model::{CallToolResult, ContentBlock};
 use uuid::Uuid;
 
-use crate::errors::{internal_error, McpError};
+use crate::errors::{internal_error, invalid_params, McpError};
 use crate::types::SweepSemanticDuplicatesParams;
 
 pub use epigraph_service::dedup_sweep::{
@@ -20,11 +21,13 @@ pub use epigraph_service::dedup_sweep::{
     SWEEP_REPLAYED_BY,
 };
 
+const BAD_CURSOR: &str = "after is not a cursor; pass a previous page's next_cursor";
+
 /// The service input for the tool's parameters.
 ///
 /// # Errors
 /// `DbError::InvalidData` naming the first `agent_scope` entry that is not a
-/// UUID.
+/// UUID, or an `after` that is not a cursor.
 fn sweep_input(params: &SweepSemanticDuplicatesParams) -> Result<SweepInput, epigraph_db::DbError> {
     let agent_scope = params
         .agent_scope
@@ -40,12 +43,22 @@ fn sweep_input(params: &SweepSemanticDuplicatesParams) -> Result<SweepInput, epi
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?;
+    let after = params
+        .after
+        .as_deref()
+        .map(|token| {
+            KeysetPosition::decode(token).ok_or_else(|| epigraph_db::DbError::InvalidData {
+                reason: BAD_CURSOR.to_string(),
+            })
+        })
+        .transpose()?;
     Ok(SweepInput {
         similarity_threshold: params.similarity_threshold,
         agent_scope,
         labels_scope: params.labels_scope.clone(),
         dry_run: params.dry_run,
         limit: params.limit,
+        after,
         offset: params.offset,
     })
 }
@@ -54,8 +67,8 @@ fn sweep_input(params: &SweepSemanticDuplicatesParams) -> Result<SweepInput, epi
 /// `session`'s connection, attributed to `acting_agent`.
 ///
 /// # Errors
-/// A malformed `agent_scope` entry (`sweep_input`), or the sweep's read
-/// failure.
+/// A malformed `agent_scope` entry or cursor (`sweep_input`), or the sweep's
+/// own.
 pub async fn sweep(
     session: &mut epigraph_db::MaintenanceSession<'_>,
     params: &SweepSemanticDuplicatesParams,
@@ -77,10 +90,18 @@ pub async fn sweep_semantic_duplicates(
     params: SweepSemanticDuplicatesParams,
     acting_agent: Uuid,
 ) -> Result<CallToolResult, McpError> {
-    // A malformed scope is the caller's error, answered as such (not as an
+    // A malformed scope or cursor is the caller's error, answered as such (not as an
     // internal error) before anything runs.
     for s in params.agent_scope.iter().flatten() {
         crate::errors::parse_uuid(s)?;
+    }
+    if let Some(token) = params.after.as_deref() {
+        if KeysetPosition::decode(token).is_none() {
+            return Err(invalid_params(BAD_CURSOR));
+        }
+        if params.offset.unwrap_or(0) > 0 {
+            return Err(invalid_params("pass either after or offset, not both"));
+        }
     }
     let response = sweep(session, &params, acting_agent)
         .await

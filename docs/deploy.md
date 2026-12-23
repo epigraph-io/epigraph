@@ -512,13 +512,13 @@ neither.
 | Job | Command | Cadence | Notes |
 |---|---|---|---|
 | Cascade replay | `replay_deferred_cascades --max-failures 20` | every 90 s (the binary's own documentation) | Exit 2 while a cascade is stuck: read the report and `--retire <event id> --reason <text>` it. `--report-only` is a read-only staleness check that takes no lock. |
-| Job drain | `drain_jobs` | your choice; one run drains until empty or `--max-runtime` (default 50 min) | Exit 0 drained (or `{"locked": true}`), 1 a job failed or the run could not start, 5 a privatization plan is stranded in `applying` or `reverting` with no job to finish it (the report's `stranded_privatization_plans` names each; reported on every run until it is recovered, see `docs/tenancy.md`, "A plan stranded in `applying` or `reverting`"), 4 pending jobs of a type this run has no handler for are waiting (the report's `pending_unregistered` names each type and its count; typically `embedding_generation` on an instance whose embedding provider may not write `claims.embedding`, which wait until a drain that registers the type runs), 3 out of time with work pending. Treat 4 and 5 as failures (do not add either to `SuccessExitStatus=`). On an instance that will never register the type, run `drain_jobs --cancel-pending <TYPE>` (repeatable): that run sets the type's pending jobs `cancelled`, lists them in `cancelled_unregistered`, and refuses (exit 1, nothing written) a type it has a handler for. For `embedding_generation` this is not a one-off clean-up: since migration 375 (the `claims_enqueue_embedding` outbox trigger) every new claim that commits without a vector enqueues one, so an instance whose provider does not own `claims.embedding` (Jina, or the development mock) must pass `--cancel-pending embedding_generation` on EVERY run, in the unit's `ExecStart=`, or every run exits 4. A run with the flag cancels again just before its end-of-run count and does not count the named type, so a claim that commits while it runs does not turn it into exit 4 (that job is cancelled by the next run). Do not add it on an instance whose provider is OpenAI: there the type has a handler, and every run would exit 1. Cancelling an `embedding_generation` job leaves its claim's `claims.embedding` NULL; `embed_backfill` refills missing vectors, and needs an OpenAI key. `epigraph-cli reembed` does NOT restore them: it writes `embedding_3072`. |
+| Job drain | `drain_jobs` | your choice; one run drains until empty or `--max-runtime` (default 50 min) | Exit 0 drained (or `{"locked": true}`), 1 a job failed or the run could not start, 5 a privatization plan is stranded in `applying` or `reverting` with no job to finish it (the report's `stranded_privatization_plans` names each; reported on every run until it is recovered, see `docs/tenancy.md`, "A plan stranded in `applying` or `reverting`"), 4 pending jobs of a type this run has no handler for are waiting (the report's `pending_unregistered` names each type and its count; typically `embedding_generation` on an instance whose embedding provider may not write `claims.embedding`, which wait until a drain that registers the type runs), 3 out of time with work pending. Treat 4 and 5 as failures (do not add either to `SuccessExitStatus=`). On an instance that will never register the type, run `drain_jobs --cancel-pending <TYPE>` (repeatable): that run sets the type's pending jobs `cancelled`, lists them in `cancelled_unregistered`, and refuses (exit 1, nothing written) a type it has a handler for. For `embedding_generation` this is not a one-off clean-up: since migration 375 (the `claims_enqueue_embedding` outbox trigger) every new claim that commits without a vector enqueues one, so an instance whose provider does not own `claims.embedding` (Jina, or the development mock) must pass `--cancel-pending embedding_generation` on EVERY run, in the unit's `ExecStart=`, or every run exits 4. A run with the flag cancels again just before its end-of-run count and does not count the named type, so a claim that commits while it runs does not turn it into exit 4 (that job is cancelled by the next run). Do not add it on an instance whose provider is OpenAI: there the type has a handler, and every run would exit 1. Cancelling an `embedding_generation` job leaves its claim's `claims.embedding` NULL; `embed_backfill` refills missing vectors, and needs an OpenAI key. `epigraph-cli reembed` does NOT restore them: it writes `embedding_3072`. While the embedding provider is rate limiting, failing, unreachable or refusing the sign-in, `embedding_generation` jobs stay `pending` without using up their attempts: the run stops claiming that type after three such failures in a row (`paused_provider_unavailable` in the report, with the due jobs left waiting), carries on with the other types and exits 1; a later run embeds the claims once the provider answers. A job older than 7 days does use its attempts, and the run that spends the last one sets it `failed` and lists it in `failures` with an error that starts `given up:`; `embed_backfill` then restores that claim's vector. |
 | Belief recompute queue drain | `recompute_claim_belief --from-queue --limit 20000 --disk-path <db data volume> --disk-check-cmd <backup check> --snapshot-dir <wave dir>` (`epigraph-cli`) | every 5 min | Recomputes the cached belief of every claim migration 386's triggers queued (a BBA of the claim, or a belief-moving edge into it, was written) before the run started, oldest first, each in one transaction that deletes exactly the queue rows it took (a write committed meanwhile stays queued for the next run); stdout reports `dequeued:` (claims), `rows:` (queue rows deleted), `busy:` (another transaction held the claim; left queued, not a failure) and `gone:` (the claim was deleted), and `vacated:` (claims whose last cache-owning BBA was retracted, which take the explicit vacuous cache; see the `recompute_claim_belief` bullets below). Exit 2 a claim's recompute failed (it stays queued, so every later run fails on it too until it is fixed: read the claim id from the run's stderr, repair its input or recompute it by list, or drop it from the queue on the maintenance login with `DELETE FROM belief_recompute_queue WHERE claim_id = '<id>'`), 3 the belief-mode check refused (the environment file needs `EPIGRAPH_API_URL`) or a wave record could not be written, 4 the disk gate stopped it. `--snapshot-dir` writes one wave file per run with work (`restore_belief_cache --from <file>` undoes it); nothing prunes them. The queue starts empty at migrate: queue known-stale caches by hand (`INSERT INTO belief_recompute_queue (claim_id, reason) SELECT id, 'operator' FROM claims WHERE ...`, maintenance login). A bulk re-tenant or backfill of BBAs or edges queues every claim it touches (one row per claim per statement), and the following runs refold them all. `--dry-run` prints how many claims are queued. |
 | Scheduled job enqueue | `enqueue_job --job '{"ClusterGraph":{"resolution":1.0,"retain_runs":3}}' --unique` (`epigraph-cli`) | your choice (e.g. nightly, before a drain) | Validates the job as an `EpiGraphJob` (an unknown or removed kind, a retired kind with no handler (`TruthPropagation`, `ReputationUpdate`, `WebhookNotification`, `DataCleanup`), a stray field and the privatization kinds are refused, nothing written) and enqueues it through `PostgresJobQueue`, the queue `drain_jobs` runs; never `INSERT INTO jobs` by hand. `MAINTENANCE_DATABASE_URL` is required (no fallback). `--unique` writes nothing when a job of the same type is already pending (report `outcome: already_pending`, exit 0); `--dry-run` validates and connects to nothing; the job may come on stdin. Enqueue only a type `drain_jobs` has a handler for (`cluster_graph`), or every drain exits 4. After the drain has run a `ClusterGraph`, name its neighbourhoods with `scripts/label_themes_llm.py --neighborhoods`. |
 | Embedding backfill | `embed_backfill` | as needed | Fills `NULL` claim embeddings and `workflows.goal_embedding`. Needs `OPENAI_API_KEY`. `--space <name>` instead fills a registered local embedding space from a model served on this host's loopback address: claims only, `OPENAI_API_KEY` unused, and exit 1 with nothing written if the local model does not match the space (`docs/architecture/embedding-spaces.md`, "Running a local space"). `--allow-mock` (deterministic mock vectors, for a smoke run) is refused, exit 1 with nothing read or written, unless the database's name ends in `_test` or `EPIGRAPH_ENV=test` is set: a mock vector in a real database is served by recall as a real one and never refilled. |
-| Retention | `prune_recall_events` | daily | Prunes `recall_events` and telemetry `events` past `RECALL_EVENTS_RETENTION_DAYS` (default 90). Runs on a NOSUPERUSER maintenance login only from migration 186 on. |
+| Retention | `prune_recall_events` | daily | Prunes `recall_events` and telemetry `events` past `RECALL_EVENTS_RETENTION_DAYS` (default 90; a value below 1 is refused and nothing is deleted). Runs on a NOSUPERUSER maintenance login only from migration 186 on. |
 | Atom faithfulness audit | `atom_faithfulness_audit` (`epigraph-cli`) | daily (the default `--window 1d`) | Samples up to `--sample` (default 200) atoms whose paragraph edge was written within the window, asks the NLI service whether each paragraph entails its atom, and prints one `atom_faithfulness_audit:` line with `failure_rate` (also a tracing event on the `epigraph::telemetry` target; `--json <path>` writes every verdict). A dry run unless `--apply`, which labels the unfaithful atoms `atom-unfaithful` and removes a stale label. Needs `NLI_SERVICE_URL` pointing at `services/nli` with the real model (not `NLI_STUB=1`); refuses without it, and exits 1 when every sampled atom errored. Calibrate on dry runs before you add `--apply`: a neutral verdict on every paragraph counts as unsupported, which is also what a paragraph past the model's input limit produces. |
-| Theme maintenance | `assign_unthemed_themes --apply` (`epigraph-cli`), then `python3 scripts/maintain_themes.py` | nightly | Keeps the themes `recall(diverse=true)` samples from current between rebuilds: assigns unthemed claims, reassigns misplaced ones, splits at most three high-variance themes, recomputes the affected centroids. `maintain_themes.py` works over the HTTP API, not a DSN: it needs `EPIGRAPH_API_URL` and `EPIGRAPH_TOKEN`, a token with `claims:write` and `claims:admin` minted through the token endpoint (the script's docstring shows how), and refuses to start without the token. On a row-secured deployment its first phase can only assign claims the token may write, so run `assign_unthemed_themes --apply` first (maintenance DSN; a dry run without `--apply`). Small in memory: a split clusters at most 5,000 2-D projections. `--dry-run` reports without writing. |
+| Theme maintenance | `assign_unthemed_themes --apply` (`epigraph-cli`), then `python3 scripts/maintain_themes.py`, then `recompute_theme_centroids --apply` (`epigraph-cli`) | nightly | Keeps the themes `recall(diverse=true)` samples from current between rebuilds: assigns unthemed claims, reassigns misplaced ones, splits at most three high-variance themes, then recomputes every theme's centroid and count over all its members (maintenance DSN; a dry run without `--apply`; it holds the privatization batch lock, so it exits 1 with nothing written while a privatization batch runs). `maintain_themes.py` works over the HTTP API, not a DSN: it needs `EPIGRAPH_API_URL` and `EPIGRAPH_TOKEN`, a token with `claims:write` and `claims:admin` minted through the token endpoint (the script's docstring shows how), and refuses to start without the token. On a row-secured deployment its first phase can only assign claims the token may write, so run `assign_unthemed_themes --apply` first (maintenance DSN; a dry run without `--apply`). Small in memory: a split clusters at most 5,000 2-D projections. `--dry-run` reports without writing. |
 | Theme rebuild | `python3 scripts/theme_pipeline.py grow --i-understand-full-rebuild` | on demand, run by an operator (for example monthly, or after a large ingest); not a timer job | The full UMAP rebuild `theme_cluster` used to point at: base clustering, split loop, projection onto `claim_themes`, then labelling. It replaces every theme, so do not put it on a timer. Once `claim_themes` has rows, a run without `--i-understand-full-rebuild` refuses before it clusters anything and exits 1 with nothing written, printing the theme count and the rows it would drop (a first run on an empty `claim_themes` needs no flag). A confirmed run mints new theme ids, and the `ON DELETE CASCADE` foreign keys on `claim_themes` delete every graph neighbourhood, every Atlas layout position and every level of every Atlas map (the public map and each team map) with the old themes; nothing rebuilds them by itself. Run the rebuild steps it prints (stdout `rebuild_next`) straight after, in order: `docs/ops/theme-v2-promotion-runbook.md`, "A projection is a full rebuild". Never store a theme id across a rebuild. Connects on `MAINTENANCE_DATABASE_URL` (an application login under row security clusters only the rows it can see and still exits 0); every statement is bounded at 15 minutes. The label step runs `scripts/label_themes_llm.py --relabel-all`, which calls the `claude` CLI, so the unit's user needs that CLI installed and signed in; when labelling fails the run prints `"status": "label_failed"` and exits 1 with the clustering already committed, and `theme_pipeline.py label` retries just that step. The base assignment alone has taken about 40 minutes; `--from-run-id <run>` resumes the split, projection and label phases on an existing run. Memory: budget about 3 GB. `cluster_claims.py` documents a 620 MB UMAP reducer and a 2.6 GB peak at a 100K batch (this job's default `--batch-size` is 20000), and `refine_clusters.py` fits UMAP on a capped sample; measure the peak on your corpus before you tighten a cgroup limit. Writes the fitted reducer to `data/umap_reducer.pkl` in the checkout. `--dry-run` writes nothing: with `--from-run-id <run>` it lists the clusters the split loop would act on in that run; without it, it only says a fresh run would start with base clustering (base clustering commits a run, so it is not run as a preview). `theme_pipeline.py discover` previews the latest run. |
 
 Template units for the first, second, third, fifth, sixth and seventh rows ship in
@@ -602,7 +602,7 @@ For the others, anything else is off.
 | `EPIGRAPH_SHUTDOWN_GRACE_SECS` | `30` | After SIGTERM or SIGINT the server stops accepting connections and lets in-flight requests finish for at most this long, then exits 0. Keep it below the unit's `TimeoutStopSec` (systemd's default is 90 s). Not a whole number → exit 1. |
 | `EPIGRAPH_MAX_REQUEST_BYTES` | `10485760` (10 MiB) | The request-body limit on authenticated routes; over it the request is answered 413. The anonymous routes (`/oauth/*`, `/.well-known/*`, `/health`, `/api/v1/openapi.json`, `/elevate/*`) are held to 64 KiB whatever this says. Not a positive whole number → exit 1. |
 | `EPIGRAPH_DB_MAX_CONNECTIONS` | `10` | The most connections the request pool holds open (section 5, "Connection budget"). It also sets how many document ingests `POST /api/v1/ingest/document` and `/ingest/document/spine` run at once: a quarter of it, at least 1 (2 by default), and never two for the same author; one more is refused with 503 and `Retry-After`. Not a positive whole number → exit 1. |
-| `EPIGRAPH_DB_STATEMENT_TIMEOUT_MS` | unset (the database's own `statement_timeout`) | Each request-pool connection's `statement_timeout`, in milliseconds, set once when the connection opens; a statement running longer is cancelled and fails. Time a statement spends waiting on a lock counts. This is the process's only pool, so the bound applies to everything on it, not only request handlers: the webhook dispatcher, the tenancy gauge and canary sampler, and the boot checks (webhook hydration among them) are cancelled too, and the sampler then only logs a WARN and leaves the gauge stale. `0` is the same as unset. Keep it above your slowest legitimate query (ingestion, synthesis and belief propagation walk large parts of the graph), and below `EPIGRAPH_REQUEST_TIMEOUT_SECS`, which abandons the request but not its query. A session setting, so it is not reliable behind a transaction-mode pooler (`EPIGRAPH_SESSION_GUC_MODE=transaction`). The drain timer's pool has its own (`EPIGRAPH_JOB_STATEMENT_TIMEOUT_MS`). Not a whole number → exit 1. |
+| `EPIGRAPH_DB_STATEMENT_TIMEOUT_MS` | `300000` (5 minutes, the default request timeout) | Each request-pool connection's `statement_timeout`, in milliseconds, set once when the connection opens; a statement running longer is cancelled and fails. Time a statement spends waiting on a lock counts. This is the process's only pool, so the bound applies to everything on it, not only request handlers: the webhook dispatcher, the tenancy gauge and canary sampler, and the boot checks (webhook hydration among them) are cancelled too, and the sampler then only logs a WARN and leaves the gauge stale. `0` leaves the database's own `statement_timeout` in place; any other value, the default included, replaces it, a shorter one set on the role or database too. Keep it above your slowest legitimate query (ingestion, synthesis and belief propagation walk large parts of the graph), and no higher than `EPIGRAPH_REQUEST_TIMEOUT_SECS`, which abandons the request but not its query. A session setting, so it is not reliable behind a transaction-mode pooler (`EPIGRAPH_SESSION_GUC_MODE=transaction`). The drain timer's pool has its own (`EPIGRAPH_JOB_STATEMENT_TIMEOUT_MS`). Not a whole number → exit 1. |
 | `EPIGRAPH_METRICS_ADDR` | `127.0.0.1:9090` | The internal `/metrics` listener. A bind failure logs an error, and the API keeps serving without metrics. |
 | `EPIGRAPH_RATE_LIMIT` | unset (off unless a limit below is set) | `on` installs the rate limiter even with no limit set (at 600 a minute per bucket); `off` installs none whatever else is set. Off is logged as a warning at boot. Any other value turns it on and is warned about. |
 | `EPIGRAPH_RATE_LIMIT_RPM` | unset (no rate limit) | Setting it turns rate limiting on. Requests a minute per bucket: per principal for an authenticated request, per client address (an IPv6 client by its /64) for an anonymous one. Not a positive whole number → exit 1. |
@@ -664,6 +664,7 @@ For the others, anything else is off.
 | `EPIGRAPH_MCP_CONNECTOR_ELEVATION` | off | `on` lets the HTTP transport elevate connector-mode sessions. Leave it unset (section 10). |
 | `EPIGRAPH_RUN_TOKENS` | `off` | As for the API. |
 | `EPIGRAPH_SESSION_GUC_MODE` | `session` | As for the API. |
+| `EPIGRAPH_MCP_DB_STATEMENT_TIMEOUT_MS` | `300000` (5 minutes) | Each pooled connection's `statement_timeout`, in milliseconds, on every transport; a statement running longer is cancelled and its tool call fails. Time spent waiting on a lock counts. This is the process's only pool, so the bound also covers the work tools detach (queued ingests, embedding, audit rows), the boot checks and the periodic re-checks. The operator CLIs, `drain_jobs` and `epigraph-migrate` build their own pools and are not affected. `0` leaves the database's own `statement_timeout` in place; any other value, the default included, replaces it. Not a whole number of milliseconds → exit 1. Not reliable behind a transaction-mode pooler. |
 | `EPIGRAPH_MCP_EXTENSIONS` | unset | Federated downstream MCP servers. A malformed value is a boot error, and so are a repeated extension name and a host that is not loopback (`127.0.0.0/8`, `[::1]`, `localhost`): the gateway forwards each caller's bearer token over cleartext http. `localhost` is dialled as `127.0.0.1`, never resolved; an extension listening only on IPv6 must be configured as `[::1]`. Extensions are dialled directly: `HTTP_PROXY` / `ALL_PROXY` in the service's environment are ignored for them, `insecure_remote` ones included. `insecure_remote=1` on an entry accepts a remote host and logs a warning at boot. An extension that exports a kernel tool's name (or another extension's) is a boot error too; set a `prefix=` on it. See `crates/epigraph-mcp/src/federation/config.rs`. **A mounted extension receives every caller's kernel access token verbatim** and can act as that caller on the kernel until the token expires: mount only an extension you operate and would trust with `EPIGRAPH_JWT_SECRET` (one that validates kernel tokens locally already holds it). The replacement, an exchanged extension-audience token, is backlog `c9b82fae`; see the federation section of `CLAUDE.md`. |
 | `EPIGRAPH_MCP_DISCOVERY_TOKEN` (or `EPIGRAPH_SERVICE_TOKEN`) | empty | The gateway's service token for federated tool discovery. |
 | `EPIGRAPH_MCP_RECONNECT_SECS` | `30` | Period of the federation health timer: an unhealthy extension is re-dialled, a healthy one has its tool list re-read (and is demoted if it no longer answers). |
@@ -711,9 +712,9 @@ not to the API.
 | `DATABASE_ADMIN_URL` | `scripts/run_assessment_worker.py` only | The worker's writing DSN (its `assessment_queue` status updates) when `MAINTENANCE_DATABASE_URL` is unset. The worker reads on `DATABASE_URL` and writes on `MAINTENANCE_DATABASE_URL`, else this; it has no `--database-url` flag and exits at startup unless both its read and its write DSN are set. It used to fall back to a built-in admin DSN, so a worker environment that sets only `DATABASE_URL` must add one of the two before this release. |
 | `EPIGRAPH_API` | `decompose_claims` and the belief-mode check in `recompute_betp`, `backfill_factors` and `refresh_truth_mirrors` (read before `EPIGRAPH_API_URL`); `epigraph-privatize` (the only API variable it reads); `scripts/reconcile_backlog_labels.py` (`--base-url` default) | The API's base URL, explicit override. |
 | `EPIGRAPH_API_URL` | among them `dekg`, `decompose_claims`, `recompute_betp`, `backfill_factors`, `refresh_truth_mirrors`, `scripts/maintain_themes.py`, `scripts/run_assessment_worker.py` | The API's base URL, for CLIs that call the HTTP API. |
-| `EPIGRAPH_TOKEN` | among them `dekg`, `decompose_claims`, `ingest_literature`, `ingest_git` (when `--token` is not given; the git-ingest reconciler hands its token over this way), `epigraph-privatize`, `scripts/reconcile_backlog_labels.py`, `scripts/cleanup_backlog_labels.py`, `scripts/maintain_themes.py`, `scripts/fuzzy_dedup_claims.py` | A Bearer token. The listed scripts exit when it is unset (`fuzzy_dedup_claims.py` only with `--execute`). |
+| `EPIGRAPH_TOKEN` | among them `dekg`, `decompose_claims`, `embed_bridge` (not with `--dry-run`), `ingest_literature`, `ingest_git` (when `--token` is not given; the git-ingest reconciler hands its token over this way), `epigraph-privatize`, `scripts/reconcile_backlog_labels.py`, `scripts/cleanup_backlog_labels.py`, `scripts/maintain_themes.py`, `scripts/fuzzy_dedup_claims.py` | A Bearer token. The listed scripts exit when it is unset (`fuzzy_dedup_claims.py` only with `--execute`). |
 | `EPIGRAPH_SERVICE_CLIENT_ID`, `EPIGRAPH_SERVICE_SECRET`, `EPIGRAPH_OAUTH_TOKEN_URL` | `decompose_claims`, `scripts/_api_client.py` (section 7) | Mint a token with `client_credentials` instead of passing `EPIGRAPH_TOKEN`. |
-| `RECALL_EVENTS_RETENTION_DAYS` | `prune_recall_events` | Retention in days, default 90. |
+| `RECALL_EVENTS_RETENTION_DAYS` | `prune_recall_events` | Retention in days, 1 or more, default 90. A smaller value makes the job exit non-zero and delete nothing. |
 | `EPIGRAPH_CALIBRATION_PATH` | `cross_source_sweep` (the `--calibration` flag's variable) | The `calibration.toml` whose `[matcher]` table sets the sweep's bands. Unset, and without the flag, `calibration.toml` in the current working directory; a file that is missing or does not parse stops the run. It is not `CALIBRATION_PATH`, which the API, the MCP server and the scripts read. |
 | `EPIGRAPH_INGEST_AGENT_KEY` | `ingest_document` (the `--agent-key` flag's variable; conflicts with `--agent-key-file`) | The signing agent's Ed25519 secret key, 64 hex characters. One of the flag, the file or this variable is required: there is no default signer, and the publicly computable `document-ingest-cli` key is refused. Prefer the variable or the file to the flag, whose value every local user can see in the process list. |
 | `EPIGRAPH_LOCAL_EMBEDDING_URL` | `embed_backfill --space` (the `--local-embedding-url` flag's variable) | The Text-Embeddings-Inference server that serves the space's model: a loopback IP address, for example `http://127.0.0.1:8080`. Used with `--space` only ([Running a local space](architecture/embedding-spaces.md#running-a-local-space)). |
@@ -1040,7 +1041,9 @@ What that means for callers:
   * HTTP: `501` with
     `{"error":"maintenance_surface_not_served","runs_on":{...},"retryable":false,"decision":"D9"}`.
     This covers `GET /api/v1/claims/needing-embeddings` (`runs_on` names
-    `embed_backfill`; the route also requires `claims:admin`) and EVERY
+    `embed_backfill`; the route also requires `claims:admin`),
+    `POST /api/v1/themes/recompute-centroids` (`runs_on` names
+    `recompute_theme_centroids`; also `claims:admin`) and EVERY
     privatization lifecycle route, the GETs included (`runs_on` kind `none`).
   * MCP: JSON-RPC `-32600` with `data.status = "moved"` for
     `recompute_beliefs` (→ `recompute_claim_belief`), `backfill_embeddings`
@@ -1064,7 +1067,8 @@ The API process opens its application pool only: **10** connections per
 replica by default, `EPIGRAPH_DB_MAX_CONNECTIONS` to change it (section 3's
 `server` table; `EPIGRAPH_DB_STATEMENT_TIMEOUT_MS` bounds each statement on
 it). Keep the sum over every process below Postgres' `max_connections` minus
-its reserved slots. Each `epigraph-mcp-full` process opens **10** on the application DSN.
+its reserved slots. Each `epigraph-mcp-full` process opens **10** on the application DSN
+(`EPIGRAPH_MCP_DB_STATEMENT_TIMEOUT_MS` bounds each statement on them).
 The timers add, while they run, up to 11 for `replay_deferred_cascades` (the
 `MaintenancePool` cap, below) and up to 4 for `drain_jobs`, plus the one
 connection that holds its advisory lock.
@@ -1736,6 +1740,13 @@ production, so a subscription filtered to one of them receives nothing.
   `WebhookDeliveryConfig::max_retries` retries (default 3) with exponential
   backoff, then a WARN `Webhook delivery failed`. Nothing records an
   undelivered event for a later attempt.
+* Deliveries run concurrently and within limits (constants in
+  `routes/webhooks.rs`): 32 at once, 4 at once for one principal, and 100
+  queued or running for one principal. A delivery beyond the last is dropped
+  with the same WARN. A principal may hold 20 active subscriptions; one more
+  registration is refused with 409.
+* Whether the subscriber may see the event, and whether the subscription still
+  exists, is checked again just before every attempt.
 * Nothing is durable. An event published just before the API process stops
   or restarts, including one still in its retry loop, is lost. The bus keeps
   the last 1000 events in memory (`EventBus::new(1000)`), but nothing replays
@@ -1953,6 +1964,23 @@ token for the scripts below.
 client has its `allowed_scopes` and `granted_scopes` rewritten to
 `scopes_for(<name>)` and is reported `EXISTS: … scopes=RECONCILED`.
 Non-canonical clients are untouched.
+
+Each canonical name must lead to exactly one approved service client, which is
+then reconciled by its row id. Any other unrevoked `oauth_clients` row under
+the name (a second row, another client type, a registration still pending)
+makes the run refuse, list the rows and write nothing for all three names: end
+the rows that are not the canonical client with `epigraph-operator
+revoke-client`, then re-run. A canonical client an operator suspended is
+reconciled and stays suspended (`status=suspended`); one an operator revoked
+is reported (`status=revoked`) and neither rewritten nor replaced.
+
+The three clients are written in one transaction. When the run fails, none was
+created and no secret was lost: fix the cause and re-run.
+
+The three names are reserved: `POST /oauth/register` answers 400 for them (any
+case, surrounding spaces ignored), `POST /api/v1/agents` refuses one as the
+display name of an agent with a login, and an external sign-in whose display
+name is one of them stores its client under the email instead.
 
 Scopes are persisted per client at registration, so when a release adds a
 canonical scope (for example `groups:write` and `groups:admin`, which the
@@ -2723,7 +2751,10 @@ workflow-ingest system agent, arm, and smoke-test.
      is recorded but does not bind (`ALLOWED-BUT-INEFFECTIVE`);
      `revoke-author-binding-client` ends it.
    - Read `link`'s `FOREIGN-WRITE` lines (writer rows in groups the operator
-     does not write) and decide each; `--revoke-foreign-writes` revokes them.
+     does not write) and decide each; `--revoke-foreign-writes` revokes them
+     and writes one `operator.foreign_writes_revoked` row to `security_events`.
+     A row that is its group's LAST admin is kept and says so: make another
+     member an admin first, then re-run.
    - Linking a SHARED system identity (the workflow-ingest agent) to one
      human makes that human own every workflow row, and the request paths
      then refuse other humans' callers.
@@ -3202,6 +3233,18 @@ confirm that act early, because an act expires after 30 minutes.
        --role writer --reason "<why>" [--apply]
    ```
 
+   Then declare its write scopes in each group it writes, its own personal
+   group included (see "Declared write scopes" below). Copy the old curator's
+   classes from `agent-scopes list`; do not move its rows, because it must
+   keep working until step 5.
+
+   ```bash
+   epigraph-operator agent-scopes list --agent <old curator>
+   epigraph-operator agent-scopes grant --agent <new curator> --group <group id> \
+       --class <class> [--class <class> ...] --reason "<why>" \
+       [--apply --manifest-out <file>]
+   ```
+
 4. **Verify while the old curator still works.** `epigraph-operator
    group-roster --group <group id>` prints a `DIRECT` writer line for the new
    holder and for the new curator. Then have the new curator make one real
@@ -3228,18 +3271,90 @@ confirm that act early, because an act expires after 30 minutes.
        --reason "<why>" [--apply]
    ```
 
+   Neither act ends a declared scope. Revoke the old curator's rows in the
+   group (`agent-scopes list` prints their ids):
+
+   ```bash
+   epigraph-operator agent-scopes revoke --scope <id> [--scope <id> ...] \
+       --reason "<why>" [--apply --manifest-out <file>]
+   ```
+
 6. **Check.** `group-roster` lists neither the old holder nor the old curator,
    unless one of them keeps the group for another reason.
 
 Between handovers, a prompt or model change gives the curator's job a NEW
-identity, and a roster row does not pass to it (an attachment does): repeat
-step 3 for that identity, and remove the old identity's row.
+identity, and neither a roster row nor a declared scope passes to it (an
+attachment does): repeat step 3 for that identity, remove the old identity's
+row and revoke its scopes.
 
 `delete_step` and `deprecate_workflow` need an ADMIN of the owner group, and an
 operated agent is never one (`GRP01`), so a human admin of the group makes
 those retirements before and after a handover.
 `crates/epigraph-api/tests/role_handover_curator.rs` runs steps 2 to 5 on the
 application role.
+
+#### Declared write scopes at provisioning and in a handover
+
+`agent_scopes` (migration 356) records which action classes an agent may write
+in which group. Once an operator arms the scope doors (migration 370), an
+agent without a live row for the group and class is refused `AGS01`. Nothing
+declares a scope on its own: a newly registered identity holds none, and
+neither do the successors a prompt or model change registers. Each command
+below is a dry run until `--apply --manifest-out <file>`, and
+`agent-scopes reverse --manifest <file>` undoes an applied run.
+
+**At provisioning.** Register the identity first (start it under its host
+once), then declare what it writes. For an agent that writes only its own
+material, that is these three classes in its personal group:
+
+```bash
+epigraph-operator agent-scopes grant --agent <agent> --group <group id> \
+    --class claim_write --class evidence_write --class edge_write \
+    --reason "<why, as the agent may read it>" [--apply --manifest-out <file>]
+```
+
+For what it writes in a role's group, declare those rows separately and add
+`--role-attachment <attachment id>`: they then ride that attachment of the
+agent, and the handover below carries them. Never put a personal-group row on
+an attachment: the handover would give the next agent a scope in the old
+agent's personal group, which is not its own.
+
+**When an attached agent is replaced**, by the new role holder's agent or by a
+re-registered successor of the same job:
+
+1. Attach the new agent to the role (`role-attach`). A registered successor
+   already has its own attachment, copied from its parent's. The ids of a
+   role's attachments, on the maintenance DSN:
+
+   ```sql
+   SELECT id, agent_id, valid_from, valid_to, detached_at, inherited_from
+     FROM role_agents WHERE role = 'role:<key>' ORDER BY created_at;
+   ```
+
+2. Move the scopes riding the old attachment, before detaching it:
+
+   ```bash
+   epigraph-operator agent-scopes handover --from-attachment <old attachment> \
+       --to-attachment <new attachment> --reason "<why>" \
+       [--apply --manifest-out <file>]
+   ```
+
+   Each live or not yet open scope is revoked on the old agent and granted to
+   the new one with the same group, class and window end; an ended one is only
+   revoked. The old agent loses these scopes at once. `NOTICE` marks a scope
+   that lasts longer than the new attachment; revoke it when the attachment
+   ends. If the new agent already holds
+   one of the keys other than live on the new attachment, the command lists it
+   as `HELD` and writes nothing: revoke that row, then run it again. Scopes the
+   old agent holds off the role stay with it.
+3. Declare what the handover did not carry: the new agent's classes in its own
+   personal group, as at provisioning, and any off-role scope it still needs
+   (`agent-scopes list --agent <old>` shows the old agent's).
+4. Detach the old agent (`role-detach`). A detach does not end the scopes
+   riding it, so a skipped step 2 leaves them on the old agent; step 2 still
+   works after the detach. The reverse of step 2 does not: it takes the
+   scopes from the new agent but cannot return them to a detached attachment
+   (`HELD`, exit 3), so applying it leaves neither agent with them.
 
 #### Role bindings and legacy parents (migrations 179, 180)
 
@@ -3867,10 +3982,22 @@ Every verb runs on `EPIGRAPH_OPERATOR_MAINTENANCE_DSN`. Writes are audited,
 and without `--apply` they roll back. `epigraph-operator <verb> --help` gives
 the flags.
 
+**Exit codes: 3 means "not all of it".** `restrict-claims`, `reown-claims` and
+`reown-linked` exit 3 under `--apply` when they held a claim or left an
+eligible one unmoved (a `--max-batches` stop included). What they moved is
+committed and in the manifest; read the held lines, then run again for the
+rest. A script that runs them under `set -e` must expect it.
+
+`reverse-ingest-markers`, `reverse-retirement-types`,
+`reverse-evidence-edges`, `reverse-reciprocal-edges` and
+`reverse-merge-papers` exit 3, dry run or not, when they left a recorded row
+as it is (it changed since the run, or is in use). A repeated reversal exits 3
+too: the rows the first one put back no longer match the manifest.
+
 | Area | Verbs |
 |---|---|
 | Humans and links | `register-human-operator`, `revoke-human-operator`, `link`, `retire-link`, `link-retired`, `link-legacy-authors`, `arm-operator-binding`, `register-system-agent`, `allow-author-binding-client`, `revoke-author-binding-client` |
-| Ownership | `reown-linked`, `reown-claims`, `hide-evidence`, `restrict-claims`, `reown-reverse`, `set-workflow-submitter` (and its `--reverse`), `reown-workflow-edges` (reversed by `reverse-workflow-edges`) |
+| Ownership | `reown-linked`, `reown-claims`, `hide-evidence`, `restrict-claims`, `reown-reverse`, `set-workflow-submitter` (and its `--reverse`), `reown-workflow-edges` (reversed by `reverse-workflow-edges`), `list-split-plans` (read-only) |
 | Roles and custodians | `grant-role`, `end-role-assignment`, `list-role-assignments`, `custodial-supersede`, `role-attach`, `role-detach` |
 | Groups | `create-group`, `group-member add\|remove\|set-role`, `define-group-role`, `bind-group-role`, `end-group-role-binding`, `group-roster` |
 | Passkeys and elevation | `passkey-enroll`, `list-passkeys`, `revoke-passkey`, `end-elevation`, `list-elevations`, `verify-confirmations` |
@@ -5912,6 +6039,7 @@ Do not improvise it against a live database without that entry's context.
 | `ERROR: refusing to serve: pgvector <v> is installed but 0.8.0 or newer is required ...` | Install pgvector 0.8.0 or newer on the PostgreSQL server, then `ALTER EXTENSION vector UPDATE;` in the database (Step 2), and restart. |
 | ``ERROR: refusing to serve: the pgvector extension (`vector`) is not installed in this database ...`` | The server was pointed at an unmigrated database. Run `epigraph-migrate`. |
 | `FATAL: the request pool is misconfigured: ...` | `EPIGRAPH_DB_MAX_CONNECTIONS` or `EPIGRAPH_DB_STATEMENT_TIMEOUT_MS` does not parse; the message names it (section 3). |
+| `ERROR: EPIGRAPH_MCP_DB_STATEMENT_TIMEOUT_MS=... is not a whole number of milliseconds ...` | The MCP server's statement timeout does not parse (section 3). |
 | `FATAL: serving is misconfigured: ...` | `EPIGRAPH_BIND_ADDR`, `EPIGRAPH_REQUEST_TIMEOUT_SECS`, `EPIGRAPH_SHUTDOWN_GRACE_SECS` or `EPIGRAPH_MAX_REQUEST_BYTES` does not parse; the message names it (section 3). |
 | `ERROR: EPIGRAPH_MIGRATE_ON_BOOT is set and the migration database (MIGRATION_DATABASE_URL) cannot be reached: ...` | The migration DSN is wrong or its server is down. Fix it, or unset `EPIGRAPH_MIGRATE_ON_BOOT` and run `epigraph-migrate`. |
 | `refusing to serve: tenancy triggers are not armed` | A require-tenancy trigger is missing or disabled. The database is not at head, or a trigger was disabled by hand. |

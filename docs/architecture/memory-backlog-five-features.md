@@ -269,8 +269,8 @@ non-identical near-duplicates.
   self-join (`ORDER BY c2.embedding <=> (SELECT embedding FROM claims
   WHERE id=$1) LIMIT k`, `is_current`, `id != $1`). Mirrors
   `nearest_by_embedding` (claim.rs:738) but seeds from a stored row.
-- `enumerate_current_embedded(pool, offset, limit)` — paging cursor,
-  `created_at ASC`.
+- `enumerate_current_embedded(pool, after, offset, limit)` — pages by a
+  `(created_at, id)` cursor, ascending.
 
 ### MCP: `sweep_semantic_duplicates` (new `tools/dedup_sweep.rs`)
 
@@ -283,7 +283,8 @@ sweep_semantic_duplicates(
   labels_scope: Option<Vec<String>>,
   dry_run: bool = true,
   limit: usize = 500,                 // claims scanned this call
-  offset: usize = 0,                  // resumable paging
+  after: Option<cursor>,              // resumable paging: next_cursor
+  offset: usize = 0,                  // paging a dry run only
 )
 ```
 
@@ -306,7 +307,8 @@ survivor = highest `truth_value`, tie-break earliest `created_at`.
   failures, page window) for auditability and resumability.
 
 Sweeping 450k claims is many calls by design — the reconciler-style daily
-cron drives it with advancing `offset`, keeping each call bounded and the
+cron drives it with an advancing cursor (`next_cursor` passed back as
+`after`), keeping each call bounded and the
 blast radius reviewable.
 
 ---

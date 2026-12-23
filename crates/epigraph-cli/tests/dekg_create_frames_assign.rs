@@ -1,7 +1,9 @@
 //! The frame-assignment write of `dekg migrate create-frames`
 //! (`epigraph_cli::dekg_frames::assign_claims_to_frame`), driven with a fixed
 //! cluster assignment on a `#[sqlx::test]` database migrated 001 -> head, so
-//! no embeddings or clustering are needed (backlog 02612a76).
+//! no embeddings or clustering are needed (backlog 02612a76). Which hypothesis
+//! a claim is given is `nearest_hypothesis`, tested beside it and end to end
+//! in `tests/dekg_migrate_verbs.rs`.
 //!
 //! What is pinned:
 //!
@@ -9,25 +11,22 @@
 //!   (`ON CONFLICT DO NOTHING`) is not counted, and its existing binding is
 //!   left as it was;
 //! * a failing insert is an error, not a skip: a frame id that does not exist
-//!   fails the call, and a bad row in the middle of a cluster stops the loop
-//!   there (the rows before it stay written, the rows after it are never
-//!   attempted);
-//! * a frame with no hypotheses is refused before anything is written;
+//!   fails the call, and a bad row in the middle of a cluster leaves none of
+//!   the cluster's bindings;
+//! * an index the frame does not have, and so any index of a frame with no
+//!   hypotheses, is refused before anything is written;
 //! * the one call site in `src/bin/dekg.rs` adds the returned count to the
 //!   command's `claims_assigned` and propagates the error with `.await?`
 //!   (a source check; `tests/dekg_migrate_verbs.rs` runs the whole command
-//!   end to end, but only on its success path).
+//!   end to end).
 //!
 //! # Verified to fail
 //!
-//! Run against three mutations of the function (PR for backlog 02612a76):
-//! counting each attempted row (`+= 1` instead of `rows_affected()`) fails
-//! `conflicting_binding_is_not_counted`; discarding a failed insert and
-//! continuing fails `missing_frame_aborts` and `bad_row_mid_cluster_stops_the_loop`;
-//! finishing the loop and only then returning the first error fails
-//! `bad_row_mid_cluster_stops_the_loop` alone (on the row-after assertion);
-//! keeping only the last row's count (`=` instead of `+=`) fails
-//! `conflicting_binding_is_not_counted`. Swallowing the error at the call site
+//! Counting the assignments passed in instead of the rows written fails
+//! `conflicting_binding_is_not_counted`; discarding a failed insert fails
+//! `missing_frame_aborts` and `bad_row_mid_cluster_binds_nothing`; one insert
+//! per claim outside a transaction fails the latter alone.
+//! Swallowing the error at the call site
 //! (`.await.unwrap_or(0)`) or dropping the count there (`let _n = ...`) fails
 //! `create_frames_call_site_counts_and_propagates`.
 
@@ -69,6 +68,18 @@ async fn seed_claim(pool: &PgPool, agent: Uuid, content: &str) -> Uuid {
     .expect("seed claim")
 }
 
+/// One call of `assign_claims_to_frame` on a plain connection, outside any
+/// transaction, so what it wrote before a failure can be read afterwards.
+async fn assign(
+    pool: &PgPool,
+    frame: Uuid,
+    assignments: &[(Uuid, usize)],
+    hypothesis_count: usize,
+) -> anyhow::Result<u64> {
+    let mut conn = pool.acquire().await.expect("connection");
+    assign_claims_to_frame(&mut conn, frame, assignments, hypothesis_count).await
+}
+
 /// The stored `hypothesis_index` of `(claim, frame)`, or `None` when the
 /// binding does not exist.
 async fn binding(pool: &PgPool, claim: Uuid, frame: Uuid) -> Option<Option<i32>> {
@@ -91,9 +102,8 @@ async fn bindings_of_frame(pool: &PgPool, frame: Uuid) -> i64 {
 }
 
 /// (a) A claim already bound to the frame is not counted, and its binding is
-/// not overwritten; the new claims are written with `row_index % hypotheses`
-/// and counted across the whole loop (two new rows, so a count that keeps only
-/// the last row's `rows_affected()` is caught too).
+/// not overwritten; the new claims are written with the index they were given
+/// and counted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn conflicting_binding_is_not_counted(pool: PgPool) {
     let agent = seed_agent(&pool).await;
@@ -112,7 +122,7 @@ async fn conflicting_binding_is_not_counted(pool: PgPool) {
     .await
     .expect("pre-bind A");
 
-    let written = assign_claims_to_frame(&pool, frame, &[(0, a), (5, b), (2, c)], 2)
+    let written = assign(&pool, frame, &[(a, 0), (b, 1), (c, 0)], 2)
         .await
         .expect("assign");
 
@@ -128,12 +138,12 @@ async fn conflicting_binding_is_not_counted(pool: PgPool) {
     assert_eq!(
         binding(&pool, b, frame).await,
         Some(Some(1)),
-        "B is bound with hypothesis_index = 5 % 2"
+        "B is bound to the hypothesis it was given"
     );
     assert_eq!(
         binding(&pool, c, frame).await,
         Some(Some(0)),
-        "C is bound with hypothesis_index = 2 % 2"
+        "C is bound to the hypothesis it was given"
     );
     assert_eq!(bindings_of_frame(&pool, frame).await, 3);
 }
@@ -146,7 +156,7 @@ async fn missing_frame_aborts(pool: PgPool) {
     let b = seed_claim(&pool, agent, "dekg assign missing-frame B").await;
     let missing = Uuid::new_v4();
 
-    let got = assign_claims_to_frame(&pool, missing, &[(0, a), (1, b)], 2).await;
+    let got = assign(&pool, missing, &[(a, 0), (b, 1)], 2).await;
 
     match got {
         Err(e) => assert!(
@@ -158,45 +168,48 @@ async fn missing_frame_aborts(pool: PgPool) {
     assert_eq!(bindings_of_frame(&pool, missing).await, 0);
 }
 
-/// (c) A bad row in the middle of a cluster stops the loop: the row before it
-/// stays written and the row after it is never attempted. Distinguishes
-/// "abort at once" from "keep looping and return the first error at the end",
-/// which (b) cannot (there every row fails, so both shapes write nothing).
+/// (c) A bad row in the middle of a cluster fails the call, and neither the
+/// good row before it nor the one after it is bound.
 #[sqlx::test(migrations = "../../migrations")]
-async fn bad_row_mid_cluster_stops_the_loop(pool: PgPool) {
+async fn bad_row_mid_cluster_binds_nothing(pool: PgPool) {
     let agent = seed_agent(&pool).await;
     let frame = seed_frame(&pool, "dekg-assign-mid-cluster").await;
     let a = seed_claim(&pool, agent, "dekg assign mid-cluster A").await;
     let c = seed_claim(&pool, agent, "dekg assign mid-cluster C").await;
     let no_such_claim = Uuid::new_v4();
 
-    let got = assign_claims_to_frame(&pool, frame, &[(0, a), (1, no_such_claim), (2, c)], 2).await;
+    let got = assign(&pool, frame, &[(a, 0), (no_such_claim, 1), (c, 0)], 2).await;
 
     assert!(
         got.is_err(),
         "a claim id that does not exist must fail the call, got {got:?}"
     );
-    assert_eq!(
-        binding(&pool, a, frame).await,
-        Some(Some(0)),
-        "the row before the failure stays written"
-    );
-    assert_eq!(
-        binding(&pool, c, frame).await,
-        None,
-        "the row after the failure is never attempted"
-    );
-    assert_eq!(bindings_of_frame(&pool, frame).await, 1);
+    assert_eq!(bindings_of_frame(&pool, frame).await, 0);
 }
 
-/// A frame with no hypotheses is refused before any insert (no `% 0`).
+/// An index the frame does not have is refused before any insert, the valid
+/// assignment in front of it included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_index_past_the_hypotheses_is_refused(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let frame = seed_frame(&pool, "dekg-assign-out-of-range").await;
+    let a = seed_claim(&pool, agent, "dekg assign out-of-range A").await;
+    let b = seed_claim(&pool, agent, "dekg assign out-of-range B").await;
+
+    let got = assign(&pool, frame, &[(a, 1), (b, 2)], 2).await;
+
+    assert!(got.is_err(), "index 2 of 2 must be refused, got {got:?}");
+    assert_eq!(bindings_of_frame(&pool, frame).await, 0);
+}
+
+/// A frame with no hypotheses is refused before any insert.
 #[sqlx::test(migrations = "../../migrations")]
 async fn zero_hypotheses_is_refused(pool: PgPool) {
     let agent = seed_agent(&pool).await;
     let frame = seed_frame(&pool, "dekg-assign-zero-hypotheses").await;
     let a = seed_claim(&pool, agent, "dekg assign zero-hypotheses A").await;
 
-    let got = assign_claims_to_frame(&pool, frame, &[(0, a)], 0).await;
+    let got = assign(&pool, frame, &[(a, 0)], 0).await;
 
     assert!(got.is_err(), "zero hypotheses must be refused, got {got:?}");
     assert_eq!(bindings_of_frame(&pool, frame).await, 0);
@@ -207,8 +220,8 @@ async fn zero_hypotheses_is_refused(pool: PgPool) {
 /// (which returns `Result`, so the command exits non-zero). The tests above pin
 /// the library function; this pins the call site, whose error path they cannot
 /// reach: the end-to-end run in `tests/dekg_migrate_verbs.rs` only sees a
-/// clustering whose writes all succeed. A source check, so it runs without a
-/// database.
+/// clustering whose writes all succeed, or fail as a whole. A source check, so
+/// it runs without a database.
 #[test]
 fn create_frames_call_site_counts_and_propagates() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/dekg.rs"))

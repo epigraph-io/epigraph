@@ -9,7 +9,9 @@ because uuid.uuid5 only takes str names and these names are raw bytes.
 
 The "public" half pins the ids every public ingest has always derived; the
 "scoped" half pins the scheme a client recomputing a non-public ingest's ids
-must follow. Run by hand, never by the test suite (which compares, and never
+must follow. Both have no document key in their compound seeds: they are the
+ids of documents ingested before backlog 216db143. The "keyed_*" halves pin the
+seeds with it ("The document key in a compound seed"). Run by hand, never by the test suite (which compares, and never
 regenerates):
 
     pip install blake3
@@ -28,6 +30,7 @@ def uuid5(ns, name):
     return str(uuid.UUID(bytes=bytes(d)))
 def h(t): return blake3.blake3(t.encode()).digest()
 GROUP = uuid.UUID("5c0be1d2-7a41-4f6e-9b3a-2d8e6f1a0c47")
+KEY = "10.9999/golden-key"
 title = "Scoped Id Golden Paper — résumé"
 ex = {
  "source": {"title": title, "source_type": "Paper", "authors": []},
@@ -42,11 +45,11 @@ ex = {
  ],
  "relationships": []
 }
-def plan(scope):
+def plan(scope, key=None):
     out=[]
     sfx = "" if scope is None else ":"+str(scope)
     def comp(level, text, path):
-        seed = f"{title}\x1f{path}"+sfx
+        seed = ("" if key is None else key+"\x1f")+f"{title}\x1f{path}"+sfx
         out.append({"level":level,"content":text,"claim_id":uuid5(COMPOUND_NS,h(text)+seed.encode()),
                     "content_hash":blake3.blake3(h(text)+seed.encode()).hexdigest()})
     def atom(text):
@@ -63,4 +66,5 @@ def plan(scope):
             for a in p["atoms"]: atom(a)
     return out
 print(json.dumps({"schema":"scoped-ids-v1","about":"Independent (Python) derivation of document ingest ids; see gen_scoped_id_vectors.py.",
-  "group": str(GROUP), "extraction": ex, "public": plan(None), "scoped": plan(GROUP)}, indent=1, ensure_ascii=False))
+  "group": str(GROUP), "extraction": ex, "public": plan(None), "scoped": plan(GROUP),
+  "document_key": KEY, "keyed_public": plan(None, KEY), "keyed_scoped": plan(GROUP, KEY)}, indent=1, ensure_ascii=False))

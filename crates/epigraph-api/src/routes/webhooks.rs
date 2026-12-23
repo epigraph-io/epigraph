@@ -138,6 +138,20 @@ pub struct WebhookRegistration {
 /// A 32-character secret provides adequate entropy for HMAC-SHA256 signing.
 const MIN_SECRET_LENGTH: usize = 32;
 
+/// Most active subscriptions one principal may hold. Registration beyond it is
+/// refused (409); deleting one makes room.
+pub const MAX_SUBSCRIPTIONS_PER_AGENT: usize = 20;
+
+/// The 409 at [`MAX_SUBSCRIPTIONS_PER_AGENT`].
+fn subscription_limit_reached() -> ApiError {
+    ApiError::Conflict {
+        reason: format!(
+            "this principal already has {MAX_SUBSCRIPTIONS_PER_AGENT} active webhook \
+             subscriptions, the most one principal may hold; delete one first"
+        ),
+    }
+}
+
 // =============================================================================
 // DELIVERY-TARGET POLICY
 // =============================================================================
@@ -170,7 +184,7 @@ const MIN_SECRET_LENGTH: usize = 32;
 ///
 /// * at **registration**, in [`register_webhook`], through
 ///   `AppState::webhook_egress`, after the cheap checks; and
-/// * at **every delivery**, in `deliver_to_subscription`, which then dials
+/// * at **every delivery**, in `deliver_while_owed`, which then dials
 ///   ONLY the vetted addresses (see [`pinned_client`]). That is the DNS
 ///   rebinding defence: the client never resolves the name itself, so a
 ///   record that changes between the check and the send changes nothing.
@@ -524,6 +538,8 @@ impl WebhookSecretKey {
 /// - 401 Unauthorized: Missing or invalid Bearer token, or a token that names
 ///   no `agents.id`
 /// - 403 Forbidden: Missing `webhooks:write` scope
+/// - 409 Conflict: the caller already holds [`MAX_SUBSCRIPTIONS_PER_AGENT`]
+///   active subscriptions
 /// - 500 Internal: the subscription could not be persisted (including a token
 ///   naming an agent that no longer exists — an FK violation)
 /// - 503 Service Unavailable: the server has no webhook secret key
@@ -705,27 +721,44 @@ pub async fn register_webhook(
             active: subscription.active,
             created_at: subscription.created_at,
         };
-        epigraph_db::WebhookSubscriptionRepository::insert(&state.db_pool, &row)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, agent_id = %agent_id, "webhook persistence failed");
-                // The driver text stays in the log and out of the body. This is
-                // a NEW 500 surface — `register_webhook` could not fail on I/O
-                // before PR-10 — and `errors.rs`'s `IntoResponse` serialises
-                // `message` verbatim, so `{e}` would hand an API client
-                // constraint names, relation names and driver internals
-                // (`violates foreign key constraint
-                // "webhook_subscriptions_agent_id_fkey"`). The `tracing::error!`
-                // one line up already carries everything an operator needs.
-                ApiError::InternalError {
-                    message: "Failed to persist webhook subscription".to_string(),
-                }
-            })?;
+        let stored = epigraph_db::WebhookSubscriptionRepository::insert_within_limit(
+            &state.db_pool,
+            &row,
+            MAX_SUBSCRIPTIONS_PER_AGENT as i64,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, agent_id = %agent_id, "webhook persistence failed");
+            // The driver text stays in the log and out of the body. This is
+            // a NEW 500 surface — `register_webhook` could not fail on I/O
+            // before PR-10 — and `errors.rs`'s `IntoResponse` serialises
+            // `message` verbatim, so `{e}` would hand an API client
+            // constraint names, relation names and driver internals
+            // (`violates foreign key constraint
+            // "webhook_subscriptions_agent_id_fkey"`). The `tracing::error!`
+            // one line up already carries everything an operator needs.
+            ApiError::InternalError {
+                message: "Failed to persist webhook subscription".to_string(),
+            }
+        })?;
+        if !stored {
+            return Err(subscription_limit_reached());
+        }
     }
 
     // 6. Store the subscription
     {
         let mut store = state.webhook_store.write().await;
+        // Without a database the store is the only record to count.
+        #[cfg(not(feature = "db"))]
+        if store
+            .values()
+            .filter(|s| s.active && s.agent_id == Some(agent_id))
+            .count()
+            >= MAX_SUBSCRIPTIONS_PER_AGENT
+        {
+            return Err(subscription_limit_reached());
+        }
         store.insert(subscription.id, subscription.clone());
     }
 
@@ -1030,6 +1063,69 @@ impl Default for WebhookDeliveryConfig {
             max_retries: 3,
             secret_key: None,
         }
+    }
+}
+
+/// Deliveries sent at once, over all subscribers.
+#[cfg(feature = "db")]
+const MAX_CONCURRENT_SENDS: usize = 32;
+/// Deliveries sent at once for one principal, so one with slow endpoints
+/// cannot hold every slot of [`MAX_CONCURRENT_SENDS`].
+#[cfg(feature = "db")]
+const MAX_CONCURRENT_SENDS_PER_AGENT: usize = 4;
+/// Deliveries queued or running for one principal. One more is dropped (and
+/// logged). Above [`MAX_SUBSCRIPTIONS_PER_AGENT`], so one event always fits.
+#[cfg(feature = "db")]
+const MAX_PENDING_PER_AGENT: usize = 100;
+/// Visibility checks run at once. Well under the request pool's size, which
+/// they share.
+#[cfg(feature = "db")]
+const MAX_CONCURRENT_CHECKS: usize = 4;
+/// Events whose recipients are being worked out. One more is dropped (and
+/// logged).
+#[cfg(feature = "db")]
+const MAX_EVENTS_IN_PREPARATION: usize = 256;
+
+#[cfg(feature = "db")]
+struct AgentSlots {
+    pending: tokio::sync::Semaphore,
+    sends: tokio::sync::Semaphore,
+}
+
+/// The bounds every delivery of one dispatcher shares. Delivery is in-process
+/// and best-effort, so what does not fit is dropped and logged, never queued
+/// without a limit.
+#[cfg(feature = "db")]
+struct DeliveryLimits {
+    events: std::sync::Arc<tokio::sync::Semaphore>,
+    checks: tokio::sync::Semaphore,
+    sends: tokio::sync::Semaphore,
+    /// One small entry per principal that was ever owed a delivery.
+    agents: std::sync::Mutex<std::collections::HashMap<Uuid, std::sync::Arc<AgentSlots>>>,
+}
+
+#[cfg(feature = "db")]
+impl DeliveryLimits {
+    fn new() -> Self {
+        Self {
+            events: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_EVENTS_IN_PREPARATION)),
+            checks: tokio::sync::Semaphore::new(MAX_CONCURRENT_CHECKS),
+            sends: tokio::sync::Semaphore::new(MAX_CONCURRENT_SENDS),
+            agents: std::sync::Mutex::default(),
+        }
+    }
+
+    fn agent(&self, agent_id: Uuid) -> std::sync::Arc<AgentSlots> {
+        let mut agents = self
+            .agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(agents.entry(agent_id).or_insert_with(|| {
+            std::sync::Arc::new(AgentSlots {
+                pending: tokio::sync::Semaphore::new(MAX_PENDING_PER_AGENT),
+                sends: tokio::sync::Semaphore::new(MAX_CONCURRENT_SENDS_PER_AGENT),
+            })
+        }))
     }
 }
 
@@ -1490,13 +1586,19 @@ async fn agent_may_receive(pool: &sqlx::PgPool, agent_id: Uuid, ids: &[Uuid]) ->
 ///    `attempts: 0` and nothing is sent
 /// 3. POSTs the payload to the subscription's URL
 ///
-/// Delivery failures are logged but do not block the caller. Each
-/// subscription is attempted independently.
+/// Delivery failures are logged but do not block the caller. The deliveries
+/// run concurrently within [`DeliveryLimits`], so a slow subscriber does not
+/// hold up another principal's.
+///
+/// Who may see the event is decided twice: once here, before anything is
+/// queued, and again immediately before every POST, retries included
+/// ([`still_owed`]). A subscription deleted, or a reader who lost access, while
+/// a delivery waited is not sent to.
 ///
 /// The returned `Vec` contains one entry per delivery OWED: every attempted
 /// delivery, plus one with `attempts: 0` for each owed delivery refused
-/// before dialling (an egress refusal, or a signing secret that does not
-/// open). A subscription suppressed on tenancy grounds produces no entry — it is not a
+/// before dialling (an egress refusal, a signing secret that does not open, or
+/// a principal at [`MAX_PENDING_PER_AGENT`]). A subscription suppressed on tenancy grounds produces no entry — it is not a
 /// failed delivery, it is a delivery that was never owed. The suppression is
 /// visible only in the `webhook.delivery.suppressed` tracing target.
 ///
@@ -1514,6 +1616,29 @@ pub async fn deliver_event(
     event: &epigraph_events::EpiGraphEvent,
     config: &WebhookDeliveryConfig,
 ) -> Vec<WebhookDeliveryResult> {
+    let limits = DeliveryLimits::new();
+    let Some(owed) = prepare_event(&limits, pool, webhook_store, event).await else {
+        return Vec::new();
+    };
+    send_owed(&limits, egress, pool, webhook_store, &owed, config).await
+}
+
+/// One event's payload and the subscriptions it is owed to.
+#[cfg(feature = "db")]
+struct OwedEvent {
+    subscriptions: Vec<crate::state::WebhookSubscription>,
+    payload: serde_json::Value,
+    bytes: Vec<u8>,
+}
+
+/// Work out who `event` is owed to. `None` when no subscription selects it.
+#[cfg(feature = "db")]
+async fn prepare_event(
+    limits: &DeliveryLimits,
+    pool: &sqlx::PgPool,
+    webhook_store: &crate::state::WebhookStore,
+    event: &epigraph_events::EpiGraphEvent,
+) -> Option<OwedEvent> {
     let event_type = event.event_type();
 
     // Read subscriptions snapshot
@@ -1522,7 +1647,7 @@ pub async fn deliver_event(
         subscriptions_matching(&store, &event_type)
     };
     if candidates.is_empty() {
-        return Vec::new();
+        return None;
     }
 
     let payload = serde_json::json!({
@@ -1531,27 +1656,86 @@ pub async fn deliver_event(
         "data": event,
     });
 
+    // The semaphores are never closed, so `ok()?` never drops an event.
+    let check = limits.checks.acquire().await.ok()?;
     let subscriptions = retain_visible_subscriptions(pool, &payload, candidates).await;
+    drop(check);
 
-    let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    Some(OwedEvent {
+        subscriptions,
+        bytes: serde_json::to_vec(&payload).unwrap_or_default(),
+        payload,
+    })
+}
 
-    let mut results = Vec::with_capacity(subscriptions.len());
+/// Send one prepared event to each of its subscriptions, concurrently.
+#[cfg(feature = "db")]
+async fn send_owed(
+    limits: &DeliveryLimits,
+    egress: &epigraph_jobs::egress::EgressGuard,
+    pool: &sqlx::PgPool,
+    webhook_store: &crate::state::WebhookStore,
+    owed: &OwedEvent,
+    config: &WebhookDeliveryConfig,
+) -> Vec<WebhookDeliveryResult> {
+    let sends = owed.subscriptions.iter().map(|sub| async move {
+        // `retain_visible_subscriptions` keeps no principal-less subscription.
+        let slots = limits.agent(sub.agent_id?);
+        let Ok(_pending) = slots.pending.try_acquire() else {
+            return Some(WebhookDeliveryResult {
+                subscription_id: sub.id,
+                success: false,
+                status_code: None,
+                attempts: 0,
+                error: Some(format!(
+                    "dropped: the principal already has {MAX_PENDING_PER_AGENT} deliveries pending"
+                )),
+            });
+        };
+        // The principal's slot first: waiting for it must not hold a shared one.
+        let _agent_slot = slots.sends.acquire().await.ok()?;
+        let _slot = limits.sends.acquire().await.ok()?;
 
-    for sub in &subscriptions {
         // Opened only now: after the tenancy filter (a suppressed subscription
         // never decrypts) and only for as long as one signature takes.
         let signature = match open_signing_secret(config.secret_key.as_deref(), sub) {
-            Ok(secret) => sign_webhook_payload(&secret, &payload_bytes),
-            Err(refused) => {
-                results.push(refused);
-                continue;
-            }
+            Ok(secret) => sign_webhook_payload(&secret, &owed.bytes),
+            Err(refused) => return Some(refused),
         };
-        let result = deliver_to_subscription(egress, sub, &payload_bytes, &signature, config).await;
-        results.push(result);
-    }
+        deliver_while_owed(egress, sub, &owed.bytes, &signature, config, || {
+            still_owed(limits, pool, webhook_store, sub, &owed.payload)
+        })
+        .await
+    });
+    futures::future::join_all(sends)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
 
-    results
+/// Is `sub` still registered, and may its principal still see `payload`? Asked
+/// immediately before each POST. Fails closed, as
+/// [`retain_visible_subscriptions`] does (and logs what it suppresses).
+#[cfg(feature = "db")]
+async fn still_owed(
+    limits: &DeliveryLimits,
+    pool: &sqlx::PgPool,
+    webhook_store: &crate::state::WebhookStore,
+    sub: &crate::state::WebhookSubscription,
+    payload: &serde_json::Value,
+) -> bool {
+    let Ok(_check) = limits.checks.acquire().await else {
+        return false;
+    };
+    let visible = retain_visible_subscriptions(pool, payload, vec![sub.clone()]).await;
+    // The store last: it is the cheap half, so it is the freshest answer.
+    !visible.is_empty()
+        && webhook_store
+            .read()
+            .await
+            .get(&sub.id)
+            .is_some_and(|current| current.active)
 }
 
 /// The `not(feature = "db")` fan-out: **delivers nothing**.
@@ -1625,13 +1809,25 @@ pub struct WebhookDeliveryResult {
 /// connection failure, and nothing is dialled until a resolution is vetted. A
 /// refusal (internal address, bad URL) is terminal with `attempts: 0` — no
 /// connection was opened.
-async fn deliver_to_subscription(
+///
+/// # Asked again before every send
+///
+/// `still_owed` runs after the target is vetted and immediately before each
+/// POST. When it answers `false` nothing more is sent: `None` if nothing had
+/// been sent (the delivery was not owed, so there is no result), otherwise a
+/// failure naming the attempts already made.
+async fn deliver_while_owed<F, Fut>(
     egress: &epigraph_jobs::egress::EgressGuard,
     subscription: &crate::state::WebhookSubscription,
     payload: &[u8],
     signature: &str,
     config: &WebhookDeliveryConfig,
-) -> WebhookDeliveryResult {
+    still_owed: F,
+) -> Option<WebhookDeliveryResult>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let blocked = |reason: String| {
         tracing::warn!(
             subscription_id = %subscription.id,
@@ -1658,23 +1854,30 @@ async fn deliver_to_subscription(
                 Ok(target) => match pinned_client(&target, config.timeout) {
                     Ok(client) => pinned = Some((target, client)),
                     Err(e) => {
-                        return WebhookDeliveryResult {
+                        return Some(WebhookDeliveryResult {
                             subscription_id: subscription.id,
                             success: false,
                             status_code: None,
                             attempts: 0,
                             error: Some(format!("could not build pinned HTTP client: {e}")),
-                        };
+                        });
                     }
                 },
                 Err(denied) if denied.is_transient() => {
                     last_error = Some(denied.to_string());
                 }
-                Err(denied) => return blocked(denied.to_string()),
+                Err(denied) => return Some(blocked(denied.to_string())),
             }
         }
 
         if let Some((target, client)) = &pinned {
+            if !still_owed().await {
+                if dialled == 0 {
+                    return None;
+                }
+                last_error = Some("stopped before a retry: no longer owed".to_string());
+                break;
+            }
             dialled += 1;
             match client
                 .post(target.url().clone())
@@ -1689,13 +1892,13 @@ async fn deliver_to_subscription(
                 Ok(response) => {
                     let status = response.status().as_u16();
                     if response.status().is_success() {
-                        return WebhookDeliveryResult {
+                        return Some(WebhookDeliveryResult {
                             subscription_id: subscription.id,
                             success: true,
                             status_code: Some(status),
                             attempts: dialled,
                             error: None,
-                        };
+                        });
                     }
 
                     // A 3xx is a redirect the client refused to follow (see
@@ -1717,7 +1920,7 @@ async fn deliver_to_subscription(
                             location = %location,
                             "Refusing to follow webhook redirect; target was never validated"
                         );
-                        return WebhookDeliveryResult {
+                        return Some(WebhookDeliveryResult {
                             subscription_id: subscription.id,
                             success: false,
                             status_code: Some(status),
@@ -1726,7 +1929,7 @@ async fn deliver_to_subscription(
                                 "refused to follow redirect (HTTP {status}) to `{location}`: \
                                  only the registered URL is SSRF-validated"
                             )),
-                        };
+                        });
                     }
 
                     last_error = Some(format!("HTTP {status}"));
@@ -1744,7 +1947,7 @@ async fn deliver_to_subscription(
         }
     }
 
-    WebhookDeliveryResult {
+    Some(WebhookDeliveryResult {
         subscription_id: subscription.id,
         success: false,
         status_code: None,
@@ -1752,7 +1955,7 @@ async fn deliver_to_subscription(
         // never resolved opened no connection.
         attempts: dialled,
         error: last_error,
-    }
+    })
 }
 
 /// The dispatcher's HTTP client construction lives in `epigraph_jobs::egress`,
@@ -1843,15 +2046,29 @@ pub fn start_webhook_dispatcher_with_egress(
     let store = webhook_store;
     let cfg = std::sync::Arc::new(config);
     let egress = std::sync::Arc::new(egress);
+    let limits = std::sync::Arc::new(DeliveryLimits::new());
 
     event_bus.subscribe(vec![], move |event| {
+        // Bounded: an event that arrives while this many are still being
+        // prepared (a stalled database, say) is dropped, not queued.
+        let Ok(preparing) = std::sync::Arc::clone(&limits.events).try_acquire_owned() else {
+            tracing::warn!(
+                event_type = %event.event_type(),
+                "Webhook event dropped: too many events are waiting to be prepared"
+            );
+            return;
+        };
+        let limits = std::sync::Arc::clone(&limits);
         let egress = std::sync::Arc::clone(&egress);
         let pool = pool.clone();
         let store = store.clone();
         let cfg = std::sync::Arc::clone(&cfg);
 
         tokio::spawn(async move {
-            let results = deliver_event(&egress, &pool, &store, &event, &cfg).await;
+            let owed = prepare_event(&limits, &pool, &store, &event).await;
+            drop(preparing);
+            let Some(owed) = owed else { return };
+            let results = send_owed(&limits, &egress, &pool, &store, &owed, &cfg).await;
             for result in &results {
                 if !result.success {
                     tracing::warn!(
@@ -2333,6 +2550,22 @@ mod tests {
     // ---- SSRF guard (backlogs cf05eb0d, c89b65b0, 3289b067) ----
 
     use epigraph_jobs::egress::{EgressGuard, StubResolver};
+
+    /// [`deliver_while_owed`] for a delivery that stays owed: these tests are
+    /// about the target, not about who may see the event.
+    async fn deliver_to_subscription(
+        egress: &EgressGuard,
+        subscription: &WebhookSubscription,
+        payload: &[u8],
+        signature: &str,
+        config: &WebhookDeliveryConfig,
+    ) -> WebhookDeliveryResult {
+        deliver_while_owed(egress, subscription, payload, signature, config, || async {
+            true
+        })
+        .await
+        .expect("a delivery that stays owed yields a result")
+    }
 
     /// A guard over a stub resolver: no test in this module touches real DNS.
     fn stub_egress(stub: StubResolver) -> EgressGuard {

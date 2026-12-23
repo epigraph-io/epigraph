@@ -42,8 +42,9 @@
 //! * dedup repairs: `legacy-dedup-residue` / `reverse-legacy-dedup-residue`
 //!   (a conversion is reversed by `unmark_duplicate`),
 //!   `reconcile-hash-agent-duplicates`;
-//! * report-only screens: `hallucination-screen orphans|snowballs`;
-//! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
+//! * report-only screens: `hallucination-screen orphans|snowballs`,
+//!   `list-split-plans`;
+//! * declared agent scopes: `agent-scopes list|grant|revoke|handover|seed|reverse`.
 //!
 //! History: the binary began as the operator ownership backfill that
 //! migration 107 left out of scope (`link-retired`, `reown-claims` and
@@ -66,6 +67,15 @@
 //! or `reown-reverse` HELD at least one claim or hidden row (it is not fully
 //! restored), or `regroup-claims --apply` held a listed claim or moved a count
 //! other than `--confirm-count` (the list is not fully regrouped).
+//! `restrict-claims`, `reown-claims` and `reown-linked` exit 3 under `--apply`
+//! when they held a claim or left an eligible one unmoved (a `--max-batches`
+//! stop included): the list is not fully done, though the claims moved are
+//! committed and recorded. Their dry run exits 0 and prints what it holds.
+//! `reverse-ingest-markers`, `reverse-retirement-types`,
+//! `reverse-evidence-edges`, `reverse-reciprocal-edges` and
+//! `reverse-merge-papers` exit 3, dry run or not, when a recorded row was held,
+//! kept or no longer matched. A row an earlier reversal of the same manifest
+//! put back no longer matches either, so a repeated reversal exits 3.
 //! `arm-operator-binding --apply` exits 1 when the census of unbound
 //! recent writers refused it. `verify-confirmations` exits 2 when at least one
 //! stored confirmation does not verify (each is recorded).
@@ -262,6 +272,8 @@
 //!         [--role-attachment <uuid>] [--apply --manifest-out ags-1.jsonl]
 //!     epigraph-operator agent-scopes revoke --scope <uuid> [--scope <uuid> ...] --reason TEXT \
 //!         [--apply --manifest-out ags-2.jsonl]
+//!     epigraph-operator agent-scopes handover --from-attachment <uuid> --to-attachment <uuid> \
+//!         --reason TEXT [--apply --manifest-out ags-3.jsonl]
 //!     epigraph-operator agent-scopes seed --from-memberships --reason TEXT \
 //!         [--apply --confirm-count N --manifest-out ags-seed-1.jsonl]
 //!     epigraph-operator agent-scopes reverse --manifest ags-1.jsonl --reason TEXT \
@@ -292,9 +304,9 @@ use epigraph_cli::operator::{
     factor_audit, frame_belief_profile, group_role, hallucination_screen, hash_agent_duplicates,
     hide, human, legacy, legacy_dedup_residue, link, merge_papers, paper_correct, passkey,
     privatization, reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows,
-    restrict, retire_link, reverse, role_agent, role_restore, split_paper, system_agent,
-    team_authority_reader, team_group, type_retirements, withdraw_claims, workflow_edges,
-    workflow_submitter, write_scopes,
+    restrict, retire_link, reverse, role_agent, role_restore, split_paper, split_plans,
+    system_agent, team_authority_reader, team_group, type_retirements, withdraw_claims,
+    workflow_edges, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -924,7 +936,8 @@ enum Command {
         #[arg(long)]
         reason: String,
         /// Also revoke every writer/admin row the client's agent holds in a
-        /// group its operator does not write (listed as FOREIGN-WRITE either way).
+        /// group its operator does not write (listed as FOREIGN-WRITE either
+        /// way). A group's last admin row is kept and reported.
         #[arg(long)]
         revoke_foreign_writes: bool,
         /// Commit. Without it, the call and its audit row roll back.
@@ -1003,7 +1016,8 @@ enum Command {
         #[arg(long)]
         operator: Uuid,
         /// Also revoke every writer/admin row the agent holds in a group its
-        /// operator does not write (listed as FOREIGN-WRITE either way).
+        /// operator does not write (listed as FOREIGN-WRITE either way). A
+        /// group's last admin row is kept and reported.
         #[arg(long)]
         revoke_foreign_writes: bool,
         /// Perform the link. Without it, everything runs in a transaction that
@@ -1597,11 +1611,15 @@ enum Command {
     /// needs --expect-count (its `to_strip`), --confirm-strip (its digest of
     /// the rows), --manifest-out (ids, hashes and the replaced signatures
     /// only), --reason, --signing-key-file and --signer.
-    /// A row is taken only when its old signature proves its signer, and a bare
-    /// `Page <n>` body only from a --bare-signer.
+    /// A row is taken only when its old signature proves its signer and that
+    /// signer is named: by --marker-signer for a `Source: ... Passage: '...'`
+    /// body, by --bare-signer for a bare `Page <n>` one. With none named,
+    /// nothing is stripped. --confirm-strip covers the signers named.
     /// Pause ingest and licence work first: a batch stops the run (exit 2)
     /// while another session has an open write on papers or edges, or when
-    /// what its rows rest on changed before its commit.
+    /// what its rows rest on changed before it read them again. A change from
+    /// that reading to the end of the commit is not seen: only the pause
+    /// covers it.
     /// NOT REVERSIBLE: ingesting the source again does not restore a stripped
     /// passage on a claim that already exists, only on claims it creates.
     /// Claims and figure rows are never touched.
@@ -1614,7 +1632,9 @@ enum Command {
         expect_count: Option<u64>,
         /// Under `--apply`, the digest the dry run prints over the rows to
         /// strip: their texts and new bodies, what says no licence permits
-        /// them, their signers, and the papers and licences read for them.
+        /// them, their signers, and the papers and licences read for them. Also
+        /// over the signers named and the ids this run takes, so give the dry
+        /// run the same --batch-size and --max-batches.
         #[arg(long)]
         confirm_strip: Option<String>,
         /// Where to write the manifest (must not exist). Required under
@@ -1637,7 +1657,14 @@ enum Command {
         /// signer's are listed with sample ids and left alone.
         #[arg(long = "bare-signer")]
         bare_signers: Vec<Uuid>,
-        /// Literature rows read per transaction.
+        /// An agent whose `Source: ... Passage: '...'` bodies may be stripped:
+        /// one whose signing key is known to be its holder's alone. Repeatable;
+        /// every other signer's are counted and left alone. A row its signature
+        /// does not prove stays, named signer or not.
+        #[arg(long = "marker-signer")]
+        marker_signers: Vec<Uuid>,
+        /// Literature rows read per transaction. The dry run prints the ids each
+        /// batch takes.
         #[arg(long, default_value_t = 1000)]
         batch_size: usize,
         /// Stop after this many committed batches.
@@ -1693,6 +1720,15 @@ enum Command {
         reason: String,
         #[arg(long)]
         apply: bool,
+    },
+    /// List the workflows whose row, claims and `executes` edges do not share
+    /// one visibility and owner group (backlog 159c1462), those whose readers
+    /// differ first. Operation atoms are left out: workflows share them.
+    /// Read-only; it repairs nothing.
+    ListSplitPlans {
+        /// Also list retired workflows.
+        #[arg(long)]
+        include_retired: bool,
     },
     /// Reverse a `reown-workflow-edges` run from its manifest: each recorded
     /// edge still at its recorded post tuple goes back to its prior tuple
@@ -2741,6 +2777,27 @@ enum AgentScopesAct {
         #[arg(long)]
         manifest_out: Option<PathBuf>,
     },
+    /// Move the scopes riding one role attachment to a live attachment, of the
+    /// same role, of the identity taking the role (same group, class and
+    /// window end). Writes nothing when the new identity already holds one of
+    /// the keys other than live on that attachment. Dry run rolls back.
+    Handover {
+        /// The attachment giving the scopes up (`role_agents.id`).
+        #[arg(long)]
+        from_attachment: Uuid,
+        /// The attachment taking them.
+        #[arg(long)]
+        to_attachment: Uuid,
+        /// Recorded on each row; both agents can read it.
+        #[arg(long)]
+        reason: String,
+        /// Commit; needs `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the reversal manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+    },
     /// Declare today's effective grants: for every agent with an active
     /// OAuth client or a live operator link (registered human operators
     /// skipped; an agent the live scope guard refuses as a human or role node
@@ -2788,6 +2845,7 @@ impl AgentScopesAct {
             Self::List { .. } => Ok(()),
             Self::Grant { .. } => agent_scopes::validate_grant(&self.grant_options()),
             Self::Revoke { .. } => agent_scopes::validate_revoke(&self.revoke_options()),
+            Self::Handover { .. } => agent_scopes::validate_handover(&self.handover_options()),
             Self::Seed { .. } => agent_scopes::validate_seed(&self.seed_options()),
             Self::Reverse {
                 reason,
@@ -2847,6 +2905,26 @@ impl AgentScopesAct {
         }
     }
 
+    fn handover_options(&self) -> agent_scopes::HandoverOptions {
+        let Self::Handover {
+            from_attachment,
+            to_attachment,
+            reason,
+            apply,
+            manifest_out,
+        } = self
+        else {
+            unreachable!("handover_options of a handover")
+        };
+        agent_scopes::HandoverOptions {
+            from_attachment: *from_attachment,
+            to_attachment: *to_attachment,
+            reason: reason.clone(),
+            apply: *apply,
+            manifest_out: manifest_out.clone(),
+        }
+    }
+
     fn seed_options(&self) -> agent_scopes::SeedOptions {
         let Self::Seed {
             reason,
@@ -2887,6 +2965,10 @@ impl AgentScopesAct {
             Self::Revoke { .. } => {
                 let o = agent_scopes::revoke(conn, &self.revoke_options(), who).await?;
                 (agent_scopes::describe("revoke", &o), 0)
+            }
+            Self::Handover { .. } => {
+                let o = agent_scopes::handover(conn, &self.handover_options(), who).await?;
+                (agent_scopes::describe_handover(&o), 0)
             }
             Self::Seed { .. } => {
                 let o = agent_scopes::seed(conn, &self.seed_options(), who).await?;
@@ -3475,6 +3557,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         signing_key_file,
         signer,
         bare_signers,
+        marker_signers,
         batch_size,
         max_batches,
         lock_timeout,
@@ -3489,7 +3572,10 @@ async fn main_inner() -> anyhow::Result<i32> {
             reason: reason.clone(),
             signing_key_file: signing_key_file.clone(),
             signer: *signer,
-            bare_signers: bare_signers.iter().copied().collect(),
+            named: evidence_strip::Named {
+                bare: bare_signers.iter().copied().collect(),
+                marker: marker_signers.iter().copied().collect(),
+            },
             batch_size: *batch_size,
             max_batches: *max_batches,
             lock_timeout: lock_timeout.clone(),
@@ -4932,11 +5018,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             };
             reown::validate(&opts)?;
             let report = reown::run(&mut conn, &opts, &ids, &mut stdout).await?;
-            Ok(if report.batch_failures.is_empty() {
-                0
-            } else {
-                2
-            })
+            Ok(reown::exit_code(&report, &opts))
         }
         Command::LinkRetired {
             agents_file,
@@ -5013,11 +5095,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             };
             reown::validate(&opts)?;
             let report = reown::run(&mut conn, &opts, &ids, &mut stdout).await?;
-            Ok(if report.batch_failures.is_empty() {
-                0
-            } else {
-                2
-            })
+            Ok(reown::exit_code(&report, &opts))
         }
         Command::ReownSeed { .. } => match seed_opts.expect("built above") {
             (Some(opts), _) => {
@@ -5099,9 +5177,10 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply,
             lock_timeout,
         } => {
-            backfill_markers::reverse(&mut conn, &manifest, apply, &lock_timeout, &mut stdout)
-                .await?;
-            Ok(0)
+            let r =
+                backfill_markers::reverse(&mut conn, &manifest, apply, &lock_timeout, &mut stdout)
+                    .await?;
+            Ok(r.exit_code())
         }
         Command::TypeRetirements { .. } => {
             let opts = type_retirements_opts.expect("built above");
@@ -5114,9 +5193,10 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply,
             lock_timeout,
         } => {
-            type_retirements::reverse(&mut conn, &manifest, apply, &lock_timeout, &mut stdout)
-                .await?;
-            Ok(0)
+            let r =
+                type_retirements::reverse(&mut conn, &manifest, apply, &lock_timeout, &mut stdout)
+                    .await?;
+            Ok(r.exit_code())
         }
         Command::BackfillEvidenceEdges { .. } => {
             let opts = evidence_edges_opts.expect("built above");
@@ -5157,7 +5237,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply,
             lock_timeout,
         } => {
-            evidence_edges::reverse(
+            let r = evidence_edges::reverse(
                 &mut conn,
                 &manifest,
                 apply,
@@ -5166,7 +5246,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 &mut stdout,
             )
             .await?;
-            Ok(0)
+            Ok(r.exit_code())
         }
         Command::ReownWorkflowEdges {
             operator: op,
@@ -5186,6 +5266,17 @@ async fn main_inner() -> anyhow::Result<i32> {
                 manifest_out,
             };
             workflow_edges::run(&mut conn, &opts, &who, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::ListSplitPlans { include_retired } => {
+            let rows = split_plans::list(&mut conn, include_retired).await?;
+            for row in &rows {
+                println!("{row}");
+            }
+            println!(
+                "SPLIT-PLANS {} (read-only; nothing was changed)",
+                rows.len()
+            );
             Ok(0)
         }
         Command::ReverseWorkflowEdges {
@@ -5268,11 +5359,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 anyhow::bail!("no claim ids in {}", claims_file.display());
             }
             let report = restrict::run(&mut conn, &opts, &ids, &mut stdout).await?;
-            Ok(if report.batch_failures.is_empty() {
-                0
-            } else {
-                2
-            })
+            Ok(restrict::exit_code(&report, &opts))
         }
         Command::RegroupClaims { claims_file, .. } => {
             let opts = regroup_opts.expect("built above");
@@ -5523,7 +5610,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply,
             lock_timeout,
         } => {
-            reciprocal_edges::reverse(
+            let r = reciprocal_edges::reverse(
                 &mut conn,
                 &manifest,
                 apply,
@@ -5532,7 +5619,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 &mut stdout,
             )
             .await?;
-            Ok(0)
+            Ok(r.exit_code())
         }
         Command::SplitPaper { .. } => {
             let opts = split_opts.expect("built above");
@@ -5581,7 +5668,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply,
             lock_timeout,
         } => {
-            merge_papers::reverse(
+            let r = merge_papers::reverse(
                 &mut conn,
                 &manifest,
                 apply,
@@ -5590,7 +5677,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 &mut stdout,
             )
             .await?;
-            Ok(0)
+            Ok(r.exit_code())
         }
         Command::PaperCorrect { .. } => {
             let opts = paper_correct_opts.expect("built above");

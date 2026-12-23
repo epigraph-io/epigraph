@@ -1230,7 +1230,10 @@ fn only_provider_provisioning_mints_a_colon_client_id() {
                     stack.push(p);
                 } else if p.extension().is_some_and(|x| x == "rs") {
                     let src = std::fs::read_to_string(&p).expect("read");
-                    if src.contains("OAuthClientRepository::create(") {
+                    if ["create(", "create_conn("]
+                        .iter()
+                        .any(|f| src.contains(&format!("OAuthClientRepository::{f}")))
+                    {
                         let rel = p
                             .strip_prefix(&root)
                             .unwrap()

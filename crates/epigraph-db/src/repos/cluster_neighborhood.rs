@@ -12,6 +12,8 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::repos::edge::EDGE_IN_FORCE;
+
 /// One neighbourhood to write: its `graph_neighborhoods` row and its members.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewNeighborhood {
@@ -91,7 +93,7 @@ impl ClusterNeighborhoodRepository {
     }
 
     /// Write `neighborhood_edges` for `(run_id, theme_id)`: the summed
-    /// `forward_strength` of every edge between two of the theme's
+    /// `forward_strength` of every edge in force between two of the theme's
     /// neighbourhoods, where that sum is positive.
     ///
     /// `LEAST`/`GREATEST` canonicalize the pair so the
@@ -106,7 +108,7 @@ impl ClusterNeighborhoodRepository {
         run_id: Uuid,
         theme_id: Uuid,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query(
+        sqlx::query(&format!(
             r#"
             INSERT INTO neighborhood_edges (run_id, neighborhood_a, neighborhood_b, weight)
             SELECT $1::uuid                                          AS run_id,
@@ -124,10 +126,11 @@ impl ClusterNeighborhoodRepository {
               ON nb.id = mb.neighborhood_id AND nb.theme_id = $2
             LEFT JOIN LATERAL edge_to_factor_type(e.relationship) ft ON true
             WHERE ma.neighborhood_id <> mb.neighborhood_id
+              AND {EDGE_IN_FORCE}
             GROUP BY 1, 2, 3
             HAVING SUM(COALESCE(ft.forward_strength, 0)) > 0
-            "#,
-        )
+            "#
+        ))
         .bind(run_id)
         .bind(theme_id)
         .execute(pool)

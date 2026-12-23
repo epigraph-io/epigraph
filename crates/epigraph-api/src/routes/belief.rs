@@ -1506,11 +1506,37 @@ pub async fn submit_evidence(
     // 4e. Pre-screen for contradiction potential (G8)
     //     Load the claim's edge neighborhood and check if the new evidence
     //     would introduce a contradiction via the Ascent reasoning engine.
+    //     The evidence is modelled as an edge onto the claim that points the
+    //     way the mass 5b stores points (`evidence_direction`, at the claim's
+    //     hypothesis on this frame) and is as strong; the discounts are
+    //     already in that mass. Evidence too weak to contradict anything is
+    //     not screened. The screen reads edges only: a claim supported by
+    //     stored BBAs and no edge has nothing here to contradict.
     //     The `contradiction.predicted` payload is HELD here and published on
     //     the submission's transaction once the BBA is stored (5b'): written
     //     now it would outlive a submission refused or rolled back below.
     let mut predicted_contradiction: Option<serde_json::Value> = None;
-    {
+    let direction = {
+        let assignment = {
+            let mut read = state.read_as(&viewer).await?;
+            epigraph_db::FrameRepository::get_claim_assignment(
+                &mut *read,
+                &viewer,
+                request.claim_id,
+                frame_id,
+            )
+            .await?
+        };
+        let hypothesis = epigraph_engine::edge_factor::resolve_hypothesis_index(
+            assignment.and_then(|a| a.hypothesis_index),
+            ds_frame.hypothesis_count(),
+        );
+        let undecided = (frame_row.name == epigraph_engine::edge_factor::CLAIM_VALIDITY_FRAME_NAME)
+            .then(|| ds_frame.index_of("uncertain"))
+            .flatten();
+        epigraph_engine::reasoning::evidence_direction(&modified, hypothesis, undecided)
+    };
+    if let Some((evidence_relationship, evidence_strength)) = direction {
         use epigraph_engine::reasoning::{ReasoningClaim, ReasoningEdge, ReasoningEngine};
 
         // Load edges where this claim is source or target
@@ -1559,7 +1585,8 @@ pub async fn submit_evidence(
                 .map(|e| ReasoningEdge {
                     source_id: e.source_id,
                     target_id: e.target_id,
-                    relationship: e.relationship.clone(),
+                    // Stored in either case; the engine matches lower case.
+                    relationship: e.relationship.to_ascii_lowercase(),
                     strength: e
                         .properties
                         .get("strength")
@@ -1568,20 +1595,20 @@ pub async fn submit_evidence(
                 })
                 .collect();
 
-            // Model the new evidence as a pseudo-node supporting the claim
+            // Model the new evidence as a pseudo-node with an edge to the claim
             let pseudo_id = Uuid::new_v4();
             let new_edge = ReasoningEdge {
                 source_id: pseudo_id,
                 target_id: request.claim_id,
-                relationship: "supports".to_string(),
-                strength: request.reliability,
+                relationship: evidence_relationship.to_string(),
+                strength: evidence_strength,
             };
 
             // Extend claims to include the pseudo-evidence node
             let mut extended_claims = reasoning_claims;
             extended_claims.push(ReasoningClaim {
                 id: pseudo_id,
-                truth_value: request.reliability,
+                truth_value: evidence_strength,
             });
 
             if let Some(contradiction) =

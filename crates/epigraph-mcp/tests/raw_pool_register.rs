@@ -214,7 +214,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "epigraph-engine/src/matching/policy.rs",
-        "write_edge",
+        "act",
         1,
         MATCHER_POLICY_EDGE,
     ),
@@ -251,7 +251,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
         PRE_VIEWER,
     ),
     (
-        "epigraph-mcp/src/embed.rs",
+        "epigraph-service/src/embed.rs",
         "store_vector",
         4,
         "DELEGATES_THE_STAMP, two arms: StorePath::PrivilegedPool stores directly on a DECLARED \

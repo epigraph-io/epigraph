@@ -750,7 +750,7 @@ async fn reverse_keeps_an_edge_retracted_or_keyed_by_a_bba_since(pool: PgPool) {
         &["reverse-evidence-edges", "--manifest", p(&m), "--apply"],
     )
     .await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     assert!(
         r.stdout.contains(
             "REVERSED: 4 recorded edge(s); 2 deleted; 0 already gone or changed (left alone); \

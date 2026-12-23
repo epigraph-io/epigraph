@@ -7048,13 +7048,12 @@ impl ClaimRepository {
     /// (`if_not_exists=false`), the legacy content-hash creates
     /// ([`Self::create_conn`], and [`Self::create`] / [`Self::create_with_tx`],
     /// which delegate to it), [`Self::consolidate_act_conn`]'s "identical
-    /// merged claim already exists" probe, the `method_search` maintenance
-    /// binary in `epigraph-cli`, and `POST /api/v1/skills/share`, which locks
+    /// merged claim already exists" probe, and `POST /api/v1/skills/share`, which locks
     /// its author's pair and, because its unit is the owning team, also the pair
     /// with the TEAM's id in the agent's place.
     /// Each takes it BEFORE the find that decides its insert, and before any row
-    /// lock of its own. `create_conn` and `method_search` first run an unlocked
-    /// find that answers only a hit.
+    /// lock of its own. `create_conn` first runs an unlocked find that answers
+    /// only a hit.
     ///
     /// Writers that do not take it:
     ///
@@ -7105,8 +7104,8 @@ impl ClaimRepository {
     /// while holding a row lock. The per-create lock that follows re-takes a
     /// lock the transaction already holds, which never waits. No shipped
     /// transaction runs more than one `create_or_get`. A single-pair writer
-    /// (POST /claims, `create_or_get`, a consolidation, `method_search`) takes
-    /// its one pair before its row locks, so it closes no cycle either.
+    /// (POST /claims, `create_or_get`, a consolidation) takes its one pair before
+    /// its row locks, so it closes no cycle either.
     ///
     /// Every lock held until commit takes an entry in the shared lock table
     /// (`max_locks_per_transaction` x (`max_connections` +
@@ -8322,6 +8321,64 @@ impl ClaimRepository {
         .await?;
         tx.commit().await?;
 
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// The store half of [`claim_text_to_backfill`](Self::claim_text_to_backfill):
+    /// store the vector computed from `text` only while the claim still says
+    /// `text` and is still owed one. The provider call between the two is a
+    /// window in which the claim can be edited, retired, sealed, opted out or
+    /// embedded by another writer.
+    ///
+    /// The row is locked first, in its own statement, for the reason
+    /// [`store_embedding_if_unsealed`](Self::store_embedding_if_unsealed) gives.
+    /// Maintenance only, as the read is.
+    ///
+    /// # Returns
+    /// `true` when the vector was written.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(pool, viewer, text, embedding_pgvector))]
+    pub async fn store_backfilled_embedding(
+        pool: &PgPool,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+        text: &str,
+        embedding_pgvector: &str,
+    ) -> Result<bool, DbError> {
+        let mut tx = pool.begin().await?;
+
+        // The lock, as its own statement.
+        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+        // The population excludes a sealed claim too; the clause is spelled out
+        // because every vector writer must show it.
+        let sql = viewer.splice_write(
+            &format!(
+                "UPDATE claims SET embedding = $2::vector \
+                  WHERE id = $1 AND content = $3 AND embedding IS NULL \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = claims.id \
+                    ) \
+                    AND {EMBEDDABLE_POPULATION} AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
+                    /* {{WRITABLE:claims}} */"
+            ),
+            4,
+        );
+        let mut q = sqlx::query(&sql)
+            .bind(id)
+            .bind(embedding_pgvector)
+            .bind(text);
+        // Conditional: a `Bypass` viewer renders `" "` and has no `$4`.
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        let result = q.execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -10936,9 +10993,13 @@ impl ClaimRepository {
     /// - claims whose `supersedes` is already set have been merged or
     ///   deduplicated once; re-processing them would rewrite settled lineage.
     ///
-    /// Ordered by `created_at, id` so `offset` paging is stable across calls —
-    /// the sweep is resumable by design, since the corpus is far larger than
-    /// one invocation should touch.
+    /// Ordered by `created_at, id`, OLDEST first. The sweep is resumable by
+    /// design, since the corpus is far larger than one invocation should touch:
+    /// pass the last row of a page as `after` and the next page starts strictly
+    /// past it, whatever left the listing in between. `offset` counts rows of
+    /// the listing as it is now, so it is stable only while nothing leaves it:
+    /// a claim the sweep retires shifts every later row down, and the sweep's
+    /// next offset is reduced by [`Self::count_retired_through`] for those.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the query fails.
@@ -10948,6 +11009,7 @@ impl ClaimRepository {
         viewer: &crate::visibility::Viewer,
         agent_scope: Option<&[Uuid]>,
         labels_scope: Option<&[String]>,
+        after: Option<KeysetPosition>,
         offset: i64,
         limit: i64,
     ) -> Result<Vec<SweepCandidate>, DbError> {
@@ -10964,6 +11026,7 @@ impl ClaimRepository {
               AND ($1::uuid[] IS NULL OR agent_id = ANY($1))
               AND ($2::text[] IS NULL OR labels @> $2)
               AND ($5::bool OR visibility = 'public' OR owner_group_id = ANY($6::uuid[]))
+              AND ($7::timestamptz IS NULL OR (created_at, id) > ($7, $8::uuid))
             ORDER BY created_at, id
             LIMIT $3 OFFSET $4
             "#,
@@ -10973,6 +11036,8 @@ impl ClaimRepository {
             offset.max(0),
             viewer.bypass_bind(),
             viewer.group_bind().unwrap_or(&[]),
+            after.map(|p| p.created_at),
+            after.map(|p| p.id),
         )
         .fetch_all(executor)
         .await?;
@@ -10985,6 +11050,50 @@ impl ClaimRepository {
                 created_at: r.created_at,
             })
             .collect())
+    }
+
+    /// How many of `retired` (claims a sweep page has just retired) sat, before
+    /// the page retired them, at or before `last` in
+    /// [`Self::enumerate_current_embedded`]'s order and scope: the rows the page
+    /// took out from under an offset past `last`.
+    ///
+    /// Reads that function's predicates less the ones a retirement changes
+    /// (`is_current`, `supersedes`) and the embedding, which a claim the sweep
+    /// paired has. A predicate added there belongs here too.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    #[instrument(skip(executor, viewer, retired))]
+    pub async fn count_retired_through<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        agent_scope: Option<&[Uuid]>,
+        labels_scope: Option<&[String]>,
+        retired: &[Uuid],
+        last: &SweepCandidate,
+    ) -> Result<i64, DbError> {
+        Ok(sqlx::query_scalar(
+            r#"
+            SELECT count(*)
+            FROM claims
+            WHERE id = ANY($3)
+              AND NOT (labels @> ARRAY['telemetry']::text[])
+              AND properties->>'level' IS NULL
+              AND ($1::uuid[] IS NULL OR agent_id = ANY($1))
+              AND ($2::text[] IS NULL OR labels @> $2)
+              AND ($6::bool OR visibility = 'public' OR owner_group_id = ANY($7::uuid[]))
+              AND (created_at, id) <= ($4, $5)
+            "#,
+        )
+        .bind(agent_scope)
+        .bind(labels_scope)
+        .bind(retired)
+        .bind(last.created_at)
+        .bind(last.id)
+        .bind(viewer.bypass_bind())
+        .bind(viewer.group_bind().unwrap_or(&[]))
+        .fetch_one(executor)
+        .await?)
     }
 
     /// Nearest `is_current` neighbours of a STORED claim, by cosine distance.

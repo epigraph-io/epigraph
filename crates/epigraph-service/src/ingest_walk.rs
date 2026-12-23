@@ -22,7 +22,7 @@ use epigraph_db::{
 use epigraph_ingest::common::licence::{passage_retention_permitted, withheld_passage_body};
 use epigraph_ingest::common::plan::{IngestPlan, PlannedClaim};
 use epigraph_ingest::document::builder::{
-    adopt_recorded_ids, build_ingest_plan, build_ingest_plan_scoped,
+    adopt_recorded_ids, build_ingest_plan, build_ingest_plan_keyed, build_ingest_plan_scoped,
 };
 use epigraph_ingest::document::schema::{DocumentExtraction, DocumentSource};
 use serde::Serialize;
@@ -385,7 +385,7 @@ async fn label_resolved_claim(
 /// The resolved branch is reached by content, not by ownership: an atom
 /// converges onto ANY row with its `content_hash` (`ClaimRepository::create_conn`
 /// has no author filter), and a document-scoped node onto any row with its
-/// (title, path, text) id. `doi:<doi>` is safe on any of them: its fixed
+/// (document key, title, path, text) id. `doi:<doi>` is safe on any of them: its fixed
 /// prefix can never spell a workflow label. Caller vocabulary is not:
 /// `labels: ["resolved"]` on an atom restating another group's backlog item
 /// retired it with no `Resolves <id>:` trail, past the claim tools'
@@ -1553,7 +1553,7 @@ async fn walk_document(
         .map_err(internal_error)?;
     // The plan, with ids derived for the scope `decl` owns (backlog 8f56a641):
     // built only now, once the scope and this scope's paper row are known.
-    let (plan, adopted) = ingest_plan_for_scope(&mut tx, extraction, decl, paper_id).await?;
+    let (plan, adopted) = ingest_plan_for_scope(&mut tx, extraction, decl, &doi, paper_id).await?;
 
     // The planned claims at levels this walk does not write (a spine walk's
     // atoms): skipped, with every plan edge that touches one. Empty for a
@@ -2520,12 +2520,36 @@ fn writes_by_id(planned: &PlannedClaim, adopted: &HashSet<Uuid>) -> bool {
     planned.id_is_document_scoped() || adopted.contains(&planned.id)
 }
 
+/// The document key a compound claim's id is derived from: one string for
+/// every spelling of `key` that names the same document
+/// (`document_identity_key`, case-folded), so an ingest under a case variant
+/// of a DOI derives the same ids, as `merge-papers` treats the two rows. A key
+/// that is a plain URL has no such identity and is used in its canonical
+/// spelling.
+fn claim_id_document_key(key: &str) -> String {
+    let canonical = canonical_document_key(key);
+    epigraph_db::repos::paper::document_identity_key(&canonical).unwrap_or(canonical)
+}
+
+/// The compound (thesis, section, paragraph) ids of `plan`.
+fn compound_ids(plan: &IngestPlan) -> impl Iterator<Item = Uuid> + '_ {
+    plan.claims.iter().filter(|c| c.level < 3).map(|c| c.id)
+}
+
 /// The plan a document ingest writes into the scope `decl` declares, on the
-/// walk's own transaction `conn`, for the in-scope paper row `paper_id`.
+/// walk's own transaction `conn`, for the document keyed `doi` and its
+/// in-scope paper row `paper_id`.
 ///
-/// A PUBLIC ingest gets the global plan, byte for byte what it always got.
+/// Compound ids are derived from the document's key ([`claim_id_document_key`],
+/// `build_ingest_plan_keyed`, backlog 216db143), so two documents with one
+/// title share no structural claim. A document ingested before that keeps, claim
+/// by claim, the ids a paper row of ITS key records
+/// ([`PaperRepository::recorded_under_keys_conn`]); the same id recorded only
+/// by another document of that title is not taken.
+///
+/// A PUBLIC ingest's atoms keep their global ids.
 /// A `private` or `team` ingest gets ids derived from its owning group
-/// (`build_ingest_plan_scoped`, backlog 8f56a641), so the same document in
+/// (backlog 8f56a641), so the same document in
 /// two groups is two sets of claims and neither group's ingest can converge
 /// onto, or report, the other's rows. Re-ingesting a document this scope
 /// already ingested under GLOBAL ids (before ids were scope-derived) keeps
@@ -2534,11 +2558,12 @@ fn writes_by_id(planned: &PlannedClaim, adopted: &HashSet<Uuid>) -> bool {
 /// then over the owning group's own non-public rows holding one of the global
 /// plan's ids or stored hashes
 /// ([`PaperRepository::own_group_legacy_claims_conn`], the pre-246 case whose
-/// paper row was backfilled public), and last over what that public row of
+/// paper row was backfilled public; its compound rows only when a paper row of
+/// this document's key records them), and last over what that public row of
 /// the same document key recorded, when it asserts one of the group's own
 /// non-public rows ([`PaperRepository::public_twin_recorded_claims_conn`]:
 /// the group's rows and public ones only, which brings back the atoms the
-/// pre-246 ingest converged onto a public row). All three are read on
+/// pre-246 ingest converged onto a public row). All are read on
 /// `conn`, and each is scoped in its SQL, so nothing outside the ingest's own
 /// scope is looked up by its text and no other group's non-public row is
 /// adopted: a node the earlier ingest resolved to another group's row gets
@@ -2553,6 +2578,7 @@ async fn ingest_plan_for_scope(
     conn: &mut sqlx::PgConnection,
     extraction: &DocumentExtraction,
     decl: epigraph_core::TenancyDecl,
+    doi: &str,
     paper_id: Uuid,
 ) -> Result<(IngestPlan, HashSet<Uuid>), ServiceError> {
     let scope = match decl {
@@ -2567,36 +2593,75 @@ async fn ingest_plan_for_scope(
             ));
         }
     };
-    let Some(group) = scope else {
-        return Ok((build_ingest_plan(extraction), HashSet::new()));
-    };
-    let scoped = build_ingest_plan_scoped(extraction, Some(group));
+    let document_key = claim_id_document_key(doi);
+    let keyed = build_ingest_plan_keyed(extraction, &document_key, scope);
+    // This scope's plan as it was derived before the key was in it.
+    let unkeyed = build_ingest_plan_scoped(extraction, scope);
     let global = build_ingest_plan(extraction);
+    let own_group_rows = match scope {
+        None => Vec::new(),
+        Some(group) => {
+            let global_ids: Vec<Uuid> = global.claims.iter().map(|c| c.id).collect();
+            let global_hashes: Vec<Vec<u8>> = global
+                .claims
+                .iter()
+                .map(|c| c.content_hash.to_vec())
+                .collect();
+            PaperRepository::own_group_legacy_claims_conn(
+                &mut *conn,
+                group,
+                &global_ids,
+                &global_hashes,
+            )
+            .await
+            .map_err(internal_error)?
+        }
+    };
+    // Which unkeyed ids THIS document recorded, not another of its title.
+    let candidates: Vec<Uuid> = compound_ids(&unkeyed)
+        .chain(own_group_rows.iter().map(|(id, _)| *id))
+        .collect();
+    let recorded_here: HashSet<Uuid> =
+        PaperRepository::recorded_under_keys_conn(&mut *conn, &candidates, decl)
+            .await
+            .map_err(internal_error)?
+            .into_iter()
+            .filter(|(_, key)| claim_id_document_key(key) == document_key)
+            .map(|(id, _)| id)
+            .collect();
+    let unkeyed_recorded: Vec<(Uuid, Option<[u8; 32]>)> = compound_ids(&unkeyed)
+        .filter(|id| recorded_here.contains(id))
+        .map(|id| (id, None))
+        .collect();
+    // Only compound ids are adopted here, and those are written by id anyway.
+    let (plan, _) = adopt_recorded_ids(keyed, &unkeyed, &unkeyed_recorded);
+    let Some(group) = scope else {
+        return Ok((plan, HashSet::new()));
+    };
     // What this scope's own paper row recorded first, then the group's own
     // non-public rows under the global plan's ids or stored hashes: an ingest
     // from before migration 246 left its claims asserted by a paper row the
     // migration made public, so the group's in-scope row is new and records
     // nothing (measured: without the second read, its re-ingest wrote every
-    // node again under a scoped id).
+    // node again under a scoped id). A compound row among them is this
+    // document's only if a paper row of its key records it.
     let mut recorded_raw = PaperRepository::asserted_claims_conn(&mut *conn, paper_id)
         .await
         .map_err(internal_error)?;
-    let global_ids: Vec<Uuid> = global.claims.iter().map(|c| c.id).collect();
-    let global_hashes: Vec<Vec<u8>> = global
+    let global_compounds: HashSet<Uuid> = compound_ids(&global).collect();
+    let global_compound_hashes: HashSet<&[u8]> = global
         .claims
         .iter()
-        .map(|c| c.content_hash.to_vec())
+        .filter(|c| c.level < 3)
+        .map(|c| c.content_hash.as_slice())
         .collect();
-    recorded_raw.extend(
-        PaperRepository::own_group_legacy_claims_conn(
-            &mut *conn,
-            group,
-            &global_ids,
-            &global_hashes,
-        )
-        .await
-        .map_err(internal_error)?,
-    );
+    recorded_raw.extend(own_group_rows.into_iter().filter(|(id, hash)| {
+        let compound = global_compounds.contains(id)
+            || hash
+                .as_deref()
+                .is_some_and(|h| global_compound_hashes.contains(h));
+        !compound || recorded_here.contains(id)
+    }));
     // Last, what the document key's PUBLIC row recorded, when the group's
     // pre-246 ingest wrote through it: the atoms that ingest converged onto
     // an existing public row are recorded only there.
@@ -2609,10 +2674,7 @@ async fn ingest_plan_for_scope(
         .into_iter()
         .map(|(id, hash)| (id, hash.and_then(|h| <[u8; 32]>::try_from(h).ok())))
         .collect();
-    if recorded.is_empty() {
-        return Ok((scoped, HashSet::new()));
-    }
-    Ok(adopt_recorded_ids(scoped, &global, &recorded))
+    Ok(adopt_recorded_ids(plan, &global, &recorded))
 }
 
 /// Persist one planned claim, routing on the identity class the PLANNER chose.
@@ -2629,7 +2691,7 @@ async fn ingest_plan_for_scope(
 /// Two classes, per `epigraph_ingest::common::ids`:
 ///
 /// * **document-scoped (COMPOUND, levels 0–2)** — thesis / section / paragraph.
-///   `id = uuid_v5(COMPOUND_NAMESPACE, hash(text) ++ "{title}\u{1f}{path}")`, so
+///   `id = uuid_v5(COMPOUND_NAMESPACE, hash(text) ++ "{document key}\u{1f}{title}\u{1f}{path}")`, so
 ///   two papers with a section titled "Introduction" get two different ids *by
 ///   design*. Written with [`ClaimRepository::create_with_id_if_absent`], which
 ///   binds the caller's id and hash and resolves on `ON CONFLICT (id)`. This is

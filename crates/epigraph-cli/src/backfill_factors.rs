@@ -43,8 +43,8 @@
 //!
 //! The un-targeted phase ([`run_rewire_phase`]) is unchanged.
 
-/// Edge-phase eligibility: factorless target claim, claim-to-claim edge with
-/// epistemic relationship. `supersedes` is not one: lineage carries no mass
+/// Edge-phase eligibility: factorless target claim, claim-to-claim edge in
+/// force with an epistemic relationship. `supersedes` is not one: lineage carries no mass
 /// (supersede SPEC §11 K12(b)), and listing it would count edges the wire
 /// cannot write a BBA for. The edge factor is wired under the SOURCE claim's
 /// author (`agent_id`, always populated): they assert the
@@ -56,24 +56,34 @@
 /// where set, a bulk attestation key. Since migration 120 an edge's author
 /// record is its writer group, and the agent behind what it asserts is its
 /// source claim's author.
+///
+/// `$1`/`$2` page by TARGET, never by row: a page holds every eligible edge of
+/// each of its targets, because wiring one of them takes the target out of
+/// the selection.
 pub const EDGE_QUERY: &str = r#"
-SELECT e.id, src.agent_id AS agent_id,
-       e.source_id, e.target_id, e.relationship
-FROM edges e
-JOIN claims tgt ON tgt.id = e.target_id
-JOIN claims src ON src.id = e.source_id
-WHERE tgt.is_current AND src.is_current
-  AND e.source_type = 'claim' AND e.target_type = 'claim'
-  AND LOWER(e.relationship) IN (
-    'supports','corroborates','contradicts','refutes','refines','undercuts','rebuts',
-    'elaborates','specializes','generalizes','informs','frame_validates'
-  )
-  AND NOT EXISTS (SELECT 1 FROM mass_functions mf WHERE mf.claim_id = tgt.id)
-  -- An edge marked "moves_belief": false (an abstract consolidation's
-  -- generalizes edge) carries no mass: see epigraph_db::EDGE_MOVES_BELIEF_SQL.
-  AND (e.properties->>'moves_belief') IS DISTINCT FROM 'false'
-ORDER BY e.target_id, e.created_at
-LIMIT $1 OFFSET $2
+WITH eligible AS (
+  SELECT e.id, src.agent_id AS agent_id,
+         e.source_id, e.target_id, e.relationship, e.created_at
+  FROM edges e
+  JOIN claims tgt ON tgt.id = e.target_id
+  JOIN claims src ON src.id = e.source_id
+  WHERE tgt.is_current AND src.is_current
+    AND e.source_type = 'claim' AND e.target_type = 'claim'
+    AND LOWER(e.relationship) IN (
+      'supports','corroborates','contradicts','refutes','refines','undercuts','rebuts',
+      'elaborates','specializes','generalizes','informs','frame_validates'
+    )
+    AND (e.valid_to IS NULL OR e.valid_to > now())
+    AND NOT EXISTS (SELECT 1 FROM mass_functions mf WHERE mf.claim_id = tgt.id)
+    -- An edge marked "moves_belief": false (an abstract consolidation's
+    -- generalizes edge) carries no mass: see epigraph_db::EDGE_MOVES_BELIEF_SQL.
+    AND (e.properties->>'moves_belief') IS DISTINCT FROM 'false'
+), page AS (
+  SELECT DISTINCT target_id FROM eligible ORDER BY target_id LIMIT $1 OFFSET $2
+)
+SELECT id, agent_id, source_id, target_id, relationship
+FROM eligible JOIN page USING (target_id)
+ORDER BY target_id, created_at, id
 "#;
 
 use std::collections::{BTreeMap, HashMap};
@@ -145,8 +155,8 @@ pub struct RewireSummary {
 ///   rather than rewritten in place (losing its owner; see
 ///   [`run_rewire_phase`]).
 /// - Retracted edges (`valid_to` in the past) are skipped, with the predicate
-///   `SheafRepository::get_epistemic_edge_pairs` uses: `auto_wire_ds_for_edge`
-///   does not check `is_in_force`, so selecting one would resurrect it.
+///   `SheafRepository::get_epistemic_edge_pairs` uses: a retracted edge has
+///   no belief to re-derive, and `auto_wire_ds_for_edge` refuses it.
 /// - `$3` (`--written-before`) restricts to rows last written before an
 ///   instant. The upsert stamps `created_at = NOW()` when it changes the row,
 ///   so a REWRITTEN or REMOVED row drops out of a fixed cutoff, and so does a
@@ -310,7 +320,9 @@ pub async fn run_rewire_phase(
     };
     if opts.dry_run {
         println!(
-            "DRY RUN: would rewire {} edge factors (showing first 5):",
+            "DRY RUN: would rewrite or remove {} edge factors (removed: a source with no \
+             belief left, or a restriction that carries none; duplicate rows of an edge are \
+             merged) (showing first 5):",
             summary.eligible
         );
         for e in edges.iter().take(5) {
@@ -514,9 +526,9 @@ async fn rewire_one(
     let mut tx = pool.begin().await.map_err(|e| format!("begin: {e}"))?;
 
     // The selection is a snapshot that can be hours old by now. Re-check the
-    // in-force predicate of REWIRE_EDGE_QUERY here, or an edge retracted
-    // since (whose BBA the retraction cascade deleted) would be re-wired:
-    // auto_wire_ds_for_edge does not check it. FOR SHARE OF e holds a
+    // in-force predicate of REWIRE_EDGE_QUERY here, before this transaction
+    // deletes or locks any row: auto_wire_ds_for_edge refuses an edge
+    // retracted since, but only after the deletes below. FOR SHARE OF e holds a
     // concurrent retraction's UPDATE of valid_to until this edge commits, so
     // its cascade then deletes what we wrote. The claims are NOT locked: the
     // wire UPDATEs the target's cache in this transaction, and a SHARE lock
@@ -761,6 +773,10 @@ async fn rewire_one(
         // Ruled out by the restriction check above; keep the old row.
         EdgeFactorOutcome::NonEpistemic => {
             return Ok(EdgeResult::only(EdgeRewrite::SkippedNonEpistemic));
+        }
+        // Ruled out by the locked re-check above; roll back.
+        EdgeFactorOutcome::NotInForce => {
+            return Ok(EdgeResult::only(EdgeRewrite::SkippedStale));
         }
         // A candidate or rejected edge, or one from such a claim (migration
         // 417): it moves no belief and never had a row; roll back and keep

@@ -321,6 +321,20 @@ pub enum JobError {
     #[error("rate limited, retry after {retry_after_secs} seconds")]
     RateLimited { retry_after_secs: u64 },
 
+    /// An outside provider the job depends on is not answering for anybody:
+    /// it is rate limiting, failing (5xx), unreachable, or refusing our
+    /// sign-in. The job itself is not at fault, so the failure does not use up
+    /// one of its attempts until the job is older than
+    /// [`MAX_PROVIDER_OUTAGE_AGE`] ([`failure_uses_an_attempt`], backlog
+    /// c1cea5b6).
+    #[error("provider unavailable, retry after {retry_after_secs} seconds: {message}")]
+    ProviderUnavailable {
+        /// What the provider answered.
+        message: String,
+        /// The wait the provider asked for; 0 when it named none.
+        retry_after_secs: u64,
+    },
+
     /// SSRF attack detected - internal IP blocked
     #[error("SSRF protection: blocked internal address {address}")]
     SsrfBlocked { address: String },
@@ -351,7 +365,10 @@ impl JobError {
     pub const fn should_retry(&self) -> bool {
         match self {
             // Transient failures - should retry
-            Self::ProcessingFailed { .. } | Self::Timeout { .. } | Self::RateLimited { .. } => true,
+            Self::ProcessingFailed { .. }
+            | Self::Timeout { .. }
+            | Self::RateLimited { .. }
+            | Self::ProviderUnavailable { .. } => true,
 
             // Permanent failures - should NOT retry
             Self::PermanentFailure { .. }
@@ -423,11 +440,45 @@ pub fn default_backoff(attempt: u32) -> Duration {
     Duration::from_secs(backoff_secs)
 }
 
+/// How long after it was created a job is retried through a provider outage
+/// without using up its attempts: 7 days. An older job's
+/// [`JobError::ProviderUnavailable`] failures count like any other, so a
+/// provider that never comes back ends the job after its ordinary retry budget
+/// instead of being retried for ever.
+///
+/// Older jobs get their budget rather than failing at once because age is
+/// measured from `created_at`: a job that waited a week for a drain that was
+/// not running has not been tried yet.
+pub const MAX_PROVIDER_OUTAGE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The shortest wait after a [`JobError::ProviderUnavailable`] failure. Such a
+/// failure leaves `retry_count` alone, so the handler's exponential backoff
+/// would stay at its first step (one second) for the whole outage.
+pub const PROVIDER_OUTAGE_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
+
+/// Whether a failure with `error` uses up one of the attempts of a job created
+/// at `created_at`. Every failure does, except a
+/// [`JobError::ProviderUnavailable`] of a job younger than
+/// [`MAX_PROVIDER_OUTAGE_AGE`].
+#[must_use]
+pub fn failure_uses_an_attempt(
+    error: &JobError,
+    created_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    !matches!(error, JobError::ProviderUnavailable { .. })
+        || (now - created_at)
+            .to_std()
+            .is_ok_and(|age| age >= MAX_PROVIDER_OUTAGE_AGE)
+}
+
 /// How long a retryable failure waits before its retry: the handler's
 /// `backoff`, or, when the failure is [`JobError::RateLimited`], the LONGER of
 /// that backoff and the `retry_after_secs` the rate limit asked for (backlog
 /// 000cca08). A retry inside the provider's window only hits the same limit
-/// and spends another attempt.
+/// and spends another attempt. A [`JobError::ProviderUnavailable`] waits its
+/// own `retry_after_secs` the same way, and at least
+/// [`PROVIDER_OUTAGE_RETRY_DELAY`].
 ///
 /// The worker loop sleeps this long, capped by [`worker_retry_sleep`], before
 /// it re-enqueues; the drain (`jobs_drain::drain` in `epigraph-api`) stores it as the row's not-before
@@ -439,6 +490,11 @@ pub fn retry_delay(error: &JobError, backoff: Duration) -> Duration {
         JobError::RateLimited { retry_after_secs } => {
             backoff.max(Duration::from_secs(*retry_after_secs))
         }
+        JobError::ProviderUnavailable {
+            retry_after_secs, ..
+        } => backoff
+            .max(Duration::from_secs(*retry_after_secs))
+            .max(PROVIDER_OUTAGE_RETRY_DELAY),
         _ => backoff,
     }
 }
@@ -648,7 +704,9 @@ impl JobRunner {
                             write_back(queue.as_ref(), &job).await;
                         }
                         Err(e) => {
-                            job.retry_count += 1;
+                            if failure_uses_an_attempt(&e, job.created_at, Utc::now()) {
+                                job.retry_count += 1;
+                            }
                             job.error_message = Some(e.to_string());
 
                             // A permanent error is terminal at once; only a
@@ -667,8 +725,10 @@ impl JobRunner {
                                 // handler's, or a rate limit's retry-after
                                 // when that is longer, capped below the
                                 // drain reaper's stale threshold.
-                                let delay =
-                                    worker_retry_sleep(&e, handler.backoff(job.retry_count - 1));
+                                let delay = worker_retry_sleep(
+                                    &e,
+                                    handler.backoff(job.retry_count.saturating_sub(1)),
+                                );
                                 tokio::time::sleep(delay).await;
                             }
                             write_back(queue.as_ref(), &job).await;
@@ -705,7 +765,8 @@ impl JobRunner {
         }
     }
 
-    /// Process a single job.
+    /// Process a single job. A failure is recorded on `job`: its message, and
+    /// one more used attempt when [`failure_uses_an_attempt`].
     ///
     /// # Errors
     /// Returns `JobError` if processing fails.
@@ -733,7 +794,9 @@ impl JobRunner {
         match handler.handle(job).await {
             Ok(result) => Ok(result),
             Err(e) => {
-                job.retry_count += 1;
+                if failure_uses_an_attempt(&e, job.created_at, Utc::now()) {
+                    job.retry_count += 1;
+                }
                 job.error_message = Some(e.to_string());
                 Err(e)
             }
@@ -997,7 +1060,15 @@ pub enum EmbeddingJobError {
         retry_after_secs: u64,
     },
 
-    /// API request failed
+    /// The embedding provider is not answering for any claim: a failing
+    /// service, an unreachable one, or a refused sign-in
+    #[error("Embedding provider unavailable: {message}")]
+    ProviderUnavailable {
+        /// What the provider answered
+        message: String,
+    },
+
+    /// API request failed, or a database step of the job did
     #[error("API error: {message}")]
     ApiError {
         /// Error message from the API
@@ -1275,8 +1346,11 @@ fn skipped_result(claim_id: Uuid, skipped: &str, execution_duration: Duration) -
 /// Permanent: the claim is gone, sealed or retired (`NotFound`,
 /// `ClaimNotFound`: a re-run reads the same row), its text is empty, or the
 /// provider returns the wrong dimension (a configuration error a retry does not
-/// change). Transient: a provider or database error (`ApiError`) and a rate
-/// limit, which a later run may not hit.
+/// change). Transient: a request or database error (`ApiError`), which a later
+/// run may not hit. Transient and not the job's fault: a rate limit or an
+/// unavailable provider, which every queued claim hits alike and which
+/// therefore does not use up the job's attempts
+/// ([`JobError::ProviderUnavailable`], backlog c1cea5b6).
 fn embedding_job_error(e: EmbeddingJobError) -> JobError {
     let message = e.to_string();
     match e {
@@ -1287,9 +1361,17 @@ fn embedding_job_error(e: EmbeddingJobError) -> JobError {
         // The handler turns a store's `AlreadyEmbedded` into a skip before it
         // gets here; from anywhere else, a re-run would find the same vector.
         | EmbeddingJobError::AlreadyEmbedded { .. } => JobError::PermanentFailure { message },
-        EmbeddingJobError::RateLimitExceeded { .. } | EmbeddingJobError::ApiError { .. } => {
-            JobError::ProcessingFailed { message }
+        EmbeddingJobError::RateLimitExceeded { retry_after_secs } => {
+            JobError::ProviderUnavailable {
+                message,
+                retry_after_secs,
+            }
         }
+        EmbeddingJobError::ProviderUnavailable { .. } => JobError::ProviderUnavailable {
+            message,
+            retry_after_secs: 0,
+        },
+        EmbeddingJobError::ApiError { .. } => JobError::ProcessingFailed { message },
     }
 }
 
@@ -1398,6 +1480,51 @@ mod tests {
                 long
             ),
             long
+        );
+    }
+
+    /// Only a provider outage is free, and only until the job is
+    /// `MAX_PROVIDER_OUTAGE_AGE` old.
+    #[test]
+    fn a_provider_outage_uses_no_attempt_until_the_age_limit() {
+        let now = Utc::now();
+        let limit = chrono::Duration::from_std(MAX_PROVIDER_OUTAGE_AGE).unwrap();
+        let second = chrono::Duration::seconds(1);
+        let outage = JobError::ProviderUnavailable {
+            message: "503".into(),
+            retry_after_secs: 0,
+        };
+        assert!(!failure_uses_an_attempt(&outage, now, now));
+        assert!(!failure_uses_an_attempt(&outage, now - limit + second, now));
+        assert!(failure_uses_an_attempt(&outage, now - limit, now));
+        // A `created_at` ahead of this host's clock is a new job.
+        assert!(!failure_uses_an_attempt(&outage, now + second, now));
+        assert!(failure_uses_an_attempt(
+            &JobError::RateLimited {
+                retry_after_secs: 5
+            },
+            now,
+            now
+        ));
+    }
+
+    /// The outage wait has a floor (its backoff never grows, as no attempt is
+    /// counted) and honours a longer retry-after or backoff.
+    #[test]
+    fn a_provider_outage_waits_at_least_the_outage_delay() {
+        let outage = |retry_after_secs| JobError::ProviderUnavailable {
+            message: "429".into(),
+            retry_after_secs,
+        };
+        let second = Duration::from_secs(1);
+        assert_eq!(retry_delay(&outage(0), second), PROVIDER_OUTAGE_RETRY_DELAY);
+        assert_eq!(
+            retry_delay(&outage(7200), second),
+            Duration::from_secs(7200)
+        );
+        assert_eq!(
+            retry_delay(&outage(0), Duration::from_secs(3600)),
+            Duration::from_secs(3600)
         );
     }
 

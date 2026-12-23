@@ -841,7 +841,8 @@ impl WorkflowRepository {
     ///
     /// `add_step` takes it before it reads the plan it is about to extend, so
     /// two concurrent `add_step`s on one workflow cannot both compute the same
-    /// next `plan_index`. It runs on `add_step`'s caller-stamped transaction
+    /// next `plan_index`; `delete_step` takes it for the same reason, before it
+    /// reads the chain it bridges. It runs on `add_step`'s caller-stamped transaction
     /// and locks a row that stamp READS (183's `workflows_read`).
     ///
     /// Through migration 237's `epigraph_workflow_lock_readable`, not a

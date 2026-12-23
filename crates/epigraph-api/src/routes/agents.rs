@@ -324,6 +324,22 @@ pub async fn create_agent(
         )?;
     }
 
+    // A login's client is stored under the display name, and the canonical
+    // service-client names are `bootstrap_clients`' own.
+    if login
+        && request
+            .display_name
+            .as_deref()
+            .is_some_and(epigraph_core::canonical_scopes::is_reserved_client_name)
+    {
+        return Err(ApiError::ValidationError {
+            field: "display_name".to_string(),
+            reason: "this name is reserved for a client the operator provisions; an agent with a \
+                     login needs another name"
+                .to_string(),
+        });
+    }
+
     let mut agent = Agent::new(public_key, request.display_name);
     if let Some(labels) = request.labels {
         agent.labels = labels;

@@ -724,7 +724,7 @@ fn validate_privacy_fields(req: &CreateClaimRequest) -> Result<(), ApiError> {
 ///
 /// - **Novelty gate.** MCP suppresses a new claim that lies within
 ///   `novelty_threshold` cosine distance of an existing one and returns the
-///   existing id (`epigraph_mcp::tools::novelty_gate::decide`). This route
+///   existing id (its `tools::novelty_gate::decide`). This route
 ///   inserts it. Its only dedup is exact: `(content_hash, agent_id)`, a 409
 ///   by default or the existing row with `if_not_exists: true`.
 /// - **Truth seeding.** MCP seeds `truth_value` from `confidence` times the

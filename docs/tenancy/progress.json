@@ -2120,7 +2120,8 @@
       "disposition": "ACCEPTED",
       "disposition_note": "Unmeasured by its own admission, twice: the throwaway test database is not a workload. The entry is more valuable as a measure-before-optimising note than as a speculative optimisation, and the fix it suggests is a signature change that would need a real workload to justify. Accepted as a standing performance note.",
       "disposition_date": "2026-09-12",
-      "accepted_because": "unmeasured; needs a workload, not a patch"
+      "accepted_because": "unmeasured; needs a workload, not a patch",
+      "status": "CLOSED 2026-12-23 by backlog 8ec97b71: EventQuery::max_version puts the version bound in the SQL (over idx_events_version) and graph_snapshot serves at most MAX_SNAPSHOT_EVENTS, newest version first, with `truncated`. The per-row cost of the suppression predicate is unchanged; what is bounded is the number of rows it is paid for. Still unmeasured on a workload."
     },
     {
       "id": "F-PR10-claimless-variants-carry-non-claim-content",

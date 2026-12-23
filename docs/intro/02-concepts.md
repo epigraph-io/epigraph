@@ -337,7 +337,8 @@ atoms. They are built and maintained by the UMAP theme pipeline:
 `scripts/cluster_claims.py` (UMAP projection and clustering, run on the host
 for a full rebuild) and `scripts/maintain_themes.py` (incremental: assign
 unthemed claims, reassign by boundary ratio, split high-variance themes,
-recompute centroids, all through `/api/v1/themes/*`). Agents read them with
+all through `/api/v1/themes/*`), followed by the `recompute_theme_centroids`
+CLI, which averages every member claim. Agents read them with
 the `list_themes` / `get_theme` MCP tools. The earlier k-means prototype
 (`theme_cluster`, `POST /api/v1/themes/build-from-corpus`, the
 `theme_cluster_rebuild` job) is retired, and the `theme_cluster` MCP tool
@@ -398,7 +399,8 @@ writer produces it. The MCP server registers four document tools:
   record with no external source to quote (a lab-notebook entry, a run
   summary), omit `source_text` and this one call is the whole path.
 - `ingest_document` — the same writer, reading the extraction from a
-  JSON file inside the server's working directory.
+  JSON file inside the server's working directory. Stdio only: over HTTP
+  it is refused, so use `ingest_document_inline`.
 - `ingest_document_spine` — phase 1 of a two-phase flow: it writes the
   thesis, sections and paragraphs, ignores atoms, and returns the paths
   of the paragraphs that are new, so only those are atomized before
@@ -557,7 +559,7 @@ Analyses filed before the `concludes` edge carry an `analysis ──provides_evi
 | Hypothesize | `POST /api/v1/hypothesis` (`hypothesis.rs`) | a claim labelled `hypothesis` with `properties.hypothesis_status = "active"`, its `claim_frames` row on the `hypothesis_assessment` frame, and a vacuous prior mass function there |
 | Explore | `POST /api/v1/experiments/hypothesize`, `POST /api/v1/experiments/design`, `GET /api/v1/methods/search`, `GET /api/v1/methods/gap-analysis` (`experiments.rs`) | nothing: similar claims and a prior from the hypothesis's neighbourhood, a protocol drafted from the method catalogue, and the method gaps for the capabilities a hypothesis requires |
 | Design | `POST /api/v1/experiments/new` (`experiment_loop.rs`) | an `experiments` row (status `designed`) and its `tests_hypothesis` edge |
-| Run | `POST /api/v1/experiments/:id/start` | experiment status `running` |
+| Run | `POST /api/v1/experiments/:id/start` | experiment status `running`; an experiment that already holds results or has ended is refused (409) |
 | Collect | `POST /api/v1/experiments/:id/results`, then `POST /api/v1/experiments/:eid/results/:rid/measurements` | an `experiment_results` row holding the raw measurements and its `result_of` edge (experiment status `collecting`); further measurements on that result |
 | Analyze | `POST /api/v1/experiments/:eid/results/:rid/analyze` | an `evidence` row on the hypothesis holding the result's measurements (one per result, however often it is analyzed), an `analyses` row that interprets it (`interpreted_by`), its `analyzes` edge and its `concludes` edge (direction and masses in the edge's properties), and a mass function on the hypothesis built from the measurements' error budget and the declared scope limitations; result and experiment status `complete` |
 | Check | `GET /api/v1/hypothesis/:id/status`, `GET /api/v1/experiments?hypothesis_id=` | nothing: the hypothesis's belief, its experiments and whether it may be promoted |
@@ -565,13 +567,13 @@ Analyses filed before the `concludes` edge carry an `analysis ──provides_evi
 
 `POST /api/v1/methods` adds an entry to the method catalogue the explore step reads (`methods`, `method_capabilities`).
 
-**The belief update.** `analyze` is the step that changes belief. Before it writes, it refuses (400) a measurement whose `source` names the hypothesis itself, and one whose source claim has no grounded evidence, so a hypothesis cannot be supported by claim-to-claim propagation alone. The mass function goes to the frame the hypothesis's readers read: `hypothesis_assessment`, or `research_validity` once the hypothesis is promoted. Promotion requires a completed experiment with an analysis, an analysis with explicit scope limitations, and `Bel(supported)` or `Bel(unsupported)` of at least 0.60 (`crates/epigraph-engine/src/promotion.rs`).
+**The belief update.** `analyze` is the step that changes belief. Its `direction` is `supports` or `refutes`; any other value is refused. Before it writes, it refuses (400) a measurement whose `source` names the hypothesis itself, and one whose source claim has no grounded evidence, so a hypothesis cannot be supported by claim-to-claim propagation alone. The mass function goes to the frame the hypothesis's readers read: `hypothesis_assessment`, or `research_validity` once the hypothesis is promoted. Promotion requires a completed experiment with an analysis, an analysis with explicit scope limitations, and `Bel(supported)` or `Bel(unsupported)` of at least 0.60 (`crates/epigraph-engine/src/promotion.rs`).
 
 **Access.** Every route that names an existing hypothesis, experiment or result checks the hypothesis through the caller's viewer. A read needs the hypothesis readable, a write needs it writable and the `claims:write` scope, and a hypothesis the caller cannot read answers the same 404 as a missing one. Creating a hypothesis also takes `claims:write`.
 
 **Tables.** `claims` (the hypothesis), `experiments` and `experiment_results` (migration 023), `analyses`, `edges`, `mass_functions`, and `frames` with `claim_frames`.
 
-**CLIs** in `crates/epigraph-cli/src/bin/`: `hypothesis` (create, status, promote), `experiment` (create, design, search-methods, start, submit, add, analyze), `protocol_gen` (drafts a protocol for a hypothesis with an LLM) and `method_search` (searches the web for evidence about methods). They are operator tools: they connect to the database directly, not through the HTTP API. `hypothesis` and `experiment` run the same implementation as the routes (`crates/epigraph-engine/src/hypothesis_loop.rs`), so each step writes the rows in the table above; the edges an operator command writes are unsigned.
+**CLIs** in `crates/epigraph-cli/src/bin/`: `hypothesis` (create, status, promote), `experiment` (create, design, search-methods, start, submit, add, analyze), `protocol_gen` (drafts a protocol for a hypothesis with an LLM, from the claims every reader of the hypothesis may read) and `method_search` (lists the methods that lack evidence and prints leads an LLM recalls; the leads are unverified and nothing is stored). They are operator tools: they connect to the database directly, not through the HTTP API. `hypothesis` and `experiment` run the same implementation as the routes (`crates/epigraph-engine/src/hypothesis_loop.rs`), so each step writes the rows in the table above; the edges an operator command writes are unsigned.
 
 **MCP.** No tool on the kernel's MCP server creates a hypothesis or an experiment, so an MCP-only client cannot drive the loop. It can read what the loop wrote (the hypothesis claim, its edges and its belief) with the ordinary claim and belief tools.
 

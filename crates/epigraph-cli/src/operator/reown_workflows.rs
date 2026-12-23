@@ -865,15 +865,7 @@ pub async fn resolve_groups(
 }
 
 async fn live_admin(conn: &mut PgConnection, group: Uuid, agent: Uuid) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM group_memberships \
-                         WHERE group_id = $1 AND agent_id = $2 AND role = 'admin' \
-                           AND revoked_at IS NULL)",
-    )
-    .bind(group)
-    .bind(agent)
-    .fetch_one(&mut *conn)
-    .await?)
+    super::restrict::is_live_admin(conn, group, agent).await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

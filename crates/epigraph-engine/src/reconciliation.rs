@@ -7,18 +7,31 @@
 //! Clusters exceeding `max_cluster_size` nodes are not processed by BP — they
 //! are returned as [`ClusterSummary`] entries in
 //! [`ReconciliationResult::oversized_clusters`].
+//!
+//! [`reconcile_edge_pairs`] is the entry point both served surfaces use (MCP
+//! `reconcile_sheaf` and `POST /api/v1/sheaf/reconcile`): it detects the
+//! obstructions, builds the factors from the obstructed edges and runs
+//! [`reconcile`].
 
 use std::collections::HashMap;
 
 use uuid::Uuid;
 
 use crate::bp::FactorPotential;
-use crate::cdst_sheaf::{CdstSheafObstruction, FrameEvidenceProposal};
+use crate::cdst_sheaf::{
+    compute_cdst_edge_inconsistency, CdstSheafObstruction, FrameEvidenceProposal,
+};
 use crate::cospan::CdstDecoratedCospan;
 use crate::epistemic_interval::EpistemicInterval;
 use crate::interval_bp::{run_interval_bp, IntervalBpConfig};
+use crate::sheaf::{restriction_kind_with_profile, RestrictionKind, RestrictionProfile};
 
 // ── Configuration ──────────────────────────────────────────────────────────
+
+/// Most outer iterations a caller may ask for. Each one is a whole interval-BP
+/// run per cluster, and a run that has converged stops the loop, so more
+/// passes only prolong a cluster that is not settling.
+pub const MAX_RECONCILE_DEPTH: usize = 10;
 
 /// Configuration for the reconciliation orchestrator.
 #[derive(Debug, Clone)]
@@ -42,6 +55,23 @@ impl Default for ReconciliationConfig {
             max_depth: 3,
             max_cluster_size: 50,
             bp_config: IntervalBpConfig::default(),
+        }
+    }
+}
+
+impl ReconciliationConfig {
+    /// The configuration for a caller's optional parameters: defaults for the
+    /// absent ones, `max_depth` clamped to `1..=`[`MAX_RECONCILE_DEPTH`] (0
+    /// would run no pass at all).
+    #[must_use]
+    pub fn for_request(min_inconsistency: Option<f64>, max_depth: Option<usize>) -> Self {
+        let default = Self::default();
+        Self {
+            min_inconsistency: min_inconsistency.unwrap_or(default.min_inconsistency),
+            max_depth: max_depth
+                .unwrap_or(default.max_depth)
+                .clamp(1, MAX_RECONCILE_DEPTH),
+            ..default
         }
     }
 }
@@ -74,9 +104,11 @@ pub struct SkippedCluster {
 /// Result of a full reconciliation run.
 #[derive(Debug, Clone)]
 pub struct ReconciliationResult {
-    /// (`node_id`, `updated_interval`) pairs for every variable updated by BP.
+    /// (`node_id`, `updated_interval`) pairs: every node of a processed cluster
+    /// from [`reconcile`], only the nodes that moved from
+    /// [`reconcile_edge_pairs`].
     pub updated_intervals: Vec<(Uuid, EpistemicInterval)>,
-    /// Frame evidence proposals collected from all BP runs.
+    /// Frame evidence proposals collected from all BP runs, each once.
     pub frame_evidence_proposals: Vec<FrameEvidenceProposal>,
     /// Summaries of clusters that exceeded `max_cluster_size`.
     pub oversized_clusters: Vec<ClusterSummary>,
@@ -89,6 +121,10 @@ pub struct ReconciliationResult {
     /// Total BP iterations consumed across all processed clusters and depth
     /// steps.
     pub total_iterations: usize,
+    /// Obstructed edges [`reconcile_edge_pairs`] left out because their
+    /// relationship constrains no belief (`frame_validates`), so BP has
+    /// nothing to correct on them. Always 0 from [`reconcile`].
+    pub edges_without_factor: usize,
 }
 
 // ── Union-find (path-compressed, union-by-rank) ────────────────────────────
@@ -260,6 +296,7 @@ pub fn reconcile(
             clusters_processed: 0,
             converged: true,
             total_iterations: 0,
+            edges_without_factor: 0,
         };
     }
 
@@ -268,6 +305,9 @@ pub fn reconcile(
 
     let mut all_updated: Vec<(Uuid, EpistemicInterval)> = Vec::new();
     let mut all_proposals: Vec<FrameEvidenceProposal> = Vec::new();
+    // Interval BP reports a pair again on every iteration it still holds.
+    let mut seen_proposals: std::collections::HashSet<(Uuid, Uuid, Vec<Uuid>)> =
+        std::collections::HashSet::new();
     let mut oversized: Vec<ClusterSummary> = Vec::new();
     let mut skipped: Vec<SkippedCluster> = Vec::new();
     let mut clusters_processed = 0usize;
@@ -320,8 +360,13 @@ pub fn reconcile(
 
         // Step 3b: extract cospan from the current best-known intervals.
         // We maintain a local copy of intervals that gets updated across
-        // `max_depth` outer iterations.
-        let mut local_intervals = all_intervals.clone();
+        // `max_depth` outer iterations. Only the cluster's own nodes: nothing
+        // else is read from it, and a copy of the whole map per cluster costs
+        // clusters x nodes.
+        let mut local_intervals: HashMap<Uuid, EpistemicInterval> = node_set
+            .iter()
+            .filter_map(|id| all_intervals.get(id).map(|iv| (*id, *iv)))
+            .collect();
 
         // Filter factors to those whose variable IDs are all within the
         // cluster's node set (or at least one variable overlaps — we include
@@ -329,8 +374,8 @@ pub fn reconcile(
         // through boundary-adjacent factors).
         //
         // Policy: include a factor if ANY of its variables is in the cluster
-        // scope. Variables outside the scope keep their `local_intervals`
-        // values (acting as soft anchors).
+        // scope. A variable outside the scope is read as VACUOUS (the cospan
+        // holds the cluster's nodes only).
         let cluster_factors: Vec<(Uuid, FactorPotential, Vec<Uuid>)> = factors
             .iter()
             .filter(|(_, _, vars)| vars.iter().any(|v| node_set.contains(v)))
@@ -346,7 +391,14 @@ pub fn reconcile(
             let bp_result = run_interval_bp(&cluster_factors, &cospan.intervals, &config.bp_config);
 
             cluster_iterations += bp_result.iterations;
-            all_proposals.extend(bp_result.frame_evidence_proposals);
+            for proposal in bp_result.frame_evidence_proposals {
+                let mut scope = proposal.scope_boundary.clone();
+                scope.sort_unstable();
+                let key = (proposal.target_claim_id, proposal.evidence_source_id, scope);
+                if seen_proposals.insert(key) {
+                    all_proposals.push(proposal);
+                }
+            }
 
             // Merge updated intervals back into local_intervals for the next
             // depth step.
@@ -366,8 +418,10 @@ pub fn reconcile(
 
         // Collect only the cluster's own node intervals (not the full map).
         for id in &node_set {
-            if let Some(&iv) = local_intervals.get(id) {
-                all_updated.push((*id, iv));
+            if let Some(iv) = local_intervals.get(id) {
+                // BP never lowers open_world while Bel/Pl close in, so it can
+                // end wider than the interval that holds it: `new` caps it.
+                all_updated.push((*id, EpistemicInterval::new(iv.bel, iv.pl, iv.open_world)));
             }
         }
 
@@ -383,7 +437,124 @@ pub fn reconcile(
         clusters_processed,
         converged: all_converged,
         total_iterations,
+        edges_without_factor: 0,
     }
+}
+
+/// A claim's interval from its cached scalars: `[bel, pl]`, the point BetP
+/// where Bel / Pl are NULL, with the measured open-world mass if there is one.
+fn cached_interval(
+    betp: f64,
+    belief: Option<f64>,
+    plausibility: Option<f64>,
+    open_world: Option<f64>,
+) -> EpistemicInterval {
+    let base =
+        EpistemicInterval::from_scalar(betp, belief.unwrap_or(betp), plausibility.unwrap_or(betp));
+    EpistemicInterval::new(base.bel, base.pl, open_world.unwrap_or(base.open_world))
+}
+
+/// The factor an obstructed edge puts on its two claims, under the restriction
+/// `profile` its inconsistency was measured with.
+///
+/// - Positive (`supports`, `corroborates`, ...): support of the TARGET only.
+///   The obstruction is the target's belief under the source's floor, so the
+///   source is not the side to correct; a symmetric factor would lower a
+///   strong supporter because its target is weak.
+/// - Negative (`contradicts`, `refutes`): mutual exclusion, on both sides, the
+///   factor the schema gives these relationships. It takes no strength, so
+///   `profile` decides which such edges are obstructed, not how far they move.
+/// - `None` for a relationship that constrains no belief.
+fn factor_potential(
+    obstruction: &CdstSheafObstruction,
+    profile: &RestrictionProfile,
+) -> Option<FactorPotential> {
+    match restriction_kind_with_profile(&obstruction.relationship, profile) {
+        RestrictionKind::Positive(strength) => Some(FactorPotential::DirectionalSupport {
+            source_var: obstruction.source_id,
+            forward_strength: strength,
+            reverse_strength: 0.0,
+        }),
+        RestrictionKind::Negative(_) => Some(FactorPotential::MutualExclusion),
+        RestrictionKind::FrameEvidence(_) | RestrictionKind::Neutral => None,
+    }
+}
+
+/// Reconcile the sheaf obstructions among `edges`: propose the belief
+/// intervals that would lessen them. Pure computation, CPU-bound: a served
+/// caller runs it off the async workers.
+///
+/// Only an OBSTRUCTED edge (inconsistency positive and at least
+/// `config.min_inconsistency`) becomes a factor. An edge is a one-sided
+/// constraint (a floor or a ceiling) while BP averages its messages, so a
+/// satisfied edge would do harm: a weak supporter would pull down a target
+/// that others support strongly, and a disbelieved contradicter would raise
+/// the claim it contradicts.
+///
+/// `updated_intervals` holds only the claims whose interval moved.
+#[must_use]
+pub fn reconcile_edge_pairs(
+    edges: &[epigraph_db::EpistemicEdgePairRow],
+    profile: &RestrictionProfile,
+    config: &ReconciliationConfig,
+) -> ReconciliationResult {
+    let mut intervals: HashMap<Uuid, EpistemicInterval> = HashMap::new();
+    let mut obstructions: Vec<CdstSheafObstruction> = Vec::new();
+    let mut factors: Vec<(Uuid, FactorPotential, Vec<Uuid>)> = Vec::new();
+    let mut edges_without_factor = 0usize;
+
+    for (i, edge) in edges.iter().enumerate() {
+        let (Some(source_betp), Some(target_betp)) = (edge.source_betp, edge.target_betp) else {
+            continue;
+        };
+        let source = cached_interval(
+            source_betp,
+            edge.source_belief,
+            edge.source_plausibility,
+            edge.source_open_world,
+        );
+        let target = cached_interval(
+            target_betp,
+            edge.target_belief,
+            edge.target_plausibility,
+            edge.target_open_world,
+        );
+        let obstruction = compute_cdst_edge_inconsistency(
+            edge.source_id,
+            edge.target_id,
+            source,
+            target,
+            &edge.relationship,
+            profile,
+        );
+        let inconsistency = obstruction.interval_inconsistency;
+        if inconsistency <= 0.0 || inconsistency < config.min_inconsistency {
+            continue;
+        }
+        let Some(potential) = factor_potential(&obstruction, profile) else {
+            edges_without_factor += 1;
+            continue;
+        };
+        intervals.insert(edge.source_id, source);
+        intervals.insert(edge.target_id, target);
+        // The id only labels the factor within this run.
+        factors.push((
+            Uuid::from_u128(i as u128),
+            potential,
+            vec![edge.source_id, edge.target_id],
+        ));
+        obstructions.push(obstruction);
+    }
+
+    let mut result = reconcile(obstructions, &intervals, &factors, config);
+    result.edges_without_factor = edges_without_factor;
+    result.updated_intervals.retain(|(id, updated)| {
+        intervals.get(id).is_none_or(|before| {
+            before.hausdorff_distance(updated) > 1e-9
+                || (before.open_world - updated.open_world).abs() > 1e-9
+        })
+    });
+    result
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -925,5 +1096,139 @@ mod tests {
             "Total iterations must equal max_iterations (2), got {}",
             result.total_iterations
         );
+    }
+
+    // ── reconcile_edge_pairs ───────────────────────────────────────────────
+
+    fn pair(
+        (source_id, s): (Uuid, EpistemicInterval),
+        relationship: &str,
+        (target_id, t): (Uuid, EpistemicInterval),
+    ) -> epigraph_db::EpistemicEdgePairRow {
+        epigraph_db::EpistemicEdgePairRow {
+            source_id,
+            target_id,
+            relationship: relationship.to_string(),
+            source_betp: Some(s.betp()),
+            target_betp: Some(t.betp()),
+            source_open_world: Some(s.open_world),
+            target_open_world: Some(t.open_world),
+            source_belief: Some(s.bel),
+            source_plausibility: Some(s.pl),
+            target_belief: Some(t.bel),
+            target_plausibility: Some(t.pl),
+        }
+    }
+
+    fn node(bel: f64, pl: f64, open_world: f64) -> (Uuid, EpistemicInterval) {
+        (Uuid::new_v4(), EpistemicInterval::new(bel, pl, open_world))
+    }
+
+    fn run(
+        edges: &[epigraph_db::EpistemicEdgePairRow],
+        config: &ReconciliationConfig,
+    ) -> (ReconciliationResult, HashMap<Uuid, EpistemicInterval>) {
+        let result = reconcile_edge_pairs(edges, &RestrictionProfile::scientific(), config);
+        let moved = result.updated_intervals.iter().copied().collect();
+        (result, moved)
+    }
+
+    /// An under-supported target is raised towards its supporter's floor and
+    /// the supporter is not touched, whatever positive relationship says it.
+    #[test]
+    fn an_obstructed_positive_edge_raises_only_its_target() {
+        for relationship in ["supports", "SUPPORTS", "corroborates"] {
+            let (src, tgt) = (node(0.9, 0.9, 0.0), node(0.1, 0.2, 0.0));
+            let (result, moved) = run(
+                &[pair(src, relationship, tgt)],
+                &ReconciliationConfig::default(),
+            );
+            assert_eq!(result.clusters_processed, 1);
+            assert!(result.converged && result.total_iterations > 0);
+            let t = moved[&tgt.0];
+            // Fixed point 0.5 * 0.1 + 0.5 * (0.9 * 0.8) = 0.41.
+            assert!((t.bel - 0.41).abs() < 0.02, "{relationship}: got {t}");
+            assert!(!moved.contains_key(&src.0), "{relationship}: {moved:?}");
+        }
+    }
+
+    /// Two claims that cannot both be true are both lowered.
+    #[test]
+    fn an_obstructed_contradiction_lowers_both_claims() {
+        let (src, tgt) = (node(0.9, 0.9, 0.0), node(0.8, 0.9, 0.0));
+        let (_, moved) = run(
+            &[pair(src, "contradicts", tgt)],
+            &ReconciliationConfig::default(),
+        );
+        assert!(moved[&tgt.0].bel < 0.7, "{moved:?}");
+        assert!(moved[&src.0].bel < 0.8, "{moved:?}");
+    }
+
+    /// Satisfied edges constrain nothing, even at `min_inconsistency` 0: the
+    /// weak supporter does not lower the contested hub further, and the
+    /// disbelieved contradicter does not raise the under-supported claim.
+    #[test]
+    fn a_satisfied_edge_does_not_change_the_proposal() {
+        let config = ReconciliationConfig::for_request(Some(0.0), None);
+        let (rival, hub) = (node(0.9, 0.9, 0.0), node(0.8, 0.9, 0.0));
+        let (strong, weak) = (node(0.9, 0.9, 0.0), node(0.1, 0.2, 0.0));
+        let disbelieved = node(0.05, 0.1, 0.0);
+        let obstructed = [
+            pair(rival, "contradicts", hub),
+            pair(strong, "supports", weak),
+        ];
+        let (_, alone) = run(&obstructed, &config);
+
+        let mut all = obstructed.into_iter().collect::<Vec<_>>();
+        all.push(pair(disbelieved, "supports", hub));
+        all.push(pair(disbelieved, "contradicts", weak));
+        let (_, with_satisfied) = run(&all, &config);
+
+        assert_eq!(alone.len(), 3, "rival, hub and weak move: {alone:?}");
+        assert_eq!(alone, with_satisfied);
+    }
+
+    /// `frame_validates` constrains no belief: it is counted, not reported as
+    /// a cluster that was processed and converged.
+    #[test]
+    fn an_edge_without_a_factor_is_counted_not_reconciled() {
+        let (src, tgt) = (node(0.9, 0.9, 0.0), node(0.1, 0.2, 0.0));
+        let (result, moved) = run(
+            &[pair(src, "frame_validates", tgt)],
+            &ReconciliationConfig::default(),
+        );
+        assert_eq!(result.edges_without_factor, 1);
+        assert_eq!(result.clusters_processed, 0);
+        assert!(moved.is_empty());
+    }
+
+    /// A certain supporter of a claim with a wide-open frame yields ONE frame
+    /// evidence proposal, not one per BP iteration, and the proposed interval
+    /// holds its own open-world mass.
+    #[test]
+    fn a_frame_evidence_proposal_is_reported_once() {
+        let (src, tgt) = (node(0.9, 0.92, 0.0), node(0.1, 0.9, 0.7));
+        let (result, moved) = run(
+            &[pair(src, "supports", tgt)],
+            &ReconciliationConfig::default(),
+        );
+        assert!(result.total_iterations > 1, "more than one iteration ran");
+        let pairs: Vec<(Uuid, Uuid)> = result
+            .frame_evidence_proposals
+            .iter()
+            .map(|p| (p.evidence_source_id, p.target_claim_id))
+            .collect();
+        assert_eq!(pairs, vec![(src.0, tgt.0)]);
+        let t = moved[&tgt.0];
+        assert!(t.open_world <= t.width() + 1e-12, "got {t}");
+    }
+
+    #[test]
+    fn a_requested_depth_is_clamped() {
+        let depth = |d| ReconciliationConfig::for_request(None, d).max_depth;
+        assert_eq!(depth(Some(usize::MAX)), MAX_RECONCILE_DEPTH);
+        assert_eq!(depth(Some(0)), 1);
+        assert_eq!(depth(Some(5)), 5);
+        assert_eq!(depth(None), ReconciliationConfig::default().max_depth);
     }
 }

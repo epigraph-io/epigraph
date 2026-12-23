@@ -59,6 +59,7 @@
 //! }
 //! ```
 
+use epigraph_cli::text::prefix_on_char_boundary;
 use epigraph_crypto::{AgentSigner, ContentHasher, SignedEntity};
 use epigraph_ingest::common::licence::{passage_retention_permitted, withheld_passage_body};
 use serde::{Deserialize, Serialize};
@@ -960,7 +961,7 @@ async fn main() {
             println!(
                 "\nPacket {}: \"{}\"",
                 i + 1,
-                &packet.claim.content[..packet.claim.content.len().min(80)]
+                prefix_on_char_boundary(&packet.claim.content, 80)
             );
             let fig_count = packet
                 .evidence

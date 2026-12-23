@@ -390,11 +390,24 @@ async fn a_writers_own_unthemed_claims_are_assigned(pool: PgPool) {
 async fn a_refused_batch_keeps_the_batches_before_it(pool: PgPool) {
     let (w, g) = fixture::seed_agent_with_group(&pool, "own16-writer").await;
     let (author, ag) = fixture::seed_agent_with_group(&pool, "own16-author").await;
-    // The batch reads with a LIMIT and no ORDER BY. The caller's claim is
-    // written in full before the foreign one exists, so the scan meets it
-    // first; the count asserted below fails loudly if that ever changes.
-    let own = public_claim(&pool, w, g, "own16 own first batch").await;
-    let foreign = public_claim(&pool, author, ag, "own16 foreign second batch").await;
+    // A batch takes the lowest ids first, and a seeded id is random, so seed
+    // pairs until the caller's claim is the lower one. A discarded pair loses
+    // its embeddings, which takes it out of the batches.
+    let mut attempt = 0;
+    let (own, foreign) = loop {
+        attempt += 1;
+        assert!(attempt <= 64, "FIXTURE: no pair in id order after 64 tries");
+        let own = public_claim(&pool, w, g, &format!("own16 own {attempt}")).await;
+        let foreign = public_claim(&pool, author, ag, &format!("own16 foreign {attempt}")).await;
+        if own < foreign {
+            break (own, foreign);
+        }
+        sqlx::query("UPDATE claims SET embedding = NULL WHERE id = ANY($1)")
+            .bind(vec![own, foreign])
+            .execute(&pool)
+            .await
+            .expect("take the discarded pair out of the batches");
+    };
     let near = theme(&pool, "own16 near", 3).await;
 
     let e = assign_in_batches(&pool, &app_state(&pool).await, w, Some(1))

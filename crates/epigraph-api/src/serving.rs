@@ -161,7 +161,8 @@ impl ServeSettings {
 /// The request pool's maximum number of connections.
 pub const DB_MAX_CONNECTIONS_ENV: &str = "EPIGRAPH_DB_MAX_CONNECTIONS";
 /// The request pool's per-connection `statement_timeout`, in milliseconds;
-/// `0` (like unset) leaves the database's own setting in place.
+/// unset is [`DEFAULT_DB_STATEMENT_TIMEOUT`], `0` leaves the database's own
+/// setting in place.
 pub const DB_STATEMENT_TIMEOUT_ENV: &str = "EPIGRAPH_DB_STATEMENT_TIMEOUT_MS";
 
 /// The request pool's size before this setting existed (sqlx's
@@ -169,14 +170,15 @@ pub const DB_STATEMENT_TIMEOUT_ENV: &str = "EPIGRAPH_DB_STATEMENT_TIMEOUT_MS";
 /// reproduces), kept as the default.
 pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
 
+/// The request pool's default statement timeout: the default request timeout
+/// ([`DEFAULT_REQUEST_TIMEOUT_SECS`]), which abandons the request but not its
+/// query, so a statement no caller waits for any more is cancelled too instead
+/// of holding a connection for as long as it runs (backlog 8ec97b71).
+pub const DEFAULT_DB_STATEMENT_TIMEOUT: Duration =
+    Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS);
+
 /// The request pool's sizing and statement timeout (backlog b4c4337f), read
 /// once at boot like [`ServeSettings`].
-///
-/// Before these existed `bin/server.rs` built its pool with
-/// `ScopedPoolOptions::default()`: ten connections and no statement timeout,
-/// so the pool could not be sized to the host or to Postgres'
-/// `max_connections` without a code change, and a runaway query held one of
-/// the ten for as long as it ran. Every default is that behaviour.
 ///
 /// The timeout is a session `SET statement_timeout` issued once on each new
 /// connection, so it holds only on a session-mode endpoint: behind a
@@ -201,7 +203,7 @@ impl Default for RequestPoolSettings {
     fn default() -> Self {
         Self {
             max_connections: DEFAULT_DB_MAX_CONNECTIONS,
-            statement_timeout: None,
+            statement_timeout: Some(DEFAULT_DB_STATEMENT_TIMEOUT),
         }
     }
 }
@@ -561,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn the_request_pool_defaults_are_the_pre_existing_pool() {
+    fn the_request_pool_defaults_to_ten_connections_and_the_request_timeout() {
         let unset = RequestPoolSettings::parse(None, None).expect("defaults");
         assert_eq!(unset, RequestPoolSettings::default());
         assert_eq!(
@@ -571,8 +573,12 @@ mod tests {
         #[cfg(feature = "db")]
         assert_eq!(
             unset.pool_options(),
-            epigraph_db::ScopedPoolOptions::default(),
-            "unset must build exactly the pool the server built before"
+            epigraph_db::ScopedPoolOptions {
+                max_connections: 10,
+                statement_timeout: Some(Duration::from_secs(300)),
+                ..epigraph_db::ScopedPoolOptions::default()
+            },
+            "unset cancels a statement its request no longer waits for"
         );
     }
 

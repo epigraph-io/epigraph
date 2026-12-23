@@ -27,7 +27,10 @@
 //!    fails retryably goes back to `pending` with a not-before time of now
 //!    plus its handler's backoff, or a rate limit's retry-after when that is
 //!    longer (`jobs.run_after`, migration 261), and no run claims it before
-//!    then (`retry_not_before` in the report).
+//!    then (`retry_not_before` in the report). A failure of an unavailable
+//!    provider uses up no attempt until the job is 7 days old, and after three
+//!    in a row the run stops claiming that job type
+//!    (`paused_provider_unavailable`; `jobs_drain::drain`).
 //!
 //! Exit codes: 0 drained (or locked); 1 a job failed in this run (retryable
 //! or terminal; a failure outranks every other code), or the run could not

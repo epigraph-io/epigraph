@@ -741,6 +741,71 @@ async fn the_reversal_puts_the_run_back_exactly(pool: PgPool) {
     drop_login(&pool, &role).await;
 }
 
+async fn close_edge_of(pool: &PgPool, source: Uuid, target: Uuid) {
+    let n =
+        sqlx::query("UPDATE edges SET valid_to = now() WHERE source_id = $1 AND target_id = $2")
+            .bind(source)
+            .bind(target)
+            .execute(pool)
+            .await
+            .expect("retract the edge")
+            .rows_affected();
+    assert_eq!(n, 1, "PREMISE: one edge");
+}
+
+/// An edge retracted AFTER the withdrawal: a retraction deletes the edge's
+/// BBAs, so the reversal revives the claim, leaves that row out, says so, and
+/// leaves its holder at the withdrawal's fold.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reversal_leaves_out_the_row_of_an_edge_retracted_since(pool: PgPool) {
+    let w = world(&pool).await;
+    let (role, dsn) = maintenance_login(&pool).await;
+    let dir = TempDir::new();
+    let (manifest, _) = applied(&w, &dir, &dsn).await;
+    let withdrawn = cache(&pool, w.holder).await;
+    close_edge_of(&pool, w.withdrawn, w.holder).await;
+
+    let r = reverse(&dsn, &manifest, w.operator, true);
+    assert!(r.ok(), "{r}");
+    assert!(claim_state(&pool, w.withdrawn).await.0, "it is revived");
+    assert!(
+        row_image(&pool, w.holder_row).await.is_none(),
+        "the retracted edge's row is back: {r}"
+    );
+    assert_eq!(cache(&pool, w.holder).await, withdrawn, "nor is its mass");
+    assert!(
+        r.stdout.contains("BBAS\trestored=0") && r.stdout.contains("\tedge_retracted_since=1"),
+        "{r}"
+    );
+    let ev = events(&pool, EVENT_REVERSED).await;
+    assert_eq!(
+        ev[0]["rows_edge_retracted_since"],
+        serde_json::json!([w.holder_row])
+    );
+    drop_login(&pool, &role).await;
+}
+
+/// An edge that was already out of force when the claim was withdrawn: the
+/// reversal puts back what the withdrawal took.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reversal_restores_the_row_of_an_edge_retracted_before(pool: PgPool) {
+    let w = world(&pool).await;
+    let (role, dsn) = maintenance_login(&pool).await;
+    let dir = TempDir::new();
+    close_edge_of(&pool, w.withdrawn, w.holder).await;
+    let image = row_image(&pool, w.holder_row).await;
+    let (manifest, _) = applied(&w, &dir, &dsn).await;
+    assert!(
+        row_image(&pool, w.holder_row).await.is_none(),
+        "PREMISE: the withdrawal deletes it"
+    );
+
+    let r = reverse(&dsn, &manifest, w.operator, true);
+    assert!(r.ok(), "{r}");
+    assert_eq!(row_image(&pool, w.holder_row).await, image, "{r}");
+    drop_login(&pool, &role).await;
+}
+
 /// A claim superseded since its withdrawal stays retired: the reversal holds
 /// it (exit 3) and leaves its BBA row and its holder's cache as the
 /// withdrawal left them.

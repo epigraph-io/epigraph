@@ -1,7 +1,7 @@
 //! Experiment lifecycle CLI.
 //!
 //! experiment create <hypothesis_id> --agent-id UUID [--method-ids id1,id2]
-//! experiment design <hypothesis_id> [--llm]
+//! experiment design <hypothesis_id> [--llm [--output PATH] [--overwrite]]
 //! experiment search-methods <hypothesis_id> [--gap "description"]
 //! experiment start <experiment_id>
 //! experiment submit <experiment_id> <results.json>
@@ -14,7 +14,7 @@
 //! edge key.
 
 use clap::{Parser, Subcommand};
-use epigraph_engine::hypothesis_loop;
+use epigraph_engine::{hypothesis_loop, EvidenceDirection};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -50,16 +50,22 @@ enum Command {
         /// Output path for LLM-generated protocol
         #[arg(long, default_value = "docs/protocols/generated-protocol.md")]
         output: String,
+        /// With --llm: replace the experiment's stored protocol and the
+        /// output file. Without it the run is refused when either exists
+        #[arg(long, requires = "llm")]
+        overwrite: bool,
     },
-    /// Search web for method evidence to fill gaps
+    /// List the methods that lack evidence, with unverified leads (runs
+    /// method_search, which stores nothing). Fails when gaps remain
     SearchMethods {
         /// Hypothesis claim UUID
         hypothesis_id: Uuid,
-        /// Search for a specific gap
+        /// Ask about this gap instead of the detected ones
         #[arg(long)]
         gap: Option<String>,
     },
-    /// Start an experiment (set status to running)
+    /// Start a designed experiment (set status to running). One that holds
+    /// results or has ended is refused
     Start {
         /// Experiment UUID
         experiment_id: Uuid,
@@ -82,9 +88,9 @@ enum Command {
     Analyze {
         /// Experiment result UUID
         result_id: Uuid,
-        /// Evidence direction
+        /// Evidence direction: `supports` or `refutes`
         #[arg(long)]
-        direction: String,
+        direction: EvidenceDirection,
         /// Agent UUID
         #[arg(long, env = "EPIGRAPH_AGENT_ID", hide_env_values = true)]
         agent_id: Uuid,
@@ -164,13 +170,18 @@ async fn run(
             hypothesis_id,
             llm,
             output,
+            overwrite,
         } => {
             if llm {
                 // Delegate to protocol_gen binary
-                let status = tokio::process::Command::new("protocol_gen")
-                    .arg(hypothesis_id.to_string())
+                let mut cmd = tokio::process::Command::new("protocol_gen");
+                cmd.arg(hypothesis_id.to_string())
                     .arg("--output")
-                    .arg(&output)
+                    .arg(&output);
+                if overwrite {
+                    cmd.arg("--overwrite");
+                }
+                let status = cmd
                     .status()
                     .await
                     .map_err(|e| format!("Failed to run protocol_gen: {e}"))?;
@@ -193,15 +204,17 @@ async fn run(
                 .status()
                 .await
                 .map_err(|e| format!("Failed to run method_search: {e}"))?;
-            if !status.success() {
-                return Err("method_search reported remaining gaps".into());
+            match status.code() {
+                Some(0) => Ok(()),
+                // `method_search`'s EXIT_GAPS_REMAIN
+                Some(3) => Err("method_search reported remaining gaps".into()),
+                _ => Err(format!("method_search failed ({status})").into()),
             }
-            Ok(())
         }
         Command::Start { experiment_id } => {
-            // update_status already sets started_at when status = "running"
-            epigraph_db::ExperimentRepository::update_status(&pool, experiment_id, "running")
-                .await?;
+            let mut tx = pool.begin().await?;
+            hypothesis_loop::start_experiment(&mut tx, experiment_id).await?;
+            tx.commit().await?;
             println!("Experiment {experiment_id} started");
             Ok(())
         }
@@ -224,7 +237,7 @@ async fn run(
                 &pool,
                 viewer,
                 result_id,
-                &direction,
+                direction,
                 agent_id,
                 &scope,
                 expected_value,
@@ -342,7 +355,7 @@ async fn analyze(
     pool: &sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,
     result_id: Uuid,
-    direction: &str,
+    direction: EvidenceDirection,
     agent_id: Uuid,
     scope_strs: &[String],
     expected_value: Option<f64>,
@@ -368,7 +381,7 @@ async fn analyze(
             experiment_id: experiment.id,
             result_id,
             author: agent_id,
-            supports: direction == "supports",
+            direction,
             scope_limitations: &scope_limitations,
             expected_value,
         },
@@ -378,7 +391,7 @@ async fn analyze(
 
     println!("Analysis created: {analysis_id}");
     println!("Hypothesis: {}", experiment.hypothesis_id);
-    println!("Direction: {direction}");
+    println!("Direction: {}", direction.as_str());
     println!("Evidence strength: {:.4}", mass.evidence_strength);
     println!("Precision ratio: {:.4}", mass.precision_ratio);
 

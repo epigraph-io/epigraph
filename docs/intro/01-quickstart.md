@@ -531,8 +531,8 @@ commit reached `main` through a merge, the PR is given as "via #N".
     (adding the `epigraph_seed` and unsigned-edges warnings) and INFO.
   - Evidence: `Cargo.toml` `[workspace.package]` comment; `ci.yml`;
     `crates/epigraph-api/src/bin/server.rs`; `.../bin/epigraph-migrate.rs`;
-    `.../src/migrate.rs`; `crates/epigraph-mcp/src/main.rs` and
-    `src/embed.rs`; `crates/epigraph-mcp/src/tools/memory.rs`;
+    `.../src/migrate.rs`; `crates/epigraph-mcp/src/main.rs`;
+    `crates/epigraph-service/src/embed.rs`; `crates/epigraph-mcp/src/tools/memory.rs`;
     `crates/epigraph-cli/src/bin/bootstrap_clients.rs`;
     `crates/epigraph-api/tests/public_router_allowlist.rs`;
     `crates/epigraph-api/src/state.rs::warn_on_privileged_connection`;

@@ -30,10 +30,10 @@
 //!
 //! **1. Scan root.** Only `crates/epigraph-mcp/src/tools/`. This mirrors
 //! `epigraph-api/tests/no_bypass_in_handlers.rs::scan_roots`, which walks the
-//! same directory. It is a *choice*: `claim_helper.rs`, `embed.rs` and
-//! `server.rs` sit outside it. Measured at the time of writing, each of those
-//! three contains exactly one `sqlx::` token and it is `use sqlx::PgPool;` —
-//! zero queries — so the narrower root costs nothing today.
+//! same directory. It is a *choice*: `claim_helper.rs`, `embed.rs` (now
+//! `epigraph-service/src/embed.rs`) and `server.rs` sit outside it. Measured at
+//! the time of writing, each of those three contains exactly one `sqlx::` token
+//! and it is `use sqlx::PgPool;` — zero queries — so the narrower root costs nothing today.
 //! [`the_scan_root_choice_is_still_free`] fails if that stops being true,
 //! rather than leaving the choice to age silently.
 //!
@@ -324,15 +324,20 @@ fn the_cfg_test_boundary_is_the_last_item_in_every_file_that_has_one() {
 
 /// The scan-root choice (`tools/` only) is still free.
 ///
-/// `claim_helper.rs`, `embed.rs` and `server.rs` are `epigraph-mcp` sources
-/// outside the scanned directory. Scoping the lint to `tools/` costs nothing
-/// only while they hold no queries. When one of them grows a query, this fails
-/// and the choice gets re-made deliberately instead of expiring in silence.
+/// `claim_helper.rs` and `server.rs` are `epigraph-mcp` sources outside the
+/// scanned directory, and so was `embed.rs` until it moved to
+/// `epigraph-service` (backlog 30133ca8); it is still read here.
+/// Scoping the lint to `tools/` costs nothing only while they hold no queries.
+/// When one of them grows a query, this fails and the choice gets re-made deliberately instead of expiring in silence.
 #[test]
 fn the_scan_root_choice_is_still_free() {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let embedder = src_dir.join("../../epigraph-service/src/embed.rs");
+    let embedder = std::fs::read_to_string(&embedder)
+        .unwrap_or_else(|e| panic!("read {}: {e}", embedder.display()));
+    let moved = [("../../epigraph-service/src/embed.rs".to_string(), embedder)];
     let mut offenders = Vec::new();
-    for (name, src) in rs_files(&src_dir) {
+    for (name, src) in rs_files(&src_dir).into_iter().chain(moved) {
         let (prod, test) = count_sites(&src);
         if prod + test > 0 {
             offenders.push(format!("  src/{name}: {prod} production, {test} test"));

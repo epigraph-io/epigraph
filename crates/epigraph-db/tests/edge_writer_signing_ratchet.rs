@@ -313,7 +313,8 @@ const fn site(file: &'static str, func: &'static str, count: usize, status: Stat
 // (`epigraph_engine::hypothesis_loop`, backlog 2e64b8a2), whose five sites take
 // the caller's key. Not changed: the command's own edges, which it writes with
 // no key to pass.
-const UNSIGNED_SITES_HIGH_WATER: usize = 22;
+// 21: `method_search` stores nothing, so its one site is gone.
+const UNSIGNED_SITES_HIGH_WATER: usize = 21;
 
 /// A database-side edge writer: the migration holding the function's LIVE
 /// definition, the function, and its `INSERT INTO edges` count.
@@ -503,12 +504,6 @@ const REGISTER: &[Site] = &[
         "crates/epigraph-cli/src/bin/dekg.rs",
         "handle_migrate",
         3,
-        Unsigned(NO_KEY_CLI),
-    ),
-    site(
-        "crates/epigraph-cli/src/bin/method_search.rs",
-        "run",
-        1,
         Unsigned(NO_KEY_CLI),
     ),
     site(

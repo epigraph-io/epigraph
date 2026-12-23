@@ -74,14 +74,11 @@ pub async fn run_clustering(pool: &PgPool, cfg: &RunConfig) -> Result<RunSummary
     let run_id = Uuid::new_v4();
     let degraded = unique_count(&result.assignments) < 2;
 
-    if degraded {
-        write_degraded_by_frame(pool, &claims, run_id).await?;
+    let cluster_count = if degraded {
+        write_degraded_by_frame(pool, &claims, run_id).await?
     } else {
-        write_clusters(pool, &claims, &result.assignments, run_id).await?;
-    }
-
-    let cluster_count = unique_count_after_write(pool, run_id).await?;
-    ClusterRunRepository::insert_louvain_run(pool, run_id, cluster_count as i32, degraded).await?;
+        write_clusters(pool, &claims, &result.assignments, run_id).await?
+    };
 
     // Per-theme neighborhood pass (additive; does not affect community clustering).
     // Uses the production-default skip thresholds; passes None to walk every theme.
@@ -113,16 +110,13 @@ fn unique_count(assignments: &[u32]) -> usize {
     seen.len()
 }
 
-async fn unique_count_after_write(pool: &PgPool, run_id: Uuid) -> Result<usize, sqlx::Error> {
-    Ok(ClusterRunRepository::louvain_cluster_count(pool, run_id).await? as usize)
-}
-
+/// Write the run with one cluster per community; returns how many.
 async fn write_clusters(
     pool: &PgPool,
     claims: &[ClaimRow],
     assignments: &[u32],
     run_id: Uuid,
-) -> Result<(), sqlx::Error> {
+) -> Result<usize, sqlx::Error> {
     // Build per-community aggregates: members, mean_betp, dominant_frame_id.
     use std::collections::HashMap;
     let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -186,14 +180,17 @@ async fn write_clusters(
         &memberships,
         Some(EPISTEMIC_RELATIONSHIPS),
     )
-    .await
+    .await?;
+    Ok(rows.len())
 }
 
+/// Write the run with one cluster per frame, plus one for the claims that have
+/// none; returns how many.
 async fn write_degraded_by_frame(
     pool: &PgPool,
     claims: &[ClaimRow],
     run_id: Uuid,
-) -> Result<(), sqlx::Error> {
+) -> Result<usize, sqlx::Error> {
     use std::collections::HashMap;
     let mut by_frame: HashMap<Uuid, Vec<usize>> = HashMap::new();
     let mut orphans: Vec<usize> = Vec::new();
@@ -228,7 +225,8 @@ async fn write_degraded_by_frame(
         memberships.extend(orphans.iter().map(|&m| (claims[m].id, cluster_id)));
     }
     ClusterRunRepository::write_louvain_clusters(pool, run_id, &rows, true, &memberships, None)
-        .await
+        .await?;
+    Ok(rows.len())
 }
 
 fn mean_betp_of(claims: &[ClaimRow], idxs: &[usize]) -> Option<f64> {

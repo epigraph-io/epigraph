@@ -28,8 +28,10 @@
 //!   so the allowance does not stop the agent's NON-claim writes in groups its
 //!   operator does not write. [`allow`] therefore lists the agent's live
 //!   writer/admin rows in such groups and, on request, revokes them in the
-//!   same transaction.
+//!   same transaction (`bind::revoke_foreign_writes`: a group's last admin row
+//!   is kept and reported).
 
+use super::bind::ForeignWrite;
 use anyhow::Context;
 use epigraph_db::CLIENT_ALLOWLIST_BINDING;
 use sqlx::PgConnection;
@@ -51,9 +53,7 @@ pub struct AllowOutcome {
     pub effective_binding: Option<String>,
     /// Groups where the agent holds a live writer/admin row its operator does
     /// not write (its own personal group excepted).
-    pub foreign_writes: Vec<Uuid>,
-    /// Those rows were revoked in this transaction.
-    pub foreign_revoked: bool,
+    pub foreign_writes: Vec<ForeignWrite>,
 }
 
 impl AllowOutcome {
@@ -100,19 +100,16 @@ pub async fn allow(
         .fetch_one(&mut *tx)
         .await
         .with_context(|| format!("allowing OAuth client {client} for operator {operator}"))?;
-    let foreign_writes = super::bind::foreign_writes(&mut tx, agent, row_operator).await?;
-    let foreign_revoked = revoke_foreign_writes && !foreign_writes.is_empty();
-    if foreign_revoked {
-        sqlx::query(
-            "UPDATE group_memberships SET revoked_at = now() \
-              WHERE agent_id = $1 AND group_id = ANY($2) AND revoked_at IS NULL \
-                AND role IN ('writer', 'admin')",
+    let mut foreign_writes = super::bind::foreign_writes(&mut tx, agent, row_operator).await?;
+    if revoke_foreign_writes {
+        super::bind::revoke_foreign_writes(
+            &mut tx,
+            "allow-author-binding-client",
+            agent,
+            row_operator,
+            &mut foreign_writes,
         )
-        .bind(agent)
-        .bind(&foreign_writes)
-        .execute(&mut *tx)
-        .await
-        .context("revoking the agent's writer rows in groups its operator does not write")?;
+        .await?;
     }
     if apply {
         tx.commit().await?;
@@ -128,7 +125,6 @@ pub async fn allow(
         operator: row_operator,
         effective_binding,
         foreign_writes,
-        foreign_revoked,
     })
 }
 
@@ -244,18 +240,7 @@ pub fn describe(o: &AllowOutcome, apply: bool) -> Vec<String> {
                 .to_string(),
         );
     }
-    let state = match (o.foreign_revoked, apply) {
-        (true, true) => "REVOKED",
-        (true, false) => "WOULD BE REVOKED",
-        (false, _) => "KEPT (pass --revoke-foreign-writes to revoke it)",
-    };
-    for g in &o.foreign_writes {
-        out.push(format!(
-            "FOREIGN-WRITE\tagent={}\tgroup={g}\ta writer/admin row in a group its operator \
-             does not write: {state}",
-            o.agent
-        ));
-    }
+    out.extend(o.foreign_writes.iter().map(|w| w.describe(o.agent, apply)));
     if o.client_type == "agent" {
         out.push(
             "WARNING\tan agent-type client's agent signs with its own Ed25519 key; that private \

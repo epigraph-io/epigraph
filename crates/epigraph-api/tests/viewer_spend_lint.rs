@@ -957,7 +957,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     (
         "experiment_loop.rs",
         "start_experiment",
-        &["ExperimentRepository::update_status"],
+        &["hypothesis_loop::start_experiment"],
     ),
     // gated (R-51: `require_experiment_hypothesis`, write access) then the
     // shared loop's writes on rows carrying the hypothesis's tenancy (since
@@ -1399,6 +1399,19 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "attributed_agent",
         &["AgentRepository::speaks_for"],
     ),
+    // stamped: timeline.rs reads on the caller's stamped connection, and only
+    // for the agent itself or a session the administrator probe admits
+    // (backlog 02b9337d). `security_events` row security filters its half;
+    // `activities` has none, so the handler's own check is its limit.
+    (
+        "timeline.rs",
+        "get_agent_timeline",
+        &[
+            "ActivityRepository::list_by_agent",
+            "SecurityEventRepository::query",
+            "SecurityEventRepository::session_reads_every_principal",
+        ],
+    ),
     // no SQL: `validate_packet` runs no tenancy read. `propagate_from` left
     // this list with the in-memory orchestrator registration it ran on
     // (backlog 7b3722b5).
@@ -1753,6 +1766,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // the caller may not name BEFORE that resolution (backlog 1c5edc26): a
     // read of binding facts through app-callable definers (122/149), asked
     // about the caller and the author, never about any group.
+    // `visible_claim_ids` DOES take a viewer, under the name `caller`: the
+    // request's own, not the one a team grant widened for the write (backlog
+    // 78cc4f88), which is why it does not read as `viewer` here.
     (
         "submit.rs",
         "persist_packet",
@@ -1760,6 +1776,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "AgentRepository::author_naming",
             "AgentRepository::get_by_id",
             "ClaimRepository::resolve_write_decl",
+            "ClaimRepository::visible_claim_ids",
             "ClaimRepository::write_tenancy_report",
             "Viewer::resolve",
             "db_pool.acquire",

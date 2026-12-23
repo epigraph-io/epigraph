@@ -586,8 +586,8 @@ async fn the_card_counts_every_attribution_the_real_ingest_writes(pool: PgPool) 
 
     // Each walk runs twice: a first document that creates its claims, then a
     // second document (another DOI, another author) with the same text, whose
-    // claims all CONVERGE on the first one's. Both write paths (a created claim
-    // and a converged one) must leave counted, ingest-written edges.
+    // atom CONVERGES on the first one's. Both write paths (a created claim and
+    // a converged one) must leave counted, ingest-written edges.
     for (walk, doi, author) in [
         ("document", "10.9999/card-count.doc", "Thaddeus Wrenfield"),
         ("spine", "10.9999/card-count.spine", "Philippa Ashcombe"),
@@ -661,20 +661,29 @@ async fn the_card_counts_every_attribution_the_real_ingest_writes(pool: PgPool) 
             "CALIBRATION ({walk}): authorship and paper assertions read: {marks:?}"
         );
         if doi.ends_with(".2") {
-            let converged: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM edges e \
+            let converged: Vec<Option<String>> = sqlx::query_scalar(
+                "SELECT c.properties ->> 'level' FROM edges e \
+                   JOIN claims c ON c.id = e.target_id \
                   WHERE e.source_id = $1 AND e.relationship = 'asserts' \
                     AND (SELECT count(DISTINCT p.source_id) FROM edges p \
                           WHERE p.target_id = e.target_id AND p.source_type = 'paper' \
-                            AND p.relationship = 'asserts') = 2",
+                            AND p.relationship = 'asserts') = 2 \
+                  ORDER BY 1",
             )
             .bind(node)
-            .fetch_one(&pool)
+            .fetch_all(&pool)
             .await
             .expect("converged claims");
+            // Thesis, section and paragraph ids hold the document key, so only
+            // the atom is shared. The spine walk writes no atom.
+            let shared: &[Option<String>] = if walk == "document" {
+                &[Some("3".to_string())]
+            } else {
+                &[]
+            };
             assert_eq!(
-                converged, attributions,
-                "CALIBRATION ({walk}): the second document converged on every claim"
+                converged, shared,
+                "CALIBRATION ({walk}): the second document shares its atom and nothing else"
             );
         }
         for m in &marks {

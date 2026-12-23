@@ -71,7 +71,8 @@
 //! record is stamped reverted, in one statement; any other claim is HELD and
 //! named. Then the deleted BBA rows of revived claims (an edge whose source
 //! is current again) are re-inserted from their images where their id and
-//! key are still free ([`crate::k10_retro::reinsert_rows`]). A holder that
+//! key are still free and their edge was not retracted since the withdrawal
+//! ([`crate::k10_retro::reinsert_rows`]). A holder that
 //! got a row back but whose cache the compare-and-set below would not put
 //! back is re-derived from its live rows in the same transaction, in its own
 //! savepoint, the way the withdrawal's sweep derived it: a holder some of
@@ -775,17 +776,18 @@ pub async fn reverse<W: Write>(
         .filter(|d| live_edges.contains(&d.edge_id))
         .cloned()
         .collect();
-    report.rows = reinsert_rows(&mut tx, &rows).await?;
+    report.rows = reinsert_rows(&mut tx, &rows, manifest.at).await?;
     writeln!(
         out,
         "BBAS\trestored={}\talready_restored={}\tsuperseded_since={}\tmissing={}\tfailed={}\t\
-         not_eligible={}",
+         not_eligible={}\tedge_retracted_since={}",
         report.rows.restored.len(),
         report.rows.already_restored.len(),
         report.rows.superseded_since_sweep.len(),
         report.rows.missing.len(),
         report.rows.failed.len(),
-        manifest.deleted_bbas.len() - rows.len()
+        manifest.deleted_bbas.len() - rows.len(),
+        report.rows.edge_retracted_since.len()
     )?;
 
     // The holders whose cache the compare-and-set will not put back although
@@ -845,6 +847,7 @@ pub async fn reverse<W: Write>(
                     "rows_already_restored": report.rows.already_restored,
                     "rows_superseded_since": report.rows.superseded_since_sweep,
                     "rows_missing": report.rows.missing,
+                    "rows_edge_retracted_since": report.rows.edge_retracted_since,
                     "holders_recomputed": report.repair.recomputed,
                     "holders_unchanged": report.repair.unchanged,
                     "holders_failed": report.repair.failed.iter().map(|(id, _)| id).collect::<Vec<_>>(),

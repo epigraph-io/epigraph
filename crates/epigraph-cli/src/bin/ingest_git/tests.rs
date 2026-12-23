@@ -189,13 +189,13 @@ fn orchestrator_trailer_last_occurrence_wins() {
 // Repo-node find-or-create packet tests
 // -------------------------------------------------------------------------
 
-/// One `git log --format=<RS>%H<FS>%an<FS>%ae<FS>%aI<FS>%P<FS>%B --name-only`
-/// record, as `parse_git_log` reads it (`%B` ends with a newline, then
-/// `--name-only` adds a blank line and the file names).
+/// One `git log --format=<RS>%H<FS>%an<FS>%ae<FS>%aI<FS>%P<FS>%B<FS>
+/// --name-only` record, as `parse_git_log` reads it (`%B` ends with a newline;
+/// `--name-only` puts a blank line before the file names).
 fn git_log_record(hash: &str, email: &str, message: &str) -> String {
     format!(
         "{RECORD_SEP}{hash}{FIELD_SEP}A{FIELD_SEP}{email}{FIELD_SEP}2026-11-14T00:00:00Z\
-         {FIELD_SEP}{FIELD_SEP}{message}\n\nsrc/lib.rs\n"
+         {FIELD_SEP}{FIELD_SEP}{message}\n{FIELD_SEP}\n\nsrc/lib.rs\n"
     )
 }
 
@@ -387,8 +387,13 @@ fn pr_citation_matches_the_exact_number() {
     ]});
     assert_eq!(
         claim_ids_citing_pr(&resp, 8),
-        vec![Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap()]
+        Some(vec![Uuid::parse_str(
+            "00000000-0000-4000-8000-000000000002"
+        )
+        .unwrap()])
     );
+    let not_a_page = serde_json::json!({"error": "no list here"});
+    assert_eq!(claim_ids_citing_pr(&not_a_page, 8), None);
 }
 
 // Backlog 7d9e60c6 (6): per-author keys are derived from the email outside
@@ -981,7 +986,7 @@ fn test_build_all_packets() {
 #[test]
 fn test_parse_git_log_output_single_commit() {
     let output = format!(
-        "{RS}abc123{FS}Test Author{FS}test@example.com{FS}2026-02-10T12:00:00+00:00{FS}parent1{FS}feat(core): add truth validation\n\n**Evidence:**\n- Plan requires it\n\n**Reasoning:**\n- Chose f64\n\n**Verification:**\n- Tests pass\n\nsrc/core/claim.rs",
+        "{RS}abc123{FS}Test Author{FS}test@example.com{FS}2026-02-10T12:00:00+00:00{FS}parent1{FS}feat(core): add truth validation\n\n**Evidence:**\n- Plan requires it\n\n**Reasoning:**\n- Chose f64\n\n**Verification:**\n- Tests pass\n{FS}\n\nsrc/core/claim.rs",
         RS = RECORD_SEP,
         FS = FIELD_SEP,
     );
@@ -1006,7 +1011,7 @@ fn test_parse_git_log_output_single_commit() {
 #[test]
 fn test_parse_git_log_output_multiple_commits() {
     let output = format!(
-        "{RS}bbb{FS}B{FS}b@x.com{FS}2026-02-02{FS}aaa{FS}fix(db): fix query\n\nfile2.rs\n{RS}aaa{FS}A{FS}a@x.com{FS}2026-02-01{FS}{FS}feat(core): initial\n\nfile1.rs",
+        "{RS}bbb{FS}B{FS}b@x.com{FS}2026-02-02{FS}aaa{FS}fix(db): fix query\n{FS}\n\nfile2.rs\n{RS}aaa{FS}A{FS}a@x.com{FS}2026-02-01{FS}{FS}feat(core): initial\n{FS}\n\nfile1.rs",
         RS = RECORD_SEP,
         FS = FIELD_SEP,
     );
@@ -1021,7 +1026,7 @@ fn test_parse_git_log_output_multiple_commits() {
 #[test]
 fn test_parse_git_log_output_non_protocol_commit() {
     let output = format!(
-        "{RS}xyz{FS}Someone{FS}someone@mail.com{FS}2026-01-01{FS}{FS}Initial commit\n\nREADME.md",
+        "{RS}xyz{FS}Someone{FS}someone@mail.com{FS}2026-01-01{FS}{FS}Initial commit\n{FS}\n\nREADME.md",
         RS = RECORD_SEP,
         FS = FIELD_SEP,
     );
@@ -1036,26 +1041,6 @@ fn test_parse_git_log_output_non_protocol_commit() {
 fn test_parse_git_log_output_empty() {
     let commits = parse_git_log_output("").unwrap();
     assert!(commits.is_empty());
-}
-
-// -------------------------------------------------------------------------
-// split_body_and_files tests
-// -------------------------------------------------------------------------
-
-#[test]
-fn test_split_body_and_files() {
-    let combined = "feat(core): something\n\n**Evidence:**\n- item\n\nsrc/file.rs\nCargo.toml";
-    let (body, files) = split_body_and_files(combined);
-    assert!(body.contains("feat(core)"));
-    assert!(files.contains("src/file.rs") || body.contains("src/file.rs"));
-}
-
-#[test]
-fn test_split_body_and_files_no_files() {
-    let combined = "Just a message";
-    let (body, files) = split_body_and_files(combined);
-    assert_eq!(body, "Just a message");
-    assert!(files.is_empty());
 }
 
 // -------------------------------------------------------------------------
@@ -1343,7 +1328,7 @@ fn realistic_git_log_output() -> String {
         // Newest commit first (git log order)
         // Commit 10: Non-protocol commit
         "{rs}jjj000{fs}Bob{fs}bob@epigraph.dev{fs}2026-01-24T14:00:00+00:00{fs}iii999{fs}\
-Initial commit\n\n\
+Initial commit\n{fs}\n\n\
 README.md\
 \n\
 {rs}iii999{fs}Alice{fs}alice@epigraph.dev{fs}2026-01-23T09:30:00+00:00{fs}hhh888{fs}\
@@ -1356,11 +1341,11 @@ feat(engine): implement Bayesian truth update for claim propagation\n\n\
 - Chose to clamp posterior to [0.01, 0.99] to prevent certainty lock-in\n\n\
 **Verification:**\n\
 - test_bayesian_update validates formula\n\
-- test_evidence_accumulation shows convergence\n\n\
+- test_evidence_accumulation shows convergence\n{fs}\n\n\
 crates/epigraph-engine/src/propagation.rs\
 \n\
 {rs}hhh888{fs}Charlie{fs}charlie@epigraph.dev{fs}2026-01-22T16:00:00+00:00{fs}ggg777{fs}\
-chore: update dependencies to latest patch versions\n\n\
+chore: update dependencies to latest patch versions\n{fs}\n\n\
 Cargo.toml\n\
 Cargo.lock\
 \n\
@@ -1369,7 +1354,7 @@ docs: add API endpoint documentation\n\n\
 **Evidence:**\n\
 - No existing API docs for external consumers\n\n\
 **Reasoning:**\n\
-- Used utoipa for OpenAPI spec generation\n\n\
+- Used utoipa for OpenAPI spec generation\n{fs}\n\n\
 docs/api.md\
 \n\
 {rs}fff666{fs}Bob{fs}bob@epigraph.dev{fs}2026-01-20T15:00:00+00:00{fs}eee555{fs}\
@@ -1378,7 +1363,7 @@ refactor(db): extract repository pattern from monolithic data layer\n\n\
 - Data layer grew to 800 lines, violating single-responsibility\n\n\
 **Reasoning:**\n\
 - Split into ClaimRepo, EvidenceRepo, AgentRepo\n\
-- Each repo owns one table's queries\n\n\
+- Each repo owns one table's queries\n{fs}\n\n\
 crates/epigraph-db/src/repos/claim.rs\n\
 crates/epigraph-db/src/repos/evidence.rs\n\
 crates/epigraph-db/src/repos/agent.rs\
@@ -1391,7 +1376,7 @@ test(engine): add property-based tests for truth propagation\n\n\
 - Property tests cover edge cases unit tests miss\n\
 - quickcheck generates random claim graphs\n\n\
 **Verification:**\n\
-- 100 iterations pass with no panics\n\n\
+- 100 iterations pass with no panics\n{fs}\n\n\
 crates/epigraph-engine/tests/property_tests.rs\
 \n\
 {rs}ddd444{fs}Charlie{fs}charlie@epigraph.dev{fs}2026-01-18T11:00:00+00:00{fs}ccc333{fs}\
@@ -1404,7 +1389,7 @@ security(crypto): prevent timing attacks in signature verification\n\n\
 - Cannot use short-circuit comparison on cryptographic material\n\n\
 **Verification:**\n\
 - cargo test passes\n\
-- Manual review confirms no early returns in verify path\n\n\
+- Manual review confirms no early returns in verify path\n{fs}\n\n\
 crates/epigraph-crypto/src/verifier.rs\
 \n\
 {rs}ccc333{fs}Alice{fs}alice@epigraph.dev{fs}2026-01-17T09:00:00+00:00{fs}bbb222{fs}\
@@ -1415,7 +1400,7 @@ fix(core): prevent NaN truth values from bypassing validation\n\n\
 - Added explicit is_nan() check before bounds validation\n\
 - NaN is not a valid epistemic state\n\n\
 **Verification:**\n\
-- test_claim_rejects_nan_truth: passes\n\n\
+- test_claim_rejects_nan_truth: passes\n{fs}\n\n\
 crates/epigraph-core/src/domain/claim.rs\
 \n\
 {rs}bbb222{fs}Bob{fs}bob@epigraph.dev{fs}2026-01-16T14:30:00+00:00{fs}aaa111{fs}\
@@ -1427,7 +1412,7 @@ feat(crypto): add BLAKE3 content hashing and Ed25519 signing\n\n\
 - Ed25519 for signatures: small keys, fast verification\n\n\
 **Verification:**\n\
 - test_hash_deterministic: passes\n\
-- test_sign_verify_roundtrip: passes\n\n\
+- test_sign_verify_roundtrip: passes\n{fs}\n\n\
 crates/epigraph-crypto/src/hasher.rs\n\
 crates/epigraph-crypto/src/signer.rs\
 \n\
@@ -1442,7 +1427,7 @@ feat(core): define Claim model with bounded truth values\n\n\
 **Verification:**\n\
 - test_claim_rejects_negative_truth: passes\n\
 - test_claim_rejects_truth_above_one: passes\n\
-- cargo build: no warnings\n\n\
+- cargo build: no warnings\n{fs}\n\n\
 crates/epigraph-core/src/domain/claim.rs\n\
 crates/epigraph-core/src/domain/mod.rs",
     )
@@ -3015,20 +3000,69 @@ fn test_individual_claim_provenance_fits_context_window() {
 // Reference-resolver tests (UUID trailers/free-text + PR-number)
 // -------------------------------------------------------------------------
 
+const U1: &str = "d531c585-0214-4fad-972b-10c7aa039984";
+const U2: &str = "9699e396-380b-4105-99c3-e4938dc3e156";
+
+#[track_caller]
+fn assert_refs(text: &str, claims: &[&str], prs: &[u64]) {
+    let expected = References {
+        claim_uuids: claims.iter().map(|c| c.parse().unwrap()).collect(),
+        pr_numbers: prs.to_vec(),
+    };
+    assert_eq!(extract_references(text), expected, "{text:?}");
+}
+
 #[test]
-fn extracts_uuid_and_pr_references() {
-    let text = "Resolves d531c585-0214-4fad-972b-10c7aa039984\n\
-                Resolves-Claim: 9699e396-380b-4105-99c3-e4938dc3e156\n\
-                see also PR #219 and #237";
-    let refs = extract_references(text);
-    assert!(refs
-        .claim_uuids
-        .contains(&"d531c585-0214-4fad-972b-10c7aa039984".parse().unwrap()));
-    assert!(refs
-        .claim_uuids
-        .contains(&"9699e396-380b-4105-99c3-e4938dc3e156".parse().unwrap()));
-    assert!(refs.pr_numbers.contains(&219));
-    assert!(refs.pr_numbers.contains(&237));
+fn a_resolving_word_names_the_references_listed_after_it() {
+    assert_refs("Fixes #12", &[], &[12]);
+    assert_refs("closed #12.", &[], &[12]);
+    assert_refs("This **resolves** `#12`!", &[], &[12]);
+    assert_refs("Fix: #12", &[], &[12]);
+    assert_refs(&format!("Resolves {U1}"), &[U1], &[]);
+    assert_refs(&format!("Resolves-Claim: {U1}"), &[U1], &[]);
+    assert_refs(&format!("resolves-claim:{U1}"), &[U1], &[]);
+    assert_refs(
+        &format!("Resolves backlog claims {U1}, {U2} and PR #219, #237."),
+        &[U1, U2],
+        &[219, 237],
+    );
+    assert_refs("Fixes #1, fixes #2; closes #1", &[], &[1, 2]);
+    // The list goes on after a line that ends in its middle.
+    assert_refs("Resolves #1,\n#2 and\n#3\n#4", &[], &[1, 2, 3]);
+    assert_refs("Resolves:\n#1", &[], &[1]);
+    assert_refs(
+        &format!("Resolves:\n\n- #1 the first crash (see #5)\n- {U1}\n\nRelated:\n- #6"),
+        &[U1],
+        &[1],
+    );
+}
+
+#[test]
+fn a_mention_without_a_resolving_word_names_nothing() {
+    for text in [
+        format!("see also PR #219 and {U1}"),
+        format!("Follow-up to #219. Based on {U1}."),
+        "Not fixed here: #8".to_string(),
+        "This does not resolve #8".to_string(),
+        "It doesn't fix #8, nor #9".to_string(),
+        "Does not\nresolve #8".to_string(),
+        "Partly resolves #8".to_string(),
+        "Left to be resolved by #8".to_string(),
+        "Fixes the crash reported in #8".to_string(),
+        "#8 was fixed, #9 is open".to_string(),
+        "Unresolved: #8".to_string(),
+        "This is fixed. #8 is not".to_string(),
+        "Resolves\n#8 is separate".to_string(),
+        "Resolves other/repo#8".to_string(),
+    ] {
+        assert_refs(&text, &[], &[]);
+    }
+    // What follows the list is a mention again.
+    assert_refs("Fixes #1 (split out of #2)", &[], &[1]);
+    assert_refs("Fixes #1 \u{2014} see #2", &[], &[1]);
+    assert_refs("Fixes #1. #2 stays open", &[], &[1]);
+    // A cancelling word does not reach past its own sentence.
+    assert_refs("Does not fix #1. Fixes #2", &[], &[2]);
 }
 
 // -------------------------------------------------------------------------
@@ -3390,7 +3424,7 @@ async fn stub_api(lookup: wiremock::ResponseTemplate) -> wiremock::MockServer {
         .await;
     Mock::given(method("GET"))
         .and(path("/api/v1/claims"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": []})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"claims": []})))
         .mount(&server)
         .await;
     server

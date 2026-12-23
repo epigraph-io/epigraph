@@ -50,9 +50,13 @@
 //! not name one document ([`same_document`]); a row already retired by a
 //! merge; a duplicate that carries a licence (376's PKC06: clear it with
 //! `epigraph_set_paper_licence`, and set the canonical row's if it needs
-//! one); an edge between the two rows or from the duplicate to itself; and,
-//! under `--apply`, a `--confirm-count` that is not the number of edges the
-//! run re-points.
+//! one); a duplicate another row was merged into by a publicize or a share
+//! (`paper_merges`, migration 406) that is not reverted, because
+//! `epigraph_revert_paper_merge` moves back only the edges that still name the
+//! row it merged into, and this merge would re-point them away; an edge
+//! between the two rows or from the duplicate to itself; and, under
+//! `--apply`, a `--confirm-count` that is not the number of edges the run
+//! re-points.
 //!
 //! # What it leaves
 //!
@@ -386,6 +390,13 @@ async fn read_plan(conn: &mut PgConnection, o: &Options, lock: bool) -> anyhow::
     .bind(o.duplicate)
     .fetch_optional(&mut *conn)
     .await?;
+    let merged_in: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM public.paper_merges \
+          WHERE merged_into = $1 AND reverted_at IS NULL ORDER BY merged_at, id",
+    )
+    .bind(o.duplicate)
+    .fetch_all(&mut *conn)
+    .await?;
     let mut refusals = Vec::new();
     if duplicate.visibility != canonical.visibility || duplicate.scope() != canonical.scope() {
         refusals.push(format!(
@@ -417,6 +428,16 @@ async fn read_plan(conn: &mut PgConnection, o: &Options, lock: bool) -> anyhow::
             "the duplicate carries the licence {l:?}, set for its own key; clear it with \
              epigraph_set_paper_licence(duplicate, NULL, reason) first (and set the canonical \
              row's licence if it needs one)"
+        ));
+    }
+    if !merged_in.is_empty() {
+        let ids: Vec<String> = merged_in.iter().map(Uuid::to_string).collect();
+        refusals.push(format!(
+            "{} merge(s) into the duplicate are in force (paper_merges {}); re-pointing its edges \
+             would leave each one unable to be reverted in full. Revert them first \
+             (epigraph_revert_paper_merge(merge, reason)), or keep this row as the canonical one",
+            ids.len(),
+            ids.join(", ")
         ));
     }
     let crossing = edges
@@ -831,11 +852,27 @@ pub struct ReverseReport {
     /// Of `restored`, the edges the merge closed as parallel and the reversal
     /// re-opened.
     pub reopened: u64,
+    /// Of `restored`, the edges the merge closed whose window changed since:
+    /// re-pointed back, the window left alone.
+    pub left_closed: u64,
     pub not_matched: u64,
     pub key_restored: bool,
     /// The duplicate's unresolved-key mark was put back.
     pub mark_restored: bool,
     pub records_left: u64,
+}
+
+impl ReverseReport {
+    /// 3 when a recorded edge, its validity window or the duplicate's key was
+    /// not put back, else 0. `records_left` does not count: no run removes them.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        if self.not_matched > 0 || self.left_closed > 0 || !self.key_restored {
+            3
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1030,7 +1067,7 @@ async fn reverse_inner(
             // the window the merge set (one closed or re-opened since is
             // left alone).
             if let Some((prior, set)) = &l.closed {
-                r.reopened += sqlx::query(
+                let reopened = sqlx::query(
                     "UPDATE public.edges SET valid_to = $2::timestamptz \
                       WHERE id = $1 AND valid_to = $3::timestamptz",
                 )
@@ -1040,6 +1077,8 @@ async fn reverse_inner(
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
+                r.reopened += reopened;
+                r.left_closed += u64::from(reopened == 0);
             }
         } else {
             r.not_matched += 1;
@@ -1119,7 +1158,7 @@ async fn reverse_inner(
     }
     writeln!(
         out,
-        "{}: {} recorded edge(s); {} re-pointed back ({} re-opened); {} moved or changed since \
+        "{}: {} recorded edge(s); {} re-pointed back ({} re-opened{}); {} moved or changed since \
          (left alone); \
          duplicate key {}{}; {} copied ingest record(s) left on the canonical row (the \
          maintenance role holds no DELETE on paper_ingest_records)",
@@ -1131,6 +1170,14 @@ async fn reverse_inner(
         r.recorded,
         r.restored,
         r.reopened,
+        if r.left_closed > 0 {
+            format!(
+                ", {} with a window changed since, left alone",
+                r.left_closed
+            )
+        } else {
+            String::new()
+        },
         r.not_matched,
         if r.key_restored {
             format!("restored to {:?}", m.retired.old_key)

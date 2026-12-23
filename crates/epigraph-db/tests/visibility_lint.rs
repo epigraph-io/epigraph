@@ -106,7 +106,7 @@ use std::path::{Path, PathBuf};
 /// Three categories, all reviewed:
 ///
 /// * **Corpus-wide maintenance enumerators** — `find_claims_needing_embeddings`,
-///   its per-space form `find_claims_missing`, `list_claim_ids`, the three `claim_theme` centroid functions. A `Scoped`
+///   its per-space form `find_claims_missing`, `list_claim_ids`, `claim_theme`'s `assign_unthemed_batch`. A `Scoped`
 ///   viewer here is not safer, it is WRONG: the enumerator would silently skip
 ///   every other tenant's rows, leaving them unembedded or their beliefs stale
 ///   forever, and report success. A theme centroid computed per-viewer would
@@ -124,8 +124,6 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // Its per-space form (backlog a05fa2ba): same population, same reason.
     ("claim_embedding.rs", "find_claims_missing"),
     ("claim_theme.rs", "assign_unthemed_batch"),
-    ("claim_theme.rs", "recompute_all_centroids"),
-    ("claim_theme.rs", "recompute_centroid_for_theme"),
     // PR-09. `agents` is not in migration 062's `tier_a` array — it has
     // `profile_visibility` and `default_group_id`, no `owner_group_id` — so
     // there is nothing to filter on. Corpus cardinality, same category as
@@ -780,6 +778,19 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "claim_theme.rs",
+        "recompute_centroids",
+        "Averages EVERY embedded member into the one centroid all readers of a theme share \
+         (backlog ea506ff9): a Viewer filter would store a partial centroid and count. The body \
+         refuses a session that is not privileged. Returns theme ids, labels and counts.",
+    ),
+    (
+        "claim_theme.rs",
+        "preview_recompute_centroids",
+        "The read-only preview of `recompute_centroids`: theme ids, labels and member counts, \
+         behind the same refusal of a session that is not privileged.",
+    ),
+    (
+        "claim_theme.rs",
         "seal_emptied_themes",
         "Classifies `claim_themes` rows (no tenancy columns) by whether ANY member has an \
          embedding, and returns theme ids only. A Viewer filter would fail unsafe: a theme whose \
@@ -817,6 +828,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          the transaction's later claim and edge INSERTs candidates. It returns no row, and \
          it only weakens a write the caller's own viewer already bounds, so there is no \
          audience for a viewer to bound.",
+    ),
+    (
+        "edge.rs",
+        "lock_in_force",
+        "`is_in_force` on the row held FOR SHARE: READ of one `edges` row by primary key, \
+         returning only whether it is in force. Its caller is the DS edge-factor wire, about \
+         to store that edge's BBA; `edges_tenancy` on the stamped connection backstops the \
+         read, and its UPDATE arm the lock.",
     ),
     (
         "edge.rs",
@@ -1009,6 +1028,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          in the SQL (`owner_group_id = $1 AND visibility <> 'public'`), not only row security, \
          so the operator CLI's RLS-bypassing pool reads no other group's row either; used only \
          to re-use the group's own ids, never returned to a caller.",
+    ),
+    (
+        "paper.rs",
+        "recorded_under_keys_conn",
+        "READ of which of the caller's OWN candidate claim ids (the ones the document it is \
+         ingesting would have had before ids carried the document key, backlog 216db143) a \
+         `papers` row asserts, with that row's document key, on the document ingest's own \
+         author-stamped transaction. In the SQL: only public `papers` rows and, for a \
+         non-public ingest, its owner group's, so the operator CLI's RLS-bypassing pool reads \
+         no other group's paper either; used only to choose between two ids of the caller's \
+         plan, never returned to a caller.",
     ),
     (
         "paper.rs",
@@ -1416,9 +1446,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          no row for a viewer to filter. Its callers follow it with their own find: \
          create_or_get_signed and POST /claims' if_not_exists=false branch with \
          find_by_content_hash_and_agent, which takes the caller's viewer; create_conn_serialized \
-         and consolidate_act_conn with their existing VISIBILITY-EXEMPT write-path probes; \
-         epigraph-cli's method_search binary (a maintenance connection) with its content-hash \
-         probe.",
+         and consolidate_act_conn with their existing VISIBILITY-EXEMPT write-path probes.",
     ),
     (
         "claim.rs",
@@ -2892,6 +2920,29 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          their `security_events` row on the same transaction.",
     ),
     (
+        "oauth_client.rs",
+        "lock_by_client_name_conn",
+        "READ, `FOR UPDATE`, of the `oauth_clients` rows stored under one name: a table with no \
+         tenancy (see `get_by_id_conn`). Its one caller is `bootstrap_clients`, an operator-run \
+         binary, which must see EVERY row under a canonical name to refuse an ambiguous one; a \
+         filter would hide the row it exists to find.",
+    ),
+    (
+        "oauth_client.rs",
+        "reconcile_scopes_by_id_conn",
+        "WRITE of `allowed_scopes` and `granted_scopes` on one `oauth_clients` row by primary \
+         key, a table with no tenancy (see `get_by_id_conn`). Its one caller is \
+         `bootstrap_clients`, on the row `lock_by_client_name_conn` resolved in the same \
+         transaction, and the scopes are the release's own `scopes_for(name)`.",
+    ),
+    (
+        "oauth_client.rs",
+        "create_conn",
+        "WRITE of one `oauth_clients` row, a table with no tenancy (see `get_by_id_conn`). It is \
+         `create`'s body on the caller's connection, so `bootstrap_clients` can store its three \
+         clients in one transaction; what may be registered is decided by the caller.",
+    ),
+    (
         "privatization.rs",
         "create_previewed_plan",
         "WRITE of one `privatization_plans` row in the `previewed` state. `privatization_plans` \
@@ -3200,6 +3251,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "match_candidate.rs",
+        "upsert_conn",
+        "WRITE. The matcher's upsert of one `match_candidates` row, a table with no tenancy \
+         columns to filter on, on the caller's transaction so the candidate commits with its \
+         edge. It returns only that row's id, verdict and whether it was already decided.",
+    ),
+    (
+        "match_candidate.rs",
         "retire_conn",
         "WRITE, privileged only (refuses otherwise). The whole retirement (the flip to stale and \
          its cascade) on the maintenance connection; migration 118 reserves the flip to a \
@@ -3462,18 +3520,6 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          of the group (the session principal) and refuses everyone else, writing one audit row \
          per call. It returns one row and lists nothing, so a viewer predicate has no row set \
          to filter.",
-    ),
-    (
-        "group_membership.rs",
-        "live_team_writer_groups_conn",
-        "READ of the CALLER's own live writer/admin memberships (migration 077's \
-         `epigraph_live_memberships` definer, the read `Viewer::resolve` is built from) joined \
-         to `groups` on the caller's OWN stamp (groups_tenancy filters it to the stamp's \
-         groups). It answers which team group a caller-authored workflow write lands in \
-         (`epigraph_ingest_executor::owner`), a question about the writing principal itself on \
-         a transaction stamped from it; a spliced viewer would be the same set the stamp was \
-         computed from, and the live definer is what catches a membership revoked since. \
-         Returns group ids the caller writes, no row of anyone else.",
     ),
     (
         "group_membership.rs",
@@ -4755,6 +4801,15 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          reason the SQL/executor split above is stated: so a reader does not mistake the \
          motivation for the inventory.",
     ),
+    (
+        "experiment.rs",
+        "start",
+        "Writes `status` and `started_at` on one `experiments` row by id, only while it is \
+         `designed` or `running`. As `update_status` below: since migration 426 the row carries \
+         its hypothesis's tenancy under FORCEd row security, and the UPDATE is admitted only for \
+         a session that writes the row's owner group. `epigraph_engine::hypothesis_loop::start_experiment` \
+         runs it on the caller's transaction, after the API's gate on the hypothesis.",
+    ),
     // Both `ExperimentRepository::update_status` and
     // `ExperimentResultRepository::update_status` (one row: the lint keys on
     // file and name).
@@ -5495,9 +5550,23 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `security_events_read` (migration 169), which admits a session's own events (minus the \
          cascade-audit types) or an elevated / instance-admin session, keyed on the principal of \
          the connection passed in. `routes/audit.rs` passes the caller's stamped `read_as` \
-         connection, so the policy filters for that caller; `routes/timeline.rs` still passes the \
-         unstamped pool and stays on no_unscoped_pool's register. A Viewer would have nothing to \
-         add to the policy.",
+         connection, so the policy filters for that caller, and so does `routes/timeline.rs`. A \
+         Viewer would have nothing to add to the policy.",
+    ),
+    // Backlog 02b9337d: the agent timeline, for the agent and administrators.
+    (
+        "security_event.rs",
+        "session_reads_every_principal",
+        "READ of the session's own standing through the definers the `security_events_read` \
+         policy calls (migration 169's administrator arm). It names no table, so there is no \
+         predicate to splice.",
+    ),
+    (
+        "activity.rs",
+        "list_by_agent",
+        "READ by agent of `activities` (no visibility or owner_group_id column, no row \
+         security), so there is no predicate to splice. Its one caller, routes/timeline.rs, \
+         admits the agent itself or an administrator first, on the same stamped connection.",
     ),
     // The assess route's writer record (backlog batch B19).
     (
@@ -5746,6 +5815,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `epigraph-operator frame-belief-profile set` can run it inside the transaction that \
          checks migration 404 queued the frame's recompute. SCOPE: executor only; the SQL is \
          unchanged.",
+    ),
+    (
+        "webhook.rs",
+        "insert",
+        "WRITE of one `webhook_subscriptions` row the caller built; nothing is returned and the \
+         table carries no tenancy to filter (a subscription belongs to its `agent_id`). Generic \
+         over the executor so `insert_within_limit` can run it in the transaction that counted \
+         the principal's subscriptions. SCOPE: executor only; the SQL is unchanged.",
     ),
 ];
 
@@ -6554,6 +6631,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
+    // write: the `FOR UPDATE` row lock before the backfill's `{WRITABLE}` update; it returns
+    // nothing.
+    (
+        "claim.rs",
+        "store_backfilled_embedding",
+        &["sqlx::query(SELECT).fetch_optional"],
+    ),
     // write: the `FOR UPDATE` row lock before the `{WRITABLE}` update; it returns nothing.
     (
         "claim.rs",
@@ -6604,31 +6688,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
-    // exempt: corpus-wide centroid maintenance, in EXPECTED_EXEMPTIONS.
-    (
-        "claim_theme.rs",
-        "recompute_all_centroids",
-        &[
-            "sqlx::query(dynamic).execute",
-            "sqlx::query(dynamic).fetch_all",
-        ],
-    ),
-    // exempt: as `recompute_all_centroids`.
-    (
-        "claim_theme.rs",
-        "recompute_centroid_for_theme",
-        &[
-            "sqlx::query(dynamic).execute",
-            "sqlx::query(dynamic).fetch_optional",
-        ],
-    ),
     // session: `begin_batch_conn` touches no table; it sets the two `SET LOCAL` timeouts and
     // takes the global privatization batch lock ('epigraph.privatization'), so a settle never
     // runs beside a batch (its CONN_WITHOUT_VIEWER row).
     // privileged: `seal_emptied_themes` refuses a session that is not privileged, and lists
     // unfiltered on purpose (its CONN_WITHOUT_VIEWER row). untenanted: the re-seed and the
     // delete write `claim_themes` only, on the ids that listing returned; the re-seed averages
-    // every member's embedding, as `recompute_centroid_for_theme` does. The one `claims` write
+    // every member's embedding, as `recompute_centroids` does. The one `claims` write
     // spends the viewer through `{WRITABLE:c}`.
     (
         "claim_theme.rs",

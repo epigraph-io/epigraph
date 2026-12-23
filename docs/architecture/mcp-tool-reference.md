@@ -120,8 +120,9 @@ true after `ingest_document_spine` or any earlier ingest of the same
 document. The queued acknowledgement carries no `authors[]`.
 
 **Idempotence and convergence.** Structural nodes (thesis, section,
-paragraph) are keyed on (document title, structural path, text) and atoms on
-content hash. Re-ingesting a full paper after its abstract was ingested is
+paragraph) are keyed on (document key, title, structural path, text) and atoms
+on content hash. (A document ingested before the key was part of the id keeps
+its recorded ids.) Re-ingesting a full paper after its abstract was ingested is
 safe: existing nodes are reused and only new content is written. Structural
 nodes are NOT shared between documents. Atoms still converge across
 documents by design: an atom another author already stored is reused, never
@@ -189,8 +190,8 @@ thesis, sections and paragraphs and ignores atom fields.
   (0 when this server has no embedding provider), not vectors stored:
   embeddings are stored after the response, best-effort.
   `paragraphs_embedded` is a deprecated alias of it.
-- Idempotent PER DOCUMENT: structural nodes are keyed on (document title,
-  structural path, text), so re-running the spine on a paper whose abstract
+- Idempotent PER DOCUMENT: structural nodes are keyed on (document key,
+  title, structural path, text), so re-running the spine on a paper whose abstract
   was already ingested returns the abstract's paragraphs in
   `paragraphs_deduped` and the new body paragraphs in `new_paragraph_paths`.
   A DIFFERENT paper that shares a section heading or a boilerplate paragraph
@@ -225,6 +226,10 @@ server's working directory. It is the same writer, with the same contract, as
 [ingest_document_inline](#ingest_document_inline); everything in that section
 applies, with these differences:
 
+- Stdio only. The file is read from the server's own disk, so over HTTP every
+  call is refused, before the path is read and with the same answer whatever
+  the path is. Pass the extraction to
+  [ingest_document_inline](#ingest_document_inline) instead.
 - A synchronous error means nothing was written, the paper row included. The
   errors are a write-authority refusal, a relationship path that names no node
   (see [ingest_document_inline](#ingest_document_inline)), the verbatim guard,
@@ -447,10 +452,16 @@ workflow, a re-ingest) keeps its creator's edge and gets none.
 **Tenancy (visibility).** The workflow row, every claim the call creates and
 their `executes` edges take one tenancy.
 
-- By default a NEW workflow is PRIVATE to its owner group: your one team
-  group if you hold a live writer or admin membership of exactly one, else
-  your own default group (your personal group, or your operator's for an
-  operated agent).
+- By default a NEW workflow lands where a claim you submit without naming a
+  visibility lands: in your default team (`set_default_group`, else your
+  human's default, else the only team you write), readable by its members. If
+  your default is private, or no team is implied, it is PRIVATE to your home
+  group (your personal group, or your operator's for an operated agent) and
+  the response's `visibility_note` says why. One difference from a claim: a
+  team you write only through your operator is not used, because you could not
+  edit the workflow there; it lands private with a note.
+- The response names where it landed: `visibility` (`group` or `public`) and
+  `owner_group_id`.
 - A new generation keeps its lineage's visibility: a public lineage stays
   public (in its group when you write it, else in your own group); a group
   lineage stays in its group, which you must write.
@@ -1412,6 +1423,13 @@ with another workflow, a re-ingest) keeps its creator's edge and gets none.
 
 ## get_claim
 
+**open_challenge_count.** How many open challenges (`pending` or
+`under_review`) the claim carries that you may read: the open rows
+`list_challenges` returns to you. Always present, 0 when there is none. A
+challenge you may not read is not counted, so 0 does not say that nobody
+objects. An open challenge is an objection nobody has settled yet, so it
+changes no belief and no `classification`.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
@@ -1545,8 +1563,9 @@ nothing is written. The steps are filed under a phase titled 'Body'; its rows
 (and the step rows) are scoped to this workflow, so phase and step texts
 shared with other workflows do not conflict.
 
-VISIBILITY: by default the new workflow is PRIVATE to its owner group (your
-one team group if you write exactly one, else your own default group); pass
+VISIBILITY: by default the new workflow is PRIVATE to its owner group (the
+team your claims default to when they name no visibility, else your home group,
+and then `visibility_note` says why; see `ingest_workflow`); pass
 tenancy={"visibility":"public","owner_group_id":G} to publish it, owned by a
 group G you write, or tenancy={"visibility":"group","owner_group_id":G} to
 keep it private to G. A re-store of an existing goal writes nothing, not even
@@ -1754,6 +1773,26 @@ top_evicted_ids, saturated}`, outside `results`.
 - *Effect on the rest of the response.* `results` and `historical` are
   unchanged by the flag. The audit row records the flag and the ids it
   disclosed.
+
+**open_challenge_count.** On a claim hit, how many open challenges it carries
+that you may read, as on [get_claim](#get_claim). Omitted when there is none
+and on workflow hits. It is counted after every filter and is separate from
+`dispute_count`: it does not set `is_contested`, so `exclude_contested`,
+`epistemic_partition` and the ranking ignore it.
+
+**degraded.** Present only when an optional read of the page failed; it names
+each one, and the rest of the page was read as usual (backlog d6d73a05). A
+failure of any other read fails the call.
+
+- `theme_leg`: the page is the similarity page (`route_used` says so).
+- `succession`: hits were not moved below their `shifted_to` successors.
+- `belief`: `belief_score` and the `min_truth` gate used `truth_value`.
+- `lens`: `lensed_belief` is null on at least one hit it was asked for.
+- `dispute`: no hit carries a dispute annotation, so `exclude_contested`
+  dropped nothing and no hit is grouped as contested.
+- `diversity`: `diversity_radius` was not applied.
+- `open_challenges`: no hit carries `open_challenge_count`, whether or not a
+  challenge is open on it.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows

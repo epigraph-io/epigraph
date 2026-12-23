@@ -100,8 +100,7 @@ fn challenge_header(resource_metadata_url: Option<&str>, error: &str) -> Option<
 /// A URL that cannot be embedded in a header would otherwise make every 401
 /// silently drop the challenge; failing fast at boot surfaces the
 /// misconfiguration before the listener accepts traffic. The MCP server's
-/// `epigraph_mcp::auth::validate_resource_metadata_url` applies the same
-/// rules.
+/// `auth::validate_resource_metadata_url` applies the same rules.
 ///
 /// # Why this is not just a `challenge_header` round trip
 ///

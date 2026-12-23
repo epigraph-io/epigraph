@@ -1455,8 +1455,13 @@ async fn a_writable_parent_with_a_hidden_decomposition_is_not_decomposed_again(p
         &app_url,
         &["--as-agent", acting_s.as_str(), "--apply-plan", s(&plan)],
         &env,
-    )
-    .ok();
+    );
+    assert_eq!(
+        a.code,
+        Some(1),
+        "a refused plan line fails the run:\n{}",
+        a.stderr
+    );
     assert!(
         a.stderr
             .contains(&format!("REFUSED {p}: NoLongerUndecomposed")),
@@ -1682,8 +1687,13 @@ async fn redecompose_does_not_split_a_writable_parent_with_hidden_children_again
             ("EPIGRAPH_API", api_uri.as_str()),
             ("EPIGRAPH_TOKEN", "decomp-test-token"),
         ],
-    )
-    .ok();
+    );
+    assert_eq!(
+        a.code,
+        Some(1),
+        "a refused plan line fails the run:\n{}",
+        a.stderr
+    );
     assert!(
         a.stderr
             .contains(&format!("REFUSED {p}: NoLongerUndecomposed")),
