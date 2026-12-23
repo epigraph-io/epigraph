@@ -238,7 +238,9 @@ impl OidcRedirectFlow for GoogleProvider {
             ("grant_type", "authorization_code"),
             ("redirect_uri", redirect_uri),
         ];
-        let resp = reqwest::Client::new()
+        let resp = self
+            .jwks
+            .http_client()
             .post(&self.token_endpoint)
             .form(&params)
             .send()
@@ -261,5 +263,87 @@ impl OidcRedirectFlow for GoogleProvider {
 
     fn default_redirect_uri(&self) -> Option<&str> {
         self.default_redirect_uri.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use base64::Engine as _;
+
+    use super::*;
+
+    fn provider(jwks_url: String, token_endpoint: String) -> GoogleProvider {
+        GoogleProvider {
+            name: "google".into(),
+            grant_type: "google_id_token".into(),
+            issuer_primary: "https://accounts.google.com".into(),
+            extra_issuers: vec![],
+            jwks_url,
+            audience: "aud".into(),
+            client_id: "aud".into(),
+            client_secret: "test-only".into(),
+            auth_endpoint: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+            token_endpoint,
+            default_redirect_uri: None,
+            auto_provision: false,
+            default_scopes: vec![],
+            allowed_emails: vec![],
+            allowed_domains: vec![],
+            jwks: JwksCache::new(),
+        }
+    }
+
+    fn token_with_kid(kid: &str) -> String {
+        let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
+        format!(
+            "{}.{}.{}",
+            b64(&format!(r#"{{"alg":"RS256","typ":"JWT","kid":"{kid}"}}"#)),
+            b64(r#"{"sub":"s"}"#),
+            b64("sig")
+        )
+    }
+
+    /// Tokens naming made-up key ids, each a different one, cost the server
+    /// one request to the provider and are all refused as bad assertions.
+    #[tokio::test]
+    async fn made_up_key_ids_cost_one_fetch() {
+        let idp = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/jwks"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"keys": [{"kid": "real", "kty": "RSA"}]})),
+            )
+            .mount(&idp)
+            .await;
+        let p = provider(format!("{}/jwks", idp.uri()), String::new());
+        for i in 0..10 {
+            let err = p
+                .validate(&token_with_kid(&format!("made-up-{i}")))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ProviderError::InvalidAssertion(_)), "{err:?}");
+        }
+        assert_eq!(idp.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// The code exchange is time-limited too.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_token_endpoint_fails_the_exchange() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = provider(
+            String::new(),
+            format!("http://{}/token", listener.local_addr().unwrap()),
+        );
+        let err = tokio::time::timeout(
+            Duration::from_secs(600),
+            p.exchange_code("code", "https://app.example/cb", "verifier"),
+        )
+        .await
+        .expect("answered by the client's own timeout")
+        .unwrap_err();
+        assert!(matches!(err, ProviderError::Upstream(_)), "{err:?}");
+        drop(listener);
     }
 }
