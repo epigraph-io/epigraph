@@ -131,9 +131,9 @@ END $$;
 -- A registration takes this advisory lock, reads the snapshots, then inserts
 -- blobs. Taking the same lock first waits for one in flight while holding and
 -- queueing for no table; snapshots before blobs is its table order, and the
--- readers'. A session that read the blobs in its own open transaction and
--- THEN registers can still conflict: one side is aborted whole, and 459 can
--- be run again.
+-- readers'. A session that read the snapshots or the blobs in its own open
+-- transaction and THEN registers can still conflict: one side is aborted
+-- whole, and 459 can be run again.
 DO $$ BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('epigraph.operator_links'));
 END $$;
