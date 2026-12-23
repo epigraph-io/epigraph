@@ -3165,3 +3165,74 @@ async fn a_seal_takes_a_vector_written_while_it_waits(pool: PgPool) {
         assert_eq!(left, 0, "again {again}");
     }
 }
+
+/// A seal leaves no vector of a resolution's evidence (migration 449). Whoever
+/// writes one holds the evidence row and not the claim: one already there goes,
+/// and so does one written or replaced while the seal waits for that row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_leaves_no_vector_of_a_resolutions_evidence(pool: PgPool) {
+    const STORE: &str = "INSERT INTO evidence_embeddings (evidence_id, space_id, vector) \
+         SELECT e.id, s.id, array_fill(0.2::real, ARRAY[s.dimension])::vector \
+           FROM evidence e CROSS JOIN (SELECT * FROM embedding_spaces \
+                                        WHERE holds = 'evidence' ORDER BY id LIMIT 1) s \
+          WHERE e.claim_id = $1 \
+         ON CONFLICT (evidence_id, space_id) DO UPDATE SET vector = EXCLUDED.vector";
+    let w = world(pool).await;
+    let vectors = |r: Uuid| {
+        let pool = &w.pool;
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM evidence_embeddings v \
+                   JOIN evidence e ON e.id = v.evidence_id WHERE e.claim_id = $1",
+            )
+            .bind(r)
+            .fetch_one(pool)
+            .await
+            .expect("count")
+        }
+    };
+    let kept = w.private(w.team, "kept").await;
+    let ch = w.challenge(w.bob, kept).await;
+    let other = w.settle(w.alice, ch, "accepted").await.resolution_claim_id;
+    let stored = sqlx::query(STORE).bind(other).execute(&w.pool).await;
+    stored.expect("a vector on another claim's resolution");
+    assert!(vectors(other).await > 0, "CALIBRATION: it carries evidence");
+
+    for (there, written) in [(true, false), (false, true), (true, true)] {
+        let case = format!("there before {there}, written while the seal waits {written}");
+        let claim = w.private(w.team, &case).await;
+        let ch = w.challenge(w.bob, claim).await;
+        let r = w.settle(w.alice, ch, "accepted").await.resolution_claim_id;
+        if there {
+            let stored = sqlx::query(STORE).bind(r).execute(&w.pool).await;
+            stored.expect("a first vector");
+            assert!(vectors(r).await > 0, "CALIBRATION: a vector to lose");
+        }
+        if written {
+            // As `store_embedding_in_space_as`: the evidence row, then the vector.
+            let mut writer = w.pool.begin().await.expect("begin");
+            sqlx::query("SELECT 1 FROM evidence WHERE claim_id = $1 FOR NO KEY UPDATE")
+                .bind(r)
+                .execute(&mut *writer)
+                .await
+                .expect("hold the evidence row");
+            let seal = w.seal(claim, w.team);
+            tokio::pin!(seal);
+            tokio::select! {
+                () = &mut seal => panic!("{case}: the seal did not wait"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            }
+            // The seal keeps waiting on its own connection meanwhile.
+            let write = async {
+                let stored = sqlx::query(STORE).bind(r).execute(&mut *writer).await;
+                assert!(stored.expect("no deadlock").rows_affected() > 0, "{case}");
+                writer.commit().await.expect("commit");
+            };
+            tokio::join!(write, seal);
+        } else {
+            w.seal(claim, w.team).await;
+        }
+        assert_eq!(vectors(r).await, 0, "{case}");
+    }
+    assert!(vectors(other).await > 0, "another claim's stay");
+}
