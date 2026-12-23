@@ -7854,6 +7854,26 @@ the commit that closes it. No block is open.
   pause (`docs/deploy.md`, row 472, has the repair of an analysis recorded in between). **Validated
   on a throwaway database when written.**
 
+- **475**: `author_node_narrowing` (backlog 34864fb5, PR D). States when an `agents` row may be given
+  a group (405's `scope_group_id`), and has its edges follow. NEW trigger `agents_narrowing_guard`,
+  both refusals 42501: `AGN01`, the row is a principal, whatever its key kind (NEW
+  `epigraph_agent_principal_reason`: an identity, key, membership, role or act of any kind);
+  `AGN02`, something outside the new group names it (NEW `epigraph_agent_foreign_references`: 406's
+  rule for papers, plus an edge declared to another group, a live identity link and a child agent),
+  or it is moved from one group to another without `epigraph.author_widening_act` =
+  `<transaction id>:<agent id>`. That setting does not touch AGN01 or a public node's count; making
+  a node public passes. NEW `epigraph_agent_edges_follow()`, trigger `agents_edges_follow_tenancy`,
+  re-meets the node's edges in the same statement, after 470's `agents_declared_edges_follow`, and
+  never makes one public. `epigraph_paper_edges_follow()` (406) and
+  `epigraph_workflow_edges_follow()` (368), md5-guarded, are re-stated to read
+  `epigraph_node_tenancy`, so the group of an author node, an experiment, a result or an analysis
+  stays on the edge when a paper or a workflow moves. No row is changed: `epigraph-operator
+  scope-authors --group <id>` (dry run by default) gives a group the older public author nodes that
+  only its rows name. Pinned by `epigraph-db/tests/author_narrowing_475.rs` and
+  `epigraph-cli/tests/operator_scope_authors.rs`. **Deploy order:** none against the binaries;
+  `scope-authors` needs it. Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
+  368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

@@ -17,10 +17,19 @@
 -- maintenance only) until a re-meet writes it; the NOTICE counts them. 470's
 -- `_sqlx_migrations` row. Re-introducing any of it is a NEW migration, never a
 -- re-run of 470. Run this BEFORE `450-undo.sql`, `426-undo.sql` and
--- `405-undo.sql`. Idempotent.
+-- `405-undo.sql`, and after `475-undo.sql` (it REFUSES while 475 stands). Idempotent.
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.epigraph_agents_narrowing_guard()') IS NOT NULL THEN
+        RAISE EXCEPTION '470-undo: migration 475 is in place. Run 475-undo.sql first; nothing '
+                        'was changed'
+              USING ERRCODE = '55000';
+    END IF;
+END $$;
 
 DO $$
 DECLARE v_src text;

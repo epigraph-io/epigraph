@@ -1,0 +1,1013 @@
+//! Migration 475 (backlog 34864fb5): when an author node may be given to a
+//! group, and what happens to its edges.
+//!
+//! * `AGN01`: a principal is never given to a group, whatever its key kind.
+//! * `AGN02`: nor is a node that something outside the group names; a move
+//!   between groups needs the act that names it.
+//! * An admitted narrowing hides the node and its edges in the same statement.
+//! * A paper or a workflow that moves keeps the author's group on the edge.
+//! * `docs/runbooks/475-undo.sql`.
+//!
+//! The writes run as `epigraph_maintenance` (no superuser, row security on),
+//! the reads as `epigraph_app` with a stamped session.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use epigraph_db::visibility::Viewer;
+use epigraph_db::AgentRepository;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+const WORLD: Uuid = Uuid::nil();
+/// The reserved memberless group (migration 062) a held edge names.
+const NOBODY: Uuid = Uuid::from_u128(0xdead);
+
+type Tuple = (Uuid, String, Option<Uuid>);
+
+fn t(owner: Uuid, co: Option<Uuid>) -> Tuple {
+    (owner, "group".to_string(), co)
+}
+
+fn key(name: &str) -> Vec<u8> {
+    epigraph_crypto::did_key::did_key_for_author(None, name)
+        .1
+        .to_vec()
+}
+
+/// A public author node, made by the call the document ingest makes.
+async fn author(pool: &PgPool, name: &str) -> Uuid {
+    let mut conn = pool.acquire().await.expect("acquire");
+    let agent = epigraph_core::Agent::new(
+        key(name).try_into().expect("32 bytes"),
+        Some(name.to_string()),
+    );
+    AgentRepository::create_seed_derived_conn(&mut conn, &agent)
+        .await
+        .expect("a public author node")
+        .id
+        .into()
+}
+
+async fn paper(pool: &PgPool, vis: &str, owner: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO papers (doi, title, visibility, owner_group_id) \
+         VALUES ($1, 'A Synthetic Preprint', $2, $3) RETURNING id",
+    )
+    .bind(format!("10.5555/{}", Uuid::new_v4()))
+    .bind(vis)
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+    .expect("paper")
+}
+
+async fn workflow(pool: &PgPool, owner: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, goal, generation, metadata, visibility, \
+                                owner_group_id) \
+         VALUES ($1, $2, 'a goal', 0, '{}'::jsonb, 'group', $3)",
+    )
+    .bind(id)
+    .bind(format!("wf-{id}"))
+    .bind(owner)
+    .execute(pool)
+    .await
+    .expect("workflow");
+    id
+}
+
+async fn edge(pool: &PgPool, src: (Uuid, &str), tgt: (Uuid, &str), relationship: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(src.0)
+    .bind(src.1)
+    .bind(tgt.0)
+    .bind(tgt.1)
+    .bind(relationship)
+    .fetch_one(pool)
+    .await
+    .expect("edge")
+}
+
+async fn declared(
+    pool: &PgPool,
+    node: Uuid,
+    target: (Uuid, &str),
+    owner: Uuid,
+    co: Option<Uuid>,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id, co_owner_group_id) \
+         VALUES ($1, 'agent', $2, $3, 'authored', 'group', $4, $5) RETURNING id",
+    )
+    .bind(node)
+    .bind(target.0)
+    .bind(target.1)
+    .bind(owner)
+    .bind(co)
+    .fetch_one(pool)
+    .await
+    .expect("a declared edge")
+}
+
+async fn tuple(pool: &PgPool, edge: Uuid) -> Tuple {
+    sqlx::query_as(
+        "SELECT owner_group_id, visibility::text, co_owner_group_id FROM edges WHERE id = $1",
+    )
+    .bind(edge)
+    .fetch_one(pool)
+    .await
+    .expect("edge tuple")
+}
+
+async fn scope_of(pool: &PgPool, node: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT scope_group_id FROM agents WHERE id = $1")
+        .bind(node)
+        .fetch_one(pool)
+        .await
+        .expect("scope")
+}
+
+/// `epigraph.author_widening_act` names this transaction and `node`.
+async fn declare_act(conn: &mut PgConnection, node: Uuid) {
+    sqlx::query(
+        "SELECT set_config('epigraph.author_widening_act', \
+                           pg_current_xact_id()::text || ':' || $1::text, true)",
+    )
+    .bind(node.to_string())
+    .execute(&mut *conn)
+    .await
+    .expect("declare the act");
+}
+
+async fn set_scope(
+    conn: &mut PgConnection,
+    node: Uuid,
+    group: Option<Uuid>,
+) -> Result<u64, (String, String)> {
+    sqlx::query(
+        "UPDATE agents SET scope_group_id = $2, \
+                scoped_name_key = CASE WHEN $2::uuid IS NULL THEN NULL \
+                                       ELSE sha256(convert_to(id::text, 'UTF8')) END \
+          WHERE id = $1",
+    )
+    .bind(node)
+    .bind(group)
+    .execute(&mut *conn)
+    .await
+    .map(|r| r.rows_affected())
+    .map_err(|e| {
+        let db = e.as_database_error().expect("a database refusal");
+        (
+            db.code().map(|c| c.to_string()).unwrap_or_default(),
+            db.message().to_string(),
+        )
+    })
+}
+
+/// Give `node` to `group` on a maintenance session, in one transaction; `act`
+/// declares the widening act first.
+async fn re_scope(
+    pool: &PgPool,
+    node: Uuid,
+    group: Option<Uuid>,
+    act: bool,
+) -> Result<(), (String, String)> {
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        use sqlx::Connection;
+        let mut tx = conn.begin().await.expect("begin");
+        if act {
+            declare_act(&mut tx, node).await;
+        }
+        let r = set_scope(&mut tx, node, group).await;
+        match &r {
+            Ok(n) => {
+                assert_eq!(*n, 1, "the maintenance role reaches the row");
+                tx.commit().await.expect("commit");
+            }
+            Err(_) => tx.rollback().await.expect("rollback"),
+        }
+        (conn, r.map(|_| ()))
+    })
+    .await
+}
+
+#[track_caller]
+fn assert_refused(r: Result<(), (String, String)>, code: &str) -> String {
+    let (state, message) = r.expect_err("the narrowing must be refused");
+    assert_eq!(state, "42501", "{message}");
+    assert!(message.starts_with(&format!("{code}: ")), "{message}");
+    assert!(message.contains("nothing was changed"), "{message}");
+    message
+}
+
+/// Whether a session of `agent` on the application role reads row `id` of
+/// `table`.
+async fn reads(pool: &PgPool, agent: Uuid, table: &str, id: Uuid) -> bool {
+    let v = Viewer::resolve(pool, agent).await.expect("viewer");
+    let groups = v
+        .group_bind()
+        .expect("scoped viewer")
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("SELECT count(*) FROM {table} WHERE id = $1");
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        sqlx::query(
+            "SELECT set_config('epigraph.group_ids', $1, false), \
+                    set_config('epigraph.writable_group_ids', '', false), \
+                    set_config('epigraph.principal_id', $2, false)",
+        )
+        .bind(&groups)
+        .bind(agent.to_string())
+        .execute(&mut *conn)
+        .await
+        .expect("stamp");
+        let n: i64 = sqlx::query_scalar(&sql)
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("read");
+        (conn, n == 1)
+    })
+    .await
+}
+
+// =====================================================================
+// 1. A paper or a workflow that moves keeps the author's group
+// =====================================================================
+
+/// The node is g's; the paper goes from g to h. Before 475 the re-meet read
+/// the node as public and gave the edge to h alone, so h's members read which
+/// of g's author nodes wrote it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_moved_paper_or_workflow_keeps_the_authors_group_on_the_edge(pool: PgPool) {
+    let (_, g) = fixture::seed_agent_with_group(&pool, "move-g").await;
+    let (hh, h) = fixture::seed_agent_with_group(&pool, "move-h").await;
+    let node: Uuid = {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let k: [u8; 32] = key("Osric Fennimore").try_into().expect("32 bytes");
+        AgentRepository::create_group_author_conn(&mut conn, g, &k, "Osric Fennimore")
+            .await
+            .expect("g's author node")
+    };
+    let doc = paper(&pool, "group", g).await;
+    let plan = workflow(&pool, g).await;
+    let wrote = edge(&pool, (node, "agent"), (doc, "paper"), "authored").await;
+    let planned = edge(&pool, (node, "agent"), (plan, "workflow"), "AUTHORED").await;
+    for e in [wrote, planned] {
+        assert_eq!(tuple(&pool, e).await, t(g, None), "fixture");
+    }
+    fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        use sqlx::Connection;
+        let mut tx = conn.begin().await.expect("begin");
+        sqlx::query(
+            "SELECT set_config('epigraph.paper_widening_act', \
+                               pg_current_xact_id()::text || ':' || $1::text, true)",
+        )
+        .bind(doc.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("406's act");
+        for (table, id) in [("papers", doc), ("workflows", plan)] {
+            let n = sqlx::query(&format!(
+                "UPDATE {table} SET owner_group_id = $2 WHERE id = $1"
+            ))
+            .bind(id)
+            .bind(h)
+            .execute(&mut *tx)
+            .await
+            .expect("move")
+            .rows_affected();
+            assert_eq!(n, 1, "{table}");
+        }
+        tx.commit().await.expect("commit");
+        (conn, ())
+    })
+    .await;
+    assert_eq!(tuple(&pool, wrote).await, t(g, Some(h)), "the paper's edge");
+    assert_eq!(
+        tuple(&pool, planned).await,
+        t(g, Some(h)),
+        "the workflow's edge"
+    );
+    assert!(
+        !reads(&pool, hh, "agents", node).await,
+        "h's member does not read g's node, so the edge must keep g"
+    );
+    for e in [wrote, planned] {
+        assert!(
+            !reads(&pool, hh, "edges", e).await,
+            "nor an edge that names it"
+        );
+    }
+}
+
+// =====================================================================
+// 2. AGN01: a principal
+// =====================================================================
+
+/// Every place a principal shows, as `(table, column)`.
+const PRINCIPAL_ARMS: &[(&str, &str)] = &[
+    ("system_agents", "agent_id"),
+    ("oauth_clients", "agent_id"),
+    ("human_operators", "agent_id"),
+    ("operator_links", "agent_id"),
+    ("operator_links", "operator_id"),
+    ("author_binding_clients", "agent_id"),
+    ("author_binding_clients", "operator_id"),
+    ("group_memberships", "agent_id"),
+    ("platform_roles", "role_node_id"),
+    ("role_assignments", "holder_person_id"),
+    ("role_assignments", "granted_by"),
+    ("role_agents", "agent_id"),
+    ("instance_admins", "agent_id"),
+    ("agent_keys", "agent_id"),
+    ("agent_scopes", "agent_id"),
+    ("agent_prompt_snapshots", "agent_id"),
+    ("agent_succession", "child_agent_id"),
+    ("agent_succession", "parent_agent_id"),
+    ("person_authenticators", "person_agent_id"),
+    ("agent_identity_links", "human_agent_id"),
+    ("claims", "agent_id"),
+    ("claims", "signer_id"),
+    ("evidence", "signer_id"),
+    ("edges", "signer_id"),
+    ("claim_encryption", "pre_seal_signer_id"),
+    ("evidence_encryption", "pre_seal_signer_id"),
+    ("claim_signature_revocations", "previous_signer_id"),
+    ("claim_signature_revocations", "revoked_by"),
+    ("mass_functions", "source_agent_id"),
+    ("challenges", "challenger_id"),
+    ("challenges", "resolved_by"),
+    ("analyses", "agent_id"),
+    ("experiments", "created_by"),
+    ("perspectives", "owner_agent_id"),
+    ("paper_ingest_records", "ingested_by"),
+    ("paper_ingest_records", "human_id"),
+    ("workflow_executions", "created_by"),
+];
+
+/// Write one row of `table` that names `node` in `column` and nothing else:
+/// the table's own constraints are taken off first, in the transaction the
+/// caller rolls back.
+async fn bare_row(tx: &mut PgConnection, table: &str, column: &str, node: Uuid) {
+    let strip: Vec<String> = sqlx::query_scalar(
+        "SELECT format('ALTER TABLE public.%I DROP CONSTRAINT IF EXISTS %I CASCADE', $1::text, conname) \
+           FROM pg_constraint \
+          WHERE conrelid = ('public.' || $1)::regclass AND contype IN ('c', 'p', 'f', 'u') \
+         UNION ALL \
+         SELECT format('ALTER TABLE public.%I ALTER COLUMN %I DROP NOT NULL', $1::text, attname) \
+           FROM pg_attribute \
+          WHERE attrelid = ('public.' || $1)::regclass AND attnum > 0 AND NOT attisdropped \
+            AND attnotnull AND attidentity = ''",
+    )
+    .bind(table)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("constraints");
+    sqlx::query("SET LOCAL session_replication_role = 'replica'")
+        .execute(&mut *tx)
+        .await
+        .expect("no triggers for the fixture row");
+    for s in strip {
+        sqlx::query(&s).execute(&mut *tx).await.expect("strip");
+    }
+    sqlx::query(&format!(
+        "INSERT INTO public.{table} ({column}) VALUES ($1)"
+    ))
+    .bind(node)
+    .execute(&mut *tx)
+    .await
+    .unwrap_or_else(|e| panic!("{table}.{column}: {e}"));
+    sqlx::query("SET LOCAL session_replication_role = 'origin'")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers again");
+}
+
+/// A row in any of [`PRINCIPAL_ARMS`] refuses the narrowing to a maintenance
+/// session, so row security hides none of them from the rule. The same node
+/// with no such row is admitted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seed_derived_principal_is_refused_whatever_shows_it(pool: PgPool) {
+    let (_, g) = fixture::seed_agent_with_group(&pool, "arms-g").await;
+    let node = author(&pool, "Merewen Ashdown").await;
+    for (table, column) in PRINCIPAL_ARMS {
+        let mut tx = pool.begin().await.expect("begin");
+        bare_row(&mut tx, table, column, node).await;
+        sqlx::query("SET LOCAL SESSION AUTHORIZATION epigraph_maintenance")
+            .execute(&mut *tx)
+            .await
+            .expect("maintenance session");
+        let r = set_scope(&mut tx, node, Some(g)).await.map(|_| ());
+        assert!(r.is_err(), "{table}.{column} does not show a principal");
+        assert_refused(r, "AGN01");
+        tx.rollback().await.expect("rollback");
+    }
+    // Every table the rule reads is in the list above, and the reverse.
+    let src: String = sqlx::query_scalar(
+        "SELECT prosrc FROM pg_proc WHERE proname = 'epigraph_agent_principal_reason'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("body");
+    let arms = src.matches(" = p_agent").count();
+    assert_eq!(
+        arms,
+        PRINCIPAL_ARMS.len() + 2,
+        "one row here per column read (and the node's own key kind and type)"
+    );
+    re_scope(&pool, node, Some(g), false)
+        .await
+        .expect("CALIBRATION: with none of those rows the node is an author");
+    assert_eq!(scope_of(&pool, node).await, Some(g));
+}
+
+/// A member of a group and a role node are refused through the ordinary
+/// write paths, under the act setting too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_member_and_a_role_node_are_refused_under_the_act_too(pool: PgPool) {
+    let (member, g) = fixture::seed_agent_with_group(&pool, "agn01-member").await;
+    let role = author(&pool, "Role Holder").await;
+    sqlx::query("UPDATE agents SET agent_type = 'role' WHERE id = $1")
+        .bind(role)
+        .execute(&pool)
+        .await
+        .expect("a role node");
+    let signer: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name) VALUES (sha256('signer'), 'Signer') \
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("an agent with its own key");
+    sqlx::query("UPDATE agents SET key_kind = 'seed-derived' WHERE id = $1")
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("seed-derived");
+    for act in [false, true] {
+        for (who, why) in [
+            (member, "a member of a group"),
+            (role, "a role node"),
+            (signer, "the holder of its own key"),
+        ] {
+            let message = assert_refused(re_scope(&pool, who, Some(g), act).await, "AGN01");
+            assert!(message.contains(why), "{message}");
+        }
+    }
+}
+
+// =====================================================================
+// 3. AGN02: something outside the group names the node
+// =====================================================================
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_node_named_from_outside_the_group_is_refused(pool: PgPool) {
+    let (a, g) = fixture::seed_agent_with_group(&pool, "agn02-g").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "agn02-h").await;
+    let own = paper(&pool, "group", g).await;
+
+    // Another group's paper: its edge is that group's.
+    let n = author(&pool, "Case One").await;
+    edge(&pool, (n, "agent"), (own, "paper"), "authored").await;
+    let theirs = paper(&pool, "group", h).await;
+    let e = edge(&pool, (n, "agent"), (theirs, "paper"), "authored").await;
+    let message = assert_refused(re_scope(&pool, n, Some(g), false).await, "AGN02");
+    assert!(message.contains("named by 1 edge(s)"), "{message}");
+    // Retracted, it still names the node.
+    sqlx::query("UPDATE edges SET valid_to = now() - interval '1 day' WHERE id = $1")
+        .bind(e)
+        .execute(&pool)
+        .await
+        .expect("retract");
+    assert_refused(re_scope(&pool, n, Some(g), false).await, "AGN02");
+
+    // A public paper, a public claim and another public agent.
+    let public = paper(&pool, "public", WORLD).await;
+    let claim = fixture::seed_public_claim(&pool, a, "a public claim").await;
+    for (i, target) in [(public, "paper"), (claim, "claim"), (a, "agent")]
+        .into_iter()
+        .enumerate()
+    {
+        let n = author(&pool, &format!("Public Case {i}")).await;
+        edge(&pool, (n, "agent"), target, "authored").await;
+        assert_refused(re_scope(&pool, n, Some(g), false).await, "AGN02");
+    }
+
+    // An edge declared to g and h: its tuple names both.
+    let n = author(&pool, "Declared Case").await;
+    let e = declared(&pool, n, (own, "paper"), g, Some(h)).await;
+    assert_eq!(tuple(&pool, e).await, t(g, Some(h)), "fixture");
+    assert_refused(re_scope(&pool, n, Some(g), false).await, "AGN02");
+
+    // An agent whose parent the node is.
+    let n = author(&pool, "Parent Case").await;
+    let child = author(&pool, "Child Case").await;
+    sqlx::query("UPDATE agents SET parent_agent_id = $2 WHERE id = $1")
+        .bind(child)
+        .bind(n)
+        .execute(&pool)
+        .await
+        .expect("child");
+    assert_refused(re_scope(&pool, n, Some(g), false).await, "AGN02");
+
+    // A live link from the author record to its person.
+    let n = author(&pool, "Linked Case").await;
+    let (human, _) = fixture::seed_human_operator(&pool, "agn02-human").await;
+    let link: Uuid = sqlx::query_scalar(
+        "INSERT INTO agent_identity_links (ingest_agent_id, human_agent_id, approved_by, reason) \
+         VALUES ($1, $2, $2, 'fixture') RETURNING id",
+    )
+    .bind(n)
+    .bind(human)
+    .fetch_one(&pool)
+    .await
+    .expect("link");
+    assert_refused(re_scope(&pool, n, Some(g), false).await, "AGN02");
+    sqlx::query(
+        "UPDATE agent_identity_links SET revoked_at = now(), revoked_by = $2, \
+                revoke_reason = 'fixture' WHERE id = $1",
+    )
+    .bind(link)
+    .bind(human)
+    .execute(&pool)
+    .await
+    .expect("revoke the link");
+    re_scope(&pool, n, Some(g), false)
+        .await
+        .expect("a revoked link names nobody");
+}
+
+/// A held edge shows its declared owner and the reserved group only; the
+/// declared co-owner still counts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_held_edges_declared_group_counts(pool: PgPool) {
+    let (_, g) = fixture::seed_agent_with_group(&pool, "held-g").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "held-h").await;
+    let (_, k) = fixture::seed_agent_with_group(&pool, "held-k").await;
+    let node = author(&pool, "Held Node").await;
+    let plan = workflow(&pool, g).await;
+    let e = declared(&pool, node, (plan, "workflow"), g, Some(h)).await;
+    // The workflow leaves for k: g, h and k do not fit, so the edge is held.
+    sqlx::query("UPDATE workflows SET owner_group_id = $2 WHERE id = $1")
+        .bind(plan)
+        .bind(k)
+        .execute(&pool)
+        .await
+        .expect("move the workflow");
+    assert_eq!(tuple(&pool, e).await, t(g, Some(NOBODY)), "fixture: held");
+    let n: i64 = sqlx::query_scalar("SELECT public.epigraph_agent_foreign_references($1, $2)")
+        .bind(node)
+        .bind(k)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(n, 1);
+    // Were it counted by its tuple alone, the far end being k's own row would
+    // leave only g to refuse it; for g the declared h must.
+    sqlx::query("UPDATE workflows SET owner_group_id = $2 WHERE id = $1")
+        .bind(plan)
+        .bind(g)
+        .execute(&pool)
+        .await
+        .expect("move it back");
+    sqlx::query("UPDATE edges SET co_owner_group_id = $2 WHERE id = $1")
+        .bind(e)
+        .bind(NOBODY)
+        .execute(&pool)
+        .await
+        .expect("ask for a hold");
+    assert_refused(re_scope(&pool, node, Some(g), false).await, "AGN02");
+}
+
+/// The move between groups: only inside the act that names this transaction
+/// and this node, and never the way to take a public node.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_node_moves_between_groups_only_under_its_act(pool: PgPool) {
+    let (a, g) = fixture::seed_agent_with_group(&pool, "act-g").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "act-h").await;
+    let node = author(&pool, "Moving Node").await;
+    let other = author(&pool, "Other Node").await;
+    re_scope(&pool, node, Some(g), false).await.expect("narrow");
+
+    assert_refused(re_scope(&pool, node, Some(h), false).await, "AGN02");
+    for value in [
+        "on".to_string(),
+        format!("0:{node}"),
+        "xact:other".to_string(),
+    ] {
+        let r = fixture::as_role(&pool, "epigraph_maintenance", |mut conn| {
+            let value = value.clone();
+            async move {
+                use sqlx::Connection;
+                let mut tx = conn.begin().await.expect("begin");
+                if value == "xact:other" {
+                    declare_act(&mut tx, other).await;
+                } else {
+                    sqlx::query("SELECT set_config('epigraph.author_widening_act', $1, true)")
+                        .bind(&value)
+                        .execute(&mut *tx)
+                        .await
+                        .expect("a stale value");
+                }
+                let r = set_scope(&mut tx, node, Some(h)).await.map(|_| ());
+                tx.rollback().await.expect("rollback");
+                (conn, r)
+            }
+        })
+        .await;
+        assert_refused(r, "AGN02");
+    }
+
+    // The act does not take a public node that others name.
+    let claim = fixture::seed_public_claim(&pool, a, "a public claim").await;
+    edge(&pool, (other, "agent"), (claim, "claim"), "authored").await;
+    assert_refused(re_scope(&pool, other, Some(h), true).await, "AGN02");
+
+    re_scope(&pool, node, Some(h), true)
+        .await
+        .expect("under its own act the node moves");
+    assert_eq!(scope_of(&pool, node).await, Some(h));
+
+    // The key alone may change, and the node may be made public again.
+    sqlx::query("UPDATE agents SET scoped_name_key = sha256('retired') WHERE id = $1")
+        .bind(node)
+        .execute(&pool)
+        .await
+        .expect("a key change in place");
+    re_scope(&pool, node, None, false)
+        .await
+        .expect("a widening passes");
+    assert_eq!(scope_of(&pool, node).await, None);
+}
+
+/// The guard holds, and the act passes, inside a maintenance-owned definer an
+/// application session calls (the shape of the widening acts).
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_guard_reads_the_same_inside_a_definer(pool: PgPool) {
+    use sqlx::Executor;
+    let (member, g) = fixture::seed_agent_with_group(&pool, "definer-g").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "definer-h").await;
+    sqlx::query("UPDATE agents SET key_kind = 'seed-derived' WHERE id = $1")
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("seed-derived");
+    let node = author(&pool, "Definer Node").await;
+    re_scope(&pool, node, Some(g), false).await.expect("narrow");
+    pool.execute(
+        "CREATE FUNCTION public.probe_move(p uuid, g uuid) RETURNS void \
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$ \
+         BEGIN \
+           PERFORM set_config('epigraph.author_widening_act', \
+                              pg_current_xact_id()::text || ':' || p::text, true); \
+           UPDATE public.agents SET scope_group_id = g, \
+                  scoped_name_key = sha256(convert_to(p::text, 'UTF8')) WHERE id = p; \
+         END $f$; \
+         ALTER FUNCTION public.probe_move(uuid, uuid) OWNER TO epigraph_maintenance; \
+         GRANT EXECUTE ON FUNCTION public.probe_move(uuid, uuid) TO epigraph_app;",
+    )
+    .await
+    .expect("probe definer");
+    let (moved, refused) = fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        let mut out = Vec::new();
+        for id in [node, member] {
+            out.push(
+                sqlx::query("SELECT public.probe_move($1, $2)")
+                    .bind(id)
+                    .bind(h)
+                    .execute(&mut *conn)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        let refused = out.pop().expect("two");
+        (conn, (out.pop().expect("two"), refused))
+    })
+    .await;
+    moved.expect("the act moves the node");
+    assert!(refused.expect_err("a principal").contains("AGN01"));
+    assert_eq!(scope_of(&pool, node).await, Some(h));
+}
+
+/// The application role sets neither column, on its own row or a node.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_application_role_cannot_set_the_columns(pool: PgPool) {
+    let (a, g) = fixture::seed_agent_with_group(&pool, "app-g").await;
+    let node = author(&pool, "App Node").await;
+    let errors = fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        sqlx::query(
+            "SELECT set_config('epigraph.group_ids', $1, false), \
+                    set_config('epigraph.writable_group_ids', $1, false), \
+                    set_config('epigraph.principal_id', $2, false)",
+        )
+        .bind(g.to_string())
+        .bind(a.to_string())
+        .execute(&mut *conn)
+        .await
+        .expect("stamp");
+        let mut errors = Vec::new();
+        for id in [a, node] {
+            for set in [
+                "scope_group_id = $2::uuid",
+                "scoped_name_key = sha256(convert_to($2::text, 'UTF8'))",
+                "scope_group_id = $2::uuid, \
+                 scoped_name_key = sha256(convert_to('x', 'UTF8'))",
+            ] {
+                let e = sqlx::query(&format!(
+                    "UPDATE agents SET {} WHERE id = $1",
+                    set.replace("$2", &format!("'{g}'"))
+                ))
+                .bind(id)
+                .execute(&mut *conn)
+                .await
+                .expect_err("no UPDATE on the column");
+                errors.push(e.to_string());
+            }
+        }
+        for call in [
+            "SELECT public.epigraph_agent_principal_reason($1)",
+            "SELECT public.epigraph_agent_foreign_references($1, $1)::text",
+        ] {
+            let e = sqlx::query(call)
+                .bind(a)
+                .execute(&mut *conn)
+                .await
+                .expect_err("not the application's to call");
+            errors.push(e.to_string());
+        }
+        (conn, errors)
+    })
+    .await;
+    assert_eq!(errors.len(), 8);
+    for e in errors {
+        assert!(e.contains("permission denied"), "{e}");
+    }
+}
+
+// =====================================================================
+// 4. An admitted narrowing
+// =====================================================================
+
+/// The node and an edge every reader could see are hidden from a stranger by
+/// the one UPDATE; a member and a member by role read both.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_admitted_narrowing_hides_the_node_and_its_edges_at_once(pool: PgPool) {
+    let (admin, _) = fixture::seed_human_operator(&pool, "hide-admin").await;
+    let (by_role, _) = fixture::seed_human_operator(&pool, "hide-by-role").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "hide-stranger").await;
+    let team = fixture::verb_team_group(&pool, "hide team", admin).await;
+    fixture::bind_new_role_to_group(&pool, "role:hide-reader", team, "reader", false).await;
+    fixture::grant_role_now(&pool, "role:hide-reader", by_role).await;
+
+    let node = author(&pool, "Hidden Author").await;
+    let doc = paper(&pool, "group", team).await;
+    let wrote = edge(&pool, (node, "agent"), (doc, "paper"), "authored").await;
+    // As an edge from before the paper had an owner: public.
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = 'replica'")
+        .execute(&mut *tx)
+        .await
+        .expect("no triggers");
+    sqlx::query(
+        "UPDATE edges SET visibility = 'public', owner_group_id = $2, co_owner_group_id = NULL, \
+                declared_owner_group_id = NULL, declared_co_owner_group_id = NULL WHERE id = $1",
+    )
+    .bind(wrote)
+    .bind(WORLD)
+    .execute(&mut *tx)
+    .await
+    .expect("an old public edge");
+    tx.commit().await.expect("commit");
+
+    for who in [admin, by_role, stranger] {
+        assert!(reads(&pool, who, "agents", node).await, "public before");
+        assert!(reads(&pool, who, "edges", wrote).await, "public before");
+    }
+    re_scope(&pool, node, Some(team), false)
+        .await
+        .expect("only the team's paper names it");
+    assert_eq!(tuple(&pool, wrote).await, t(team, None));
+    assert!(!reads(&pool, stranger, "agents", node).await);
+    assert!(!reads(&pool, stranger, "edges", wrote).await);
+    for who in [admin, by_role] {
+        assert!(reads(&pool, who, "agents", node).await, "a member reads it");
+        assert!(reads(&pool, who, "edges", wrote).await, "a member reads it");
+    }
+}
+
+/// A declared edge goes through 470's follower and this one: into a hold when
+/// the node's group leaves its declaration no room, and out of it again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_edge_is_held_and_restored_through_both_followers(pool: PgPool) {
+    let (_, g) = fixture::seed_agent_with_group(&pool, "both-g").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "both-h").await;
+    let (_, k) = fixture::seed_agent_with_group(&pool, "both-k").await;
+    let node = author(&pool, "Declared Node").await;
+    let doc = paper(&pool, "group", g).await;
+    let e = declared(&pool, node, (doc, "paper"), g, None).await;
+    let plain = edge(&pool, (node, "agent"), (doc, "paper"), "authored").await;
+    re_scope(&pool, node, Some(g), false).await.expect("narrow");
+    assert_eq!(tuple(&pool, e).await, t(g, None), "nothing to add");
+    // Declared to g and h by a member of both, then the node moves to k.
+    sqlx::query(
+        "UPDATE edges SET co_owner_group_id = $2, declared_co_owner_group_id = $2 WHERE id = $1",
+    )
+    .bind(e)
+    .bind(h)
+    .execute(&pool)
+    .await
+    .expect("narrow the edge");
+    re_scope(&pool, node, Some(k), true).await.expect("move");
+    assert_eq!(tuple(&pool, e).await, t(g, Some(NOBODY)), "held");
+    assert_eq!(
+        tuple(&pool, plain).await,
+        t(k, Some(g)),
+        "derived: the meet"
+    );
+    re_scope(&pool, node, Some(g), true)
+        .await
+        .expect("move back");
+    assert_eq!(tuple(&pool, e).await, t(g, Some(h)), "restored");
+    assert_eq!(tuple(&pool, plain).await, t(g, None));
+    // Made public, the node takes nothing off the paper's side.
+    re_scope(&pool, node, None, false).await.expect("widen");
+    assert_eq!(tuple(&pool, e).await, t(g, Some(h)));
+    assert_eq!(tuple(&pool, plain).await, t(g, None));
+}
+
+/// The three followers are one statement over one oracle: they differ in the
+/// endpoint type, the words of the refusal and 368's opt-out only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_followers_read_the_oracle_and_differ_in_the_type_only(pool: PgPool) {
+    let statement = |src: String, ty: &str| {
+        let from = src.find("UPDATE public.edges e").expect("the re-meet");
+        src[from..].replace(&format!("'{ty}'"), "'<type>'")
+    };
+    let mut bodies = Vec::new();
+    for (name, ty) in [
+        ("epigraph_agent_edges_follow", "agent"),
+        ("epigraph_paper_edges_follow", "paper"),
+        ("epigraph_workflow_edges_follow", "workflow"),
+    ] {
+        let (src, owner, config): (String, String, Vec<String>) = sqlx::query_as(
+            "SELECT prosrc, pg_get_userbyid(proowner)::text, proconfig FROM pg_proc \
+              WHERE oid = ('public.' || $1 || '()')::regprocedure AND prosecdef",
+        )
+        .bind(name)
+        .fetch_one(&pool)
+        .await
+        .expect(name);
+        assert_eq!(owner, "epigraph_maintenance", "{name}");
+        assert_eq!(config, ["search_path=pg_catalog, pg_temp"], "{name}");
+        assert_eq!(src.matches("public.epigraph_node_tenancy(").count(), 2);
+        assert!(!src.contains("LEFT JOIN"), "{name} reads no table itself");
+        bodies.push(statement(src, ty));
+    }
+    assert_eq!(bodies[0], bodies[1]);
+    assert_eq!(bodies[0], bodies[2]);
+}
+
+// =====================================================================
+// 5. docs/runbooks/475-undo.sql
+// =====================================================================
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+async fn migrate_to(pool: &PgPool, max: i64) {
+    let migrator = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .migrations
+                .iter()
+                .filter(|m| m.version <= max)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    };
+    let mut conn = pool.acquire().await.expect("acquire");
+    migrator.run(&mut *conn).await.expect("migrate");
+    // 001's pg_dump header leaves session-level SETs behind.
+    sqlx::query("RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("RESET ALL");
+}
+
+fn repo_file(rel: &str) -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel),
+    )
+    .unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+/// Every function (definition, owner, ACL) and trigger of the schema.
+async fn catalog(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT 'f ' || p.oid::regprocedure::text || ' ' || md5(pg_get_functiondef(p.oid)) || ' ' \
+                || p.proowner::regrole::text || ' ' || coalesce(p.proacl::text, '-') \
+           FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.prokind = 'f' \
+         UNION ALL SELECT 't ' || pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("catalog")
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_475_undo_returns_the_catalog_and_475_re_applies(pool: PgPool) {
+    migrate_to(&pool, 474).await;
+    let before = catalog(&pool).await;
+    migrate_to(&pool, 475).await;
+    let at_475 = catalog(&pool).await;
+    assert_eq!(
+        at_475.len(),
+        before.len() + 6,
+        "four functions, two triggers"
+    );
+    let undo = repo_file("docs/runbooks/475-undo.sql");
+    for run in ["first", "second"] {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} run: {e}"));
+        assert_eq!(catalog(&pool).await, before, "after the {run} run");
+    }
+    for _ in 0..2 {
+        sqlx::raw_sql(&repo_file("migrations/475_author_node_narrowing.sql"))
+            .execute(&pool)
+            .await
+            .expect("475 applies again");
+        assert_eq!(catalog(&pool).await, at_475);
+    }
+}
+
+/// The undos 475's must run before refuse while it stands, and change nothing;
+/// so does 475's own over a body it does not know.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_older_undos_run_only_after_475s(pool: PgPool) {
+    let before = catalog(&pool).await;
+    let refused = |sql: String, words: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.expect("acquire").detach();
+            let e = sqlx::raw_sql(&sql)
+                .execute(&mut conn)
+                .await
+                .expect_err("475 still stands");
+            let db = e.as_database_error().expect("a database refusal");
+            assert_eq!(db.code().as_deref(), Some("55000"), "{db}");
+            assert!(db.message().contains(words), "{db}");
+        }
+    };
+    for undo in ["470", "406", "368"] {
+        refused(
+            repo_file(&format!("docs/runbooks/{undo}-undo.sql")),
+            "Run 475-undo.sql first; nothing was changed",
+        )
+        .await;
+        assert_eq!(catalog(&pool).await, before, "{undo}");
+    }
+    // 405's asks for 470's first, then for 475's.
+    let undo_405 = repo_file("docs/runbooks/405-undo.sql");
+    refused(undo_405.clone(), "Run 470-undo.sql first").await;
+    sqlx::query("ALTER FUNCTION public.epigraph_declared_edges_follow() RENAME TO away")
+        .execute(&pool)
+        .await
+        .expect("as if 470 were undone");
+    refused(undo_405, "Run 475-undo.sql first; nothing was changed").await;
+    sqlx::query("ALTER FUNCTION public.away() RENAME TO epigraph_declared_edges_follow")
+        .execute(&pool)
+        .await
+        .expect("back");
+    assert_eq!(catalog(&pool).await, before);
+
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION public.epigraph_paper_edges_follow() RETURNS trigger \
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
+         AS $$ BEGIN RETURN NULL; END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("a later body");
+    refused(
+        repo_file("docs/runbooks/475-undo.sql"),
+        "undo the later migration first",
+    )
+    .await;
+}

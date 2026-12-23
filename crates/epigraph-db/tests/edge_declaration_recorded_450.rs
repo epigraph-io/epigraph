@@ -817,6 +817,10 @@ async fn the_450_undo_restores_260s_record_and_450_re_applies(pool: PgPool) {
         .await
         .expect("rollback");
     drop(conn);
+    sqlx::raw_sql(&repo_file("docs/runbooks/475-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("475's undo, which 470's asks for");
     sqlx::raw_sql(&repo_file("docs/runbooks/470-undo.sql"))
         .execute(&pool)
         .await

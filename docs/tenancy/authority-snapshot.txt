@@ -22,6 +22,8 @@ function | epigraph_admin_scopes_armed() | owner=epigraph_maintenance | security
 function | epigraph_admit_pending_passkey_enrollment(p_enrollment uuid, p_anchor_counter bigint, p_evidence jsonb, p_anchor_state jsonb) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=3d720171a17db4b11fa12e87f2e0e242 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_disclosure(p_target uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=d8653a5f4a5b18c1cb7edd8cb20cd6a6 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_disclosure_for(p_target uuid, p_principal uuid, p_groups uuid[], p_privileged boolean) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=66b2b2935c386653bfdf92abe769f650 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_agent_edges_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=b168e17575218b99e9f3965f49b7b409 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_agent_foreign_references(p_agent uuid, p_owner uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=ddbff2121ccaf548699719781f398f00 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_identity_link_admin() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=7aec9b74b0c5ccccf8d3b836f6842e7f | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_identity_links_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=c59766dc2a92a5766565ce1b45da7878 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_identity_links_of(p_agents uuid[]) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=ae14e43db71f086f1fc7a8f2db5229dd | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -30,6 +32,7 @@ function | epigraph_agent_key_rotate(p_old_key uuid, p_new_public_key bytea) | o
 function | epigraph_agent_key_set_status(p_key_id uuid, p_status text, p_revocation_reason text, p_revoked_by uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=91c8dbb0687f731e9818e23cb7d66de6 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_keys_attested_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=865574a43103a4a38a60db8a13cb3434 | config=search_path=pg_catalog, public, pg_temp | public_execute=false
 function | epigraph_agent_lineage_append_only() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=09cf44f0e377ba9fed2a536583f5ef97 | config=search_path=public, pg_temp | public_execute=false
+function | epigraph_agent_principal_reason(p_agent uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=9aa67a2816afeaf6915c7f04c90ac30a | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_prompt_history(p_agent uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=a1206ba3f0f994b4631da8ffef326513 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_agent_prompt_history_blob(p_agent uuid, p_blob_hash bytea) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=0b94710cd054c5877e8eb63903f440f4 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_prompt_history_meta(p_agent uuid, p_after_depth integer, p_after_agent uuid, p_after_first_seen timestamp with time zone, p_after_snapshot uuid, p_limit integer) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=5bcad80866d1ec50ea4d2b0133525dd0 | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -45,6 +48,7 @@ function | epigraph_agent_scopes_audit() | owner=epigraph_maintenance | security
 function | epigraph_agent_scopes_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=c626215a939cfcaba652f6093d041687 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agents_competence_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=b4248f39a2df4bc005ed046e5240bd6f | config=search_path=pg_catalog, public, pg_temp | public_execute=false
 function | epigraph_agents_linked_to_operator(p_operator uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=52a0c269965901a1a0b70efac1c002bc | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_agents_narrowing_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=29d0b2277804681782a391701f3e3976 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agents_refuse_registered_system_key() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=798011d474dfc186b067443a9ede33e7 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agents_reserve_unauthenticated_reader_key() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=932eaf48fe0b1a6bd21dcddb0b4487fc | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_allow_author_binding_client(p_client uuid, p_operator uuid, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=ac95b8dafe1f876fb1e342838039316f | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -290,7 +294,7 @@ function | epigraph_operator_team_bba_guard() | owner=epigraph_maintenance | sec
 function | epigraph_operator_team_claim_guard() | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=7fae09498b915b480d936fec784b7594 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_operator_writes_group(p_operator uuid, p_group uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=5ed9bc0ec585738da04be339bfee3a29 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_owner_immutable_guard() | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=f5a0b54542c72d06baac9eab9dc92d26 | config=search_path=public, pg_temp | public_execute=false
-function | epigraph_paper_edges_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=6f2f9aa5b0997857eeeb1c38f9c357df | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_paper_edges_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=7d9f1f46d9c1fb11ab25d11624d349ea | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_paper_foreign_references(p_paper uuid, p_owner uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=53bef4e40c434dea4888ad550541e932 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_paper_ingest_records(p_paper uuid, p_agents uuid[], p_open boolean) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=aa6c12ca5f462e72c67d9f6c9b31f203 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_paper_merged_into(p_paper uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=57160ca6dabc4bca50d8eb0caa8b80e4 | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -474,7 +478,7 @@ function | epigraph_unretract_mass_function(p_id uuid, p_reason text, p_admin_cl
 function | epigraph_visibility_act_block(p_claim uuid, p_to_public boolean) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=54efe90d8015d4f2e07d30eee586a259 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_widen_act_papers(p_claims uuid[], p_from uuid[], p_to_group uuid, p_act text, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=b3d09bdaa2877f37bcd445eb1f7eb615 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_workflow_behavioral_executions_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=5c2f696abc48bc7450336f968b5082ed | config=search_path=pg_catalog, pg_temp | public_execute=false
-function | epigraph_workflow_edges_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=464606f1a5c70c667be59d108f0d5182 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_workflow_edges_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=f10e201ffbc66c8196a7b1383d26c701 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_workflow_lock_readable(p_workflow uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=415e6b8e6452faa072144f2f7cba64fb | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_workflow_name_has_hidden_rows(p_canonical_name text) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=6cf5fa0229a3d36ffdb06926c94ba59b | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_workflow_outcome_report_inherit_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=1c584fdb11401561c010e47afb4d95ad | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -1130,6 +1134,8 @@ grant | function | epigraph_admit_pending_passkey_enrollment(p_enrollment uuid, 
 grant | function | epigraph_agent_disclosure(p_target uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_agent_disclosure(p_target uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agent_disclosure_for(p_target uuid, p_principal uuid, p_groups uuid[], p_privileged boolean) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_agent_edges_follow() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_agent_foreign_references(p_agent uuid, p_owner uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agent_identity_link_admin() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agent_identity_links_of(p_agents uuid[]) | epigraph_app | EXECUTE
 grant | function | epigraph_agent_identity_links_of(p_agents uuid[]) | epigraph_maintenance | EXECUTE
@@ -1137,6 +1143,7 @@ grant | function | epigraph_agent_is_retired(p_agent uuid) | epigraph_maintenanc
 grant | function | epigraph_agent_key_rotate(p_old_key uuid, p_new_public_key bytea) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agent_key_set_status(p_key_id uuid, p_status text, p_revocation_reason text, p_revoked_by uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_agent_key_set_status(p_key_id uuid, p_status text, p_revocation_reason text, p_revoked_by uuid) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_agent_principal_reason(p_agent uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agent_prompt_history(p_agent uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_agent_prompt_history(p_agent uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agent_prompt_history_blob(p_agent uuid, p_blob_hash bytea) | epigraph_app | EXECUTE
