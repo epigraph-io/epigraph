@@ -466,6 +466,35 @@ async fn a_revert_leaves_a_claim_a_later_plan_covers(pool: PgPool) {
     assert_eq!(fx::tenancy(&pool, shared).await.0, "public");
 }
 
+/// A covering plan counts until it is `reverted`, not only while it is
+/// `applied`: a run that failed after it reached the claim, or one that ended
+/// with drift, still covers it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_covering_plan_counts_until_it_is_reverted(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+
+    for state in ["failed", "applied_with_drift"] {
+        let claim = viewer_fixture::seed_public_claim(&pool, world.actor, state).await;
+        let (first, _) = fx::create_plan(&pool, &world, &[claim]).await;
+        fx::run_plan(&pool, &world, &scoped, first, "applying").await;
+        let (second, _) = fx::create_plan(&pool, &world, &[claim]).await;
+        let output = fx::run_plan(&pool, &world, &scoped, second, "applying").await;
+        assert_eq!(output["skipped"]["already_in_target"], 1, "CALIBRATION");
+        sqlx::query("UPDATE privatization_plans SET state = $2 WHERE id = $1")
+            .bind(second)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .expect("end the covering plan in the other state");
+
+        let output = fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+        assert_eq!(output["skipped"]["decided_later"], 1, "{state}: {output}");
+        assert_eq!(fx::tenancy(&pool, claim).await, here, "{state}");
+    }
+}
+
 /// A share is a decision of its own. The claim is moved into a team by a plan,
 /// set back into its author's own group with no record, as an operator's bulk
 /// tool does, and shared with the team by its author through the shipped act.
