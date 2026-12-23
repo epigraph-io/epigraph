@@ -13,6 +13,7 @@
 //!   left behind;
 //! * a successor committed while the act waits for its predecessor's row is
 //!   taken along;
+//! * two shares that start from the two ends of one chain take turns;
 //! * the audit row names every moved id, so the caller's undo finds them;
 //! * 500 rows in all is the limit; the precondition and the undo.
 
@@ -502,6 +503,46 @@ async fn a_successor_committed_while_the_share_waits_is_taken_along(pool: PgPool
         sorted(out),
         sorted(vec![row(v1, "shared", None), row(v2, "shared", Some(v1))])
     );
+}
+
+/// Two shares of one long chain, one from each end, at the same moment: one
+/// takes it all, and the other, which waited, finds the claim it named no
+/// longer private. Neither is broken off as a deadlock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_shares_from_the_ends_of_one_chain_take_turns(pool: PgPool) {
+    let p = person(&pool, "both-ends").await;
+    for round in 0..5 {
+        let mut chain = Vec::new();
+        for i in 0..40 {
+            chain.push(
+                p.draft(&pool, &format!("chain {round}, revision {i}"))
+                    .await,
+            );
+        }
+        for pair in chain.windows(2) {
+            supersedes(&pool, pair[1], pair[0]).await;
+        }
+        let (first, last) = ([chain[0]], [chain[39]]);
+        let (a, b) = tokio::join!(
+            share(&pool, &p, &first, true),
+            share(&pool, &p, &last, true)
+        );
+        let (won, waited, named) = if a.len() == 40 {
+            (a, b, last[0])
+        } else {
+            (b, a, first[0])
+        };
+        assert_eq!(won.len(), 40, "round {round}: {won:?}");
+        assert!(
+            won.iter().all(|(_, outcome, _)| outcome == "shared"),
+            "round {round}: {won:?}"
+        );
+        assert_eq!(
+            waited,
+            vec![row(named, "refused_not_private", None)],
+            "round {round}"
+        );
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]

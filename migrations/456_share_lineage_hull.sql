@@ -25,7 +25,9 @@
 --      080's `epigraph_content_lineage_hull`: that reads every group's rows,
 --      so its answer and its size would tell the caller about revisions they
 --      may not read, and it takes no lock. This walk reads home rows only,
---      and locks each round before reading the next. A rejected proposal
+--      and locks each round before reading the next; the rounds are not in id
+--      order, so one such share runs at a time per home group (an advisory
+--      lock held to the end of the transaction). A rejected proposal
 --      (417) is left behind; a revision that may not move (sealed) refuses
 --      the call under its own id.
 --   2. `refused_lineage_elsewhere`: with `p_hull`, a claim is refused while
@@ -164,6 +166,10 @@ BEGIN
     v_named := v_ids;
     IF p_hull AND v_person AND v_home_writer AND v_team_ok
        AND v_home = ANY(COALESCE(v_readable, ARRAY[]::uuid[])) THEN
+        -- One walk at a time per home group: two that start from different
+        -- revisions of one chain would each hold what the other locks next.
+        PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+            'epigraph.share_hull:' || v_home::text, 0));
         PERFORM 1 FROM public.claims c
           WHERE c.id = ANY(v_named) AND c.visibility::text = 'group' AND c.owner_group_id = v_home
           ORDER BY c.id FOR NO KEY UPDATE;

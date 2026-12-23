@@ -7428,7 +7428,8 @@ the commit that closes it. No block is open.
   Adds `epigraph_share_claims_with_team(uuid[], uuid, text, boolean)`: 455's act, which with
   `p_hull` also moves the claims' saved revisions (the `supersedes` chain both ways and the
   step-lineage siblings, to a fixed point) that are private to the same home group, all or nothing,
-  500 rows in all, each round locked before the next is read. It answers
+  500 rows in all, each round locked before the next is read; such shares take turns per home group
+  (an advisory lock, held to the end of the transaction). It answers
   `(claim_id, outcome, reached_from)`. New refusal `refused_lineage_elsewhere`: the caller reads a
   revision next to the claim in a third group. The audit row's `claim_ids` names every moved id and
   gains `named_claim_ids` and `hull`. The three-argument form becomes a wrapper with `p_hull`

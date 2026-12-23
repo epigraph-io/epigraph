@@ -33,7 +33,7 @@ BEGIN
      WHERE p.oid = to_regprocedure(
            'public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)');
     IF NOT COALESCE((v_three = '53473ec59fbd9da6a78907b9012490ce'
-                     AND v_four = '4b10a845638d68b9b86b461b9ae5d11f')
+                     AND v_four = '70eca50dbb3eea0accd0fc683c73fef7')
                     OR (v_three = '74d6a15866322bb3ff1a5c3fbacdfba5' AND v_four IS NULL), false) THEN
         RAISE EXCEPTION '456-undo: epigraph_share_claims_with_team (prosrc md5 %, with revisions '
                         '%) is neither 456''s nor 455''s; a later migration re-stated it, undo '
