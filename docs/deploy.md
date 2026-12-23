@@ -3891,6 +3891,12 @@ eligible one unmoved (a `--max-batches` stop included). What they moved is
 committed and in the manifest; read the held lines, then run again for the
 rest. A script that runs them under `set -e` must expect it.
 
+`reverse-ingest-markers`, `reverse-retirement-types`,
+`reverse-evidence-edges`, `reverse-reciprocal-edges` and
+`reverse-merge-papers` exit 3, dry run or not, when they left a recorded row
+as it is (it changed since the run, or is in use). A repeated reversal exits 3
+too: the rows the first one put back no longer match the manifest.
+
 | Area | Verbs |
 |---|---|
 | Humans and links | `register-human-operator`, `revoke-human-operator`, `link`, `retire-link`, `link-retired`, `link-legacy-authors`, `arm-operator-binding`, `register-system-agent`, `allow-author-binding-client`, `revoke-author-binding-client` |

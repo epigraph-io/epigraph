@@ -1890,6 +1890,19 @@ pub struct ReverseReport {
     pub uncommitted: Vec<(i64, usize, usize)>,
 }
 
+impl ReverseReport {
+    /// 3 when a recorded edge or audit row was held, else 0. A batch with no
+    /// commit line is reported but does not count: most were rolled back.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        if self.held > 0 || self.records_held > 0 {
+            3
+        } else {
+            0
+        }
+    }
+}
+
 /// Reverse a backfill run from its manifest (dry run: rolled back).
 ///
 /// # Errors

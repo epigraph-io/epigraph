@@ -888,6 +888,18 @@ pub struct ReverseReport {
     pub kept_in_use: u64,
 }
 
+impl ReverseReport {
+    /// 3 when a recorded edge was left alone, else 0.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        if self.not_matched > 0 || self.kept_in_use > 0 {
+            3
+        } else {
+            0
+        }
+    }
+}
+
 /// The reversal's identity match: the recorded edge, still between the
 /// recorded endpoints with the recorded relationship.
 const REVERSE_MATCH: &str = "\

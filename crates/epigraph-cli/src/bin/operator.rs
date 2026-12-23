@@ -70,6 +70,11 @@
 //! when they held a claim or left an eligible one unmoved (a `--max-batches`
 //! stop included): the list is not fully done, though the claims moved are
 //! committed and recorded. Their dry run exits 0 and prints what it holds.
+//! `reverse-ingest-markers`, `reverse-retirement-types`,
+//! `reverse-evidence-edges`, `reverse-reciprocal-edges` and
+//! `reverse-merge-papers` exit 3, dry run or not, when a recorded row was held,
+//! kept or no longer matched. A row an earlier reversal of the same manifest
+//! put back no longer matches either, so a repeated reversal exits 3.
 //! `arm-operator-binding --apply` exits 1 when the census of unbound
 //! recent writers refused it. `verify-confirmations` exits 2 when at least one
 //! stored confirmation does not verify (each is recorded).
@@ -5097,9 +5102,10 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply,
             lock_timeout,
         } => {
-            backfill_markers::reverse(&mut conn, &manifest, apply, &lock_timeout, &mut stdout)
-                .await?;
-            Ok(0)
+            let r =
+                backfill_markers::reverse(&mut conn, &manifest, apply, &lock_timeout, &mut stdout)
+                    .await?;
+            Ok(r.exit_code())
         }
         Command::TypeRetirements { .. } => {
             let opts = type_retirements_opts.expect("built above");
@@ -5112,9 +5118,10 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply,
             lock_timeout,
         } => {
-            type_retirements::reverse(&mut conn, &manifest, apply, &lock_timeout, &mut stdout)
-                .await?;
-            Ok(0)
+            let r =
+                type_retirements::reverse(&mut conn, &manifest, apply, &lock_timeout, &mut stdout)
+                    .await?;
+            Ok(r.exit_code())
         }
         Command::BackfillEvidenceEdges { .. } => {
             let opts = evidence_edges_opts.expect("built above");
@@ -5155,7 +5162,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply,
             lock_timeout,
         } => {
-            evidence_edges::reverse(
+            let r = evidence_edges::reverse(
                 &mut conn,
                 &manifest,
                 apply,
@@ -5164,7 +5171,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 &mut stdout,
             )
             .await?;
-            Ok(0)
+            Ok(r.exit_code())
         }
         Command::ReownWorkflowEdges {
             operator: op,
@@ -5517,7 +5524,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply,
             lock_timeout,
         } => {
-            reciprocal_edges::reverse(
+            let r = reciprocal_edges::reverse(
                 &mut conn,
                 &manifest,
                 apply,
@@ -5526,7 +5533,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 &mut stdout,
             )
             .await?;
-            Ok(0)
+            Ok(r.exit_code())
         }
         Command::SplitPaper { .. } => {
             let opts = split_opts.expect("built above");
@@ -5575,7 +5582,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply,
             lock_timeout,
         } => {
-            merge_papers::reverse(
+            let r = merge_papers::reverse(
                 &mut conn,
                 &manifest,
                 apply,
@@ -5584,7 +5591,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 &mut stdout,
             )
             .await?;
-            Ok(0)
+            Ok(r.exit_code())
         }
         Command::PaperCorrect { .. } => {
             let opts = paper_correct_opts.expect("built above");

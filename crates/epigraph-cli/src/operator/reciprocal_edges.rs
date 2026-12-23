@@ -1350,6 +1350,25 @@ pub struct ReverseReport {
     pub touched_claims: BTreeSet<Uuid>,
 }
 
+impl ReverseReport {
+    /// 3 when a recorded edge, or a factor of a restored one, was not put back,
+    /// else 0.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        if self.not_matched
+            + self.changed_since
+            + self.held_duplicate
+            + self.factors_gone
+            + self.factors_changed
+            > 0
+        {
+            3
+        } else {
+            0
+        }
+    }
+}
+
 /// Put back exactly the edges a run's manifest names (see the module doc).
 ///
 /// # Errors
