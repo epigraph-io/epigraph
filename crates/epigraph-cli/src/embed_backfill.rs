@@ -18,11 +18,65 @@ use uuid::Uuid;
 use anyhow::{bail, Context};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    ClaimVectorRepository, EmbeddingSpaceRepository, RegisteredSpace, WorkflowRepository,
+    ClaimRepository, ClaimVectorRepository, EmbeddingSpaceRepository, RegisteredSpace,
+    WorkflowRepository,
 };
 use epigraph_embeddings::{
     EmbeddingError, EmbeddingService, LocalSpace, LoopbackProvider, LoopbackSettings,
 };
+
+/// The claims leg: embed and store each claim of `rows`, as selected by
+/// [`ClaimRepository::find_claims_needing_embeddings`]. Returns
+/// `(written, failed)`.
+///
+/// Each text is read again just before it is sent, not taken from `rows`, which
+/// can be hours old by then. A claim no longer owed a vector is not sent, and
+/// counts as neither: another writer may have embedded it.
+pub async fn backfill_claims(
+    pool: &PgPool,
+    viewer: &Viewer,
+    provider: &dyn EmbeddingService,
+    rows: Vec<(Uuid, String)>,
+) -> (usize, usize) {
+    let mut written = 0usize;
+    let mut failed = 0usize;
+
+    for (claim_id, _) in rows {
+        let content = match ClaimRepository::claim_text_to_backfill(pool, viewer, claim_id).await {
+            Ok(Some(content)) => content,
+            Ok(None) => {
+                eprintln!("{claim_id}: not sent: no longer owed an embedding");
+                continue;
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("{claim_id}: read failed: {e}");
+                continue;
+            }
+        };
+        match provider.generate(&content).await {
+            Ok(embedding) => {
+                let pgvec = epigraph_db::pgvector_literal(&embedding);
+                match ClaimRepository::store_embedding(pool, claim_id, &pgvec).await {
+                    Ok(true) => written += 1,
+                    Ok(false) => {
+                        failed += 1;
+                        eprintln!("{claim_id}: store affected 0 rows");
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("{claim_id}: store failed: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("{claim_id}: embedding failed: {e}");
+            }
+        }
+    }
+    (written, failed)
+}
 
 /// Outcome of one run of the workflows leg.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -40,9 +94,10 @@ pub struct WorkflowBackfillSummary {
 ///
 /// The caller selects first so that it can report a dry run, or skip building
 /// a provider when there is nothing to do, without this function. Per-row
-/// failures (embedding error, write error, or a row deleted between the select
-/// and the update) are counted in `failed` and logged to stderr; they never
-/// abort the run, and the row stays NULL for the next one.
+/// failures (embedding error, write error, or a row deleted, opted out or
+/// filled since the select) are counted in `failed` and logged to stderr; they never
+/// abort the run, and the row stays NULL for the next one. Each goal is read
+/// again just before it is sent, so an opt-out made meanwhile is honoured.
 pub async fn backfill_workflow_goal_embeddings(
     pool: &PgPool,
     provider: &dyn EmbeddingService,
@@ -52,7 +107,20 @@ pub async fn backfill_workflow_goal_embeddings(
         candidates: rows.len(),
         ..WorkflowBackfillSummary::default()
     };
-    for (workflow_id, goal) in rows {
+    for (workflow_id, _) in rows {
+        let goal = match WorkflowRepository::goal_to_backfill(pool, workflow_id).await {
+            Ok(Some(goal)) => goal,
+            Ok(None) => {
+                summary.failed += 1;
+                eprintln!("workflow {workflow_id}: not sent: no longer owed an embedding");
+                continue;
+            }
+            Err(e) => {
+                summary.failed += 1;
+                eprintln!("workflow {workflow_id}: read failed: {e}");
+                continue;
+            }
+        };
         match provider.generate(&goal).await {
             Ok(embedding) => {
                 match WorkflowRepository::set_goal_embedding(pool, workflow_id, &embedding).await {

@@ -4111,6 +4111,13 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          is the database's: 420's row guard refuses (42501) a session that neither writes the \
          claim's owning group nor is a maintenance session.",
     ),
+    (
+        "workflow.rs",
+        "goal_to_backfill",
+        "READ of one workflow's goal by id, for the `embed_backfill` CLI on its maintenance \
+         connection, as `find_needing_goal_embedding` lists them. `workflows` has row security \
+         (migration 183), so an application-role session would read public rows only.",
+    ),
     // Backlog 57943a39: a verifier holding key BYTES asks whether they are a
     // signature verifier.
     (

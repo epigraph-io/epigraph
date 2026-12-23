@@ -22,9 +22,13 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 async fn build_server(pool: PgPool, read_only: bool) -> EpiGraphMcpFull {
-    let signer = AgentSigner::from_bytes(&[0x2au8; 32]).expect("signer");
     // None => mock embedder: `generate` errors, exercising the fail-loud guard.
     let embedder = McpEmbedder::new(pool.clone(), None);
+    build_server_with(pool, read_only, embedder)
+}
+
+fn build_server_with(pool: PgPool, read_only: bool, embedder: McpEmbedder) -> EpiGraphMcpFull {
+    let signer = AgentSigner::from_bytes(&[0x2au8; 32]).expect("signer");
     {
         // Every deployed server carries a ScopedPool; content reads refuse
         // without one (`EpiGraphMcpFull::read_as`). Lazy, on this fixture's
@@ -244,4 +248,70 @@ async fn zero_candidates_succeeds_even_without_a_key(pool: PgPool) {
     assert_eq!(body["candidates"], 0);
     assert_eq!(body["embedded"], 0);
     assert_eq!(body["failed"], 0);
+}
+
+/// Each text is read just before it is sent: a claim retired while an earlier
+/// one is at the provider is not sent. The generator is a plain function, so it
+/// makes the change on a thread with a connection of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_changes_after_the_selection_is_not_sent(pool: PgPool) {
+    use std::sync::{Arc, Mutex};
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let options = (*pool.connect_options()).clone();
+    let seen = sent.clone();
+    let generator = move |text: &str| {
+        seen.lock().expect("sent").push(text.to_string());
+        let (options, text) = (options.clone(), text.to_string());
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async {
+                    let mut conn = sqlx::ConnectOptions::connect(&options)
+                        .await
+                        .expect("connect");
+                    sqlx::query(
+                        "UPDATE claims SET is_current = false \
+                          WHERE content <> $1 AND embedding IS NULL",
+                    )
+                    .bind(text)
+                    .execute(&mut conn)
+                    .await
+                    .expect("retire the others");
+                });
+        })
+        .join()
+        .expect("join");
+        Ok(vec![0.01_f32; 1536])
+    };
+    let embedder = McpEmbedder::new(pool.clone(), None).with_generator(Arc::new(generator));
+    let server = build_server_with(pool.clone(), false, embedder);
+    let agent = insert_agent(&pool).await;
+    for _ in 0..3 {
+        insert_unembedded_claim(&pool, agent).await;
+    }
+
+    let out = tools::embeddings::backfill_embeddings(
+        &server,
+        &mut fixture::scoped_pool(&pool)
+            .await
+            .maintenance_session(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+            .await
+            .expect("a maintenance session over the test database"),
+        BackfillEmbeddingsParams {
+            limit: Some(100),
+            dry_run: Some(false),
+        },
+    )
+    .await
+    .expect("run");
+    let body = parse(out);
+    assert_eq!(
+        body["candidates"], 3,
+        "CALIBRATION: all three were selected"
+    );
+    assert_eq!(sent.lock().expect("sent").len(), 1);
+    assert_eq!((&body["embedded"], &body["failed"]), (&1.into(), &2.into()));
 }

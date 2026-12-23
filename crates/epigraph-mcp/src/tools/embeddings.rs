@@ -148,6 +148,14 @@ pub struct BackfillEmbeddingsParams {
 /// receiving a vector CLAUDE.md says it must not carry. The bypass viewer
 /// renders its `{WRITABLE:c}` marker as nothing and binds nothing.
 ///
+/// # Each text is read just before it is sent
+///
+/// The selection's own text is not used: by a claim's turn it is up to
+/// `limit` provider calls old. `ClaimRepository::claim_text_to_backfill` applies
+/// the selection's conditions again, and a claim that left the population
+/// meanwhile, or that another writer embedded, is not sent and counts in
+/// `failed`, as one whose store matches no row does.
+///
 /// # One connection, held across the provider calls; no transaction held
 ///
 /// The session's connection is held for the whole call (up to `limit` = 2000
@@ -196,7 +204,27 @@ pub async fn backfill_embeddings(
     let mut embedded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
-    for (claim_id, content) in rows {
+    for (claim_id, _) in rows {
+        let content = match epigraph_db::ClaimRepository::claim_text_to_backfill(
+            &mut *conn, viewer, claim_id,
+        )
+        .await
+        {
+            Ok(Some(content)) => content,
+            Ok(None) => {
+                failed += 1;
+                push_capped(
+                    &mut errors,
+                    format!("{claim_id}: not sent: no longer owed an embedding"),
+                );
+                continue;
+            }
+            Err(e) => {
+                failed += 1;
+                push_capped(&mut errors, format!("{claim_id}: read failed: {e}"));
+                continue;
+            }
+        };
         match server.embedder.generate(&content).await {
             Ok(vec) => {
                 let pgvec = epigraph_db::pgvector_literal(&vec);

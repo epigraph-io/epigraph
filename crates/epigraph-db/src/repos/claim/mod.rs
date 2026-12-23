@@ -8012,6 +8012,44 @@ impl ClaimRepository {
         Ok(row.map(|(content,)| content))
     }
 
+    /// [`claim_text_if_embedding_missing`](Self::claim_text_if_embedding_missing)
+    /// for a bulk backfill, which also leaves out the plan of a workflow that
+    /// opted out of embedding: the condition of
+    /// [`find_claims_needing_embeddings`](Self::find_claims_needing_embeddings)
+    /// for one claim, as of now. A backfill reads each text here just before it
+    /// sends it, because its selection can be hours old by then.
+    ///
+    /// Maintenance only: under row security a hidden opted-out workflow would
+    /// not exclude its plan.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn claim_text_to_backfill<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<String>, DbError> {
+        debug_assert!(
+            viewer.is_bypass(),
+            "claim_text_to_backfill reads every workflow's opt-out; a Scoped viewer's row \
+             security would hide an opted-out plan from it"
+        );
+        let sql = viewer.splice(
+            &format!(
+                "SELECT content FROM claims WHERE id = $1 AND embedding IS NULL \
+                 AND {EMBEDDABLE_POPULATION} AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
+                 /* {{VISIBILITY:claims}} */"
+            ),
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, String>(&sql).bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?)
+    }
+
     /// Read a claim's cached CDST classification label (`supported` |
     /// `contradicted` | `not_enough_info`), or `None` if unclassified or the
     /// claim does not exist. Written by `recompute_combined_belief` via

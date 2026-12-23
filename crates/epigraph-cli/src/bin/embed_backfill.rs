@@ -20,7 +20,8 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context};
 use clap::Parser;
 use epigraph_cli::embed_backfill::{
-    backfill_space, backfill_workflow_goal_embeddings, connect_local_space, WorkflowBackfillSummary,
+    backfill_claims, backfill_space, backfill_workflow_goal_embeddings, connect_local_space,
+    WorkflowBackfillSummary,
 };
 use epigraph_db::{
     ClaimRepository, ClaimVectorRepository, EmbeddingSpaceRepository, WorkflowRepository,
@@ -163,7 +164,7 @@ async fn run(
             0
         }
         (Some(provider), false) => {
-            let (written, failed) = backfill_claims(pool, provider.as_ref(), claims).await;
+            let (written, failed) = backfill_claims(pool, viewer, provider.as_ref(), claims).await;
             println!("embed_backfill: {written} claims embedded, {failed} failed");
             failed
         }
@@ -264,40 +265,6 @@ async fn refuse_mock_outside_tests(pool: &sqlx::PgPool) -> anyhow::Result<()> {
          would be served by recall as real embeddings and never refilled; set \
          OPENAI_API_KEY instead. Nothing was read or written."
     )
-}
-
-/// The claims leg: embed and store each row. Returns `(written, failed)`.
-async fn backfill_claims(
-    pool: &sqlx::PgPool,
-    provider: &dyn EmbeddingService,
-    rows: Vec<(uuid::Uuid, String)>,
-) -> (usize, usize) {
-    let mut written = 0usize;
-    let mut failed = 0usize;
-
-    for (claim_id, content) in rows {
-        match provider.generate(&content).await {
-            Ok(embedding) => {
-                let pgvec = epigraph_db::pgvector_literal(&embedding);
-                match ClaimRepository::store_embedding(pool, claim_id, &pgvec).await {
-                    Ok(true) => written += 1,
-                    Ok(false) => {
-                        failed += 1;
-                        eprintln!("{claim_id}: store affected 0 rows");
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        eprintln!("{claim_id}: store failed: {e}");
-                    }
-                }
-            }
-            Err(e) => {
-                failed += 1;
-                eprintln!("{claim_id}: embedding failed: {e}");
-            }
-        }
-    }
-    (written, failed)
 }
 
 fn build_1536d_provider(
