@@ -968,6 +968,15 @@ pub async fn create_analysis(
     )
     .await
     .map_err(failed)?;
+    // Private claims of several groups put the row in the agent's own group,
+    // which the policy admits whoever writes theirs. Asked after the INSERT,
+    // whose stamp has locked the claims, so the answer is the one the row got.
+    if !epigraph_db::ClaimRepository::private_claims_not_writable_on_session(&mut tx, &claim_ids)
+        .await?
+        .is_empty()
+    {
+        return Err(crate::errors::write_refused("analysis"));
+    }
     tx.commit().await.map_err(failed)?;
 
     // Record provenance

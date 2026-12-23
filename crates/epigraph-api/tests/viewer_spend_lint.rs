@@ -740,10 +740,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // viewer first (`require_readable_claim`, 404); the analysis and its edges
     // are written on one `AppState::write_as` transaction, where the row
     // policies admit them only into a group the caller writes (migration 472).
+    // An analysis of several groups' private claims is the agent's own group's,
+    // so the same transaction then asks which of those claims the session does
+    // not write, and any one is a 403 with nothing written.
     (
         "crud.rs",
         "create_analysis",
-        &["AnalysisRepository::persist_bundle"],
+        &[
+            "AnalysisRepository::persist_bundle",
+            "ClaimRepository::private_claims_not_writable_on_session",
+        ],
     ),
     // stamped / write (backlog 73d4f7ff): the claim's viewer-spliced
     // pre-read, the author-key read (agents are untenanted), the evidence with

@@ -2515,6 +2515,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          one caller (`epigraph_engine::visibility_act`) refuses the act on any id it returns.",
     ),
     (
+        "claim_visibility.rs",
+        "private_claims_not_writable_on_session",
+        "READ, on the caller-STAMPED transaction that files an analysis, of which of the claims \
+         it concludes on are private to a group the SESSION does not write: row security on the \
+         stamped connection is the read filter and `epigraph_writable_groups()` the write test. \
+         Returns only ids the caller passed, each already read through its viewer; its one caller \
+         (`routes/crud.rs::create_analysis`) refuses on any id it returns.",
+    ),
+    (
         "security_event.rs",
         "workflow_caller_write",
         "WRITE of one `security_events` row: the provenance of a non-admin hierarchical-workflow \
