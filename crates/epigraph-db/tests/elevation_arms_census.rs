@@ -804,6 +804,16 @@ async fn restore_126_tables(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("the 430 undo applies next");
+    // 470's follow triggers name columns that 426's and 405's undos drop, so
+    // 470's undo runs before theirs.
+    let undo_470 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/470-undo.sql"),
+    )
+    .expect("470-undo.sql");
+    sqlx::raw_sql(&undo_470)
+        .execute(pool)
+        .await
+        .expect("the 470 undo applies at head");
     // 426 re-states 405's `epigraph_node_tenancy` (the experiment arms),
     // whose body 405's undo checks, so its undo runs before 405's.
     let undo_426 = std::fs::read_to_string(

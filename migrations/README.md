@@ -7172,7 +7172,8 @@ the commit that closes it. No block is open.
   definer registers, and the operator CLI's `tables::RunsFollow` census (without it every
   restrict, reown, regroup, hide or reverse batch over a hypothesis with an experiment rolls
   back). Pinned by `epigraph-db/tests/experiments_tenancy.rs`. Undo: `docs/runbooks/426-undo.sql`
-  (roll the binary back FIRST; run it before 405's undo, since it restores 405's oracle body).
+  (roll the binary back FIRST; run it after 470's undo, whose triggers name its columns, and
+  before 405's undo, since it restores 405's oracle body).
   Before deploying, measure the live schema of both tables (023 was applied out of band) and
   the count of rows whose parent is missing. **Deploy order:** migrate, then the binary (an
   older operator binary refuses batches over hypotheses with experiments). **Validated
@@ -7795,7 +7796,8 @@ the commit that closes it. No block is open.
   and a role projection edge behave as under 450. **No backfill** (the header has the measuring
   queries, one of them for rows narrowed before 470 without a declaration).
   Pinned by `epigraph-db/tests/declared_edge_hold_470.rs`. **Deploy order:** none against the
-  binaries; after 450. Undo: `docs/runbooks/470-undo.sql`, before 450's; an edge held then stays
+  binaries; after 450. Undo: `docs/runbooks/470-undo.sql`, before 450's, 426's and 405's (the last
+  two refuse, 55000, while 470 stands); an edge held then stays
   held. **Applied to throwaway databases only, NOT to any deployed database.**
 
 - **471**: `resolutions_are_claims` (backlog 915dc064; design

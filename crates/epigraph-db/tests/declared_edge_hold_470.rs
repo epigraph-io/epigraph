@@ -1607,3 +1607,80 @@ async fn the_470_undo_restores_450_and_470_re_applies(pool: PgPool) {
     widen(&pool, "claims", w.a).await;
     assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.k)));
 }
+
+/// Every function body, trigger, policy, constraint and column of the schema.
+async fn whole_schema(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT 'f ' || p.oid::regprocedure::text || ' ' || md5(p.prosrc) FROM pg_proc p \
+          WHERE p.pronamespace = 'public'::regnamespace \
+         UNION ALL SELECT 't ' || pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal \
+         UNION ALL SELECT 'p ' || tablename || ' ' || policyname || coalesce(qual, '') \
+                          || coalesce(with_check, '') FROM pg_policies \
+         UNION ALL SELECT 'c ' || conrelid::regclass::text || ' ' || conname || ' ' \
+                          || pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid <> 0 \
+         UNION ALL SELECT 'a ' || attrelid::regclass::text || ' ' || attname FROM pg_attribute \
+                    WHERE attnum > 0 AND NOT attisdropped \
+                      AND attrelid IN (SELECT oid FROM pg_class \
+                                        WHERE relnamespace = 'public'::regnamespace) \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("schema")
+}
+
+/// 470's triggers name columns that 426's and 405's undos drop. Each of the
+/// two refuses while 470 stands, says to run its undo first and changes
+/// nothing; after it, both run in their place in the order of undos.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
+    let undo_426 = repo_file("docs/runbooks/426-undo.sql");
+    let undo_405 = repo_file("docs/runbooks/405-undo.sql");
+    let before = whole_schema(&pool).await;
+    for undo in [&undo_426, &undo_405] {
+        let mut conn = pool.acquire().await.expect("acquire").detach();
+        let e = sqlx::raw_sql(undo)
+            .execute(&mut conn)
+            .await
+            .expect_err("470 still stands");
+        let db = e.as_database_error().expect("a database refusal");
+        assert_eq!(db.code().as_deref(), Some("55000"), "{db}");
+        assert!(
+            db.message()
+                .contains("Run 470-undo.sql first; nothing was changed"),
+            "{db}"
+        );
+        drop(conn);
+        assert_eq!(whole_schema(&pool).await, before);
+    }
+    for (name, undo) in [
+        ("456", repo_file("docs/runbooks/456-undo.sql")),
+        ("455", repo_file("docs/runbooks/455-undo.sql")),
+        ("430", repo_file("docs/runbooks/430-undo.sql")),
+        ("470", repo_file("docs/runbooks/470-undo.sql")),
+        ("426", undo_426),
+        ("457", repo_file("docs/runbooks/457-undo.sql")),
+        ("421", repo_file("docs/runbooks/421-undo.sql")),
+        ("449", repo_file("docs/runbooks/449-undo.sql")),
+        ("420", repo_file("docs/runbooks/420-undo.sql")),
+        ("413", repo_file("docs/runbooks/413-undo.sql")),
+        ("406", repo_file("docs/runbooks/406-undo.sql")),
+        ("405", undo_405),
+    ] {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {name} undo: {e}"));
+    }
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns \
+          WHERE table_schema = 'public' \
+            AND ((table_name = 'agents' AND column_name = 'scope_group_id') \
+                 OR (table_name IN ('experiments', 'experiment_results') \
+                     AND column_name = 'owner_group_id'))",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("columns");
+    assert_eq!(left, 0, "both undos dropped their columns");
+}

@@ -16,7 +16,8 @@
 -- WHAT IT LEAVES: every `edges` row. An edge held now STAYS held (readable by
 -- maintenance only) until a re-meet writes it; the NOTICE counts them. 470's
 -- `_sqlx_migrations` row. Re-introducing any of it is a NEW migration, never a
--- re-run of 470. Run this BEFORE `450-undo.sql`. Idempotent.
+-- re-run of 470. Run this BEFORE `450-undo.sql`, `426-undo.sql` and
+-- `405-undo.sql`. Idempotent.
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
