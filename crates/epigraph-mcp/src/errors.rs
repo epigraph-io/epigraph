@@ -505,6 +505,10 @@ pub fn federated_call_error(
 ///   the redacted fault (backlog 9122935f); OPL02 is the fixed text, so the
 ///   human operator's id stays in the log.
 ///
+/// * `DbError::CheckViolation` (a 23514) whose message opens with a reviewed
+///   caller code (`epigraph_db::caller_refusal_code`: TEN07, TEN09). Any other
+///   CHECK failure is redacted.
+///
 /// A designed refusal without a code (a `RAISE` that names no code) is
 /// redacted like any other error: that fails closed.
 fn designed_refusal(e: &dyn std::any::Any) -> Option<String> {
@@ -516,6 +520,9 @@ fn designed_refusal(e: &dyn std::any::Any) -> Option<String> {
         return match db {
             epigraph_db::DbError::Refused { message, .. } => Some(message.clone()),
             epigraph_db::DbError::QueryFailed { source } => database(source),
+            epigraph_db::DbError::CheckViolation { message, .. } => {
+                epigraph_db::caller_refusal_code(message).map(|_| message.clone())
+            }
             other => write_authority_refusal_text(other),
         };
     }
@@ -544,6 +551,10 @@ fn designed_refusal_kind(e: &dyn std::any::Any) -> McpErrorKind {
     let kind = match e.downcast_ref::<D>() {
         Some(D::Refused { kind, .. }) => Some(*kind),
         Some(D::QueryFailed { source }) => database(source),
+        // 23514 is the caller's input: HTTP's 400.
+        Some(D::CheckViolation { message, .. }) => {
+            epigraph_db::caller_refusal_code(message).map(|_| epigraph_db::RefusalKind::Input)
+        }
         Some(db) if write_authority_refusal_text(db).is_some() => {
             Some(epigraph_db::RefusalKind::Authority)
         }
@@ -1431,6 +1442,30 @@ mod tests {
             message: "violated".to_string(),
         });
         assert_eq!(other.message, INTERNAL_ERROR_MESSAGE, "{}", other.message);
+    }
+
+    /// A 23514 that opens with a reviewed caller code keeps its message and is
+    /// the caller's input, through either mapper.
+    #[test]
+    fn a_check_violation_with_a_listed_code_reaches_the_caller() {
+        for code in ["TEN07", "TEN09"] {
+            let text = format!("{code}: epigraph tenancy: the edge names a third group");
+            for map in [
+                db_caller_error as fn(epigraph_db::DbError) -> McpError,
+                internal_error,
+            ] {
+                let answer = map(epigraph_db::DbError::CheckViolation {
+                    constraint: "<unnamed>".to_string(),
+                    message: text.clone(),
+                });
+                assert_eq!(answer.message, text);
+                assert!(
+                    format!("{:?}", answer.data).contains("\"invalid\""),
+                    "{:?}",
+                    answer.data
+                );
+            }
+        }
     }
 
     /// A designed refusal is sent as written AND logged (backlog 365e0749):

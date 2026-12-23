@@ -1009,6 +1009,17 @@ impl From<DbError> for ApiError {
             // `RAISE ... USING ERRCODE = '23514'` reports no constraint name,
             // so for migration 071's memberless-group refusal the name alone is
             // `<unnamed>` and the log line is the entire diagnostic.
+            //
+            // Except a message that opens with a reviewed code
+            // (`epigraph_db::CALLER_REFUSAL_CODES`: the edges triggers' TEN07
+            // and TEN09), which is the caller's to read, as in the
+            // `QueryFailed` arm below: these are 23514 too and reach here.
+            DbError::CheckViolation { message, .. }
+                if epigraph_db::caller_refusal_code(&message).is_some() =>
+            {
+                tracing::warn!(detail = %message, "the database refused the request");
+                ApiError::BadRequest { message }
+            }
             DbError::CheckViolation {
                 constraint,
                 message,
@@ -1190,6 +1201,23 @@ mod tests {
             other => panic!("23514 must not be a DatabaseError: {other:?}"),
         }
         assert_eq!(api.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A 23514 that opens with a reviewed caller code answers its own message.
+    #[cfg(feature = "db")]
+    #[test]
+    fn a_check_violation_with_a_listed_code_answers_its_message() {
+        for code in ["TEN07", "TEN09"] {
+            let text = format!("{code}: epigraph tenancy: the edge names a third group");
+            let api = ApiError::from(DbError::CheckViolation {
+                constraint: "<unnamed>".to_string(),
+                message: text.clone(),
+            });
+            assert!(
+                matches!(&api, ApiError::BadRequest { message } if *message == text),
+                "{api:?}"
+            );
+        }
     }
 
     /// A duplicate key (backlog 9122935f) is the 400 it always was, with the

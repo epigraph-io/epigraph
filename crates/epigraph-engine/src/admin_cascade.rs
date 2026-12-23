@@ -659,6 +659,16 @@ pub async fn retirement_for_caller(
 /// The `details.reason_code` of every [`EVENT_FAILED`] row.
 pub const FAILED_REASON_CODE: &str = "repair_failed";
 
+/// The `epigraph_db::CALLER_REFUSAL_CODES` entry the database's message in
+/// `error` opens with, never any of its text.
+fn refusal_code(error: &str) -> Option<&'static str> {
+    // `sqlx::Error`'s rendering, and `DbError::CheckViolation`'s (a 23514).
+    ["error returned from database: ", " violated: "]
+        .iter()
+        .filter_map(|before| error.split_once(before))
+        .find_map(|(_, message)| epigraph_db::caller_refusal_code(message))
+}
+
 /// Record a repair that failed (and rolled back), on the maintenance
 /// connection, and build the caller's status: the reason it gets is generic.
 ///
@@ -666,14 +676,21 @@ pub const FAILED_REASON_CODE: &str = "repair_failed";
 /// that failed), never the error: the row names the triggering agent, who can
 /// read it, and the error is a driver error that can spell SQL, a constraint
 /// or another writer's row (backlog 9d6f21c5). The error goes to the server
-/// log. `step` is `&'static str` so only a literal can reach the row.
+/// log. `step` is `&'static str` so only a literal can reach the row. The one
+/// thing taken from the error is a reviewed refusal CODE it opens with
+/// ([`refusal_code`]), itself a literal of `epigraph_db`'s list: it tells the
+/// caller that a rule refused the repair (`TEN09`: an edge it would move is
+/// declared private to a group the new endpoint leaves no room for), so a
+/// replay fails the same way until that is settled.
 async fn failed(
     admin: &mut sqlx::PgConnection,
     trigger: &CascadeTrigger,
     step: &'static str,
     e: impl std::fmt::Display,
 ) -> CascadeStatus {
-    let reason = format!("{step} failed on the maintenance connection");
+    let e = e.to_string();
+    let code = refusal_code(&e).map_or(String::new(), |c| format!(" ({c})"));
+    let reason = format!("{step} failed on the maintenance connection{code}");
     tracing::warn!(
         target: "tenancy.admin_cascade",
         cause = trigger.cause.as_str(),
@@ -705,10 +722,7 @@ async fn failed(
         };
     CascadeStatus {
         status: CascadeState::Failed,
-        reason: Some(format!(
-            "{step} failed on the maintenance connection; {}",
-            failed_consequence(trigger.cause)
-        )),
+        reason: Some(format!("{reason}; {}", failed_consequence(trigger.cause))),
         audit_event_id,
         audit_error,
         ..CascadeStatus::default()
