@@ -1580,7 +1580,9 @@ enum Command {
     /// `Page <n>` body only from a --bare-signer.
     /// Pause ingest and licence work first: a batch stops the run (exit 2)
     /// while another session has an open write on papers or edges, or when
-    /// what its rows rest on changed before its commit.
+    /// what its rows rest on changed before it read them again. A change from
+    /// that reading to the end of the commit is not seen: only the pause
+    /// covers it.
     /// NOT REVERSIBLE: ingesting the source again does not restore a stripped
     /// passage on a claim that already exists, only on claims it creates.
     /// Claims and figure rows are never touched.

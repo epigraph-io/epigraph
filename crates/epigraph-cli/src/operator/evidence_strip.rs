@@ -132,9 +132,13 @@
 //! papers, edges and keys and judges its rows a second time: a paper or an
 //! edge committed since stops the run the same way (`recheck`).
 //!
-//! What stays open is the time between that reading and the end of the COMMIT:
-//! one manifest `fsync` and the commit itself. A licensed paper or `asserts`
-//! edge committed in it does not save the passage. Only the pause closes that.
+//! What stays open is the time from the start of that second reading of the
+//! papers to the end of the COMMIT: the reading itself, the edges and keys
+//! read after it, the judging of every row of the batch (each signature
+//! verified), the manifest's `fsync` and the commit. It grows with the batch
+//! and with the number of papers. A licensed paper committed in it does not
+//! save the passage, nor does an `asserts` edge committed after the edges were
+//! read. Only pausing ingest and licence work covers that time.
 //!
 //! The manifest holds ids, hashes and signatures only, never a title or a
 //! passage.
@@ -1892,7 +1896,9 @@ async fn batch_from(
 /// Judge the rows a batch has written again, as it read them, against what is
 /// committed now, and refuse unless every verdict still rests on the same. The
 /// evidence rows and the paper rows read for them are locked; a paper row or an
-/// `asserts` edge that did not exist then is what this looks for.
+/// `asserts` edge that did not exist then is what this looks for. One committed
+/// after its own reading, up to the end of the COMMIT, it does not see: only a
+/// paused ingest covers that.
 async fn recheck(
     conn: &mut PgConnection,
     o: &Options,
