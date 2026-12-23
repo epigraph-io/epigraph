@@ -438,7 +438,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "retraction_cascade.rs",
         "invalidate_and_rewire",
-        &["MassFunctionRepository::delete_for_edge"],
+        &[
+            "EdgeRepository::lock_in_force",
+            "MassFunctionRepository::delete_for_edge",
+        ],
     ),
     (
         "retraction_cascade.rs",

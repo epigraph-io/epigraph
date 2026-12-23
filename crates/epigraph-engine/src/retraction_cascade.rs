@@ -747,7 +747,13 @@ async fn invalidate_and_rewire(
                 return queued;
             }
         };
-        if let Err(e) = lock_holders(&mut sp, viewer, &[*target_id]).await {
+        // The edge's row, then its target's: the re-wire below takes both, and
+        // a plain edge wire takes them in this order.
+        let locked = match EdgeRepository::lock_in_force(&mut sp, *edge_id).await {
+            Ok(_) => lock_holders(&mut sp, viewer, &[*target_id]).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = locked {
             report.note_error(&format!("lock claim {target_id} for edge {edge_id}"), e);
             let _ = sp.rollback().await;
             continue;
