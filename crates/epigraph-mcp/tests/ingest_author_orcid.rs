@@ -742,6 +742,42 @@ async fn another_ingesters_name_only_entry_does_not_change_a_re_run(pool: PgPool
     }
 }
 
+/// A listed author whose row does not say who ingested it may be this
+/// ingester's own, so it counts: beside it a name-only entry is not taken for
+/// the ORCID author, who is credited again once the ORCID is given.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_of_an_unrecorded_ingester_counts_for_the_name(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-unrecorded-a").await;
+    let other = agent(&pool, "orcid-unrecorded-b").await;
+    let doi = "10.9999/orcid-unrecorded";
+    let given = json!([{"name": "Ines Hoff", "orcid": ORCID_A}]);
+    let by_name = json!([{"name": "Ines Hoff"}]);
+    let theirs = node(&ingest(&pool, &server, other, doi, by_name.clone()).await[0]);
+    let mine = node(&ingest(&pool, &server, who, doi, given.clone()).await[0]);
+    assert_ne!(mine, theirs);
+    as_history(
+        &pool,
+        "UPDATE edges SET properties = properties - 'ingest_written' \
+          WHERE source_id = $1 AND relationship = 'authored'",
+        theirs,
+    )
+    .await;
+    let had = credit(&pool, mine, doi).await;
+    for run in 0..2 {
+        let now = ingest_more(&pool, &server, who, doi, by_name.clone(), "New atom").await;
+        assert_eq!(now[0]["action"], "kept_unverified", "run {run}: {now:?}");
+        assert_eq!(node(&now[0]), theirs, "run {run}: {now:?}");
+        assert_eq!(credit(&pool, mine, doi).await, had, "run {run}");
+        let listed = authors_of(&pool, doi).await;
+        assert_eq!(listed, sorted(vec![mine, theirs]), "run {run}");
+    }
+    let again = ingest_more(&pool, &server, who, doi, given, "New atom").await;
+    assert_eq!(node(&again[0]), mine, "{again:?}");
+    let has = credit(&pool, mine, doi).await;
+    assert_eq!((has.0, has.1), (1, had.1 + 1), "the ORCID credits the rest");
+}
+
 /// The ORCID alone decides who the author is. A node that carries another
 /// name keeps it, the ingest says so, and each paper lists its own spelling.
 #[sqlx::test(migrations = "../../migrations")]
