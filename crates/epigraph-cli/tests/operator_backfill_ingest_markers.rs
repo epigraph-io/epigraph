@@ -1890,7 +1890,9 @@ async fn the_legacy_principal_is_registered_once(pool: PgPool) {
 ///
 /// The admin-borrow migration is left out with them: it extends the role CHECK
 /// 208 states and refuses to apply where 208 has not, so no database holds it
-/// without 208. It is matched by name because its number is not final.
+/// without 208. It is matched by name because its number is not final. So is
+/// the search-path sweep left out: it pins the body of every function it moves
+/// to `pg_catalog`, 208's countersign verb among them.
 #[sqlx::test(migrations = false)]
 async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool) {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
@@ -1903,9 +1905,11 @@ async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool
         if !n.ends_with(".sql") || ["198_", "199_", "208_"].iter().any(|v| n.starts_with(v)) {
             continue;
         }
-        // 439 extends 208's role CHECK; 440 re-states 439's trigger body.
+        // 439 extends 208's role CHECK; 440 re-states 439's trigger body; 447
+        // pins 208's `epigraph_countersign_authorship`.
         if n.ends_with("_admin_borrow_recorded_arm.sql")
             || n.ends_with("_borrow_caller_is_only_the_record.sql")
+            || n.ends_with("_definers_pg_catalog_path_sweep.sql")
         {
             needs_208 += 1;
             continue;
@@ -1913,8 +1917,8 @@ async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool
         std::fs::copy(&p, dir.join(&n)).expect("copy");
     }
     assert_eq!(
-        needs_208, 2,
-        "the migration that extends 208's role CHECK, and the one built on it"
+        needs_208, 3,
+        "the migration that extends 208's role CHECK, the one built on it, and the path sweep"
     );
     let mut m = sqlx::migrate::Migrator::new(dir.as_path())
         .await
@@ -1928,7 +1932,7 @@ async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool
             .expect("migration connection");
     m.run(&mut conn)
         .await
-        .expect("every migration but 198, 199, 208 and the two that need 208");
+        .expect("every migration but 198, 199, 208 and the three that need 208");
     sqlx::Connection::close(conn).await.expect("close");
     let present: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version IN (198, 199, 208)")
