@@ -1106,6 +1106,45 @@ pub struct EdgeTenancy {
     pub visibility: String,
     /// Its `co_owner_group_id` before the re-point.
     pub co_owner_group_id: Option<Uuid>,
+    /// Its declaration then: the owner. `None` when nobody declared it.
+    #[serde(default)]
+    pub declared_owner_group_id: Option<Uuid>,
+    /// Its declaration then: the co-owner.
+    #[serde(default)]
+    pub declared_co_owner_group_id: Option<Uuid>,
+    /// The groups of its private endpoints then: why the tuple named a group
+    /// the declaration does not. `None` for an edge nobody declared, and in a
+    /// record written before it was kept.
+    #[serde(default)]
+    pub endpoint_group_ids: Option<Vec<Uuid>>,
+}
+
+impl EdgeTenancy {
+    /// The groups the recorded tuple was private to; none when it was public.
+    fn groups(&self) -> Vec<Uuid> {
+        if self.visibility == "group" {
+            self.owner_group_id
+                .into_iter()
+                .chain(self.co_owner_group_id)
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Where those groups came from, when the record says.
+    fn origin(&self) -> Option<crate::EdgeOrigin> {
+        self.endpoint_group_ids
+            .as_ref()
+            .map(|endpoints| crate::EdgeOrigin {
+                declared: self
+                    .declared_owner_group_id
+                    .into_iter()
+                    .chain(self.declared_co_owner_group_id)
+                    .collect(),
+                endpoints: endpoints.clone(),
+            })
+    }
 }
 
 /// The revert record of one dedup repair: every row it changed, and enough of

@@ -1251,6 +1251,28 @@ fn act_refusal(e: epigraph_db::DbError) -> UnmarkRefusal {
     }
 }
 
+/// A refusal of the reversal's own (a declared edge its record cannot account
+/// for) is a state refusal. Its text names the edge, which may be another
+/// writer's private row: the server log keeps it, and the caller is told what
+/// happened without the id.
+fn reversal_refusal(e: epigraph_db::DbError) -> UnmarkRefusal {
+    match e {
+        epigraph_db::DbError::Refused { kind, message }
+            if message.starts_with(epigraph_db::UNSETTLED_EDGE_REFUSAL) =>
+        {
+            tracing::warn!(detail = %message, "un-mark refused by its reversal");
+            UnmarkRefusal::Act {
+                kind,
+                message: "a private edge the dedup moved cannot be put back as recorded: a group \
+                          it was private to is not in its declaration; an operator must settle \
+                          that edge first (the server log names it); nothing was changed"
+                    .to_string(),
+            }
+        }
+        other => UnmarkRefusal::Failed(other.to_string()),
+    }
+}
+
 /// Un-mark a duplicate, administratively and atomically: in ONE transaction
 /// on the maintenance connection, the un-mark's act
 /// ([`ClaimRepository::unmark_duplicate_act_conn`]), the reversal of the
@@ -1430,7 +1452,7 @@ pub async fn apply_unmark_checked(
                 &rec,
             )
             .await
-            .map_err(|e| failed(e.to_string()))?;
+            .map_err(reversal_refusal)?;
             (Some(event_id), reversal)
         }
         // A legacy `fuzzy_dedup_claims` mark whose identity edge the operator

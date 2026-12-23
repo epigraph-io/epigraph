@@ -1628,3 +1628,74 @@ async fn an_unmark_of_a_claim_that_is_no_duplicate_is_a_state_refusal(pool: PgPo
     assert_eq!(err.to_string(), *message, "Display is the message");
     assert_eq!(current(&pool, claim).await, (None, true), "nothing changed");
 }
+
+/// A declared edge the reversal cannot settle is a STATE refusal: nothing is
+/// changed, and the caller is not given the id of the edge, which may be
+/// another writer's private row (the server log has it).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unsettled_declared_edge_refuses_the_unmark_without_naming_it(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let author = new_agent(&pool).await;
+    let canonical = new_claim(&pool, author, "canonical").await;
+    let dup = new_claim(&pool, author, "duplicate").await;
+    let supporter = new_claim(&pool, author, "supporter").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "group-h").await;
+    let (_, k) = fixture::seed_agent_with_group(&pool, "group-k").await;
+    let (_, j) = fixture::seed_agent_with_group(&pool, "group-j").await;
+    let e: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id, co_owner_group_id) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports', 'group', $3, $4) RETURNING id",
+    )
+    .bind(supporter)
+    .bind(dup)
+    .bind(h)
+    .bind(k)
+    .fetch_one(&pool)
+    .await
+    .expect("declare an edge");
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    ClaimRepository::mark_duplicate_act_conn(
+        &mut conn,
+        ClaimId::from_uuid(dup),
+        ClaimId::from_uuid(canonical),
+    )
+    .await
+    .expect("act");
+    let t = trigger(CascadeCause::Dedup, author, dup, Some(canonical));
+    let (status, _) = apply_after_dedup(&mut conn, &viewer, &viewer, &t, dup, canonical).await;
+    assert!(status.audit_event_id.is_some(), "calibration: applied");
+    // Declared to a third group since: the two declarations name three.
+    sqlx::query(
+        "UPDATE edges SET owner_group_id = $2, co_owner_group_id = NULL, \
+                declared_owner_group_id = $2, declared_co_owner_group_id = NULL WHERE id = $1",
+    )
+    .bind(e)
+    .bind(j)
+    .execute(&pool)
+    .await
+    .expect("declare the edge anew");
+
+    let t = trigger(CascadeCause::Undedup, author, dup, None);
+    let refused = apply_unmark(&mut conn, &viewer, &viewer, &t, dup, canonical)
+        .await
+        .expect_err("the un-mark must be refused");
+    let UnmarkRefusal::Act { kind, message } = refused else {
+        panic!("not a refusal: {refused:?}");
+    };
+    assert_eq!(kind, epigraph_db::RefusalKind::State);
+    assert!(message.contains("nothing was changed"), "{message}");
+    for id in [e, h, k, j] {
+        assert!(!message.contains(&id.to_string()), "{message}");
+    }
+    assert!(!current(&pool, dup).await.1, "still marked");
+    let row: (Uuid, Uuid, Option<Uuid>) = sqlx::query_as(
+        "SELECT target_id, owner_group_id, co_owner_group_id FROM edges WHERE id = $1",
+    )
+    .bind(e)
+    .fetch_one(&pool)
+    .await
+    .expect("edge");
+    assert_eq!(row, (canonical, j, None));
+}
