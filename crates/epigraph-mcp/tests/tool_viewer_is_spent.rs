@@ -1392,13 +1392,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `AgentLookupRepository::author_nodes`,
     // `AgentLookupRepository::exact_name_candidates` (`agents` under 405's
     // `agents_identity` on the walk's stamped transaction),
-    // `AgentDisclosureRepository::disclosure` (migration 309's rule on the walk's
-    // stamped transaction, a definer that applies its own audience).
+    // `AgentDisclosureRepository::disclosure` and `AgentDisclosureRepository::names`
+    // (migration 309's rule on the walk's stamped transaction, a definer that applies its
+    // own audience).
     (
         "epigraph-service/src/ingest_authors.rs",
         "resolve_document_authors",
         &[
             "AgentDisclosureRepository::disclosure",
+            "AgentDisclosureRepository::names",
             "AgentLookupRepository::author_nodes",
             "AgentLookupRepository::exact_name_candidates",
             "SystemAgentRepository::registered_agent_ids",
