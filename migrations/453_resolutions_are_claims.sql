@@ -23,6 +23,8 @@
 --   5. Triggers on `claims`: a resolution follows the claims it names, is
 --      never wider than they are, and is not retired. One on `challenges`: a
 --      withdrawal keeps the record and the rows in step.
+--   6. One on `claim_encryption` (`epigraph_resolution_scrub`): a sealed
+--      claim's resolutions lose their words with it.
 --
 -- WHAT IT CHANGES
 --   * `epigraph_resolve_challenge` (168, path 190) also refuses (RSV04) a
@@ -39,8 +41,8 @@
 -- database below 453 it refuses to resolve and writes nothing.
 -- UNDO: docs/runbooks/453-undo.sql.
 --
--- LOCKS: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on `claims` and `challenges`,
--- briefly.
+-- LOCKS: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on `claims`, `challenges`
+-- and `claim_encryption`, briefly.
 
 SET LOCAL lock_timeout = '3s';
 
@@ -1124,6 +1126,91 @@ CREATE TRIGGER claims_resolution_not_retired
     EXECUTE FUNCTION public.epigraph_claim_resolution_not_retired();
 
 -- ===================================================================
+-- 7. SEALING
+-- ===================================================================
+-- A seal encrypts a claim's words. A resolution of a challenge on that claim
+-- says in its own words what was wrong or right with it, and may live in
+-- another group, so its words go with the claim's: every resolution that names
+-- a sealed claim, or names such a resolution, keeps its record, author and
+-- links, and loses its text, evidence, reasons and details. What its decision
+-- did stands. Unsealing does not bring the words back.
+--
+-- Fired by the ciphertext row, so no seal can leave it out. A resolution that
+-- is itself sealed has its words in its own ciphertext and is left to the
+-- seal. An outsider's own challenge keeps its text, as on the claim itself
+-- (ruling R-5), under the same reading rule.
+CREATE FUNCTION public.epigraph_resolution_scrub() RETURNS trigger
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_sealed uuid[]; v_all uuid[]; v_mine uuid[];
+BEGIN
+    SELECT array_agg(n.claim_id) INTO v_sealed FROM sealed n;
+    WITH RECURSIVE about(id) AS (
+        SELECT unnest(v_sealed)
+        UNION
+        SELECT r.resolution_claim_id
+          FROM about a JOIN public.claim_resolutions r
+            ON a.id IN (r.claim_lo, r.claim_hi, r.winner_id))
+    SELECT array_agg(a.id),
+           array_agg(a.id) FILTER (WHERE NOT EXISTS (
+               SELECT 1 FROM public.claim_encryption e WHERE e.claim_id = a.id))
+      INTO v_all, v_mine FROM about a;
+
+    UPDATE public.claim_resolutions r
+       SET details = NULL,
+           prior_decision = (SELECT jsonb_agg(p.v || '{"resolution_details": null}' ORDER BY p.n)
+                               FROM jsonb_array_elements(r.prior_decision)
+                                    WITH ORDINALITY p(v, n))
+     WHERE r.resolution_claim_id = ANY (v_all)
+       AND (r.details IS NOT NULL OR r.prior_decision IS NOT NULL);
+    UPDATE public.challenges ch SET resolution_details = NULL
+     WHERE ch.claim_id = ANY (v_all) AND ch.resolution_details IS NOT NULL;
+    UPDATE public.learning_events l SET resolution = '[sealed]', lesson = '[sealed]',
+                                        extraction_adjustments = NULL
+     WHERE l.conflict_claim_a = ANY (v_all) OR l.conflict_claim_b = ANY (v_all)
+        OR l.challenge_id IN (SELECT ch.id FROM public.challenges ch
+                               WHERE ch.claim_id = ANY (v_all));
+    IF v_mine IS NULL THEN
+        RETURN NULL;
+    END IF;
+
+    PERFORM 1 FROM public.claims c WHERE c.id = ANY (v_mine) ORDER BY c.id FOR UPDATE;
+    UPDATE public.claims c
+       SET content = '[sealed:x' || replace(c.id::text, '-', '') || ']',
+           content_hash = sha256(convert_to('[sealed:x' || replace(c.id::text, '-', '') || ']',
+                                            'UTF8')),
+           signature = NULL, signer_id = NULL, embedding = NULL, embedding_3072 = NULL,
+           properties = '{}'
+     WHERE c.id = ANY (v_mine);
+    UPDATE public.claim_versions v
+       SET content = '[sealed:x' || replace(v.claim_id::text, '-', '') || ']'
+     WHERE v.claim_id = ANY (v_mine);
+    UPDATE public.evidence e
+       SET raw_content = '[sealed]',
+           content_hash = sha256(convert_to('[sealed:x' || replace(e.id::text, '-', '') || ']',
+                                            'UTF8')),
+           signature = NULL, signer_id = NULL, embedding = NULL, embedding_3072 = NULL,
+           properties = '{}', source_url = NULL
+     WHERE e.claim_id = ANY (v_mine);
+    UPDATE public.reasoning_traces t
+       SET explanation = '[sealed]', labels = '{}', properties = '{}'
+     WHERE t.claim_id = ANY (v_mine);
+    -- The row is what says a challenge is open, and a seal decides nothing.
+    UPDATE public.challenges ch SET explanation = '[sealed]'
+     WHERE ch.claim_id = ANY (v_mine) AND NOT ch.writer_owned;
+    INSERT INTO public.security_events (event_type, agent_id, success, details)
+    VALUES ('challenges.resolution_sealed', NULL, true,
+            jsonb_build_object('resolution_claim_ids', v_mine, 'migration', 453));
+    RETURN NULL;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_scrub() FROM PUBLIC;
+CREATE TRIGGER claim_encryption_scrubs_resolutions
+    AFTER INSERT ON public.claim_encryption
+    REFERENCING NEW TABLE AS sealed
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION public.epigraph_resolution_scrub();
+
+-- ===================================================================
 -- 8. OWNERSHIP AND GRANTS
 -- ===================================================================
 DO $$
@@ -1146,7 +1233,8 @@ BEGIN
             'epigraph_resolution_tenancy(uuid)',
             'epigraph_claim_resolutions_follow()',
             'epigraph_claim_resolution_width_guard()',
-            'epigraph_claim_resolution_not_retired()'] LOOP
+            'epigraph_claim_resolution_not_retired()',
+            'epigraph_resolution_scrub()'] LOOP
             EXECUTE 'ALTER FUNCTION public.' || f || ' OWNER TO epigraph_maintenance';
         END LOOP;
     ELSE

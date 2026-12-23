@@ -2021,6 +2021,7 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_claim_resolutions_follow", 453),
     ("epigraph_claim_resolution_width_guard", 453),
     ("epigraph_claim_resolution_not_retired", 453),
+    ("epigraph_resolution_scrub", 453),
     // 184 (ruling R-79), the audited BBA retraction. Fails CLOSED under a
     // non-member owner: its `security_events` audit INSERT and its UPDATE of
     // another group's row are refused by the tenancy policies, and the retract
@@ -4585,6 +4586,7 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     ("epigraph_claim_resolutions_follow", "public.epigraph_claim_resolutions_follow()", false),
     ("epigraph_claim_resolution_width_guard", "public.epigraph_claim_resolution_width_guard()", false),
     ("epigraph_claim_resolution_not_retired", "public.epigraph_claim_resolution_not_retired()", false),
+    ("epigraph_resolution_scrub", "public.epigraph_resolution_scrub()", false),
     // 184: `retract_bba` / `unretract_bba` call them on the request DSN; each
     // decides the caller's own authority over the BBA.
     (

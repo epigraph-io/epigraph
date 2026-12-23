@@ -42,6 +42,7 @@ DO $undo$ BEGIN
     END IF;
 END $undo$;
 DROP TRIGGER IF EXISTS challenges_resolution_withdrawn ON public.challenges;
+DROP TRIGGER IF EXISTS claim_encryption_scrubs_resolutions ON public.claim_encryption;
 DROP TRIGGER IF EXISTS claims_resolutions_follow ON public.claims;
 DROP TRIGGER IF EXISTS claims_resolution_width_guard ON public.claims;
 DROP TRIGGER IF EXISTS claims_resolution_not_retired ON public.claims;
@@ -132,6 +133,7 @@ DROP FUNCTION IF EXISTS public.epigraph_resolution_record(
     uuid, uuid, uuid, uuid, uuid, text, uuid[], jsonb);
 DROP FUNCTION IF EXISTS public.epigraph_resolution_project(text[]);
 DROP FUNCTION IF EXISTS public.epigraph_resolution_begin(uuid, uuid, uuid, uuid, text);
+DROP FUNCTION IF EXISTS public.epigraph_resolution_scrub();
 DROP FUNCTION IF EXISTS public.epigraph_resolution_lock_challenge(uuid);
 DROP FUNCTION IF EXISTS public.epigraph_resolution_lock(uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_resolution_lineage(uuid[]);

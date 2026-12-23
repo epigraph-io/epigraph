@@ -1492,6 +1492,7 @@ const TENANCY_TRIGGERS_453: &[(&str, &str)] = &[
     ("claims", "claims_resolution_width_guard"),
     ("claims", "claims_resolution_not_retired"),
     ("challenges", "challenges_resolution_withdrawn"),
+    ("claim_encryption", "claim_encryption_scrubs_resolutions"),
 ];
 
 /// The markers that migration 453 has run: the functions of its triggers. Its
@@ -1502,6 +1503,7 @@ const MIGRATION_453_MARKERS: &[&str] = &[
     "epigraph_claim_resolution_width_guard",
     "epigraph_claim_resolution_not_retired",
     "epigraph_resolution_challenge_withdrawn",
+    "epigraph_resolution_scrub",
 ];
 
 impl AppState {
@@ -2411,7 +2413,8 @@ impl AppState {
                                      'claims_resolutions_follow', \
                                      'claims_resolution_width_guard', \
                                      'claims_resolution_not_retired', \
-                                     'challenges_resolution_withdrawn')) \
+                                     'challenges_resolution_withdrawn', \
+                                     'claim_encryption_scrubs_resolutions')) \
               ORDER BY c.relname, t.tgname",
         )
         .fetch_all(pool)

@@ -510,6 +510,7 @@ async fn a_dropped_453_trigger_is_refused(pool: PgPool) {
         ("claims", "claims_resolution_width_guard"),
         ("claims", "claims_resolution_not_retired"),
         ("challenges", "challenges_resolution_withdrawn"),
+        ("claim_encryption", "claim_encryption_scrubs_resolutions"),
     ] {
         state
             .assert_tenancy_triggers_armed()

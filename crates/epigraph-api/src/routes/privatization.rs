@@ -333,6 +333,10 @@ pub struct SideEffects {
     /// **Seal mode only.** What the kept rows are and who can still read them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept_rows: Option<&'static str>,
+    /// **Seal mode only.** That claims outside the plan lose their words too:
+    /// every resolution that names a sealed claim (migration 453).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blanks_resolutions: Option<&'static str>,
     /// **Seal mode only.** That the server cannot undo this by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reversibility: Option<&'static str>,
@@ -379,6 +383,13 @@ pub const SEAL_KEPT_ROWS: &str = "an OUTSIDER's challenge (challenges.writer_own
      KEPT by the seal and is NOT encrypted: its text, which may quote the claim, stays in \
      plaintext, readable only by sessions that can read the sealed claim. Insider (inherited) \
      challenges are deleted as destroys_derived_rows says";
+
+/// What a seal does to resolution claims, which the plan does not list and
+/// which may belong to another group (`epigraph_resolution_scrub`).
+pub const SEAL_BLANKS_RESOLUTIONS: &str = "every resolution claim about a sealed claim, or about \
+     such a resolution, loses its text, evidence, reasons and details, in whatever group it \
+     lives, unless this plan seals it too; its author, date and what it decided stay, and an \
+     unseal does not bring the words back";
 
 /// What a seal costs that a restrict does not.
 const SEAL_NOT_SERVER_REVERSIBLE: &str = "a seal is not server-reversible: the server holds no \
@@ -1232,6 +1243,7 @@ pub async fn create_plan(
             destroys_derived_rows: (mode == "seal").then_some(SEAL_DESTROYS),
             keeps_writer_owned_rows: (mode == "seal").then_some(SEAL_KEEPS),
             kept_rows: (mode == "seal").then_some(SEAL_KEPT_ROWS),
+            blanks_resolutions: (mode == "seal").then_some(SEAL_BLANKS_RESOLUTIONS),
             reversibility: (mode == "seal").then_some(SEAL_NOT_SERVER_REVERSIBLE),
         },
     };
