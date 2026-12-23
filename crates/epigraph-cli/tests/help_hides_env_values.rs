@@ -157,6 +157,11 @@ const BINS: &[(&str, Option<&str>, &str)] = &[
         "src/bin/rebuild_moved_beta_tracks.rs",
     ),
     (
+        "recompute_theme_centroids",
+        Some(env!("CARGO_BIN_EXE_recompute_theme_centroids")),
+        "src/bin/recompute_theme_centroids.rs",
+    ),
+    (
         "replay_beta_track",
         Some(env!("CARGO_BIN_EXE_replay_beta_track")),
         "src/bin/replay_beta_track.rs",

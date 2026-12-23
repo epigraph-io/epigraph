@@ -337,7 +337,8 @@ atoms. They are built and maintained by the UMAP theme pipeline:
 `scripts/cluster_claims.py` (UMAP projection and clustering, run on the host
 for a full rebuild) and `scripts/maintain_themes.py` (incremental: assign
 unthemed claims, reassign by boundary ratio, split high-variance themes,
-recompute centroids, all through `/api/v1/themes/*`). Agents read them with
+all through `/api/v1/themes/*`), followed by the `recompute_theme_centroids`
+CLI, which averages every member claim. Agents read them with
 the `list_themes` / `get_theme` MCP tools. The earlier k-means prototype
 (`theme_cluster`, `POST /api/v1/themes/build-from-corpus`, the
 `theme_cluster_rebuild` job) is retired, and the `theme_cluster` MCP tool

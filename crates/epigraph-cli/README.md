@@ -30,6 +30,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `embedding_audit` | standing | Reports missing, stale and sealed vectors for each embedding space; exit 3 if a sealed row carries one. Read only. |
 | `prune_recall_events` | standing | Daily retention prune of the recall audit log and telemetry events. |
 | `assign_unthemed_themes` | standing | Nightly: assigns every unthemed, embedded claim to its nearest theme. |
+| `recompute_theme_centroids` | standing | Nightly, after `scripts/maintain_themes.py`: recomputes each theme's centroid and count over every member claim. |
 | `atlas_nightly` | standing | The nightly Atlas refresh (`deploy/systemd/epigraph-atlas-nightly.timer`). |
 | `cross_source_sweep` | standing | Batch driver for the cross-source matcher over recently touched, unscanned claims; `--recent [--window 1d]` drains only never-scanned, embedded, non-status claims written within the window that pass the matcher's eligibility gate. |
 | `sweep_semantic_duplicates` | standing | Sweeps one page of the corpus for semantic near-duplicates; collapses exact restatements with `--apply`. |

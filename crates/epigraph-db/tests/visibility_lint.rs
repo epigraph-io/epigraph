@@ -106,7 +106,7 @@ use std::path::{Path, PathBuf};
 /// Three categories, all reviewed:
 ///
 /// * **Corpus-wide maintenance enumerators** — `find_claims_needing_embeddings`,
-///   its per-space form `find_claims_missing`, `list_claim_ids`, the three `claim_theme` centroid functions. A `Scoped`
+///   its per-space form `find_claims_missing`, `list_claim_ids`, `claim_theme`'s `assign_unthemed_batch`. A `Scoped`
 ///   viewer here is not safer, it is WRONG: the enumerator would silently skip
 ///   every other tenant's rows, leaving them unembedded or their beliefs stale
 ///   forever, and report success. A theme centroid computed per-viewer would
@@ -124,8 +124,6 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // Its per-space form (backlog a05fa2ba): same population, same reason.
     ("claim_embedding.rs", "find_claims_missing"),
     ("claim_theme.rs", "assign_unthemed_batch"),
-    ("claim_theme.rs", "recompute_all_centroids"),
-    ("claim_theme.rs", "recompute_centroid_for_theme"),
     // PR-09. `agents` is not in migration 062's `tier_a` array — it has
     // `profile_visibility` and `default_group_id`, no `owner_group_id` — so
     // there is nothing to filter on. Corpus cardinality, same category as
@@ -778,6 +776,19 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// see them. Read them as a first review, not as a regression — and read the
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
+    (
+        "claim_theme.rs",
+        "recompute_centroids",
+        "Averages EVERY embedded member into the one centroid all readers of a theme share \
+         (backlog ea506ff9): a Viewer filter would store a partial centroid and count. The body \
+         refuses a session that is not privileged. Returns theme ids, labels and counts.",
+    ),
+    (
+        "claim_theme.rs",
+        "preview_recompute_centroids",
+        "The read-only preview of `recompute_centroids`: theme ids, labels and member counts, \
+         behind the same refusal of a session that is not privileged.",
+    ),
     (
         "claim_theme.rs",
         "seal_emptied_themes",
@@ -5761,6 +5772,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          checks migration 404 queued the frame's recompute. SCOPE: executor only; the SQL is \
          unchanged.",
     ),
+    (
+        "webhook.rs",
+        "insert",
+        "WRITE of one `webhook_subscriptions` row the caller built; nothing is returned and the \
+         table carries no tenancy to filter (a subscription belongs to its `agent_id`). Generic \
+         over the executor so `insert_within_limit` can run it in the transaction that counted \
+         the principal's subscriptions. SCOPE: executor only; the SQL is unchanged.",
+    ),
 ];
 
 /// A generic-executor repo fn must spend a viewer, or say in writing why it has
@@ -6618,31 +6637,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
-    // exempt: corpus-wide centroid maintenance, in EXPECTED_EXEMPTIONS.
-    (
-        "claim_theme.rs",
-        "recompute_all_centroids",
-        &[
-            "sqlx::query(dynamic).execute",
-            "sqlx::query(dynamic).fetch_all",
-        ],
-    ),
-    // exempt: as `recompute_all_centroids`.
-    (
-        "claim_theme.rs",
-        "recompute_centroid_for_theme",
-        &[
-            "sqlx::query(dynamic).execute",
-            "sqlx::query(dynamic).fetch_optional",
-        ],
-    ),
     // session: `begin_batch_conn` touches no table; it sets the two `SET LOCAL` timeouts and
     // takes the global privatization batch lock ('epigraph.privatization'), so a settle never
     // runs beside a batch (its CONN_WITHOUT_VIEWER row).
     // privileged: `seal_emptied_themes` refuses a session that is not privileged, and lists
     // unfiltered on purpose (its CONN_WITHOUT_VIEWER row). untenanted: the re-seed and the
     // delete write `claim_themes` only, on the ids that listing returned; the re-seed averages
-    // every member's embedding, as `recompute_centroid_for_theme` does. The one `claims` write
+    // every member's embedding, as `recompute_centroids` does. The one `claims` write
     // spends the viewer through `{WRITABLE:c}`.
     (
         "claim_theme.rs",

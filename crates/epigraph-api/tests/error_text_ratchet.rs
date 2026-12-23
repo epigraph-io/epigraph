@@ -535,9 +535,11 @@ fn every_502_503_text_is_a_literal_a_const_or_a_reviewed_dynamic_site() {
     // a hundred sites at the time of writing). A broken scanner finds none
     // and would pass everything. The floor was 80 literals; the
     // `promote_staged_edges` no-db stub's 503 went with its route (backlog
-    // b8f4cb10), so it is 79, the count the scan sees today.
+    // b8f4cb10), so it was 79; `recompute_centroids`'s went when the route
+    // became one 501 for both builds (backlog ea506ff9), so it is 78, the
+    // count the scan sees today.
     assert!(
-        literal >= 79 && constant >= 2,
+        literal >= 78 && constant >= 2,
         "the scan found only {literal} literal and {constant} const sites; it is not seeing the tree"
     );
     assert!(

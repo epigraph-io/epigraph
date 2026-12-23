@@ -95,7 +95,10 @@ impl WebhookSubscriptionRepository {
     /// violation raised when the principal names no `agents` row — which is a
     /// real condition, not a fixture artefact: a token minted for an agent that
     /// was since deleted must not be able to register a delivery endpoint.
-    pub async fn insert(pool: &PgPool, row: &WebhookSubscriptionRow) -> Result<(), DbError> {
+    pub async fn insert<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        row: &WebhookSubscriptionRow,
+    ) -> Result<(), DbError> {
         sqlx::query(
             "INSERT INTO webhook_subscriptions \
                  (id, agent_id, url, event_types, secret_ciphertext, secret_nonce, \
@@ -111,9 +114,46 @@ impl WebhookSubscriptionRepository {
         .bind(&row.secret_key_id)
         .bind(row.active)
         .bind(row.created_at)
-        .execute(pool)
+        .execute(executor)
         .await?;
         Ok(())
+    }
+
+    /// [`Self::insert`] unless `row.agent_id` already has `max_active` active
+    /// subscriptions. `false`: at the limit, nothing written.
+    ///
+    /// The count and the insert run under a per-agent transaction lock, so
+    /// concurrent registrations cannot pass the limit together. Rows already
+    /// over the limit are left alone.
+    ///
+    /// # Errors
+    /// As [`Self::insert`].
+    pub async fn insert_within_limit(
+        pool: &PgPool,
+        row: &WebhookSubscriptionRow,
+        max_active: i64,
+    ) -> Result<bool, DbError> {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('epigraph.webhook_limit'), \
+                                          hashtext($1::uuid::text))",
+        )
+        .bind(row.agent_id)
+        .execute(&mut *tx)
+        .await?;
+        // A statement of its own, so it reads what the last holder committed.
+        let active: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM webhook_subscriptions WHERE agent_id = $1 AND active",
+        )
+        .bind(row.agent_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if active >= max_active {
+            return Ok(false);
+        }
+        Self::insert(&mut *tx, row).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Every active subscription, for **process boot only**.

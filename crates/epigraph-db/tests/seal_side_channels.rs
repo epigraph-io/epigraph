@@ -2202,8 +2202,8 @@ async fn theme_state(pool: &PgPool, theme: Uuid, phase: usize) -> (i32, bool, Op
 }
 
 async fn recompute(pool: &PgPool, theme: Uuid) {
-    let (_scoped, viewer) = viewer_fixture::bypass(pool).await;
-    epigraph_db::ClaimThemeRepository::recompute_centroid_for_theme(pool, &viewer, theme)
+    let mut conn = pool.acquire().await.expect("a superuser connection");
+    epigraph_db::ClaimThemeRepository::recompute_centroids(&mut conn, Some(&[theme]))
         .await
         .expect("recompute centroid");
 }
