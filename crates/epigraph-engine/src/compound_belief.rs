@@ -25,7 +25,7 @@
 //!
 //! A spine compound (level 0/1, or more than 16 visible leaves) gets a
 //! profile of its leaves, never a conjunction. Exactly one refuting edge
-//! between two visible leaves uses the single-negative-sibling closed form;
+//! between two visible leaves is one more valuation in the exact conjunction;
 //! two or more serve the Fréchet envelope, labelled `internally_contested`,
 //! met by the compound's `not_all` valuation.
 //!
@@ -44,7 +44,7 @@ use epigraph_db::repos::compound_valuation::{
     atom_cache_batch, compound_own_rows, refuting_edges_into, AtomCache, RefutingEdge,
 };
 use epigraph_ds::conjunction::{
-    conj_belief, joint_bel, not_all_closed_form, single_negative_sibling, ConjResult, Frechet,
+    conj_belief, conj_belief_with_valuation, joint_bel, not_all_closed_form, ConjResult, Frechet,
     Item, Lit,
 };
 use epigraph_ds::{DsError, FocalElement, MassFunction};
@@ -423,19 +423,16 @@ struct Served {
     approximate: bool,
 }
 
-/// The single-negative-sibling closed form: drop the edge's own
-/// frozen BBA from its target, run R-DEP, and meet the pair through the
-/// closed form. `None` when it cannot be evaluated exactly (over the cap, or
-/// a total conflict the closed form cannot meet).
+/// One negative sibling edge: drop the edge's own frozen BBA from its target
+/// and run R-DEP with the edge as a valuation of its strength on "not both of
+/// the pair" ([`conj_belief_with_valuation`]). `None` when it cannot be
+/// evaluated exactly (over the cap, or a total conflict).
 ///
-/// With `~` on a visible leaf the closed form is the ow = 0 reading and is
-/// served labelled inexact. The exact-CDST value exists
-/// ([`epigraph_ds::conjunction::conj_belief_with_valuation`] with the pair's
-/// positions) but is not served here yet: under `~` it can RAISE Bel and Pl
-/// over the no-edge value (the annihilated O mass is renormalized away). That
-/// is ruled the intended semantics (backlog 4657136b, documented with its
-/// worked example in [`epigraph_ds::measures`]); serving the exact value here
-/// changes served values and is backlog 3448371a's switch.
+/// This is exact CDST with `~` on a visible leaf too (backlog 3448371a).
+/// There the edge can RAISE Bel and Pl over the no-edge value, because it
+/// rules out the states where one of its leaves is outside the frame and
+/// that mass is renormalized away. That is the intended semantics (backlog
+/// 4657136b, documented with its worked example in [`epigraph_ds::measures`]).
 fn one_sibling(
     leaves: &[Uuid],
     batch: &[BatchItem],
@@ -449,13 +446,8 @@ fn one_sibling(
         return Ok(None);
     };
     let query: Vec<Lit<Uuid>> = leaves.iter().copied().map(Lit::pos).collect();
-    let Ok(base) = conj_belief(&query, &q.items, m) else {
-        return Ok(None);
-    };
-    let Ok(pair) = joint_bel(&query, &q.items, m, &[i, j]) else {
-        return Ok(None);
-    };
-    let Ok(r) = single_negative_sibling(&base, pair, negative_strength(&edge.relationship)) else {
+    let strength = negative_strength(&edge.relationship);
+    let Ok(r) = conj_belief_with_valuation(&query, &q.items, m, &[i, j], strength) else {
         return Ok(None);
     };
     Ok(Some(Served {
@@ -537,7 +529,7 @@ fn serve(
     let q = query_items(leaves, batch, inputs, None)?;
     let contested = !siblings.is_empty();
     let r = if contested {
-        // Two or more negative siblings (or one the closed form cannot meet):
+        // Two or more negative siblings (or one that cannot be evaluated exactly):
         // no closed form, so the dependence-free Fréchet envelope only, met
         // by `not_all`.
         envelope_with_not_all(leaves, &q.items, m)?
