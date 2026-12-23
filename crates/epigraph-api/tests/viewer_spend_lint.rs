@@ -1399,6 +1399,19 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "attributed_agent",
         &["AgentRepository::speaks_for"],
     ),
+    // stamped: timeline.rs reads on the caller's stamped connection, and only
+    // for the agent itself or a session the administrator probe admits
+    // (backlog 02b9337d). `security_events` row security filters its half;
+    // `activities` has none, so the handler's own check is its limit.
+    (
+        "timeline.rs",
+        "get_agent_timeline",
+        &[
+            "ActivityRepository::list_by_agent",
+            "SecurityEventRepository::query",
+            "SecurityEventRepository::session_reads_every_principal",
+        ],
+    ),
     // no SQL: `validate_packet` runs no tenancy read. `propagate_from` left
     // this list with the in-memory orchestrator registration it ran on
     // (backlog 7b3722b5).

@@ -5495,9 +5495,23 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `security_events_read` (migration 169), which admits a session's own events (minus the \
          cascade-audit types) or an elevated / instance-admin session, keyed on the principal of \
          the connection passed in. `routes/audit.rs` passes the caller's stamped `read_as` \
-         connection, so the policy filters for that caller; `routes/timeline.rs` still passes the \
-         unstamped pool and stays on no_unscoped_pool's register. A Viewer would have nothing to \
-         add to the policy.",
+         connection, so the policy filters for that caller, and so does `routes/timeline.rs`. A \
+         Viewer would have nothing to add to the policy.",
+    ),
+    // Backlog 02b9337d: the agent timeline, for the agent and administrators.
+    (
+        "security_event.rs",
+        "session_reads_every_principal",
+        "READ of the session's own standing through the definers the `security_events_read` \
+         policy calls (migration 169's administrator arm). It names no table, so there is no \
+         predicate to splice.",
+    ),
+    (
+        "activity.rs",
+        "list_by_agent",
+        "READ by agent of `activities` (no visibility or owner_group_id column, no row \
+         security), so there is no predicate to splice. Its one caller, routes/timeline.rs, \
+         admits the agent itself or an administrator first, on the same stamped connection.",
     ),
     // The assess route's writer record (backlog batch B19).
     (

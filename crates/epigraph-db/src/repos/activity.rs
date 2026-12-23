@@ -2,7 +2,7 @@
 
 use crate::errors::DbError;
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgPool};
+use sqlx::FromRow;
 use tracing::instrument;
 use uuid::Uuid;
 
@@ -77,22 +77,29 @@ impl ActivityRepository {
         Ok(row)
     }
 
-    /// List activities by agent
+    /// The newest `limit` activities of an agent. `activities` has no row
+    /// security, so the caller decides who may ask.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(pool))]
-    pub async fn list_by_agent(pool: &PgPool, agent_id: Uuid) -> Result<Vec<ActivityRow>, DbError> {
+    #[instrument(skip(executor))]
+    pub async fn list_by_agent<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        agent_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<ActivityRow>, DbError> {
         let rows: Vec<ActivityRow> = sqlx::query_as(
             r#"
             SELECT id, activity_type, started_at, ended_at, agent_id, description, properties, created_at
             FROM activities
             WHERE agent_id = $1
             ORDER BY started_at DESC
+            LIMIT $2
             "#,
         )
         .bind(agent_id)
-        .fetch_all(pool)
+        .bind(limit)
+        .fetch_all(executor)
         .await?;
 
         Ok(rows)

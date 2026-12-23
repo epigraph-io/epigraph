@@ -997,7 +997,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// one with it).
 /// 53 -> 52 (backlog 2e64b8a2): `create_hypothesis` reads its VOI neighborhood
 /// on the claim's stamped transaction.
-const HIGH_WATER: usize = 52;
+/// 52 -> 50 (backlog 02b9337d): `get_agent_timeline` reads both halves on
+/// `AppState::read_as` (`routes/timeline.rs` 2 -> 0, its key deleted).
+const HIGH_WATER: usize = 50;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1084,7 +1086,8 @@ const HIGH_WATER: usize = 52;
 /// 22 -> 21 when `routes/activities.rs` reached zero (backlog 30c84267).
 /// 21 -> 20 when `routes/graph.rs` reached zero (backlog 82d84fc9).
 /// 20 -> 19 when `routes/conventions.rs` reached zero (backlog d7368e01).
-const HIGH_WATER_FILES: usize = 19;
+/// 19 -> 18 when `routes/timeline.rs` reached zero (backlog 02b9337d).
+const HIGH_WATER_FILES: usize = 18;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1399,7 +1402,7 @@ const UNCONVERTED: &[(&str, usize)] = &[
     ("routes/submit.rs", 2),
     // `routes/tasks.rs` was 14 and is GONE, not zeroed: backlog a9ef44ac
     // deleted the task routes.
-    ("routes/timeline.rs", 2),
+    // `routes/timeline.rs` was 2 and is GONE (backlog 02b9337d).
     // 9 before conversion shard 7, which moved `claim_history` onto
     // `AppState::read_as`. Of the eight that remain, six are `supersede_claim`
     // and two `mark_duplicate` — both write. One of the six is additionally
