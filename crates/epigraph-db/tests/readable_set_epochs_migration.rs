@@ -304,6 +304,30 @@ async fn a_missing_layout_counter_refuses_the_migration(pool: PgPool) {
 // No change of readers is lost while 452 runs
 // ===========================================================================
 
+/// Commit `tx` once something waits for an ACCESS EXCLUSIVE lock it holds off.
+async fn commit_once_blocked(pool: &PgPool, tx: sqlx::Transaction<'_, sqlx::Postgres>, what: &str) {
+    let mut blocked = false;
+    for _ in 0..100 {
+        blocked = sqlx::query_scalar(
+            // `groups` in practice: the narrowing's foreign key check holds
+            // it, and 452 and its undo ask for it first.
+            "SELECT EXISTS (SELECT 1 FROM pg_locks \
+              WHERE relation IN ('public.groups'::regclass, 'public.claims'::regclass) \
+                AND NOT granted AND mode = 'AccessExclusiveLock' \
+                AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(blocked, "{what}");
+    tx.commit().await.unwrap();
+}
+
 /// A narrowing in flight when 452 starts: 452 waits for it. If it commits, its
 /// bump is in the copy; if it outlasts the lock timeout, 452 fails having
 /// changed nothing, and the next run carries it.
@@ -335,29 +359,10 @@ async fn a_change_in_flight_is_waited_for_and_carried(pool: PgPool) {
     // Commits while 452 waits: carried.
     let mut b = pool.begin().await.unwrap();
     narrow(&mut *b, c2, home).await.expect("narrow c2");
-    let commit_once_blocked = async {
-        let mut blocked = false;
-        for _ in 0..100 {
-            blocked = sqlx::query_scalar(
-                // `groups` in practice: the narrowing's foreign key check
-                // holds it, and 452 asks for it first.
-                "SELECT EXISTS (SELECT 1 FROM pg_locks \
-              WHERE relation IN ('public.groups'::regclass, 'public.claims'::regclass) \
-                AND NOT granted AND mode = 'AccessExclusiveLock' \
-                AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            if blocked {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(blocked, "452 waits for the narrowing");
-        b.commit().await.unwrap();
-    };
-    let (applied, ()) = tokio::join!(try_migrate(&pool, 452), commit_once_blocked);
+    let (applied, ()) = tokio::join!(
+        try_migrate(&pool, 452),
+        commit_once_blocked(&pool, b, "452 waits for the narrowing")
+    );
     applied.expect("452 applies");
     assert_eq!(
         narrowed_n(&pool).await,
@@ -365,6 +370,70 @@ async fn a_change_in_flight_is_waited_for_and_carried(pool: PgPool) {
         "both narrowings are counted"
     );
     assert!(!layout_current(&pool, run).await);
+}
+
+/// The undo waits for a narrowing in flight too, and carries its bump back.
+///
+/// Mutation: the undo's LOCK statements removed -> the counter is copied before
+/// anything waits, and a layout that counts the claim is current again for a
+/// binary from before 452.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_undo_waits_for_a_change_in_flight_and_carries_it(pool: PgPool) {
+    let (agent, home) = fixture::seed_agent_with_group(&pool, "undo-flight").await;
+    let c = fixture::seed_public_claim(&pool, agent, "c").await;
+    let before = narrowed_n(&pool).await.expect("a counter");
+    let run = layout_run(&pool, before).await;
+    let mut tx = pool.begin().await.unwrap();
+    narrow(&mut *tx, c, home).await.expect("narrow");
+    let ((), ()) = tokio::join!(
+        undo_452(&pool),
+        commit_once_blocked(&pool, tx, "the undo waits for the narrowing")
+    );
+    let (n, current): (i64, bool) = sqlx::query_as(
+        "SELECT e.n, r.visibility_epoch = e.n \
+           FROM atlas_layout_epoch e CROSS JOIN atlas_layout_runs r WHERE r.id = $1",
+    )
+    .bind(run)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(n, before + 1, "the narrowing is counted");
+    assert!(!current, "the run stays withheld");
+}
+
+/// A group edge re-co-owned from C to D leaves the set C's members may read.
+///
+/// Mutation: `old_co` dropped from `old_keys` in
+/// `epigraph_readable_set_shifted_row` -> C's `left_n` does not move, and a map
+/// of C that counts the edge stays servable.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_leaving_its_co_owner_counts_as_a_departure_there(pool: PgPool) {
+    let (a, c, d) = (
+        team(&pool, "a").await,
+        team(&pool, "c").await,
+        team(&pool, "d").await,
+    );
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "co-owner").await;
+    let s = fixture::seed_group_claim(&pool, agent, a, "s").await;
+    let t = fixture::seed_public_claim(&pool, agent, "t").await;
+    let edge = fixture::seed_edge(&pool, s, t).await;
+    let co_own = |g: Uuid| {
+        sqlx::query("UPDATE edges SET co_owner_group_id = $2 WHERE id = $1")
+            .bind(edge)
+            .bind(g)
+            .execute(&pool)
+    };
+    let left_n = |g: Uuid| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT left_n FROM readable_set_epochs WHERE owner_group_id = $1",
+        )
+        .bind(g)
+        .fetch_one(&pool)
+    };
+    co_own(c).await.expect("C co-owns");
+    let before = left_n(c).await.expect("C's row");
+    co_own(d).await.expect("D co-owns instead");
+    assert_eq!(left_n(c).await.unwrap(), before + 1, "C lost the edge");
 }
 
 /// A REPEATABLE READ writer whose snapshot predates 452 cannot see the carried
