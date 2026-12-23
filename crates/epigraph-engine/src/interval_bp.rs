@@ -83,6 +83,9 @@ pub struct IntervalBpResult {
 ///   the upper bounds together (optimistic).  OW is the max across others.
 /// - **EvidentialSupport / SharedEvidence**: Apply `restrict_epistemic_positive`
 ///   from the other variable's interval using `strength` as the factor.
+/// - **DirectionalSupport**: the same map with the strength of the direction
+///   the message travels. A direction of zero strength carries no message at
+///   all: [`run_interval_bp`] skips it ([`sends_message`]).
 /// - **Others** (ConditionalDependence, TemporalOrdering): Pass through the
 ///   current belief for `target_var` unchanged.
 pub fn compute_interval_factor_message(
@@ -156,11 +159,57 @@ pub fn compute_interval_factor_message(
             }
         }
 
+        FactorPotential::DirectionalSupport {
+            source_var,
+            forward_strength,
+            reverse_strength,
+        } => {
+            let strength = if target_var == *source_var {
+                *reverse_strength
+            } else {
+                *forward_strength
+            };
+            factor_vars.iter().find(|v| **v != target_var).map_or(
+                EpistemicInterval::VACUOUS,
+                |other| {
+                    let other_iv = intervals
+                        .get(other)
+                        .copied()
+                        .unwrap_or(EpistemicInterval::VACUOUS);
+                    restrict_epistemic_positive(&other_iv, strength)
+                },
+            )
+        }
+
         // ConditionalDependence and TemporalOrdering: simplified pass-through.
         _ => intervals
             .get(&target_var)
             .copied()
             .unwrap_or(EpistemicInterval::VACUOUS),
+    }
+}
+
+/// Whether `potential` constrains `target_var` at all.
+///
+/// A `DirectionalSupport` direction of zero strength does not. Its restricted
+/// interval would be vacuous (`bel = 0`), and [`aggregate_messages`] AVERAGES
+/// its messages, so sending it would pull the variable down rather than leave
+/// it alone (a vacuous mass is neutral only under Dempster combination).
+fn sends_message(potential: &FactorPotential, target_var: Uuid) -> bool {
+    match potential {
+        FactorPotential::DirectionalSupport {
+            source_var,
+            forward_strength,
+            reverse_strength,
+        } => {
+            let strength = if target_var == *source_var {
+                *reverse_strength
+            } else {
+                *forward_strength
+            };
+            strength > 1e-9
+        }
+        _ => true,
     }
 }
 
@@ -329,6 +378,9 @@ pub fn run_interval_bp(
 
         for (_, potential, vars) in factors {
             for &target in vars {
+                if !sends_message(potential, target) {
+                    continue;
+                }
                 let msg = compute_interval_factor_message(potential, vars, target, &current);
                 var_msgs.entry(target).or_default().push(msg);
                 total_messages += 1;
@@ -491,6 +543,52 @@ mod tests {
             "OW from source should propagate to target: got {}",
             fb.open_world
         );
+    }
+
+    // ── directional support ──────────────────────────────────────────────
+
+    /// A zero-strength direction leaves its variable alone; the other one
+    /// raises its target. Before the potential had an arm here, neither moved.
+    #[test]
+    fn directional_support_moves_only_the_supported_side() {
+        let (src, tgt) = (Uuid::new_v4(), Uuid::new_v4());
+        let src_iv = EpistemicInterval::new(0.9, 0.95, 0.0);
+        let initial = HashMap::from([(src, src_iv), (tgt, EpistemicInterval::new(0.1, 0.2, 0.0))]);
+        // The variable order must not matter: `source_var` names the source.
+        for vars in [vec![src, tgt], vec![tgt, src]] {
+            let factors = vec![make_factor(
+                FactorPotential::DirectionalSupport {
+                    source_var: src,
+                    forward_strength: 0.8,
+                    reverse_strength: 0.0,
+                },
+                vars,
+            )];
+            let result = run_interval_bp(&factors, &initial, &IntervalBpConfig::default());
+            assert!(result.converged);
+            assert_eq!(find(&result, src), src_iv, "the source gets no message");
+            // Fixed point: half prior 0.1, half message 0.9 * 0.8 = 0.72.
+            let t = find(&result, tgt);
+            assert!((t.bel - 0.41).abs() < 0.02, "target bel 0.41, got {t}");
+        }
+    }
+
+    /// A non-zero reverse strength does reach the source, at that strength.
+    #[test]
+    fn directional_support_uses_the_strength_of_its_direction() {
+        let (src, tgt) = (Uuid::new_v4(), Uuid::new_v4());
+        let intervals = HashMap::from([
+            (src, EpistemicInterval::new(0.5, 0.5, 0.0)),
+            (tgt, EpistemicInterval::new(0.8, 0.8, 0.0)),
+        ]);
+        let potential = FactorPotential::DirectionalSupport {
+            source_var: src,
+            forward_strength: 0.6,
+            reverse_strength: 0.25,
+        };
+        let msg = |to| compute_interval_factor_message(&potential, &[src, tgt], to, &intervals);
+        assert!((msg(tgt).bel - 0.30).abs() < 1e-12);
+        assert!((msg(src).bel - 0.20).abs() < 1e-12);
     }
 
     // ── test_open_world_never_decreases ──────────────────────────────────
