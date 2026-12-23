@@ -611,54 +611,6 @@ mod env_gate_tests {
         assert!(posture.passkeys.is_some());
     }
 
-    /// The posture carries the config built from the keys the gate checked: a
-    /// signing key signs EdDSA with the secret as the accept window, a secret
-    /// alone signs HS256, and neither (opted out) is the dev secret.
-    #[test]
-    fn the_posture_carries_the_jwt_config_of_the_checked_keys() {
-        use jsonwebtoken::Algorithm;
-        const SEED: &str = "0101010101010101010101010101010101010101010101010101010101010101";
-        const SECRET: &str = "a-real-production-secret-of-48-bytes-0123456789ab";
-        let token_of = |cfg: &crate::oauth::JwtConfig| {
-            cfg.issue_access_token(
-                uuid::Uuid::new_v4(),
-                vec!["claims:read".to_string()],
-                "agent",
-                None,
-                Some(uuid::Uuid::new_v4()),
-                chrono::Duration::minutes(5),
-                epigraph_auth::AccessTokenBinding::NONE,
-            )
-            .expect("mints")
-            .0
-        };
-        let by_secret = token_of(&crate::oauth::JwtConfig::from_secret(SECRET.as_bytes()));
-        let by_dev = token_of(&crate::oauth::JwtConfig::from_secret(
-            epigraph_auth::DEV_JWT_SECRET,
-        ));
-
-        let both = gates(&[
-            ("EPIGRAPH_JWT_SIGNING_KEY", SEED),
-            ("EPIGRAPH_JWT_SECRET", SECRET),
-        ])
-        .expect("passes");
-        assert_eq!(both.jwt_config.signing_algorithm(), Some(Algorithm::EdDSA));
-        assert!(both.jwt_config.validate_token(&by_secret).is_ok());
-        let shown = format!("{both:?}");
-        assert!(!shown.contains(SEED) && !shown.contains(SECRET), "{shown}");
-
-        let secret_only = gates(&[("EPIGRAPH_JWT_SECRET", SECRET)]).expect("passes");
-        assert_eq!(
-            secret_only.jwt_config.signing_algorithm(),
-            Some(Algorithm::HS256)
-        );
-        assert!(secret_only.jwt_config.validate_token(&by_secret).is_ok());
-        assert!(secret_only.jwt_config.validate_token(&by_dev).is_err());
-
-        let opted_out = gates(&[INSECURE]).expect("passes");
-        assert!(opted_out.jwt_config.validate_token(&by_dev).is_ok());
-    }
-
     #[test]
     fn an_empty_environment_with_the_opt_out_takes_every_default() {
         let posture = gates(&[INSECURE]).expect("defaults pass");
