@@ -7857,8 +7857,9 @@ the commit that closes it. No block is open.
   the end of `epigraph_widen_act_papers` (406's body plus one call; md5 precondition, 55000) both
   widening acts take along the group author nodes (405) of the claims and documents they moved
   (`epigraph_widen_act_authors`): a node with an ORCID the target scope already has is MERGED into
-  that node, one with only a name match is kept and reported, any other is widened in place. The
-  ORCID is the one an ingest recorded on the node's `authored` edge, never `agents.orcid`. Three
+  that node, one with only a name match is kept and reported, any other is widened in place. An
+  organization they are affiliated with follows in place, once all its authors' work may be read
+  there. The ORCID is the one an ingest recorded on the node's `authored` edge, never `agents.orcid`. Three
   rules have one small function each and can be changed alone: which authors follow
   (`epigraph_author_widening_candidates`), what keeps one out of a share
   (`epigraph_author_narrower_reference`), what counts as the same name

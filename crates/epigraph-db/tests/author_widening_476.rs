@@ -179,6 +179,38 @@ async fn public_author(pool: &PgPool, tag: &str, orcid: Option<&str>, name: &str
     n
 }
 
+/// `group`'s own node for an organization, as the provenance route makes it.
+async fn organization(pool: &PgPool, group: Option<Uuid>, name: &str) -> Uuid {
+    let id = node(pool, group, &format!("org:{name}"), &format!("org {name}")).await;
+    sqlx::query("UPDATE agents SET labels = ARRAY['organization'] WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("label");
+    id
+}
+
+/// What the provenance route writes for one author of `claim`: both credit
+/// edges and, with `org`, the affiliation, whose id is returned.
+async fn credited(pool: &PgPool, author: Uuid, claim: Uuid, org: Option<Uuid>) -> Option<Uuid> {
+    let (a, c) = ((author, "agent"), (claim, "claim"));
+    edge(pool, c, a, "ATTRIBUTED_TO", json!({"role": "author"})).await;
+    edge(pool, a, c, "AUTHORED", json!({"prov": "authored"})).await;
+    match org {
+        Some(o) => Some(
+            edge(
+                pool,
+                a,
+                (o, "agent"),
+                "AFFILIATED_WITH",
+                json!({"prov": "affiliation"}),
+            )
+            .await,
+        ),
+        None => None,
+    }
+}
+
 fn csv(ids: &[Uuid]) -> String {
     ids.iter()
         .map(Uuid::to_string)
@@ -1205,6 +1237,136 @@ async fn an_author_with_other_private_work_is_not_shared(pool: PgPool) {
     .await
     .expect("count");
     assert_eq!(private, 2);
+}
+
+/// The organization a published claim's author is affiliated with is published
+/// with it, and the affiliation: for the public author the provenance route
+/// credits, and for a group's own author node.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_organization_and_its_affiliation_follow_the_published_claim(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-org").await;
+    let claim = fixture::seed_group_claim(&pool, a, ga, "a finding").await;
+    let org = organization(&pool, Some(ga), "wexcombe_institute").await;
+    let link = credited(&pool, a, claim, Some(org)).await.expect("edge");
+    assert_eq!(reads(&pool, &[], "agents", &[org]).await, 0);
+    assert_eq!(reads(&pool, &[], "edges", &[link]).await, 0);
+    assert_eq!(reads(&pool, &[ga], "agents", &[org]).await, 1);
+
+    let r = publicize(&pool, a, &[claim]).await;
+    assert_eq!(outcome(&r, org), ("widened".into(), None, None));
+    assert_eq!(scope_of(&pool, org).await, None);
+    assert_eq!(reads(&pool, &[], "agents", &[org]).await, 1, "a stranger");
+    assert_eq!(reads(&pool, &[], "edges", &[link]).await, 1, "a stranger");
+
+    let (b, gb) = fixture::seed_human_operator(&pool, "aw-org-b").await;
+    let d = doc(&pool, b, gb, "aw-org-doc", None, "Ada Invented").await;
+    let org = organization(&pool, Some(gb), "farrant_college").await;
+    let link = credited(&pool, d.node, d.claim, Some(org))
+        .await
+        .expect("edge");
+    let r = publicize(&pool, b, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node).0, "widened");
+    assert_eq!(outcome(&r, org).0, "widened");
+    assert_eq!(reads(&pool, &[], "edges", &[link]).await, 1);
+}
+
+/// An affiliation does not say which claim it was recorded for, so it is not
+/// published while its author is credited on a claim that stays private, nor
+/// while another author of the organization is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_organization_waits_for_every_claim_of_its_authors(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-orgw").await;
+    let (c, _) = fixture::seed_human_operator(&pool, "aw-orgw-c").await;
+    let first = fixture::seed_group_claim(&pool, a, ga, "the first").await;
+    let second = fixture::seed_group_claim(&pool, a, ga, "the second").await;
+    let third = fixture::seed_group_claim(&pool, a, ga, "the third").await;
+    let org = organization(&pool, Some(ga), "wexcombe_institute").await;
+    let link = credited(&pool, a, first, None).await;
+    assert_eq!(link, None);
+    let own = credited(&pool, a, second, Some(org)).await.expect("edge");
+
+    // The author's other claim is private; then another author's is.
+    let r = publicize(&pool, a, &[first]).await;
+    assert_eq!(outcome(&r, org), kept("narrower_reference", None));
+    let others = credited(&pool, c, third, Some(org)).await.expect("edge");
+    let r = publicize(&pool, a, &[second]).await;
+    assert_eq!(outcome(&r, org), kept("narrower_reference", None));
+    assert_eq!(scope_of(&pool, org).await, Some(ga));
+    assert_eq!(reads(&pool, &[], "agents", &[org]).await, 0);
+    assert_eq!(reads(&pool, &[], "edges", &[own, others]).await, 0);
+
+    let r = publicize(&pool, a, &[third]).await;
+    assert_eq!(outcome(&r, org).0, "widened");
+    assert_eq!(reads(&pool, &[], "edges", &[own, others]).await, 2);
+
+    // An author the act keeps keeps its organization.
+    public_author(&pool, "aw-orgw-pub", None, "Ada Invented").await;
+    let d = doc(&pool, a, ga, "aw-orgw-doc", None, "Ada Invented").await;
+    let org = organization(&pool, Some(ga), "farrant_college").await;
+    credited(&pool, d.node, d.claim, Some(org)).await;
+    let r = publicize(&pool, a, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node).1.as_deref(), Some("name_match"));
+    assert_eq!(outcome(&r, org), kept("narrower_reference", None));
+}
+
+/// Shared work takes the organization into the team after its author, which it
+/// does not hold back; with other private work of the author's it stays.
+#[sqlx::test(migrations = "../../migrations")]
+async fn sharing_moves_the_organization_with_its_author(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-orgs").await;
+    let (_s, gs) = fixture::seed_agent_with_group(&pool, "aw-orgs-s").await;
+    let team = team_of(&pool, a).await;
+    let d = doc(&pool, a, ga, "aw-orgs-1", None, "Ada Invented").await;
+    let org = organization(&pool, Some(ga), "wexcombe_institute").await;
+    let link = credited(&pool, d.node, d.claim, Some(org))
+        .await
+        .expect("edge");
+    let r = act(&pool, a, &[d.claim], Some(team)).await;
+    assert_eq!(outcome(&r, d.node).0, "widened", "{r}");
+    assert_eq!(outcome(&r, org).0, "widened", "{r}");
+    assert_eq!(scope_of(&pool, org).await, Some(team));
+    for (groups, n) in [(vec![team], 1), (vec![gs], 0), (vec![], 0), (vec![ga], 0)] {
+        assert_eq!(reads(&pool, &groups, "agents", &[org]).await, n);
+        assert_eq!(reads(&pool, &groups, "edges", &[link]).await, n);
+    }
+
+    // The author moves; the organization another private claim's author names
+    // stays, and the affiliation stays readable to nobody new.
+    let e = doc(&pool, a, ga, "aw-orgs-2", None, "Bo Invented").await;
+    let kept_org = organization(&pool, Some(ga), "farrant_college").await;
+    let link = credited(&pool, e.node, e.claim, Some(kept_org))
+        .await
+        .expect("edge");
+    let private = fixture::seed_group_claim(&pool, a, ga, "stays private").await;
+    credited(&pool, a, private, Some(kept_org)).await;
+    let r = act(&pool, a, &[e.claim], Some(team)).await;
+    assert_eq!(outcome(&r, e.node).0, "widened", "{r}");
+    assert_eq!(outcome(&r, kept_org), kept("narrower_reference", None));
+    assert_eq!(reads(&pool, &[team], "agents", &[kept_org]).await, 0);
+    assert_eq!(reads(&pool, &[team], "edges", &[link]).await, 0);
+}
+
+/// An organization is never merged: the target's node of that name is
+/// reported, and an author of the name is no match for it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_organization_of_a_known_name_is_reported_and_kept(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-orgn").await;
+    let known = organization(&pool, None, "wexcombe_institute").await;
+    node(&pool, None, "Orgfarrant College", "").await;
+    let claim = fixture::seed_group_claim(&pool, a, ga, "a finding").await;
+    let same = organization(&pool, Some(ga), "wexcombe_institute").await;
+    let new = organization(&pool, Some(ga), "farrant_college").await;
+    credited(&pool, a, claim, Some(same)).await;
+    credited(&pool, a, claim, Some(new)).await;
+    let r = publicize(&pool, a, &[claim]).await;
+    assert_eq!(outcome(&r, same), kept("name_match", Some(known)));
+    assert_eq!(scope_of(&pool, same).await, Some(ga));
+    assert_eq!(outcome(&r, new).0, "widened");
+    let merges: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_merges")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(merges, 0);
 }
 
 // ===========================================================================

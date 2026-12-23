@@ -19,6 +19,10 @@
 --     is reported (`name_match`). A name is not an identity;
 --   * neither: the node is widened in place.
 --
+-- An organisation those authors are affiliated with follows after them, in
+-- place and never merged, once everything its authors are credited on may be
+-- read there: an affiliation does not say which claim it was recorded for.
+--
 -- A merge moves every edge of the node, keeps the merged row in its group
 -- under a retired key, and leaves one `agent_merges` row: the audit, the
 -- revert record and the redirect. `epigraph_revert_agent_merge` puts the rows
@@ -38,11 +42,13 @@
 -- ===================================================================
 -- 3. WHAT A NODE IS KEPT FOR (`why`)
 --
---   principal, organisation   not an author record of the ingest
+--   principal, organisation   not an author record of the ingest; an
+--                             organisation listed as an author itself
 --   conflicting_orcid         its edges record two ORCIDs
 --   author_replacement        an operator replaced it on a document, and the
 --                             replacement names it by id
---   narrower_reference        (share) it also touches work the team cannot read
+--   narrower_reference        (share) it also touches work the team cannot read;
+--                             an organisation: so does one of its authors
 --   kept_distinct             the pair was separated by a revert
 --   name_match                see above
 --   identity_held             (share) another node of the team has its key
@@ -176,46 +182,104 @@ END $$;
 -- WHICH AUTHORS FOLLOW AN ACT. The author nodes of the groups the act's claims
 -- left that assert one of the claims, or are listed on a document that was
 -- widened or merged with them. The first arm takes the author of a published
--- claim along even while the document stays private.
+-- claim along even while the document stays private. `affiliated`: an
+-- organisation of those groups that one of these authors, or anyone credited on
+-- one of the claims, is affiliated with.
 CREATE FUNCTION public.epigraph_author_widening_candidates(
     p_claims uuid[], p_papers uuid[], p_from uuid[])
-RETURNS TABLE (agent_id uuid)
+RETURNS TABLE (agent_id uuid, affiliated boolean)
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
-    SELECT a.id FROM public.agents a
-     WHERE a.scope_group_id = ANY (p_from)
-       AND a.id IN (
-            SELECT e.source_id FROM public.edges e
-             WHERE e.source_type = 'agent' AND e.relationship = 'asserts'
-               AND e.target_type = 'claim' AND e.target_id = ANY (p_claims)
-               AND (e.valid_to IS NULL OR e.valid_to > now())
-            UNION
-            SELECT e.source_id FROM public.edges e
-             WHERE e.source_type = 'agent' AND e.relationship = 'authored'
-               AND e.target_type = 'paper' AND e.target_id = ANY (p_papers)
-               AND (e.valid_to IS NULL OR e.valid_to > now()))
+    WITH author AS (
+        SELECT a.id FROM public.agents a
+         WHERE a.scope_group_id = ANY (p_from)
+           AND a.id IN (
+                SELECT e.source_id FROM public.edges e
+                 WHERE e.source_type = 'agent' AND e.relationship = 'asserts'
+                   AND e.target_type = 'claim' AND e.target_id = ANY (p_claims)
+                   AND (e.valid_to IS NULL OR e.valid_to > now())
+                UNION
+                SELECT e.source_id FROM public.edges e
+                 WHERE e.source_type = 'agent' AND e.relationship = 'authored'
+                   AND e.target_type = 'paper' AND e.target_id = ANY (p_papers)
+                   AND (e.valid_to IS NULL OR e.valid_to > now()))
+    ), credited AS (
+        SELECT author.id FROM author
+        UNION
+        SELECT e.source_id FROM public.edges e
+         WHERE e.source_type = 'agent' AND lower(e.relationship) = 'authored'
+           AND e.target_type = 'claim' AND e.target_id = ANY (p_claims)
+           AND (e.valid_to IS NULL OR e.valid_to > now())
+        UNION
+        SELECT e.target_id FROM public.edges e
+         WHERE e.target_type = 'agent' AND lower(e.relationship) = 'attributed_to'
+           AND e.source_type = 'claim' AND e.source_id = ANY (p_claims)
+           AND (e.valid_to IS NULL OR e.valid_to > now())
+    )
+    SELECT author.id, false FROM author
+    UNION ALL
+    SELECT o.id, true FROM public.agents o
+     WHERE o.scope_group_id = ANY (p_from)
+       AND ('organization' = ANY (o.labels) OR o.display_name LIKE 'org:%')
+       AND o.id NOT IN (SELECT author.id FROM author)
+       AND o.id IN (SELECT e.target_id FROM public.edges e
+                     WHERE e.source_type = 'agent' AND e.target_type = 'agent'
+                       AND lower(e.relationship) = 'affiliated_with'
+                       AND e.source_id IN (SELECT credited.id FROM credited)
+                       AND (e.valid_to IS NULL OR e.valid_to > now()))
 $$;
 
 -- WHAT KEEPS AN AUTHOR OUT OF A SHARE. Anything at the far end of one of its
--- edges that the team could not read: the group keeps its author. A publicize
--- (`p_to_group` NULL) has no such case, for a private row's edge stays private.
+-- edges that the team could not read: the group keeps its author. An
+-- organisation it is affiliated with does not count, being no work of its. A
+-- publicize (`p_to_group` NULL) has no such case, for a private row's edge
+-- stays private.
+-- An ORGANISATION is asked on both acts, after the authors moved: everyone
+-- affiliated with it must be readable in the target, and so must every claim
+-- and document they are credited on.
 CREATE FUNCTION public.epigraph_author_narrower_reference(p_agent uuid, p_to_group uuid)
 RETURNS boolean
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
-    SELECT p_to_group IS NOT NULL AND EXISTS (
-        SELECT 1
-          FROM (SELECT e.target_id AS id, e.target_type AS type FROM public.edges e
-                 WHERE e.source_type = 'agent' AND e.source_id = p_agent
-                UNION
-                SELECT e.source_id, e.source_type FROM public.edges e
-                 WHERE e.target_type = 'agent' AND e.target_id = p_agent) o
-          CROSS JOIN LATERAL public.epigraph_node_tenancy(o.id, o.type) t
+    WITH far AS (
+        SELECT e.target_id AS id, e.target_type AS type, lower(e.relationship) AS rel
+          FROM public.edges e WHERE e.source_type = 'agent' AND e.source_id = p_agent
+        UNION
+        SELECT e.source_id, e.source_type, lower(e.relationship)
+          FROM public.edges e WHERE e.target_type = 'agent' AND e.target_id = p_agent
+    ), org AS (
+        SELECT a.id FROM public.agents a
+         WHERE a.id IN (SELECT far.id FROM far WHERE far.type = 'agent' UNION ALL SELECT p_agent)
+           AND ('organization' = ANY (a.labels) OR a.display_name LIKE 'org:%')
+    ), asked AS (
+        SELECT far.id, far.type FROM far
+         WHERE EXISTS (SELECT 1 FROM org WHERE org.id = p_agent)
+            OR (p_to_group IS NOT NULL
+                AND NOT (far.rel = 'affiliated_with' AND far.type = 'agent'
+                         AND EXISTS (SELECT 1 FROM org WHERE org.id = far.id)))
+        UNION
+        SELECT CASE WHEN e.source_id = far.id AND e.source_type = 'agent'
+                    THEN e.target_id ELSE e.source_id END,
+               CASE WHEN e.source_id = far.id AND e.source_type = 'agent'
+                    THEN e.target_type ELSE e.source_type END
+          FROM far
+          JOIN public.edges e ON (e.source_type = 'agent' AND e.source_id = far.id
+                                  AND e.target_type IN ('claim', 'paper'))
+                              OR (e.target_type = 'agent' AND e.target_id = far.id
+                                  AND e.source_type IN ('claim', 'paper'))
+         WHERE far.type = 'agent' AND far.rel = 'affiliated_with'
+           AND EXISTS (SELECT 1 FROM org WHERE org.id = p_agent)
+           AND lower(e.relationship) IN ('asserts', 'authored', 'attributed_to')
+    )
+    SELECT EXISTS (
+        SELECT 1 FROM asked
+          CROSS JOIN LATERAL public.epigraph_node_tenancy(asked.id, asked.type) t
          WHERE t.v = 'group' AND t.g IS DISTINCT FROM p_to_group)
 $$;
 
 -- WHAT COUNTS AS THE SAME NAME. For each of `p_agents`, a node of the target
 -- scope with the same name, spelled as the ingest compares names
 -- (`epigraph_author_name_key`), whether or not either has an ORCID. A match
--- changes nothing: the act leaves both nodes as they are and reports it.
+-- changes nothing: the act leaves both nodes as they are and reports it. An
+-- organisation is compared with organisations only.
 CREATE FUNCTION public.epigraph_author_name_key(p_name text)
 RETURNS text
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
@@ -228,14 +292,17 @@ CREATE FUNCTION public.epigraph_author_name_matches(p_agents uuid[], p_to_group 
 RETURNS TABLE (agent_id uuid, other_agent_id uuid)
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT DISTINCT ON (n.id) n.id, o.id
-      FROM (SELECT a.id, public.epigraph_author_name_key(a.display_name) AS k
+      FROM (SELECT a.id, public.epigraph_author_name_key(a.display_name) AS k,
+                   'organization' = ANY (a.labels) OR COALESCE(a.display_name LIKE 'org:%', false)
+                       AS org
               FROM public.agents a WHERE a.id = ANY (p_agents)) n
-      JOIN (SELECT a.id, a.created_at, public.epigraph_author_name_key(a.display_name) AS k
+      JOIN (SELECT a.id, a.created_at, public.epigraph_author_name_key(a.display_name) AS k,
+                   'organization' = ANY (a.labels) OR COALESCE(a.display_name LIKE 'org:%', false)
+                       AS org
               FROM public.agents a
              WHERE a.scope_group_id IS NOT DISTINCT FROM p_to_group
                AND a.key_kind = 'seed-derived' AND a.agent_type IS DISTINCT FROM 'role'
-               AND NOT ('organization' = ANY (a.labels))
-               AND NOT (a.id = ANY (p_agents))) o ON o.k = n.k
+               AND NOT (a.id = ANY (p_agents))) o ON o.k = n.k AND o.org = n.org
      WHERE NOT EXISTS (SELECT 1 FROM public.agent_merges m
                         WHERE m.merged_agent_id = o.id AND m.reverted_at IS NULL)
      ORDER BY n.id, o.created_at, o.id
@@ -669,7 +736,8 @@ DECLARE
     v_groups uuid[] := COALESCE(public.epigraph_session_groups(), ARRAY[]::uuid[]);
     v_bypass boolean := public.epigraph_bypass();
     v_lock text;
-    v_ids uuid[];
+    v_ids uuid[];          -- authors first, then the organisations
+    v_affiliated uuid[];   -- the organisations
     v_id uuid;
     r record;
     v_orcids text[];
@@ -691,7 +759,7 @@ BEGIN
                         'act''s shape', p_act, p_to_group
             USING ERRCODE = '22023';
     END IF;
-    SELECT array_agg(c.agent_id ORDER BY c.agent_id) INTO v_ids
+    SELECT array_agg(c.agent_id) INTO v_ids
       FROM public.epigraph_author_widening_candidates(p_claims, p_papers, p_from) c;
     IF v_ids IS NULL THEN
         RETURN;
@@ -712,7 +780,8 @@ BEGIN
         PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(v_lock, 0));
     END LOOP;
     PERFORM 1 FROM public.agents a WHERE a.id = ANY (v_ids) ORDER BY a.id FOR UPDATE;
-    SELECT array_agg(c.agent_id ORDER BY c.agent_id) INTO v_ids
+    SELECT array_agg(c.agent_id ORDER BY c.affiliated, c.agent_id),
+           array_agg(c.agent_id) FILTER (WHERE c.affiliated) INTO v_ids, v_affiliated
       FROM public.epigraph_author_widening_candidates(p_claims, p_papers, p_from) c
      WHERE c.agent_id = ANY (v_ids);
     IF v_ids IS NULL THEN
@@ -741,8 +810,14 @@ BEGIN
         v_name := public.epigraph_author_name_key(r.display_name);
         v_orcids := public.epigraph_author_recorded_orcids(v_id);
         v_orcid := v_orcids[1];
+        v_why := public.epigraph_author_hold(v_id);
+        IF v_id = ANY (v_affiliated) THEN
+            v_name := 'org:' || v_name;
+            v_orcid := NULL;
+            v_why := NULLIF(v_why, 'organisation');
+        END IF;
         v_why := COALESCE(
-            public.epigraph_author_hold(v_id),
+            v_why,
             CASE WHEN public.epigraph_author_is_replaced(v_id) THEN 'author_replacement'
                  WHEN public.epigraph_author_narrower_reference(v_id, p_to_group)
                  THEN 'narrower_reference' END);

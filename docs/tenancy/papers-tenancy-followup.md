@@ -247,9 +247,16 @@ the authors, in one transaction. The authors considered are the source groups' n
 * **A document stays private while one of its claims is** (406). Its authors are named all the
   same once one claim is published: the claim's own `asserts` edge names them. The document's
   `authored` edges stay the group's.
-* **Share** moves an author only when everything its node touches is readable by the team;
-  otherwise it is `narrower_reference`.
-* **Undoing the act** (`narrow_claims`) does not move an author back.
+* **Share** moves an author only when everything its node touches, its organizations aside, is
+  readable by the team; otherwise it is `narrower_reference`.
+* **An organization** (label `organization`) that one of these authors, or anyone credited on a
+  moved claim, is affiliated with follows after the authors, its `AFFILIATED_WITH` edges with it.
+  It is widened in place and never merged; the target scope's node of its name is a `name_match`.
+  The affiliation does not record which claim it came with, so on both acts the organization
+  stays, as `narrower_reference`, until everyone affiliated with it, and every claim and document
+  they are credited on, is readable in the target. An organization listed as an author itself is
+  `organisation`.
+* **Undoing the act** (`narrow_claims`) does not move an author or an organization back.
 
 ### Merge, redirect, revert
 

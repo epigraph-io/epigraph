@@ -444,3 +444,68 @@ async fn a_reverted_merge_is_not_made_again(pool: PgPool) {
     );
     assert_eq!(authors_of(&pool, "r-two").await, [node]);
 }
+
+/// The organization a document's author is affiliated with, the group's own
+/// node, is read by the team alone until the document is published, and by
+/// everybody after. Mutation: leave organizations out of
+/// `epigraph_author_widening_candidates`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publishing_a_document_publishes_its_authors_organization(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    let team = VisibilityChoice::Team(Some(p.team));
+    let author = ingest(
+        &pool,
+        &server,
+        p.admin,
+        "org",
+        ("Perrin Oakhollow", None),
+        team,
+    )
+    .await;
+    let org: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, key_kind, labels, scope_group_id, \
+                             scoped_name_key) \
+         VALUES (sha256('org-row'), 'org:wexcombe_institute', 'seed-derived', \
+                 ARRAY['organization'], $1, sha256('org-key')) RETURNING id",
+    )
+    .bind(p.team)
+    .fetch_one(&pool)
+    .await
+    .expect("the team's organization node");
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'agent', $2, 'agent', 'AFFILIATED_WITH')",
+    )
+    .bind(author)
+    .bind(org)
+    .execute(&pool)
+    .await
+    .expect("affiliation");
+
+    for person in [p.admin, p.member, p.by_role] {
+        assert_eq!(card(&pool, &server, person, org).await, Ok(org));
+    }
+    assert!(card(&pool, &server, p.stranger, org).await.is_err());
+
+    let done = publicize(&pool, &server, p.admin, "org", false).await;
+    let outcomes: Vec<(&str, &str)> = done["authors"]
+        .as_array()
+        .expect("authors")
+        .iter()
+        .map(|a| {
+            (
+                a["agent_id"].as_str().expect("id"),
+                a["outcome"].as_str().expect("outcome"),
+            )
+        })
+        .collect();
+    let (author, id) = (author.to_string(), org.to_string());
+    assert_eq!(
+        outcomes,
+        [(author.as_str(), "widened"), (id.as_str(), "widened")]
+    );
+    for person in [p.admin, p.member, p.by_role, p.stranger] {
+        assert_eq!(card(&pool, &server, person, org).await, Ok(org));
+    }
+}
