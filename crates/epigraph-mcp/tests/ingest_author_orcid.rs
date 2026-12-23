@@ -1208,6 +1208,82 @@ async fn a_later_orcid_leaves_another_ingesters_author_beside_it(pool: PgPool) {
     assert_eq!(node(&own[0]), by_name, "{own:?}");
 }
 
+/// An ORCID credits its author at once, also when that author is linked to a
+/// registered person. Naming the person by `agent_id` still waits for their
+/// countersignature.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_orcid_credits_a_registered_person_at_once_and_an_agent_id_waits(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let ingester = agent(&pool, "orcid-registered").await;
+    let (person, _) = fixture::seed_human_operator(&pool, "Vera Lindqvist").await;
+    sqlx::query(
+        "UPDATE agents SET display_name = 'Vera Lindqvist', profile_visibility = 'public', \
+                profile_public_consented_at = now() WHERE id = $1",
+    )
+    .bind(person)
+    .execute(&pool)
+    .await
+    .expect("a public profile");
+    let (custodian, _) = fixture::seed_human_operator(&pool, "Custodian").await;
+    fixture::make_custodian(&pool, custodian).await;
+
+    let entry = json!([{"name": "Vera Lindqvist", "orcid": ORCID_A}]);
+    let first = ingest(
+        &pool,
+        &server,
+        ingester,
+        "10.9999/orcid-person-1",
+        entry.clone(),
+    )
+    .await;
+    let author = node(&first[0]);
+    tools::agent_lookup::link_agent_identity(
+        &server,
+        &Viewer::resolve(&pool, custodian).await.expect("viewer"),
+        tools::agent_lookup::LinkAgentIdentityParams {
+            ingest_agent_id: author.to_string(),
+            human_agent_id: person.to_string(),
+            reason: "the same person".to_string(),
+        },
+    )
+    .await
+    .expect("link");
+    let linked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM agent_identity_links \
+          WHERE ingest_agent_id = $1 AND human_agent_id = $2)",
+    )
+    .bind(author)
+    .bind(person)
+    .fetch_one(&pool)
+    .await
+    .expect("link row");
+    assert!(linked, "CALIBRATION: the author is linked to the person");
+
+    let doi = "10.9999/orcid-person-2";
+    let by_orcid = ingest(&pool, &server, ingester, doi, entry).await;
+    assert_eq!(by_orcid[0]["action"], "reused_orcid", "{by_orcid:?}");
+    assert_eq!(node(&by_orcid[0]), author);
+    assert_eq!(by_orcid[0]["attribution"], "orcid", "{by_orcid:?}");
+    assert_eq!(by_orcid[0]["asserts_claims"], true, "{by_orcid:?}");
+    let (authored, asserted) = credit(&pool, author, doi).await;
+    assert_eq!(authored, 1);
+    assert!(asserted > 0, "credited with the paper's claims");
+
+    let doi = "10.9999/orcid-person-3";
+    let by_id = ingest(
+        &pool,
+        &server,
+        ingester,
+        doi,
+        json!([{"name": "Vera Lindqvist", "agent_id": person}]),
+    )
+    .await;
+    assert_eq!(node(&by_id[0]), person);
+    assert_eq!(by_id[0]["attribution"], "pending_countersign", "{by_id:?}");
+    assert_eq!(by_id[0]["asserts_claims"], false, "{by_id:?}");
+    assert_eq!(credit(&pool, person, doi).await, (1, 0));
+}
+
 /// A group's ingest matches on ORCID inside the group: its own node, not the
 /// public one and not another group's, and no outsider can read it.
 #[sqlx::test(migrations = "../../migrations")]
