@@ -924,7 +924,8 @@ enum Command {
         #[arg(long)]
         reason: String,
         /// Also revoke every writer/admin row the client's agent holds in a
-        /// group its operator does not write (listed as FOREIGN-WRITE either way).
+        /// group its operator does not write (listed as FOREIGN-WRITE either
+        /// way). A group's last admin row is kept and reported.
         #[arg(long)]
         revoke_foreign_writes: bool,
         /// Commit. Without it, the call and its audit row roll back.
@@ -1003,7 +1004,8 @@ enum Command {
         #[arg(long)]
         operator: Uuid,
         /// Also revoke every writer/admin row the agent holds in a group its
-        /// operator does not write (listed as FOREIGN-WRITE either way).
+        /// operator does not write (listed as FOREIGN-WRITE either way). A
+        /// group's last admin row is kept and reported.
         #[arg(long)]
         revoke_foreign_writes: bool,
         /// Perform the link. Without it, everything runs in a transaction that

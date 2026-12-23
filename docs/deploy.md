@@ -2738,7 +2738,10 @@ workflow-ingest system agent, arm, and smoke-test.
      is recorded but does not bind (`ALLOWED-BUT-INEFFECTIVE`);
      `revoke-author-binding-client` ends it.
    - Read `link`'s `FOREIGN-WRITE` lines (writer rows in groups the operator
-     does not write) and decide each; `--revoke-foreign-writes` revokes them.
+     does not write) and decide each; `--revoke-foreign-writes` revokes them
+     and writes one `operator.foreign_writes_revoked` row to `security_events`.
+     A row that is its group's LAST admin is kept and says so: make another
+     member an admin first, then re-run.
    - Linking a SHARED system identity (the workflow-ingest agent) to one
      human makes that human own every workflow row, and the request paths
      then refuse other humans' callers.
