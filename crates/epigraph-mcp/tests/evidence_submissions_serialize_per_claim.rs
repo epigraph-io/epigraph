@@ -7,6 +7,14 @@
 //! evidence route does) and stays open; the real tool then runs in a task until
 //! it is seen waiting on a lock; A commits. A TWIN claim is given the same two
 //! writes one after the other, and the two caches must be equal.
+//!
+//! A fold locks the claim's row itself, so equal caches do not show that a tool
+//! took it FIRST. Three tests do, each through something else the order
+//! decides: what the tool read ([`report_workflow_outcome_reads_the_claim_after_an_overlapping_write`]),
+//! which rows it holds while it waits
+//! ([`submit_ds_evidence_holds_no_bba_row_while_it_waits_for_the_claim`]), and
+//! what a caller who lost the claim meanwhile is told
+//! ([`submit_ds_evidence_answers_not_found_when_the_claim_was_narrowed_meanwhile`]).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -17,8 +25,11 @@ use common::*;
 use epigraph_auth::{AuthContext, ClientType};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{MassFunctionRepository, ScopedPool, SessionGucMode};
+use epigraph_mcp::errors::McpError;
 use epigraph_mcp::server::EpiGraphMcpFull;
-use epigraph_mcp::types::{SubmitDsEvidenceParams, UpdateWithEvidenceParams};
+use epigraph_mcp::types::{
+    ReportWorkflowOutcomeParams, SubmitDsEvidenceParams, UpdateWithEvidenceParams,
+};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 use std::time::{Duration, Instant};
@@ -31,6 +42,7 @@ type Cache = (Option<f64>, Option<f64>, Option<f64>, Option<Uuid>);
 enum Tool {
     UpdateWithEvidence,
     SubmitDsEvidence,
+    ReportWorkflowOutcome,
 }
 
 #[derive(Clone)]
@@ -41,6 +53,8 @@ struct World {
     /// Two writers of the claims' owner group.
     first: Uuid,
     second: Uuid,
+    /// An agent outside it.
+    stranger: Uuid,
     frame: Uuid,
     claim: Uuid,
     twin: Uuid,
@@ -98,6 +112,7 @@ async fn world(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) -> World {
 
     let (first, group) = fixture::seed_agent_with_group(&pool, "mcp-serial-first").await;
     let (second, _) = fixture::seed_agent_with_group(&pool, "mcp-serial-second").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "mcp-serial-stranger").await;
     sqlx::query(
         "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
          VALUES ($1, $2, ''::bytea, 0, 'writer')",
@@ -122,6 +137,7 @@ async fn world(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) -> World {
         server,
         first,
         second,
+        stranger,
         frame,
         claim,
         twin,
@@ -157,29 +173,43 @@ async fn open_submission<'a>(
     tx
 }
 
-/// The real tool, called by `w.second` over HTTP auth.
-async fn call(w: World, tool: Tool, claim: Uuid) {
-    let viewer = Viewer::resolve(&w.pool, w.second).await.expect("resolve B");
-    let auth = human(w.second);
-    match tool {
-        Tool::UpdateWithEvidence => epigraph_mcp::tools::claims::update_with_evidence(
-            &w.server,
-            &viewer,
-            UpdateWithEvidenceParams {
-                claim_id: claim.to_string(),
-                canonical_name: None,
-                step_index: None,
-                evidence_data: "an overlapping observation".into(),
-                evidence_type: "empirical".into(),
-                supports: true,
-                strength: 0.8,
-                source_url: None,
-                labels: Vec::new(),
-            },
-            Some(&auth),
-        )
+/// The real tool, called by `w.second` over HTTP auth; insist it succeeds.
+async fn call(w: World, tool: Tool, claim: Uuid) -> serde_json::Value {
+    let caller = w.second;
+    call_as(w, caller, tool, claim)
         .await
-        .map(drop),
+        .unwrap_or_else(|e| panic!("{tool:?}: {e:?}"))
+}
+
+/// The real tool, called by `caller` over HTTP auth.
+async fn call_as(
+    w: World,
+    caller: Uuid,
+    tool: Tool,
+    claim: Uuid,
+) -> Result<serde_json::Value, McpError> {
+    let viewer = Viewer::resolve(&w.pool, caller).await.expect("resolve B");
+    let auth = human(caller);
+    match tool {
+        Tool::UpdateWithEvidence => {
+            epigraph_mcp::tools::claims::update_with_evidence(
+                &w.server,
+                &viewer,
+                UpdateWithEvidenceParams {
+                    claim_id: claim.to_string(),
+                    canonical_name: None,
+                    step_index: None,
+                    evidence_data: "an overlapping observation".into(),
+                    evidence_type: "empirical".into(),
+                    supports: true,
+                    strength: 0.8,
+                    source_url: None,
+                    labels: Vec::new(),
+                },
+                Some(&auth),
+            )
+            .await
+        }
         Tool::SubmitDsEvidence => {
             let params: SubmitDsEvidenceParams = serde_json::from_value(serde_json::json!({
                 "claim_id": claim, "frame_id": w.frame, "hypothesis_index": 0,
@@ -188,10 +218,23 @@ async fn call(w: World, tool: Tool, claim: Uuid) {
             .expect("SubmitDsEvidenceParams");
             epigraph_mcp::tools::ds::submit_ds_evidence(&w.server, &viewer, params, Some(&auth))
                 .await
-                .map(drop)
+        }
+        Tool::ReportWorkflowOutcome => {
+            let params: ReportWorkflowOutcomeParams = serde_json::from_value(serde_json::json!({
+                "workflow_id": claim, "success": true, "execution_log": [],
+                "outcome_details": "an overlapping run",
+            }))
+            .expect("ReportWorkflowOutcomeParams");
+            epigraph_mcp::tools::workflows::report_workflow_outcome(
+                &w.server,
+                &viewer,
+                params,
+                Some(&auth),
+            )
+            .await
         }
     }
-    .unwrap_or_else(|e| panic!("{tool:?}: {e:?}"));
+    .map(|r| first_text(&r))
 }
 
 async fn cache(w: &World, claim: Uuid) -> Cache {
@@ -278,4 +321,159 @@ async fn submit_ds_evidence_folds_an_overlapping_submission(
     conn_opts: PgConnectOptions,
 ) {
     overlap(world(pool_opts, conn_opts).await, Tool::SubmitDsEvidence).await;
+}
+
+/// The outcome's answer and its truth update start from the claim as the
+/// overlapping write left it, not as it was when the report arrived.
+#[sqlx::test(migrations = "../../migrations")]
+async fn report_workflow_outcome_reads_the_claim_after_an_overlapping_write(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    const LEFT_BY_A: f64 = 0.8;
+    let w = world(pool_opts, conn_opts).await;
+    let viewer = Viewer::resolve(&w.pool, w.first).await.expect("resolve A");
+    // A's write: its BBA, the refold, and a new truth value.
+    let open = |claim: Uuid| {
+        let (w, viewer) = (&w, &viewer);
+        async move {
+            let mut tx = open_submission(w, viewer, claim).await;
+            sqlx::query("UPDATE claims SET truth_value = $2 WHERE id = $1")
+                .bind(claim)
+                .bind(LEFT_BY_A)
+                .execute(&mut *tx)
+                .await
+                .expect("A sets the truth value");
+            tx
+        }
+    };
+    let truth = |claim: Uuid| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, f64>("SELECT truth_value FROM claims WHERE id = $1")
+                .bind(claim)
+                .fetch_one(&pool)
+                .await
+                .expect("read the truth value")
+        }
+    };
+
+    open(w.twin).await.commit().await.expect("the twin's first");
+    let sequential = call(w.clone(), Tool::ReportWorkflowOutcome, w.twin).await;
+    assert_eq!(
+        sequential["truth_before"].as_f64(),
+        Some(LEFT_BY_A),
+        "CALIBRATION: {sequential}"
+    );
+
+    let a = open(w.claim).await;
+    let b = tokio::spawn(call(w.clone(), Tool::ReportWorkflowOutcome, w.claim));
+    until_blocked(&w.pool, &b).await;
+    a.commit().await.expect("commit A");
+    let overlapped = tokio::time::timeout(Duration::from_secs(60), b)
+        .await
+        .expect("the tool hung")
+        .expect("the tool's report");
+
+    for field in ["truth_before", "truth_after"] {
+        assert_eq!(
+            overlapped[field], sequential[field],
+            "{field}: {overlapped} against {sequential}"
+        );
+    }
+    assert_eq!(cache(&w, w.claim).await, cache(&w, w.twin).await);
+    assert_eq!(truth(w.claim).await, truth(w.twin).await);
+}
+
+/// No deadlock with a writer that locks the claim row and then its BBAs (a
+/// visibility change): the tool waits for the claim holding no BBA row. The
+/// caller RESUBMITS, so its store updates a row the other writer also needs.
+#[sqlx::test(migrations = "../../migrations")]
+async fn submit_ds_evidence_holds_no_bba_row_while_it_waits_for_the_claim(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    call(w.clone(), Tool::SubmitDsEvidence, w.claim).await;
+    // The caller's row as an earlier, different submission left it, so the
+    // resubmission writes it.
+    let changed = sqlx::query(
+        "UPDATE mass_functions SET masses = '{\"0\": 0.2, \"0,1\": 0.8}' WHERE claim_id = $1",
+    )
+    .bind(w.claim)
+    .execute(&w.pool)
+    .await
+    .expect("seed the earlier submission");
+    assert_eq!(changed.rows_affected(), 1, "CALIBRATION: one BBA");
+
+    let mut a = w.pool.begin().await.expect("begin A");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(w.claim)
+        .execute(&mut *a)
+        .await
+        .expect("A locks the claim");
+    let b = tokio::spawn(call(w.clone(), Tool::SubmitDsEvidence, w.claim));
+    until_blocked(&w.pool, &b).await;
+    sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+        .bind(w.claim)
+        .execute(&mut *a)
+        .await
+        .expect("A changes the claim and its BBAs while the tool waits");
+    a.commit().await.expect("commit A");
+    tokio::time::timeout(Duration::from_secs(60), b)
+        .await
+        .expect("the tool hung")
+        .expect("the tool's resubmission");
+
+    let rows: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT visibility::text, (masses->>'0')::float8 FROM mass_functions WHERE claim_id = $1",
+    )
+    .bind(w.claim)
+    .fetch_all(&w.pool)
+    .await
+    .expect("read the BBAs");
+    assert_eq!(
+        rows,
+        vec![("group".to_string(), 0.5)],
+        "both writes landed: the visibility reached the BBA and the resubmission replaced it"
+    );
+}
+
+/// A claim narrowed out of the caller's audience while the call waited is
+/// "not found", word for word what a call made afterwards is told, and
+/// nothing is stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn submit_ds_evidence_answers_not_found_when_the_claim_was_narrowed_meanwhile(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let submit = || call_as(w.clone(), w.stranger, Tool::SubmitDsEvidence, w.claim);
+
+    let mut a = w.pool.begin().await.expect("begin A");
+    sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+        .bind(w.claim)
+        .execute(&mut *a)
+        .await
+        .expect("A narrows the claim");
+    let b = tokio::spawn(submit());
+    until_blocked(&w.pool, &b).await;
+    a.commit().await.expect("commit A");
+    let overlapped = tokio::time::timeout(Duration::from_secs(60), b)
+        .await
+        .expect("the tool hung")
+        .expect("the task")
+        .expect_err("the caller no longer reads the claim");
+    let afterwards = submit().await.expect_err("nor afterwards");
+
+    assert_eq!(
+        (overlapped.code, &overlapped.message),
+        (afterwards.code, &afterwards.message),
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE claim_id = $1")
+        .bind(w.claim)
+        .fetch_one(&w.pool)
+        .await
+        .expect("count the BBAs");
+    assert_eq!(stored, 0, "nothing was stored");
 }

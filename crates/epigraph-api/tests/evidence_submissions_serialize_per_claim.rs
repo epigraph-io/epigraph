@@ -22,7 +22,13 @@
 //! [`the_route_holds_no_bba_row_while_it_waits_for_the_claim`] is the lock-order
 //! half: a writer that takes the claim row first and its BBAs after it (a seal,
 //! a visibility change) must not deadlock with a resubmission, which updates an
-//! existing BBA row.
+//! existing BBA row. [`an_assessment_holds_no_bba_row_while_it_waits_for_the_claim`]
+//! and [`an_unretraction_holds_no_bba_row_while_it_waits_for_the_claim`] hold the
+//! two other HTTP writers to it.
+//!
+//! [`a_non_owner_reads_its_own_row_after_the_wait`] and
+//! [`a_claim_narrowed_during_the_wait_is_not_found`] show that what the route
+//! reads, it reads after the wait.
 #![cfg(feature = "db")]
 
 #[allow(dead_code)]
@@ -160,11 +166,27 @@ fn request(w: &World, claim: Uuid, agent: Uuid, support: f64) -> reqwest::Reques
         }))
 }
 
-async fn insist_created(request: reqwest::RequestBuilder) {
+/// The status and the JSON body (or the text of one that is not JSON).
+async fn answer(request: reqwest::RequestBuilder) -> (u16, serde_json::Value) {
     let resp = request.send().await.expect("the route answers");
-    let status = resp.status();
+    let status = resp.status().as_u16();
     let text = resp.text().await.expect("body");
-    assert_eq!(status, 201, "POST evidence must be 201: {text}");
+    let body = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+    (status, body)
+}
+
+async fn insist_created(request: reqwest::RequestBuilder) {
+    let (status, body) = answer(request).await;
+    assert_eq!(status, 201, "POST evidence must be 201: {body}");
+}
+
+/// `POST /api/v1/{path}` by `agent` with `body`.
+fn post(w: &World, path: &str, agent: Uuid, body: serde_json::Value) -> reqwest::RequestBuilder {
+    reqwest::Client::new()
+        .post(format!("http://{}/api/v1/{path}", w.addr))
+        .bearer_auth(common::mint_token_with_agent(&["claims:write"], agent))
+        .timeout(Duration::from_secs(90))
+        .json(&body)
 }
 
 /// `POST /frames/:id/evidence` with `{0: support, Θ: 1 - support}`; insist on
@@ -414,4 +436,200 @@ async fn the_route_holds_no_bba_row_while_it_waits_for_the_claim(
         vec![("group".to_string(), 0.7)],
         "both writes landed: the visibility reached the BBA and the resubmission replaced it"
     );
+}
+
+/// `make(claim)`'s request, made while a transaction holds the claim's row and
+/// then changes its visibility (which updates its BBAs), against the twin given
+/// the two in sequence: no deadlock, both land, the caches agree.
+async fn overlap_a_visibility_change(w: &World, make: impl Fn(Uuid) -> reqwest::RequestBuilder) {
+    let narrow = "UPDATE claims SET visibility = 'group' WHERE id = $1";
+    sqlx::query(narrow)
+        .bind(w.twin)
+        .execute(&w.pool)
+        .await
+        .expect("the twin's first");
+    let first_only = cache(w, w.twin).await;
+    let (status, body) = answer(make(w.twin)).await;
+    assert!((200..300).contains(&status), "the twin: {status} {body}");
+    let both = cache(w, w.twin).await;
+    assert_ne!(
+        first_only.0, both.0,
+        "CALIBRATION: the request moves the belief"
+    );
+
+    let mut a = w.pool.begin().await.expect("begin A");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(w.claim)
+        .execute(&mut *a)
+        .await
+        .expect("A locks the claim");
+    let b = tokio::spawn(answer(make(w.claim)));
+    until_blocked(&w.pool, &b).await;
+    sqlx::query(narrow)
+        .bind(w.claim)
+        .execute(&mut *a)
+        .await
+        .expect("A changes the claim and its BBAs while the route waits");
+    a.commit().await.expect("commit A");
+    let (status, body) = tokio::time::timeout(Duration::from_secs(60), b)
+        .await
+        .expect("the route hung")
+        .expect("the task");
+    assert!((200..300).contains(&status), "{status} {body}");
+
+    assert_eq!(cache(w, w.claim).await, both);
+    let public: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mass_functions WHERE claim_id = $1 AND visibility = 'public'",
+    )
+    .bind(w.claim)
+    .fetch_one(&w.pool)
+    .await
+    .expect("read the BBAs");
+    assert_eq!(public, 0, "the visibility reached every BBA");
+}
+
+/// As above for `POST /claims/:id/assess`: the caller assesses AGAIN, so its
+/// store updates its own earlier row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_assessment_holds_no_bba_row_while_it_waits_for_the_claim(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let assess = |claim: Uuid, confidence: f64| {
+        post(
+            &w,
+            &format!("claims/{claim}/assess"),
+            w.writers[1],
+            serde_json::json!({
+                "evidence_type": "empirical", "methodology": "instrumental",
+                "confidence": confidence, "supports": true, "frame_id": w.frame,
+            }),
+        )
+    };
+    for id in [w.claim, w.twin] {
+        let (status, body) = answer(assess(id, 0.4)).await;
+        assert!((200..300).contains(&status), "assess: {status} {body}");
+    }
+    overlap_a_visibility_change(&w, |claim| assess(claim, 0.9)).await;
+}
+
+/// As above for `POST /mass-functions/:id/unretract`, which updates the row it
+/// restores.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unretraction_holds_no_bba_row_while_it_waits_for_the_claim(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let agent = w.writers[1];
+    let mut row_of = std::collections::HashMap::new();
+    for id in [w.claim, w.twin] {
+        submit(&w, id, agent, 0.6).await;
+        let row: Uuid = sqlx::query_scalar(
+            "SELECT id FROM mass_functions WHERE claim_id = $1 AND source_agent_id = $2",
+        )
+        .bind(id)
+        .bind(agent)
+        .fetch_one(&w.pool)
+        .await
+        .expect("the row to retract");
+        let (status, body) = answer(post(
+            &w,
+            &format!("mass-functions/{row}/retract"),
+            agent,
+            serde_json::json!({"reason": "overlap fixture"}),
+        ))
+        .await;
+        assert!((200..300).contains(&status), "retract: {status} {body}");
+        row_of.insert(id, row);
+    }
+    overlap_a_visibility_change(&w, |claim| {
+        post(
+            &w,
+            &format!("mass-functions/{}/unretract", row_of[&claim]),
+            agent,
+            serde_json::json!({"reason": "restored"}),
+        )
+    })
+    .await;
+}
+
+/// A caller who does not own the public claim waits before it reads: its own
+/// row changes to the very masses it submits while it waits, so its submission
+/// changes nothing and says so.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_non_owner_reads_its_own_row_after_the_wait(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    submit(&w, w.claim, w.stranger, 0.2).await;
+    submit(&w, w.twin, w.stranger, 0.7).await;
+
+    let mut a = w.pool.begin().await.expect("begin A");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(w.claim)
+        .execute(&mut *a)
+        .await
+        .expect("A locks the claim");
+    let changed = sqlx::query(
+        "UPDATE mass_functions mf SET masses = other.masses \
+           FROM mass_functions other \
+          WHERE mf.claim_id = $1 AND other.claim_id = $2 \
+            AND mf.source_agent_id = $3 AND other.source_agent_id = $3",
+    )
+    .bind(w.claim)
+    .bind(w.twin)
+    .bind(w.stranger)
+    .execute(&mut *a)
+    .await
+    .expect("A changes the row");
+    assert_eq!(changed.rows_affected(), 1, "CALIBRATION: the caller's row");
+    let b = tokio::spawn(answer(request(&w, w.claim, w.stranger, 0.7)));
+    until_blocked(&w.pool, &b).await;
+    a.commit().await.expect("commit A");
+    let (status, body) = tokio::time::timeout(Duration::from_secs(60), b)
+        .await
+        .expect("the route hung")
+        .expect("the task");
+
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["write_outcome"], "unchanged", "{body}");
+}
+
+/// A claim narrowed out of the caller's audience while the route waited is the
+/// 404 a request made afterwards gets, and nothing is stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_narrowed_during_the_wait_is_not_found(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let mut a = w.pool.begin().await.expect("begin A");
+    sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+        .bind(w.claim)
+        .execute(&mut *a)
+        .await
+        .expect("A narrows the claim");
+    let b = tokio::spawn(answer(request(&w, w.claim, w.stranger, 0.7)));
+    until_blocked(&w.pool, &b).await;
+    a.commit().await.expect("commit A");
+    let overlapped = tokio::time::timeout(Duration::from_secs(60), b)
+        .await
+        .expect("the route hung")
+        .expect("the task");
+    let afterwards = answer(request(&w, w.claim, w.stranger, 0.7)).await;
+
+    assert_eq!(overlapped.0, 404, "{}", overlapped.1);
+    assert_eq!(overlapped, afterwards);
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mass_functions WHERE claim_id = $1 AND source_agent_id = $2",
+    )
+    .bind(w.claim)
+    .bind(w.stranger)
+    .fetch_one(&w.pool)
+    .await
+    .expect("count the caller's BBAs");
+    assert_eq!(stored, 0, "nothing was stored");
 }
