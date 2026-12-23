@@ -4709,6 +4709,498 @@ async fn a_private_move_refuses_another_persons_or_an_agents_personal_group_as_s
     std::fs::remove_dir_all(&dir).ok();
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// The personal-source override: `--override-personal-source <owner>`
+// ─────────────────────────────────────────────────────────────────────────────
+
+const OVERRIDE_REASON: &str = "the owner asked for these plans to move into the team";
+
+async fn member(pool: &PgPool, g: Uuid, agent: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(g)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
+/// One `reown-workflows` run under `--override-personal-source`.
+#[derive(Clone, Copy)]
+struct Ov<'a> {
+    names: &'a [&'a str],
+    /// `--from-group`; `None` omits it.
+    from: Option<Uuid>,
+    owner: Uuid,
+    target: Uuid,
+    operator: Uuid,
+    /// `--apply --confirm-count <n>`; `None` is a dry run.
+    confirm: Option<&'a str>,
+    /// `--ruling` and `--reason`.
+    ruling: bool,
+    /// The visibility flags (`PRIVATE` for a private move).
+    mode: &'a [&'a str],
+}
+
+impl<'a> Ov<'a> {
+    fn new(fx: &Fx, names: &'a [&'a str], from: Uuid, owner: Uuid) -> Self {
+        Self {
+            names,
+            from: Some(from),
+            owner,
+            target: fx.target,
+            operator: fx.operator,
+            confirm: None,
+            ruling: true,
+            mode: PRIVATE,
+        }
+    }
+}
+
+async fn ov_run(pool: &PgPool, dir: &Path, manifest: &Path, o: &Ov<'_>) -> Run {
+    let file = names_file(dir, o.names);
+    let (target, operator, owner) = (
+        o.target.to_string(),
+        o.operator.to_string(),
+        o.owner.to_string(),
+    );
+    let from = o.from.map(|g| g.to_string());
+    let mut args = vec![
+        "reown-workflows",
+        "--canonical-names-file",
+        file.to_str().unwrap(),
+        "--target-group",
+        &target,
+        "--operator",
+        &operator,
+        "--override-personal-source",
+        &owner,
+        "--manifest-out",
+        manifest.to_str().unwrap(),
+    ];
+    if let Some(g) = from.as_deref() {
+        args.extend(["--from-group", g]);
+    }
+    if o.ruling {
+        args.extend(["--ruling", RULING, "--reason", OVERRIDE_REASON]);
+    }
+    if let Some(n) = o.confirm {
+        args.extend(["--apply", "--confirm-count", n]);
+    }
+    args.extend(o.mode.iter().copied());
+    run_op(pool, &args).await
+}
+
+/// `o` is refused, as a dry run and as an `--apply`: exit `code`, `needle`
+/// in stderr, no manifest, and nothing written.
+async fn ov_refused(pool: &PgPool, dir: &Path, o: &Ov<'_>, code: i32, needle: &str, case: &str) {
+    let before = snapshot(pool).await;
+    for confirm in [None, Some("1")] {
+        let m = dir.join(format!("refused-{}.jsonl", Uuid::new_v4()));
+        let r = ov_run(pool, dir, &m, &Ov { confirm, ..*o }).await;
+        assert_eq!(r.code, code, "{case} {confirm:?}: {}", r.show());
+        assert!(
+            r.stderr.contains(needle),
+            "{case} {confirm:?}: {}",
+            r.show()
+        );
+        assert!(!m.exists(), "{case} {confirm:?}: a manifest was written");
+    }
+    assert_eq!(snapshot(pool).await, before, "{case}: nothing is written");
+}
+
+/// Two generations of one private lineage (`omega`) and a second lineage
+/// (`omicron`), all `('group', g)` and authored by `author`. Returns the
+/// workflow ids, the claim ids and omega's claim-to-claim plan edge.
+async fn owner_lineages(pool: &PgPool, author: Uuid, g: Uuid) -> (Vec<Uuid>, Vec<Uuid>, Uuid) {
+    let mut m = pool.acquire().await.expect("acquire");
+    let w0 = workflow(&mut m, "omega", 0, None, g, "group").await;
+    let w1 = workflow(&mut m, "omega", 1, Some(w0), g, "group").await;
+    let c0 = claim(&mut m, author, g, "group", 0, "omega thesis").await;
+    let c1 = claim(&mut m, author, g, "group", 2, "omega step").await;
+    for w in [w0, w1] {
+        edge(&mut m, (w, "workflow"), (c0, "claim"), "executes").await;
+        edge(&mut m, (w, "workflow"), (c1, "claim"), "executes").await;
+    }
+    let e = edge(&mut m, (c1, "claim"), (c0, "claim"), "supports").await;
+    drop(m);
+    let (w2, c2) = private_lineage(pool, author, g, "omicron").await;
+    (vec![w0, w1, w2], vec![c0, c1, c2], e)
+}
+
+/// With the flag, the source must be the NAMED owner's own personal group:
+/// another registered human named for a person's group, an operated agent
+/// named for its own group (no registered human operator, so its group is
+/// never admitted), and a team group named as the source are each refused
+/// with exit 1, no manifest and nothing written, although every owner named
+/// is a member of the target and the operator administers none of the
+/// sources. (Without the flag a person's group is refused by
+/// `a_private_move_refuses_another_persons_or_an_agents_personal_group_as_source`.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_override_refuses_a_source_that_is_not_the_named_owners_personal_group(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (person, person_group) = fixture::seed_human_operator(&pool, "the owner").await;
+    let (other, _) = fixture::seed_human_operator(&pool, "another person").await;
+    let (agent, agent_group) = fixture::seed_agent_with_group(&pool, "operated agent").await;
+    sqlx::query("SELECT * FROM epigraph_link_operator($1, $2)")
+        .bind(agent)
+        .bind(fx.operator)
+        .execute(&pool)
+        .await
+        .expect("link the agent to the operator");
+    for a in [person, other, agent] {
+        member(&pool, fx.target, a, "writer").await;
+    }
+    let a_team = team_group(&pool, "the owner's other team", person, "admin").await;
+    private_lineage(&pool, person, person_group, "zeta-person").await;
+    private_lineage(&pool, agent, agent_group, "zeta-agent").await;
+    private_lineage(&pool, person, a_team, "zeta-team").await;
+    let dir = scratch_dir();
+    let names = ["zeta-person"];
+    ov_refused(
+        &pool,
+        &dir,
+        &Ov::new(&fx, &names, person_group, other),
+        1,
+        "is not the own personal group of --override-personal-source",
+        "another person named",
+    )
+    .await;
+    let names = ["zeta-agent"];
+    ov_refused(
+        &pool,
+        &dir,
+        &Ov::new(&fx, &names, agent_group, agent),
+        1,
+        "is not a registered human operator",
+        "an operated agent's own group",
+    )
+    .await;
+    let names = ["zeta-team"];
+    ov_refused(
+        &pool,
+        &dir,
+        &Ov::new(&fx, &names, a_team, person),
+        1,
+        "not a personal group",
+        "a team as the source",
+    )
+    .await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The owner must hold a LIVE membership of the target, so that the owner
+/// keeps reading what moves: refused with no membership, accepted (a dry run
+/// listing the plan) once the owner is a writer, refused again once that
+/// membership is revoked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_override_refuses_an_owner_who_is_not_a_live_member_of_the_target(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (person, person_group) = fixture::seed_human_operator(&pool, "the owner").await;
+    private_lineage(&pool, person, person_group, "zeta-person").await;
+    let dir = scratch_dir();
+    let names = ["zeta-person"];
+    let o = Ov::new(&fx, &names, person_group, person);
+    let needle = "is not a live member of --target-group";
+    ov_refused(&pool, &dir, &o, 1, needle, "no membership").await;
+    member(&pool, fx.target, person, "writer").await;
+    let m = dir.join("member.jsonl");
+    let dry = ov_run(&pool, &dir, &m, &o).await;
+    assert_eq!(dry.code, 0, "a member: {}", dry.show());
+    assert!(
+        dry.stdout.contains("ELIGIBLE-WORKFLOW-ROWS\t1"),
+        "{}",
+        dry.show()
+    );
+    sqlx::query(
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(fx.target)
+    .bind(person)
+    .execute(&pool)
+    .await
+    .expect("revoke the owner's membership");
+    ov_refused(&pool, &dir, &o, 1, needle, "a revoked membership").await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Every other shape is refused before anything is written: the flag with
+/// the public act (`--from-visibility public`, explicit or by default);
+/// without `--ruling`/`--reason` even on a dry run; without `--from-group`;
+/// naming the operator; into a target that is not a team (the operator's own
+/// personal group, which a plain private move accepts); into a team the
+/// operator only writes; and run by an operator who is no registered human
+/// operator (an operated agent that administers the target).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_override_refuses_public_input_and_every_other_shape(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (person, person_group) = fixture::seed_human_operator(&pool, "the owner").await;
+    for g in [fx.target, fx.src, fx.not_admin_team] {
+        member(&pool, g, person, "writer").await;
+    }
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "operated agent").await;
+    sqlx::query("SELECT * FROM epigraph_link_operator($1, $2)")
+        .bind(agent)
+        .bind(fx.operator)
+        .execute(&pool)
+        .await
+        .expect("link the agent to the operator");
+    member(&pool, fx.target, agent, "admin").await;
+    private_lineage(&pool, person, person_group, "zeta-person").await;
+    let dir = scratch_dir();
+    let names = ["zeta-person"];
+    let base = Ov::new(&fx, &names, person_group, person);
+    let public: &[&str] = &["--from-visibility", "public", "--visibility", "group"];
+    let needs_private =
+        "--override-personal-source needs --from-visibility group --visibility group";
+    let cases: Vec<(Ov<'_>, i32, &str, &str)> = vec![
+        (
+            Ov {
+                mode: public,
+                ..base
+            },
+            1,
+            needs_private,
+            "--from-visibility public",
+        ),
+        (
+            Ov {
+                mode: GROUP,
+                ..base
+            },
+            1,
+            needs_private,
+            "the public act by default",
+        ),
+        (Ov { mode: &[], ..base }, 1, needs_private, "a keep move"),
+        (
+            Ov {
+                ruling: false,
+                ..base
+            },
+            1,
+            "requires a non-empty --ruling and --reason",
+            "no ruling",
+        ),
+        (
+            Ov { from: None, ..base },
+            2,
+            "--from-group",
+            "no --from-group",
+        ),
+        (
+            Ov {
+                owner: fx.operator,
+                ..base
+            },
+            1,
+            "names the operator",
+            "the operator as owner",
+        ),
+        (
+            Ov {
+                target: fx.src,
+                ..base
+            },
+            1,
+            "not a team group",
+            "the operator's own personal group as target",
+        ),
+        (
+            Ov {
+                target: fx.not_admin_team,
+                ..base
+            },
+            1,
+            "is not a live admin of --target-group",
+            "a team the operator only writes",
+        ),
+        (
+            Ov {
+                operator: agent,
+                ..base
+            },
+            1,
+            "is not a registered human operator",
+            "an operated agent as operator",
+        ),
+    ];
+    for (o, code, needle, case) in &cases {
+        ov_refused(&pool, &dir, o, *code, needle, case).await;
+    }
+    // The control: the same base run is accepted.
+    let m = dir.join("control.jsonl");
+    let dry = ov_run(&pool, &dir, &m, &base).await;
+    assert_eq!(dry.code, 0, "control: {}", dry.show());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A member-requested move under the override, end to end. The owner's own
+/// personal group holds two private lineages (omega: two generations, two
+/// plan claims and a plan edge; omicron: one) and a second live member that
+/// is not in the target; the operator does not administer that group. The
+/// dry run writes nothing and lists the plan, the override and every source
+/// member, naming the one that loses read. The apply moves every generation,
+/// plan claim and plan edge from ('group', owner's group) to ('group',
+/// team), keeps each claim's author, is read by exactly the team, and
+/// records the override in the manifest header and the audit row. The
+/// reversal (dry, then applied) restores every row exactly and records the
+/// override too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_override_moves_the_owners_private_lineages_into_the_team_and_reverses_exactly(
+    pool: PgPool,
+) {
+    let fx = seed(&pool).await;
+    let (person, person_group) = fixture::seed_human_operator(&pool, "the owner").await;
+    let (session, _) = fixture::seed_agent_with_group(&pool, "the owner's session").await;
+    member(&pool, person_group, session, "writer").await;
+    member(&pool, fx.target, person, "writer").await;
+    let (wfs, claims, plan_edge) = owner_lineages(&pool, person, person_group).await;
+    let dir = scratch_dir();
+    let names = ["omega", "omicron"];
+    let o = Ov::new(&fx, &names, person_group, person);
+    let before = snapshot(&pool).await;
+    let epoch_before = epoch(&pool).await;
+
+    let m = dir.join("override-1.jsonl");
+    let dry = ov_run(&pool, &dir, &m, &o).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(dry.stdout.contains("act=PRIVATE-MOVE"), "{}", dry.show());
+    assert!(
+        dry.stdout.contains("ELIGIBLE-WORKFLOW-ROWS\t3"),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        line_with(
+            &dry.stdout,
+            "OVERRIDE-PERSONAL-SOURCE\t",
+            &[
+                &format!("owner={person}"),
+                &format!("source_group={person_group}")
+            ]
+        ),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        line_with(
+            &dry.stdout,
+            "SOURCE-MEMBER\t",
+            &[&person.to_string(), "\tadmin\twriter\t", "keeps read"]
+        ),
+        "the owner keeps read: {}",
+        dry.show()
+    );
+    assert!(
+        line_with(
+            &dry.stdout,
+            "SOURCE-MEMBER\t",
+            &[&session.to_string(), "\twriter\tNONE\t", "LOSES READ"]
+        ),
+        "the member outside the target is named: {}",
+        dry.show()
+    );
+    assert_eq!(
+        dry.stdout.matches("SOURCE-MEMBER\t").count(),
+        2,
+        "every live member, once: {}",
+        dry.show()
+    );
+    assert_eq!(snapshot(&pool).await, before, "a dry run wrote");
+    assert!(!m.exists());
+
+    let r = ov_run(
+        &pool,
+        &dir,
+        &m,
+        &Ov {
+            confirm: Some("3"),
+            ..o
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let in_target = (fx.target, "group".to_string());
+    for w in &wfs {
+        assert_eq!(tenancy(&pool, "workflows", *w).await, in_target, "wf {w}");
+    }
+    for c in &claims {
+        assert_eq!(tenancy(&pool, "claims", *c).await, in_target, "claim {c}");
+        let author: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+            .bind(c)
+            .fetch_one(&pool)
+            .await
+            .expect("author");
+        assert_eq!(author, person, "the author is kept");
+    }
+    assert_eq!(edge_tenancy(&pool, plan_edge).await.0, fx.target);
+    assert_eq!(epoch(&pool).await, epoch_before, "nothing public narrowed");
+    assert_eq!(
+        reads_as(&pool, &[fx.target], "claims", &claims).await,
+        sorted(claims.clone())
+    );
+    assert_eq!(
+        reads_as(&pool, &[fx.target], "workflows", &wfs).await,
+        sorted(wfs.clone())
+    );
+    assert!(reads_as(&pool, &[person_group], "claims", &claims)
+        .await
+        .is_empty());
+    assert!(reads_as(&pool, &[person_group], "workflows", &wfs)
+        .await
+        .is_empty());
+
+    let body = std::fs::read_to_string(&m).expect("manifest");
+    let header: serde_json::Value =
+        serde_json::from_str(body.lines().next().unwrap()).expect("header");
+    assert_eq!(header["override_personal_source"], person.to_string());
+    assert_eq!(header["source_group_id"], person_group.to_string());
+    assert_eq!(header["from_visibility"], "group");
+    let d = audit_details(&pool, "operator.workflows_reowned").await;
+    assert_eq!(d["override_personal_source"], person.to_string());
+    assert_eq!(d["override"]["owner"], person.to_string());
+    assert_eq!(d["override"]["source_group_id"], person_group.to_string());
+    assert_eq!(d["source_group_id"], person_group.to_string());
+    assert_eq!(d["ruling"], RULING);
+    let members = d["override"]["source_members"].as_array().expect("members");
+    assert_eq!(members.len(), 2, "{d}");
+    assert!(
+        members
+            .iter()
+            .any(|x| x["agent_id"] == session.to_string() && x["target_role"].is_null()),
+        "{d}"
+    );
+
+    let dry_rev = reverse(&pool, &m, false).await;
+    assert_eq!(dry_rev.code, 0, "{}", dry_rev.show());
+    for w in &wfs {
+        assert_eq!(
+            tenancy(&pool, "workflows", *w).await,
+            in_target,
+            "a dry reversal wrote"
+        );
+    }
+    let rev = reverse(&pool, &m, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(
+        snapshot(&pool).await,
+        before,
+        "the reversal did not restore every row: {}",
+        rev.show()
+    );
+    let rd = audit_details(&pool, "operator.workflows_reown_reversed").await;
+    assert_eq!(rd["override_personal_source"], person.to_string());
+    assert_eq!(
+        security_events(&pool, "operator.workflows_reowned").await,
+        1
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The hand-off rule lets a private row change hands only when the SOURCE (or
 /// the target) owns it. A third group's private claim K with an edge to the
 /// moving step S1: the edge is K's group's, co-owned by the source, and the
