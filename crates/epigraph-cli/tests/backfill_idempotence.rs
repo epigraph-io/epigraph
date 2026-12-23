@@ -1846,6 +1846,203 @@ async fn seed_dangling_world_edge(pool: &PgPool, source: (Uuid, &str)) -> Uuid {
     edge
 }
 
+/// One row of each endpoint type that carries its own tenancy and is neither a
+/// claim, an evidence row nor an instance-wide registry, non-public in
+/// `group`. `private` is a claim private to `group` (an experiment takes its
+/// hypothesis's tenancy, a result its experiment's).
+async fn seed_private_typed_nodes(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    private: Uuid,
+) -> Vec<(Uuid, &'static str)> {
+    let workflow: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, owner_group_id, \
+                                visibility) \
+         VALUES (gen_random_uuid(), $1, 0, 'goal', $2, 'group') RETURNING id",
+    )
+    .bind(format!("settle-{}", Uuid::new_v4()))
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("workflow");
+    let paper: Uuid = sqlx::query_scalar(
+        "INSERT INTO papers (doi, title, visibility, owner_group_id) \
+         VALUES ($1, 'A Private Paper', 'group', $2) RETURNING id",
+    )
+    .bind(format!("10.5555/settle.{}", Uuid::new_v4()))
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("paper");
+    let author: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, key_kind, scope_group_id, \
+                             scoped_name_key) \
+         VALUES (sha256(gen_random_uuid()::text::bytea), 'Private Author', 'seed-derived', $1, \
+                 sha256(gen_random_uuid()::text::bytea)) RETURNING id",
+    )
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("a group author node");
+    let experiment: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(private)
+    .bind(agent)
+    .fetch_one(pool)
+    .await
+    .expect("experiment");
+    let result: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(experiment)
+    .fetch_one(pool)
+    .await
+    .expect("experiment result");
+    vec![
+        (workflow, "workflow"),
+        (paper, "paper"),
+        (author, "agent"),
+        (experiment, "experiment"),
+        (result, "experiment_result"),
+    ]
+}
+
+/// `verify` reads every endpoint type the settle meets, not claims and
+/// evidence only: a world-owned edge onto a private workflow, paper, scoped
+/// author node, experiment or experiment result FAILS it, on its own, on
+/// either end; a full `run` re-stamps each and `verify` passes. The control is
+/// the same edge onto an UNSCOPED agent, which is world-owned by right.
+///
+/// Verified to fail with `verify` reading claims and evidence only: it exits
+/// 0 on the first forced edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn verify_flags_a_world_edge_onto_every_endpoint_type_the_settle_meets(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "settle-types").await;
+    let public = seed_public_claim_owned_by(&pool, agent, group, "public near typed nodes").await;
+    let private = seed_group_private_claim(&pool, agent, group, "a private hypothesis").await;
+    let nodes = seed_private_typed_nodes(&pool, agent, group, private).await;
+    seed_typed_edge(&pool, (public, "claim"), (agent, "agent")).await;
+    let mut edges = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let claim = (public, "claim");
+        let (s, t) = if i % 2 == 0 {
+            (claim, *node)
+        } else {
+            (*node, claim)
+        };
+        let e = seed_typed_edge(&pool, s, t).await;
+        assert_eq!(
+            edge_tuple(&pool, e).await,
+            ("group".to_string(), group, None),
+            "CALIBRATION: the write-time meet reads the {} row",
+            node.1
+        );
+        edges.push(e);
+    }
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(
+        code, 0,
+        "CALIBRATION: the corpus is clean; stderr:\n{stderr}"
+    );
+
+    for (e, (_, ty)) in edges.iter().zip(&nodes) {
+        let mut conn = pool.acquire().await.expect("acquire");
+        force_world_owned(&mut conn, &[*e]).await;
+        let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+        assert_eq!(
+            code, 1,
+            "a world-owned edge onto a private {ty} must fail verify; stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("1 world-owned edge(s) touch a non-public endpoint"),
+            "{ty}: stderr:\n{stderr}"
+        );
+        force_edge_tenancy(&pool, *e, group, None).await;
+    }
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    force_world_owned(&mut conn, &edges).await;
+    let (code, stderr) = run_backfill(&pool, &["run", "--legacy-owner", "operator"]).await;
+    assert_eq!(
+        code, 0,
+        "a full run repairs every one and its closing verify passes; stderr:\n{stderr}"
+    );
+    for (e, (_, ty)) in edges.iter().zip(&nodes) {
+        assert_eq!(
+            edge_tuple(&pool, *e).await,
+            ("group".to_string(), group, None),
+            "the edge onto the private {ty} is on its meet"
+        );
+    }
+}
+
+/// The co-owner check reads the same endpoint types: an edge that joins a
+/// claim private to H to a workflow, paper, scoped author node, experiment or
+/// result private to G, with no co-owner, FAILS `verify`, and the remediation
+/// it prints repairs all of them although the table also holds an edge whose
+/// endpoint no longer exists (which no UPDATE can write).
+///
+/// Verified to fail with the check reading claims and evidence only: `verify`
+/// exits 0.
+#[sqlx::test(migrations = "../../migrations")]
+async fn verify_flags_a_co_ownerless_edge_of_every_endpoint_type(pool: PgPool) {
+    let (agent_g, group_g) = fixture::seed_agent_with_group(&pool, "cross-types-g").await;
+    let (agent_h, group_h) = fixture::seed_agent_with_group(&pool, "cross-types-h").await;
+    let hypothesis = seed_group_private_claim(&pool, agent_g, group_g, "G's hypothesis").await;
+    let theirs = seed_group_private_claim(&pool, agent_h, group_h, "H's private claim").await;
+    let public = seed_public_claim_owned_by(&pool, agent_g, group_g, "public and dangling").await;
+    let nodes = seed_private_typed_nodes(&pool, agent_g, group_g, hypothesis).await;
+    let mut edges = Vec::new();
+    for node in &nodes {
+        let e = seed_typed_edge(&pool, *node, (theirs, "claim")).await;
+        assert_eq!(
+            edge_tuple(&pool, e).await,
+            ("group".to_string(), group_g, Some(group_h)),
+            "CALIBRATION: the write-time meet of the {} and H's claim is co-owned",
+            node.1
+        );
+        edges.push(e);
+    }
+    // Two public endpoints, one of them gone: no failure of its own.
+    seed_dangling_world_edge(&pool, (public, "claim")).await;
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(
+        code, 0,
+        "CALIBRATION: the corpus is clean; stderr:\n{stderr}"
+    );
+
+    for e in &edges {
+        force_edge_tenancy(&pool, *e, group_g, None).await;
+    }
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(code, 1, "stderr:\n{stderr}");
+    assert!(
+        stderr.contains(&format!("{} edge(s) join two group-private", edges.len())),
+        "every type is counted; stderr:\n{stderr}"
+    );
+
+    let remediation = stderr
+        .split('`')
+        .find(|s| s.starts_with("UPDATE edges SET source_id = source_id"))
+        .unwrap_or_else(|| panic!("no remediation statement in\n{stderr}"));
+    sqlx::raw_sql(remediation)
+        .execute(&pool)
+        .await
+        .expect("the printed remediation runs beside an edge no UPDATE can write");
+    for (e, (_, ty)) in edges.iter().zip(&nodes) {
+        assert_eq!(
+            edge_tuple(&pool, *e).await,
+            ("group".to_string(), group_g, Some(group_h)),
+            "the {ty} edge is co-owned again"
+        );
+    }
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+}
+
 /// One world-owned edge whose other endpoint no longer exists does not stop a
 /// full run: the settle SKIPS it (`edges_validate_refs` refuses any UPDATE of
 /// it) and prints how many it skipped, still re-stamps the rest, and the
@@ -1883,6 +2080,15 @@ async fn a_full_run_skips_and_counts_a_world_edge_with_a_missing_endpoint(pool: 
     assert_eq!(
         code, 1,
         "the skipped edge is residue, so the closing verify fails; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("1 world-owned edge(s) with a non-public endpoint also name an endpoint")
+            && stderr.contains("no longer exists"),
+        "verify counts it with its own remediation; stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("world-owned edge(s) touch a non-public endpoint"),
+        "and does not send it to the run that skips it; stderr:\n{stderr}"
     );
 }
 
