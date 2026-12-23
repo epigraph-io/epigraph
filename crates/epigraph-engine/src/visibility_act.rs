@@ -1144,8 +1144,8 @@ pub struct PlanEffects {
     /// that would stay in their group, so the new audience could not open
     /// them.
     pub revisions_left_behind: Vec<Uuid>,
-    /// How the act could be taken back, and which claims the caller could not
-    /// take back.
+    /// How the act could be taken back: every claim it would move, whoever
+    /// wrote it.
     pub undo: Undo,
 }
 
@@ -1215,6 +1215,9 @@ impl ActReport {
         Some(if self.would_act {
             "Nothing was changed: this is a preview. To go ahead, make the same call with \
              dry_run: false."
+        } else if self.plan.as_ref().is_some_and(|p| p.capped) {
+            "Nothing was changed, and the call would be refused as it stands: it reaches more \
+             claims than one call moves (plan.capped). Select or name fewer claims."
         } else {
             "Nothing was changed, and the call would be refused as it stands: plan.boundaries \
              lists each claim in the way and why."
@@ -1775,6 +1778,30 @@ async fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hint of a dry run that would be refused names the reason: too many
+    /// claims, or the claims in the way.
+    #[test]
+    fn a_dry_run_over_the_cap_says_so() {
+        let report = |capped| ActReport {
+            plan: Some(VisibilityPlan {
+                selection: None,
+                claims: Vec::new(),
+                boundaries: Vec::new(),
+                capped,
+                effects: None,
+            }),
+            results: Vec::new(),
+            undo: None,
+            revisions_left_behind: Vec::new(),
+            would_act: false,
+        };
+        let hint = |capped| report(capped).next_step(true).expect("a dry run");
+        assert!(hint(true).contains("plan.capped"), "{}", hint(true));
+        assert!(!hint(true).contains("plan.boundaries"), "{}", hint(true));
+        assert!(hint(false).contains("plan.boundaries"), "{}", hint(false));
+        assert!(report(true).next_step(false).is_none());
+    }
 
     /// A deadlock during the refold, which reports text, asks for a retry as
     /// one inside the definer does; any other failed refold stays one.
