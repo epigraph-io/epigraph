@@ -1458,7 +1458,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "recall_with_context",
         &["recall_with_context_query_embedding"],
     ),
-    // write: migration 443's SECURITY DEFINER on a transaction stamped from
+    // write: migration 463's SECURITY DEFINER on a transaction stamped from
     // this viewer. It takes the revoker from the stamp, re-checks the grant on
     // the token's client record and applies the read rule to both claim ids.
     (

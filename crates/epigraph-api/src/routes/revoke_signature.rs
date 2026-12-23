@@ -35,7 +35,7 @@
 //! must be able to READ the claim: any other claim is a 404.
 //!
 //! The act runs on a transaction stamped with the revoker's own viewer,
-//! through migration 443's `epigraph_revoke_claim_signature`. That definer
+//! through migration 463's `epigraph_revoke_claim_signature`. That definer
 //! re-checks the scope on the token's client record, so a client de-scoped or
 //! suspended after its token was minted is refused, and it writes only the
 //! two signature columns. No write authority over the owning group is lent to

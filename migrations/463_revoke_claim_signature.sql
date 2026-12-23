@@ -1,4 +1,4 @@
--- 443: a claim signature is revoked through one scope-gated, audited definer
+-- 463: a claim signature is revoked through one scope-gated, audited definer
 -- (backlog 02962931).
 --
 -- ===================================================================
@@ -64,7 +64,7 @@
 -- revoked), revoked from PUBLIC, EXECUTE to `epigraph_app` and
 -- `epigraph_maintenance`.
 --
--- UNDO: `docs/runbooks/443-undo.sql`, after the binary is rolled back.
+-- UNDO: `docs/runbooks/463-undo.sql`, after the binary is rolled back.
 
 SET LOCAL lock_timeout = '3s';
 
