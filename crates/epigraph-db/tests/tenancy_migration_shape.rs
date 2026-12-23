@@ -1399,6 +1399,10 @@ async fn every_tier_a_table_has_both_columns(pool: PgPool) {
         // table is created empty and each row takes its evidence row's pair at
         // INSERT, so there is nothing to back-fill and no ledger row.
         .chain(std::iter::once("evidence_embeddings"))
+        // Plus migration 471's `claim_resolutions` (backlog 915dc064): the
+        // table is created empty and each row takes its resolution claim's
+        // pair at INSERT, so there is nothing to back-fill and no ledger row.
+        .chain(std::iter::once("claim_resolutions"))
         .collect();
     assert_eq!(
         observed, expected,
