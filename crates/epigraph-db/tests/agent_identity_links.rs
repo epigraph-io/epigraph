@@ -479,6 +479,62 @@ async fn a_key_refusal_leaves_nothing_behind_on_a_committed_transaction(pool: Pg
     );
 }
 
+/// An author the document ingest matched on ORCID holds a random key: the
+/// ingest's own record on its `authored` edge is what makes it an author
+/// record, here and on its card.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_the_ingest_recorded_by_orcid_can_be_linked(pool: PgPool) {
+    let adm = admin(&pool).await;
+    let person = human(&pool, "Ada Quill").await;
+    let ing = ingester(&pool).await;
+    let record = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name, key_kind) \
+         VALUES ($1, $2, 'A. Quill', 'seed-derived')",
+    )
+    .bind(record)
+    .bind(
+        epigraph_crypto::AgentSigner::generate()
+            .public_key()
+            .as_slice(),
+    )
+    .execute(&pool)
+    .await
+    .expect("author node");
+    authored_by_name(&pool, record).await;
+    let r = link_as(&pool, Some(adm), record, person, "same ORCID").await;
+    assert_eq!(
+        refusal(&r),
+        (RefusalKind::Input, "AIL03".to_string()),
+        "CALIBRATION: without the record it is not an author record"
+    );
+
+    let p = paper(&pool, "10.9999/ail.orcid").await;
+    let scoped = app_pool(&pool).await;
+    let v = viewer(&pool, ing).await;
+    let mut tx = scoped.begin_as(&v).await.expect("stamped tx");
+    epigraph_db::create_ingest_author_edge_if_absent_conn(
+        &mut tx,
+        None,
+        "ingest_document",
+        ing,
+        record,
+        p,
+        Some(serde_json::json!({"position": 0, "role": "author"})),
+        Some(&epigraph_db::AuthorRecord::Orcid {
+            orcid: "0000-0002-1825-0097".to_string(),
+            spelling: "A. Quill".to_string(),
+        }),
+    )
+    .await
+    .expect("recorded authorship");
+    tx.commit().await.expect("commit");
+    link_as(&pool, Some(adm), record, person, "same ORCID")
+        .await
+        .expect("linked");
+    assert_eq!(links_rows(&pool).await, 1);
+}
+
 /// Every refusal of the item text has its code, and none changes anything.
 #[sqlx::test(migrations = "../../migrations")]
 async fn each_refusal_has_its_code(pool: PgPool) {

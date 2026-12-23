@@ -428,6 +428,174 @@ async fn an_unnamed_humans_authorship_edge_carries_no_spelling_of_its_name(pool:
     assert_eq!(stored.as_deref(), Some("Leocadia Spelled"));
 }
 
+/// The document ingest's record of an author, inside the edge's
+/// `ingest_written` marker, is withheld like the keys above: `GET
+/// /api/v1/edges` and the response of `PATCH /api/v1/edges/:id` give a caller
+/// who is not privileged, the ingester included, the marker every other
+/// ingest-written edge has (`tool`, `by`), for an author matched on ORCID and
+/// for a name-only one. A privileged session reads the stored record.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_authored_edge_shows_its_author_record_only_to_a_privileged_reader(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let mut privileged = AppState::with_db(pool.clone(), ApiConfig::default());
+    privileged.scoped = Some(
+        ScopedPool::connect(&database_url_for(&pool).await, SessionGucMode::Session)
+            .await
+            .expect("privileged ScopedPool"),
+    );
+    let (outsider, _) = viewer_fixture::seed_agent_with_group(&pool, "outsider").await;
+    let (ingester, group) = viewer_fixture::seed_agent_with_group(&pool, "ingester").await;
+    // A public authorship edge is world-owned and no application session
+    // patches it; the ingester patches the one on its own private paper.
+    let mut papers = Vec::new();
+    for (visibility, owner) in [("public", Uuid::nil()), ("group", group)] {
+        let paper: Uuid = sqlx::query_scalar(
+            "INSERT INTO papers (doi, title, visibility, owner_group_id) \
+             VALUES ($1, 'T', $2, $3) RETURNING id",
+        )
+        .bind(format!("10.0000/author-record.{visibility}"))
+        .bind(visibility)
+        .bind(owner)
+        .fetch_one(&pool)
+        .await
+        .expect("paper");
+        papers.push((paper, visibility == "group"));
+    }
+    let records = [
+        epigraph_db::AuthorRecord::Orcid {
+            orcid: "0000-0002-1825-0097".into(),
+            spelling: "Marguerite Quill".into(),
+        },
+        epigraph_db::AuthorRecord::Name {
+            name: "marguerite quill".into(),
+        },
+    ];
+    let cases = papers
+        .iter()
+        .flat_map(|p| records.iter().map(move |r| (p, r)))
+        .enumerate();
+    for (i, ((paper, private), record)) in cases {
+        let author = provisioned(&pool, "service", &format!("author {i}")).await;
+        // Written as the ingester's own session writes it, so the edge is its.
+        let viewer = epigraph_db::visibility::Viewer::resolve(&pool, ingester)
+            .await
+            .expect("viewer");
+        let mut tx = state
+            .scoped
+            .as_ref()
+            .expect("scoped")
+            .begin_as(&viewer)
+            .await
+            .expect("begin_as");
+        let (edge, _) = epigraph_db::create_ingest_author_edge_if_absent_conn(
+            &mut tx,
+            None,
+            "ingest_document",
+            ingester,
+            author,
+            *paper,
+            Some(serde_json::json!({"position": i, "role": "author"})),
+            Some(record),
+        )
+        .await
+        .expect("authored edge");
+        tx.commit().await.expect("commit");
+        let bare = serde_json::json!({"tool": "ingest_document", "by": ingester.to_string()});
+
+        let list = format!("/api/v1/edges?source_id={author}&relationship=authored");
+        let readers: &[Uuid] = if *private {
+            &[ingester]
+        } else {
+            &[outsider, ingester]
+        };
+        for &who in readers {
+            let (st, body) = get(&state, who, &list).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            assert_eq!(body[0]["id"], edge.id.to_string(), "{body}");
+            assert_eq!(body[0]["properties"]["ingest_written"], bare, "{body}");
+            assert_eq!(body[0]["properties"]["position"], i, "{body}");
+        }
+        let patch = |state: AppState, id: Uuid| async move {
+            let (st, body) = call(
+                &state,
+                ingester,
+                Method::PATCH,
+                &format!("/api/v1/edges/{id}"),
+                &["edges:write"],
+                Some(serde_json::json!({"properties": {"note": "checked"}})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            assert_eq!(body["properties"]["note"], "checked", "{body}");
+            body["properties"].clone()
+        };
+        if *private {
+            let shown = patch(state.clone(), edge.id).await;
+            assert_eq!(shown["ingest_written"], bare, "{shown}");
+        }
+
+        let stored: Value =
+            sqlx::query_scalar("SELECT properties -> 'ingest_written' FROM edges WHERE id = $1")
+                .bind(edge.id)
+                .fetch_one(&pool)
+                .await
+                .expect("stored edge");
+        assert_ne!(stored, bare, "CALIBRATION: the record is stored");
+        let (st, body) = get(&privileged, ingester, &list).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body[0]["properties"]["ingest_written"], stored, "{body}");
+        let shown = patch(privileged.clone(), edge.id).await;
+        assert_eq!(shown["ingest_written"], stored, "{shown}");
+
+        // The record of which author this one replaced names a person too.
+        let replaced = provisioned(&pool, "service", &format!("replaced {i}")).await;
+        let mut conn = pool.acquire().await.expect("conn");
+        let replacement = epigraph_db::record_author_replacement_signed_conn(
+            &mut conn,
+            None,
+            "ingest_document",
+            ingester,
+            *paper,
+            author,
+            replaced,
+            serde_json::json!({"position": i}),
+            Some(record),
+        )
+        .await
+        .expect("replacement record");
+        drop(conn);
+        let list = format!("/api/v1/edges?source_id={author}&relationship=author_replacement");
+        for &who in readers {
+            let (st, body) = get(&state, who, &list).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            assert_eq!(body[0]["id"], replacement.to_string(), "{body}");
+            assert_eq!(body[0]["properties"]["ingest_written"], bare, "{body}");
+            assert!(!body.to_string().contains(&replaced.to_string()), "{body}");
+        }
+        if *private {
+            let shown = patch(state.clone(), replacement).await;
+            assert_eq!(shown["ingest_written"], bare, "{shown}");
+            assert!(
+                !shown.to_string().contains(&replaced.to_string()),
+                "{shown}"
+            );
+        }
+        let shown = patch(privileged.clone(), replacement).await;
+        assert_eq!(
+            shown[epigraph_db::AUTHORED_REPLACES_KEY],
+            replaced.to_string(),
+            "{shown}"
+        );
+        let (st, body) = get(&privileged, ingester, &list).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            body[0]["properties"][epigraph_db::AUTHORED_REPLACES_KEY],
+            replaced.to_string(),
+            "{body}"
+        );
+    }
+}
+
 /// Row H6 (finding L5): a graph-query predicate on an agent's `properties`
 /// (`full_name`, `email`) is a matcher on a profile detail; it never returns
 /// an unnamed human to an outsider, and returns it to a teammate

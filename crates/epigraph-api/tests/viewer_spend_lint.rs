@@ -871,14 +871,17 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // write: the `edge.updated` / `edge.retired` events and the
     // `provenance_log` row are appended on the patch's transaction (backlogs
-    // 8fcc36a0, 49efaec1).
+    // 8fcc36a0, 49efaec1). stamped: the response's author record, as in
+    // `list_edges`; no SQL: `slice::from_mut`.
     (
         "edges.rs",
         "patch_edge",
         &[
+            "AgentDisclosureRepository::redact_authored_edges",
             "EdgeRepository::update_valid_to_and_properties",
             "EdgeRepository::withdraw_edge_bbas_conn",
             "WriteRecord::edge_patched",
+            "slice::from_mut",
         ],
     ),
     // gated (both claims through the viewer) then write.

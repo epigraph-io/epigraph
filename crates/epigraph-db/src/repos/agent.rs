@@ -3351,8 +3351,9 @@ impl AgentIdentityLinkRepository {
 
     /// The key arms of `AIL03` the definer cannot decide (no BLAKE3 in
     /// PostgreSQL): the record's key must be the document ingest's name- or
-    /// ORCID-derived author key of its stored name or ORCID, and never a
-    /// system role's legacy public-constant key. `Some(message)` refuses.
+    /// ORCID-derived author key of its stored name or ORCID, or the ingest must
+    /// have recorded the node as an author it created, and never a system
+    /// role's legacy public-constant key. `Some(message)` refuses.
     async fn author_key_refusal(
         conn: &mut sqlx::PgConnection,
         ingest: Uuid,
@@ -3380,13 +3381,23 @@ impl AgentIdentityLinkRepository {
             name.as_deref(),
             orcid.as_deref(),
         );
-        if by_name || by_orcid {
+        // A node matched on ORCID (or whose name needs more than its key) has a
+        // random key: the ingest's own record says what it is. Public authors
+        // only, so the public reading of the record is enough.
+        let recorded = crate::repos::IngestAuthorRepository::recorded_conn(
+            conn,
+            &crate::visibility::Viewer::public_only(),
+            &[ingest],
+        )
+        .await?;
+        if by_name || by_orcid || !recorded.is_empty() {
             Ok(None)
         } else {
             Ok(Some(format!(
                 "AIL03: {ingest} has no name- or ORCID-derived author key (the document \
-                 ingest's did_key_for_author of its name or ORCID), so it is not a person \
-                 author record created by document ingest; nothing was changed"
+                 ingest's did_key_for_author of its name or ORCID) and no author record of \
+                 its ingest, so it is not a person author record created by document ingest; \
+                 nothing was changed"
             )))
         }
     }

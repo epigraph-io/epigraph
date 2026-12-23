@@ -192,6 +192,7 @@ pub use repos::{
     RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY, SUPERSEDE_ACT_KEY_RESERVED,
     SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
 };
+pub use repos::{create_ingest_author_edge_if_absent_conn, AuthorRecord, IngestAuthorRepository};
 pub use repos::{
     create_ingest_written_edge_if_absent_conn, credited_agent_end, ingest_only_edge_refusal,
     ingest_written, ingest_written_by_sql, ingest_written_edge_sql, is_agent_attribution,

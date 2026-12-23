@@ -26,9 +26,9 @@ pub struct AuthorEntry {
     ///   write. `name` is still recorded in the report but does not choose
     ///   the node. A re-ingest with it replaces the name-derived node an
     ///   earlier ingest attached for the same spelling.
-    /// * Absent (the default, unchanged): the author is the node whose key
-    ///   `did_key_for_author` derives from `name` (reused when it exists,
-    ///   created when not). The ingest NEVER attaches an absent-id author to
+    /// * Absent (the default): the author is matched on `orcid` when that is
+    ///   given, else it is the author node the document ingest itself created
+    ///   for `name` (created when there is none). The ingest NEVER attaches an absent-id author to
     ///   another existing agent that merely shares the name; it reports such
     ///   agents as `candidates` (`status: "ambiguous"`) so the caller can
     ///   re-ingest with an explicit `agent_id`.
@@ -38,6 +38,19 @@ pub struct AuthorEntry {
     /// 400): workflow authors are always name-derived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// The author's ORCID iD, as the source states it. Optional; document
+    /// ingest only. `0000-0002-1825-0097`, the same without dashes, or the
+    /// `https://orcid.org/...` URL; the check digit is verified and an invalid
+    /// value refuses the whole ingest.
+    ///
+    /// Authors are matched on ORCID: entries with one ORCID are one author
+    /// node whatever the spelling of `name`, and two ORCIDs are two nodes
+    /// whatever the names. Give it only when the source (or the ORCID
+    /// registry) states it for this person; never guess it from a name. Not
+    /// together with `agent_id`, and not twice in one document. Workflow
+    /// ingest refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orcid: Option<String>,
 }
 
 /// Normalised author names that an extractor emits when it could NOT identify
@@ -157,20 +170,135 @@ pub fn parse_author_agent_ids(authors: &[AuthorEntry]) -> Result<Vec<Option<uuid
     Ok(out)
 }
 
-/// Refuse a WORKFLOW whose authors carry an `agent_id`: workflow ingest
-/// resolves its authors by name only, and ignoring the id would attribute the
-/// workflow to a node the caller did not choose.
+/// The canonical form (`0000-0002-1825-0097`) of an ORCID iD written as the
+/// bare identifier, with or without dashes, with an `orcid:` prefix, or as an
+/// `orcid.org` URL; the final `x` may be lower case.
 ///
 /// # Errors
-/// The first author with an `agent_id`.
-pub fn refuse_author_agent_ids(authors: &[AuthorEntry]) -> Result<(), String> {
-    match authors.iter().position(|a| a.agent_id.is_some()) {
-        Some(i) => Err(format!(
-            "source.authors[{i}].agent_id: workflow ingest resolves authors by name only and \
-             does not accept an agent_id; remove it (agent_id is for document ingest)"
-        )),
-        None => Ok(()),
+/// Why `raw` is not an ORCID iD: its shape, or its ISO 7064 MOD 11-2 check
+/// digit.
+pub fn normalize_orcid(raw: &str) -> Result<String, String> {
+    const SHAPE: &str = "not an ORCID iD (expected 0000-0002-1825-0097 or \
+                         https://orcid.org/0000-0002-1825-0097)";
+    let mut rest = raw.trim();
+    let strip = |s: &mut &str, prefix: &str| -> bool {
+        match s.get(..prefix.len()) {
+            Some(head) if head.eq_ignore_ascii_case(prefix) => {
+                *s = &s[prefix.len()..];
+                true
+            }
+            _ => false,
+        }
+    };
+    if strip(&mut rest, "orcid:") {
+        rest = rest.trim_start();
     }
+    let scheme = strip(&mut rest, "https://") || strip(&mut rest, "http://");
+    let host = strip(&mut rest, "www.orcid.org/") || strip(&mut rest, "orcid.org/");
+    if scheme && !host {
+        return Err(SHAPE.to_string());
+    }
+    if host {
+        rest = rest.strip_suffix('/').unwrap_or(rest);
+    }
+    let compact: String = match rest.len() {
+        16 => rest.to_ascii_uppercase(),
+        19 if [4, 9, 14].iter().all(|&i| rest.as_bytes()[i] == b'-') => {
+            rest.to_ascii_uppercase().replace('-', "")
+        }
+        _ => return Err(SHAPE.to_string()),
+    };
+    let bytes = compact.as_bytes();
+    if bytes.len() != 16
+        || !bytes[..15].iter().all(u8::is_ascii_digit)
+        || !(bytes[15].is_ascii_digit() || bytes[15] == b'X')
+    {
+        return Err(SHAPE.to_string());
+    }
+    let total = bytes[..15]
+        .iter()
+        .fold(0_u32, |t, b| (t + u32::from(b - b'0')) * 2 % 11);
+    let check = match (12 - total) % 11 {
+        10 => b'X',
+        d => b'0' + u8::try_from(d).unwrap_or(0),
+    };
+    if bytes[15] != check {
+        return Err("its check digit does not match, so it is mistyped".to_string());
+    }
+    Ok(format!(
+        "{}-{}-{}-{}",
+        &compact[..4],
+        &compact[4..8],
+        &compact[8..12],
+        &compact[12..]
+    ))
+}
+
+/// Parse every `source.authors[].orcid` of a DOCUMENT, before any write: one
+/// entry per author, in order, in canonical form.
+///
+/// Refuses, naming the offending `source.authors[i].orcid`: an invalid ORCID
+/// ([`normalize_orcid`]); one on a placeholder name (the ingest skips those
+/// entries, so it would be dropped without a word); one beside an `agent_id`
+/// (each names the author, and only one can); and one ORCID on two entries (it
+/// is one person).
+///
+/// # Errors
+/// The first offending entry.
+pub fn parse_author_orcids(authors: &[AuthorEntry]) -> Result<Vec<Option<String>>, String> {
+    let mut out: Vec<Option<String>> = Vec::with_capacity(authors.len());
+    for (i, author) in authors.iter().enumerate() {
+        let Some(raw) = author.orcid.as_deref() else {
+            out.push(None);
+            continue;
+        };
+        let orcid = normalize_orcid(raw)
+            .map_err(|why| format!("source.authors[{i}].orcid {raw:?}: {why}"))?;
+        if author.is_placeholder() {
+            return Err(format!(
+                "source.authors[{i}].orcid {orcid}: the name {:?} is empty or a placeholder, and \
+                 placeholder authors are skipped; give the author's real name with the orcid",
+                author.name
+            ));
+        }
+        if author.agent_id.is_some() {
+            return Err(format!(
+                "source.authors[{i}].orcid {orcid}: the entry also has an agent_id, and each of \
+                 the two names the author; give one of them"
+            ));
+        }
+        if let Some(j) = out.iter().position(|o| o.as_deref() == Some(&orcid)) {
+            return Err(format!(
+                "source.authors[{i}].orcid {orcid}: the same ORCID as source.authors[{j}], so the \
+                 same person; list each author once"
+            ));
+        }
+        out.push(Some(orcid));
+    }
+    Ok(out)
+}
+
+/// Refuse a WORKFLOW whose authors carry an `agent_id` or an `orcid`:
+/// workflow ingest resolves its authors by name only, and ignoring either
+/// would attribute the workflow to a node the caller did not choose.
+///
+/// # Errors
+/// The first author with an `agent_id` or an `orcid`.
+pub fn refuse_author_agent_ids(authors: &[AuthorEntry]) -> Result<(), String> {
+    for (i, a) in authors.iter().enumerate() {
+        for (field, given) in [
+            ("agent_id", a.agent_id.is_some()),
+            ("orcid", a.orcid.is_some()),
+        ] {
+            if given {
+                return Err(format!(
+                    "source.authors[{i}].{field}: workflow ingest resolves authors by name only \
+                     and does not accept an {field}; remove it ({field} is for document ingest)"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A relationship between two claims identified by path. Workflow steps can
@@ -425,6 +553,7 @@ mod tests {
             affiliations: vec![],
             roles: vec![],
             agent_id: None,
+            orcid: None,
         };
         assert!(entry.is_placeholder());
         let real = AuthorEntry {
@@ -440,6 +569,7 @@ mod tests {
             affiliations: vec![],
             roles: vec![],
             agent_id: agent_id.map(str::to_string),
+            orcid: None,
         }
     }
 
@@ -489,5 +619,132 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.starts_with("source.authors[1].agent_id"), "{err}");
+    }
+
+    fn with_orcid(name: &str, orcid: &str) -> AuthorEntry {
+        AuthorEntry {
+            orcid: Some(orcid.to_string()),
+            ..author(name, None)
+        }
+    }
+
+    #[test]
+    fn an_orcid_normalises_from_every_accepted_form() {
+        for raw in [
+            "0000-0002-1825-0097",
+            " 0000000218250097 ",
+            "https://orcid.org/0000-0002-1825-0097",
+            "http://www.orcid.org/0000-0002-1825-0097/",
+            "ORCID.org/0000-0002-1825-0097",
+            "orcid:0000-0002-1825-0097",
+            "ORCID: https://orcid.org/0000-0002-1825-0097",
+        ] {
+            assert_eq!(
+                normalize_orcid(raw).as_deref(),
+                Ok("0000-0002-1825-0097"),
+                "{raw:?}"
+            );
+        }
+        assert_eq!(
+            normalize_orcid("0000-0002-1694-233x").as_deref(),
+            Ok("0000-0002-1694-233X")
+        );
+    }
+
+    #[test]
+    fn an_invalid_orcid_is_refused_with_its_reason() {
+        for raw in [
+            "0000-0002-1825-0098",
+            "0000-0002-1694-2330",
+            "0000-0002-1852-0097",
+        ] {
+            assert!(
+                normalize_orcid(raw).unwrap_err().contains("check digit"),
+                "{raw:?}"
+            );
+        }
+        for raw in [
+            "",
+            "   ",
+            "Ada Q",
+            "0000-0002-1825-009",
+            "0000-0002-1825-00977",
+            "00000002-1825-0097-",
+            "X000-0002-1825-0097",
+            "https://example.org/0000-0002-1825-0097",
+            "https://orcid.org.example.org/0000-0002-1825-0097",
+            "\u{660}000-0002-1825-009",
+            "\u{0660}\u{0660}\u{0660}\u{0660}\u{0660}\u{0660}\u{0660}\u{0660}",
+        ] {
+            assert!(
+                normalize_orcid(raw).unwrap_err().contains("not an ORCID"),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn author_orcids_parse_or_refuse_naming_the_entry() {
+        let x = "0000-0002-1825-0097";
+        let y = "0000-0002-1694-233X";
+        assert_eq!(
+            parse_author_orcids(&[
+                with_orcid("Ada Q", x),
+                author("Bo R", None),
+                with_orcid("Ada Q", y)
+            ]),
+            Ok(vec![Some(x.to_string()), None, Some(y.to_string())])
+        );
+        let refused = |authors: &[AuthorEntry], at: &str, why: &str| {
+            let err = parse_author_orcids(authors).unwrap_err();
+            assert!(err.starts_with(at) && err.contains(why), "{err}");
+        };
+        refused(
+            &[author("Ada Q", None), with_orcid("Bo R", "nope")],
+            "source.authors[1].orcid",
+            "not an ORCID",
+        );
+        refused(
+            &[with_orcid("Bo R", "")],
+            "source.authors[0].orcid",
+            "not an ORCID",
+        );
+        refused(
+            &[with_orcid("Unknown", x)],
+            "source.authors[0].orcid",
+            "placeholder",
+        );
+        refused(
+            &[
+                with_orcid("Ada Q", x),
+                with_orcid("A. Quinn", "https://orcid.org/0000000218250097"),
+            ],
+            "source.authors[1].orcid",
+            "source.authors[0]",
+        );
+        let both = AuthorEntry {
+            agent_id: Some("6f1c1f9e-3a52-4c1b-9d55-0d4b1f7f2a10".to_string()),
+            ..with_orcid("Ada Q", x)
+        };
+        refused(&[both], "source.authors[0].orcid", "agent_id");
+    }
+
+    #[test]
+    fn workflow_authors_refuse_an_orcid() {
+        let err = refuse_author_agent_ids(&[
+            author("Ada Q", None),
+            with_orcid("Bo R", "0000-0002-1825-0097"),
+        ])
+        .unwrap_err();
+        assert!(err.starts_with("source.authors[1].orcid"), "{err}");
+    }
+
+    #[test]
+    fn an_absent_orcid_is_not_serialised_and_old_json_parses() {
+        let parsed: AuthorEntry =
+            serde_json::from_str(r#"{"name": "Ada Q"}"#).expect("pre-orcid JSON parses");
+        assert!(parsed.orcid.is_none());
+        let json = serde_json::to_value(&parsed).expect("serialise");
+        assert!(json.get("orcid").is_none(), "{json}");
     }
 }
