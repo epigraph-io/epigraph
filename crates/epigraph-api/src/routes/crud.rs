@@ -941,10 +941,6 @@ pub async fn create_analysis(
 
     let claim_ids = request.claim_ids.unwrap_or_default();
 
-    for claim_id in &claim_ids {
-        require_readable_claim(&state, &viewer, *claim_id).await?;
-    }
-
     // Persist analysis + edges atomically, on the caller's stamped
     // transaction: the row policy admits the analysis only into a group the
     // caller writes.
@@ -960,6 +956,9 @@ pub async fn create_analysis(
         }
     };
     let mut tx = state.write_as(&viewer, "create_analysis").await?;
+    for claim_id in &claim_ids {
+        require_readable_claim(&mut tx, &viewer, *claim_id).await?;
+    }
     let analysis_id = AnalysisRepository::persist_bundle(
         &mut tx,
         state.edge_signing_key(),
