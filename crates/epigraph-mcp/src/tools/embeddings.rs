@@ -122,8 +122,9 @@ pub struct BackfillEmbeddingsParams {
 ///
 /// Selection reuses `ClaimRepository::find_claims_needing_embeddings`, which
 /// excludes host-provenance telemetry and `is_current = false` rows per the
-/// invariant. A failure on one claim is reported, not fatal — mirroring the
-/// CLI's per-row accounting.
+/// invariant. A failure on one claim is reported, not fatal, as in the CLI.
+/// Every selected claim counts in `embedded` or `failed`, see below; the CLI
+/// counts a claim that is no longer owed a vector in neither.
 ///
 /// # On the maintenance session's connection
 ///
@@ -143,18 +144,19 @@ pub struct BackfillEmbeddingsParams {
 /// `store_embedding_if_unsealed` takes the row lock first and re-checks
 /// `claim_encryption` and `is_current` against a snapshot that includes
 /// anything committed during the wait. `store_embedding` re-checks only the
-/// seal, and only against its own statement snapshot. A superseded claim
-/// therefore reports `failed` with "store matched no row" rather than
-/// receiving a vector CLAUDE.md says it must not carry. The bypass viewer
+/// seal, and only against its own statement snapshot. A claim superseded during
+/// its own request therefore reports `failed` with "store matched no row" rather
+/// than receiving a vector CLAUDE.md says it must not carry. The bypass viewer
 /// renders its `{WRITABLE:c}` marker as nothing and binds nothing.
 ///
 /// # Each text is read just before it is sent
 ///
 /// The selection's own text is not used: by a claim's turn it is up to
 /// `limit` provider calls old. `ClaimRepository::claim_text_to_backfill` applies
-/// the selection's conditions again, and a claim that left the population
-/// meanwhile, or that another writer embedded, is not sent and counts in
-/// `failed`, as one whose store matches no row does.
+/// the selection's conditions again. A claim that was sealed, superseded, opted
+/// out or marked as telemetry meanwhile, or that another writer embedded, is not
+/// sent and counts in `failed`, with "no longer owed an embedding" in `errors`.
+/// So `failed` is not only claims to retry.
 ///
 /// # One connection, held across the provider calls; no transaction held
 ///
