@@ -41,9 +41,7 @@
 //!
 //! [`ClusterRunRepository::louvain_claim_nodes`],
 //! [`ClusterRunRepository::louvain_edges`],
-//! [`ClusterRunRepository::write_louvain_clusters`],
-//! [`ClusterRunRepository::louvain_cluster_count`],
-//! [`ClusterRunRepository::insert_louvain_run`] and
+//! [`ClusterRunRepository::write_louvain_clusters`] and
 //! [`ClusterRunRepository::gc_louvain_runs`] are the SQL of the `cluster_graph`
 //! job (`epigraph_jobs::cluster_graph::runner::run_clustering`), which ran them
 //! inline until backlog c6a964f8. That job runs on the drain timer's
@@ -538,13 +536,20 @@ impl ClusterRunRepository {
         .await
     }
 
-    /// Write a Louvain run's clusters and memberships in ONE transaction:
-    /// one `graph_clusters` row per entry of `clusters` (with `degraded`), then
+    /// Write a Louvain run in ONE transaction: its `graph_cluster_runs` row
+    /// (`cluster_count` is the length of `clusters`; `algo` is left to its
+    /// column default, `'louvain'` (migration 028), which [`Self::latest`]
+    /// selects on), one `graph_clusters` row per entry of `clusters`, then
     /// one `claim_cluster_membership` row per `(claim_id, cluster_id)` of
     /// `memberships`, in batches of 1000. With `inter_cluster_edges` set, it
     /// then aggregates `cluster_edges` for the run: per unordered pair of
     /// distinct clusters, the count of edges in force of those relationships
     /// between their members.
+    ///
+    /// The run row belongs to the transaction because both retention sweeps
+    /// ([`Self::gc_louvain_runs`], [`Self::gc_bridge_runs`]) delete the
+    /// clusters and memberships of a run that has no run row: committed
+    /// without it, a run is a sweep's garbage until the row arrives.
     ///
     /// # Errors
     /// The first failing statement's error; nothing is committed then.
@@ -557,6 +562,16 @@ impl ClusterRunRepository {
         inter_cluster_edges: Option<&[&str]>,
     ) -> Result<(), sqlx::Error> {
         let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(run_id)
+        .bind(i32::try_from(clusters.len()).unwrap_or(i32::MAX))
+        .bind(degraded)
+        .execute(&mut *tx)
+        .await?;
+
         for c in clusters {
             sqlx::query(
                 "INSERT INTO graph_clusters
@@ -616,40 +631,6 @@ impl ClusterRunRepository {
         }
 
         tx.commit().await
-    }
-
-    /// How many `graph_clusters` rows run `run_id` has.
-    ///
-    /// # Errors
-    /// The statement's error.
-    pub async fn louvain_cluster_count(pool: &PgPool, run_id: Uuid) -> Result<i64, sqlx::Error> {
-        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM graph_clusters WHERE run_id = $1")
-            .bind(run_id)
-            .fetch_one(pool)
-            .await
-    }
-
-    /// Record a finished Louvain run. `algo` is left to its column default,
-    /// `'louvain'` (migration 028), which [`Self::latest`] selects on.
-    ///
-    /// # Errors
-    /// The statement's error.
-    pub async fn insert_louvain_run(
-        pool: &PgPool,
-        run_id: Uuid,
-        cluster_count: i32,
-        degraded: bool,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded)
-             VALUES ($1, $2, $3)",
-        )
-        .bind(run_id)
-        .bind(cluster_count)
-        .bind(degraded)
-        .execute(pool)
-        .await?;
-        Ok(())
     }
 
     /// The Louvain job's retention sweep: keep the newest `retain` runs by

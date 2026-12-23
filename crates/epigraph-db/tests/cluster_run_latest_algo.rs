@@ -189,3 +189,51 @@ async fn semantic_search_cluster_id_comes_from_the_louvain_run(pool: PgPool) {
         "search handed out the bridge cluster {bridge_cluster}, which expand 404s"
     );
 }
+
+/// A Louvain run's clusters are committed together with its run row, so a
+/// retention sweep that runs right after the commit keeps them. Both sweeps
+/// delete the clusters of a run that has no `graph_cluster_runs` row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retention_sweep_keeps_the_clusters_of_a_run_just_written(pool: PgPool) {
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "run-row-with-clusters").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "clustered").await;
+    let run_id = Uuid::new_v4();
+    let cluster = epigraph_db::repos::cluster_run::NewGraphCluster {
+        id: Uuid::new_v4(),
+        label: "cluster-0".to_string(),
+        size: 1,
+        mean_betp: None,
+        dominant_frame_id: None,
+    };
+    let member = (claim, cluster.id);
+    ClusterRunRepository::write_louvain_clusters(&pool, run_id, &[cluster], true, &[member], None)
+        .await
+        .expect("write clusters");
+
+    let mut conn = pool.acquire().await.expect("conn");
+    ClusterRunRepository::gc_bridge_runs(&mut conn, 5)
+        .await
+        .expect("bridge sweep");
+    ClusterRunRepository::gc_louvain_runs(&pool, 5)
+        .await
+        .expect("louvain sweep");
+
+    let kept: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM graph_clusters WHERE run_id = $1), \
+                (SELECT count(*) FROM claim_cluster_membership WHERE run_id = $1)",
+    )
+    .bind(run_id)
+    .fetch_one(&pool)
+    .await
+    .expect("counts");
+    assert_eq!(kept, (1, 1), "the run's cluster and its member survive");
+
+    let run: (i32, bool, String) = sqlx::query_as(
+        "SELECT cluster_count, degraded, algo FROM graph_cluster_runs WHERE run_id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(&pool)
+    .await
+    .expect("run row");
+    assert_eq!(run, (1, true, "louvain".to_string()));
+}
