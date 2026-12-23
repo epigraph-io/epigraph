@@ -1766,6 +1766,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // the caller may not name BEFORE that resolution (backlog 1c5edc26): a
     // read of binding facts through app-callable definers (122/149), asked
     // about the caller and the author, never about any group.
+    // `visible_claim_ids` DOES take a viewer, under the name `caller`: the
+    // request's own, not the one a team grant widened for the write (backlog
+    // 78cc4f88), which is why it does not read as `viewer` here.
     (
         "submit.rs",
         "persist_packet",
@@ -1773,6 +1776,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "AgentRepository::author_naming",
             "AgentRepository::get_by_id",
             "ClaimRepository::resolve_write_decl",
+            "ClaimRepository::visible_claim_ids",
             "ClaimRepository::write_tenancy_report",
             "Viewer::resolve",
             "db_pool.acquire",

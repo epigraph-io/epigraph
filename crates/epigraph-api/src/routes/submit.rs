@@ -433,6 +433,18 @@ fn evidence_insert_error(index: usize, e: &sqlx::Error) -> ApiError {
     }
 }
 
+/// The refusal of a reasoning-trace input that names a claim the caller cannot
+/// read. One text for a missing claim and a hidden one, so the answer never
+/// says which.
+fn unknown_cited_claim(id: Uuid) -> ApiError {
+    ApiError::refused_with(
+        RefusalStatus::BadRequest,
+        "ValidationError",
+        format!("Referenced claim {id} does not exist"),
+        serde_json::json!({ "field": "reasoning_trace.inputs", "claim_id": id }),
+    )
+}
+
 // =============================================================================
 // VALIDATION
 // =============================================================================
@@ -726,15 +738,11 @@ async fn validate_packet(packet: &EpistemicPacket, state: &AppState) -> Result<(
                         return Err(ApiError::refused_with(RefusalStatus::BadRequest, "CircularReferenceError", "Reasoning trace cannot reference its own claim (circular reference detected)", serde_json::json!({ "referenced_claim_id": id })));
                     }
                 }
-                // In production, we would verify the claim exists in the database
-                // For testing without a database, we return 400 for any non-existent claim
-                // In a real implementation, this would be a database lookup
-                return Err(ApiError::refused_with(
-                    RefusalStatus::BadRequest,
-                    "ValidationError",
-                    format!("Referenced claim {} does not exist", id),
-                    serde_json::json!({ "field": "reasoning_trace.inputs", "claim_id": id }),
-                ));
+                // Whether the caller can read the claim is `persist_packet`'s
+                // question, on the caller's stamped transaction. A build with
+                // no database stores no claim a packet could cite.
+                #[cfg(not(feature = "db"))]
+                return Err(unknown_cited_claim(*id));
             }
         }
     }
@@ -1199,6 +1207,8 @@ async fn persist_packet(
 ) -> Result<Persisted, ApiError> {
     let agent_id = AgentId::from_uuid(packet.claim.agent_id);
     let pool = &state.db_pool;
+    // The request's own viewer: `viewer` is widened below for the write.
+    let caller = viewer;
 
     // 1. Verify agent exists (FK constraint check)
     let agent_exists = AgentRepository::get_by_id(pool, agent_id)
@@ -1354,6 +1364,28 @@ async fn persist_packet(
             drop(tx);
             return Ok(Persisted::Replayed(replay_of(stored)?));
         }
+    }
+
+    // 2b. Every stored claim the trace cites must be one the CALLER reads
+    // (backlog 78cc4f88), asked with the request's own viewer and not the one
+    // a team grant widened for the write. After 2a, so a replay is answered
+    // by its record even if a cited claim has since been hidden.
+    let cited: Vec<Uuid> = packet
+        .reasoning_trace
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            TraceInputSubmission::Claim { id } => Some(*id),
+            TraceInputSubmission::Evidence { .. } => None,
+        })
+        .collect();
+    let readable = epigraph_db::ClaimRepository::visible_claim_ids(&mut *tx, caller, &cited)
+        .await
+        .map_err(|e| ApiError::DatabaseError {
+            message: format!("submit/packet: Failed to read the cited claims: {e}"),
+        })?;
+    if let Some(unknown) = cited.iter().find(|id| !readable.contains(id)) {
+        return Err(unknown_cited_claim(*unknown));
     }
 
     // 3. Find-or-create the claim keyed on (content_hash, agent_id).
