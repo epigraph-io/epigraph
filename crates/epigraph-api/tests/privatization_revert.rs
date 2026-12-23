@@ -333,6 +333,99 @@ async fn a_revert_unapplies_only_the_items_this_plan_actually_moved(pool: PgPool
     );
 }
 
+/// An apply moves only the rows that still stand where the preview froze them,
+/// so a revert has a true pre-image for every row it restores.
+///
+/// Two rows are frozen `public`. Between the preview and the apply another
+/// decision takes one over (it is now private to another group) and re-owns the
+/// other while it stays public. Neither pre-image describes its row any more, so
+/// the apply must leave both alone and mark them `skipped`, and the revert,
+/// which consumes `applied` items, must leave them alone too. The third row is
+/// the control: it did not move, so the same plan applies and restores it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_leaves_a_row_that_changed_since_the_preview_alone(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+
+    let taken = viewer_fixture::seed_public_claim(&pool, world.actor, "taken over").await;
+    let reowned = viewer_fixture::seed_public_claim(&pool, world.actor, "re-owned public").await;
+    let control = viewer_fixture::seed_public_claim(&pool, world.actor, "unchanged").await;
+    let control_before = fx::tenancy(&pool, control).await;
+    let (plan, _) = fx::create_plan(&pool, &world, &[taken, reowned, control]).await;
+
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "h2-other").await;
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(taken)
+        .bind(other_group)
+        .execute(&pool)
+        .await
+        .expect("hand one claim to another group");
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(reowned)
+        .bind(other_group)
+        .execute(&pool)
+        .await
+        .expect("re-own the other while it stays public");
+    let taken_now = ("group".to_string(), other_group);
+    let reowned_now = ("public".to_string(), other_group);
+    assert_eq!(fx::tenancy(&pool, taken).await, taken_now, "CALIBRATION");
+    assert_eq!(
+        fx::tenancy(&pool, reowned).await,
+        reowned_now,
+        "CALIBRATION"
+    );
+
+    let correlation = fx::dispatch(&pool, &world, plan, "applying").await;
+    let result = fx::run_apply(&scoped, &fx::apply_job(plan, world.actor, &correlation), 50)
+        .await
+        .expect("apply");
+    assert_eq!(fx::tenancy(&pool, taken).await, taken_now);
+    assert_eq!(fx::tenancy(&pool, reowned).await, reowned_now);
+    assert_eq!(
+        fx::tenancy(&pool, control).await,
+        ("group".to_string(), world.target_group),
+        "CALIBRATION: the unchanged row must move, or the apply did nothing at all"
+    );
+    assert_eq!(
+        result.output["skipped"]["changed_since_preview"], 2,
+        "the job must report how many rows it left behind and why: {}",
+        result.output
+    );
+    let states: std::collections::BTreeMap<Uuid, String> = fx::items(&pool, plan)
+        .await
+        .into_iter()
+        .map(|(id, _, state)| (id, state))
+        .collect();
+    assert_eq!(states[&taken], "skipped");
+    assert_eq!(states[&reowned], "skipped");
+    assert_eq!(states[&control], "applied");
+    for id in [taken, reowned] {
+        assert!(
+            fx::audit_pairs(&pool, plan, id, "item.apply")
+                .await
+                .is_empty(),
+            "a row the plan did not move has no `item.apply` row"
+        );
+        assert_eq!(
+            fx::audit_pairs(&pool, plan, id, "item.skip").await.len(),
+            1,
+            "and one `item.skip` row"
+        );
+    }
+
+    let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
+    fx::run_revert(
+        &scoped,
+        &fx::revert_job(plan, world.actor, &correlation),
+        50,
+    )
+    .await
+    .expect("revert");
+    assert_eq!(fx::tenancy(&pool, taken).await, taken_now);
+    assert_eq!(fx::tenancy(&pool, reowned).await, reowned_now);
+    assert_eq!(fx::tenancy(&pool, control).await, control_before);
+}
+
 /// A `restrict` plan whose frozen set contains an already-encrypted claim is
 /// still revertible.
 ///

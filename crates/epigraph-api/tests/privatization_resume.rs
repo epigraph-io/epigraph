@@ -12,7 +12,7 @@
 //! that raced past the assertion).
 //!
 //! Instead the partial state is CONSTRUCTED with the same repository primitives
-//! the handler's batch uses — `restrict_claims_conn`, `record_item_audit_conn`,
+//! the handler's batch uses — `restrict_plan_items_conn`, `record_item_audit_conn`,
 //! `recompute_boundary_meet_conn`, `mark_items_conn` and the cursor
 //! transition, in one transaction. That is not a fabricated state: it is
 //! the state a committed batch leaves, produced by the code that leaves it. The
@@ -110,16 +110,17 @@ async fn commit_one_batch(
         .await
         .expect("next batch");
     let ids: Vec<Uuid> = items.iter().map(|i| i.entity_id).collect();
-    let changed = PrivatizationRepository::restrict_claims_conn(&mut tx, &ids, group)
+    let changed = PrivatizationRepository::restrict_plan_items_conn(&mut tx, plan_id, &ids, group)
         .await
-        .expect("restrict");
+        .expect("restrict")
+        .moved;
     PrivatizationRepository::record_item_audit_conn(
         &mut tx,
         ItemAuditBatch {
             plan_id,
             actor_agent_id: actor,
             action: "item.apply",
-            entity_ids: &ids,
+            entity_ids: &changed,
             correlation_id: None,
             direction: ItemAuditDirection::Apply,
             target_group_id: group,

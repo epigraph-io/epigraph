@@ -210,23 +210,6 @@ impl Direction {
         }
     }
 
-    /// The `privatization_audit.action` for a per-item row.
-    const fn item_action(self) -> &'static str {
-        match self {
-            Direction::Apply => "item.apply",
-            Direction::Revert => "item.revert",
-        }
-    }
-
-    /// Which projection the per-item audit row takes, and therefore which side
-    /// of the tenancy write it is written on.
-    const fn item_audit_direction(self) -> ItemAuditDirection {
-        match self {
-            Direction::Apply => ItemAuditDirection::Apply,
-            Direction::Revert => ItemAuditDirection::Revert,
-        }
-    }
-
     /// Deepest-first on apply, shallowest-first on revert.
     const fn deepest_first(self) -> bool {
         matches!(self, Direction::Apply)
@@ -464,6 +447,7 @@ async fn run(
     };
 
     let mut processed = 0u64;
+    let mut skipped = SkippedItems::default();
     let mut aborted = false;
     loop {
         match run_batch(
@@ -477,7 +461,13 @@ async fn run(
         .await
         .map_err(processing_failed)?
         {
-            BatchOutcome::Moved(moved) => processed += moved,
+            BatchOutcome::Decided {
+                items,
+                skipped: passed_over,
+            } => {
+                processed += items;
+                skipped.add(passed_over);
+            }
             BatchOutcome::Drained => break,
             BatchOutcome::Aborted => {
                 aborted = true;
@@ -562,8 +552,14 @@ async fn run(
     extra.insert("plan_id".to_string(), serde_json::json!(plan_id));
     extra.insert("state".to_string(), serde_json::json!(terminal));
     extra.insert("drift".to_string(), serde_json::json!(drift));
+    extra.insert("skipped".to_string(), serde_json::json!(skipped));
     Ok(JobResult {
-        output: serde_json::json!({ "plan_id": plan_id, "state": terminal, "drift": drift }),
+        output: serde_json::json!({
+            "plan_id": plan_id,
+            "state": terminal,
+            "drift": drift,
+            "skipped": skipped,
+        }),
         execution_duration: started.elapsed(),
         metadata: JobResultMetadata {
             worker_id: Some("privatization".to_string()),
@@ -771,11 +767,44 @@ async fn check(
     Ok(None)
 }
 
+/// Why an apply left items where they were, as counts, in the job's output.
+///
+/// COUNTS THIS RUN DECIDED. A run resumed after a crash reports its own
+/// batches; the whole plan's answer is the item states and their `error` text.
+/// Never ids: a job row is not a `FORCE`-protected table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+struct SkippedItems {
+    /// The row already stood in the target group.
+    already_in_target: u64,
+    /// The row's tenancy is no longer the one the preview froze.
+    changed_since_preview: u64,
+}
+
+impl SkippedItems {
+    fn add(&mut self, other: Self) {
+        self.already_in_target += other.already_in_target;
+        self.changed_since_preview += other.changed_since_preview;
+    }
+}
+
+/// The `error` text of an item whose row already stood in the target group.
+const SKIPPED_ALREADY_IN_TARGET: &str =
+    "the row already carried this plan's tenancy; this plan changed nothing about it";
+
+/// The `error` text of an item whose row moved between preview and apply.
+const SKIPPED_CHANGED_SINCE_PREVIEW: &str =
+    "the row's visibility or owner changed after the preview; this plan left it as it stands";
+
 /// What one batch transaction concluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatchOutcome {
-    /// This many items moved; there may be more.
-    Moved(u64),
+    /// This many items reached a terminal item state; there may be more.
+    Decided {
+        /// Every item the batch decided, moved or not.
+        items: u64,
+        /// The ones it passed over, by reason.
+        skipped: SkippedItems,
+    },
     /// No item remains in the source state; the run is complete.
     Drained,
     /// The plan left its running state between batches — `POST …/abort`, or a
@@ -847,13 +876,13 @@ async fn run_batch(
     }
 
     let ids: Vec<Uuid> = items.iter().map(|i| i.entity_id).collect();
-    let audit = ItemAuditBatch {
+    let audit = |entity_ids, action, direction| ItemAuditBatch {
         plan_id: plan.id,
         actor_agent_id: dispatched_by,
-        action: direction.item_action(),
-        entity_ids: &ids,
+        action,
+        entity_ids,
         correlation_id: Some(correlation_id),
-        direction: direction.item_audit_direction(),
+        direction,
         target_group_id: plan.target_group_id,
     };
 
@@ -867,12 +896,32 @@ async fn run_batch(
     // `changed` is the subset of the batch this direction ACTUALLY MOVED, and
     // the rest of the function turns on the difference. See the `skipped` write
     // below for why "looked at" and "changed" must not be the same item state.
-    let (changed, moved_workflows) = match direction {
+    let (changed, passed_over, moved_workflows) = match direction {
         Direction::Apply => {
-            let changed =
-                PrivatizationRepository::restrict_claims_conn(&mut tx, &ids, plan.target_group_id)
-                    .await?;
-            PrivatizationRepository::record_item_audit_conn(&mut tx, audit).await?;
+            let moves = PrivatizationRepository::restrict_plan_items_conn(
+                &mut tx,
+                plan.id,
+                &ids,
+                plan.target_group_id,
+            )
+            .await?;
+            let changed = moves.moved;
+            let passed_over = vec![
+                (moves.already_in_target, SKIPPED_ALREADY_IN_TARGET),
+                (moves.changed_since_preview, SKIPPED_CHANGED_SINCE_PREVIEW),
+            ];
+            PrivatizationRepository::record_item_audit_conn(
+                &mut tx,
+                audit(&changed, "item.apply", ItemAuditDirection::Apply),
+            )
+            .await?;
+            for (skipped, _) in &passed_over {
+                PrivatizationRepository::record_item_audit_conn(
+                    &mut tx,
+                    audit(skipped, "item.skip", ItemAuditDirection::Skip),
+                )
+                .await?;
+            }
             // The plan goes with its claims (ruling R-98 Q8(a)): a public
             // `workflows` row whose every level 0..2 claim is now in the
             // target group, one of them moved by THIS batch, moves too, and
@@ -896,10 +945,14 @@ async fn run_batch(
             )
             .await?;
             let moved_workflows: Vec<Uuid> = workflows.iter().map(|w| w.workflow_id).collect();
-            (changed, moved_workflows)
+            (changed, passed_over, moved_workflows)
         }
         Direction::Revert => {
-            PrivatizationRepository::record_item_audit_conn(&mut tx, audit).await?;
+            PrivatizationRepository::record_item_audit_conn(
+                &mut tx,
+                audit(&ids, "item.revert", ItemAuditDirection::Revert),
+            )
+            .await?;
             PrivatizationRepository::restore_claims_conn(
                 &mut tx,
                 plan.id,
@@ -910,7 +963,7 @@ async fn run_batch(
             // A revert's terminal per-item state ends the item's life in this
             // plan, and nothing reads it back to decide a later write, so the
             // apply direction's distinction buys nothing here.
-            (ids.clone(), Vec::new())
+            (ids.clone(), Vec::new(), Vec::new())
         }
     };
 
@@ -933,20 +986,15 @@ async fn run_batch(
     .await?;
 
     // AN ITEM STATE MUST MEAN "THIS PLAN CHANGED THIS ROW", NOT "THIS PLAN
-    // LOOKED AT IT". `restrict_claims_conn` is a no-op on a row already sitting
-    // in the target group, which a plan frozen while that row was public will
-    // meet as an ordinary matter — `privatization_one_active_per_group` excludes
-    // only CONCURRENT running plans, so two plans against the same group with
-    // overlapping frozen sets need no race to occur. `Direction::Revert`
-    // consumes items in `applied`, so an item marked `applied` on the strength
-    // of having been read would put this plan's selection-time pre-image, and
-    // `epigraph.allow_declassify`, over a row this plan never touched. `skipped`
-    // is migration 080's own vocabulary for the difference.
-    let skipped: Vec<Uuid> = ids
-        .iter()
-        .copied()
-        .filter(|id| !changed.contains(id))
-        .collect();
+    // LOOKED AT IT". An apply leaves a row alone when it already sits in the
+    // target group (an ordinary thing for a plan frozen while that row was
+    // public to meet: `privatization_one_active_per_group` excludes only
+    // CONCURRENT running plans) and when its tenancy is no longer the one the
+    // preview froze. `Direction::Revert` consumes items in `applied`, so an
+    // item marked `applied` on the strength of having been read would put this
+    // plan's selection-time pre-image, and `epigraph.allow_declassify`, over a
+    // row this plan never touched. `skipped` is migration 080's own vocabulary
+    // for the difference, and the item's `error` says which case it was.
     let moved = PrivatizationRepository::mark_items_conn(
         &mut tx,
         plan.id,
@@ -956,22 +1004,35 @@ async fn run_batch(
         None,
     )
     .await?;
-    let passed_over = PrivatizationRepository::mark_items_conn(
-        &mut tx,
-        plan.id,
-        "claim",
-        &skipped,
-        "skipped",
-        Some("the row already carried this plan's tenancy; this plan changed nothing about it"),
-    )
-    .await?;
+    let mut decided = moved;
+    for (ids, why) in &passed_over {
+        decided += PrivatizationRepository::mark_items_conn(
+            &mut tx,
+            plan.id,
+            "claim",
+            ids,
+            "skipped",
+            Some(why),
+        )
+        .await?;
+    }
+    let count = |why: &str| -> u64 {
+        passed_over
+            .iter()
+            .filter(|(_, w)| *w == why)
+            .map(|(ids, _)| ids.len() as u64)
+            .sum()
+    };
+    let skipped = SkippedItems {
+        already_in_target: count(SKIPPED_ALREADY_IN_TARGET),
+        changed_since_preview: count(SKIPPED_CHANGED_SINCE_PREVIEW),
+    };
     // A batch that selected items and decided none of them is a non-terminating
     // loop, not a quiet no-op: `run` would re-select the same rows forever while
     // holding the global privatization lock. `next_batch_conn` and
     // `mark_items_conn` agree on `kind = 'claim'` today, so this cannot fire; it
     // is here so that a future slice which breaks that agreement gets a
     // diagnosable failure instead of a wedge.
-    let decided = moved + passed_over;
     if decided != ids.len() as u64 {
         return Err(epigraph_db::DbError::InvalidData {
             reason: format!(
@@ -1000,7 +1061,10 @@ async fn run_batch(
     tx.commit()
         .await
         .map_err(|source| epigraph_db::DbError::QueryFailed { source })?;
-    Ok(BatchOutcome::Moved(decided))
+    Ok(BatchOutcome::Decided {
+        items: decided,
+        skipped,
+    })
 }
 
 /// The post-apply drift rescan (sec F9). Returns how many drifted ids it found.

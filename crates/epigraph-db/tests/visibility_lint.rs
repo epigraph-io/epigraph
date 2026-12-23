@@ -1677,6 +1677,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "restrict_plan_items_conn",
+        "READ of `privatization_plan_items` joined to `claims`, then `restrict_claims_conn` over \
+         the rows that still carry their frozen pre-image. No `Viewer`, for \
+         `restrict_claims_conn`'s reason: a viewer predicate would report a row it hid as one that \
+         changed since the preview and leave it public. Runs in the apply batch's maintenance \
+         transaction; the ids it returns go to item states and audit rows, never to a response.",
+    ),
+    (
+        "privatization.rs",
         "restrict_plan_workflows_conn",
         "WRITE of `workflows.visibility` and `workflows.owner_group_id`: the plan half of \
          `restrict` (ruling R-98 Q8(a)), moving a PUBLIC row into the target group only when \

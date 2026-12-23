@@ -590,6 +590,22 @@ pub struct PlanWorkItem {
     pub before_owner_group_id: Uuid,
 }
 
+/// What one apply batch did with each of its items
+/// ([`PrivatizationRepository::restrict_plan_items_conn`]).
+///
+/// The lists are disjoint and together name every id the batch was given, so
+/// the caller can give each item exactly one terminal state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanItemMoves {
+    /// Rows this statement moved into the target group.
+    pub moved: Vec<Uuid>,
+    /// Rows that already stood in the target group.
+    pub already_in_target: Vec<Uuid>,
+    /// Rows whose visibility or owner is no longer the item's `before_*` pair,
+    /// or that no longer exist.
+    pub changed_since_preview: Vec<Uuid>,
+}
+
 /// A `workflows` row an apply batch moved into the target group with its
 /// plan, and the tenancy it had before
 /// ([`PrivatizationRepository::restrict_plan_workflows_conn`]). The pre-image
@@ -751,6 +767,9 @@ pub enum ItemAuditDirection {
     /// audited and the set of rows moved are the same set by construction rather
     /// than by the two statements happening to agree.
     Revert,
+    /// For an item the plan passed over. `before` and `after` are both the row
+    /// as it stands, because the plan changed neither.
+    Skip,
 }
 
 /// One batch of per-item audit rows.
@@ -765,7 +784,7 @@ pub struct ItemAuditBatch<'a> {
     pub plan_id: Uuid,
     /// The agent the batch is attributed to.
     pub actor_agent_id: Uuid,
-    /// `item.apply` or `item.revert`.
+    /// `item.apply`, `item.skip` or `item.revert`.
     pub action: &'a str,
     /// The entities in this batch.
     pub entity_ids: &'a [Uuid],
@@ -2919,7 +2938,8 @@ impl PrivatizationRepository {
     /// write this plan's selection-time pre-image over a row this plan never
     /// changed, and that pre-image is typically `public`. So the return value is
     /// the set of rows this statement actually moved, and
-    /// `epigraph-jobs::privatization::run_batch` marks the remainder `skipped`.
+    /// [`Self::restrict_plan_items_conn`], which the apply batch goes through,
+    /// passes on exactly that set as [`PlanItemMoves::moved`].
     ///
     /// # Errors
     ///
@@ -2949,6 +2969,74 @@ impl PrivatizationRepository {
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// One apply batch's tenancy write: move the items that still stand where
+    /// the preview froze them, and say what became of the rest.
+    ///
+    /// # Only a row that still carries its `before_*` pair moves
+    ///
+    /// `before_visibility` and `before_owner_group_id` are what a revert
+    /// restores and what the operator reviewed. A row that has since been
+    /// re-owned, narrowed or widened by another decision is not the row the
+    /// preview described, and its frozen pair is not where it came from, so it
+    /// is left alone and reported in [`PlanItemMoves::changed_since_preview`].
+    ///
+    /// # Lock, then classify, then write
+    ///
+    /// Three statements on purpose. The classification must see the rows as
+    /// they stand once every one of them is locked, and under READ COMMITTED a
+    /// statement's snapshot is taken when it starts: classifying in the
+    /// locking statement itself would judge rows by a snapshot older than the
+    /// lock. The write is [`Self::restrict_claims_conn`], so there is one
+    /// statement in this module that privatizes claims.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn restrict_plan_items_conn(
+        conn: &mut PgConnection,
+        plan_id: Uuid,
+        claim_ids: &[Uuid],
+        target_group_id: Uuid,
+    ) -> Result<PlanItemMoves, DbError> {
+        if claim_ids.is_empty() {
+            return Ok(PlanItemMoves::default());
+        }
+        Self::lock_claims_in_id_order_conn(conn, claim_ids).await?;
+        // LEFT JOIN: an item whose claim is gone still gets an answer.
+        let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+            r#"
+            SELECT i.entity_id,
+                   COALESCE(c.visibility = 'group' AND c.owner_group_id = $3, false),
+                   COALESCE(c.visibility = i.before_visibility
+                            AND c.owner_group_id = i.before_owner_group_id, false)
+              FROM public.privatization_plan_items i
+              LEFT JOIN public.claims c ON c.id = i.entity_id
+             WHERE i.plan_id = $1 AND i.kind = 'claim' AND i.entity_id = ANY($2)
+             ORDER BY i.entity_id
+            "#,
+        )
+        .bind(plan_id)
+        .bind(claim_ids)
+        .bind(target_group_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+
+        let mut out = PlanItemMoves::default();
+        let mut movable = Vec::with_capacity(rows.len());
+        for (id, in_target, as_previewed) in rows {
+            if in_target {
+                out.already_in_target.push(id);
+            } else if as_previewed {
+                movable.push(id);
+            } else {
+                out.changed_since_preview.push(id);
+            }
+        }
+        out.moved = Self::restrict_claims_conn(conn, &movable, target_group_id).await?;
+        Ok(out)
     }
 
     /// `restrict`, the plan half: move into the target group every PUBLIC
@@ -5428,6 +5516,10 @@ impl PrivatizationRepository {
         let (pair, stamp) = match batch.direction {
             ItemAuditDirection::Apply => (
                 "i.before_visibility, i.before_owner_group_id, c.visibility, c.owner_group_id",
+                "",
+            ),
+            ItemAuditDirection::Skip => (
+                "c.visibility, c.owner_group_id, c.visibility, c.owner_group_id",
                 "",
             ),
             ItemAuditDirection::Revert => (
