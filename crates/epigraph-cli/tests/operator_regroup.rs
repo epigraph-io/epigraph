@@ -3270,12 +3270,13 @@ async fn every_batch_reports_how_long_it_held_the_instance_wide_locks(pool: PgPo
     assert!(dry.stdout.contains("at --batch-size 1"), "{}", dry.show());
 }
 
-/// The followers of every row a regroup and its reversal move, some of them
-/// twice (an edge the trigger re-met and the batch then put on its exact meet).
+/// The followers of every row a regroup and its reversal move. Here each moves
+/// once per batch, so this pins the count, not the per-step accounting (the
+/// re-own and restrict tests do that).
 async fn followers_survive_regroup_and_reverse(pool: PgPool, kind: Follower) {
     let fx = seed(&pool).await;
-    // An edge to a SOURCE-owned node: the trigger counts the node as public,
-    // so the batch corrects the edge it has just re-met.
+    // An edge whose other endpoint is not a claim, so the batch, not only the
+    // trigger, settles its tenancy.
     let node = seed_node(&pool, "workflow", fx.src, "group").await;
     typed_edge(&pool, fx.a, "claim", node, "workflow").await;
     attach_to_every_parent(&pool, kind).await;
