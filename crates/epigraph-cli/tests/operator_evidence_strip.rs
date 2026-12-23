@@ -1649,6 +1649,108 @@ async fn an_apply_on_a_twin_of_the_row_the_dry_run_showed_is_refused(pool: PgPoo
     assert_eq!(whole(&pool, twins[1].1).await, before);
 }
 
+/// The confirmation is also of what each strip rests on, when the new body
+/// cannot say it: a public row under a group's paper names no licence. So a
+/// licence cleared or reworded, a re-keyed paper, a new asserting paper and a
+/// row another agent signed are each refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_on_another_basis_than_the_dry_run_showed_is_refused(pool: PgPool) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(&pool, &dir, 85).await;
+    let (cli, cli_key, _) = signer(&pool, &dir, 86).await;
+    let (other, other_key, _) = signer(&pool, &dir, 87).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "strip-basis").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: basis").await;
+    let quiet = Some("CC-BY-NC-4.0");
+    paper(&pool, PRIVATE, GROUP_TITLE, quiet, Some(group)).await;
+    paper(&pool, CLOSED, "Quiet", None, Some(group)).await;
+    paper(&pool, OPEN, "Asserting", None, Some(group)).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("W", PRIVATE);
+    let first = old_row(&pool, claim, (cli, &cli_key), PRIVATE, "level_3", &body).await;
+    let body = marker("W", CLOSED);
+    old_row(&pool, claim, (cli, &cli_key), CLOSED, "level_3", &body).await;
+    guard(&pool, "ENABLE").await;
+    let (manifest, server) = (dir.join("basis.jsonl"), server.to_string());
+    let mut args = vec!["strip-evidence-passages", "--apply", "--expect-count", "2"];
+    args.extend(["--manifest-out", s(&manifest), "--reason", "test"]);
+    args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+    let assert_paper = format!(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         SELECT id, 'paper', '{claim}', 'claim', 'asserts' FROM papers WHERE doi = '{OPEN}'"
+    );
+    let signature = |key: &AgentSigner| {
+        let hash = blake3::hash(marker("W", PRIVATE).as_bytes());
+        hex::encode(key.sign_entity(SignedEntity::Evidence, hash.as_bytes()))
+    };
+    let resign = format!(
+        "UPDATE evidence SET signer_id = '{other}', signature = decode('{}', 'hex') \
+          WHERE id = '{first}'",
+        signature(&other_key)
+    );
+    let of = |set: &str, doi: &str| format!("UPDATE papers SET {set} WHERE doi = '{doi}'");
+    for act in [
+        of("licence = 'CC-BY-NC-ND-4.0'", PRIVATE),
+        of("licence = NULL", PRIVATE),
+        of("doi = '10.5555/other-key'", PRIVATE),
+        of("licence = 'CC-BY-NC-4.0'", CLOSED),
+        of("licence = NULL", CLOSED),
+        assert_paper,
+        of("licence = 'CC-BY-NC-4.0'", OPEN),
+        resign,
+    ] {
+        let confirmed = confirm(&pool, &args).await;
+        let confirmed: Vec<&str> = confirmed.iter().map(String::as_str).collect();
+        sqlx::query(&act).execute(&pool).await.expect("the act");
+        let run = run_op(&pool, &confirmed).await;
+        assert_eq!(run.code, 1, "{act}: {}", run.show());
+        assert!(
+            run.stdout.contains("to_strip: 2\n"),
+            "{act}: {}",
+            run.show()
+        );
+        assert!(
+            run.stderr.contains("--confirm-strip is not"),
+            "{act}: {}",
+            run.show()
+        );
+        assert!(!manifest.exists(), "{act}");
+    }
+}
+
+/// So is each batch: a licence reworded while the first batch waits leaves its
+/// row for a run that was shown it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_basis_that_changes_while_a_run_waits_leaves_the_row(pool: PgPool) {
+    let dir = scratch();
+    let (closed, _, args) = two_rows(&pool, &dir, 88).await;
+    let (_, group) = fixture::seed_agent_with_group(&pool, "strip-basis-late").await;
+    sqlx::query(
+        "UPDATE papers SET licence = NULL, visibility = 'group', owner_group_id = $1 \
+          WHERE doi = $2",
+    )
+    .bind(group)
+    .bind(CLOSED)
+    .execute(&pool)
+    .await
+    .expect("a group's paper");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let args = confirm(&pool, &args).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let before = whole(&pool, closed).await;
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM evidence WHERE id = $1 FOR UPDATE")
+        .bind(closed)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let act = licence(&pool, CLOSED, "CC-BY-NC-4.0");
+    let done = run_op_blocked_by(&pool, &args, holder, act).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert!(done.stdout.contains("APPLIED: 0 row(s)"), "{}", done.show());
+    assert_eq!(whole(&pool, closed).await, before);
+}
+
 /// Another body on a row, signed by the same agent.
 async fn rewrite(db: impl sqlx::PgExecutor<'_>, id: Uuid, by: &AgentSigner, body: &str) {
     let hash = blake3::hash(body.as_bytes());

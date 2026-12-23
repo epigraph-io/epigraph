@@ -1591,7 +1591,8 @@ enum Command {
         #[arg(long)]
         expect_count: Option<u64>,
         /// Under `--apply`, the digest the dry run prints over the rows to
-        /// strip, their texts and their new bodies.
+        /// strip: their texts and new bodies, what says no licence permits
+        /// them, their signers, and the papers and licences read for them.
         #[arg(long)]
         confirm_strip: Option<String>,
         /// Where to write the manifest (must not exist). Required under

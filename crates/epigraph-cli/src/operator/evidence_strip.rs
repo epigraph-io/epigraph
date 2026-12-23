@@ -104,15 +104,17 @@
 //! the advisory lock [`LOCK_NAME`]. One `security_events` row per run.
 //!
 //! `--confirm-strip` takes the digest the dry run printed over every row to
-//! strip: its id, the hash of the body it holds and the hash of the body it
-//! would get ([`Census::digest`]). `--apply` takes its own census and refuses
-//! unless the count and the digest are the dry run's, so it runs on the rows
-//! and texts the operator was shown; then each batch strips only rows that
-//! still have both hashes. A row that becomes strippable or changes meanwhile
-//! is counted and left for the next run. In the other direction, each batch
-//! locks its rows, then the paper rows whose licence it relies on, and only
-//! then reads the licences it acts on: one recorded before that is honoured,
-//! and one being recorded is waited for.
+//! strip: its id, the body it holds, the body it would get, its basis, the
+//! signature that proved its signer, and the id, key and licence of each paper
+//! row read for it (`Strip::fingerprint`). The papers asserting its claim are
+//! read, and so covered, unless a licence recorded under its DOI answers: then
+//! they do not bear on it. `--apply` takes its own census and refuses unless
+//! the count and the digest are the dry run's; then each batch strips only rows
+//! for which all of it still holds. A row that becomes strippable or rests on
+//! something else meanwhile is counted and left for the next run. In the
+//! other direction, each batch locks its rows, then the paper rows whose
+//! licence it relies on, and only then reads the licences it acts on: one
+//! recorded before that is honoured, and one being recorded is waited for.
 //!
 //! PAUSE INGEST AND LICENCE WORK for the apply. An `asserts` edge or a paper
 //! row still being written holds no lock a batch could wait on, and a table
@@ -539,17 +541,38 @@ struct Strip {
     body: String,
     had_vector: bool,
     untitled: bool,
-    /// The paper rows whose licence this verdict rests on.
-    papers: Vec<Uuid>,
+    /// Every paper row read for this verdict.
+    read: Vec<PaperRead>,
     /// The row's canonical document key.
     key: String,
     basis: Basis,
     /// The paper rows [`Self::basis`] is about.
     answered_by: Vec<Uuid>,
-    /// The licence texts recorded on the papers read for it.
-    licences: BTreeSet<(Reading, String)>,
     /// Whether the old signature proves the old signer.
     proof: Proof,
+}
+
+/// A paper row a verdict was read from.
+#[derive(Debug)]
+struct PaperRead {
+    /// How it bears on the row: under its DOI, asserting its claim, or a twin.
+    role: &'static str,
+    id: Uuid,
+    doi: String,
+    licence: Option<String>,
+    reading: Reading,
+}
+
+impl PaperRead {
+    fn new(role: &'static str, p: &Paper) -> Self {
+        Self {
+            role,
+            id: p.id,
+            doi: p.doi.clone(),
+            licence: p.licence.clone(),
+            reading: p.reading,
+        }
+    }
 }
 
 /// What says that no licence permits a row's passage.
@@ -618,16 +641,34 @@ impl Basis {
 }
 
 impl Strip {
-    fn hashes(&self) -> (Vec<u8>, [u8; 32]) {
-        (
-            self.old_content_hash.clone(),
-            ContentHasher::hash(self.body.as_bytes()),
-        )
+    /// The BLAKE3 of everything this verdict rests on: the body held and the
+    /// body to be written, the shape, the basis, the signature that proved the
+    /// signer, and each paper row read with its key and licence.
+    fn fingerprint(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        let mut field = |bytes: &[u8]| {
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        };
+        field(&self.old_content_hash);
+        field(&ContentHasher::hash(self.body.as_bytes()));
+        field(self.kind.as_bytes());
+        field(self.basis.label().as_bytes());
+        field(self.signer().as_bytes());
+        field(self.old_signature.as_deref().unwrap_or_default());
+        for p in &self.read {
+            field(p.role.as_bytes());
+            field(p.id.as_bytes());
+            field(p.doi.as_bytes());
+            // No licence and a licence are told apart: a text is never blank.
+            field(p.licence.as_deref().unwrap_or_default().as_bytes());
+        }
+        *h.finalize().as_bytes()
     }
 
     /// Whether this is what the census held for the row.
     fn is_confirmed(&self, confirmed: &Confirmed) -> bool {
-        confirmed.get(&self.id) == Some(&self.hashes())
+        confirmed.get(&self.id) == Some(&self.fingerprint())
     }
 
     fn signer(&self) -> String {
@@ -864,21 +905,19 @@ fn judge_row(
         body: new_body,
         had_vector: r.has_vector,
         untitled: title.is_none(),
-        papers: papers
+        read: papers
             .iter()
-            .chain(asserting.iter().map(|a| &a.paper))
-            .chain(twins.iter().copied())
-            .map(|p| p.id)
+            .map(|p| PaperRead::new("doi", p))
+            .chain(
+                asserting
+                    .iter()
+                    .map(|a| PaperRead::new("asserts", &a.paper)),
+            )
+            .chain(twins.iter().map(|p| PaperRead::new("twin", p)))
             .collect(),
         key,
         basis,
         answered_by: answering.iter().map(|p| p.id).collect(),
-        licences: papers
-            .iter()
-            .chain(asserting.iter().map(|a| &a.paper))
-            .chain(twins.iter().copied())
-            .filter_map(|p| Some((p.reading, p.licence.clone()?)))
-            .collect(),
         proof: Proof::of(&r, keys),
         old_content_hash: r.content_hash,
         old_signature: r.signature,
@@ -940,9 +979,8 @@ impl Tally {
     }
 }
 
-/// The rows a run may strip, each with the hash of the body it held and of the
-/// body it was to get.
-type Confirmed = BTreeMap<Uuid, (Vec<u8>, [u8; 32])>;
+/// The rows a run may strip, each with its [`Strip::fingerprint`].
+type Confirmed = BTreeMap<Uuid, [u8; 32]>;
 
 /// The read-only census.
 #[derive(Debug, Default, Clone)]
@@ -1182,24 +1220,26 @@ impl Census {
         self.held_ids.insert(id);
     }
 
-    /// Over every row to strip, in id order: its id, the hash of the body it
-    /// holds and the hash of the body it would get.
+    /// Over every row to strip, in id order: its id and everything its verdict
+    /// rests on (`Strip::fingerprint`).
     #[must_use]
     pub fn digest(&self) -> String {
         let mut h = blake3::Hasher::new();
-        for (id, (old, new)) in &self.confirmed {
+        for (id, fingerprint) in &self.confirmed {
             h.update(id.as_bytes());
-            // The one field of a stored length.
-            h.update(&(old.len() as u64).to_le_bytes());
-            h.update(old);
-            h.update(new);
+            h.update(fingerprint);
         }
         h.finalize().to_hex().to_string()
     }
 
     fn read_licences(&mut self, s: &Strip) {
-        for text in &s.licences {
-            *self.licences.entry(text.clone()).or_default() += 1;
+        let texts: BTreeSet<_> = s
+            .read
+            .iter()
+            .filter_map(|p| Some((p.reading, p.licence.clone()?)))
+            .collect();
+        for text in texts {
+            *self.licences.entry(text).or_default() += 1;
         }
     }
 
@@ -1275,7 +1315,7 @@ pub async fn census(
                         c.add_bare(true, &s);
                     }
                     c.to_strip += 1;
-                    c.confirmed.insert(s.id, s.hashes());
+                    c.confirmed.insert(s.id, s.fingerprint());
                     *c.by_kind.entry(s.kind).or_default() += 1;
                     c.answer(&s);
                     *c.by_signer.entry(s.signer()).or_default() += 1;
@@ -1433,9 +1473,8 @@ pub struct Report {
     pub census: Census,
     pub batches_committed: usize,
     pub stripped: u64,
-    /// Rows left for another run: not in the opening census, not with the
-    /// hashes they had there, or resting on a paper row that appeared while
-    /// their batch waited for its locks.
+    /// Rows left for another run: not in the opening census, or not resting on
+    /// what they rested on there.
     pub late: u64,
     /// A batch that failed (the run stops there; earlier batches stand).
     pub batch_failure: Option<String>,
@@ -1528,7 +1567,8 @@ async fn apply(
     if o.confirm_strip.as_deref() != Some(digest.as_str()) {
         bail!(
             "refusing --apply: --confirm-strip is not the digest of the rows this run would \
-             strip: a row, its text or its new body is not what the dry run showed; re-run it. \
+             strip: a row, its text, its new body, or a paper or licence it rests on is not \
+             what the dry run showed; re-run it. \
              Nothing was written"
         );
     }
@@ -1657,7 +1697,7 @@ async fn batch_from(
     let ids: Vec<Uuid> = found.iter().map(|s| s.id).collect();
     let relied_on: BTreeSet<Uuid> = found
         .iter()
-        .flat_map(|s| s.papers.iter().copied())
+        .flat_map(|s| s.read.iter().map(|p| p.id))
         .collect();
     for (sql, ids) in [
         (
@@ -1666,7 +1706,7 @@ async fn batch_from(
         ),
         (
             "SELECT 1 FROM public.papers WHERE id = ANY($1) ORDER BY id FOR SHARE",
-            &relied_on.iter().copied().collect(),
+            &relied_on.into_iter().collect(),
         ),
     ] {
         sqlx::query(sql).bind(ids).execute(&mut *tx).await?;
@@ -1681,9 +1721,7 @@ async fn batch_from(
     .await?;
     let (todo, changed) = strips(judge(&mut tx, &papers, &o.bare_signers, locked).await?)
         .into_iter()
-        .partition::<Vec<_>, _>(|s| {
-            s.is_confirmed(confirmed) && s.papers.iter().all(|p| relied_on.contains(p))
-        });
+        .partition::<Vec<_>, _>(|s| s.is_confirmed(confirmed));
     done.late += changed.len() as u64;
     if todo.is_empty() {
         return Ok(Some(done));
