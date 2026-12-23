@@ -748,12 +748,7 @@ async fn a_failed_workflow_search_in_a_named_space_is_an_error(pool: PgPool) {
     store_in(&pool, c.space, thesis, &vector(8, 0.99, 5)).await;
     // Flat workflows, less alike, that fill half the page and more.
     for i in 0..3 {
-        let flat = fixture::seed_public_claim(&pool, c.member, &format!("flat plan {i}")).await;
-        sqlx::query("UPDATE claims SET labels = ARRAY['workflow'] WHERE id = $1")
-            .bind(flat)
-            .execute(&pool)
-            .await
-            .expect("label");
+        let flat = flat_workflow(&pool, c.member, &format!("flat plan {i}")).await;
         store_in(&pool, c.space, flat, &vector(8, 0.1, 3)).await;
     }
     let server = space_server(&pool).await;
@@ -784,6 +779,183 @@ async fn a_failed_workflow_search_in_a_named_space_is_an_error(pool: PgPool) {
         .await
         .expect_err("a failed search is not an empty one");
     assert_eq!(e.code.0, -32603, "{e:?}");
+}
+
+/// A flat workflow claim with the given content.
+async fn flat_workflow(pool: &PgPool, agent: Uuid, content: &str) -> Uuid {
+    let id = fixture::seed_public_claim(pool, agent, content).await;
+    sqlx::query("UPDATE claims SET labels = ARRAY['workflow'] WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("label");
+    id
+}
+
+/// A space nothing is embedded in yet returns nothing, although the goal's
+/// words match a workflow of each store: a text match echoed with the space
+/// would pass for its answer. The default space does fall back to them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_empty_named_space_returns_no_text_matches(pool: PgPool) {
+    let c = seed(&pool).await;
+    register_space(&pool, "empty-8", 8).await;
+    let writer = common::build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let public = fixture::public_viewer(&pool).await;
+    let goal = "temper steel blades";
+    let stored = stored_workflow(&writer, &public, goal).await;
+    let flat = flat_workflow(&pool, c.member, goal).await;
+    let server = bare_server(&pool)
+        .await
+        .with_space_embedder(embedder_for("empty-8", 8));
+    let viewer = viewer_of(&pool, c.stranger).await;
+
+    let named = json_of(
+        &find_workflow(
+            &server,
+            &viewer,
+            params(json!({"goal": goal, "min_truth": 0.0, "limit": 8, "space": "empty-8"})),
+        )
+        .await
+        .expect("an empty space is not an error"),
+    );
+    assert_eq!(named, json!([]));
+
+    let default = json_of(
+        &epigraph_mcp::tools::workflows::__test_only::find_workflow_with_pgvec(
+            &server,
+            &viewer,
+            params(json!({"goal": goal, "min_truth": 0.0, "limit": 8})),
+            None,
+        )
+        .await
+        .expect("default find_workflow"),
+    );
+    let ids: Vec<&Value> = default
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|r| &r["workflow_id"])
+        .collect();
+    for id in [stored, flat] {
+        assert!(ids.contains(&&json!(id)), "{id}: {default}");
+    }
+}
+
+/// The search finds the workflow and the read of its steps fails: an error in
+/// a named space, not a page without it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_step_read_in_a_named_space_is_an_error(pool: PgPool) {
+    let c = seed(&pool).await;
+    let writer = common::build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let public = fixture::public_viewer(&pool).await;
+    let id = stored_workflow(&writer, &public, "temper steel blades").await;
+    let thesis = thesis_of(&pool, id).await;
+    store_in(&pool, c.space, thesis, &vector(8, 0.9, 5)).await;
+    let server = space_server(&pool).await;
+    let viewer = viewer_of(&pool, c.stranger).await;
+    let q = json!({"goal": QUERY, "min_truth": 0.0, "space": SPACE});
+    let healthy = json_of(
+        &find_workflow(&server, &viewer, params(q.clone()))
+            .await
+            .expect("healthy"),
+    );
+    assert_eq!(healthy[0]["workflow_id"], json!(id), "{healthy}");
+
+    // Only the step read takes the steps' text: without one it cannot decode.
+    sqlx::query("ALTER TABLE claims ALTER COLUMN content DROP NOT NULL")
+        .execute(&pool)
+        .await
+        .expect("allow a missing text");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    let broken = sqlx::query(
+        "UPDATE claims SET content = NULL WHERE properties->>'level' = '2' \
+            AND id IN (SELECT target_id FROM edges \
+                        WHERE source_id = $1 AND relationship = 'executes')",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .expect("remove the step's text");
+    assert_eq!(broken.rows_affected(), 1);
+    tx.commit().await.expect("commit");
+    let e = find_workflow(&server, &viewer, params(q))
+        .await
+        .expect_err("a failed step read is not an empty page");
+    assert_eq!(e.code.0, -32603, "{e:?}");
+}
+
+/// The same for a flat workflow whose claim cannot be read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_claim_read_in_a_named_space_is_an_error(pool: PgPool) {
+    let c = seed(&pool).await;
+    let flat = flat_workflow(&pool, c.member, "temper steel blades").await;
+    store_in(&pool, c.space, flat, &vector(8, 0.9, 5)).await;
+    let server = space_server(&pool).await;
+    let viewer = viewer_of(&pool, c.stranger).await;
+    let q = json!({"goal": QUERY, "min_truth": 0.0, "space": SPACE});
+    let healthy = json_of(
+        &find_workflow(&server, &viewer, params(q.clone()))
+            .await
+            .expect("healthy"),
+    );
+    assert_eq!(healthy[0]["workflow_id"], json!(flat), "{healthy}");
+
+    // A truth value the claim type refuses: the row is found and not decoded.
+    sqlx::query("ALTER TABLE claims DROP CONSTRAINT claims_truth_value_bounds")
+        .execute(&pool)
+        .await
+        .expect("drop the bounds");
+    sqlx::query("UPDATE claims SET truth_value = 2.0 WHERE id = $1")
+        .bind(flat)
+        .execute(&pool)
+        .await
+        .expect("break the claim");
+    let e = find_workflow(&server, &viewer, params(q))
+        .await
+        .expect_err("an unreadable match is not a missing one");
+    assert_eq!(e.code.0, -32603, "{e:?}");
+}
+
+/// The default space keeps degrading: its hierarchical search fails (a query
+/// vector of the wrong length; "portable" skips the flat search, which has
+/// always returned its error) and the text match still answers.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_workflow_search_in_the_default_space_falls_back_to_text(pool: PgPool) {
+    let c = seed(&pool).await;
+    let writer = common::build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let public = fixture::public_viewer(&pool).await;
+    let goal = "temper steel blades";
+    let id = stored_workflow(&writer, &public, goal).await;
+    sqlx::query(
+        "UPDATE workflows SET goal_embedding = $2::vector, \
+                metadata = metadata || '{\"portability\": \"portable\"}' WHERE id = $1",
+    )
+    .bind(id)
+    .bind(vector(1536, 0.9, 5))
+    .execute(&pool)
+    .await
+    .expect("goal embedding and marker");
+    let server = bare_server(&pool).await;
+    let viewer = viewer_of(&pool, c.stranger).await;
+    for (length, by_vector) in [(1536, true), (8, false)] {
+        let body = json_of(
+            &epigraph_mcp::tools::workflows::__test_only::find_workflow_with_pgvec(
+                &server,
+                &viewer,
+                params(json!({"goal": goal, "min_truth": 0.0, "portability": "portable"})),
+                Some(vector(length, 1.0, 1)),
+            )
+            .await
+            .expect("the default space degrades"),
+        );
+        assert_eq!(body[0]["workflow_id"], json!(id), "{length}: {body}");
+        let similarity = body[0]["similarity"].as_f64().expect("similarity");
+        assert_eq!(similarity > 0.0, by_vector, "{length}: {body}");
+    }
 }
 
 /// Affinity is measured on default goal vectors. The space here has the

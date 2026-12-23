@@ -793,14 +793,13 @@ pub async fn find_workflow(
     find_workflow_post_embed(server, viewer, &params, space.as_ref(), pgvec_opt).await
 }
 
-/// A hierarchical read's rows, or, when it failed: nothing and a warning in the
-/// default space, the error in a named one.
+/// A read's rows, or, when it failed: nothing and a warning in the default
+/// space, the error in a named one.
 ///
-/// Dropping the hierarchical workflows without a word reads as "no such
-/// workflow", and the text fallback does not cover it: it runs only on a page
-/// less than half full, and finds only goals that share the query's words. A
-/// caller that names a space has asked for that space's answer, so it is told
-/// the search failed. The default space keeps the behaviour it always had.
+/// Dropping a workflow without a word reads as "no such workflow". A caller
+/// that names a space has asked for that space's answer, and gets no text
+/// matches in its place, so it is told the search failed. The default space
+/// keeps the behaviour it always had.
 fn best_effort_in_default<T: Default>(
     read: Result<T, epigraph_db::DbError>,
     space: Option<&epigraph_db::StoredSpace>,
@@ -1000,12 +999,14 @@ async fn find_workflow_post_embed(
         }
         match candidate {
             Candidate::Flat(hit) => {
-                if let Ok(Some(claim)) = ClaimRepository::get_by_id(
+                let claim = ClaimRepository::get_by_id(
                     &mut *read,
                     viewer,
                     epigraph_core::ClaimId::from_uuid(hit.claim_id),
                 )
-                .await
+                .await;
+                if let Some(claim) =
+                    best_effort_in_default(claim, space, "flat workflow claim read")?
                 {
                     if let Some(r) = enrich_workflow_result(
                         &mut read,
@@ -1042,9 +1043,13 @@ async fn find_workflow_post_embed(
     // so we search claims directly. When semantic hits came in below half the
     // requested limit, augment with an ILIKE pass on workflow-labeled claims.
     // Resolves claim 903e5120.
+    //
+    // Default space only, like the hierarchical half below: a match on words
+    // alone, echoed with a named space, would pass for that space's answer. An
+    // empty page there says what is true, that the space holds no match.
     let limit_usize = limit as usize;
     let half = (limit_usize / 2).max(1);
-    if flat_admitted && results.len() < half {
+    if space.is_none() && flat_admitted && results.len() < half {
         let text_hits = ClaimRepository::search_by_label_and_text(
             &mut *read,
             viewer,
@@ -1091,7 +1096,7 @@ async fn find_workflow_post_embed(
     // unavailable (`pgvec_opt` is None), which is also the configuration the
     // integration tests run in — without this leg the union would be
     // unreachable exactly where it is cheapest to verify.
-    if results.len() < half {
+    if space.is_none() && results.len() < half {
         let text_rows = WorkflowRepository::search_hierarchical_by_text(
             &mut *read,
             &params.goal,

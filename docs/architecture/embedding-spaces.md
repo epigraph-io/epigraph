@@ -175,8 +175,9 @@ Every reader of a vector takes a space, not a dimension:
 - **Any other space:** searched in `claim_embeddings`, with the query embedded by the provider this
   process holds for that space (`EpiGraphMcpFull::with_space_embedder`). The provider declares the
   model and weights it runs, and one that differs from the registry row in model, weights or
-  dimension is an error. So is a provider that fails on the query: no reader answers with text
-  matches instead. With no provider, the call is rejected; it is never answered from the default.
+  dimension is an error. That identity is what the provider declared at start-up; nothing re-checks
+  a model server that later loads another model. A provider that fails on the query is an error too:
+  no reader answers with text matches instead. With no provider, the call is rejected; it is never answered from the default.
   `epigraph-mcp-full` configures none yet, and `POST /api/v1/recall` and `/recall/context` have only
   the default's provider, so both reject every other space until a provider exists. The response
   echoes `space`, and so does the audit row.
@@ -188,7 +189,7 @@ What a space does not have is rejected or left out, not borrowed from the defaul
 | `recall` | `route` other than `similarity` and `include_workflows` are rejected (theme centroids and goal vectors). Lexical matches and `diversity_radius` work; distances are the space's. |
 | `recall_with_context` | `diverse` and `centroid_dim` are rejected. |
 | `list_themes`, `get_theme` | Embed nothing, so need no provider. They add `space_member_count` and, per member, `in_space`; `centroid_dim` is null. |
-| `find_workflow` | A hierarchical workflow is ranked by its thesis claim's vector, a flat one by its claim's. No behavioral affinity, which is measured on default goal vectors. A failed or timed-out hierarchical search is an error, where the default space logs it and returns the rest. |
+| `find_workflow` | A hierarchical workflow is ranked by its thesis claim's vector, a flat one by its claim's. No behavioral affinity, which is measured on default goal vectors. Only workflows with a vector in the space are returned: the default's fallback to text matches does not run. A failed or timed-out hierarchical search, or a failed read of a workflow it found, is an error, where the default space logs it and returns the rest. |
 
 The minimum similarity that counts as a match in `recall`'s coverage numbers was chosen on the
 default model and is not recalibrated per space.

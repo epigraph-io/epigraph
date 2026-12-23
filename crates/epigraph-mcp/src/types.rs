@@ -1071,7 +1071,7 @@ pub struct FindWorkflowParams {
     pub portability: Option<String>,
 
     #[schemars(
-        description = "Embedding space the goal is searched in, by registered name. Omit for the default, openai-3-small-1536. Another space is searched only when this server has its embedding provider (rejected otherwise, never answered from the default); each result then echoes it as `space`, a hierarchical workflow is ranked by its thesis claim's vector there, and no behavioral_affinity is reported."
+        description = "Embedding space the goal is searched in, by registered name. Omit for the default, openai-3-small-1536. Another space is searched only when this server has its embedding provider (rejected otherwise, never answered from the default); each result then echoes it as `space`, a hierarchical workflow is ranked by its thesis claim's vector there, there is no text-match fallback, and no behavioral_affinity is reported."
     )]
     #[serde(default)]
     pub space: Option<String>,
