@@ -1213,8 +1213,11 @@ impl ActReport {
             return None;
         }
         Some(if self.would_act {
-            "Nothing was changed: this is a preview. To go ahead, make the same call with \
-             dry_run: false."
+            "Nothing was changed: this is a preview. Before sharing with a team, know that it \
+             will be able to read the earlier values of everything shared, not only the \
+             current text. Earlier versions are included by default; hull: false leaves them \
+             out, and the shared claims' own old values are still readable then. Undoing the \
+             share ends that access. To go ahead, make the same call with dry_run: false."
         } else if self.plan.as_ref().is_some_and(|p| p.capped) {
             "Nothing was changed, and the call would be refused as it stands: it reaches more \
              claims than one call moves (plan.capped). Select or name fewer claims."
@@ -1801,6 +1804,29 @@ mod tests {
         assert!(!hint(true).contains("plan.boundaries"), "{}", hint(true));
         assert!(hint(false).contains("plan.boundaries"), "{}", hint(false));
         assert!(report(true).next_step(false).is_none());
+    }
+
+    /// The preview of an act that would go ahead warns what a share lets the
+    /// team read, how to leave earlier versions out, and what ends it.
+    #[test]
+    fn a_preview_that_would_act_warns_about_earlier_values() {
+        let preview = ActReport {
+            plan: None,
+            results: Vec::new(),
+            undo: None,
+            revisions_left_behind: Vec::new(),
+            would_act: true,
+        };
+        let text = preview.next_step(true).expect("a dry run");
+        for part in [
+            "the earlier values of everything shared",
+            "included by default",
+            "hull: false",
+            "Undoing the share ends that access",
+            "dry_run: false",
+        ] {
+            assert!(text.contains(part), "{part:?} is missing: {text}");
+        }
     }
 
     /// A deadlock during the refold, which reports text, asks for a retry as

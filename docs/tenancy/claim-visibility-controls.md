@@ -469,6 +469,11 @@ group-to-group moves are not blocked. One `security_events` row, `claim.shared_w
 written. `narrow_claims` (396) is the way back, and since 455 it asks for what the act asks: a
 registered person, signed in as themselves. There is no `team → other team`.
 
+**The team can read earlier values.** A share takes the record's patch history along (§4.2), so the
+team will be able to read the earlier values of everything shared, not only the current text.
+Earlier versions are included by default; `hull: false` leaves them out, and the shared claims' own
+old values are still readable by the team then. Undoing the share ends that access.
+
 **Saved revisions (migration 456, share-with-team ruling R9).** With `p_hull` the act also moves
 the claims' saved revisions: the `supersedes` chain both ways and the step-lineage siblings, to a
 fixed point, among the rows of `H` only. Each round is locked before the next is read, so a

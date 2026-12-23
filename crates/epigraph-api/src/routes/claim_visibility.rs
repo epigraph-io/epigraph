@@ -24,6 +24,11 @@
 //!
 //! Publicize and share PREVIEW by default: they act only on `dry_run: false`.
 //!
+//! A share lets the team read the EARLIER values of everything shared, not only
+//! the current text. Earlier versions are included by default; `hull: false`
+//! leaves them out, and the shared claims' own old values are still readable
+//! then. Undoing the share ends that access.
+//!
 //! Each runs ONE transaction stamped as the caller (`AppState::write_as`) and
 //! calls the migration-206 (or 209) definer on it. The definer makes the authority
 //! decision and writes the audit row, so this file and `epigraph-mcp`'s
@@ -67,6 +72,11 @@ pub struct PublicizeClaimsRequest {
 }
 
 /// `POST /api/v1/claims/share-with-team`.
+///
+/// The team will be able to read the earlier values of everything shared (what
+/// each edit replaced), not only the current text. Earlier versions are
+/// included by default; `hull: false` leaves them out, and the shared claims'
+/// own old values are still readable then. Undoing the share ends that access.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ShareClaimsWithTeamRequest {
     /// 1 to 500 private claim ids. All or nothing. Omit when giving
@@ -81,7 +91,9 @@ pub struct ShareClaimsWithTeamRequest {
     #[serde(default = "yes")]
     pub dry_run: bool,
     /// `true` (the default): the claims' saved revisions private to the same
-    /// home group move with them. `false`: only the claims named.
+    /// home group move with them. `false`: only the claims named. Either way
+    /// the team can read the earlier values that edits replaced in every claim
+    /// that moves.
     #[serde(default = "yes")]
     pub hull: bool,
     /// The team to move them into.

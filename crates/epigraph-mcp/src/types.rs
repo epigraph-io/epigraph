@@ -3593,7 +3593,7 @@ pub struct ShareClaimsWithTeamParams {
     pub dry_run: Option<bool>,
 
     #[schemars(
-        description = "true (the default): the claims' saved revisions (the earlier and later versions a supersede links, and a workflow step's) that are private to the same home group move with them, so the team can open the history. A revision that cannot move (sealed, or in a third group you read) refuses the call. false: move only the claims named; a revision left behind is listed in revisions_left_behind."
+        description = "true (the default): the claims' saved revisions (the earlier and later versions a supersede links, and a workflow step's) that are private to the same home group move with them, so the team can open the history. A revision that cannot move (sealed, or in a third group you read) refuses the call. The team can also read the earlier values that edits replaced in everything that moves. false: move only the claims named (their own old values are still readable by the team); a revision left behind is listed in revisions_left_behind."
     )]
     #[serde(default)]
     pub hull: Option<bool>,
