@@ -615,7 +615,8 @@ For the others, anything else is off.
 | `EPIGRAPH_MIGRATE_ALLOW_DB_AHEAD` | off | The deliberate-rollback opt-in, for any entry point that migrates (section 4). |
 | `EPIGRAPH_REQUIRE_SIGNATURES` | off | Enforces Ed25519 payload signatures on `POST /api/v1/submit/packet` only (section 7). |
 | `EPIGRAPH_API_SIGNING_KEY_FILE` | unset | A file holding the API's own 32-byte Ed25519 signing key, as 64 hex characters. The API attests the edges its routes write and the claims `POST /api/v1/claims` writes with it. Unset → those edges and claims are written unsigned, logged once. Set but unusable → the server refuses to start. The module doc of `crates/epigraph-api/src/edge_signer.rs` covers rotation. |
-| `EPIGRAPH_API_ALLOW_BORROWED_SIGNER` | unset | Set to exactly `1` to let the API start when `EPIGRAPH_API_SIGNING_KEY_FILE` holds a BORROWED key: one that is another agent's public key (the MCP server's, an author's), not a dedicated `epigraph-api-signer` agent's or an active `signing` row's. Unset, or any other value, refuses the boot with `is not a dedicated API signer agent`. Under the override the API signs its edges and claims as that agent and logs a WARNING naming the override. Not yet detected: a key that is ANOTHER agent's active `signing` row (for example the MCP server's separate signing key) is used as-is with no refusal and no warning, because the database does not tell the API's own provisioned signer from another server's; keep the API's key distinct from every other key. Backlog d03c7e78. |
+| `EPIGRAPH_API_SIGNER_AGENT_ID` | unset | The id (UUID) of the agent the API's signing key must belong to. A key of any other agent, including one that is another server's active `signing` row, refuses the boot with `is not the agent EPIGRAPH_API_SIGNER_AGENT_ID names`; a key no agent has is refused instead of registering a new signer. Not a UUID → the server refuses to start. Blank counts as unset, so an empty line in an environment file turns the check off. Set with no `EPIGRAPH_API_SIGNING_KEY_FILE`, it checks nothing, and a WARNING says it is ignored. Set it once the signer exists (the API logs `signer_id` at boot). Unset, a key that is the active `signing` row of an agent not named `epigraph-api-signer` starts with a WARNING, because the database does not tell the API's own provisioned signer from another server's. Backlog d03c7e78. |
+| `EPIGRAPH_API_ALLOW_BORROWED_SIGNER` | unset | Set to exactly `1` to let the API start when `EPIGRAPH_API_SIGNING_KEY_FILE` holds a BORROWED key: one that belongs to an agent other than the one `EPIGRAPH_API_SIGNER_AGENT_ID` names or, with that unset, one that is another agent's public key (the MCP server's, an author's), not a dedicated `epigraph-api-signer` agent's or an active `signing` row's. Unset, or any other value, refuses the boot with `is not the agent EPIGRAPH_API_SIGNER_AGENT_ID names` or `is not a dedicated API signer agent`. Under the override the API signs its edges and claims as that agent and logs a WARNING naming the override. |
 | `EPIGRAPH_API_SIGNING_KEY_RECHECK_SECS` | `30` | How often, in seconds, the running server re-checks that the edge verifier still admits its signing key (clamped to 1..=300). A key no longer admitted (revoked, rotated out, window closed), or whose recorded window ends within the stop lead, logs an ERROR and stops the server; a revocation is seen at the next check, so a shorter interval narrows the window in which edges and claims carry a refused signature. Only read with `EPIGRAPH_API_SIGNING_KEY_FILE` set. |
 | `EPIGRAPH_WEBHOOK_SECRET_KEY`, `EPIGRAPH_WEBHOOK_SECRET_KEY_ID` | unset (webhooks unavailable) | The AES-256-GCM key that seals every webhook signing secret before it is stored (migration 408), as 32 bytes in standard base64 (`openssl rand -base64 32`), and the name stored beside each ciphertext. Set both or neither. Both unset → the server boots with webhooks unavailable (a WARN at boot): `POST /api/v1/webhooks` answers **503** and no stored subscription is delivered to. One set without the other, a key that is not standard base64 or does not decode to 32 bytes, or a blank key id → the server refuses to start (exit 1, naming the variable, never the value). One key at a time: changing either value, or losing the key, makes every stored subscription undeliverable until it is re-registered. See "Webhook signing secrets at rest". |
 | `EPIGRAPH_WEBAUTHN_RP_ID`, `EPIGRAPH_WEBAUTHN_ORIGIN` | unset | The passkey relying party. Both unset → passkeys off, and the ceremonies answer 503. A partial or malformed configuration → exit 1. The RP id is effectively permanent: a passkey registered under one never asserts under another. |
@@ -1261,13 +1262,31 @@ viewer the maintenance session owns.
 ### The Python scripts
 
 `scripts/maintenance_dsn.py` mirrors the precedence and the database-name
-refusal, and deliberately does **not** assert privilege. These are operator
-one-shots, and a second implementation of the verdict rule would drift from
-the Rust one. So a script run on an unprivileged role once policies apply
-reads a subset and exits 0 with no warning. The refusal that protects you is
-at the API and CLI boundary only. It is standard library only, so the
-scripts that need the rule but not numpy do not acquire a numpy dependency.
+refusal. It is standard library only, so the scripts that need the rule but
+not numpy do not acquire a numpy dependency.
 `scripts/theme_lib.py::maintenance_dsn` re-exports it for the theme scripts.
+
+**A script that writes refuses a login that sees a subset** (backlog
+62bdae04). On its connection, before it reads or writes any data, it calls
+`maintenance_dsn.require_maintenance_session`, which asks the database's own
+`epigraph_bypass()`. A login that is not a member of `epigraph_maintenance`
+(and whose current role is neither a superuser nor BYPASSRLS; a role set on
+the connection is what counts there) is refused with `does not bypass
+row-level security on claims`, a `NotMaintenanceSession` error and a non-zero
+exit; in earlier releases a DELETE hit only the visible rows and the script
+exited 0, while an UPDATE did the same or failed part-way on a row-security
+error. So every scheduled job that runs one of these scripts to write needs
+the maintenance login.
+
+A dry run of one of them is not refused, so a read-only login still works for
+it; it prints a WARNING that its counts cover only what that login reads. Not
+checked, so they can still see a subset without saying so: a read-only script,
+a script that writes only through the API (`classify_paper_document_type.py`,
+`fuzzy_dedup_claims.py`, `update_theme_workflow_steps.py`), and
+`run_assessment_worker.py`, whose only write is to `assessment_queue`.
+`audit_claims_content_hash_agent.py --apply-constraint` is refused like a
+writing script, because it first counts the duplicates that block its index;
+its DDL also needs the owner of `claims`.
 
 The precedence carries a refusal that is not optional politeness. Giving
 `MAINTENANCE_DATABASE_URL` precedence means that an operator who points

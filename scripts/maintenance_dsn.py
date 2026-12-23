@@ -19,6 +19,7 @@ one of these is written for), so `from maintenance_dsn import maintenance_dsn`
 resolves the same way `import theme_lib` already does.
 """
 import os
+import sys
 import urllib.parse
 
 
@@ -115,10 +116,8 @@ def maintenance_dsn():
     DNS name denote the same server. The residual — a same-named database on a
     different cluster — is documented rather than caught here.
 
-    It deliberately does NOT assert privilege. The Rust constructor can refuse
-    on `epigraph_bypass()` and row-security state because it is a long-running
-    process with a logger; a Python-side reimplementation of that rule would
-    drift from it. The refusal that matters is at the API and CLI boundary.
+    It says nothing about PRIVILEGE, which a DSN does not show. A script that
+    writes calls `require_maintenance_session` on the connection it opens.
 
     Raises:
         NoDatabaseConfigured: when neither variable is set.
@@ -135,3 +134,87 @@ def maintenance_dsn():
         maintenance, "MAINTENANCE_DATABASE_URL", application, "DATABASE_URL"
     )
     return maintenance
+
+
+class NotMaintenanceSession(RuntimeError):
+    """The session does not bypass row-level security, so it sees a subset.
+
+    A RuntimeError, like the module's other refusals.
+    """
+
+
+def session_sees_every_claim(conn):
+    """Whether row-level security leaves this session `claims` whole.
+
+    The rule is the DATABASE'S own, asked of the database: true when
+    `epigraph_bypass()` holds (membership of `epigraph_maintenance`, the
+    function the row policies themselves call), when the CURRENT role is a
+    superuser or BYPASSRLS, or when `claims` has no row-level security at
+    all. It is not a Python restatement that could drift from the policies.
+
+    The current role, not the login: PostgreSQL applies those two attributes
+    to `current_user`, so a BYPASSRLS login that has SET ROLE to an ordinary
+    one is narrowed. (`epigraph_bypass()` goes by the login, so a superuser
+    or maintenance login with a role set still passes through it.)
+
+    The probe's transaction is rolled back, so call it right after connecting.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT c.relrowsecurity, r.rolsuper OR r.rolbypassrls, "
+                    "       to_regprocedure('public.epigraph_bypass()') IS NOT NULL "
+                    "FROM pg_class c, pg_roles r "
+                    "WHERE c.oid = 'public.claims'::regclass AND r.rolname = current_user")
+        rls, privileged, has_fn = cur.fetchone()
+        bypass = False
+        if rls and not privileged and has_fn:
+            cur.execute("SELECT public.epigraph_bypass()")
+            bypass = cur.fetchone()[0]
+    conn.rollback()
+    return bool(not rls or privileged or bypass)
+
+
+NOT_BYPASSING = (
+    "this session does not bypass row-level security on claims "
+    "(epigraph_bypass() is false)"
+)
+
+
+def require_maintenance_session(conn):
+    """Refuse unless this session reads and writes `claims` whole
+    (`session_sees_every_claim`).
+
+    Every script here that writes calls this on its connection before it
+    reads or writes any data (backlog 62bdae04). On a login that row-level
+    security applies to, a corpus-wide DELETE matches only the visible subset
+    and the script would exit 0. A run that writes nothing calls
+    `warn_unless_maintenance_session` instead.
+
+    Raises:
+        NotMaintenanceSession: when row-level security narrows this session.
+    """
+    if not session_sees_every_claim(conn):
+        raise NotMaintenanceSession(
+            f"{NOT_BYPASSING}, so it would read and write only a subset. "
+            "Run as the maintenance login: set MAINTENANCE_DATABASE_URL."
+        )
+
+
+def warn_unless_maintenance_session(conn):
+    """The probe for a run that writes nothing: warn on stderr, never refuse.
+
+    A read-only login may do a dry run, but its counts are then that login's
+    view, not the corpus the writing run would touch. A probe that fails (a
+    login that may not call `epigraph_bypass()`, say) is a warning too: a run
+    that writes nothing must not start failing on it.
+    """
+    try:
+        sees_all = session_sees_every_claim(conn)
+    except Exception as e:  # noqa: BLE001  (no driver is imported here to name its error)
+        conn.rollback()
+        print(f"WARNING: could not tell whether this session sees every claim ({e}); "
+              "what this run reports may cover only a subset.", file=sys.stderr)
+        return
+    if not sees_all:
+        print(f"WARNING: {NOT_BYPASSING}, so what this run reports covers only the claims "
+              "this login can read. A writing run needs MAINTENANCE_DATABASE_URL.",
+              file=sys.stderr)

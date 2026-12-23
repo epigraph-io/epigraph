@@ -67,7 +67,11 @@ from sklearn.metrics import silhouette_score
 from sklearn.preprocessing import normalize
 
 import theme_lib  # noqa: E402  (scripts/ is on sys.path when run as a script)
-from maintenance_dsn import maintenance_dsn  # noqa: E402  (same sys.path assumption)
+from maintenance_dsn import (  # noqa: E402  (same sys.path assumption)
+    maintenance_dsn,
+    require_maintenance_session,
+    warn_unless_maintenance_session,
+)
 
 psycopg2.extras.register_uuid()
 
@@ -518,6 +522,10 @@ def main():
     args.database_url = args.database_url or maintenance_dsn()
 
     conn = psycopg2.connect(args.database_url)
+    if args.discover_only:
+        warn_unless_maintenance_session(conn)
+    else:
+        require_maintenance_session(conn)
     theme_lib.set_statement_timeout(conn, ms=900000)  # 15 min ceiling per statement
     run_id = args.run_id or str(uuid.uuid4())
 

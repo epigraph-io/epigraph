@@ -759,7 +759,7 @@ fn key_file(dir: &std::path::Path, name: &str, key: &AgentSigner) -> String {
 async fn the_boot_decision_says_what_it_logs() {
     use edge_signer::BorrowedSigner::{Allow, Refuse};
     let (_url, pool) = pool().await;
-    let unset = edge_signer::decide(&pool, None, Refuse)
+    let unset = edge_signer::decide(&pool, None, None, Refuse)
         .await
         .expect("unset");
     assert!(unset.signer.is_none());
@@ -767,19 +767,33 @@ async fn the_boot_decision_says_what_it_logs() {
         unset.warnings,
         vec![edge_signer::UNSIGNED_AT_BOOT.to_string()]
     );
+    // A named signer with no key checks nothing, and the log says so.
+    for blank in [None, Some("  ")] {
+        let ignored = edge_signer::decide(&pool, blank, Some(Uuid::new_v4()), Refuse)
+            .await
+            .expect("no key still boots");
+        assert!(ignored.signer.is_none());
+        assert_eq!(
+            ignored.warnings,
+            vec![
+                edge_signer::UNSIGNED_AT_BOOT.to_string(),
+                edge_signer::SIGNER_NAME_IGNORED.to_string()
+            ]
+        );
+    }
 
     let dir = std::env::temp_dir().join(format!("r50-boot-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let bad = dir.join("bad.key");
     std::fs::write(&bad, "11".repeat(31)).unwrap();
-    let err = edge_signer::decide(&pool, Some(bad.to_str().unwrap()), Allow)
+    let err = edge_signer::decide(&pool, Some(bad.to_str().unwrap()), None, Allow)
         .await
         .expect_err("a malformed key file refuses to start, override or not");
     assert!(err.contains("31 bytes"), "{err}");
 
     let fresh = AgentSigner::generate();
     let path = key_file(&dir, "fresh.key", &fresh);
-    let first = edge_signer::decide(&pool, Some(&path), Refuse)
+    let first = edge_signer::decide(&pool, Some(&path), None, Refuse)
         .await
         .expect("fresh");
     let signer_id = first.signer.as_ref().expect("configured").signer_id();
@@ -790,13 +804,13 @@ async fn the_boot_decision_says_what_it_logs() {
         "{:?}",
         first.warnings
     );
-    let again = edge_signer::decide(&pool, Some(&path), Refuse)
+    let again = edge_signer::decide(&pool, Some(&path), None, Refuse)
         .await
         .expect("a dedicated signer starts with no override");
     assert_eq!(again.signer.expect("configured").signer_id(), signer_id);
     assert!(again.warnings.is_empty(), "{:?}", again.warnings);
     // The override changes nothing for a dedicated signer.
-    let allowed = edge_signer::decide(&pool, Some(&path), Allow)
+    let allowed = edge_signer::decide(&pool, Some(&path), None, Allow)
         .await
         .expect("again, under the override");
     assert_eq!(allowed.signer.expect("configured").signer_id(), signer_id);
@@ -813,7 +827,7 @@ async fn the_boot_decision_says_what_it_logs() {
     .id
     .as_uuid();
     let path = key_file(&dir, "reused.key", &reused);
-    let refused = edge_signer::decide(&pool, Some(&path), Refuse)
+    let refused = edge_signer::decide(&pool, Some(&path), None, Refuse)
         .await
         .expect_err("a borrowed key refuses to start without the override");
     assert!(
@@ -829,7 +843,7 @@ async fn the_boot_decision_says_what_it_logs() {
         .await
         .unwrap();
     assert_eq!(signers, 1, "the refusal minted an agent");
-    let d = edge_signer::decide(&pool, Some(&path), Allow)
+    let d = edge_signer::decide(&pool, Some(&path), None, Allow)
         .await
         .expect("a borrowed key starts under the override");
     assert_eq!(d.signer.expect("configured").signer_id(), other);
@@ -841,6 +855,136 @@ async fn the_boot_decision_says_what_it_logs() {
         "{:?}",
         d.warnings
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The second borrowed shape (backlog d03c7e78): a key that is an agent's
+/// active `signing` ROW, which the API's own provisioned signer and another
+/// server's signer both have. `EPIGRAPH_API_SIGNER_AGENT_ID` says which agent
+/// is the API's: a key of any other agent is refused (or, under the override,
+/// starts with the override's warning), even one named `epigraph-api-signer`;
+/// the named agent's starts with no warning, whatever it is called; and a key
+/// no agent has is refused without registering one. With no agent named, the
+/// row starts and WARNS that nothing confirms it, unless its agent carries the
+/// API signer's name (the documented rotation).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_named_signer_agent_decides_whose_signing_row_boots() {
+    use edge_signer::BorrowedSigner::{Allow, Refuse};
+    let (_url, pool) = pool().await;
+    let dir = std::env::temp_dir().join(format!("d03c-boot-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // An agent with an identity key and a separate active signing row.
+    let provision = |name: &'static str| {
+        let (pool, dir) = (pool.clone(), dir.clone());
+        async move {
+            let agent = epigraph_db::AgentRepository::create(
+                &pool,
+                &epigraph_core::Agent::new(
+                    AgentSigner::generate().public_key(),
+                    Some(name.to_string()),
+                ),
+            )
+            .await
+            .expect("agent")
+            .id
+            .as_uuid();
+            let key = AgentSigner::generate();
+            sqlx::query(
+                "INSERT INTO agent_keys (agent_id, public_key, key_type, status, valid_from) \
+                 VALUES ($1, $2, 'signing', 'active', now() - interval '1 minute')",
+            )
+            .bind(agent)
+            .bind(key.public_key().as_slice())
+            .execute(&pool)
+            .await
+            .expect("signing row (test superuser)");
+            (agent, key_file(&dir, &format!("{agent}.key"), &key))
+        }
+    };
+    let (mcp, mcp_key) = provision("epigraph-mcp").await;
+    let (api, api_key) = provision("our-api").await;
+    let (rotated, rotated_key) = provision(edge_signer::SIGNER_DISPLAY_NAME).await;
+
+    // Step 2's shape too: a key that is an agent's `agents.public_key`, of an
+    // agent registered under the API signer's own name.
+    let registered = AgentSigner::generate();
+    let registered_key = key_file(&dir, "registered.key", &registered);
+    let registered = edge_signer::resolve_signer_agent(&pool, &registered)
+        .await
+        .expect("registers a dedicated signer");
+
+    for (other, key) in [
+        (mcp, &mcp_key),
+        (rotated, &rotated_key),
+        (registered, &registered_key),
+    ] {
+        let refused = edge_signer::decide(&pool, Some(key), Some(api), Refuse)
+            .await
+            .expect_err("another agent's key is a borrowed key");
+        assert!(
+            !refused.contains(edge_signer::NOT_A_DEDICATED_SIGNER),
+            "says a dedicated signer is not one: {refused}"
+        );
+        for part in [
+            edge_signer::NOT_THE_NAMED_SIGNER,
+            edge_signer::ENV_SIGNER_AGENT_ID,
+            edge_signer::ENV_ALLOW_BORROWED_SIGNER,
+            &other.to_string(),
+            &api.to_string(),
+        ] {
+            assert!(refused.contains(part), "{part:?} not in {refused}");
+        }
+    }
+    let d = edge_signer::decide(&pool, Some(&mcp_key), Some(api), Allow)
+        .await
+        .expect("the override starts it");
+    assert_eq!(d.signer.expect("configured").signer_id(), mcp);
+    assert_eq!(d.warnings.len(), 1, "{:?}", d.warnings);
+    assert!(
+        d.warnings[0].contains(edge_signer::BORROWED_SIGNER_ALLOWED),
+        "{:?}",
+        d.warnings
+    );
+
+    let own = edge_signer::decide(&pool, Some(&api_key), Some(api), Refuse)
+        .await
+        .expect("the named signer's own row boots");
+    assert_eq!(own.signer.expect("configured").signer_id(), api);
+    assert!(own.warnings.is_empty(), "{:?}", own.warnings);
+
+    // An unknown key under a named signer mints no agent, override or not.
+    let unknown = AgentSigner::generate();
+    let unknown_key = key_file(&dir, "unknown.key", &unknown);
+    for borrowed in [Refuse, Allow] {
+        let err = edge_signer::decide(&pool, Some(&unknown_key), Some(api), borrowed)
+            .await
+            .expect_err("a key no agent has is not the named signer's");
+        assert!(err.contains(edge_signer::KEY_NOT_REGISTERED), "{err}");
+    }
+    let minted: i64 = sqlx::query_scalar("SELECT count(*) FROM agents WHERE public_key = $1")
+        .bind(unknown.public_key().as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(minted, 0, "the refusal minted an agent");
+
+    // Nobody named: the row boots, and says that nothing confirms it.
+    let unnamed = edge_signer::decide(&pool, Some(&mcp_key), None, Refuse)
+        .await
+        .expect("an unconfirmed signing row still boots");
+    assert_eq!(unnamed.warnings.len(), 1, "{:?}", unnamed.warnings);
+    assert!(
+        unnamed.warnings[0].contains(edge_signer::SIGNER_NOT_CONFIRMED)
+            && unnamed.warnings[0].contains(&mcp.to_string()),
+        "{:?}",
+        unnamed.warnings
+    );
+    let quiet = edge_signer::decide(&pool, Some(&rotated_key), None, Refuse)
+        .await
+        .expect("the rotated-in key of the API signer boots");
+    assert_eq!(quiet.signer.expect("configured").signer_id(), rotated);
+    assert!(quiet.warnings.is_empty(), "{:?}", quiet.warnings);
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -2009,6 +2009,9 @@ evidence row, its BBA and a CORROBORATED edge), or inserts the caller's own
 claim when it may not attach; the outcomes and the MCP-only transport rule
 are on the module doc of `crates/epigraph-mcp/src/tools/novelty_gate.rs`.
 The pre-trim text below says such a hit writes nothing, which is stale.
+After an attach, `truth_value` and `content_hash` are null when the write
+succeeded but reading the existing claim back failed: the evidence is
+recorded, so do not retry.
 
 **Re-assertions are CORROBORATED (ownership spec P4).** Only the creating
 submission writes `AUTHORED`. A content-hash resubmit of the caller's own
@@ -2065,6 +2068,8 @@ evidence row, its BBA and a CORROBORATED edge), or inserts the caller's own
 claim when it may not attach; the outcomes and the MCP-only transport rule
 are on the module doc of `crates/epigraph-mcp/src/tools/novelty_gate.rs`.
 The pre-trim text below says such a hit writes nothing, which is stale.
+After an attach, `truth_value` is null when the write succeeded but reading
+the existing claim back failed: the evidence is recorded, so do not retry.
 
 **Re-assertions are CORROBORATED (ownership spec P4).** Only the creating
 submission writes `AUTHORED`. A content-hash resubmit of the caller's own
@@ -2294,7 +2299,13 @@ rather than as a new insert; its inputs_applied / inputs_discarded name only
 fields the entry supplied, so an omitted (defaulted) methodology or
 confidence appears in neither. A refused entry (an unknown methodology or
 evidence_type, a bad label, a refused write) writes nothing, and the other
-entries still land. If an operator has revoked the personal-group membership
+entries still land. When every entry is refused, the result is also marked
+isError (a tool result, not a JSON-RPC error) and carries the same body; with
+at least one entry written it is not. An exact replay of a batch that already
+landed (a client that timed out and sent it again) is such a case: every
+entry's evidence_data is already on its claim, so nothing is written, and each
+error entry also carries refusal: 'duplicate_evidence' and the claim_id of the
+claim that holds it. Read those as "already recorded", not as a failure. If an operator has revoked the personal-group membership
 of the calling agent (your own OAuth agent over HTTP, where a caller with no
 authenticated principal cannot write; this server's own agent on stdio), or
 (HTTP) the caller's agent has no live writable membership at all, every

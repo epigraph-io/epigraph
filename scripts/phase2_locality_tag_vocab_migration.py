@@ -73,7 +73,11 @@ from typing import Dict
 
 import psycopg2  # type: ignore[import-untyped]
 
-from maintenance_dsn import maintenance_dsn
+from maintenance_dsn import (
+    maintenance_dsn,
+    require_maintenance_session,
+    warn_unless_maintenance_session,
+)
 
 # Rename existing 'intra' rows to the more specific 'intra_self_cite' tag.
 # The Phase 1a/1b detection was DOI-match → self-cite by definition.
@@ -112,6 +116,10 @@ def main() -> int:
 
     conn = psycopg2.connect(args.database_url)
     conn.autocommit = False
+    if args.execute:
+        require_maintenance_session(conn)
+    else:
+        warn_unless_maintenance_session(conn)
 
     try:
         with conn.cursor() as cur:

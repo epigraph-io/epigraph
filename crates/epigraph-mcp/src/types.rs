@@ -1738,8 +1738,10 @@ pub struct ClaimWithSources {
 #[derive(Debug, Clone, Serialize)]
 pub struct SubmitClaimResponse {
     pub claim_id: String,
-    pub truth_value: f64,
-    pub content_hash: String,
+    /// Null, like `content_hash`, only when the evidence was attached to an
+    /// existing claim and reading that claim back then failed.
+    pub truth_value: Option<f64>,
+    pub content_hash: Option<String>,
     pub embedded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub belief: Option<f64>,
@@ -2053,7 +2055,8 @@ pub struct UpdateResponse {
 #[derive(Debug, Serialize)]
 pub struct MemorizeResponse {
     pub claim_id: String,
-    pub truth_value: f64,
+    /// See [`SubmitClaimResponse::truth_value`].
+    pub truth_value: Option<f64>,
     pub embedded: bool,
     pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
