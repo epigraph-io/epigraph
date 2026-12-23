@@ -6442,6 +6442,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query(dynamic).fetch_optional",
         ],
     ),
+    // session: `begin_batch_conn` touches no table; it sets the two `SET LOCAL` timeouts and
+    // takes the global privatization batch lock ('epigraph.privatization'), so a settle never
+    // runs beside a batch (its CONN_WITHOUT_VIEWER row).
     // privileged: `seal_emptied_themes` refuses a session that is not privileged, and lists
     // unfiltered on purpose (its CONN_WITHOUT_VIEWER row). untenanted: the re-seed and the
     // delete write `claim_themes` only, on the ids that listing returned; the re-seed averages
@@ -6451,6 +6454,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "claim_theme.rs",
         "settle_seal_emptied_themes",
         &[
+            "PrivatizationRepository::begin_batch_conn",
             "Self::seal_emptied_themes",
             "sqlx::query_scalar(DELETE).fetch_all",
             "sqlx::query_scalar(UPDATE).fetch_all",

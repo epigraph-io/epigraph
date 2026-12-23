@@ -2577,6 +2577,148 @@ async fn themes_a_seal_emptied_are_retired_or_reseeded_by_maintenance(pool: PgPo
     );
 }
 
+/// Run a settle on its own maintenance connection beside `other`, an open
+/// transaction of another session: `other` acts, the settle is started, and
+/// once it waits on a lock (or has finished), `then` runs in `other`'s
+/// transaction, which commits. Returns the settle's outcome and `then`'s.
+async fn settle_beside(
+    pool: &PgPool,
+    mut other: sqlx::Transaction<'static, sqlx::Postgres>,
+    then: Option<(Uuid, Vec<SealCommitItem>)>,
+) -> (
+    Result<epigraph_db::repos::claim_theme::SealEmptiedThemes, epigraph_db::DbError>,
+    Result<Vec<Uuid>, epigraph_db::DbError>,
+) {
+    let settle_pool = pool.clone();
+    let (tell_pid, pid) = tokio::sync::oneshot::channel::<i32>();
+    let settle = tokio::spawn(async move {
+        let (_scoped, viewer) = viewer_fixture::bypass(&settle_pool).await;
+        let mut conn = settle_pool.acquire().await.expect("a connection");
+        let me: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("the settle's pid");
+        tell_pid.send(me).expect("hand the pid over");
+        epigraph_db::ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, &viewer).await
+    });
+    let pid = pid.await.expect("the settle started");
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE pid = $1 AND wait_event_type = 'Lock')",
+        )
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .expect("look at the settle");
+        if waiting || settle.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let acted = match &then {
+        Some((group, items)) => {
+            PrivatizationRepository::seal_claims_conn(&mut other, *group, EPOCH, items, None).await
+        }
+        None => Ok(Vec::new()),
+    };
+    if acted.is_ok() {
+        other.commit().await.expect("commit the other session");
+    } else {
+        other.rollback().await.expect("roll the other session back");
+    }
+    (settle.await.expect("the settle task"), acted)
+}
+
+/// A theme with no centroid that a seal's record names, whose two waiting
+/// members have no embedding.
+async fn emptied_theme(pool: &PgPool, world: &World, name: &str) -> (Uuid, [Uuid; 2]) {
+    let theme = seed_theme(pool, name).await;
+    let sealed = seed_sealable_claim(pool, world, &format!("{name}: sealed member")).await;
+    place_in_theme(pool, sealed, theme, 0).await;
+    let mut waiting = [Uuid::nil(); 2];
+    for (i, slot) in waiting.iter_mut().enumerate() {
+        *slot = seed_sealable_claim(pool, world, &format!("{name}: waiting member {i}")).await;
+        place_unembedded(pool, *slot, theme).await;
+    }
+    recompute(pool, theme).await;
+    let payload = seal_payload(pool, sealed).await;
+    assert_eq!(commit_seal(pool, world, &[payload]).await, vec![sealed]);
+    assert!(
+        theme_state(pool, theme, 0).await.1,
+        "CALIBRATION: the seal left {theme} with no centroid"
+    );
+    (theme, waiting)
+}
+
+/// A settle waits for a privatization batch that holds the batch lock, and
+/// lists the themes as that batch left them: the theme's last embedded member
+/// is sealed by the batch, so the theme is retired, not re-seeded.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_settle_waits_for_a_running_batch_and_reads_what_it_committed(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let (theme, [member, other]) = emptied_theme(&pool, &world, "settled after a batch").await;
+    place_in_theme(&pool, member, theme, 1).await;
+    let payload = seal_payload(&pool, member).await;
+
+    let mut batch = pool.begin().await.expect("begin the batch");
+    PrivatizationRepository::begin_batch_conn(&mut batch)
+        .await
+        .expect("take the batch lock");
+    let done =
+        PrivatizationRepository::seal_claims_conn(&mut batch, world.group, EPOCH, &[payload], None)
+            .await
+            .expect("seal in the batch");
+    assert_eq!(done, vec![member]);
+    let (settled, _) = settle_beside(&pool, batch, None).await;
+
+    let settled = settled.expect("settle");
+    assert_eq!(settled.reseed, Vec::<Uuid>::new());
+    assert_eq!(settled.retire, vec![theme]);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM claim_themes WHERE id = $1")
+        .bind(theme)
+        .fetch_one(&pool)
+        .await
+        .expect("look the theme up");
+    assert_eq!(rows, 0, "the retired theme's row is deleted");
+    assert_eq!(theme_of(&pool, member).await, None);
+    assert_eq!(theme_of(&pool, other).await, None);
+}
+
+/// A settle takes the batch lock before any row lock: a batch that already
+/// holds a waiting member of a theme to retire, and then changes a theme to
+/// re-seed, finishes, and so does the settle after it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_settle_takes_the_batch_lock_before_any_row(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let (retired, [held, _]) = emptied_theme(&pool, &world, "to retire").await;
+    let (reseeded, [stays, sealed]) = emptied_theme(&pool, &world, "to re-seed").await;
+    place_in_theme(&pool, stays, reseeded, 1).await;
+    place_in_theme(&pool, sealed, reseeded, 0).await;
+    let payload = seal_payload(&pool, sealed).await;
+
+    let mut batch = pool.begin().await.expect("begin the batch");
+    PrivatizationRepository::begin_batch_conn(&mut batch)
+        .await
+        .expect("take the batch lock");
+    sqlx::query("SELECT id FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(held)
+        .execute(&mut *batch)
+        .await
+        .expect("lock the waiting member");
+    let (settled, sealed_now) =
+        settle_beside(&pool, batch, Some((world.group, vec![payload]))).await;
+
+    assert_eq!(sealed_now.expect("the batch finishes"), vec![sealed]);
+    assert_eq!(settled.expect("the settle finishes").retire, vec![retired]);
+    let (count, null, distance) = theme_state(&pool, reseeded, 1).await;
+    assert_eq!((count, null), (1, false));
+    assert!(
+        distance.expect("a centroid") < 1e-6,
+        "the theme's centroid is its one embedded member's vector"
+    );
+}
+
 // =========================================================================
 // The theme channel at 3072 dimensions (backlog 288801f8)
 // =========================================================================

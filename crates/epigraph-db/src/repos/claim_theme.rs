@@ -2,7 +2,9 @@
 //! Themes are topic clusters; each claim belongs to at most one theme.
 
 use crate::errors::DbError;
-use crate::repos::privatization::{SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY};
+use crate::repos::privatization::{
+    PrivatizationRepository, SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
+};
 use crate::repos::vector_scan::{
     begin_exact_vector_scan, begin_iterative_hnsw, exact_retry_or_first_pass,
 };
@@ -1597,19 +1599,30 @@ impl ClaimThemeRepository {
     /// a member it may not write keeps that member and its row. The nightly
     /// passes its maintenance viewer, which may write every claim.
     ///
-    /// Members are updated before theme rows, the order a seal takes the same
-    /// locks in. A theme that gains a member between the two statements keeps
-    /// its row and is left out of the returned `retire`; the next call settles
-    /// it.
+    /// The transaction opens with [`PrivatizationRepository::begin_batch_conn`],
+    /// as every privatization batch does: its lock timeout and statement
+    /// timeout, then the one global batch lock, before the themes are listed.
+    /// So a settle and a privatization batch never run at the same time, and
+    /// the listing reads what the last batch committed. A batch that holds the
+    /// lock past the timeout fails this call; the next one tries again.
+    ///
+    /// Other writers do not take that lock, so each write re-checks its own
+    /// condition: a theme that got a centroid meanwhile is left as it is, and
+    /// one that holds a member at the delete keeps its row and is left out of
+    /// the returned `retire`. A member still being assigned to a theme when its
+    /// row is deleted fails the foreign key, which rolls the whole settle back.
     ///
     /// # Errors
     /// `DbError::InvalidData` on a session that is not privileged, or a failed
-    /// statement; nothing is written either way.
+    /// statement (the batch lock's timeout included); nothing is written
+    /// either way.
     pub async fn settle_seal_emptied_themes(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
     ) -> Result<SealEmptiedThemes, DbError> {
         let mut tx = conn.begin().await.map_err(DbError::from)?;
+        // First: the listing below must be read under the batch lock.
+        PrivatizationRepository::begin_batch_conn(&mut tx).await?;
         let mut found = Self::seal_emptied_themes(&mut tx).await?;
         if !found.reseed.is_empty() {
             found.reseed = sqlx::query_scalar(
