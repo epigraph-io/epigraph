@@ -2554,6 +2554,22 @@ mod tests {
         ));
     }
 
+    /// How many ids a run takes is part of the digest: no other split of the
+    /// same bytes, between the ids taken and the rows to strip, has it too.
+    #[test]
+    fn the_digest_says_where_the_ids_taken_end() {
+        let ids = [1, 2, 3].map(Uuid::from_u128);
+        let mut fingerprint = [0; 32];
+        fingerprint[..16].copy_from_slice(ids[1].as_bytes());
+        fingerprint[16..].copy_from_slice(ids[2].as_bytes());
+        let one_row = Census {
+            confirmed: Confirmed::from([(ids[0], fingerprint)]),
+            ..Census::default()
+        };
+        let taken = Census::default().digest(&[ids.to_vec()]);
+        assert_ne!(one_row.digest(&[]), taken);
+    }
+
     #[test]
     fn an_accepted_row_needs_an_id_a_hash_and_a_reason() {
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
