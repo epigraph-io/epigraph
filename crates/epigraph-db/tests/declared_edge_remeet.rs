@@ -42,6 +42,8 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 const WORLD: Uuid = Uuid::nil();
+/// The reserved memberless group (062) a held edge names (460).
+const NOBODY: Uuid = Uuid::from_u128(0xdead);
 
 /// `(owner_group_id, visibility, co_owner_group_id)`.
 type Tuple = (Uuid, String, Option<Uuid>);
@@ -317,8 +319,8 @@ async fn the_propagation_agrees_with_the_privatization_re_meet(pool: PgPool) {
     assert_eq!(tuple(&pool, single).await, t(h, "group", Some(g)));
     assert_eq!(
         tuple(&pool, co).await,
-        t(h, "group", Some(g)),
-        "unmet: bounded by the meet, the declared owner kept"
+        t(h, "group", Some(NOBODY)),
+        "unmet: held (460)"
     );
     let mut tx = pool.begin().await.expect("begin");
     let meet = PrivatizationRepository::recompute_boundary_meet_conn(&mut tx, &[a])
@@ -332,8 +334,8 @@ async fn the_propagation_agrees_with_the_privatization_re_meet(pool: PgPool) {
 
     // Stacked: B into G2, so the single edge's meet is (G, co G2).
     re_tenant(&pool, &[b], g2).await;
-    assert_eq!(tuple(&pool, single).await, t(g, "group", Some(g2)));
-    assert!(!reads(&pool, &[h, g], single).await);
+    assert_eq!(tuple(&pool, single).await, t(h, "group", Some(NOBODY)));
+    assert!(!reads(&pool, &[h, g, g2], single).await);
     let mut tx = pool.begin().await.expect("begin");
     let meet = PrivatizationRepository::recompute_boundary_meet_conn(&mut tx, &[a, b])
         .await

@@ -7424,6 +7424,21 @@ the commit that closes it. No block is open.
   `epigraph-mcp/tests/list_events_cursor.rs`. **Deploy order:** migrate BEFORE the binary, whose
   event reads fail (42883) without the function. Undo: `docs/runbooks/450-undo.sql`, after the
   binary is rolled back and before 284's or 260's undo. **Applied to throwaway databases only, NOT to any deployed database.**
+- **460**: `declared_edge_hold` (no backlog item; the follow-up 450's LIMITS names). A row names at
+  most two owning groups. When a declared edge's groups and its endpoints' own groups are more, 284
+  stored the endpoints' tuple; 460 decides by the cause. **A re-point** (the edge's source or target
+  changes) is refused (`TEN09`, 23514), whoever asks. **An endpoint's own change** (narrow, share,
+  publicize, seal, re-own) always goes through and the edge is HELD: its declaration stays recorded
+  and its tuple is ('group', declared owner, co-owner the reserved memberless group of 062), which
+  only a maintenance session (or an audited elevated read) reads, its events included. The hold ends
+  in the statement that makes room; with both endpoints public the edge is back on its exact
+  declaration. `epigraph_edges_declared_guard()` (450's, re-stated under an md5 guard) decides it for
+  every writer; NEW `epigraph_held_edges_follow()` with one AFTER UPDATE trigger per endpoint table
+  (`<table>_held_edges_follow`, eleven) ends a hold no re-meet would reach. An undeclared edge and a
+  role projection edge behave as under 450. **No backfill** (the header has the measuring query).
+  Pinned by `epigraph-db/tests/declared_edge_hold_460.rs`. **Deploy order:** none against the
+  binaries; after 450. Undo: `docs/runbooks/460-undo.sql`, before 450's; an edge held then stays
+  held. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

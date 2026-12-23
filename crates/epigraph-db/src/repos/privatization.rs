@@ -628,13 +628,13 @@ pub struct HeldEdge {
     /// The visibility the meet alone would have given it.
     pub meet_visibility: String,
     /// `true` when the declaration and the meet together name more groups
-    /// than one owner plus one co-owner can express. The endpoints' meet
-    /// wins (the edge is never readable by a session that cannot read both
-    /// endpoints), keeping the declared owner where the meet allows, so the
-    /// declaration is only partly honoured; recorded as `edge.unmet` for an
-    /// operator. Reachable only in a stacked state (a second plan, or a
-    /// sibling path that already re-tenanted an endpoint): one plan has one
-    /// target group, so its meet next to a declaration names at most it.
+    /// than one owner plus one co-owner can express. Since migration 460 the
+    /// edge is then HELD (co-owner the reserved memberless group; read by
+    /// maintenance only) until its endpoints make room; before it, the
+    /// endpoints' meet won. Recorded as `edge.unmet` for an operator.
+    /// Reachable only in a stacked state (a second plan, or a sibling path
+    /// that already re-tenanted an endpoint) or beside a co-owned declaration:
+    /// one plan has one target group.
     pub unmet: bool,
 }
 
@@ -3327,10 +3327,13 @@ impl PrivatizationRepository {
     ///   involved (declared owner, declared co-owner, meet owner, meet
     ///   co-owner) are at most two, that is owner H with the other group as
     ///   co-owner: owner and visibility unchanged, narrowed only.
-    /// * more groups (`unmet`): no tuple expresses the intersection. The
-    ///   meet wins: a one-group meet G gives `(H, co G)` (owner kept, the
-    ///   declared co-owner dropped); a two-group meet gives the meet itself,
-    ///   with H as owner when it is one of the two. Reported `unmet` for an
+    /// * more groups (`unmet`): no tuple expresses the intersection. This
+    ///   statement binds the meet (a one-group meet G gives `(H, co G)`, a
+    ///   two-group meet itself), and migration 460's guard on `edges` stores
+    ///   the HOLD in its place: owner H, co-owner the reserved memberless
+    ///   group, read by maintenance only. A row already held is skipped and
+    ///   not counted in `updated`. (Before 460 the bound tuple was stored; a
+    ///   role projection edge still takes it.) Reported `unmet` for an
     ///   operator; the record survives, so a later revert restores the
     ///   declaration. One plan has one target group, so a single restrict
     ///   and its revert never reach a two-group meet next to a declaration;
@@ -3393,8 +3396,9 @@ impl PrivatizationRepository {
               -- A derived edge (no declaration) takes the meet. A declared one
               -- keeps ('group', declared owner) and takes as co-owner the one
               -- other group the declaration and the meet name, if there is
-              -- exactly one (the intersection). More than one is `unmet` and
-              -- the MEET bounds it (readers of the tuple are a subset of the
+              -- exactly one (the intersection). More than one is `unmet`: 460's
+              -- guard HOLDS the edge in place of the tuple bound here, which is
+              -- the MEET's bound (readers of the tuple are a subset of the
               -- meet's only when the tuple names every group the meet names):
               -- a one-group meet G gives (declared owner, co G); a two-group
               -- meet gives the meet, the declared owner first when it is one
@@ -3468,8 +3472,8 @@ impl PrivatizationRepository {
     /// `privatization_audit` row each, `kind = 'edge'`, action `edge.hold`
     /// (owner and visibility kept, narrowed to the intersection or put back
     /// on the declaration) or `edge.unmet` (the declaration and the meet name
-    /// more groups than one tuple expresses; the edge took the meet, keeping
-    /// the declared owner where the meet allows: an operator decision).
+    /// more groups than one tuple expresses: the edge is held, read by
+    /// maintenance only, until its endpoints make room; migration 460).
     /// `before_visibility` is what the meet alone would have written,
     /// `after_visibility` what the edge has (`group`). The owner columns are left NULL: an entity row is
     /// readable by the target group's admins (083), who need not read the
