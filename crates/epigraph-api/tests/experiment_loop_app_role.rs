@@ -1162,7 +1162,7 @@ async fn analyze_from_source(
     addr: SocketAddr,
     agent: Uuid,
     hypothesis: Uuid,
-    source: Uuid,
+    source: impl ToString,
 ) -> (u16, Value, i64) {
     let (status, body) = post(
         addr,
@@ -1180,7 +1180,7 @@ async fn analyze_from_source(
         json!({
             "data_source": "instrument",
             "measurements": [{"value": 1.2, "random_error": 0.05, "systematic_error": 0.02,
-                              "source": source}],
+                              "source": source.to_string()}],
         }),
     )
     .await;
@@ -1298,4 +1298,65 @@ async fn a_hypothesis_is_not_its_own_measurement_source(pool: PgPool) {
         body.to_string().contains("Circularity rejected"),
         "refused as circular, not as ungrounded: {body}"
     );
+}
+
+/// The spellings of a claim id a measurement's `source` may use, beside the
+/// bare id.
+fn spellings(id: Uuid) -> [String; 4] {
+    [
+        format!(" {id}"),
+        format!("{id}\n"),
+        format!("claim:{id}"),
+        format!("\tclaim: {id} "),
+    ]
+}
+
+/// The `source` rule reads the claim id in each of its spellings: a public
+/// hypothesis takes a public source and refuses one of the group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_measurement_source_is_read_in_each_spelling_of_its_id(pool: PgPool) {
+    use viewer_fixture::{seed_agent_with_group, seed_group_claim, seed_public_claim};
+    ensure_frame(&pool, "hypothesis_assessment").await;
+    let (owner, group) = seed_agent_with_group(&pool, "2e64b8a2-spelling").await;
+    let hypothesis = public_claim_of(&pool, owner, group, "a public hypothesis").await;
+    let public = seed_public_claim(&pool, owner, "a public source").await;
+    let private = seed_group_claim(&pool, owner, group, "a source of the group").await;
+    ground(&pool, public).await;
+    ground(&pool, private).await;
+    let (addr, _shutdown) = spawn_app_role(&pool).await;
+
+    for source in spellings(public) {
+        let (status, body, analyses) =
+            analyze_from_source(&pool, addr, owner, hypothesis, &source).await;
+        assert_eq!((status, analyses), (200, 1), "{source:?}: {body}");
+    }
+    for source in spellings(private) {
+        let (status, body, analyses) =
+            analyze_from_source(&pool, addr, owner, hypothesis, &source).await;
+        assert_eq!((status, analyses), (400, 0), "{source:?}: {body}");
+        assert!(
+            body.to_string().contains("lack grounded evidence"),
+            "{source:?}: {body}"
+        );
+    }
+}
+
+/// The hypothesis is recognized as its own source in each spelling of its id.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_hypothesis_is_its_own_source_in_each_spelling_of_its_id(pool: PgPool) {
+    ensure_frame(&pool, "hypothesis_assessment").await;
+    let (owner, group) = viewer_fixture::seed_agent_with_group(&pool, "2e64b8a2-own").await;
+    let hypothesis = public_claim_of(&pool, owner, group, "a circular one").await;
+    ground(&pool, hypothesis).await;
+    let (addr, _shutdown) = spawn_app_role(&pool).await;
+
+    for source in spellings(hypothesis) {
+        let (status, body, analyses) =
+            analyze_from_source(&pool, addr, owner, hypothesis, &source).await;
+        assert_eq!((status, analyses), (400, 0), "{source:?}: {body}");
+        assert!(
+            body.to_string().contains("Circularity rejected"),
+            "{source:?}: {body}"
+        );
+    }
 }

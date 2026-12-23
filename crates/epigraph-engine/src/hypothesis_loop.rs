@@ -810,8 +810,9 @@ pub async fn analyze(
 
 /// The circularity guard: a measurement whose `source` is a claim id must not
 /// name the hypothesis, and must name a claim with grounded evidence (as
-/// `viewer` reads it) that every reader of the hypothesis may read. A `source`
-/// that is not a UUID names no claim.
+/// `viewer` reads it) that every reader of the hypothesis may read. The id may
+/// stand in surrounding whitespace, or in the `claim:<id>` form [`ClaimId`]
+/// prints. Any other text names no claim.
 ///
 /// The readers count because [`file_result_evidence`] stores the measurements
 /// on the hypothesis, where all of them read the id. A claim outside their
@@ -828,7 +829,9 @@ async fn refuse_ungrounded_sources(
         .iter()
         .filter_map(|m| m.get("source").and_then(serde_json::Value::as_str))
     {
-        let Ok(claim) = source.parse::<Uuid>() else {
+        let id = source.trim();
+        let id = id.strip_prefix("claim:").unwrap_or(id);
+        let Ok(claim) = id.trim_start().parse::<Uuid>() else {
             continue;
         };
         if claim == hypothesis_id {

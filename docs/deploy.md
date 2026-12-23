@@ -1586,9 +1586,10 @@ receives nothing.
   group's.
 - **A measurement's `source` is a claim the hypothesis's readers may read.**
   `POST /api/v1/experiments/:eid/results/:rid/analyze` stores the measurements
-  in evidence on the hypothesis. A `source` that is a claim id must therefore
-  name a claim with grounded evidence that every reader of the hypothesis may
-  read; any other id is the `400` of a missing one.
+  in evidence on the hypothesis. A `source` that is a claim id (bare or as
+  `claim:<id>`, surrounding whitespace ignored) must therefore name a claim with
+  grounded evidence that every reader of the hypothesis may read; any other id
+  is the `400` of a missing one.
 
 ### MCP `get_recall_events` is self-scoped
 
