@@ -1012,6 +1012,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "paper.rs",
+        "recorded_under_keys_conn",
+        "READ of which of the caller's OWN candidate claim ids (the ones the document it is \
+         ingesting would have had before ids carried the document key, backlog 216db143) a \
+         `papers` row asserts, with that row's document key, on the document ingest's own \
+         author-stamped transaction. In the SQL: only public `papers` rows and, for a \
+         non-public ingest, its owner group's, so the operator CLI's RLS-bypassing pool reads \
+         no other group's paper either; used only to choose between two ids of the caller's \
+         plan, never returned to a caller.",
+    ),
+    (
+        "paper.rs",
         "public_twin_recorded_claims_conn",
         "READ of what the PUBLIC `papers` row of the same document key as the ingest's own \
          in-scope row asserts through in-force ingest-written `asserts` edges, on the document \

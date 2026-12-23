@@ -930,6 +930,52 @@ impl PaperRepository {
         Ok(rows.into_iter().map(|(id, hash, _)| (id, hash)).collect())
     }
 
+    /// Which of the claims `claim_ids` a paper row asserts, each with that
+    /// row's document key: `(claim id, papers.doi)`. Only rows a write declared
+    /// with `decl` may build on: the public ones, and for a non-public `decl`
+    /// its owner group's too.
+    ///
+    /// For the document ingest walk, which asks it with the ids its document
+    /// would have had before the document key was part of them (backlog
+    /// 216db143), and keeps the ones recorded under the same document's key.
+    /// Unlike [`Self::asserted_claims_conn`] it counts EVERY `asserts` edge:
+    /// one written before the ingest marker existed (198 left those unmarked)
+    /// and a retracted one both say the id was recorded, and missing either
+    /// would write the document's claims a second time. That is safe because
+    /// the answer only chooses between two ids of the caller's own plan.
+    /// The key is returned, not compared, because a document's rows can hold
+    /// it under several spellings.
+    ///
+    /// # Errors
+    /// `DbError::InvalidData` for an undeclared `decl`; `DbError::QueryFailed`
+    /// if the query fails.
+    #[instrument(skip(conn, claim_ids))]
+    pub async fn recorded_under_keys_conn(
+        conn: &mut sqlx::PgConnection,
+        claim_ids: &[Uuid],
+        decl: epigraph_core::TenancyDecl,
+    ) -> Result<Vec<(Uuid, String)>, DbError> {
+        let (visibility, owner) = declared(decl)?;
+        // Runtime-checked, not `query!`: see `get_or_create`.
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT DISTINCT e.target_id, p.doi \
+               FROM edges e \
+               JOIN papers p ON p.id = e.source_id \
+              WHERE e.target_id = ANY($1) \
+                AND e.source_type = 'paper' \
+                AND e.target_type = 'claim' \
+                AND e.relationship = 'asserts' \
+                AND (p.visibility = 'public' \
+                     OR ($2::text <> 'public' AND p.owner_group_id = $3))",
+        )
+        .bind(claim_ids)
+        .bind(visibility)
+        .bind(owner)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows)
+    }
+
     /// Returns true if the paper has any outgoing `processed_by` edge whose
     /// `properties.pipeline` matches `pipeline_version`. Used as the
     /// re-ingestion version gate by hierarchical ingestion.

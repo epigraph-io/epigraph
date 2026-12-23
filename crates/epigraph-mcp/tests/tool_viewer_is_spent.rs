@@ -1456,6 +1456,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // under the global plan's ids or hashes (scoped in its SQL), for a pre-246 ingest; then
     // `PaperRepository::public_twin_recorded_claims_conn`, what the document key's public row
     // recorded, gated and filtered to the group's own and public rows in its SQL.
+    // Backlog 216db143: also `PaperRepository::recorded_under_keys_conn` there, which of the
+    // plan's own candidate ids a public or own-group paper row records, and under which key.
     //
     // Staging 2026-11-30 (2): stamped: `WorkflowRepository::exists` (#1235, backlog b7354adc:
     // the named ingest workflow must be readable on the walk's own stamped transaction, so

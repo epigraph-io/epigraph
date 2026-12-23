@@ -205,7 +205,7 @@ pub async fn check_already_ingested(
 /// paragraphs (levels 0–2) and returns which paragraph paths are NEW so the
 /// caller atomizes only those before submitting atoms via
 /// `ingest_document_inline`. Skips atoms entirely. Structural nodes are keyed
-/// on (document title, structural path, text), so re-ingesting the SAME
+/// on (document key, title, structural path, text), so re-ingesting the SAME
 /// document reuses them; a DIFFERENT document that happens to share a heading
 /// or a boilerplate paragraph gets its own nodes.
 pub async fn ingest_document_spine(
