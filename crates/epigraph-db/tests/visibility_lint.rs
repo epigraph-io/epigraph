@@ -6776,6 +6776,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "list_claim_ids",
         &["sqlx::query_scalar(dynamic).fetch_all"],
     ),
+    // write (backlog a9fb90d0): the row lock a non-owner of a public claim takes through
+    // migration 114's `epigraph_lock_public_claim_for_attach`, a definer that locks a PUBLIC
+    // claim only. The fn reads none of its columns, only whether a row came back.
+    (
+        "mass_function.rs",
+        "lock_claim_for_refold",
+        &["sqlx::query(SELECT).fetch_optional"],
+    ),
     // lifecycle: writes the follow-up plan and freezes its items, from a selection the caller's
     // viewer produced.
     (
