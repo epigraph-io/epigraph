@@ -382,3 +382,54 @@ async fn a_reverted_reassign_does_not_hold_the_older_plan(pool: PgPool) {
     assert_eq!(output["skipped"]["decided_later"], 0, "{output}");
     assert_eq!(fx::tenancy(&pool, claim).await.0, "public");
 }
+
+/// End the actor's admin role in `group` as soon as a statement updates
+/// `claims`: the role is gone when the next batch begins.
+async fn demote_after_the_first_write(pool: &PgPool, world: &fx::World, group: Uuid) {
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.test_demote() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           UPDATE public.group_memberships SET role = 'writer' \
+            WHERE group_id = '{group}' AND agent_id = '{}'; \
+           RETURN NULL; END $$; \
+         CREATE TRIGGER test_demote AFTER UPDATE ON public.claims \
+           FOR EACH STATEMENT EXECUTE FUNCTION public.test_demote();",
+        world.actor
+    ))
+    .execute(pool)
+    .await
+    .expect("arm the demotion");
+}
+
+/// `reassign` reads the admin role in the owning group again in every batch:
+/// when it ends after the first one, no later claim of that group moves.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reassign_stops_moving_when_the_role_in_the_owning_group_ends(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let state = fx::split_state(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let other = other_group(&pool, &world, "cf-midrun", Some("admin")).await;
+    let one = viewer_fixture::seed_group_claim(&pool, world.actor, other, "one").await;
+    let two = viewer_fixture::seed_group_claim(&pool, world.actor, other, "two").await;
+    let plan = preview(&pool, &state, &world, vec![one, two], Some("reassign")).await;
+    let dispatched = apply(&pool, &state, &world, &plan).await.expect("202");
+    demote_after_the_first_write(&pool, &world, other).await;
+
+    let result = fx::run_apply(
+        &scoped,
+        &fx::apply_job(plan.plan_id, world.actor, &dispatched.correlation_id),
+        1,
+    )
+    .await
+    .expect("the rows it may not move are left, and the run ends");
+    assert_eq!(
+        result.output["skipped"]["owned_by_another_group"], 1,
+        "{}",
+        result.output
+    );
+    let mut owners = [
+        fx::tenancy(&pool, one).await.1,
+        fx::tenancy(&pool, two).await.1,
+    ];
+    owners.sort_by_key(|o| *o == other);
+    assert_eq!(owners, [world.target_group, other]);
+}
