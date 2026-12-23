@@ -2428,6 +2428,34 @@ async fn begin_holds_a_claim_that_moved_while_it_waited(pool: PgPool) {
     }
 }
 
+/// `begin` asks again, after its wait, which claims the session can read: the
+/// other claim of a conflict may have left its sight meanwhile.
+#[sqlx::test(migrations = "../../migrations")]
+async fn begin_asks_again_what_the_session_can_read_after_a_wait(pool: PgPool) {
+    let w = world(pool).await;
+    let (_, other) = w.second_team().await;
+    let a = w.public("a").await;
+    let b = w.public("b").await;
+    let bob = w.viewer(w.bob).await;
+    let mut mover = w.pool.begin().await.expect("begin");
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(b)
+        .bind(other)
+        .execute(&mut *mover)
+        .await
+        .expect("out of bob's sight");
+    let mut tx = w.app.begin_as(&bob).await.expect("begin");
+    let begin = ResolutionRepository::begin(&mut tx, conflict(a, b, b), "accepted");
+    tokio::pin!(begin);
+    tokio::select! {
+        r = &mut begin => panic!("did not wait: {r:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(400)) => {}
+    }
+    mover.commit().await.expect("commit");
+    let e = begin.await.expect_err("bob no longer reads b").to_string();
+    assert!(e.contains("CR02"), "as for a claim that is not there: {e}");
+}
+
 /// The row of an accepted challenge on a resolution may go (a seal deletes
 /// some); what was decided on it stays decided.
 #[sqlx::test(migrations = "../../migrations")]
