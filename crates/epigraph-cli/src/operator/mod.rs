@@ -263,6 +263,11 @@
 //!   retired key through 376's audited definer, with a manifest and an audit
 //!   row; `reverse-merge-papers` undoes it.
 //!
+//! And two records of one author (backlog 34864fb5; see [`merge_authors`]):
+//!
+//! * `merge-authors --canonical <id> --duplicate <id> --reason R` — merge a
+//!   group's author record into another through 476's audited definer.
+//!
 //! And a paper's title and journal (backlog 75b37199; see [`paper_correct`]):
 //!
 //! * `paper-correct --paper <id> [--title T] [--journal J] --reason R` — call
@@ -345,6 +350,7 @@ pub mod legacy_dedup_residue;
 pub mod licence_text;
 pub mod link;
 pub mod manifest;
+pub mod merge_authors;
 pub mod merge_papers;
 pub mod paper_correct;
 pub mod passkey;

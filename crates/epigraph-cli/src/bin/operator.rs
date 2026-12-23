@@ -35,6 +35,7 @@
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
 //!   `split-paper` / `reverse-split-paper`,
 //!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
+//!   `merge-authors` (reversed by `epigraph_revert_agent_merge`),
 //!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`;
 //! * a licence repair with no reverse (the source is read again):
@@ -285,6 +286,8 @@
 //!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
 //!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
+//!     epigraph-operator merge-authors --canonical <uuid> --duplicate <uuid> --reason TEXT \
+//!         [--apply]
 //!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
 //!         --reason TEXT [--apply]
 //!     epigraph-operator clear-belief-cache --claims claims.txt [--expect-vacuous] \
@@ -303,11 +306,11 @@ use epigraph_cli::operator::{
     backfill_markers, bind, binding_client, clear_belief_cache, client_scope, client_status,
     confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation, evidence_edges,
     evidence_strip, factor_audit, frame_belief_profile, group_role, hallucination_screen,
-    hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_papers,
-    paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
-    reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
-    split_paper, split_plans, system_agent, team_authority_reader, team_group, type_retirements,
-    withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
+    hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_authors,
+    merge_papers, paper_correct, passkey, privatization, reciprocal_edges, regroup, reown,
+    reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent,
+    role_restore, split_paper, split_plans, system_agent, team_authority_reader, team_group,
+    type_retirements, withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -2333,6 +2336,29 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Merge a group's author record into another author record because a
+    /// person says the two are one author, through migration 476's audited
+    /// definer `epigraph_merge_authors` (backlog 34864fb5): its edges move
+    /// onto the canonical record, none becoming readable to anyone new, and
+    /// its id then resolves to that one. It ends a kept-distinct mark on the
+    /// pair. The dry run (default) calls the definer, then rolls back: it
+    /// meets every refusal (a public duplicate, two ORCIDs, a person or an
+    /// organisation) and writes nothing. Reverted by
+    /// `epigraph_revert_agent_merge(merge, reason)`, which marks the pair.
+    MergeAuthors {
+        /// The record that stays.
+        #[arg(long)]
+        canonical: Uuid,
+        /// The group's record that is merged into it.
+        #[arg(long)]
+        duplicate: Uuid,
+        /// How it is known that the two are one author (audit rows).
+        #[arg(long)]
+        reason: String,
+        /// Commit. Without it, the merge is rolled back.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Correct a paper's title or journal through migration 376's audited
     /// definer `epigraph_correct_paper_metadata` (backlog 75b37199).
     /// MAINTENANCE-ONLY: it connects on EPIGRAPH_OPERATOR_MAINTENANCE_DSN
@@ -3786,6 +3812,25 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout: lock_timeout.clone(),
         };
         merge_papers::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // merge-authors' options, likewise refused before any connection.
+    let merge_authors_opts = if let Command::MergeAuthors {
+        canonical,
+        duplicate,
+        reason,
+        apply,
+    } = &cli.command
+    {
+        let o = merge_authors::Options {
+            canonical: *canonical,
+            duplicate: *duplicate,
+            reason: reason.clone(),
+            apply: *apply,
+        };
+        merge_authors::validate(&o)?;
         Some(o)
     } else {
         None
@@ -5721,6 +5766,11 @@ async fn main_inner() -> anyhow::Result<i32> {
             )
             .await?;
             Ok(r.exit_code())
+        }
+        Command::MergeAuthors { .. } => {
+            let opts = merge_authors_opts.expect("built above");
+            merge_authors::run(&mut conn, &opts, &mut stdout).await?;
+            Ok(0)
         }
         Command::PaperCorrect { .. } => {
             let opts = paper_correct_opts.expect("built above");
