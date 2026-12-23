@@ -179,10 +179,9 @@ async fn ingest_as(server: &EpiGraphMcpFull, auth: &AuthContext, canonical: &str
 }
 
 /// stdio `add_step`: exactly one `AUTHORED` edge, from this server's pinned
-/// agent, to the new step claim, which the system agent still authors. The
-/// workflow is the pinned agent's own (a stdio ingest records it as the
-/// submitter): since backlog 222289f3 stdio `add_step` admits only the
-/// submitter or its operator.
+/// agent, to the new step claim, which that agent also authors. stdio
+/// `add_step` admits it as a live writer of the workflow's owner group
+/// (ownership P1), not as the workflow's recorded submitter.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stdio_add_step_records_the_pinned_agent_as_author(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);

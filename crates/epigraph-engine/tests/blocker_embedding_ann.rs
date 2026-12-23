@@ -4,6 +4,9 @@ use epigraph_engine::matching::blocker::{embedding_ann::EmbeddingAnnBlocker, Blo
 use sqlx::PgPool;
 use uuid::Uuid;
 
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
+
 async fn insert_agent(pool: &PgPool) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query(
@@ -46,6 +49,11 @@ async fn insert_claim_with_embedding(pool: &PgPool, agent: Uuid, embedding: &[f3
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn returns_topk_canonical_pairs_excluding_self(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let agent = insert_agent(&pool).await;
     let seed_vec = vec![1.0_f32; 1536];
     let seed = insert_claim_with_embedding(&pool, agent, &seed_vec).await;
@@ -54,7 +62,10 @@ async fn returns_topk_canonical_pairs_excluding_self(pool: PgPool) {
         insert_claim_with_embedding(&pool, agent, &v).await;
     }
     let b = EmbeddingAnnBlocker::new(3);
-    let pairs = b.candidates(&pool, &[seed]).await.expect("candidates");
+    let pairs = b
+        .candidates(&mut session, &[seed])
+        .await
+        .expect("candidates");
     assert!(pairs.len() <= 3, "got {} pairs, expected ≤ 3", pairs.len());
     for (a, b) in &pairs {
         assert!(a < b, "pair not canonical: ({a}, {b})");

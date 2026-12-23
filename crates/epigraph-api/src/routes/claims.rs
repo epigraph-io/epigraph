@@ -96,7 +96,7 @@ use crate::{errors::ApiError, state::AppState};
 
 // `DEFAULT_PAGE_LIMIT` (20) and `MAX_PAGE_LIMIT` (100) are the pagination
 // convention's defaults (`routes/pagination.rs`), re-exported under the names
-// `crud.rs`, `tasks.rs` and tests import. This file's list endpoints clamp
+// `crud.rs` and tests import. This file's list endpoints clamp
 // with `PageParams::limit(DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT)`.
 use super::pagination::PageParams;
 pub use super::pagination::{DEFAULT_LIMIT as DEFAULT_PAGE_LIMIT, MAX_LIMIT as MAX_PAGE_LIMIT};
@@ -1128,9 +1128,8 @@ pub(crate) async fn create_claim_core(
     // Guarded on `was_created` for the same reason the properties write above
     // is: on an `if_not_exists` dedup hit this handler returns a row
     // it did not create, and a caller-supplied label array must not rewrite that
-    // row's labels. `policies.rs` keys on `'policy:active' = ANY(labels)`, so
-    // an unguarded write here silently detaches a policy claim from the policy
-    // list. Mirrors `submit.rs`, which already
+    // row's labels: a label is how label queries find a claim, so an unguarded
+    // write here silently detaches it from every one. Mirrors `submit.rs`, which already
     // guards the identical statement with `was_created && !labels.is_empty()`.
     if was_created && !request.labels.is_empty() {
         sqlx::query("UPDATE claims SET labels = $1 WHERE id = $2")

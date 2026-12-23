@@ -28,8 +28,9 @@
 //!
 //! Over production source (comments, string literals and every `#[cfg(test)]`
 //! item blanked out first), in `crates/epigraph-mcp/src`,
-//! `crates/epigraph-engine/src` and `crates/epigraph-service/src` (where the
-//! MCP server's tenancy entry points live since backlog 30133ca8):
+//! `crates/epigraph-engine/src`, `crates/epigraph-service/src` (where the MCP
+//! server's tenancy entry points live since backlog 30133ca8) and
+//! `crates/epigraph-atlas/src` (`atlas_flow`, moved out of the engine):
 //!
 //! 1. a field access `<expr>.pool` (`server.pool`, `self.pool`, `srv.pool`,
 //!    `x.pool.clone()`), once per occurrence;
@@ -208,24 +209,6 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     (
         "epigraph-engine/src/belief_query.rs",
         "shadow_belief",
-        1,
-        ENGINE_POOL_PARAM,
-    ),
-    (
-        "epigraph-engine/src/diverse_retrieval.rs",
-        "candidates_in_themes_at_dim",
-        1,
-        ENGINE_POOL_PARAM,
-    ),
-    (
-        "epigraph-engine/src/diverse_retrieval.rs",
-        "candidates_in_themes_at_dim_since",
-        1,
-        ENGINE_POOL_PARAM,
-    ),
-    (
-        "epigraph-engine/src/diverse_retrieval.rs",
-        "run_diverse_pipeline",
         1,
         ENGINE_POOL_PARAM,
     ),
@@ -490,7 +473,10 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
 /// `__test_only::detect_centroid_dim` pool wrapper: 59 -> 58.
 /// Backlog d7368e01: `refresh_workflow_promotion` writes the verdict on its
 /// caller's stamped transaction: 58 -> 57.
-const HIGH_WATER: usize = 57;
+/// Backlog 4cbd4192 (partial): `diverse_retrieval.rs` takes a connection
+/// everywhere it takes a viewer; its three `&PgPool` signatures are gone:
+/// 57 -> 54.
+const HIGH_WATER: usize = 54;
 
 // ===========================================================================
 // The scanner.
@@ -500,10 +486,13 @@ const HIGH_WATER: usize = 57;
 /// (`agent_id`, the author-stamped transaction, the write-time visibility
 /// resolution) moved there from this crate with `Ctx`, and the MCP server
 /// delegates to them, so they are still this crate's raw-pool sites.
+/// `epigraph-atlas/src` holds `atlas_flow`, scanned here while it was in
+/// `epigraph-engine/src` (backlog f5b980b5).
 const SCAN_ROOTS: &[&str] = &[
     "epigraph-mcp/src",
     "epigraph-engine/src",
     "epigraph-service/src",
+    "epigraph-atlas/src",
 ];
 
 fn crates_root() -> PathBuf {

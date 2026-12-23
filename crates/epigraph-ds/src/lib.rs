@@ -57,4 +57,4 @@ pub use frame::FrameOfDiscernment;
 pub use mass::{focal_serde, FocalElement, MassFunction};
 
 // Re-export combination types
-pub use combination::{CombinationMethod, CombinationReport, CombinationRule};
+pub use combination::{CombinationMethod, CombinationReport};

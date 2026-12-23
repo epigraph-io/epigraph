@@ -17,7 +17,8 @@
 //!   refusal creates an agent;
 //! * every mint and every refusal (once the grant is on) leaves one
 //!   `security_events` row;
-//! * a minted token reaches a tool on the MCP streamable-HTTP transport.
+//! * a minted token reaches a tool on the MCP streamable-HTTP transport, and
+//!   is refused `docket_record_ruling` there.
 //!
 //! Every pool the routes run on is the APPLICATION role (row security
 //! applies); seeding and read-backs use the harness's superuser pool.
@@ -1170,8 +1171,19 @@ async fn sse_data(mut resp: reqwest::Response) -> Value {
     panic!("no SSE data: {acc}");
 }
 
-/// `initialize`, `notifications/initialized`, then `tools/call get_claim`.
+/// [`mcp_call`] of `get_claim`.
 async fn mcp_get_claim(url: &str, token: &str, claim: Uuid) -> Value {
+    mcp_call(
+        url,
+        token,
+        "get_claim",
+        json!({"claim_id": claim.to_string()}),
+    )
+    .await
+}
+
+/// `initialize`, `notifications/initialized`, then `tools/call` of `tool`.
+async fn mcp_call(url: &str, token: &str, tool: &str, arguments: Value) -> Value {
     let init = mcp_post(
         url,
         token,
@@ -1206,7 +1218,7 @@ async fn mcp_get_claim(url: &str, token: &str, claim: Uuid) -> Value {
         Some(&session),
         json!({
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "get_claim", "arguments": {"claim_id": claim.to_string()}}
+            "params": {"name": tool, "arguments": arguments}
         }),
     )
     .await;
@@ -1279,4 +1291,91 @@ async fn a_minted_run_token_cannot_read_a_group_its_agent_is_not_in_over_mcp(poo
             && !answer.to_string().contains("run token group x over mcp"),
         "group X is not readable by the run token over MCP: {answer}"
     );
+}
+
+/// Backlog 3ed8be55: a MINTED run token, its delegation live and its agent a
+/// writer of the team, files a Rulings Docket item over MCP but is refused
+/// the ruling on it, with nothing written: an agent acting for the operator
+/// never rules. The filing is the calibration: the token, its scopes, the
+/// delegation and the team write all pass, so the refusal is the ruling
+/// tool's own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_minted_run_token_files_a_docket_item_over_mcp_but_never_rules_it(pool: PgPool) {
+    let (d, client_id, key) = world(&pool, "run-token-docket").await;
+    let team = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, 'run-token-docket-team', 'did:epigraph:test-team:' || $1::text, $2, 'team')",
+    )
+    .bind(team)
+    .bind([team.as_bytes().as_slice(), team.as_bytes().as_slice()].concat())
+    .execute(&pool)
+    .await
+    .expect("seed team");
+    // The human operator writes the team too, so a token taken for its
+    // operator would find nothing else to stop it.
+    delegation::membership(&pool, team, d.principal, "writer").await;
+    delegation::membership(&pool, team, d.operator, "writer").await;
+    let evidence = fixture::seed_public_claim(&pool, d.operator, "run token docket evidence").await;
+
+    let st = app_state(&pool, RunTokens::On, &[MODEL]).await;
+    let token = token_of(
+        "mint",
+        &mint(&st, &request(&client_id, &key, json!({}))).await,
+    );
+    let url = mcp_listener(&pool, st.jwt_config.clone()).await;
+
+    let filed = mcp_call(
+        &url,
+        &token,
+        "docket_file_item_with_dossier",
+        json!({"group_id": team, "item": "run token synthetic decision item", "dossier": {
+            "question": "Which synthetic path?",
+            "background": "Synthetic background.",
+            "stakes": "Synthetic stakes.",
+            "options": [
+                {"key": "path-a", "label": "Path A", "consequence": "A happens",
+                 "effort": "small", "follow_up": "watch A"},
+                {"key": "path-b", "label": "Path B", "consequence": "B happens",
+                 "effort": "large", "follow_up": "watch B"}
+            ],
+            "recommendation": {"option_key": "path-a", "rationale": "A is cheaper."},
+            "evidence": [evidence]
+        }}),
+    )
+    .await;
+    assert!(
+        filed.get("error").is_none() && filed["result"]["isError"] != json!(true),
+        "CALIBRATION: the run token files the item: {filed}"
+    );
+    let (item, author): (Uuid, Uuid) =
+        sqlx::query_as("SELECT id, agent_id FROM claims WHERE 'decision' = ANY(labels)")
+            .fetch_one(&pool)
+            .await
+            .expect("the one filed item");
+    assert_eq!(author, d.principal, "filed as the run token's agent");
+
+    let ruled = mcp_call(
+        &url,
+        &token,
+        "docket_record_ruling",
+        json!({"item_id": item, "group_id": team, "choice": "path-a"}),
+    )
+    .await;
+    assert!(
+        (ruled.get("error").is_some() || ruled["result"]["isError"] == json!(true))
+            && ruled
+                .to_string()
+                .contains("only a registered human operator signed in as themselves"),
+        "the run token is refused the ruling by the operator gate: {ruled}"
+    );
+    let (rulings, edges): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM claims WHERE 'operator-ruling' = ANY(labels)), \
+                (SELECT count(*) FROM edges WHERE source_id = $1 AND relationship = 'RESOLVED_BY')",
+    )
+    .bind(item)
+    .fetch_one(&pool)
+    .await
+    .expect("read back");
+    assert_eq!((rulings, edges), (0, 0), "no ruling and no edge written");
 }

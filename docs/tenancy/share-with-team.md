@@ -289,7 +289,9 @@ at the 12 rows pinned by `tenancy_coverage.rs::REGISTRY`.
 
 These rows have no tenancy columns and no RLS, and they reference tenancy-bearing rows. A share
 neither moves them nor needs to. Each one is either a leak that already exists whatever a share
-does, or a stale aggregate. Two exceptions have since gained tenancy columns and row security:
+does, or a stale aggregate. `experiment_entities` has since gained row security without tenancy
+columns: migration 442 makes it maintenance-only, so no application session reads it. Two other
+exceptions have since gained tenancy columns and row security:
 `papers` (migration 246; since migration 406 a share or publicize moves or merges a paper row
 with the last of its claims, see its row below) and `harvester_enriched_concepts` (migration
 347, which references nothing at all, and which no share unit moves).
@@ -297,7 +299,7 @@ with the last of its claims, see its row below) and `harvester_enriched_concepts
 | table(s) | references | note |
 |---|---|---|
 | `papers` | `asserts` / `authored` / `processed_by` edges | Since migration 246 a private ingest's paper row carries the ingest's tenancy and its edges take the meet with it. Since migration 406 a share or publicize that leaves nothing the paper references narrower than the target moves the paper with its claims: in place when the target scope has no row of its document key, else merged into that row (edges re-pointed, ingest records kept, an audited and revertible `paper_merges` record). A paper with a claim still private stays its group's, and so do its edges. |
-| `entities`, `experiment_entities`, `entity_merge_candidates` | `entity_mentions`, `experiment_entity_mentions` | the entity registry is instance-wide; mentions carry the tenancy |
+| `entities`, `experiment_entities`, `entity_merge_candidates` | `entity_mentions`, `experiment_entity_mentions` | the entity registry is instance-wide; mentions carry the tenancy. `experiment_entities` is maintenance-only since migration 442 |
 | `graph_cluster_runs`, `graph_clusters`, `cluster_centroids`, `cluster_edges`, `cluster_labels`, `graph_neighborhoods`, `neighborhood_edges` | `claim_cluster_membership`, `claim_neighborhood_membership` | aggregates; section 6.2 |
 | `workflow_executions`, `tasks` | `workflows` (by `workflow_id`, no FK) | execution telemetry; section 3.2 |
 | `events`, `webhook_subscriptions` | event payloads name claim ids | `webhook_subscriptions` is agent-keyed: `routes/webhooks.rs::deliver_event` drops events naming a claim the subscriber cannot read (`ClaimRepository::hidden_claim_ids`); section 6.4 |

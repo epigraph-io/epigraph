@@ -2933,29 +2933,25 @@ async fn the_rust_reader_names_exactly_what_the_session_may_see(pool: PgPool) {
     assert!(d[&h].named);
 }
 
-/// `names_for_audience` decides for the MAP's audience, never for the
-/// maintenance session that builds the document: the public map does not
-/// name an unnamed human even though the building session would; a team
-/// map whose team H belongs to does. The application role may not call it.
+/// `names_for_audience` decides for the DOCUMENT's audience, never for the
+/// maintenance session that builds it: a public document (`None`) does not
+/// name an unnamed human even though the building session would; one for a
+/// team H belongs to (`Some(team)`) does. The application role may not call it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stored_documents_names_follow_its_audience_not_its_builder(pool: PgPool) {
-    use epigraph_db::repos::atlas_map::AtlasMap;
     let (h, _) = human(&pool, "Quentin Mapped").await;
     let (mate, _) = named(&pool, "Quentin Teammate").await;
     let team = keyed_team(&pool, &[h, mate]).await;
     let (public, for_team, builder) =
         fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
-            let public = epigraph_db::AgentDisclosureRepository::names_for_audience(
-                &mut conn,
-                &[h],
-                AtlasMap::Public,
-            )
-            .await
-            .expect("public audience");
+            let public =
+                epigraph_db::AgentDisclosureRepository::names_for_audience(&mut conn, &[h], None)
+                    .await
+                    .expect("public audience");
             let for_team = epigraph_db::AgentDisclosureRepository::names_for_audience(
                 &mut conn,
                 &[h],
-                AtlasMap::Team(team),
+                Some(team),
             )
             .await
             .expect("team audience");
@@ -2989,12 +2985,8 @@ async fn a_stored_documents_names_follow_its_audience_not_its_builder(pool: PgPo
     let scoped = app_pool(&pool).await;
     let v = viewer(&pool, mate).await;
     let mut read = scoped.read_as(&v).await.expect("read_as");
-    let refused = epigraph_db::AgentDisclosureRepository::names_for_audience(
-        &mut read,
-        &[h],
-        AtlasMap::Public,
-    )
-    .await;
+    let refused =
+        epigraph_db::AgentDisclosureRepository::names_for_audience(&mut read, &[h], None).await;
     assert!(
         refused.is_err(),
         "the application role must not ask about an arbitrary audience"

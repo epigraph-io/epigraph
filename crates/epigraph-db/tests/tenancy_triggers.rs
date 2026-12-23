@@ -1153,10 +1153,10 @@ async fn an_edge_onto_a_group_private_claim_is_stamped_group_private(pool: PgPoo
 /// default" gate. That silently rewrites a declared-private edge to
 /// `('public', world)`.
 ///
-/// Found by a red test, not by reading:
-/// `epigraph-api/tests/structural_features_authz.rs::owner_sees_the_whole_subgraph_and_a_stranger_only_its_public_part`
-/// seeds exactly this edge and asserts a stranger cannot count it; under the
-/// plan's form the stranger saw it.
+/// Found by a red test, not by reading: an arm of the structural-features
+/// route's tests (deleted with that route, backlog a9ef44ac) seeded exactly
+/// this edge and asserted a stranger could not count it; under the plan's form
+/// the stranger saw it.
 ///
 /// The derivation is unchanged for an UNDECLARED edge, so the plan's "edges need
 /// no call-site edits" property survives intact — pinned by the test above,
@@ -1359,8 +1359,8 @@ async fn arm_d_body_carries_the_three_case_meet_over_co_ownership(pool: PgPool) 
     assert!(
         src.contains("NOT (e.visibility = 'group' AND m.v = 'public')"),
         "arm (d)'s no-widening guard must survive the replacement: without it a \
-         declassification re-widens an explicitly private edge, which \
-         `structural_features_authz.rs` measured.\n\n{src}"
+         declassification re-widens an explicitly private edge, as \
+         the since-deleted structural-features route tests measured.\n\n{src}"
     );
     assert!(
         src.contains("IS DISTINCT FROM (m.g, m.v, m.co)"),

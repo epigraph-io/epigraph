@@ -1,5 +1,5 @@
 //! The `recompute_betp` operator binary's library half (atom-level belief
-//! program, SPEC §10.3-§10.8).
+//! program).
 //!
 //! * **Cohort v2, the waves** ([`select_wave_cohort`], [`write_wave_claim`]):
 //!   current standalone or leaf atoms with AEF input, each written through
@@ -16,7 +16,8 @@
 //!   reports, from snapshot S0.
 //! * **Cohort v1** ([`select_cohort`], [`preview_claim`],
 //!   [`predict_cached_after`]): #197's arms (a) and (b) under the legacy owner
-//!   fold, kept as a dry-run report only (its apply is removed, SPEC §10.7).
+//!   fold, kept as a dry-run report only (its apply is removed: the waves
+//!   replace it).
 //!
 //! Backlog claim f2521c53-86bb-4b3b-96b4-a5cc963f8015 (cohort v1). The SQL
 //! lives here, not in `epigraph-db/src/repos/`, for the same reason as
@@ -67,7 +68,7 @@ use crate::belief_cache::{
 ///     single-source discount was originally calibrated against. A key
 ///     present with zero mass does not qualify (cohort v2 narrowing).
 ///
-/// **Cohort v1 is a dry-run report only** (SPEC §10.6, §10.7): the
+/// **Cohort v1 is a dry-run report only**: the
 /// writing path is [`select_wave_cohort`]'s waves. Arms (a) and (b) skip an
 /// evidenced atom with one simple BBA, whose cache can still be stale, and
 /// admit claims the wave never writes.
@@ -97,7 +98,7 @@ pub async fn select_cohort(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
             -- top-level-key containment, so `masses ? '~'` matches only the
             -- bare "~" key, not "~0" / "~0,1" / "~1".
             --
-            -- Narrowed for cohort v2 (SPEC §10.7): the key must carry mass.
+            -- Narrowed for cohort v2: the key must carry mass.
             -- A zero-mass "1" or "~" is the simple shape written with an
             -- explicit zero, so it no longer qualifies a claim by itself.
             -- `COALESCE` keeps a non-numeric value (no stored BBA has one)
@@ -201,7 +202,7 @@ pub async fn predict_cached_after(
 }
 
 /// One claim through the single atom-cache writer
-/// (`epigraph_engine::edge_factor::recompute_atom_cache`, SPEC §4.2) under
+/// (`epigraph_engine::edge_factor::recompute_atom_cache`) under
 /// this process's `EPIGRAPH_ATOM_FOLD`: the AEF where the fold covers the
 /// claim's role, else the owner-frame legacy fold this binary always wrote.
 /// A compound is never written. Returns 1 when the cache was written, 0
@@ -269,7 +270,7 @@ pub const fn cse_str(cse: CompoundSourceEdges) -> &'static str {
     }
 }
 
-// ── cohort v2: waves over evidenced atoms (SPEC §10.3, §10.7) ──────────────
+// ── cohort v2: waves over evidenced atoms ──────────────────────────────────
 
 /// Which atoms a wave covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,7 +312,7 @@ impl WaveRole {
         }
     }
 
-    /// Whether `fold` folds this role's caches with the AEF (SPEC §10.2):
+    /// Whether `fold` folds this role's caches with the AEF:
     /// standalones under `aef_standalone` and `aef`, leaves under `aef` only.
     #[must_use]
     pub const fn folded_by(self, fold: AtomFoldMode) -> bool {
@@ -325,7 +326,7 @@ impl WaveRole {
 /// How many claims one AEF-input probe reads at a time.
 const COHORT_PROBE_CHUNK: usize = 500;
 
-/// The wave cohort (SPEC §10.7): current claims of `role` (never a compound,
+/// The wave cohort: current claims of `role` (never a compound,
 /// a procedural or a rule claim) whose AEF input is non-empty, as the single
 /// atom-cache writer reads it under `compound_source_edges` (P1). A claim
 /// whose only input is the ingest template, a cached combination or nothing
@@ -380,9 +381,9 @@ pub async fn select_wave_cohort(
     Ok(cohort)
 }
 
-// ── the disk gate (SPEC §10.4) ─────────────────────────────────────────────
+// ── the disk gate ──────────────────────────────────────────────────────────
 
-/// The disk gate a writing run passes before EVERY batch (SPEC §10.4): the
+/// The disk gate a writing run passes before EVERY batch: the
 /// free space on the data volume, less the batch's projected write volume,
 /// must stay at or above the headroom, and an optional operator command
 /// (backup and archive health, for example) must exit 0. A failure aborts the
@@ -486,7 +487,7 @@ pub fn write_run_record(
     std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// Where a writing run records what it wrote (SPEC §10.8): the wave file
+/// Where a writing run records what it wrote: the wave file
 /// (claim caches, [`WaveRecord`]) and its scoped sidecar
 /// ([`ScopedWaveRecord`]), both appended and flushed BEFORE the write they
 /// record commits, so every committed write has a record.
@@ -509,7 +510,7 @@ pub struct WaveLog {
 impl WaveLog {
     /// Open `wave_file` and its sidecar for the wave named `wave` whose run
     /// started at `at` (the database clock, before the first write; see
-    /// [`WaveRecord::at`]). One wave file holds one run (SPEC §10.8: a
+    /// [`WaveRecord::at`]). One wave file holds one run (a
     /// restore undoes exactly that run), so a file that already holds
     /// records is refused; an absent one is created.
     ///
@@ -672,7 +673,7 @@ pub(crate) async fn lock_cache(
         .remove(&claim_id))
 }
 
-/// One wave write (SPEC §10.7) of a claim of the wave's `role`: in ONE
+/// One wave write of a claim of the wave's `role`: in ONE
 /// transaction, lock the claim, read its cache, re-read its role (a claim
 /// whose role is no longer the wave's is skipped, `role_changed`), run the
 /// single atom-cache writer under `settings`, read the cache back, record
@@ -786,13 +787,13 @@ type ScopedRow = (
     Option<i32>,
 );
 
-/// Resync an atom's EXISTING `ds_combined_beliefs` rows from the atom fold
-/// (SPEC §7.2). Each row is one (frame, scope), and `routes/belief.rs` folds
-/// it from that frame's rows in that scope, so the resync does too, with the
-/// AEF: a `global` row takes the fold of the atom's AEF rows on its frame; a
-/// `perspective` row the fold of that perspective's AEF rows on its frame; a
-/// `community` row the fold of its member perspectives' AEF rows on its
-/// frame.
+/// Resync an atom's EXISTING `ds_combined_beliefs` rows from the atom fold,
+/// so a scoped read moves with the claim's cache. Each row is one (frame,
+/// scope), and `routes/belief.rs` folds it from that frame's rows in that
+/// scope, so the resync does too, with the AEF: a `global` row takes the fold
+/// of the atom's AEF rows on its frame; a `perspective` row the fold of that
+/// perspective's AEF rows on its frame; a `community` row the fold of its
+/// member perspectives' AEF rows on its frame.
 ///
 /// Left as they are (counted `kept`): a row on a frame of more than two
 /// hypotheses (its Bel/Pl are of one hypothesis of that frame, which the
@@ -921,7 +922,7 @@ async fn resync_scoped_rows(
     Ok((rewritten, kept))
 }
 
-// ── the accepted-vacate path (SPEC §10.5) ──────────────────────────────────
+// ── the accepted-vacate path ───────────────────────────────────────────────
 
 /// An operator-accepted vacate list: the claim ids in file order (duplicates
 /// dropped), the class rule(s) it was generated from, and the file's SHA-256.
@@ -975,7 +976,7 @@ pub fn parse_accept_list(bytes: &[u8]) -> Result<AcceptList, String> {
     })
 }
 
-/// One accepted vacate (SPEC §10.5), in one transaction: lock the claim,
+/// One accepted vacate, in one transaction: lock the claim,
 /// read its cache, `vacate_atom_cache` (which refuses a compound, a
 /// procedural or rule claim, a claim that is not current and an atom with
 /// AEF input), read back, record
@@ -1014,12 +1015,12 @@ pub async fn vacate_listed_claim(
     Ok(outcome)
 }
 
-// ── the drift decomposition (SPEC §10.4) ───────────────────────────────────
+// ── the drift decomposition ────────────────────────────────────────────────
 
 /// The decomposition's component keys, in telescoping order.
 pub const DRIFT_COMPONENTS: [&str; 10] = ["0b", "0c", "1", "1'", "2", "3", "3a", "3b", "3c", "4"];
 
-/// One atom's drift decomposition from S0 (SPEC §10.4), in BetP(TRUE).
+/// One atom's drift decomposition from S0, in BetP(TRUE).
 ///
 /// The stages, each a value the atom's cache could hold:
 ///

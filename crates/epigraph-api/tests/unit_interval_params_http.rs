@@ -8,7 +8,7 @@
 //!     and `inf` too, so those are driven as well);
 //!   * `POST /api/v1/conventions` `confidence` (JSON cannot carry `NaN`).
 //!
-//! `GET /api/v1/policies/network`, `POST /api/v1/workflows` and
+//! `POST /api/v1/workflows` and
 //! `POST /api/v1/workflows/ingest` are pinned by their routes' unit tests, and
 //! the alternative-sets twin by `mcp_twin_read_routes.rs`.
 

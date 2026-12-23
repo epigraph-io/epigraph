@@ -1674,6 +1674,81 @@ async fn register_system_agent_dry_run_changes_nothing_and_apply_records_once(po
     assert_eq!(system_audit_rows(&pool).await, 1, "no second audit row");
 }
 
+/// Migration 439's operator deploy step, end to end: `register-system-agent
+/// --role mcp-server` registers the HTTP MCP server's own agent. That agent
+/// never held the role's legacy key (it signs with its own), so `--apply`
+/// without `--key-not-legacy-ok` is refused and registers nothing; with it,
+/// exactly one 'mcp-server' row and one audit row are written.
+///
+/// Kills: `mcp-server` dropped from the CLI's role vocabulary (refused as an
+/// unknown role) and the legacy-key guard skipped for the new role (the
+/// first `--apply` would register).
+#[sqlx::test(migrations = "../../migrations")]
+async fn register_system_agent_registers_the_mcp_server_agent(pool: PgPool) {
+    let s: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name) \
+         VALUES (uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()), 'mcp-server-agent') \
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the server's own agent");
+    let s_str = s.to_string();
+    let args = |extra: &[&'static str]| {
+        let mut v: Vec<String> = [
+            "register-system-agent",
+            "--role",
+            "mcp-server",
+            "--agent",
+            s_str.as_str(),
+            "--reason",
+            "the HTTP MCP server's own agent",
+        ]
+        .iter()
+        .map(|a| (*a).to_string())
+        .collect();
+        v.extend(extra.iter().map(|a| (*a).to_string()));
+        v
+    };
+    let run = |argv: Vec<String>| {
+        let pool = pool.clone();
+        async move {
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            run_op(&pool, &argv).await
+        }
+    };
+
+    let refused = run(args(&["--apply"])).await;
+    assert_ne!(refused.code, 0, "{}", refused.show());
+    assert!(
+        refused
+            .stderr
+            .contains("its current key is NOT the role's legacy key"),
+        "{}",
+        refused.show()
+    );
+    assert_eq!(registry_rows(&pool).await, 0, "nothing registered");
+    assert_eq!(system_audit_rows(&pool).await, 0, "nothing audited");
+
+    let apply = run(args(&["--key-not-legacy-ok", "--apply"])).await;
+    assert_eq!(apply.code, 0, "{}", apply.show());
+    assert!(
+        apply
+            .stdout
+            .contains(&format!("\nREGISTERED\trole=mcp-server\tagent={s_str}")),
+        "{}",
+        apply.show()
+    );
+    let role: String = sqlx::query_scalar("SELECT role FROM system_agents WHERE agent_id = $1")
+        .bind(s)
+        .fetch_one(&pool)
+        .await
+        .expect("the registration");
+    assert_eq!(role, "mcp-server");
+    assert_eq!(registry_rows(&pool).await, 1);
+    assert_eq!(system_audit_rows(&pool).await, 1);
+}
+
 /// A typo in `--role` is refused by the tool, BEFORE any connection, naming
 /// the valid roles. Kills: the client-side vocabulary check removed (the
 /// table's CHECK would then answer 23514 after connecting, also writing
