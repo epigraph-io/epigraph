@@ -581,6 +581,39 @@ pub async fn apply_statement_timeout(
     Ok(())
 }
 
+/// Lower the `statement_timeout` of the transaction `conn` is in to `at_most`.
+/// It never raises it: a shorter bound already in force stays, and `0` (no
+/// bound) counts as longer than any. So `at_most` may come from a request.
+///
+/// `SET LOCAL`: the bound ends with the transaction, on commit, rollback or
+/// drop. Prefer it to [`apply_statement_timeout`] where the caller's future can
+/// be dropped mid-statement (a handler whose client hung up): the rollback
+/// queued by the dropped transaction then clears the bound, while a session
+/// `SET` would stay on the pooled connection. Outside a transaction it has no
+/// effect.
+///
+/// # Errors
+/// Returns the driver error if the statement fails.
+pub async fn lower_local_statement_timeout(
+    conn: &mut PgConnection,
+    at_most: Duration,
+) -> Result<(), sqlx::Error> {
+    // `0` would switch the timeout OFF, and the setting is an int4.
+    let ms = at_most.as_millis().clamp(1, i32::MAX as u128) as i64;
+    // `pg_settings.setting` is in milliseconds, whatever unit it was set in.
+    sqlx::query(
+        "SELECT set_config('statement_timeout', \
+                (SELECT CASE WHEN s.setting::bigint = 0 THEN $1::bigint \
+                             ELSE LEAST(s.setting::bigint, $1::bigint) END \
+                   FROM pg_settings s WHERE s.name = 'statement_timeout')::text, \
+                true)",
+    )
+    .bind(ms)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Read this connection's current `statement_timeout`.
 ///
 /// # WHY THIS EXISTS AT ALL
@@ -908,6 +941,9 @@ pub struct ScopedPool {
 
 impl ScopedPool {
     /// Build the pool, installing the release scrub.
+    ///
+    /// The same hook ends any transaction still open, so every checkout starts
+    /// outside one.
     ///
     /// The scrub is the single mechanism standing between a recycled connection
     /// and a cross-tenant read, and `PgPoolOptions::after_release` can only be
@@ -1243,6 +1279,24 @@ impl ScopedPool {
             })
             .after_release(|conn, _meta| {
                 Box::pin(async move {
+                    // A connection returns to the pool with no transaction
+                    // open, whatever its last user left. sqlx rolls back only
+                    // a transaction whose `BEGIN` it saw acknowledged, which a
+                    // cancelled caller may not have waited for. This comes
+                    // first because the scrub below must not run inside a
+                    // transaction: a later rollback would undo it.
+                    //
+                    // The pair works whether or not a transaction is open,
+                    // where a bare `ROLLBACK` would log a server warning on
+                    // almost every release. In a FAILED transaction the server
+                    // refuses the `BEGIN`, and the connection is closed.
+                    if let Err(e) = sqlx::Executor::execute(&mut *conn, "BEGIN; ROLLBACK").await {
+                        warn!(
+                            error = %e,
+                            "failed to end the open transaction on release; closing the connection"
+                        );
+                        return Ok(false);
+                    }
                     // The identical statement, five empty strings, session
                     // scope: the elevation pair is scrubbed with the rest.
                     // `Ok(false)` makes sqlx CLOSE the connection instead of

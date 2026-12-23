@@ -1043,17 +1043,21 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "method_gap_analysis",
         &["MethodRepository::get_methods_for_capability"],
     ),
-    // stamped: cluster-run metadata (untenanted; the latest run now comes from
-    // `ClusterRunRepository::latest`, the lookup `/claims/:id/placement` shares)
-    // and the edges among nodes the viewer already read (F-edges-unfiltered owns
-    // their predicate).
+    // untenanted: the latest cluster run (`ClusterRunRepository::latest`, the
+    // lookup `/claims/:id/placement` shares); the members and the edges among
+    // them are read through the viewer.
+    ("graph.rs", "expand", &["ClusterRunRepository::latest"]),
+    // untenanted: the latest cluster run, as `expand`; the clusters and the
+    // edges between them are recomputed through the viewer (backlog 82d84fc9).
+    // `begin` and the timeout read no table: they put the request's
+    // `timeout_ms` on a transaction of the already stamped connection.
     (
         "graph.rs",
-        "expand",
+        "overview",
         &[
+            "Acquire::begin",
             "ClusterRunRepository::latest",
-            "fetch_subgraph_edges",
-            "sqlx::query_as(SELECT).fetch_optional",
+            "epigraph_db::lower_local_statement_timeout",
         ],
     ),
     // untenanted: the latest cluster run (`ClusterRunRepository::latest`, shared

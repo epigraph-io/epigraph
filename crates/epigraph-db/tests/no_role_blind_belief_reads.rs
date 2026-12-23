@@ -203,6 +203,7 @@ const REGISTER: &[(&str, &str, Tag)] = &[
     ("crates/epigraph-db/src/repos/divergence.rs", "store", Tag::Writer("writes ds_bayesian_divergence.pignistic_prob; reads no claim belief")),
     ("crates/epigraph-db/src/repos/divergence.rs", "top_divergent", Tag::Todo { pr: "PR-R1b", why: "divergence rows ordered by BetP gap; SPEC §7.2" }),
     ("crates/epigraph-db/src/repos/factor.rs", "bp_priors", Tag::Todo { pr: "PR-1", why: "BP propagation seeds from cached BetP, compounds included; SPEC D4 (BP machinery excludes compounds). Moved from routes/computation.rs::propagate_beliefs (backlog 073d24a3). Also serves graph/compose's node beliefs, compounds included, which was routes/computation.rs::compose_subgraphs' own unassigned Todo until backlog 52b96600 moved its read here" }),
+    ("crates/epigraph-db/src/repos/graph_view.rs", "cluster_overview", Tag::Todo { pr: "PR-R3", why: "cluster mean BetP over the viewer's readable members, compounds included; to be derived per viewer like the other graph view nodes" }),
     ("crates/epigraph-db/src/repos/graph_view.rs", "compound_neighbors", Tag::Todo { pr: "PR-R3", why: "graph view compound neighbour BetP; SPEC §7.2" }),
     ("crates/epigraph-db/src/repos/graph_view.rs", "expand_cluster_nodes", Tag::Todo { pr: "PR-R3", why: "graph view cluster node BetP; SPEC §7.2" }),
     ("crates/epigraph-db/src/repos/graph_view.rs", "neighborhood_atomic_nodes", Tag::Todo { pr: "PR-R3", why: "graph view node BetP; SPEC §7.2" }),

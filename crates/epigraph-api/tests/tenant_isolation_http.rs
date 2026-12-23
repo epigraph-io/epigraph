@@ -52,9 +52,9 @@
 //! # Coverage boundary
 //!
 //! These cover the reads PR-07 converted. They do NOT cover the graph
-//! cluster/run metadata (`graph_clusters`, `graph_neighborhoods`,
-//! `cluster_edges`, `neighborhood_edges`), which carry no tenancy columns, or
-//! the `edges` traversals inside the graph projections, which are filtered
+//! cluster aggregates, which the routes recompute per viewer because the stored
+//! ones (`graph_clusters`, `cluster_edges`) carry no tenancy columns
+//! (`graph_overview_scoped_read.rs`), or the `edges` traversals inside the graph projections, which are filtered
 //! since backlog batch B08 and pinned in
 //! `crates/epigraph-db/tests/graph_view_edge_scope.rs` — see
 //! `epigraph_db::repos::graph_view`'s module docs and the `F-edges-unfiltered`

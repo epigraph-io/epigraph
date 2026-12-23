@@ -86,29 +86,10 @@ async fn overview_with_no_runs_returns_no_clusters_computed(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn overview_returns_seeded_supernodes(pool: PgPool) {
     let url = fixture::database_url_for(&pool).await;
-    let run_id = uuid::Uuid::new_v4();
-    let c1 = uuid::Uuid::new_v4();
-    let c2 = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO graph_clusters (id, run_id, label, size, mean_betp, dominant_type, dominant_frame_id, degraded) VALUES ($1, $2, 'A', 5, 0.7, 'claim', NULL, FALSE), ($3, $2, 'B', 3, 0.4, 'claim', NULL, FALSE)")
-        .bind(c1).bind(run_id).bind(c2)
-        .execute(&pool).await.unwrap();
-    let (lo, hi) = if c1 < c2 { (c1, c2) } else { (c2, c1) };
-    sqlx::query(
-        "INSERT INTO cluster_edges (run_id, cluster_a, cluster_b, weight) VALUES ($1, $2, $3, 4)",
-    )
-    .bind(run_id)
-    .bind(lo)
-    .bind(hi)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded) VALUES ($1, 2, FALSE)",
-    )
-    .bind(run_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+    let run_id = seed_run(&pool, 2).await;
+    let a = seed_cluster(&pool, run_id, uuid::Uuid::new_v4(), 5).await;
+    let b = seed_cluster(&pool, run_id, uuid::Uuid::new_v4(), 3).await;
+    seed_supports(&pool, &a, &b, 4).await;
 
     let (addr, _shutdown) = common::spawn_app(&url).await;
     let resp = reqwest::Client::new()
@@ -122,7 +103,13 @@ async fn overview_returns_seeded_supernodes(pool: PgPool) {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 200);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["supernodes"].as_array().unwrap().len(), 2);
+    let sizes: Vec<i64> = body["supernodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["size"].as_i64().unwrap())
+        .collect();
+    assert_eq!(sizes, [5, 3], "counted from the members, not stored");
     assert_eq!(body["cluster_edges"].as_array().unwrap().len(), 1);
     assert_eq!(body["cluster_edges"][0]["weight"], 4);
     assert_eq!(body["degraded"], false);
@@ -145,52 +132,116 @@ async fn overview_returns_seeded_supernodes(pool: PgPool) {
 struct ThreeClusters {
     a: uuid::Uuid,
     b: uuid::Uuid,
+    c: uuid::Uuid,
+}
+
+/// The run row of a non-degraded run.
+async fn seed_run(pool: &PgPool, cluster_count: i32) -> uuid::Uuid {
+    let run_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded) VALUES ($1, $2, FALSE)",
+    )
+    .bind(run_id)
+    .bind(cluster_count)
+    .execute(pool)
+    .await
+    .unwrap();
+    run_id
+}
+
+struct Cluster {
+    id: uuid::Uuid,
+    members: Vec<uuid::Uuid>,
+}
+
+/// A cluster of `size` public claims. Its STORED aggregates are deliberately
+/// wrong (label `STORED`, and a size that ranks small clusters first): the
+/// route recomputes them from the members (backlog 82d84fc9), and one that
+/// served or ordered by the stored values fails every arm below.
+async fn seed_cluster(pool: &PgPool, run_id: uuid::Uuid, id: uuid::Uuid, size: usize) -> Cluster {
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name, agent_type) \
+         VALUES ('00000000-0000-0000-0000-0000000000aa', decode(repeat('AA', 32), 'hex'), \
+                 'graph-routes-test', 'system') ON CONFLICT (id) DO NOTHING",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO graph_clusters (id, run_id, label, size, mean_betp, dominant_type, dominant_frame_id, degraded) \
+         VALUES ($1, $2, 'STORED', $3, 0.99, 'claim', NULL, FALSE)",
+    )
+    .bind(id)
+    .bind(run_id)
+    .bind(1000 - i32::try_from(size).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut members = Vec::with_capacity(size);
+    for _ in 0..size {
+        let claim = uuid::Uuid::new_v4();
+        let hash = [claim.as_bytes().as_slice(), claim.as_bytes().as_slice()].concat();
+        sqlx::query(
+            "INSERT INTO claims (id, content, content_hash, agent_id, pignistic_prob) \
+             VALUES ($1, 'x', $2, '00000000-0000-0000-0000-0000000000aa', 0.5)",
+        )
+        .bind(claim)
+        .bind(hash)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO claim_cluster_membership (claim_id, cluster_id, run_id) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(claim)
+        .bind(id)
+        .bind(run_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        members.push(claim);
+    }
+    Cluster { id, members }
+}
+
+/// `n` distinct `supports` edges from members of `x` to members of `y`.
+async fn seed_supports(pool: &PgPool, x: &Cluster, y: &Cluster, n: usize) {
+    let pairs: Vec<_> = x
+        .members
+        .iter()
+        .flat_map(|s| y.members.iter().map(move |t| (*s, *t)))
+        .take(n)
+        .collect();
+    assert_eq!(pairs.len(), n, "CALIBRATION: too few member pairs");
+    for (source, target) in pairs {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'supports')",
+        )
+        .bind(source)
+        .bind(target)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
 }
 
 /// One run with clusters A (size 5), B (size 3), C (size 1) and the three
 /// edges A–B (weight 4), B–C (weight 2), A–C (weight 1).
 async fn seed_three_clusters(pool: &PgPool) -> ThreeClusters {
-    let run_id = uuid::Uuid::new_v4();
-    let (a, b, c) = (
-        uuid::Uuid::new_v4(),
-        uuid::Uuid::new_v4(),
-        uuid::Uuid::new_v4(),
-    );
-    for (id, label, size) in [(c, "C", 1_i32), (b, "B", 3), (a, "A", 5)] {
-        sqlx::query(
-            "INSERT INTO graph_clusters (id, run_id, label, size, mean_betp, dominant_type, dominant_frame_id, degraded) \
-             VALUES ($1, $2, $3, $4, 0.5, 'claim', NULL, FALSE)",
-        )
-        .bind(id)
-        .bind(run_id)
-        .bind(label)
-        .bind(size)
-        .execute(pool)
-        .await
-        .unwrap();
+    let run_id = seed_run(pool, 3).await;
+    let c = seed_cluster(pool, run_id, uuid::Uuid::new_v4(), 1).await;
+    let b = seed_cluster(pool, run_id, uuid::Uuid::new_v4(), 3).await;
+    let a = seed_cluster(pool, run_id, uuid::Uuid::new_v4(), 5).await;
+    seed_supports(pool, &a, &c, 1).await;
+    seed_supports(pool, &b, &c, 2).await;
+    seed_supports(pool, &a, &b, 4).await;
+    ThreeClusters {
+        a: a.id,
+        b: b.id,
+        c: c.id,
     }
-    for (x, y, weight) in [(a, c, 1_i32), (b, c, 2), (a, b, 4)] {
-        // CHECK (cluster_a < cluster_b) in migrations/015_graph_clusters.sql.
-        let (lo, hi) = if x < y { (x, y) } else { (y, x) };
-        sqlx::query(
-            "INSERT INTO cluster_edges (run_id, cluster_a, cluster_b, weight) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(run_id)
-        .bind(lo)
-        .bind(hi)
-        .bind(weight)
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded) VALUES ($1, 3, FALSE)",
-    )
-    .bind(run_id)
-    .execute(pool)
-    .await
-    .unwrap();
-    ThreeClusters { a, b }
 }
 
 /// GET the overview with `query` (no leading `?`; empty for none) against the
@@ -215,12 +266,20 @@ async fn get_overview(url: &str, query: &str) -> Value {
     resp.json().await.unwrap()
 }
 
-fn supernode_labels(body: &Value) -> Vec<String> {
+/// The returned supernodes, in order, by the names [`ThreeClusters`] gives them.
+fn names(s: &ThreeClusters, body: &Value) -> Vec<&'static str> {
     body["supernodes"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|s| s["label"].as_str().unwrap().to_string())
+        .map(|n| {
+            let id = n["cluster_id"].as_str().unwrap();
+            [(s.a, "A"), (s.b, "B"), (s.c, "C")]
+                .into_iter()
+                .find(|(c, _)| c.to_string() == id)
+                .expect("a seeded cluster")
+                .1
+        })
         .collect()
 }
 
@@ -251,7 +310,7 @@ async fn overview_limit_returns_top_n_by_size_with_induced_edges(pool: PgPool) {
 
     let body = get_overview(&url, "limit=2").await;
 
-    assert_eq!(supernode_labels(&body), ["A", "B"]);
+    assert_eq!(names(&s, &body), ["A", "B"]);
     // Only the edge whose BOTH ends were returned survives: B–C and A–C point
     // at C, which the bound dropped.
     assert_eq!(edge_weights(&body), [4]);
@@ -267,7 +326,7 @@ async fn overview_min_size_drops_small_clusters_and_their_edges(pool: PgPool) {
 
     let body = get_overview(&url, "min_size=2").await;
 
-    assert_eq!(supernode_labels(&body), ["A", "B"]);
+    assert_eq!(names(&s, &body), ["A", "B"]);
     assert_eq!(edge_weights(&body), [4]);
     assert_eq!(edge_endpoints(&body["cluster_edges"][0]), ids(&[s.a, s.b]));
     assert_eq!(body["total_supernodes"], 3);
@@ -277,11 +336,11 @@ async fn overview_min_size_drops_small_clusters_and_their_edges(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn overview_include_edges_false_returns_no_edges(pool: PgPool) {
     let url = fixture::database_url_for(&pool).await;
-    seed_three_clusters(&pool).await;
+    let s = seed_three_clusters(&pool).await;
 
     let body = get_overview(&url, "limit=5&include_edges=false").await;
 
-    assert_eq!(supernode_labels(&body), ["A", "B", "C"]);
+    assert_eq!(names(&s, &body), ["A", "B", "C"]);
     assert_eq!(edge_weights(&body), Vec::<i64>::new());
     assert_eq!(body["total_supernodes"], 3);
     // Every supernode came back and the edges were declined, not cut: that is
@@ -292,11 +351,11 @@ async fn overview_include_edges_false_returns_no_edges(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn overview_edge_limit_keeps_heaviest_edges_and_flags_only_a_real_cut(pool: PgPool) {
     let url = fixture::database_url_for(&pool).await;
-    seed_three_clusters(&pool).await;
+    let s = seed_three_clusters(&pool).await;
 
     // One edge short of the induced set: the lightest is cut and reported.
     let cut = get_overview(&url, "limit=3&edge_limit=2").await;
-    assert_eq!(supernode_labels(&cut), ["A", "B", "C"]);
+    assert_eq!(names(&s, &cut), ["A", "B", "C"]);
     assert_eq!(edge_weights(&cut), [4, 2]);
     assert_eq!(cut["truncated"], true);
 
@@ -310,11 +369,11 @@ async fn overview_edge_limit_keeps_heaviest_edges_and_flags_only_a_real_cut(pool
 #[sqlx::test(migrations = "../../migrations")]
 async fn overview_edge_limit_alone_caps_the_whole_run_edges(pool: PgPool) {
     let url = fixture::database_url_for(&pool).await;
-    seed_three_clusters(&pool).await;
+    let s = seed_three_clusters(&pool).await;
 
     let body = get_overview(&url, "edge_limit=1").await;
 
-    assert_eq!(supernode_labels(&body), ["A", "B", "C"]);
+    assert_eq!(names(&s, &body), ["A", "B", "C"]);
     assert_eq!(edge_weights(&body), [4]);
     assert_eq!(body["total_supernodes"], 3);
     assert_eq!(body["truncated"], true);
@@ -323,33 +382,15 @@ async fn overview_edge_limit_alone_caps_the_whole_run_edges(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn overview_limit_breaks_size_ties_by_cluster_id(pool: PgPool) {
     let url = fixture::database_url_for(&pool).await;
-    let run_id = uuid::Uuid::new_v4();
+    let run_id = seed_run(&pool, 2).await;
     let (x, y) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     let (lo, hi) = if x < y { (x, y) } else { (y, x) };
     // Equal sizes, HIGHER id inserted first: heap order would return `hi`.
-    for (id, label) in [(hi, "HI"), (lo, "LO")] {
-        sqlx::query(
-            "INSERT INTO graph_clusters (id, run_id, label, size, mean_betp, dominant_type, dominant_frame_id, degraded) \
-             VALUES ($1, $2, $3, 2, 0.5, 'claim', NULL, FALSE)",
-        )
-        .bind(id)
-        .bind(run_id)
-        .bind(label)
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded) VALUES ($1, 2, FALSE)",
-    )
-    .bind(run_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+    seed_cluster(&pool, run_id, hi, 2).await;
+    seed_cluster(&pool, run_id, lo, 2).await;
 
     let body = get_overview(&url, "limit=1").await;
 
-    assert_eq!(supernode_labels(&body), ["LO"]);
     assert_eq!(body["supernodes"][0]["cluster_id"], lo.to_string());
     assert_eq!(body["total_supernodes"], 2);
     assert_eq!(body["truncated"], true);
@@ -358,11 +399,11 @@ async fn overview_limit_breaks_size_ties_by_cluster_id(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn overview_limit_below_one_is_clamped_to_one(pool: PgPool) {
     let url = fixture::database_url_for(&pool).await;
-    seed_three_clusters(&pool).await;
+    let s = seed_three_clusters(&pool).await;
 
     for query in ["limit=0", "limit=-5"] {
         let body = get_overview(&url, query).await;
-        assert_eq!(supernode_labels(&body), ["A"], "{query}");
+        assert_eq!(names(&s, &body), ["A"], "{query}");
         assert_eq!(edge_weights(&body), Vec::<i64>::new(), "{query}");
         assert_eq!(body["truncated"], true, "{query}");
     }
@@ -379,7 +420,7 @@ async fn overview_edge_limit_below_one_is_clamped_to_one(pool: PgPool) {
 
     for query in ["edge_limit=0", "edge_limit=-5"] {
         let body = get_overview(&url, query).await;
-        assert_eq!(supernode_labels(&body), ["A", "B", "C"], "{query}");
+        assert_eq!(names(&s, &body), ["A", "B", "C"], "{query}");
         assert_eq!(edge_weights(&body), [4], "{query}");
         assert_eq!(
             edge_endpoints(&body["cluster_edges"][0]),
@@ -400,7 +441,7 @@ async fn overview_min_size_keeps_a_cluster_of_exactly_that_size(pool: PgPool) {
 
     let body = get_overview(&url, "min_size=3").await;
 
-    assert_eq!(supernode_labels(&body), ["A", "B"]);
+    assert_eq!(names(&s, &body), ["A", "B"]);
     assert_eq!(edge_weights(&body), [4]);
     assert_eq!(edge_endpoints(&body["cluster_edges"][0]), ids(&[s.a, s.b]));
     assert_eq!(body["total_supernodes"], 3);
@@ -413,11 +454,11 @@ async fn overview_min_size_keeps_a_cluster_of_exactly_that_size(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn overview_include_edges_false_alone_skips_edges(pool: PgPool) {
     let url = fixture::database_url_for(&pool).await;
-    seed_three_clusters(&pool).await;
+    let s = seed_three_clusters(&pool).await;
 
     let body = get_overview(&url, "include_edges=false").await;
 
-    assert_eq!(supernode_labels(&body), ["A", "B", "C"]);
+    assert_eq!(names(&s, &body), ["A", "B", "C"]);
     assert_eq!(edge_weights(&body), Vec::<i64>::new());
     assert_eq!(body["total_supernodes"], 3);
     assert_eq!(body["truncated"], false);
@@ -431,7 +472,7 @@ async fn overview_include_edges_false_alone_skips_edges(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn overview_without_params_is_unchanged(pool: PgPool) {
     let url = fixture::database_url_for(&pool).await;
-    seed_three_clusters(&pool).await;
+    let s = seed_three_clusters(&pool).await;
 
     for query in ["", "color_by=type"] {
         let body = get_overview(&url, query).await;
@@ -455,7 +496,7 @@ async fn overview_without_params_is_unchanged(pool: PgPool) {
             .collect(),
             "{query:?}"
         );
-        assert_eq!(supernode_labels(&body), ["A", "B", "C"], "{query:?}");
+        assert_eq!(names(&s, &body), ["A", "B", "C"], "{query:?}");
         let mut weights = edge_weights(&body);
         weights.sort_unstable();
         assert_eq!(weights, [1, 2, 4], "{query:?}");

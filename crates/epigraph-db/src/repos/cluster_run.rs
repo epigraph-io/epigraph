@@ -54,8 +54,9 @@
 //! `epigraph-db/tests/pool_read_lint.rs`). The membership rows it writes take
 //! their claim's tenancy (migration 070), and every reader of them splices the
 //! caller's viewer. The run's `graph_clusters` aggregates (`size`, `mean_betp`,
-//! the dominant frame) carry no tenancy; see `graph_view.rs` for which readers
-//! recompute them per viewer.
+//! the dominant frame) and its `cluster_edges` weights carry no tenancy and are
+//! computed over every member, so no route serves them: `graph_view.rs`
+//! recomputes them per viewer.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;

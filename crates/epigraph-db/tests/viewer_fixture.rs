@@ -66,8 +66,12 @@
 #![allow(dead_code)]
 
 use epigraph_db::visibility::{SystemReason, Viewer};
-use epigraph_db::{ScopedPool, SessionGucMode};
-use sqlx::PgPool;
+use epigraph_db::{ScopedPool, ScopedPoolOptions, SessionGucMode};
+use sqlx::{PgConnection, PgPool};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Rebuild a connection URL for the database `pool` is connected to.
@@ -123,6 +127,111 @@ pub async fn scoped_pool_with_mode(pool: &PgPool, mode: SessionGucMode) -> Scope
         .await
         .expect("ScopedPool::connect")
         .with_application_pool_maintenance_for_tests()
+}
+
+/// A future dropped after its `left`th pending poll, as the server drops a
+/// request whose client has gone. `None` when dropped.
+pub struct DroppedAfter<F> {
+    future: Pin<Box<F>>,
+    left: u32,
+}
+
+impl<F: Future> DroppedAfter<F> {
+    pub fn new(left: u32, future: F) -> Self {
+        Self {
+            future: Box::pin(future),
+            left,
+        }
+    }
+}
+
+impl<F: Future> Future for DroppedAfter<F> {
+    type Output = Option<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Poll::Ready(v) = self.future.as_mut().poll(cx) {
+            return Poll::Ready(Some(v));
+        }
+        self.left -= 1;
+        if self.left == 0 {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    }
+}
+
+/// An `epigraph_app` [`ScopedPool`] of ONE connection, so each checkout gets
+/// the connection the last one released.
+///
+/// It connects through a relay task in this process. A server reply can only
+/// arrive while the caller is suspended, so every round trip is a pending poll
+/// [`DroppedAfter`] can stop at. Connected directly, a busy machine sometimes
+/// has the reply ready at once.
+pub async fn one_connection_pool(
+    pool: &PgPool,
+    mode: SessionGucMode,
+    statement_timeout: Option<Duration>,
+) -> ScopedPool {
+    let server = pool.connect_options();
+    let server = (server.get_host().to_string(), server.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the relay");
+    let relay = listener.local_addr().expect("relay address");
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let server = server.clone();
+            tokio::spawn(async move {
+                let mut upstream = tokio::net::TcpStream::connect(server)
+                    .await
+                    .expect("relay to the database");
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+
+    let url = database_url_for(pool).await;
+    let (scheme, rest) = url.split_once("://").expect("DATABASE_URL has a scheme");
+    let (authority, path) = rest.split_once('/').expect("DATABASE_URL has a path");
+    let login = authority.rsplit_once('@').map_or("", |(login, _)| login);
+    ScopedPool::connect_with_access_recorder_for_tests(
+        &format!("{scheme}://{login}@{relay}/{path}"),
+        mode,
+        ScopedPoolOptions {
+            max_connections: 1,
+            statement_timeout,
+            ..ScopedPoolOptions::default()
+        },
+        Some("epigraph_app"),
+    )
+    .await
+    .expect("one-connection pool")
+}
+
+/// Wait until every connection of `scoped` is back in the pool: release runs
+/// in a spawned task.
+pub async fn all_released(scoped: &ScopedPool) {
+    let wait = async {
+        while scoped.inner().size() as usize != scoped.inner().num_idle() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("a connection was not released");
+}
+
+/// Whether `conn` has a transaction open: a transaction-local setting outlives
+/// its statement only inside one.
+pub async fn in_transaction(conn: &mut PgConnection) -> bool {
+    sqlx::query("SELECT set_config('test.open', 'yes', true)")
+        .execute(&mut *conn)
+        .await
+        .expect("set");
+    sqlx::query_scalar("SELECT coalesce(current_setting('test.open', true), '') = 'yes'")
+        .fetch_one(conn)
+        .await
+        .expect("read back")
 }
 
 /// A plain [`PgPool`] over the same database as `pool` whose every connection

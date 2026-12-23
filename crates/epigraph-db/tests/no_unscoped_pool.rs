@@ -969,7 +969,10 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// the writes run on `AppState::write_as` and the read on the caller's stamped
 /// connection (`routes/activities.rs` 3 -> 0, key DELETED: `HIGH_WATER_FILES`
 /// falls by one with it).
-const HIGH_WATER: usize = 55;
+/// 55 -> 54 (backlog 82d84fc9): the cluster `overview` holds a `Viewer` and
+/// recomputes its aggregates on the caller's `AppState::read_as` connection
+/// (`routes/graph.rs` 1 -> 0, key DELETED: `HIGH_WATER_FILES` falls by one).
+const HIGH_WATER: usize = 54;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1054,7 +1057,8 @@ const HIGH_WATER: usize = 55;
 /// were deleted (backlog a9ef44ac).
 /// 23 -> 22 when `routes/conflicts.rs` reached zero (backlog 30c84267).
 /// 22 -> 21 when `routes/activities.rs` reached zero (backlog 30c84267).
-const HIGH_WATER_FILES: usize = 21;
+/// 21 -> 20 when `routes/graph.rs` reached zero (backlog 82d84fc9).
+const HIGH_WATER_FILES: usize = 20;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1260,24 +1264,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // both now holding a `Viewer`.
     // `routes/gaps.rs` was 1 and is GONE: the gap routes were deleted
     // (backlog a9ef44ac).
-    // 4 before conversion shard 7, which moved `expand` onto
-    // `AppState::read_as`. ONE register site spending its alias on FOUR
-    // statements: two inline run/cluster-metadata probes, the viewer-spliced
-    // `GraphViewRepository::expand_cluster_nodes`, and the private helper
-    // `fetch_subgraph_edges`, whose signature changed to `&mut PgConnection` in
-    // place — it has exactly one caller workspace-wide, so no pool-shaped
-    // wrapper was created and this file leaves the `&PgPool`-PARAMETER blind
-    // spot enumerated in the Known limits above. 3 -> 2 (backlog 57917c13):
-    // `themes_overview` now holds a `Viewer` and reads through
-    // `AppState::read_as` and the viewer-spliced
-    // `ClaimThemeRepository::overview_page`. 2 -> 1 (backlog 01e0b839):
-    // `themes_expand` now holds a `Viewer` and reads through
-    // `AppState::read_as` and the viewer-spliced
-    // `GraphViewRepository::{theme_visible_summary, theme_neighborhoods,
-    // theme_neighborhood_edges}`. The one that remains (`overview`) is a
-    // routed GET that holds NO `Viewer`; its owner is
-    // `D-PR16-theme-cluster-viewer-scope`.
-    ("routes/graph.rs", 1),
+    // `routes/graph.rs` was 4 and is GONE, not zeroed: `expand` (conversion
+    // shard 7), `themes_overview` (backlog 57917c13), `themes_expand` (backlog
+    // 01e0b839) and last `overview` (backlog 82d84fc9, 1 -> 0) each hold a
+    // `Viewer` and read through `AppState::read_as`.
     // `routes/graph_neighborhood.rs` was 2 and is GONE, not zeroed: conversion
     // shard 5 moved `expand` and `claim_compound_neighborhood` onto
     // `AppState::read_as`. It is one of TWO rows that shard deleted; see
@@ -1583,9 +1573,11 @@ fn the_scan_root_resolves_and_is_not_empty() {
     // (backlog a9ef44ac); conversions lowered it further (backlog 30c84267).
     // The exact-match test below still checks every key.
     let measured = measure();
+    // 20 files once `routes/graph.rs` left (backlog 82d84fc9), so the floor is
+    // 15; it only has to catch a scan that broke.
     assert!(
-        measured.len() > 20,
-        "expected >20 files to carry at least one {NEEDLE} site; found {}. \
+        measured.len() > 15,
+        "expected >15 files to carry at least one {NEEDLE} site; found {}. \
          A scanner that suddenly finds almost nothing has broken, not been fixed.",
         measured.len()
     );
