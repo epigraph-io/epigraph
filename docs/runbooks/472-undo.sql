@@ -19,8 +19,9 @@
 --     migration, never a re-run of 472;
 --   * `analyses` in `docs/runbooks/079-undo.sql`'s list, a no-op there.
 --
--- ORDER: before 426's and 421's undos, which this file's two restored bodies
--- belong to. It REFUSES (55000, nothing changed) unless both functions are
+-- ORDER: before 470's undo, which drops the function one of 472's triggers
+-- calls (it refuses, 55000, while 472 stands), and before 426's and 421's,
+-- which this file's two restored bodies belong to. It REFUSES (55000, nothing changed) unless both functions are
 -- 472's bodies or the ones it restores. Idempotent.
 -- ===================================================================
 
@@ -46,6 +47,7 @@ END $$;
 
 DROP TRIGGER IF EXISTS claims_analyses_inherit_tenancy ON public.claims;
 DROP TRIGGER IF EXISTS analyses_provenance_log_inherit_tenancy ON public.analyses;
+DROP TRIGGER IF EXISTS analyses_declared_edges_follow ON public.analyses;
 DROP TRIGGER IF EXISTS analyses_inherit_tenancy ON public.analyses;
 DROP TRIGGER IF EXISTS analyses_row_guard ON public.analyses;
 DROP TRIGGER IF EXISTS analyses_owner_immutable ON public.analyses;
