@@ -1731,7 +1731,16 @@ pub async fn submit_evidence(
         "unknown", // locality not known at HTTP belief endpoint; see issue #197
         None,      // HTTP belief endpoint has no evidence row in scope (issue #197 Phase 3)
     )
-    .await?;
+    .await
+    // Refused authority over the row's owning group (the claim's, or that of
+    // the caller's own earlier BBA at this key) is a 403, not a server error.
+    .map_err(|e| {
+        if crate::errors::db_is_insufficient_privilege(&e) {
+            crate::errors::write_refused("BBA")
+        } else {
+            e.into()
+        }
+    })?;
 
     // 5b'. Step 4e's `contradiction.predicted`, on this transaction (backlog
     //      8fcc36a0): it commits with the BBA it was predicted for, or not at

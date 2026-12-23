@@ -1035,3 +1035,65 @@ async fn without_the_grant_a_public_team_claim_is_attached_to_as_a_non_owner(poo
         .expect("retire the link");
     assert_attaches_as_a_non_owner(&pool, &w, unlinked, "a retired link").await;
 }
+
+async fn set_operator_role(pool: &PgPool, w: &World, role: &str) {
+    sqlx::query("UPDATE group_memberships SET role = $3 WHERE group_id = $1 AND agent_id = $2")
+        .bind(w.team)
+        .bind(w.human)
+        .bind(role)
+        .execute(pool)
+        .await
+        .expect("set the operator's role");
+}
+
+/// `A` re-files at its own key once its operator only reads the team: refused
+/// by name, nothing written, on a group-visible and on a public claim. A
+/// public claim still takes a BBA of `A`'s own where it has none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refile_after_the_operator_is_demoted_is_refused_as_not_writer(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    let frame = ensure_binary_frame(&mut pool.acquire().await.expect("acquire"), &v)
+        .await
+        .expect("binary frame");
+    let public = public_team_claim(&pool, w.human, w.team, "lapse").await;
+    let fresh = public_team_claim(&pool, w.human, w.team, "fresh").await;
+    for claim in [w.claim, public] {
+        submit_ds_evidence(&w.server, &v, ds_params(claim, frame), None)
+            .await
+            .expect("file while the operator writes the team");
+    }
+    set_operator_role(&pool, &w, "reader").await;
+    let v = viewer(&pool, w.agent).await;
+    for (what, claim) in [("private", w.claim), ("public", public)] {
+        let before = ds_state_of(&pool, claim).await;
+        let mut p = ds_params(claim, frame);
+        p.masses = serde_json::json!({"0": 0.4, "~": 0.6});
+        let e = submit_ds_evidence(&w.server, &v, p, None)
+            .await
+            .expect_err("the operator no longer writes the team");
+        assert_not_writer(&e, what);
+        let data = e.data.clone().expect("data");
+        assert_eq!(data["claim_id"], claim.to_string(), "{what}");
+        assert_eq!(data["retryable"], false, "{what}");
+        assert!(
+            !format!("{e:?}").contains(&w.team.to_string()),
+            "{what}: names no owning group"
+        );
+        assert_eq!(
+            e.message.contains("already has a BBA"),
+            what == "public",
+            "{what}: {}",
+            e.message
+        );
+        assert_eq!(ds_state_of(&pool, claim).await, before, "{what}: unchanged");
+    }
+    submit_ds_evidence(&w.server, &v, ds_params(fresh, frame), None)
+        .await
+        .expect("a non-owner's own BBA on a public claim");
+    let owners = attached_owners(&pool, fresh).await;
+    assert!(
+        !owners.is_empty() && owners.iter().all(|(o, own)| *own && *o != w.team),
+        "the caller's own: {owners:?}"
+    );
+}
