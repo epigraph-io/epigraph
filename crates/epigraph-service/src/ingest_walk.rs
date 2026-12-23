@@ -2983,7 +2983,12 @@ pub struct IngestAuthorReport {
     /// edge; give the author's `orcid` to credit the work), `reused_orcid` or
     /// `created_orcid` (matched on the entry's `orcid`), `kept_orcid` (no
     /// `orcid` now, but this ingester gave one for this spelling earlier, and
-    /// the name is one entry and one author of the document), or
+    /// the name is one entry and one author of the document as this ingester
+    /// listed it), `kept_ambiguous` (this ingester gave several authors of
+    /// this name by `orcid` or `agent_id`, and this entry does not say which:
+    /// the one at its position is shown, the others are in
+    /// `also_at_position`, and none gets anything new; give the `orcid` or
+    /// `agent_id` to credit the work), or
     /// `retracted_orcid` (as `retracted_name_key`, for an ORCID's node).
     pub action: &'static str,
     /// Who vouches for THIS ingester's attribution (each ingest principal

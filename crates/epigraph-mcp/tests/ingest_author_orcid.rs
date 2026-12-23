@@ -329,7 +329,8 @@ async fn two_orcids_are_two_authors_whatever_the_names(pool: PgPool) {
 
 /// An entry that gives only a name keeps the author this ingester matched on
 /// an ORCID while that is the one author, and the one entry, of the name. With
-/// two of the name it is an author known by name, whatever the position.
+/// an author this ingester lists by name, or more entries than authors, it is
+/// an author known by name, whatever the position.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_name_only_entry_keeps_an_orcid_author_only_when_no_other_has_the_name(pool: PgPool) {
     let server = app_role_server(&pool).await;
@@ -358,10 +359,8 @@ async fn a_name_only_entry_keeps_an_orcid_author_only_when_no_other_has_the_name
             0,
             false,
         ),
-        // Two authors of the name.
-        (7, json!([a, b]), json!([by_name]), 0, false),
         // The ORCID's author, attached by its id.
-        (8, json!([attached]), json!([by_name, b]), 0, false),
+        (7, json!([attached]), json!([by_name, b]), 0, false),
     ] {
         let doi = format!("10.9999/orcid-keep-{n}");
         let was = ingest(&pool, &server, who, &doi, first).await;
@@ -469,6 +468,139 @@ async fn an_author_given_earlier_is_kept_whatever_the_case_and_spacing(pool: PgP
         let original = ingest(&pool, &server, who, &doi, json!([given])).await;
         assert_eq!(node(&original[0]), author, "{original:?}");
         assert_eq!(authors_of(&pool, &doi).await, vec![author]);
+    }
+}
+
+/// Two agents given for two spellings of one name stay two: each spelling
+/// keeps its own, in any order, and a third spelling is neither's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_agents_given_for_two_spellings_keep_their_own(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-two-spellings").await;
+    let other = agent(&pool, "orcid-two-spellings-b").await;
+    let doi = "10.9999/orcid-two-spellings";
+    let given = json!([
+        {"name": "Wei Zhang", "agent_id": who.to_string()},
+        {"name": "wei zhang", "agent_id": other.to_string()}
+    ]);
+    ingest(&pool, &server, who, doi, given.clone()).await;
+    let r = ingest(
+        &pool,
+        &server,
+        who,
+        doi,
+        json!([{"name": "wei zhang"}, {"name": "Wei Zhang"}]),
+    )
+    .await;
+    assert_eq!((node(&r[0]), node(&r[1])), (other, who), "{r:?}");
+    let had = credit(&pool, who, doi).await;
+    let r = ingest_more(
+        &pool,
+        &server,
+        who,
+        doi,
+        json!([{"name": "WEI ZHANG"}]),
+        "New atom",
+    )
+    .await;
+    assert_eq!(r[0]["action"], "kept_ambiguous", "{r:?}");
+    assert_eq!(credit(&pool, who, doi).await, had, "{r:?}");
+    assert_eq!(authors_of(&pool, doi).await, sorted(vec![who, other]));
+    ingest(&pool, &server, who, doi, given).await;
+}
+
+/// Two ORCID authors share a name and a later run gives only the name: the
+/// document keeps its two authors, neither is credited with what is new, and
+/// the first document still ingests.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_name_two_orcid_authors_share_adds_no_author_and_credits_neither(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-shared-name").await;
+    let a = json!({"name": "Wei Zhang", "orcid": ORCID_A});
+    let b = json!({"name": "Wei Zhang", "orcid": ORCID_B});
+    let li = json!({"name": "Li Orme"});
+    let by_name = json!({"name": "Wei Zhang"});
+    let seed = json!([a, b]);
+    let seeded = ingest(&pool, &server, who, "10.9999/orcid-shared-seed", seed).await;
+    let (node_a, node_b) = (node(&seeded[0]), node(&seeded[1]));
+    let by_id = |id: Uuid| json!({"name": "Wei Zhang", "agent_id": id.to_string()});
+
+    // The entries of the later run, and the author each stands for.
+    for (n, first, then, shown) in [
+        (1, json!([a, b]), json!([by_name]), vec![(0, node_a)]),
+        (2, json!([a, b]), json!([li, by_name]), vec![(1, node_b)]),
+        (
+            3,
+            json!([a, b]),
+            json!([li, li, by_name]),
+            vec![(2, node_a)],
+        ),
+        (
+            4,
+            json!([a, b]),
+            json!([by_name, {"name": "wei  zhang"}]),
+            vec![(0, node_a), (1, node_b)],
+        ),
+        // One of the two is given: the other entry is not that one, wherever
+        // it stands.
+        (5, json!([a, b]), json!([by_name, a]), vec![(0, node_b)]),
+        (
+            6,
+            json!([by_id(node_a), by_id(node_b)]),
+            json!([by_name, a]),
+            vec![(0, node_b)],
+        ),
+        (
+            7,
+            json!([by_id(node_a), by_id(node_b)]),
+            json!([by_name]),
+            vec![(0, node_a)],
+        ),
+    ] {
+        let doi = format!("10.9999/orcid-shared-{n}");
+        ingest(&pool, &server, who, &doi, first.clone()).await;
+        let had = authors_of(&pool, &doi).await;
+        assert_eq!(had, sorted(vec![node_a, node_b]), "case {n}");
+        let credits = [
+            credit(&pool, node_a, &doi).await,
+            credit(&pool, node_b, &doi).await,
+        ];
+        let lists_li = then.as_array().expect("list").contains(&li);
+        for run in 0..2 {
+            let now = ingest_more(&pool, &server, who, &doi, then.clone(), "New atom").await;
+            for (entry, author) in &shown {
+                let report = &now[*entry];
+                assert_eq!(node(report), *author, "case {n} run {run}: {report}");
+                assert_eq!(report["action"], "kept_ambiguous", "case {n}: {report}");
+                assert_eq!(report["asserts_claims"], false, "case {n}: {report}");
+                assert!(report.get("orcid").is_none(), "case {n}: {report}");
+                let i = usize::from(*author == node_b);
+                assert_eq!(
+                    credit(&pool, *author, &doi).await,
+                    credits[i],
+                    "case {n}: nothing new"
+                );
+                let other = if i == 0 { node_b } else { node_a };
+                assert!(
+                    report["also_at_position"]
+                        .as_array()
+                        .is_some_and(|l| l.contains(&json!(other.to_string()))),
+                    "case {n}: the other author is reported: {report}"
+                );
+            }
+        }
+        let mut now = authors_of(&pool, &doi).await;
+        if lists_li {
+            assert_eq!(now.len(), 3, "case {n}: the two and Li Orme");
+            now.retain(|id| had.contains(id));
+        }
+        assert_eq!(now, had, "case {n}: no other author");
+        let original = ingest(&pool, &server, who, &doi, first).await;
+        assert_eq!(
+            (node(&original[0]), node(&original[1])),
+            (node_a, node_b),
+            "case {n}"
+        );
     }
 }
 

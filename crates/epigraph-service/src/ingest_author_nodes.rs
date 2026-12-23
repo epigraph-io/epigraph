@@ -149,8 +149,9 @@ pub(super) enum Found {
     /// Created by the ingest: credited. `record`: write its author record on
     /// this document's edge too.
     Node { id: Uuid, record: bool },
-    /// This document lists it by name, and nothing shows the ingest created
-    /// it: it stays listed as it is, and is given nothing new.
+    /// This document lists it, and nothing shows the ingest created it, or
+    /// that this entry is that author and not another of the name: it stays
+    /// listed as it is, and is given nothing new.
     Unproven(Uuid),
     /// An operator removed it from this document: never credited there again.
     Removed(Uuid),

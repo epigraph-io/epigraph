@@ -37,13 +37,20 @@
 //!   be shown to be the ingest's own stays listed and gets nothing new
 //!   (`action: "kept_unverified"`). The one exception is a re-ingest of a
 //!   document whose author THIS ingester attached by `agent_id` or `orcid`
-//!   earlier: the name-only entry with that same spelling keeps that author
-//!   (`action: "kept_attached"` / `"kept_orcid"`) instead of adding a
-//!   name-only node beside it. An author known by ORCID is kept only while
-//!   the name is one entry of the document and one author of it: with two,
-//!   nothing says which is meant, and the name path runs. Another ingester's
-//!   attachment, pending or not, is that ingester's word and is not kept for the next one: the next one's name
-//!   path runs and the earlier agent is reported in `also_at_position`.
+//!   earlier: the name-only entry of that same name (case, spacing and ASCII
+//!   punctuation aside) keeps that author (`action: "kept_attached"` /
+//!   `"kept_orcid"`) instead of adding a name-only node beside it, while the
+//!   name is one entry of the document and one author of it, as THIS ingester
+//!   listed them. When this ingester gave several authors of the name and the
+//!   entries are no more than those, nothing says which is meant: no author is
+//!   added, and the entry stands for the one at its position with nothing new
+//!   for anyone (`action: "kept_ambiguous"`). With more entries than authors,
+//!   or an author this ingester lists by the name alone, the name path runs.
+//!   (An `agent_id` of an agent not known by ORCID is also kept for its exact
+//!   spelling, however many share the name.) Another ingester's attachment,
+//!   pending or not, is that ingester's word and is not kept for the next
+//!   one: the next one's name path runs and the earlier agent is reported in
+//!   `also_at_position`.
 //!   Which ingester made an attachment is read from the edge's
 //!   ingest-written marker, so one written before the marker existed is kept
 //!   for nobody. A name-derived node an operator replacement removed from
@@ -574,39 +581,66 @@ pub async fn preflight_document_authors(
     Ok(())
 }
 
-/// Whether `name` is one entry of this document and one author of the document
-/// as `writer` listed it by `agent_id` or ORCID: then a name-only entry of
-/// that spelling is that same entry, given with less. Two people can share a
-/// spelling, and neither it nor a position in the list tells them apart, so
-/// with a second entry or a second author of the name nothing is kept for an
-/// ORCID. (An author listed by name alone is the caller's to rule out,
-/// [`listed_by_name`].)
-fn sole_author_of_spelling(
-    authors: &[AuthorEntry],
-    edges: &[PaperAuthorEdge],
-    writer: Uuid,
-    name: &str,
-) -> bool {
-    let identity = name_identity(name);
-    let entries = authors
-        .iter()
-        .filter(|a| !a.is_placeholder() && name_identity(&a.name) == identity)
-        .count();
-    let listed: HashSet<Uuid> = edges
-        .iter()
-        .filter(|e| e.written_by == Some(writer))
-        .filter(|e| {
-            [&e.author_name, &e.orcid_spelling]
-                .into_iter()
-                .flatten()
-                .any(|n| name_identity(n) == identity)
-        })
-        .map(|e| e.agent_id)
-        .collect();
-    let by_name = edges
-        .iter()
-        .any(|e| e.recorded_name.as_deref() == Some(identity.as_str()));
-    entries == 1 && listed.len() == 1 && !by_name
+/// How `writer`'s document uses one name, whatever its case and spacing
+/// ([`name_identity`]): what decides whether a name-only entry keeps an author
+/// this ingester gave by `agent_id` or ORCID.
+struct NameUse {
+    /// This call's entries of the name.
+    entries: usize,
+    /// The authors `writer` gave by `agent_id` or ORCID under it.
+    given: HashSet<Uuid>,
+    /// `writer` also lists an author known by the name alone.
+    by_name: bool,
+}
+
+impl NameUse {
+    /// `own` is every edge not known to be another ingester's, and
+    /// `listed_by_name` whether [`listed_by_name`] finds one of them.
+    fn of(
+        authors: &[AuthorEntry],
+        own: &[PaperAuthorEdge],
+        writer: Uuid,
+        name: &str,
+        listed_by_name: bool,
+    ) -> Self {
+        let identity = name_identity(name);
+        Self {
+            entries: authors
+                .iter()
+                .filter(|a| !a.is_placeholder() && name_identity(&a.name) == identity)
+                .count(),
+            given: own
+                .iter()
+                .filter(|e| e.written_by == Some(writer) && given_under(e, &identity))
+                .map(|e| e.agent_id)
+                .collect(),
+            by_name: listed_by_name
+                || own
+                    .iter()
+                    .any(|e| e.recorded_name.as_deref() == Some(identity.as_str())),
+        }
+    }
+
+    /// One entry and one author: a name-only entry is that same entry, given
+    /// with less.
+    fn sole(&self) -> bool {
+        self.entries == 1 && self.given.len() == 1 && !self.by_name
+    }
+
+    /// Every entry can be one of the authors already given, though which one
+    /// is not said: two people can share a spelling, and a list can be
+    /// reordered. No entry needs an author of its own, and none is credited.
+    fn no_new_author(&self) -> bool {
+        self.entries <= self.given.len() && !self.by_name
+    }
+}
+
+/// Whether `e` was given by `agent_id` or ORCID for a name of `identity`.
+fn given_under(e: &PaperAuthorEdge, identity: &str) -> bool {
+    [&e.author_name, &e.orcid_spelling]
+        .into_iter()
+        .flatten()
+        .any(|n| name_identity(n) == identity)
 }
 
 /// Which entries, and what to do; not which node they share or what it is
@@ -717,7 +751,7 @@ pub async fn resolve_document_authors(
     let mut declined: HashMap<usize, Vec<Uuid>> =
         beside.into_iter().map(|(i, id)| (i, vec![id])).collect();
     // The author THIS ingester matched on an ORCID for this spelling earlier:
-    // `(node, ORCID)` by author index, kept while `sole_author_of_spelling`.
+    // `(node, ORCID)` by author index, kept while the name is `NameUse::sole`.
     let mut kept_orcid: HashMap<usize, (Uuid, String)> = HashMap::new();
     // The agents attached by `agent_id` here that the ingest knows by ORCID:
     // a spelling keeps one of those under the same rule.
@@ -732,6 +766,9 @@ pub async fn resolve_document_authors(
             .map_err(internal_error)?
             .into_iter()
             .collect();
+    // Entries that are one of the authors this ingester gave under the name,
+    // though not which: settled after the entries that are certain.
+    let mut unsure: Vec<usize> = Vec::new();
     // What another ingester lists says nothing about this one's entries.
     let own: Vec<PaperAuthorEdge> = edges
         .iter()
@@ -761,7 +798,7 @@ pub async fn resolve_document_authors(
                     .is_some_and(|n| name_identity(n) == identity)
                 && !this_call.contains(&e.agent_id)
         };
-        // The author THIS ingester matched on an ORCID under this spelling,
+        // The author THIS ingester matched on an ORCID under this name,
         // unless another entry of this call is that author.
         let mine: Vec<(&PaperAuthorEdge, &String)> = edges
             .iter()
@@ -775,25 +812,23 @@ pub async fn resolve_document_authors(
             .filter_map(|e| Some((e, e.orcid.as_ref()?)))
             .filter(|(_, orcid)| !orcids.iter().flatten().any(|o| o == *orcid))
             .collect();
-        let given_here = !mine.is_empty()
-            || edges
-                .iter()
-                .filter(same_spelling)
-                .any(|e| e.written_by == Some(writer));
-        let sole = given_here
-            && sole_author_of_spelling(authors, &own, writer, &a.name)
-            && listed_by_name(
-                conn,
-                viewer,
-                &Document {
-                    scope,
-                    edges: &own,
-                    removed: &HashSet::new(),
-                },
-                &a.name,
-            )
-            .await?
-            .is_none();
+        let (sole, no_new_author) = if own
+            .iter()
+            .any(|e| e.written_by == Some(writer) && given_under(e, &identity))
+        {
+            let doc = Document {
+                scope,
+                edges: &own,
+                removed: &HashSet::new(),
+            };
+            let by_name = listed_by_name(conn, viewer, &doc, &a.name).await?.is_some();
+            let used = NameUse::of(authors, &own, writer, &a.name, by_name);
+            (used.sole(), used.no_new_author())
+        } else {
+            (false, false)
+        };
+        // With several of the name, an `agent_id` was given for one exact
+        // spelling, and an ORCID's author is not told by a spelling at all.
         let mut found: Vec<&PaperAuthorEdge> = edges
             .iter()
             .filter(same_spelling)
@@ -819,10 +854,54 @@ pub async fn resolve_document_authors(
                     taken.insert(e.agent_id);
                     kept_orcid.insert(i, (e.agent_id, (*orcid).clone()));
                 }
-                _ => others.extend(mine.iter().map(|(e, _)| e.agent_id)),
+                _ => {
+                    others.extend(mine.iter().map(|(e, _)| e.agent_id));
+                    if no_new_author {
+                        unsure.push(i);
+                    }
+                }
             }
             if !others.is_empty() {
                 declined.insert(i, others);
+            }
+        }
+    }
+    // An unsure entry stands for the author at its position, or else for the
+    // first one no other entry is: listed as it is, given nothing new.
+    let mut kept_unsure: HashMap<usize, Uuid> = HashMap::new();
+    if !unsure.is_empty() {
+        taken.extend(&this_call);
+        let doc = Document {
+            scope,
+            edges: &edges,
+            removed: &HashSet::new(),
+        };
+        for (a, orcid) in authors.iter().zip(&orcids) {
+            if orcid.is_none() {
+                continue;
+            }
+            let identity = Identity::of(&a.name, orcid.as_deref());
+            if let Some(found) = find(conn, viewer, &doc, &identity, &a.name).await? {
+                taken.insert(found.id());
+            }
+        }
+        // Those at an author's own position first, so none takes another's.
+        for at_position in [true, false] {
+            for &i in &unsure {
+                if kept_unsure.contains_key(&i) {
+                    continue;
+                }
+                let identity = name_identity(&authors[i].name);
+                let author = own
+                    .iter()
+                    .filter(|e| e.written_by == Some(writer) && given_under(e, &identity))
+                    .filter(|e| !taken.contains(&e.agent_id))
+                    .filter(|e| !at_position || e.position == i64::try_from(i).ok())
+                    .min_by_key(|e| (e.position.unwrap_or(i64::MAX), e.agent_id));
+                if let Some(e) = author {
+                    taken.insert(e.agent_id);
+                    kept_unsure.insert(i, e.agent_id);
+                }
             }
         }
     }
@@ -860,6 +939,7 @@ pub async fn resolve_document_authors(
             !explicit.contains_key(i)
                 && !kept.contains_key(i)
                 && !kept_orcid.contains_key(i)
+                && !kept_unsure.contains_key(i)
                 && !a.is_placeholder()
                 && (orcids[*i].is_some()
                     || !epigraph_db::is_reserved_author_key(&name_key(&a.name)))
@@ -889,6 +969,9 @@ pub async fn resolve_document_authors(
                 false,
             ),
         );
+    }
+    for (i, id) in &kept_unsure {
+        nodes.insert(*i, (Found::Unproven(*id), false));
     }
     let mut out = Vec::new();
     for (idx, author) in authors.iter().enumerate() {
@@ -984,11 +1067,13 @@ pub async fn resolve_document_authors(
         // `authored` edge, and this author writes no `asserts`, not even onto
         // a claim new in this ingest. Fail-safe by construction: a retraction
         // can only withhold credit here, never give it. Nor does a listed
-        // node that is not shown to be the ingest's own get any.
+        // node get any that is not shown to be the ingest's own, or that is
+        // one of several the entry may mean.
         let asserts = matches!(found, Found::Node { .. });
         let action = match (found, orcid.is_some()) {
             (Found::Removed(_), false) => "retracted_name_key",
             (Found::Removed(_), true) => "retracted_orcid",
+            (Found::Unproven(_), _) if kept_unsure.contains_key(&idx) => "kept_ambiguous",
             (Found::Unproven(_), _) => "kept_unverified",
             (Found::Node { .. }, true) if kept_orcid.contains_key(&idx) => "kept_orcid",
             (Found::Node { .. }, true) if created => "created_orcid",

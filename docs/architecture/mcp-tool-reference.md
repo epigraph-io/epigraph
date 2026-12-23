@@ -291,12 +291,16 @@ new (`kept_unverified`, no asserts): give the author's `orcid` to credit the
 work. That is the usual case for a node made before the document walk ran in
 one transaction, whose history does not show the ingest made it: a NEW document
 naming that author gets a second node, and the older one stays as it is.
-When THIS ingester attached an `agent_id` or gave an `orcid` for the same
-spelling on an earlier run, that author stays (`kept_attached`,
-`kept_orcid`). An author known by ORCID stays only while the name is one entry
-of the document and one author of it; with two of that name nothing says which
-is meant, and the name-only entry is an author known by name, with the other
-listed in `also_at_position`. Another ingester's attachment, pending or
+When THIS ingester attached an `agent_id` or gave an `orcid` for the same name
+(case, spacing and ASCII punctuation aside) on an earlier run, that author
+stays (`kept_attached`, `kept_orcid`) while the name is one entry of the
+document and one author of it as this ingester listed them. When this ingester
+gave several authors of the name and the entries are no more than those,
+nothing says which is meant: no author is added, the entry shows the one at its
+position (`kept_ambiguous`, no asserts) and the others in `also_at_position`;
+give the `orcid` or `agent_id` to credit the work. With more entries than
+authors, or an author this ingester lists by the name alone, the entry is an
+author known by name. Another ingester's attachment, pending or
 not, is not kept; it is only listed in `also_at_position`. A name-derived
 author an operator removed from the paper is never credited again
 (`retracted_name_key`, no asserts).
@@ -388,7 +392,7 @@ as it would be without the key, under `added_authors`, or under
 - `status`: `explicit` | `matched` | `created` | `ambiguous`;
 - `action`: `attached_given` | `kept_attached` | `reused_orcid` |
   `created_orcid` | `kept_orcid` | `retracted_orcid` | `reused_name_key` |
-  `created_name_key` | `kept_unverified` | `retracted_name_key`;
+  `created_name_key` | `kept_unverified` | `kept_ambiguous` | `retracted_name_key`;
 - `attribution`: `name_derived` | `orcid` | `caller` | `operated_by_caller` |
   `confirmed` | `pending_countersign`;
 - `asserts_claims`;
