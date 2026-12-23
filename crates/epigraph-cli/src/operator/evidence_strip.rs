@@ -184,7 +184,7 @@ use epigraph_db::repos::agent_lookup::derived_key_evidence;
 use epigraph_db::repos::paper::{
     canonical_document_key, document_identity_key, is_bare_doi, is_placeholder_document_key,
 };
-use epigraph_db::repos::system_agent::SystemAgentRole;
+use epigraph_db::repos::system_agent::is_legacy_system_key;
 use epigraph_db::AgentKeyRepository;
 use epigraph_ingest::common::licence::withheld_passage_body;
 use epigraph_ingest::document::builder::NOT_SOURCE_VERIFIABLE;
@@ -1286,10 +1286,7 @@ impl Holder {
 /// Whether `key` is a built-in default: the document ingest's, or a system
 /// agent's from before it had one of its own.
 fn is_builtin_key(key: &[u8]) -> bool {
-    derived_key_evidence(key, Some(LEGACY_DEFAULT_SIGNER_NAME), None).0
-        || SystemAgentRole::REGISTRABLE
-            .iter()
-            .any(|role| role.legacy_public_key().as_slice() == key)
+    derived_key_evidence(key, Some(LEGACY_DEFAULT_SIGNER_NAME), None).0 || is_legacy_system_key(key)
 }
 
 /// Whether `key` is a small-order point: one signature under it can be valid for
