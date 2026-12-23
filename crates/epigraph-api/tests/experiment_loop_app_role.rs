@@ -1118,3 +1118,184 @@ async fn a_failed_capability_link_leaves_no_method_behind(pool: PgPool) {
     .expect("count capability links");
     assert_eq!(links, 0, "no capability link committed");
 }
+
+/// A public claim `group` owns, so its members write it.
+async fn public_claim_of(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let mut conn = pool.acquire().await.expect("acquire");
+    epigraph_db::ClaimRepository::create_with_id_if_absent_conn(
+        &mut conn,
+        id,
+        content,
+        &epigraph_crypto::ContentHasher::hash(content.as_bytes()),
+        agent,
+        epigraph_core::TruthValue::uncertain(),
+        &[],
+        epigraph_core::TenancyDecl::public(group),
+    )
+    .await
+    .expect("seed a public claim of the group");
+    id
+}
+
+/// Give `claim` grounded evidence: a paper that asserts it, with the edge
+/// taking the claim's tenancy.
+async fn ground(pool: &PgPool, claim: Uuid) {
+    sqlx::query(
+        "WITH p AS (INSERT INTO papers (id, doi, title) \
+                    VALUES (gen_random_uuid(), '10.src/' || gen_random_uuid()::text, 'src') \
+                    RETURNING id) \
+         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         SELECT p.id, 'paper', $1, 'claim', 'asserts' FROM p",
+    )
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("ground the source");
+}
+
+/// File one result on `hypothesis` whose measurement names `source`, analyze
+/// it over HTTP as `agent`, and return the answer with how many analyses the
+/// result has.
+async fn analyze_from_source(
+    pool: &PgPool,
+    addr: SocketAddr,
+    agent: Uuid,
+    hypothesis: Uuid,
+    source: Uuid,
+) -> (u16, Value, i64) {
+    let (status, body) = post(
+        addr,
+        agent,
+        "/api/v1/experiments/new",
+        json!({ "hypothesis_id": hypothesis }),
+    )
+    .await;
+    assert_eq!(status, 200, "create: {body}");
+    let experiment = uuid_at(&body, "experiment_id");
+    let (status, body) = post(
+        addr,
+        agent,
+        &format!("/api/v1/experiments/{experiment}/results"),
+        json!({
+            "data_source": "instrument",
+            "measurements": [{"value": 1.2, "random_error": 0.05, "systematic_error": 0.02,
+                              "source": source}],
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "results: {body}");
+    let result = uuid_at(&body, "result_id");
+    let (status, body) = post(
+        addr,
+        agent,
+        &format!("/api/v1/experiments/{experiment}/results/{result}/analyze"),
+        json!({ "direction": "supports", "scope_limitations": [], "expected_value": 0.0 }),
+    )
+    .await;
+    let analyses: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE target_id = $1 AND relationship = 'analyzes'",
+    )
+    .bind(result)
+    .fetch_one(pool)
+    .await
+    .expect("count analyses");
+    (status, body, analyses)
+}
+
+/// A measurement's `source` that names a claim must name one with grounded
+/// evidence that every reader of the hypothesis may read: the id is stored in
+/// the hypothesis's evidence. Every other claim is refused in one wording, a
+/// missing one's, and nothing is filed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_measurement_source_is_grounded_and_readable_by_the_hypothesis_readers(pool: PgPool) {
+    use viewer_fixture::{seed_agent_with_group, seed_group_claim, seed_public_claim};
+    ensure_frame(&pool, "hypothesis_assessment").await;
+    let (owner, group) = seed_agent_with_group(&pool, "2e64b8a2-source").await;
+    let (_, second) = seed_agent_with_group(&pool, "2e64b8a2-second").await;
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(second)
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .expect("join the second group");
+    let public_hypothesis = public_claim_of(&pool, owner, group, "a public hypothesis").await;
+    let group_hypothesis = seed_group_claim(&pool, owner, group, "a group hypothesis").await;
+    let public = seed_public_claim(&pool, owner, "a public source").await;
+    let private = seed_group_claim(&pool, owner, group, "a source of the group").await;
+    let elsewhere = seed_group_claim(&pool, owner, second, "a source of the second group").await;
+    for claim in [public, private, elsewhere] {
+        ground(&pool, claim).await;
+    }
+    let ungrounded = seed_public_claim(&pool, owner, "a source without evidence").await;
+    let missing = Uuid::new_v4();
+    let (addr, _shutdown) = spawn_app_role(&pool).await;
+
+    for (hypothesis, source, what) in [
+        (public_hypothesis, public, "public on public"),
+        (group_hypothesis, public, "public on group"),
+        (group_hypothesis, private, "the group's own on group"),
+    ] {
+        let (status, body, analyses) =
+            analyze_from_source(&pool, addr, owner, hypothesis, source).await;
+        assert_eq!((status, analyses), (200, 1), "{what}: {body}");
+    }
+
+    let (status, body, analyses) =
+        analyze_from_source(&pool, addr, owner, public_hypothesis, missing).await;
+    assert_eq!((status, analyses), (400, 0), "a missing claim: {body}");
+    let refusal = body.to_string().replace(&missing.to_string(), "<source>");
+    assert!(
+        refusal.contains("lack grounded evidence"),
+        "the refusal names the reason: {refusal}"
+    );
+    for (hypothesis, source, what) in [
+        (public_hypothesis, ungrounded, "ungrounded"),
+        (public_hypothesis, private, "a group's on public"),
+        (group_hypothesis, elsewhere, "another group's on group"),
+    ] {
+        let (status, body, analyses) =
+            analyze_from_source(&pool, addr, owner, hypothesis, source).await;
+        assert_eq!((status, analyses), (400, 0), "{what}: {body}");
+        assert_eq!(
+            body.to_string().replace(&source.to_string(), "<source>"),
+            refusal,
+            "{what}: the wording of a missing claim"
+        );
+        let stored: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM evidence WHERE claim_id = $1 \
+                             AND raw_content LIKE '%' || $2 || '%')",
+        )
+        .bind(hypothesis)
+        .bind(source.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("read the evidence");
+        assert!(!stored, "{what}: no evidence row names the source");
+    }
+}
+
+/// A hypothesis is no source of its own evidence, also once it has grounded
+/// evidence and would pass as a source of another one's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_hypothesis_is_not_its_own_measurement_source(pool: PgPool) {
+    ensure_frame(&pool, "hypothesis_assessment").await;
+    let (owner, group) = viewer_fixture::seed_agent_with_group(&pool, "2e64b8a2-circular").await;
+    let hypothesis = public_claim_of(&pool, owner, group, "a circular one").await;
+    let other = public_claim_of(&pool, owner, group, "another one").await;
+    ground(&pool, hypothesis).await;
+    let (addr, _shutdown) = spawn_app_role(&pool).await;
+
+    let (status, body, _) = analyze_from_source(&pool, addr, owner, other, hypothesis).await;
+    assert_eq!(status, 200, "CALIBRATION: it grounds another one: {body}");
+    let (status, body, analyses) =
+        analyze_from_source(&pool, addr, owner, hypothesis, hypothesis).await;
+    assert_eq!((status, analyses), (400, 0), "{body}");
+    assert!(
+        body.to_string().contains("Circularity rejected"),
+        "refused as circular, not as ungrounded: {body}"
+    );
+}

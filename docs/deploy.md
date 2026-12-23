@@ -1585,6 +1585,11 @@ receives nothing.
   number for the same statement. The `hypothesis create` command follows the
   same rule: `--public` counts public neighbours, `--group <uuid>` also counts
   that group's. Scores cached before this rule are not recomputed.
+- **A measurement's `source` is a claim the hypothesis's readers may read.**
+  `POST /api/v1/experiments/:eid/results/:rid/analyze` stores the measurements
+  in evidence on the hypothesis. A `source` that is a claim id must therefore
+  name a claim with grounded evidence that every reader of the hypothesis may
+  read; any other id is the `400` of a missing one.
 
 ### MCP `get_recall_events` is self-scoped
 

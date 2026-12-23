@@ -632,8 +632,9 @@ pub struct AnalysisRequest<'a> {
 ///
 /// # Errors
 /// [`LoopError::CircularSource`] and [`LoopError::UngroundedSources`] when a
-/// measurement's `source` names the hypothesis, or a claim with no grounded
-/// evidence; [`LoopError::MassFunction`]; [`LoopError::NotFound`];
+/// measurement's `source` names the hypothesis, or a claim that has no grounded
+/// evidence or that not every reader of the hypothesis may read;
+/// [`LoopError::MassFunction`]; [`LoopError::NotFound`];
 /// [`LoopError::FrameMissing`]; [`LoopError::Db`].
 pub async fn analyze(
     conn: &mut PgConnection,
@@ -809,13 +810,19 @@ pub async fn analyze(
 
 /// The circularity guard: a measurement whose `source` is a claim id must not
 /// name the hypothesis, and must name a claim with grounded evidence (as
-/// `viewer` reads it). A `source` that is not a UUID names no claim.
+/// `viewer` reads it) that every reader of the hypothesis may read. A `source`
+/// that is not a UUID names no claim.
+///
+/// The readers count because [`file_result_evidence`] stores the measurements
+/// on the hypothesis, where all of them read the id. A claim outside their
+/// scope is refused in the words a missing one is.
 async fn refuse_ungrounded_sources(
     conn: &mut PgConnection,
     viewer: &Viewer,
     hypothesis_id: Uuid,
     measurements: &[serde_json::Value],
 ) -> Result<(), LoopError> {
+    const SOURCE: &str = "Failed to read a measurement's source";
     let mut ungrounded = Vec::new();
     for source in measurements
         .iter()
@@ -827,12 +834,14 @@ async fn refuse_ungrounded_sources(
         if claim == hypothesis_id {
             return Err(LoopError::CircularSource);
         }
-        // A failed read counts as ungrounded, which ends in the refusal below
-        // before anything is written on the transaction it aborted.
-        if !ClaimRepository::has_grounded_evidence(&mut *conn, viewer, claim)
-            .await
-            .unwrap_or(false)
-        {
+        let usable =
+            ClaimRepository::readable_by_readers_of(&mut *conn, viewer, claim, hypothesis_id)
+                .await
+                .map_err(reading(SOURCE))?
+                && ClaimRepository::has_grounded_evidence(&mut *conn, viewer, claim)
+                    .await
+                    .map_err(reading(SOURCE))?;
+        if !usable {
             ungrounded.push(source.to_string());
         }
     }

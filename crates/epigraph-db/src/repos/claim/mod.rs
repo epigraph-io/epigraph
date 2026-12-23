@@ -7742,6 +7742,42 @@ impl ClaimRepository {
 
         Ok(row.0)
     }
+
+    /// Whether everyone who may read claim `of` may also read `claim_id`, and
+    /// `viewer` reads both: `claim_id` is public, or `of` is private to the
+    /// group that owns `claim_id`. `false` for a missing claim.
+    ///
+    /// For naming one claim in a row stored on another, which every reader of
+    /// the second reads (the audience rule of [`Self::grounded_neighborhood`]).
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    pub async fn readable_by_readers_of<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+        of: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM claims c, claims h
+                WHERE c.id = $1
+                  AND h.id = $2
+                  AND (c.visibility = 'public'
+                       OR (h.visibility = 'group' AND c.owner_group_id = h.owner_group_id))
+                  /* {VISIBILITY:c} */
+                  /* {VISIBILITY:h} */
+            )
+            "#,
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(claim_id).bind(of);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
 }
 
 impl ClaimRepository {
