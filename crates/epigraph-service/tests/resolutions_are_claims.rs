@@ -2314,6 +2314,69 @@ async fn below_461_the_new_code_writes_nothing_and_the_undo_is_clean(pool: PgPoo
 
 // ---- a claim the session cannot read --------------------------------------
 
+/// The refusal code and detail of a direct call to `epigraph_resolution_begin`
+/// on a challenge, or the `(kind, other side)` it answers.
+async fn begins(
+    w: &World,
+    by: Uuid,
+    challenge: Uuid,
+) -> Result<(String, Option<Uuid>), (String, String)> {
+    let v = w.viewer(by).await;
+    let mut tx = w.app.begin_as(&v).await.expect("begin");
+    sqlx::query_as(
+        "SELECT o_kind, o_hi \
+           FROM public.epigraph_resolution_begin($1, NULL, NULL, NULL, 'accepted')",
+    )
+    .bind(challenge)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        let e = e.as_database_error().expect("a refusal by the database");
+        let detail = e
+            .downcast_ref::<sqlx::postgres::PgDatabaseError>()
+            .detail()
+            .unwrap_or_default();
+        (e.code().unwrap_or_default().to_string(), detail.to_string())
+    })
+}
+
+/// `begin` itself refuses a reader who does not write the claim's group, before
+/// any claim is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn begin_refuses_a_reader_who_does_not_write_the_group(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let (code, detail) = begins(&w, w.stranger, ch).await.expect_err("a reader only");
+    assert_eq!(code, "42501");
+    assert!(detail.contains("CR03"), "{detail}");
+    begins(&w, w.bob, ch).await.expect("CONTROL: a writer");
+}
+
+/// `begin` tells a session nothing of the other claim of a conflict when it
+/// cannot read that claim: the challenge is then a subject of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn begin_names_no_claim_the_session_cannot_read(pool: PgPool) {
+    let w = world(pool).await;
+    let (carol, other) = w.second_team().await;
+    let ours = w.private(w.team, "ours").await;
+    let theirs = w.private(other, "theirs").await;
+    let r = w
+        .act(w.alice, conflict(ours, theirs, ours), "accepted", "x")
+        .await
+        .expect("alice reads both");
+    let ch = r.decided_challenge_id;
+    assert_eq!(
+        begins(&w, carol, ch).await.expect("her own claim"),
+        ("challenge".to_string(), None)
+    );
+    assert_eq!(
+        begins(&w, w.alice, ch).await.expect("CONTROL").0,
+        "conflict",
+        "a reader of both settles the conflict"
+    );
+}
+
 /// `begin` holds the claims it returns an answer about, also one that moved
 /// while it waited: the place it names is still right when the resolution is
 /// written.
@@ -2360,6 +2423,26 @@ async fn begin_holds_a_claim_that_moved_while_it_waited(pool: PgPool) {
         assert_eq!(code.as_deref(), Some("55P03"), "round {round}: {e}");
         tx.rollback().await.expect("release");
     }
+}
+
+/// The row of an accepted challenge on a resolution may go (a seal deletes
+/// some); what was decided on it stays decided.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deleted_challenge_row_does_not_bring_a_resolution_back(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let first = w.settle(w.alice, ch, "accepted").await.resolution_claim_id;
+    let on_it = w.challenge(w.stranger, first).await;
+    w.settle(w.bob, on_it, "accepted").await;
+    assert!(!w.standing(w.alice, first).await.0, "CALIBRATION");
+    let gone = sqlx::query("DELETE FROM challenges WHERE id = $1")
+        .bind(on_it)
+        .execute(&w.pool)
+        .await
+        .expect("delete");
+    assert_eq!(gone.rows_affected(), 1);
+    assert!(!w.standing(w.alice, first).await.0, "still displaced");
 }
 
 /// Settling what one can read does not wait for a claim one cannot: not for
