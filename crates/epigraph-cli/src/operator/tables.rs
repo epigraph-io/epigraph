@@ -948,6 +948,10 @@ pub struct RunsFollow {
     /// The payload rows of `provenance_before` that already stood apart from
     /// their record before the batch's first write (migration 457).
     provenance_apart: BTreeSet<Uuid>,
+    /// Payload rows that a closed step moved to a pair that is not their
+    /// record's: a follow either brings such a row to its record or leaves it
+    /// where it stood, so these are never read as left behind.
+    provenance_misplaced: BTreeSet<Uuid>,
     /// Experiment id -> `(owner_group_id, visibility)` before the batch's
     /// first write; empty before migration 426.
     experiments_before: BTreeMap<Uuid, (Uuid, String)>,
@@ -1189,6 +1193,7 @@ impl RunsFollow {
                 .map(|(id, g, v, co)| (id, (g, v, co)))
                 .collect(),
             provenance_apart,
+            provenance_misplaced: BTreeSet::new(),
             experiments_before: experiments
                 .into_iter()
                 .map(|(id, g, v)| (id, (g, v)))
@@ -1250,6 +1255,15 @@ impl RunsFollow {
                 &f.evidence_embeddings_before,
                 &now.evidence_embeddings_before,
             ),
+        );
+        // Before the maps are overwritten: afterwards nothing says the row moved
+        // inside this batch. `provenance_apart` itself is not refreshed, which
+        // would excuse a row that missed its follow.
+        f.provenance_misplaced.extend(
+            now.provenance_apart
+                .iter()
+                .copied()
+                .filter(|id| f.provenance_before.get(id) != now.provenance_before.get(id)),
         );
         f.before = now.before;
         f.reports_before = now.reports_before;
@@ -1346,6 +1360,7 @@ impl RunsFollow {
                 let record = (rg, rv, rco);
                 let kept = payload
                     && !moved
+                    && !self.provenance_misplaced.contains(&id)
                     && stayed_behind(
                         &now,
                         &record,

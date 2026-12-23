@@ -2664,6 +2664,72 @@ async fn a_reversal_that_strands_a_returning_patch_is_refused(pool: PgPool) {
     );
 }
 
+/// A follow that MOVES a patch row to a group that is neither its record's nor
+/// the one it stood in is refused, although the write that moved it is one of
+/// several in the batch: the row is not "left behind", it was misplaced.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_that_sends_a_patch_to_another_group_is_refused(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let create = provenance_row(&pool, "claim", fx.a).await;
+    let patch = patch_row(&pool, create, "claim", fx.a).await;
+    let restricted = row(&pool, "claims", fx.a).await;
+    assert_eq!(row(&pool, "provenance_log", patch).await, grp(fx.target));
+
+    // The live follow body, with its last RETURN preceded by an UPDATE that
+    // sends the claim's patch rows to an unrelated group.
+    let def: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('public.epigraph_provenance_log_follow()'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the follow function");
+    let at = def.rfind("RETURN").expect("a RETURN in the body");
+    let broken = format!(
+        "{}UPDATE public.provenance_log p \
+              SET owner_group_id = '{}', visibility = 'group', co_owner_group_id = NULL \
+            WHERE TG_ARGV[0] = 'claim' AND p.record_type = 'claim' AND p.record_id = NEW.id \
+              AND p.tenancy_basis = 'record' AND p.patch_payload IS NOT NULL;\n    {}",
+        &def[..at],
+        fx.other_group,
+        &def[at..]
+    );
+    sqlx::raw_sql(&broken)
+        .execute(&pool)
+        .await
+        .expect("a follow that misplaces the patch rows");
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_ne!(rv.code, 0, "{}", rv.show());
+    let said = format!("{}{}", rv.stdout, rv.stderr);
+    assert!(
+        said.contains(&format!("provenance_log {patch}: the row carries")),
+        "{}",
+        rv.show()
+    );
+    assert_eq!(
+        row(&pool, "provenance_log", patch).await,
+        grp(fx.target),
+        "the refused batch is rolled back"
+    );
+    assert_eq!(row(&pool, "claims", fx.a).await, restricted);
+}
+
 /// Migration 457, a later move: a claim and its edge restricted into one group,
 /// published by the reversal and restricted into ANOTHER group. The patch rows
 /// already stand apart from their records; the follow check must accept them

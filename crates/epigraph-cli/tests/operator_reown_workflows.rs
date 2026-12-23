@@ -5371,3 +5371,51 @@ async fn a_workflow_reown_and_its_reversal_account_for_every_evidence_vector(poo
 async fn a_workflow_reown_and_its_reversal_account_for_every_provenance_row(pool: PgPool) {
     followers_survive_a_workflow_reown_and_reverse(pool, Follower::Provenance).await;
 }
+
+/// A stranger's public, writer-owned evidence on a moved step claim is carried
+/// along by the claims UPDATE and put back by the reversal's own write, so each
+/// follower of that row moves twice in one batch. Both runs must account for it.
+async fn followers_of_a_strangers_evidence_survive_a_workflow_reown_and_reverse(
+    pool: PgPool,
+    kind: Follower,
+) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    sqlx::query(
+        "UPDATE evidence \
+            SET owner_group_id = $2, visibility = 'public', writer_owned = true \
+          WHERE id = $1",
+    )
+    .bind(fx.ev_s1)
+    .bind(fx.stranger_group)
+    .execute(&pool)
+    .await
+    .expect("the stranger's writer-owned evidence");
+    attach_to_every_parent(&pool, kind).await;
+    let dir = scratch_dir();
+    let manifest = dir.join("m.jsonl");
+    let before = snapshot_sans_epoch(&pool).await;
+    let r = apply_to(&pool, &fx, &dir, &manifest, fx.target, Some("group")).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_every_follower_carries_its_parent(&pool, "after the re-own").await;
+
+    let rev = reverse(&pool, &manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(snapshot_sans_epoch(&pool).await, before, "{}", rev.show());
+    assert_every_follower_carries_its_parent(&pool, "after the reversal").await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_reown_accounts_for_the_vectors_of_a_strangers_evidence(pool: PgPool) {
+    followers_of_a_strangers_evidence_survive_a_workflow_reown_and_reverse(pool, Follower::Vector)
+        .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_reown_accounts_for_the_provenance_of_a_strangers_evidence(pool: PgPool) {
+    followers_of_a_strangers_evidence_survive_a_workflow_reown_and_reverse(
+        pool,
+        Follower::Provenance,
+    )
+    .await;
+}
