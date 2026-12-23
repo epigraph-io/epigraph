@@ -1269,17 +1269,22 @@ enum Command {
     },
     /// Classify the belief-propagation factors that do not match the edge
     /// they name (A null source edge, A2 unparseable, B dangling, C1 pair, C2
-    /// type, C3 potential mismatch, D retracted edge, E a missing or retired
-    /// claim; the decomposition rows are never touched), and, with `--apply`,
-    /// delete the selected classes (C1-C3: delete, then mint the edge's factor
-    /// afresh with the edge trigger's mapping). A dry run writes the review
+    /// type, C3 potential mismatch, D retracted edge, D2 retracted edge whose
+    /// pair has an in-force edge of the same factor type, E a missing or
+    /// retired claim; the decomposition rows are never touched), and, with
+    /// `--apply`, delete the selected classes (C1-C3: delete, then mint the
+    /// edge's factor afresh with the edge trigger's mapping; D2: keep, re-keyed
+    /// to the in-force edge). A dry run writes the review
     /// manifest; an apply deletes exactly what that reviewed dry run listed,
     /// or nothing. Reversed exactly by `factor-audit-reverse`.
     FactorAudit {
         /// The classes to select (repeatable, or comma-separated): A, A2, B,
-        /// C1, C2, C3, D, E, or their full names.
+        /// C1, C2, C3, D, D2, E, or their full names.
         #[arg(long = "class", required = true)]
         classes: Vec<String>,
+        /// With `--class A` alone: select only the rows with no frame.
+        #[arg(long)]
+        unframed_only: bool,
         /// The person's agent id the act is attributed to (the audit row).
         #[arg(long)]
         operator: Uuid,
@@ -1303,6 +1308,12 @@ enum Command {
         /// How many ids per class the run prints.
         #[arg(long, default_value_t = 3)]
         sample: usize,
+        /// `lock_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
     },
     /// Reverse one applied `factor-audit` manifest exactly (remove the
     /// factors it minted, put back every factor it deleted, whole), or refuse
@@ -1319,6 +1330,12 @@ enum Command {
         /// Perform the reversal (otherwise it runs and rolls back).
         #[arg(long)]
         apply: bool,
+        /// `lock_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
     },
     /// Move listed workflow LINEAGES (every generation, the plan claims they
     /// execute, the rows those carry, and their plan edges) out of the source
@@ -3064,6 +3081,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     // factor-audit's options, refused before any connection.
     if let Command::FactorAudit {
         classes,
+        unframed_only,
         operator: op,
         manifest_out,
         apply,
@@ -3071,10 +3089,13 @@ async fn main_inner() -> anyhow::Result<i32> {
         ruling,
         reason,
         sample,
+        lock_timeout,
+        statement_timeout,
     } = &cli.command
     {
         factor_audit::validate(&factor_audit::Options {
             classes: factor_audit::parse_classes(classes)?,
+            unframed_only: *unframed_only,
             manifest_out: manifest_out.clone(),
             apply: *apply,
             reviewed: reviewed.clone(),
@@ -3082,6 +3103,8 @@ async fn main_inner() -> anyhow::Result<i32> {
             ruling: ruling.clone(),
             reason: reason.clone(),
             sample: *sample,
+            lock_timeout: lock_timeout.clone(),
+            statement_timeout: statement_timeout.clone(),
         })?;
     }
     // A grant names its window explicitly; refused before any connection.
@@ -4876,6 +4899,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         },
         Command::FactorAudit {
             classes,
+            unframed_only,
             operator: op,
             manifest_out,
             apply,
@@ -4883,9 +4907,12 @@ async fn main_inner() -> anyhow::Result<i32> {
             ruling,
             reason,
             sample,
+            lock_timeout,
+            statement_timeout,
         } => {
             let opts = factor_audit::Options {
                 classes: factor_audit::parse_classes(&classes)?,
+                unframed_only,
                 manifest_out,
                 apply,
                 reviewed,
@@ -4893,6 +4920,8 @@ async fn main_inner() -> anyhow::Result<i32> {
                 ruling,
                 reason,
                 sample,
+                lock_timeout,
+                statement_timeout,
             };
             factor_audit::validate(&opts)?;
             factor_audit::run(&mut conn, &opts, &mut stdout).await?;
@@ -4903,12 +4932,16 @@ async fn main_inner() -> anyhow::Result<i32> {
             operator: op,
             reason,
             apply,
+            lock_timeout,
+            statement_timeout,
         } => {
             let opts = factor_audit::ReverseOptions {
                 manifest,
                 apply,
                 operator: op,
                 reason,
+                lock_timeout,
+                statement_timeout,
             };
             factor_audit::reverse(&mut conn, &opts, &mut stdout).await?;
             Ok(0)

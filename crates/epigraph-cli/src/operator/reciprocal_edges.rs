@@ -46,10 +46,13 @@
 //! * an edge it would retract carries a SCHEDULED `valid_to` (in force now,
 //!   closing later): [`EdgeRepository::retract_by_id`] closes only open-ended
 //!   rows, and the reversal could not put the scheduled value back;
-//! * no kept edge is open-ended: once the kept edge's scheduled `valid_to`
-//!   passes, the pair would hold no corroboration at all;
-//! * an edge it would retract has no open-ended kept edge with the SAME
-//!   readers ([`EdgeTenancy::readers`]: both `public`, or both `group` with
+//! * no kept edge is committed (`candidate_state`): a candidate may still be
+//!   rejected, and until it is committed it couples nothing, so the pair would
+//!   lose its only standing corroboration;
+//! * no committed kept edge is open-ended: once the kept edge's scheduled
+//!   `valid_to` passes, the pair would hold no corroboration at all;
+//! * an edge it would retract has no committed, open-ended kept edge with the
+//!   SAME readers ([`EdgeTenancy::readers`]: both `public`, or both `group` with
 //!   the same owner and co-owner groups): a reader who can see the retracted
 //!   edge but not the kept one would go from one visible corroboration to
 //!   none, not from two to one;
@@ -65,8 +68,16 @@
 //! (`idx_factors_type_vars_frame`, `ON CONFLICT DO NOTHING`), and
 //! `corroborates` maps to the symmetric `evidential_support`, so a reciprocal
 //! pair already holds ONE factor, keyed (`properties.source_edge_id`) on the
-//! edge inserted first. This verb leaves factors alone: the factor stays the
-//! pair's one coupling even when its keying edge is the one retracted. The
+//! edge inserted first. When that edge is the one retracted, the factor is
+//! re-keyed, in the batch that retracts it, to an in-force edge of the pair
+//! with the retracted edge's readers, a kept edge (backlog fc6578c3;
+//! [`super::factor_rekey`]): it stays the pair's one coupling, and
+//! `factor-audit` does not see a factor on a retracted edge. Its whole row
+//! before and after is in the retracted edge's manifest line
+//! (`rekeyed_factors`), and the reversal puts the old row back with the edge.
+//! A factor with no edge to go to (an endpoint claim is not committed or not
+//! current, so no edge of the pair couples) is left and counted. Factors keyed on such an edge but on another pair or type
+//! are `factor-audit`'s, not this verb's. The
 //! census prints, read-only, how many factors are keyed on an edge to retract
 //! and how many pairs hold more than one `evidential_support` factor (a pair
 //! that would still count twice in belief propagation).
@@ -108,8 +119,15 @@
 //! restored since is left alone and counted. An edge whose return would
 //! collide with a unique index (another in-force row of the same matcher
 //! pair written since) is held and counted, under a savepoint. A dry run
-//! rolls each batch back. A second reversal restores nothing.
+//! rolls each batch back. A second reversal restores nothing. A factor the run
+//! re-keyed goes back only with its edge, and only while its row is exactly
+//! the one the run left; a factor changed since stays where it is and is
+//! counted. A factor DELETED since (retiring a match deletes the factors keyed
+//! on its edges, and this one was moved to the kept edge) is inserted again as
+//! it was before the run, unless another factor holds its slot or an endpoint
+//! was retired; each case has its own count.
 
+use super::factor_rekey;
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use epigraph_db::EdgeRepository;
@@ -399,16 +417,24 @@ pub struct PairEdge {
     /// `None` open-ended; `Some` a scheduled close (still in force now).
     pub valid_to: Option<DateTime<Utc>>,
     pub tenancy: EdgeTenancy,
+    /// `candidate_state = 'committed'`: a candidate or rejected edge couples
+    /// nothing and most readers do not serve it.
+    pub committed: bool,
 }
 
 /// Held: an edge to retract carries a scheduled `valid_to`.
 pub const HOLD_SCHEDULED_RETRACT: &str = "an edge to retract has a scheduled valid_to";
-/// Held: every kept edge carries a scheduled `valid_to`.
-pub const HOLD_KEPT_NOT_OPEN: &str = "no kept edge is open-ended (each has a scheduled valid_to)";
-/// Held: an edge to retract has no open-ended kept edge its readers read.
+/// Held: no kept edge is committed.
+pub const HOLD_KEPT_NOT_COMMITTED: &str =
+    "no kept edge is committed (each is a candidate or rejected)";
+/// Held: every committed kept edge carries a scheduled `valid_to`.
+pub const HOLD_KEPT_NOT_OPEN: &str =
+    "no committed kept edge is open-ended (each has a scheduled valid_to)";
+/// Held: an edge to retract has no committed, open-ended kept edge its
+/// readers read.
 pub const HOLD_TENANCY: &str =
-    "an edge to retract has no open-ended kept edge with the same readers (public, or the same \
-     owner and co-owner groups)";
+    "an edge to retract has no committed, open-ended kept edge with the same readers (public, or \
+     the same owner and co-owner groups)";
 /// Held: an edge to retract keys a live BBA.
 pub const HOLD_BBA: &str = "an edge to retract keys a live BBA";
 /// Held: an endpoint has no claims row.
@@ -423,13 +449,16 @@ pub fn hold_reason(keep: &[PairEdge], retract: &[PairEdge]) -> Option<&'static s
     if retract.iter().any(|e| e.valid_to.is_some()) {
         return Some(HOLD_SCHEDULED_RETRACT);
     }
-    if !keep.iter().any(|k| k.valid_to.is_none()) {
+    if !keep.iter().any(|k| k.committed) {
+        return Some(HOLD_KEPT_NOT_COMMITTED);
+    }
+    if !keep.iter().any(|k| k.committed && k.valid_to.is_none()) {
         return Some(HOLD_KEPT_NOT_OPEN);
     }
     if retract.iter().any(|r| {
-        !keep
-            .iter()
-            .any(|k| k.valid_to.is_none() && k.tenancy.readers() == r.tenancy.readers())
+        !keep.iter().any(|k| {
+            k.committed && k.valid_to.is_none() && k.tenancy.readers() == r.tenancy.readers()
+        })
     }) {
         return Some(HOLD_TENANCY);
     }
@@ -461,7 +490,7 @@ pub struct Census {
     /// Held pairs, by reason.
     pub held_by_reason: BTreeMap<&'static str, u64>,
     /// Factors keyed (`properties.source_edge_id`) on an edge `--apply`
-    /// retracts: they stay, the pair's one coupling (module doc).
+    /// retracts: `--apply` re-keys them to a kept edge (module doc).
     pub factors_keyed_to_retract: u64,
     /// Pairs holding more than one `evidential_support` factor (any frame).
     pub pairs_with_several_factors: u64,
@@ -481,12 +510,14 @@ fn pair_edge(r: &sqlx::postgres::PgRow) -> PairEdge {
             owner_group_id: r.get(6),
             co_owner_group_id: r.get(7),
         },
+        committed: r.get(8),
     }
 }
 
 /// The columns [`pair_edge`] reads, in its order.
 const PAIR_EDGE_COLUMNS: &str = "e.id, e.source_id, e.target_id, e.relationship::text, \
-     e.valid_to, e.visibility::text, e.owner_group_id, e.co_owner_group_id";
+     e.valid_to, e.visibility::text, e.owner_group_id, e.co_owner_group_id, \
+     e.candidate_state = 'committed'";
 
 /// Every in-force claim-to-claim edge of `rel` whose reverse is in force too.
 async fn reciprocal_edges(conn: &mut PgConnection, rel: &str) -> anyhow::Result<Vec<PairEdge>> {
@@ -745,7 +776,7 @@ pub fn describe(c: &Census, rel: &str) -> Vec<String> {
         out.push(format!("  held: {n}: {why}"));
     }
     out.push(format!(
-        "factors keyed on an edge to retract: {} (left in place: one factor per pair, the \
+        "factors keyed on an edge to retract: {} (--apply re-keys each to a kept edge: the \
          pair's one coupling)",
         c.factors_keyed_to_retract
     ));
@@ -771,6 +802,10 @@ pub struct Report {
     pub census: Census,
     pub batches_committed: usize,
     pub retracted: u64,
+    /// Factors re-keyed from a retracted edge to a kept one.
+    pub factors_rekeyed: u64,
+    /// Factors on a retracted edge with no edge to re-key them to: left.
+    pub factors_left: u64,
     /// Pairs skipped in their batch: an edge out of force or keying a BBA
     /// since the census, or the kept direction no longer in force.
     pub changed_since_census: u64,
@@ -949,6 +984,8 @@ async fn apply_census_locked(
             lines,
             skipped,
             touched,
+            factors_rekeyed,
+            factors_left,
         } = match apply_batch(conn, o, batch, chunk, !audited, session_user).await {
             Ok(b) => b,
             Err(e) => {
@@ -980,6 +1017,8 @@ async fn apply_census_locked(
         report.batches_committed += 1;
         report.retracted += lines.len() as u64;
         report.changed_since_census += skipped;
+        report.factors_rekeyed += factors_rekeyed;
+        report.factors_left += factors_left;
         if let Err(e) = manifest.append(&[json!({ "committed_batch": batch })]) {
             report.batch_failure = Some(format!(
                 "after batch {batch} committed: writing its committed_batch line: {e:#}"
@@ -997,6 +1036,12 @@ async fn apply_census_locked(
         report.batches_committed,
         report.changed_since_census,
         path.display()
+    )?;
+    writeln!(
+        out,
+        "factors re-keyed to a kept edge: {}; left on a retracted edge (no edge of the pair \
+         couples): {}",
+        report.factors_rekeyed, report.factors_left
     )?;
     writeln!(
         out,
@@ -1032,6 +1077,8 @@ struct PendingBatch<'c> {
     lines: Vec<Value>,
     skipped: u64,
     touched: Vec<Uuid>,
+    factors_rekeyed: u64,
+    factors_left: u64,
 }
 
 async fn apply_batch<'c>(
@@ -1066,6 +1113,7 @@ async fn apply_batch<'c>(
     let mut lines = Vec::new();
     let mut skipped = 0u64;
     let mut touched = Vec::new();
+    let (mut factors_rekeyed, mut factors_left) = (0u64, 0u64);
     for d in pairs {
         // Checked again inside the batch, on the rows locked: the census
         // snapshot is older than this transaction. An edge counts only while
@@ -1103,6 +1151,7 @@ async fn apply_batch<'c>(
             skipped += 1;
             continue;
         }
+        let first_line = lines.len();
         for e in &d.retract {
             if !EdgeRepository::retract_by_id(&mut tx, e.id)
                 .await
@@ -1126,6 +1175,29 @@ async fn apply_batch<'c>(
                 "step": d.step.label(),
             }));
         }
+        // Every edge of the pair to retract is out of force now, so a factor
+        // keyed on one can only go to an edge that stays.
+        let (rekeys, left) = rekey_factors(&mut tx, &retract_ids).await?;
+        factors_left += left;
+        for (from_edge, k) in rekeys {
+            let line = lines[first_line..]
+                .iter_mut()
+                .find(|l| l["edge_id"] == json!(from_edge))
+                .ok_or_else(|| anyhow!("no manifest line for edge {from_edge}"))?;
+            if line.get("rekeyed_factors").is_none() {
+                line["rekeyed_factors"] = json!([]);
+            }
+            if let Some(a) = line["rekeyed_factors"].as_array_mut() {
+                a.push(json!({
+                    "factor_id": k.factor,
+                    "to_edge_id": k.to_edge,
+                    "row": k.before,
+                    "rekeyed_row": k.after,
+                    "readers": k.readers_json(),
+                }));
+            }
+            factors_rekeyed += 1;
+        }
         touched.push(d.later);
         touched.push(d.earlier);
     }
@@ -1134,7 +1206,42 @@ async fn apply_batch<'c>(
         lines,
         skipped,
         touched,
+        factors_rekeyed,
+        factors_left,
     })
+}
+
+/// Re-key the factors keyed on the edges `retracted` (out of force already)
+/// to an in-force edge of their slot: `(old edge, re-key)` each, and how many
+/// had none to go to.
+async fn rekey_factors(
+    conn: &mut PgConnection,
+    retracted: &[Uuid],
+) -> anyhow::Result<(Vec<(Uuid, factor_rekey::Rekey)>, u64)> {
+    let stranded = factor_rekey::stranded_by(&mut *conn, retracted).await?;
+    let targets: Vec<(Uuid, Uuid)> = stranded
+        .iter()
+        .filter_map(|(f, _, to)| to.map(|to| (*f, to)))
+        .collect();
+    let mut plan = factor_rekey::plan(&mut *conn, &targets).await?;
+    let (from, to): (Vec<String>, Vec<String>) = plan
+        .values()
+        .map(|k| (k.before.clone(), k.after.clone()))
+        .unzip();
+    let done = factor_rekey::swap(&mut *conn, &from, &to).await?;
+    if done.len() != plan.len() {
+        bail!(
+            "{} of {} locked factor(s) did not re-key",
+            plan.len() - done.len(),
+            plan.len()
+        );
+    }
+    let left = (stranded.len() - done.len()) as u64;
+    let rekeys = stranded
+        .into_iter()
+        .filter_map(|(f, from_edge, _)| plan.remove(&f).map(|k| (from_edge, k)))
+        .collect();
+    Ok((rekeys, left))
 }
 
 /// One manifest edge line.
@@ -1145,6 +1252,9 @@ struct EdgeLine {
     target: Uuid,
     relationship: String,
     retracted_at: DateTime<Utc>,
+    /// `(row before, row after)` of each factor re-keyed off this edge; empty
+    /// in a manifest written before the re-key.
+    rekeyed: Vec<(String, String)>,
 }
 
 fn read_manifest(path: &Path) -> anyhow::Result<Vec<EdgeLine>> {
@@ -1193,6 +1303,21 @@ fn read_manifest(path: &Path) -> anyhow::Result<Vec<EdgeLine>> {
             retracted_at: DateTime::parse_from_rfc3339(s("retracted_at")?)
                 .with_context(|| format!("retracted_at in {line}"))?
                 .with_timezone(&Utc),
+            rekeyed: v
+                .get("rekeyed_factors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|f| {
+                    let row = |k: &str| {
+                        f.get(k)
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .ok_or_else(|| anyhow!("a rekeyed factor without {k}: {line}"))
+                    };
+                    Ok((row("row")?, row("rekeyed_row")?))
+                })
+                .collect::<anyhow::Result<_>>()?,
         });
     }
     Ok(out)
@@ -1212,6 +1337,16 @@ pub struct ReverseReport {
     /// Recorded edges whose return would duplicate an in-force row under a
     /// unique index: left retracted.
     pub held_duplicate: u64,
+    /// Factors put back on the restored edge they were keyed on.
+    pub factors_restored: u64,
+    /// Factors of a restored edge deleted since the run: inserted again.
+    pub factors_reinserted: u64,
+    /// Factors of a restored edge deleted since the run and not inserted
+    /// again: their slot is held, their frame is deleted, or the edge couples
+    /// nothing now.
+    pub factors_gone: u64,
+    /// Factors of a restored edge whose row changed since the run: left.
+    pub factors_changed: u64,
     pub touched_claims: BTreeSet<Uuid>,
 }
 
@@ -1281,7 +1416,12 @@ async fn reverse_locked(
             let mut sp = tx.begin().await?;
             match EdgeRepository::unretract_at_stamp_conn(&mut sp, l.edge, l.retracted_at).await {
                 Ok(true) => {
+                    let back = factor_rekey::put_back(&mut sp, l.edge, &l.rekeyed).await?;
                     sp.commit().await?;
+                    r.factors_restored += back.restored;
+                    r.factors_reinserted += back.reinserted;
+                    r.factors_gone += back.gone;
+                    r.factors_changed += back.changed;
                     restored_here += 1;
                     r.touched_claims.insert(l.source);
                     r.touched_claims.insert(l.target);
@@ -1334,6 +1474,14 @@ async fn reverse_locked(
         r.changed_since,
         r.held_duplicate,
         r.touched_claims.len()
+    )?;
+    writeln!(
+        out,
+        "factors put back on their restored edge: {}; deleted since the run and inserted again: \
+         {}; deleted since the run, not inserted (slot held, frame deleted, or an endpoint no longer \
+         couples): \
+         {}; changed since the run (left alone): {}",
+        r.factors_restored, r.factors_reinserted, r.factors_gone, r.factors_changed
     )?;
     Ok(r)
 }
@@ -1437,6 +1585,7 @@ mod tests {
                 owner_group_id: Uuid::from_u128(group),
                 co_owner_group_id: None,
             },
+            committed: true,
         }
     }
 
@@ -1484,6 +1633,31 @@ mod tests {
         let mut co_kept = edge(1, None, "group", 9);
         co_kept.tenancy.co_owner_group_id = Some(Uuid::from_u128(7));
         assert_eq!(hold_reason(&[co_kept], &[co]), None, "the same two groups");
+        // Nor does a kept edge that is not committed, alone or beside a
+        // committed one with other readers.
+        let mut candidate = open_pub.clone();
+        candidate.committed = false;
+        assert_eq!(
+            hold_reason(
+                std::slice::from_ref(&candidate),
+                &[edge(2, None, "public", 0)]
+            ),
+            Some(HOLD_KEPT_NOT_COMMITTED)
+        );
+        assert_eq!(
+            hold_reason(
+                &[candidate.clone(), edge(3, None, "group", 7)],
+                &[edge(2, None, "public", 0)]
+            ),
+            Some(HOLD_TENANCY)
+        );
+        assert_eq!(
+            hold_reason(
+                &[candidate, edge(3, Some(4_000_000_000), "public", 0)],
+                &[edge(2, None, "public", 0)]
+            ),
+            Some(HOLD_KEPT_NOT_OPEN)
+        );
         // A matching kept edge that closes later does not count.
         assert_eq!(
             hold_reason(
