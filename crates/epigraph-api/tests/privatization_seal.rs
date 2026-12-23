@@ -161,7 +161,12 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
     let blanked = effects
         .blanks_resolutions
         .expect("the seal preview must say which resolutions lose their words");
-    for needle in ["whatever group", "decided against, not with the winner"] {
+    for needle in [
+        "whatever group",
+        "the losing claim when that challenge was accepted, the upheld one when it was rejected",
+        "goes with that claim only",
+        "stay in plaintext, readable to that side's readers",
+    ] {
         assert!(blanked.contains(needle), "{needle:?}: {blanked}");
     }
 

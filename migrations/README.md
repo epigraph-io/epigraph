@@ -7510,17 +7510,16 @@ the commit that closes it. No block is open.
   a resolution follows the claims it names when they narrow or change owner, is refused a wider
   place (`RSV06`), and is not superseded, retracted or merged (`RSV08`); on `challenges`, a
   withdrawal keeps the two in step; on `claim_encryption`, a sealed claim's resolutions lose their
-  words and vectors, but not one kept to the losing side when the winner is sealed. Refusals
-  `RSV01`-`RSV09`; the authority refusals keep `CR01`-`CR06`. 168's `epigraph_resolve_challenge` is
-  replaced, on the path `pg_catalog, pg_temp`: it also refuses (`RSV04`) a challenge that a
-  resolution claim answers. No belief input is written for a settled claim, and **no backfill**: a
-  challenge settled before has no resolution claim until it is resolved again, and that row keeps
-  the old answer in `prior_decision`. Pinned by `epigraph-service/tests/resolutions_are_claims.rs`
-  on the application role, `epigraph-cli/tests/operator_resolutions.rs` (operator moves and
-  reversals) and `epigraph-api/tests/privatization_seal.rs` (sealing). Undo:
-  `docs/runbooks/461-undo.sql`, binary first. **Deploy order: BEFORE the binary**, which calls the
-  new definers and answers 42883 without them; an older binary keeps working on it. **Validated on a
-  throwaway database when written.**
+  words and vectors, but not one kept to the other side of a conflict. Refusals `RSV01`-`RSV09`; the
+  authority refusals keep `CR01`-`CR06`. 168's `epigraph_resolve_challenge` is replaced, on the path
+  `pg_catalog, pg_temp`: it also refuses (`RSV04`) a challenge that a resolution claim answers. No
+  belief input is written for a settled claim, and **no backfill**: a challenge settled before has
+  no resolution claim until it is resolved again, and that row keeps the old answer in
+  `prior_decision`. Pinned by `epigraph-service/tests/resolutions_are_claims.rs` on the application
+  role, `epigraph-cli/tests/operator_resolutions.rs` (operator moves and reversals) and
+  `epigraph-api/tests/privatization_seal.rs` (sealing). Undo: `docs/runbooks/461-undo.sql`, binary
+  first. **Deploy order: BEFORE the binary**, which calls the new definers and answers 42883 without
+  them; an older binary keeps working on it. **Validated on a throwaway database when written.**
 
 ## `-- no-transaction` migrations
 

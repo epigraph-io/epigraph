@@ -388,9 +388,12 @@ pub const SEAL_KEPT_ROWS: &str = "an OUTSIDER's challenge (challenges.writer_own
 /// which may belong to another group (`epigraph_resolution_scrub`).
 pub const SEAL_BLANKS_RESOLUTIONS: &str = "every resolution claim about a sealed claim, or about \
      such a resolution, loses its text, evidence, reasons and details, in whatever group it \
-     lives, unless this plan seals it too; one kept to the losing side of a conflict goes with \
-     the claim it was decided against, not with the winner; its author, date and what it decided \
-     stay, and an unseal does not bring the words back";
+     lives, unless this plan seals it too; a resolution of a conflict between groups is \
+     kept to one side, that of the claim whose challenge it settled (the losing claim when that \
+     challenge was accepted, the upheld one when it was rejected), and goes with that claim \
+     only: when the other claim is sealed its words stay in plaintext, readable to that side's \
+     readers; its author, date and what it decided stay, and an unseal does not bring the words \
+     back";
 
 /// What a seal costs that a restrict does not.
 const SEAL_NOT_SERVER_REVERSIBLE: &str = "a seal is not server-reversible: the server holds no \

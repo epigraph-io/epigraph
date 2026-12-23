@@ -107,11 +107,12 @@ The *named claims* are the challenged claim, or both claims of a conflict.
   decided against. The writer is credited as author, not as owner.
 * Private in one group that the resolver can write: private to that group.
 * Otherwise (private in two groups, or a private winner in a group the resolver
-  only reads): **kept to one side**. The resolution is private to the losing
-  claim's group and says in every field that a conflict was decided against
-  this claim, without the other claim. A reason that gives the other claim's id
-  is refused (`RSV01`). The record, which has the link, is readable only to
-  someone who can read both claims.
+  only reads): **kept to one side**, that of the claim whose challenge it
+  settles: the losing claim when that challenge is accepted, the upheld one when
+  it is rejected. The resolution is private to that claim's group and says in
+  every field what was decided about this claim, without the other claim. A
+  reason that gives the other claim's id is refused (`RSV01`). The record, which
+  has the link, is readable only to someone who can read both claims.
 
 The rule keeps holding:
 
@@ -138,12 +139,12 @@ vectors, evidence, reasoning, details, the copied earlier answers and learning
 events. A resolution kept to one side goes with the claim it settles only:
 sealing the other claim, which that side may not be able to read, changes
 nothing that side can read. From the record, which only readers of both claims
-see, the copied earlier answers on the sealed claim go. A resolution being written about one of these while the seal runs is
-waited for, and its words go too. Who decided what, and which resolution stands,
-stay. The trigger is on
-the ciphertext row, so no sealing path can leave it out, an older binary's
-included. Unsealing does not bring the words back; the seal preview says so. An
-outsider's own challenge keeps its text, as on the claim itself.
+see, the copied earlier answers on the sealed claim go. A resolution being
+written about one of these while the seal runs is waited for, and its words go
+too. Who decided what, and which resolution stands, stay. The trigger is on the
+ciphertext row, so no sealing path can leave it out, an older binary's included.
+Unsealing does not bring the words back; the seal preview says so. An outsider's
+own challenge keeps its text, as on the claim itself.
 
 ## What a reader sees
 
@@ -183,8 +184,9 @@ act id, so two identical decisions are two claims.
   made in between.
 * Words written in a resolution after its claim was sealed are plaintext in the
   group that holds the claim.
-* The losing side's words about a conflict stay readable to that side after the
-  winner is sealed. `RSV01` keeps the winner's id out of them, not a description.
+* The words of a resolution kept to one side stay in plaintext, readable to that
+  side's readers, after the other claim is sealed. `RSV01` keeps the other
+  claim's id out of them, not a description. The seal preview says so.
 * Readers of opposite sides of one conflict still wait for each other on the
   challenge rows that show its answer. Should one of them commit while the other
   checks what its act would change, the other can be refused (`RSV02`) with
