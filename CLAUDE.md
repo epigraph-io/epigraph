@@ -625,7 +625,8 @@ SELECT COUNT(*) FILTER (WHERE is_current AND embedding IS NULL
          -- forever on exactly the instances that most need to see it. A
          -- non-zero count of jobs older than the bound now means "this
          -- instance's embedding provider is not the one that owns this
-         -- column, or its `drain_jobs` timer is not running", which is a
+         -- column, it has been unavailable that long (the jobs wait, exit 1),
+         -- or its `drain_jobs` timer is not running", which is a
          -- deployment signal rather than a missing-handler one; the warning
          -- in `drain_jobs`'s log (not the server's boot log) says which
          -- provider was selected.
