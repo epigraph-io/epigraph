@@ -266,6 +266,45 @@ impl EdgeRow {
     }
 }
 
+/// Which end of an edge a node sits on, for [`IncidentEdges`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeEnd {
+    /// The node is the edge's source: its outgoing edges.
+    Source,
+    /// The node is the edge's target: its incoming edges.
+    Target,
+}
+
+/// The edges on one end of one node, for the bounded reads
+/// [`EdgeRepository::incident_page`] and
+/// [`EdgeRepository::count_retired_incident`].
+#[derive(Debug, Clone, Copy)]
+pub struct IncidentEdges<'a> {
+    pub node_id: Uuid,
+    /// The node's entity type as the edge records it (`"claim"`, `"paper"`).
+    pub node_type: &'a str,
+    pub end: EdgeEnd,
+    /// Keep one relationship only, in every stored spelling of it
+    /// (`relationship_spellings`). `None` keeps all.
+    pub relationship: Option<&'a str>,
+}
+
+impl IncidentEdges<'_> {
+    /// The `WHERE` conjuncts over `$1..$3`, for `edges e`.
+    const fn filter_sql(&self) -> &'static str {
+        match self.end {
+            EdgeEnd::Source => {
+                "e.source_id = $1 AND e.source_type = $2 \
+                 AND ($3::text[] IS NULL OR e.relationship = ANY($3::text[]))"
+            }
+            EdgeEnd::Target => {
+                "e.target_id = $1 AND e.target_type = $2 \
+                 AND ($3::text[] IS NULL OR e.relationship = ANY($3::text[]))"
+            }
+        }
+    }
+}
+
 /// Why a session that can READ an edge was refused a patch, retract or delete
 /// of it (migrations 115/117/120: edge writes are owner / co-owner scoped).
 ///
@@ -2206,6 +2245,110 @@ impl EdgeRepository {
                 valid_to: row.valid_to,
             })
             .collect())
+    }
+
+    /// At most `limit` of the edges `of` names that this viewer can see, newest
+    /// first. The bounded form of [`Self::get_by_source`] /
+    /// [`Self::get_by_target`], for a read whose node may be a hub: the filters
+    /// and the cut run in SQL, so no more than `limit` rows leave the database
+    /// whatever the node's degree. Ask for one more than is served to learn
+    /// whether there were more.
+    ///
+    /// `in_force_at` leaves out edges retired at that instant
+    /// ([`EdgeRow::retired_at`], in SQL); pass [`Self::db_now`]. `None` returns
+    /// them too.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn incident_page<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        of: &IncidentEdges<'_>,
+        in_force_at: Option<chrono::DateTime<chrono::Utc>>,
+        limit: i64,
+    ) -> Result<Vec<EdgeRow>, DbError> {
+        type Row = (
+            Uuid,
+            Uuid,
+            String,
+            Uuid,
+            String,
+            String,
+            serde_json::Value,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        );
+        let sql = viewer.splice(
+            &format!(
+                "SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
+                        e.relationship, e.properties, e.valid_from, e.valid_to \
+                 FROM edges e \
+                 WHERE {} \
+                   AND ($4::timestamptz IS NULL OR e.valid_to IS NULL OR e.valid_to > $4) \
+                   /* {{EDGE_VISIBILITY:e}} */ \
+                 ORDER BY e.created_at DESC, e.id \
+                 LIMIT $5",
+                of.filter_sql()
+            ),
+            6,
+        );
+        let mut q = sqlx::query_as::<_, Row>(&sql)
+            .bind(of.node_id)
+            .bind(of.node_type)
+            .bind(of.relationship.map(relationship_spellings))
+            .bind(in_force_at)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor)
+            .await?
+            .into_iter()
+            .map(|row| EdgeRow {
+                id: row.0,
+                source_id: row.1,
+                source_type: row.2,
+                target_id: row.3,
+                target_type: row.4,
+                relationship: row.5,
+                properties: row.6,
+                valid_from: row.7,
+                valid_to: row.8,
+            })
+            .collect())
+    }
+
+    /// How many of the edges `of` names that this viewer can see are retired
+    /// at `now`: what [`Self::incident_page`] leaves out with
+    /// `in_force_at: Some(now)`.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn count_retired_incident<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        of: &IncidentEdges<'_>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<i64, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                "SELECT count(*) FROM edges e \
+                 WHERE {} AND e.valid_to <= $4 /* {{EDGE_VISIBILITY:e}} */",
+                of.filter_sql()
+            ),
+            5,
+        );
+        let mut q = sqlx::query_scalar::<_, i64>(&sql)
+            .bind(of.node_id)
+            .bind(of.node_type)
+            .bind(of.relationship.map(relationship_spellings))
+            .bind(now);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
     }
 
     /// The entity types node `node_id` carries as an edge endpoint, from the

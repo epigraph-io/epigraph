@@ -9,7 +9,7 @@ use crate::server::EpiGraphMcpFull;
 use crate::types::*;
 
 use epigraph_core::ClaimId;
-use epigraph_db::{ClaimRepository, EdgeRepository};
+use epigraph_db::{ClaimRepository, EdgeEnd, EdgeRepository, EdgeRow, IncidentEdges};
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -36,87 +36,76 @@ pub async fn get_neighborhood(
         .map_err(internal_error)?;
 
     // Retirement is judged on the database clock, the one `valid_to` is
-    // compared against by every in-force read (`EDGE_IN_FORCE`). The repo
-    // reads return every edge regardless of `valid_to`; this tool returned
-    // them all as if live, with nothing marking the retired ones (backlog
-    // c7b9d39f). They are now left out unless `include_retired` is set, and
-    // filtered BEFORE the cut to `limit`, so retired edges cannot crowd live
-    // ones off the page.
+    // compared against by every in-force read (`EDGE_IN_FORCE`). Retired edges
+    // are left out unless `include_retired` is set, BEFORE the cut to `limit`,
+    // so they cannot crowd live ones off the page (backlog c7b9d39f).
     let now = EdgeRepository::db_now(&mut *read)
         .await
         .map_err(internal_error)?;
-    let include_retired = params.include_retired.unwrap_or(false);
-    let mut retired_omitted = 0usize;
+    let in_force_at = (!params.include_retired.unwrap_or(false)).then_some(now);
 
-    let mut edges = Vec::new();
-    // A filter on a case-folded relationship (`supports`, `contradicts`,
-    // `corroborates`, `refutes`) matches every stored spelling of it: legacy
-    // upper-case rows and canonical lower-case ones (backlog 3ce5e00c). Any
-    // other relationship is still matched exactly (`REFINES` != `refines`).
-    let mut keep = |e: &epigraph_db::EdgeRow| {
-        let matches = match params.relationship.as_deref() {
-            Some(filter) => same_relationship(filter, &e.relationship),
-            None => true,
-        };
-        if matches && !include_retired && e.retired_at(now) {
-            retired_omitted += 1;
-            return false;
-        }
-        matches
-    };
-
+    // Every filter and the cut run in SQL (backlog 8ec97b71): a hub's edges
+    // are never all loaded to serve `limit` of them. One more than `limit` is
+    // asked for, so a cut page says so. A filter on a case-folded relationship
+    // (`supports`, `contradicts`, `corroborates`, `refutes`) matches every
+    // stored spelling of it (backlog 3ce5e00c); any other relationship is
+    // matched exactly (`REFINES` != `refines`).
+    let mut ends = Vec::new();
     if direction == "outgoing" || direction == "both" {
-        for node_type in &node_types {
-            let outgoing = EdgeRepository::get_by_source(&mut *read, viewer, node_id, node_type)
-                .await
-                .map_err(internal_error)?;
-            edges.extend(
-                outgoing
-                    .into_iter()
-                    .filter(|e| keep(e))
-                    .map(|e| neighborhood_edge(e, now)),
-            );
-        }
+        ends.push(EdgeEnd::Source);
     }
-
     if direction == "incoming" || direction == "both" {
+        ends.push(EdgeEnd::Target);
+    }
+    let mut rows: Vec<EdgeRow> = Vec::new();
+    let mut retired_omitted = 0i64;
+    for end in ends {
         for node_type in &node_types {
-            let incoming = EdgeRepository::get_by_target(&mut *read, viewer, node_id, node_type)
-                .await
-                .map_err(internal_error)?;
-            edges.extend(
-                incoming
-                    .into_iter()
-                    .filter(|e| keep(e))
-                    .map(|e| neighborhood_edge(e, now)),
-            );
+            let of = IncidentEdges {
+                node_id,
+                node_type,
+                end,
+                relationship: params.relationship.as_deref(),
+            };
+            let wanted = limit + 1 - rows.len() as i64;
+            if wanted > 0 {
+                rows.extend(
+                    EdgeRepository::incident_page(&mut *read, viewer, &of, in_force_at, wanted)
+                        .await
+                        .map_err(internal_error)?,
+                );
+            }
+            if in_force_at.is_some() {
+                retired_omitted +=
+                    EdgeRepository::count_retired_incident(&mut *read, viewer, &of, now)
+                        .await
+                        .map_err(internal_error)?;
+            }
         }
     }
-
-    edges.truncate(limit as usize);
+    let truncated = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let edges: Vec<NeighborhoodEdge> = rows
+        .into_iter()
+        .map(|e| neighborhood_edge(e, now))
+        .collect();
 
     success_json(&NeighborhoodResponse {
         node_id: node_id.to_string(),
         node_types,
         edge_count: edges.len(),
         edges,
+        truncated,
         retired_omitted,
     })
 }
 
-/// Whether a stored `relationship` answers a caller's relationship `filter`:
-/// equal once both are in their canonical spelling, so every spelling of a
-/// case-folded relationship matches and every other relationship must match
-/// byte for byte (`epigraph_core::edge::relationships::canonical_relationship`).
-fn same_relationship(filter: &str, relationship: &str) -> bool {
-    use epigraph_core::edge::relationships::canonical_relationship;
-    canonical_relationship(filter) == canonical_relationship(relationship)
-}
+/// The most outgoing edges [`traverse`] follows from one node, per endpoint
+/// type. Above the node limit's own maximum (100), so a node's cut fan-out can
+/// still fill a page; a cut sets `truncated`.
+pub const TRAVERSE_MAX_EDGES_PER_NODE: i64 = 200;
 
-fn neighborhood_edge(
-    e: epigraph_db::EdgeRow,
-    now: chrono::DateTime<chrono::Utc>,
-) -> NeighborhoodEdge {
+fn neighborhood_edge(e: EdgeRow, now: chrono::DateTime<chrono::Utc>) -> NeighborhoodEdge {
     let retired = e.retired_at(now);
     NeighborhoodEdge {
         edge_id: e.id.to_string(),
@@ -148,9 +137,9 @@ pub async fn traverse(
     // Every edge followed during the walk, as raw (source, target, relationship).
     // Filtered to edges between ADMITTED nodes only after the walk (backlog
     // cdd8d097): the node cap and `min_truth` bound `nodes`, but each expanded
-    // node contributes ALL its outgoing edges here — 4,561 from one paper under
-    // `limit: 3` — and the BFS admits a target only after the edge to it was
-    // collected, so the filter cannot run at push time.
+    // node contributes up to `TRAVERSE_MAX_EDGES_PER_NODE` edges here, and the
+    // BFS admits a target only after the edge to it was collected, so the
+    // filter cannot run at push time.
     let mut collected: Vec<(uuid::Uuid, uuid::Uuid, String)> = Vec::new();
     // Each queued node carries the endpoint type(s) it is known by (backlog
     // aedde855). A node reached over an edge takes that edge's `target_type`;
@@ -159,6 +148,9 @@ pub async fn traverse(
     // leave a paper or workflow node nor type one as anything but 'unknown'.
     let mut queue: VecDeque<(uuid::Uuid, i32, Vec<String>)> = VecDeque::new();
     let mut depth_reached = 0;
+    // Whether a node's edges were cut at the cap, or a reached node was left
+    // unvisited at the node limit (backlog 8ec97b71).
+    let mut truncated = false;
 
     let mut read = server.read_as(viewer, "traverse").await?;
     let start_types = EdgeRepository::endpoint_types(&mut *read, viewer, start_id)
@@ -169,6 +161,7 @@ pub async fn traverse(
 
     while let Some((current_id, depth, node_types)) = queue.pop_front() {
         if nodes.len() >= node_limit {
+            truncated = true;
             break;
         }
         depth_reached = depth_reached.max(depth);
@@ -180,12 +173,13 @@ pub async fn traverse(
         let (label, truth) = if may_be_claim {
             match ClaimRepository::get_by_id(&mut *read, viewer, ClaimId::from_uuid(current_id))
                 .await
+                .unwrap_or_default()
             {
-                Ok(Some(claim)) => (
+                Some(claim) => (
                     Some(claim.content.chars().take(100).collect::<String>()),
                     Some(claim.truth_value.value()),
                 ),
-                _ => (None, None),
+                None => (None, None),
             }
         } else {
             (None, None)
@@ -213,9 +207,8 @@ pub async fn traverse(
                 .unwrap_or_default()
                 .get(&current_id)
                 .copied()
-                // Absent key (or a failed lookup) == invisible / deleted
-                // mid-walk. Fall back to the truth_value already in hand,
-                // matching pre-fix behaviour.
+                // Absent key == invisible / deleted mid-walk. Fall back to the
+                // truth_value already in hand.
                 .unwrap_or(tv);
                 Some(resolved)
             }
@@ -260,18 +253,29 @@ pub async fn traverse(
                 node_types
             };
             for node_type in &expand_as {
-                let outgoing =
-                    EdgeRepository::get_by_source(&mut *read, viewer, current_id, node_type)
-                        .await
-                        .unwrap_or_default();
+                // The relationship filter runs in SQL, before the cap, so other
+                // edges cannot use the cap up.
+                let of = IncidentEdges {
+                    node_id: current_id,
+                    node_type,
+                    end: EdgeEnd::Source,
+                    relationship: params.relationship.as_deref(),
+                };
+                let mut outgoing = EdgeRepository::incident_page(
+                    &mut *read,
+                    viewer,
+                    &of,
+                    None,
+                    TRAVERSE_MAX_EDGES_PER_NODE + 1,
+                )
+                .await
+                .unwrap_or_default();
+                if outgoing.len() as i64 > TRAVERSE_MAX_EDGES_PER_NODE {
+                    truncated = true;
+                    outgoing.truncate(TRAVERSE_MAX_EDGES_PER_NODE as usize);
+                }
 
                 for e in outgoing {
-                    if let Some(ref rel_filter) = params.relationship {
-                        if !same_relationship(rel_filter, &e.relationship) {
-                            continue;
-                        }
-                    }
-
                     collected.push((e.source_id, e.target_id, e.relationship));
 
                     if visited.insert(e.target_id) {
@@ -289,36 +293,32 @@ pub async fn traverse(
     // batched read after the walk fills in the score `recall` reports: the DS
     // pignistic probability when the claim has DS state, else `truth_value`.
     // A claim absent from the map keeps the `truth_value` already in hand
-    // (`effective_belief_batch`'s fall-back contract), as does every node if
-    // the read fails: the walk itself has succeeded.
+    // (`effective_belief_batch`'s fall-back contract), as does every node if the
+    // read fails.
     if min_truth <= 0.0 {
         let claim_ids: Vec<uuid::Uuid> = nodes
             .iter()
             .filter(|n| n.truth_value.is_some())
             .filter_map(|n| n.id.parse().ok())
             .collect();
-        match ClaimRepository::effective_belief_batch(&mut *read, viewer, &claim_ids).await {
-            Ok(beliefs) => {
-                for node in &mut nodes {
-                    let resolved = node
-                        .id
-                        .parse::<uuid::Uuid>()
-                        .ok()
-                        .and_then(|id| beliefs.get(&id));
-                    if let (Some(_), Some(score)) = (node.truth_value, resolved) {
-                        node.belief_score = Some(*score);
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "traverse: belief lookup failed; belief_score falls back to truth_value");
+        let beliefs = ClaimRepository::effective_belief_batch(&mut *read, viewer, &claim_ids)
+            .await
+            .unwrap_or_default();
+        for node in &mut nodes {
+            let resolved = node
+                .id
+                .parse::<uuid::Uuid>()
+                .ok()
+                .and_then(|id| beliefs.get(&id));
+            if let (Some(_), Some(score)) = (node.truth_value, resolved) {
+                node.belief_score = Some(*score);
             }
         }
     }
 
     // Keep only edges whose endpoints were both admitted. An edge to a node
     // beyond the node cap, or to one `min_truth` dropped, would otherwise
-    // dangle; `edges_omitted` tells the caller the walk was truncated.
+    // dangle; `edges_omitted` counts them.
     let collected_count = collected.len();
     let edges: Vec<TraverseEdge> = collected
         .into_iter()
@@ -336,6 +336,7 @@ pub async fn traverse(
         nodes,
         edges,
         edges_omitted,
+        truncated,
         depth_reached,
     })
 }
