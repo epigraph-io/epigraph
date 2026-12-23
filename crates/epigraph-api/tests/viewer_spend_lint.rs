@@ -144,13 +144,18 @@ use std::path::Path;
 /// Do not add an entry to make the build pass. Read the call; if it reads
 /// something the caller may not read, give it the viewer.
 const REVIEWED: &[(&str, &str, &[&str])] = &[
-    // untenanted: `activities`, each on the caller's stamped connection (backlog
-    // 30c84267).
+    // gated (the activity's agent is one the caller speaks for) then write, on
+    // the caller's stamped transaction; `activities` is untenanted.
     (
         "activities.rs",
         "complete_activity",
-        &["ActivityRepository::complete"],
+        &[
+            "ActivityRepository::complete",
+            "ActivityRepository::get_by_id",
+        ],
     ),
+    // gated (`speaks_for`) then write, on the caller's stamped transaction;
+    // `activities` is untenanted.
     (
         "activities.rs",
         "create_activity",
@@ -160,6 +165,13 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "activities.rs",
         "get_activity",
         &["ActivityRepository::get_by_id"],
+    ),
+    // authority: whether the viewer's principal is, or operates, one agent;
+    // an allow or refuse over untenanted `agents` and operator links.
+    (
+        "activities.rs",
+        "speaks_for",
+        &["AgentRepository::speaks_for"],
     ),
     // stamped: the caller's own pending acts.
     (
@@ -301,8 +313,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // 310): `set_profile_visibility_conn` runs on `AppState::write_as(viewer)`,
     // a transaction STAMPED from it, and writes the stamped principal's own
     // row, so the viewer is spent on the stamp. untenanted: the agent row
-    // (`get_by_id`) and the pre-existing profile-column write (`update`, on the
-    // pool, self or `claims:admin` as before; spec section 15.R8). Its
+    // (`get_by_id`) and the profile-column write (`update`), on one transaction
+    // stamped from the viewer. Its
     // `record_provenance` audit row spends the viewer on its own stamped
     // transaction (backlog 95c3f4fc). After review
     // (correctness#7) the response is redacted by the stamped disclosure on
@@ -548,8 +560,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ClusterRunRepository::insert_bridge_run",
         ],
     ),
-    // write: the caller's principal is the community's creator (one `groups`
-    // insert, no read), and its `community.formed` event (one `events` insert,
+    // write, on a transaction stamped from the viewer: the caller's principal is
+    // the community's creator (one `groups` insert, no read), and its `community.formed` event (one `events` insert,
     // backlog 8fcc36a0; `events` has no row security, readers are filtered by
     // `EventRepository::list`).
     (
@@ -557,7 +569,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "create_community",
         &[
             "CommunityRepository::create",
-            "EventRepository::publish_or_log",
+            "EventRepository::publish_or_log_conn",
         ],
     ),
     // gated (community and perspective) then write. The membership write is a
@@ -697,8 +709,10 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "countersign_authorship",
         &["CountersignRepository::countersign_conn"],
     ),
-    // untenanted: match_candidates rows; both claims are checked through the
-    // viewer (`are_all_current`) before a promotion writes.
+    // untenanted: match_candidates rows. A promote or reject first reads the
+    // candidate through the viewer (`get_readable_conn`: both claims readable);
+    // the unviewed reads are `retire`'s (`claims:admin`) and the read-back of a
+    // row just decided.
     (
         "cross_source.rs",
         "decide_candidate",
@@ -1127,6 +1141,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::default_decl_for_author_pool",
             "PaperRepository::get_or_create",
             "PaperRepository::registered_row",
+        ],
+    ),
+    // write, on a transaction stamped with the caller's viewer, who owns the
+    // perspective.
+    (
+        "perspective.rs",
+        "create_perspective",
+        &[
+            "PerspectiveRepository::create",
+            "belief::create_edge_under_savepoint",
         ],
     ),
     // gated (`PerspectiveRepository::get_by_id`) then write, on a transaction

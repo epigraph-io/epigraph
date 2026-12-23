@@ -597,8 +597,11 @@ decision or conversion before the operator drops `claims_privacy`,
    - Refused on both configs: `POST /claims/:id/challenge` (own and foreign:
      challenge cannot serve its core use case on either config),
      `/reasoning-traces`, `PUT /perspectives/:id/source-reliability`,
-     `/communities`, `/entity-mentions/batch`, `/triples/batch`,
-     `/frames/:id/assign-claim`, `/conflicts/:a/:b/resolve` and `/groups`.
+     `/entity-mentions/batch`, `/triples/batch`,
+     `/conflicts/:a/:b/resolve` and `/groups`. (`/communities` and
+     `/frames/:id/assign-claim` left this list: each writes on the caller's
+     stamped transaction, pinned by
+     `crates/epigraph-api/tests/write_routes_app_role.rs`.)
    - `POST /submit/packet` with a real Ed25519 signature: A fails on `claims`, B
      on `reasoning_traces`. This is the host-telemetry path.
    - MCP `challenge_claim`, `update_with_evidence` and `submit_ds_evidence` on a

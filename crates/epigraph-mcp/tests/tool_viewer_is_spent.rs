@@ -1809,7 +1809,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "decide_match_candidate",
         &[
             "MatchCandidateRepo::get",
-            "MatchCandidateRepo::get",
             "MatchCandidateRepo::new",
             "MatchCandidateRepo::promote_if_pending_conn",
             "MatchCandidateRepo::reject_if_pending",

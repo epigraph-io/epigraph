@@ -6,7 +6,7 @@
 //! and that `get_claim` had before #327.
 //!
 //! * `paper_queries.rs::query_claims_by_evidence` and
-//!   `::query_claims_by_methodology` iterate `ClaimRepository::list`, which
+//!   `::query_claims_by_methodology` read through `ClaimRepository`, which
 //!   returns superseded rows AND projects their real `is_current` /
 //!   `supersedes` — the handlers threw both away.
 //! * `paper_queries.rs::query_paper` reads `PaperRepository::list_asserted_claims`,
@@ -47,9 +47,6 @@ async fn query_claims_by_evidence_returns_real_labels_and_retirement_state(pool:
 
     let superseded = seed_claim(&pool, agent, &["ev-archived"], 0.6, false, None).await;
     let current = seed_claim(&pool, agent, &["ev-current"], 0.7, true, Some(superseded)).await;
-    // `EvidenceRepository::get_by_claim` decodes the type from `properties`
-    // and falls back to `EvidenceType::Document` when that does not parse —
-    // which the column default does not — so both rows match "document".
     seed_evidence(&pool, current).await;
     seed_evidence(&pool, superseded).await;
 

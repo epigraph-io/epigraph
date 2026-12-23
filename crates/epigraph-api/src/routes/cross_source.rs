@@ -384,6 +384,13 @@ fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<
     }
 }
 
+/// Decide a match candidate: `promote`, `reject` or `retire`.
+///
+/// # Errors
+/// 403 without the verdict's scope; 404 for a candidate that does not exist,
+/// and, on `promote` and `reject`, for one naming a claim the caller cannot
+/// read (`retire` is an administrative act over every candidate); 409 for one
+/// already decided.
 #[cfg(feature = "db")]
 pub async fn decide_candidate(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -441,7 +448,20 @@ pub async fn decide_candidate(
     let decided_by = auth.agent_id.or(Some(auth.client_id));
 
     let repo = epigraph_db::MatchCandidateRepo::new(state.db_pool.clone());
-    let row = map_sqlx(repo.get(id).await)?;
+    let not_found = || ApiError::NotFound {
+        entity: "match_candidate".to_string(),
+        id: id.to_string(),
+    };
+    let row = if req.verdict.eq_ignore_ascii_case("retire") {
+        match repo.get(id).await {
+            Err(sqlx::Error::RowNotFound) => return Err(not_found()),
+            r => map_sqlx(r)?,
+        }
+    } else {
+        let mut read = state.read_as(&viewer).await?;
+        map_sqlx(epigraph_db::MatchCandidateRepo::get_readable_conn(&mut read, &viewer, id).await)?
+            .ok_or_else(not_found)?
+    };
 
     // Undecided-only guard. This lives *inside* the `promote` / `reject` arms
     // rather than above the match, because those two are the verdicts that

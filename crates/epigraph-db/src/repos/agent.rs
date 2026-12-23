@@ -1279,10 +1279,15 @@ impl AgentRepository {
     /// Update an agent's display name, labels, orcid, and ror_id
     ///
     /// # Errors
-    /// Returns `DbError::NotFound` if the agent doesn't exist.
+    /// Returns `DbError::NotFound` if the agent doesn't exist, or if row
+    /// security does not let this session update it (`agents_self_update`
+    /// admits an application session to its own principal's row only).
     /// Returns `DbError::QueryFailed` for other database errors.
-    #[instrument(skip(pool, agent))]
-    pub async fn update(pool: &PgPool, agent: &Agent) -> Result<Agent, DbError> {
+    #[instrument(skip(executor, agent))]
+    pub async fn update<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        agent: &Agent,
+    ) -> Result<Agent, DbError> {
         let id: Uuid = agent.id.into();
         let display_name = agent.display_name.as_deref();
 
@@ -1299,7 +1304,7 @@ impl AgentRepository {
             agent.orcid.as_deref(),
             agent.ror_id.as_deref(),
         )
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?;
 
         match row {

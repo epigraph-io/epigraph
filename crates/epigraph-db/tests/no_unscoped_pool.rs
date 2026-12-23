@@ -1001,7 +1001,12 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// `AppState::read_as` (`routes/timeline.rs` 2 -> 0, its key deleted).
 /// 50 -> 48 (backlog ea506ff9): the theme centroid recompute left the server
 /// for a CLI (`routes/crud.rs` 10 -> 8). A removal, not a conversion.
-const HIGH_WATER: usize = 48;
+/// 48 -> 38: `update_agent` (`routes/agents.rs` 4 -> 2), `create_community`
+/// (`routes/community.rs` 2 -> 1), `update_evidence`, `upsert_cluster`,
+/// `assign_claim_to_frame` (`routes/crud.rs` 8 -> 2) and `create_perspective`
+/// (`routes/perspective.rs` 1 -> 0, key DELETED: `HIGH_WATER_FILES` falls by
+/// one with it) each write on one `AppState::write_as` transaction.
+const HIGH_WATER: usize = 38;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1089,7 +1094,8 @@ const HIGH_WATER: usize = 48;
 /// 21 -> 20 when `routes/graph.rs` reached zero (backlog 82d84fc9).
 /// 20 -> 19 when `routes/conventions.rs` reached zero (backlog d7368e01).
 /// 19 -> 18 when `routes/timeline.rs` reached zero (backlog 02b9337d).
-const HIGH_WATER_FILES: usize = 18;
+/// 18 -> 17 when `routes/perspective.rs` reached zero.
+const HIGH_WATER_FILES: usize = 17;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1102,7 +1108,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // unfiltered arms (rows and counts) read on the caller's stamped connection.
     // 5 -> 4 (backlog 95c3f4fc, migration 421): `update_agent`'s provenance
     // row is written on a transaction stamped from the caller's viewer.
-    ("routes/agents.rs", 4),
+    // 4 -> 2: `update_agent`'s read and write run on `AppState::write_as`.
+    ("routes/agents.rs", 2),
     // `routes/assess.rs` was 1 and is GONE (backlog 74feb76b): `assess_claim`
     // reads and writes on one `AppState::write_as` transaction.
     // `routes/audit.rs` was 1 and is GONE, not zeroed (backlog 8a168dd6):
@@ -1179,9 +1186,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 3 before batch F. `remove_member` no longer touches `state.db_pool` at
     // all: both membership writes run on a transaction stamped from the
     // caller's viewer (`routes/community.rs::membership_tx`), because migration
-    // 106's definer takes the actor from the stamped principal. The two that
-    // remain are `create_community` and `add_member`'s existence checks.
-    ("routes/community.rs", 2),
+    // 106's definer takes the actor from the stamped principal. The one that
+    // remains is `add_member`'s existence checks; `create_community` runs on
+    // `AppState::write_as`.
+    ("routes/community.rs", 1),
     // `routes/computation.rs` was 15 and is GONE, not zeroed. Shard 4
     // converted its four read-only handlers; `propagate_beliefs` followed
     // (backlog 073d24a3, finding F-SHARD4-A2). 3 -> 0, key DELETED (backlog
@@ -1270,7 +1278,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `assign_unthemed` (1) run on the caller's stamped connections.
     // 10 -> 8 (backlog ea506ff9): `recompute_centroids` reads nothing now; the
     // recompute is a CLI on the maintenance login.
-    ("routes/crud.rs", 8),
+    // 8 -> 2: `update_evidence` (1), `upsert_cluster` (3) and
+    // `assign_claim_to_frame` (2) each run on one `AppState::write_as`
+    // transaction.
+    ("routes/crud.rs", 2),
     // `routes/edges.rs` was 4 and is GONE (backlog 95c3f4fc, migration 421):
     // the provenance rows of `create_edge`, `delete_edge`, `patch_edge` and
     // `relate_claims`, the last post-commit side effects on the raw pool, are
@@ -1355,14 +1366,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // remains is its `default_decl_for_author_pool(&state.db_pool, ..)`, the
     // home-group resolution every claim-writing handler makes on the pool.
     ("routes/papers.rs", 1),
-    // 5 before conversion shard 5, which moved `list_perspectives`,
-    // `get_perspective` and `agent_perspectives` onto `AppState::read_as`, and
-    // 2 before `set_source_reliability` (an `UPDATE`) moved onto
-    // `AppState::write_as` (backlog 0f2f9ddb). The one that remains WRITES --
-    // `create_perspective` (which also creates a PERSPECTIVE_OF edge) -- and
-    // `PerspectiveRepository::create` takes no `Viewer`. Same owner as
-    // `context.rs`'s residue.
-    ("routes/perspective.rs", 1),
+    // `routes/perspective.rs` was 5 and is GONE: its reads run on
+    // `AppState::read_as` and its two writes on `AppState::write_as`.
     // 9 before the operator-binding delta review, which moved
     // `create_challenge`'s transaction onto `AppState::begin_claim_write`, and
     // 8 before backlog ec968070 deleted the admin `record_outcome` (1),

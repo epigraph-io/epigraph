@@ -4344,13 +4344,28 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          writes its evidence, edges and BBA (backlog 2e64b8a2). SCOPE: executor only; the SQL is \
          unchanged.",
     ),
+    (
+        "community.rs",
+        "create",
+        "INSERT of a `communities` registry row (declared instance-wide), its projected group, \
+         key epoch and admin membership: no row is read, so there is no predicate to splice. \
+         routes/community.rs runs it on the creator's stamped transaction, where row security \
+         admits the group rows to that creator only.",
+    ),
+    (
+        "perspective.rs",
+        "create",
+        "INSERT INTO `perspectives` (declared instance-wide, returning the row just written), so \
+         there is no predicate to splice. routes/perspective.rs runs it on the owner's stamped \
+         transaction.",
+    ),
     // Backlog 30c84267: the activity and conflict routes moved off the raw pool.
     (
         "activity.rs",
         "create",
         "INSERT INTO `activities` (no visibility or owner_group_id column, no row security), so \
-         there is no predicate to splice. Widened so routes/activities.rs runs it on the \
-         caller's stamped connection (backlog 30c84267).",
+         there is no predicate to splice. routes/activities.rs runs it on the caller's stamped \
+         connection, after checking that the caller speaks for the agent it names.",
     ),
     (
         "activity.rs",
@@ -4363,8 +4378,15 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "activity.rs",
         "complete",
         "UPDATE by id of `activities` (no visibility or owner_group_id column, no row \
-         security), so there is no predicate to splice. Widened so routes/activities.rs runs it \
-         on the caller's stamped connection (backlog 30c84267).",
+         security), so there is no predicate to splice. routes/activities.rs first checks that \
+         the caller speaks for the activity's agent, on the same stamped transaction.",
+    ),
+    (
+        "agent.rs",
+        "update",
+        "UPDATE by id of one `agents` row's profile columns (`agents` is not \
+         tenancy-partitioned). routes/agents.rs runs it on the caller's stamped transaction, \
+         where `agents_self_update` admits the caller's own row only.",
     ),
     (
         "counterfactual.rs",

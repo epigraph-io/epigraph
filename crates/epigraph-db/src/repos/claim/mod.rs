@@ -5713,6 +5713,132 @@ impl ClaimRepository {
         rows.into_iter().map(ClaimRow::into_claim).collect()
     }
 
+    /// The newest claims `viewer` can read that have at least one evidence row
+    /// of `evidence_type` it can also read, retired claims included.
+    ///
+    /// `evidence_type` is a stored `evidence.evidence_type`
+    /// (`epigraph_core::STORED_EVIDENCE_TYPES`). With `min_strength`, that
+    /// evidence row must also hold an edge onto the claim, readable to
+    /// `viewer`, whose numeric `properties.strength` is at least that value;
+    /// evidence with no recorded strength then does not match.
+    ///
+    /// The filter runs in the statement, over every readable claim: `limit`
+    /// caps the matches, never the claims examined.
+    ///
+    /// Under a gate (`min_truth > 0`) a compound (`claim_role::IS_COMPOUND_SQL`)
+    /// is excluded, as every truth-gated claim read excludes it: its own
+    /// `truth_value` is not its belief. At `min_truth <= 0` it is included.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn list_by_evidence_type<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        evidence_type: &str,
+        min_strength: Option<f64>,
+        min_truth: f64,
+        limit: i64,
+    ) -> Result<Vec<Claim>, DbError> {
+        // The strength is compared as numeric, and only when the stored JSON
+        // value is a number: a string, or a number beyond f64, cannot fail the
+        // whole read.
+        let compound = is_compound_sql("claims");
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            SELECT {columns}
+            FROM claims
+            WHERE ($2 <= 0 OR (claims.truth_value >= $2 AND NOT {compound}))
+              /* {{VISIBILITY:claims}} */
+              AND EXISTS (
+                SELECT 1 FROM evidence ev
+                WHERE ev.claim_id = claims.id
+                  AND ev.evidence_type = $1
+                  /* {{VISIBILITY:ev}} */
+                  AND ($3::float8 IS NULL OR EXISTS (
+                    SELECT 1 FROM edges ed
+                    WHERE ed.source_id = ev.id AND ed.source_type = 'evidence'
+                      AND ed.target_id = claims.id AND ed.target_type = 'claim'
+                      /* {{EDGE_VISIBILITY:ed}} */
+                      AND CASE WHEN jsonb_typeof(ed.properties->'strength') = 'number'
+                               THEN (ed.properties->>'strength')::numeric >= $3::float8::numeric
+                               ELSE false END
+                  ))
+              )
+            ORDER BY claims.created_at DESC, claims.id DESC
+            LIMIT $4
+            "#,
+                columns = claim_row_columns!("claims"),
+            ),
+            5,
+        );
+        let mut q = sqlx::query_as::<_, ClaimRow>(&sql)
+            .bind(evidence_type)
+            .bind(min_truth)
+            .bind(min_strength)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let rows = q.fetch_all(executor).await?;
+        rows.into_iter().map(ClaimRow::into_claim).collect()
+    }
+
+    /// The newest claims `viewer` can read whose reasoning trace
+    /// (`claims.trace_id`) it can also read and is stored under one of
+    /// `reasoning_types` (`ReasoningTraceRepository::REASONING_TYPES`),
+    /// retired claims included.
+    ///
+    /// The filter runs in the statement, over every readable claim: `limit`
+    /// caps the matches, never the claims examined.
+    ///
+    /// Under a gate (`min_truth > 0`) a compound (`claim_role::IS_COMPOUND_SQL`)
+    /// is excluded, as every truth-gated claim read excludes it: its own
+    /// `truth_value` is not its belief. At `min_truth <= 0` it is included.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn list_by_reasoning_type<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        reasoning_types: &[&str],
+        min_truth: f64,
+        limit: i64,
+    ) -> Result<Vec<Claim>, DbError> {
+        let compound = is_compound_sql("claims");
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            SELECT {columns}
+            FROM claims
+            WHERE ($2 <= 0 OR (claims.truth_value >= $2 AND NOT {compound}))
+              /* {{VISIBILITY:claims}} */
+              AND EXISTS (
+                SELECT 1 FROM reasoning_traces rt
+                WHERE rt.id = claims.trace_id
+                  AND rt.reasoning_type = ANY($1)
+                  /* {{VISIBILITY:rt}} */
+              )
+            ORDER BY claims.created_at DESC, claims.id DESC
+            LIMIT $3
+            "#,
+                columns = claim_row_columns!("claims"),
+            ),
+            4,
+        );
+        let mut q = sqlx::query_as::<_, ClaimRow>(&sql)
+            .bind(reasoning_types)
+            .bind(min_truth)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let rows = q.fetch_all(executor).await?;
+        rows.into_iter().map(ClaimRow::into_claim).collect()
+    }
+
     /// WHERE clause shared verbatim by [`Self::list_filtered`] and
     /// [`Self::count_filtered`].
     ///
