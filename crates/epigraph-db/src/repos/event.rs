@@ -106,6 +106,10 @@ pub struct EventQuery<'a> {
     pub actor_id: Option<Uuid>,
     pub group_id: Option<Uuid>,
     pub cursor: Option<EventCursor>,
+    /// Only events with `graph_version <=` this. Without a `cursor` the page
+    /// is then the highest versions at or below it, highest first, so a caller
+    /// reads further back by asking again below the last version it was served.
+    pub max_version: Option<i64>,
     pub limit: i64,
 }
 
@@ -385,10 +389,7 @@ impl EventRepository {
     /// SQL-function inlining, so the planner cannot see through either call and
     /// falls back to its default row estimate for both. That is a real hot-path
     /// change and is accepted as the price of the arms having different
-    /// authority; it is not made better here. Scan cost on this surface is
-    /// tracked separately as `F-graph-snapshot-scan-cost`, which owns
-    /// `graph_snapshot` passing `version + 1` as the limit and filtering
-    /// client-side. The overwhelming majority of rows still pass, so `LIMIT n`
+    /// authority; it is not made better here. The overwhelming majority of rows still pass, so `LIMIT n`
     /// stops after roughly `n` rows.
     ///
     /// # Cursor: which `limit` rows come back
@@ -428,6 +429,7 @@ impl EventRepository {
                 actor_id,
                 group_id: None,
                 cursor,
+                max_version: None,
                 limit,
             },
         )
@@ -480,6 +482,8 @@ impl EventRepository {
         }
         let order = if query.cursor.is_some() {
             "e.created_at ASC, e.id ASC"
+        } else if query.max_version.is_some() {
+            "e.graph_version DESC, e.id"
         } else {
             "e.created_at DESC"
         };
@@ -531,9 +535,10 @@ impl EventRepository {
                           public.epigraph_claim_tenancy_by_ids(ARRAY[mg[1]::uuid]) g \
                      WHERE g.owner_group_id = $9::uuid /* {VISIBILITY:g} */ \
                    )) \
+               AND e.graph_version <= COALESCE($10::bigint, 9223372036854775807) \
              ORDER BY __EVENT_ORDER__ LIMIT $3"
                 .replace("__EVENT_ORDER__", order),
-            10,
+            11,
         );
         let mut q = sqlx::query_as::<_, EventRow>(&sql)
             .bind(query.event_type)
@@ -546,7 +551,8 @@ impl EventRepository {
             // not "no principal": a NULL bind below must never mean "all".
             .bind(viewer.is_bypass())
             .bind(viewer.principal())
-            .bind(query.group_id);
+            .bind(query.group_id)
+            .bind(query.max_version);
         // Guarded, not `unwrap_or(&[])`: `render_predicate` emits nothing for a
         // `Bypass` viewer, so an unconditional bind would send one more
         // parameter than the rendered statement references.

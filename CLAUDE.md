@@ -506,8 +506,7 @@ What the trigger does not cover, so the path itself must:
 CLI claim writers go through `ClaimRepository`, never their own `INSERT INTO claims`. Exemption: maintenance-DSN operator bins classified `one-shot` or `admin` (the README's ceremony class) in `crates/epigraph-cli/README.md` may use reviewed SQL. `crates/epigraph-cli/tests/readme_bin_classification.rs` enforces the class half: it fails on a claim INSERT in the production code of `crates/epigraph-cli/src` (`tests/` and `#[cfg(test)]` module bodies are not scanned) unless the file is the root source of a `[[bin]]` classified `one-shot` or `admin`. That such a bin runs on the maintenance DSN is checked in review, not by the scan.
 The canonical CLI claim writer is `crates/epigraph-cli/src/bin/hypothesis.rs::create`,
 through `epigraph_engine::hypothesis_loop::create_hypothesis` (which
-`POST /api/v1/hypothesis` runs too), and `method_search.rs::insert_unless_hash_exists`:
-the claim is created through
+`POST /api/v1/hypothesis` runs too): the claim is created through
 `ClaimRepository` (`create_with_id_if_absent_conn` with a fresh id, then
 `set_properties_conn`), and its vector is stored by
 `ClaimRepository::store_embedding_if_unsealed` in the SAME transaction, so the
@@ -625,7 +624,8 @@ SELECT COUNT(*) FILTER (WHERE is_current AND embedding IS NULL
          -- forever on exactly the instances that most need to see it. A
          -- non-zero count of jobs older than the bound now means "this
          -- instance's embedding provider is not the one that owns this
-         -- column, or its `drain_jobs` timer is not running", which is a
+         -- column, it has been unavailable that long (the jobs wait, exit 1),
+         -- or its `drain_jobs` timer is not running", which is a
          -- deployment signal rather than a missing-handler one; the warning
          -- in `drain_jobs`'s log (not the server's boot log) says which
          -- provider was selected.

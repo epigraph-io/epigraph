@@ -74,6 +74,50 @@ impl OAuthClientRepository {
         legal_contact_email: Option<&str>,
         redirect_uris: Option<&[String]>,
     ) -> Result<Uuid, DbError> {
+        let mut conn = pool
+            .acquire()
+            .await
+            .map_err(|e| DbError::QueryFailed { source: e })?;
+        Self::create_conn(
+            &mut conn,
+            client_id,
+            client_secret_hash,
+            client_name,
+            client_type,
+            allowed_scopes,
+            granted_scopes,
+            status,
+            agent_id,
+            owner_id,
+            legal_entity_name,
+            legal_contact_email,
+            redirect_uris,
+        )
+        .await
+    }
+
+    /// [`Self::create`] on a connection the caller owns, so the row can be
+    /// written in the caller's transaction.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the insert fails.
+    #[instrument(skip(conn, client_secret_hash))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_conn(
+        conn: &mut sqlx::PgConnection,
+        client_id: &str,
+        client_secret_hash: Option<&[u8]>,
+        client_name: &str,
+        client_type: &str,
+        allowed_scopes: &[String],
+        granted_scopes: &[String],
+        status: &str,
+        agent_id: Option<Uuid>,
+        owner_id: Option<Uuid>,
+        legal_entity_name: Option<&str>,
+        legal_contact_email: Option<&str>,
+        redirect_uris: Option<&[String]>,
+    ) -> Result<Uuid, DbError> {
         let row: (Uuid,) = sqlx::query_as(
             r#"INSERT INTO oauth_clients
                 (client_id, client_secret_hash, client_name, client_type,
@@ -94,7 +138,7 @@ impl OAuthClientRepository {
         .bind(legal_entity_name)
         .bind(legal_contact_email)
         .bind(redirect_uris)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|e| DbError::QueryFailed { source: e })?;
         Ok(row.0)
@@ -157,27 +201,29 @@ impl OAuthClientRepository {
         .map_err(|e| DbError::QueryFailed { source: e })
     }
 
-    /// Look up a client by `client_name` (status-agnostic), oldest first.
+    /// Every client stored under exactly `client_name`, whatever its type or
+    /// status, oldest first, each row locked (`FOR UPDATE`) for the caller's
+    /// transaction.
     ///
-    /// `bootstrap_canonical_clients` identifies the three canonical service
-    /// clients by name, not by `client_id`, because their ids are generated
-    /// randomly at first bootstrap.
+    /// `client_name` is not unique, so the caller gets all of them and decides:
+    /// `bootstrap_canonical_clients` knows its three service clients by name
+    /// (their `client_id`s are generated at first bootstrap) and refuses a name
+    /// that does not lead to exactly one.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the query fails.
-    #[instrument(skip(pool))]
-    pub async fn get_by_client_name(
-        pool: &PgPool,
+    #[instrument(skip(conn))]
+    pub async fn lock_by_client_name_conn(
+        conn: &mut sqlx::PgConnection,
         client_name: &str,
-    ) -> Result<Option<OAuthClientRow>, DbError> {
-        let row = sqlx::query_as::<_, OAuthClientRow>(
-            "SELECT * FROM oauth_clients WHERE client_name = $1 ORDER BY created_at LIMIT 1",
+    ) -> Result<Vec<OAuthClientRow>, DbError> {
+        sqlx::query_as::<_, OAuthClientRow>(
+            "SELECT * FROM oauth_clients WHERE client_name = $1 ORDER BY created_at, id FOR UPDATE",
         )
         .bind(client_name)
-        .fetch_optional(pool)
+        .fetch_all(&mut *conn)
         .await
-        .map_err(|e| DbError::QueryFailed { source: e })?;
-        Ok(row)
+        .map_err(|e| DbError::QueryFailed { source: e })
     }
 
     /// Look up a client by `client_id` REGARDLESS of status.
@@ -204,8 +250,9 @@ impl OAuthClientRepository {
         Ok(row)
     }
 
-    /// Converge a canonical client's scope arrays onto the definition its name
-    /// implies, returning `true` when the row actually changed.
+    /// Converge ONE canonical client's scope arrays, by its row id, onto the
+    /// definition its name implies, returning `true` when the row actually
+    /// changed.
     ///
     /// `bootstrap_canonical_clients` was create-or-skip: it looked a canonical
     /// client up by name and `continue`d on a hit, never reconciling scopes. So
@@ -221,26 +268,29 @@ impl OAuthClientRepository {
     /// drift, not local policy. A deployment that wants a differently-scoped
     /// client should create one under its own name.
     ///
+    /// By id, never by name: a name does not identify a row, and the caller has
+    /// already established which one is the canonical client.
+    ///
     /// `WHERE ... IS DISTINCT FROM` keeps the no-op case a no-op, so `updated_at`
     /// is not churned on every bootstrap run.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the update fails.
-    #[instrument(skip(pool))]
-    pub async fn reconcile_scopes_by_client_name(
-        pool: &PgPool,
-        client_name: &str,
+    #[instrument(skip(conn))]
+    pub async fn reconcile_scopes_by_id_conn(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
         scopes: &[String],
     ) -> Result<bool, DbError> {
         let result = sqlx::query(
             "UPDATE oauth_clients SET allowed_scopes = $2, granted_scopes = $2, \
              updated_at = now() \
-             WHERE client_name = $1 \
+             WHERE id = $1 \
                AND (allowed_scopes IS DISTINCT FROM $2 OR granted_scopes IS DISTINCT FROM $2)",
         )
-        .bind(client_name)
+        .bind(id)
         .bind(scopes)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .map_err(|e| DbError::QueryFailed { source: e })?;
         Ok(result.rows_affected() > 0)

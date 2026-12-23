@@ -30,9 +30,16 @@ struct Cli {
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     database_url: String,
 
-    /// Retention window in days. Defaults to RECALL_EVENTS_RETENTION_DAYS,
-    /// then to 90.
-    #[arg(long, env = "RECALL_EVENTS_RETENTION_DAYS", hide_env_values = true)]
+    /// Retention window in days, 1 or more. Defaults to
+    /// RECALL_EVENTS_RETENTION_DAYS, then to 90. A smaller value from either is
+    /// refused and nothing is deleted.
+    #[arg(
+        long,
+        env = "RECALL_EVENTS_RETENTION_DAYS",
+        hide_env_values = true,
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i32).range(1..)
+    )]
     retention_days: Option<i32>,
 
     /// Report how many rows WOULD be deleted without deleting them.
@@ -57,7 +64,6 @@ async fn main() -> anyhow::Result<()> {
 
     let days = cli
         .retention_days
-        .filter(|d| *d > 0)
         .unwrap_or_else(RecallEventRepository::retention_days_from_env);
 
     if cli.dry_run {

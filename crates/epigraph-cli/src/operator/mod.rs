@@ -279,6 +279,9 @@
 //!   manifest; `seed` declares today's effective grants of every agent with
 //!   an active OAuth client or a live operator link; `agent-scopes reverse
 //!   --manifest F` undoes an applied run.
+//! * `agent-scopes handover` — moves the scopes riding one role attachment to
+//!   another agent's live attachment of the same role, through the same
+//!   definers (backlog 88195c94).
 //!
 //! It follows the `retire_match_candidates` precedent: production graph writes
 //! go through reviewed code, not ad-hoc SQL, and the operator runs it, never an
@@ -356,6 +359,7 @@ pub mod reverse;
 pub mod role_agent;
 pub mod role_restore;
 pub mod split_paper;
+pub mod split_plans;
 pub mod system_agent;
 pub mod tables;
 pub mod team_authority_reader;

@@ -193,3 +193,47 @@ async fn reconcile_takes_upper_case_edges_as_constraints(pool: PgPool) {
         "the SUPPORTS target must be reconciled like the supports one; got {updated:?}"
     );
 }
+
+/// Backlog e9ea8def: a known obstruction yields a correction. The tool ran BP
+/// with no factors, so it returned the stored intervals as its proposals,
+/// `converged` after 0 iterations. The depth is clamped and echoed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn reconcile_proposes_a_correction_for_an_obstruction(pool: PgPool) {
+    let src = claim(&pool, 0.9, 0.9).await;
+    let tgt = claim(&pool, 0.1, 0.9).await;
+    sqlx::query("UPDATE claims SET open_world_mass = 0.5 WHERE id = $1")
+        .bind(tgt)
+        .execute(&pool)
+        .await
+        .expect("open world");
+    edge(&pool, src, tgt, "supports").await;
+
+    let server = build_test_server(pool.clone());
+    let out = reconcile_sheaf(
+        &server,
+        &fixture::public_viewer(&pool).await,
+        ReconcileSheafParams {
+            min_inconsistency: None,
+            max_depth: Some(usize::MAX),
+            profile: None,
+        },
+    )
+    .await
+    .expect("reconcile_sheaf");
+    let body = common::first_text(&out);
+
+    let updated = body["updated_intervals"].as_array().expect("updated");
+    assert_eq!(updated.len(), 1, "only the target moves; got {body}");
+    assert_eq!(body["updated_count"], 1);
+    assert_eq!(updated[0]["node_id"], tgt.to_string());
+    let bel = updated[0]["bel"].as_f64().expect("bel");
+    assert!(bel > 0.35, "raised from 0.1 towards the 0.72 floor: {bel}");
+    assert!(body["total_iterations"].as_u64().expect("iterations") > 0);
+
+    let proposals = body["frame_evidence_proposals"].as_array().expect("array");
+    assert_eq!(proposals.len(), 1, "one per pair; got {body}");
+    assert_eq!(proposals[0]["evidence_source_id"], src.to_string());
+    assert_eq!(proposals[0]["target_claim_id"], tgt.to_string());
+
+    assert_eq!(body["max_depth"], 10, "clamped, and echoed");
+}

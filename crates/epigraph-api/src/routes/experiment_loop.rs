@@ -36,6 +36,8 @@ use crate::middleware::bearer::ViewerExtractor;
 use crate::state::AppState;
 #[cfg(feature = "db")]
 use epigraph_engine::hypothesis_loop::{self, LoopError, Step};
+#[cfg(feature = "db")]
+use epigraph_engine::EvidenceDirection;
 
 #[cfg(feature = "db")]
 #[derive(Debug, Deserialize)]
@@ -67,7 +69,9 @@ pub struct AnalyzeRequest {
     /// The analysis's and the BBA's author. Omitted, it is the caller; named,
     /// it must BE the caller ([`caller_author`], backlog d817613e).
     pub agent_id: Option<Uuid>,
-    pub direction: String,
+    /// `supports` or `refutes`; any other value is `422` and nothing is read
+    /// or written.
+    pub direction: EvidenceDirection,
     pub scope_limitations: Vec<serde_json::Value>,
     /// Expected value under hypothesis — effect_size = |measured - expected|.
     /// If omitted, raw measurement value is used (assumes expected = 0).
@@ -327,9 +331,11 @@ pub(crate) fn loop_failed(e: LoopError) -> ApiError {
         },
         LoopError::NotWritable(id) => hypothesis_not_writable(id, "promote"),
         LoopError::StatusWriteRefused(id) => crate::routes::hypothesis::status_write_refused(id),
-        e @ LoopError::AlreadyPromoted { .. } => ApiError::Conflict {
-            reason: e.to_string(),
-        },
+        e @ (LoopError::AlreadyPromoted { .. } | LoopError::NotStartable { .. }) => {
+            ApiError::Conflict {
+                reason: e.to_string(),
+            }
+        }
         e @ (LoopError::NotReady(_)
         | LoopError::CircularSource
         | LoopError::UngroundedSources(_)) => ApiError::BadRequest {
@@ -403,6 +409,8 @@ pub async fn create_experiment(
 }
 
 /// POST /api/v1/experiments/:id/start
+///
+/// `409` for an experiment past `running` (it holds results, or it ended).
 #[cfg(feature = "db")]
 pub async fn start_experiment(
     ViewerExtractor(viewer): ViewerExtractor,
@@ -421,9 +429,9 @@ pub async fn start_experiment(
     )
     .await?;
     let mut tx = state.write_as(&viewer, "start_experiment").await?;
-    epigraph_db::ExperimentRepository::update_status(&mut *tx, id, "running")
+    hypothesis_loop::start_experiment(&mut tx, id)
         .await
-        .map_err(|e| stamped_write_failed("Failed to start experiment", e))?;
+        .map_err(loop_failed)?;
     tx.commit()
         .await
         .map_err(|e| commit_failed("start_experiment", e))?;
@@ -568,7 +576,7 @@ pub async fn analyze_result(
             experiment_id,
             result_id,
             author,
-            supports: req.direction == "supports",
+            direction: req.direction,
             scope_limitations: &req.scope_limitations,
             expected_value: req.expected_value,
         },

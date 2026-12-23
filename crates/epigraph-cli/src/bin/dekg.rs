@@ -16,6 +16,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use epigraph_cli::text::prefix_on_char_boundary;
 use reqwest::Client;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -222,11 +223,15 @@ enum EvidenceCmd {
 enum AgentCmd {
     /// List all agents
     List,
-    /// Create a new agent
+    /// Register an agent under its own Ed25519 public key
     Create {
+        /// The agent's display name
         name: String,
-        #[arg(long, default_value = "human")]
-        agent_type: String,
+        /// The agent's Ed25519 public key, 64 hex characters. The API
+        /// identifies an agent by this key: registering a key it knows returns
+        /// the agent that has it.
+        #[arg(long, value_parser = parse_public_key)]
+        public_key: String,
     },
 }
 
@@ -475,17 +480,49 @@ async fn main() -> Result<()> {
 // HANDLERS
 // =============================================================================
 
+/// Send one request and parse its answer.
+///
+/// # Errors
+/// The request was not answered, the answer is not a success status (the
+/// error carries the status and the body), or the body is not a `T`. `what`
+/// opens every message.
+async fn send_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    what: &'static str,
+) -> Result<T> {
+    let response = request.send().await.context(what)?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        anyhow::bail!("{what}: HTTP {status}: {body}");
+    }
+    response
+        .json()
+        .await
+        .with_context(|| format!("{what}: unreadable response body"))
+}
+
+/// Parse `--public-key`: 64 hex characters that decode to an Ed25519 public
+/// key a signature can be checked against. The low-order points, the all-zero
+/// value among them, are refused: no agent holds a private key for one, and a
+/// placeholder would give every agent created with it the same identity.
+fn parse_public_key(value: &str) -> std::result::Result<String, String> {
+    let bytes: [u8; 32] = hex::decode(value)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or("expected 64 hex characters (32 bytes)")?;
+    match ed25519_dalek::VerifyingKey::from_bytes(&bytes) {
+        Ok(key) if !key.is_weak() => Ok(hex::encode(bytes)),
+        _ => Err("not a usable Ed25519 public key".to_string()),
+    }
+}
+
 async fn handle_frame(client: &Client, base: &str, action: FrameCmd) -> Result<()> {
     match action {
         FrameCmd::List { limit, offset } => {
             let url = format!("{base}/api/v1/frames?limit={limit}&offset={offset}");
-            let frames: Vec<FrameResponse> = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse frames response")?;
+            let frames: Vec<FrameResponse> =
+                send_json(client.get(&url), "Failed to read frames response").await?;
 
             println!("{:<36}  {:<30}  {:<5}  Hypotheses", "ID", "Name", "Refs?");
             println!("{}", "-".repeat(90));
@@ -503,13 +540,8 @@ async fn handle_frame(client: &Client, base: &str, action: FrameCmd) -> Result<(
         }
         FrameCmd::Show { id } => {
             let url = format!("{base}/api/v1/frames/{id}");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse frame response")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to read frame response").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         FrameCmd::Create {
@@ -523,14 +555,8 @@ async fn handle_frame(client: &Client, base: &str, action: FrameCmd) -> Result<(
                 "hypotheses": hypotheses,
                 "description": description,
             });
-            let resp: serde_json::Value = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to create frame")?;
+            let resp: serde_json::Value =
+                send_json(client.post(&url).json(&body), "Failed to create frame").await?;
             println!("Frame created:");
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -542,13 +568,8 @@ async fn handle_belief(client: &Client, base: &str, action: BeliefCmd) -> Result
     match action {
         BeliefCmd::Show { claim_id } => {
             let url = format!("{base}/api/v1/claims/{claim_id}/belief");
-            let resp: BeliefResponse = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse belief response")?;
+            let resp: BeliefResponse =
+                send_json(client.get(&url), "Failed to read belief response").await?;
 
             println!("Claim: {}", resp.claim_id);
             println!("  Belief:       {}", fmt_opt(resp.belief));
@@ -567,24 +588,14 @@ async fn handle_belief(client: &Client, base: &str, action: BeliefCmd) -> Result
                 use std::fmt::Write;
                 let _ = write!(url, "&scope_id={sid}");
             }
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse scoped belief")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to read scoped belief").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         BeliefCmd::Compare { claim_id } => {
             let url = format!("{base}/api/v1/claims/{claim_id}/belief/all-scopes");
-            let resp: AllScopesResponse = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse all-scopes response")?;
+            let resp: AllScopesResponse =
+                send_json(client.get(&url), "Failed to read all-scopes response").await?;
 
             println!("Claim: {}", resp.claim_id);
             println!(
@@ -610,13 +621,8 @@ async fn handle_belief(client: &Client, base: &str, action: BeliefCmd) -> Result
             let url = format!(
                 "{base}/api/v1/frames/{frame_id}/claims?sort_by=ignorance&order=desc&limit={limit}"
             );
-            let rows: Vec<FrameClaimRow> = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse frame claims")?;
+            let rows: Vec<FrameClaimRow> =
+                send_json(client.get(&url), "Failed to read frame claims").await?;
 
             println!(
                 "{:<36}  {:>6}  {:>6}  {:>6}  Content",
@@ -644,13 +650,8 @@ async fn handle_divergence(client: &Client, base: &str, action: DivergenceCmd) -
     match action {
         DivergenceCmd::Report { limit } => {
             let url = format!("{base}/api/v1/divergence/top?limit={limit}");
-            let items: Vec<DivergenceResponseItem> = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse divergence response")?;
+            let items: Vec<DivergenceResponseItem> =
+                send_json(client.get(&url), "Failed to read divergence response").await?;
 
             println!(
                 "{:<36}  {:>8}  {:>8}  {:>8}",
@@ -667,13 +668,8 @@ async fn handle_divergence(client: &Client, base: &str, action: DivergenceCmd) -
         }
         DivergenceCmd::Show { claim_id } => {
             let url = format!("{base}/api/v1/claims/{claim_id}/divergence");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse divergence")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to read divergence").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
     }
@@ -685,44 +681,42 @@ async fn handle_conflict(client: &Client, base: &str, action: ConflictCmd) -> Re
         ConflictCmd::List { limit } => {
             // Fetch frames, then check conflict for each
             let url = format!("{base}/api/v1/frames?limit={limit}");
-            let frames: Vec<FrameResponse> = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse frames")?;
+            let frames: Vec<FrameResponse> =
+                send_json(client.get(&url), "Failed to read frames").await?;
 
             println!(
                 "{:<36}  {:<25}  {:>8}  {:>8}  {:>5}",
                 "Frame ID", "Name", "Avg K", "Max K", "Srcs"
             );
             println!("{}", "-".repeat(90));
+            let mut unread = 0;
             for f in &frames {
                 let conflict_url = format!("{base}/api/v1/frames/{}/conflict", f.id);
-                if let Ok(resp) = client.get(&conflict_url).send().await {
-                    if let Ok(c) = resp.json::<FrameConflictResponse>().await {
-                        println!(
-                            "{:<36}  {:<25}  {:>8}  {:>8}  {:>5}",
-                            c.frame_id,
-                            &f.name[..f.name.len().min(25)],
-                            fmt_opt(c.avg_conflict_k),
-                            fmt_opt(c.max_conflict_k),
-                            c.source_count,
-                        );
+                let conflict: Result<FrameConflictResponse> =
+                    send_json(client.get(&conflict_url), "Failed to read conflict").await;
+                match conflict {
+                    Ok(c) => println!(
+                        "{:<36}  {:<25}  {:>8}  {:>8}  {:>5}",
+                        c.frame_id,
+                        prefix_on_char_boundary(&f.name, 25),
+                        fmt_opt(c.avg_conflict_k),
+                        fmt_opt(c.max_conflict_k),
+                        c.source_count,
+                    ),
+                    Err(e) => {
+                        unread += 1;
+                        eprintln!("frame {}: {e:#}", f.id);
                     }
                 }
+            }
+            if unread > 0 {
+                anyhow::bail!("{unread} of {} frame(s) could not be read", frames.len());
             }
         }
         ConflictCmd::Show { frame_id } => {
             let url = format!("{base}/api/v1/frames/{frame_id}/conflict");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse conflict")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to read conflict").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
     }
@@ -749,14 +743,8 @@ async fn handle_evidence(client: &Client, base: &str, action: EvidenceCmd) -> Re
                 "conflict_threshold": 0.3,
                 "masses": masses,
             });
-            let resp: EvidenceSubmissionResponse = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to submit evidence")?;
+            let resp: EvidenceSubmissionResponse =
+                send_json(client.post(&url).json(&body), "Failed to submit evidence").await?;
 
             println!("Evidence submitted:");
             println!("  Mass function ID: {}", resp.mass_function_id);
@@ -769,13 +757,8 @@ async fn handle_evidence(client: &Client, base: &str, action: EvidenceCmd) -> Re
             let url = format!(
                 "{base}/api/v1/frames/{frame_id}/claims?sort_by=belief&order=desc&limit={limit}"
             );
-            let rows: Vec<FrameClaimRow> = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to list frame claims")?;
+            let rows: Vec<FrameClaimRow> =
+                send_json(client.get(&url), "Failed to list frame claims").await?;
 
             println!("{:<36}  {:>6}  {:>6}  Content", "Claim ID", "Bel", "Pl");
             println!("{}", "-".repeat(90));
@@ -799,30 +782,18 @@ async fn handle_agent(client: &Client, base: &str, action: AgentCmd) -> Result<(
     match action {
         AgentCmd::List => {
             let url = format!("{base}/agents");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to list agents")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to list agents").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
-        AgentCmd::Create { name, agent_type } => {
+        AgentCmd::Create { name, public_key } => {
             let url = format!("{base}/agents");
             let body = serde_json::json!({
-                "name": name,
-                "agent_type": agent_type,
-                "public_key": "0000000000000000000000000000000000000000000000000000000000000000",
+                "display_name": name,
+                "public_key": public_key,
             });
-            let resp: serde_json::Value = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to create agent")?;
+            let resp: serde_json::Value =
+                send_json(client.post(&url).json(&body), "Failed to create agent").await?;
             println!("Agent created:");
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -834,13 +805,8 @@ async fn handle_perspective(client: &Client, base: &str, action: PerspectiveCmd)
     match action {
         PerspectiveCmd::List { agent_id } => {
             let url = format!("{base}/agents/{agent_id}/perspectives");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to list perspectives")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to list perspectives").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         PerspectiveCmd::Create {
@@ -854,14 +820,11 @@ async fn handle_perspective(client: &Client, base: &str, action: PerspectiveCmd)
                 "owner_agent_id": agent_id,
                 "perspective_type": perspective_type,
             });
-            let resp: serde_json::Value = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to create perspective")?;
+            let resp: serde_json::Value = send_json(
+                client.post(&url).json(&body),
+                "Failed to create perspective",
+            )
+            .await?;
             println!("Perspective created:");
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -873,13 +836,8 @@ async fn handle_community(client: &Client, base: &str, action: CommunityCmd) -> 
     match action {
         CommunityCmd::List => {
             let url = format!("{base}/api/v1/communities");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to list communities")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to list communities").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         CommunityCmd::Create {
@@ -893,14 +851,8 @@ async fn handle_community(client: &Client, base: &str, action: CommunityCmd) -> 
                 "governance_type": governance,
                 "description": description,
             });
-            let resp: serde_json::Value = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to create community")?;
+            let resp: serde_json::Value =
+                send_json(client.post(&url).json(&body), "Failed to create community").await?;
             println!("Community created:");
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -911,13 +863,8 @@ async fn handle_community(client: &Client, base: &str, action: CommunityCmd) -> 
             let url = format!(
                 "{base}/api/v1/claims/{claim_id}/belief/scoped?scope=community&scope_id={community_id}"
             );
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to get community belief")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to get community belief").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
     }
@@ -1208,7 +1155,8 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
             //    copied into a row every authenticated reader can list, and
             //    its frame binding would name a hypothesis space built from
             //    other groups' text. Group claims are left out of the
-            //    clustering entirely.
+            //    clustering entirely. (A retired claim has no embedding,
+            //    `chk_deprecated_no_embedding`.)
             let rows: Vec<(Uuid, String, Vec<f32>)> = sqlx::query_as(
                 r#"SELECT id, content, embedding::real[]
                    FROM claims
@@ -1272,10 +1220,8 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
                         .sum();
                     total_dist += dist;
                 }
-                let score = -total_dist / n_claims as f64; // negative inertia (higher = better)
-
-                // Penalize too many clusters (elbow heuristic)
-                let penalized_score = score * (1.0 - 0.05 * k as f64);
+                let penalized_score =
+                    epigraph_cli::dekg_frames::cluster_count_score(total_dist / n_claims as f64, k);
 
                 if penalized_score > best_score {
                     best_score = penalized_score;
@@ -1294,19 +1240,37 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
 
             let labels: Vec<usize> = model.predict(&dataset).iter().copied().collect();
 
-            // 5. Create frames for each cluster
+            // 5. Create a frame for each cluster, each in its own transaction,
+            //    so the claims of one cluster are locked only while its frame
+            //    is written.
             let mut frames_created = 0;
+            let mut frames_present = 0;
             let mut claims_assigned = 0u64;
 
             for cluster_idx in 0..best_k {
-                let cluster_claims: Vec<(usize, &Uuid, &str)> = labels
+                let mut cluster_claims: Vec<(usize, &Uuid, &str)> = labels
                     .iter()
                     .enumerate()
                     .filter(|(_, &l)| l == cluster_idx)
                     .map(|(i, _)| (i, &rows[i].0, rows[i].1.as_str()))
                     .collect();
 
-                if cluster_claims.len() < min_claims {
+                // The clustering can outlast a retirement or a change of
+                // audience, and a claim that no longer qualifies must not be
+                // quoted or bound. The ones that do are locked until the frame
+                // is committed: a restriction arriving meanwhile waits, and
+                // then finds the bindings it has to restrict with the claim.
+                let mut tx = pool.begin().await.context("begin create-frames")?;
+                if !dry_run {
+                    let member_ids: Vec<Uuid> =
+                        cluster_claims.iter().map(|(_, id, _)| **id).collect();
+                    let qualifying =
+                        epigraph_cli::dekg_frames::lock_qualifying_claims(&mut tx, &member_ids)
+                            .await?;
+                    cluster_claims.retain(|(_, id, _)| qualifying.contains(id));
+                }
+
+                if cluster_claims.is_empty() || cluster_claims.len() < min_claims {
                     println!(
                         "  Cluster {} has {} claims (< {}), skipping",
                         cluster_idx,
@@ -1352,35 +1316,55 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
                     // Tenancy declaration (PR-16): same as
                     // `FrameRepository::create` -- an instance-wide hypothesis
                     // space with no parent and no author.
-                    let frame_row: (Uuid,) = sqlx::query_as(
+                    //
+                    // A name that is taken is an earlier run's frame, which
+                    // was committed together with its bindings: skipping it
+                    // lets a run that failed part-way be repeated.
+                    let created: Option<Uuid> = sqlx::query_scalar(
                         "INSERT INTO frames (name, hypotheses, visibility, owner_group_id) \
-                         VALUES ($1, $2, $3, $4) RETURNING id",
+                         VALUES ($1, $2, $3, $4) ON CONFLICT (name) DO NOTHING RETURNING id",
                     )
                     .bind(&frame_name)
                     .bind(&hypotheses)
                     .bind(epigraph_core::TenancyDecl::instance_wide().visibility_bind())
                     .bind(epigraph_core::TenancyDecl::instance_wide().owner_group_bind())
-                    .fetch_one(&pool)
+                    .fetch_optional(&mut *tx)
                     .await
                     .context("Failed to create frame")?;
+                    let Some(frame_id) = created else {
+                        println!("  Frame '{frame_name}' already exists, left as it is");
+                        frames_present += 1;
+                        continue;
+                    };
+                    println!("  Creating frame {} '{}'", frame_id, frame_name);
 
-                    let frame_id = frame_row.0;
-                    println!("  Created frame {} '{}'", frame_id, frame_name);
-
-                    // Assign claims. Rows written, not attempted; a failed
-                    // insert stops the run instead of being discarded and
-                    // counted (pinned by tests/dekg_create_frames_assign.rs).
-                    let assignments: Vec<(usize, Uuid)> = cluster_claims
+                    // Assign each claim to the hypothesis whose claim it is
+                    // nearest to. Rows written, not attempted; a failed insert
+                    // stops the run instead of being discarded and counted
+                    // (pinned by tests/dekg_create_frames_assign.rs).
+                    let hypothesis_embeddings: Vec<&[f32]> = cluster_claims
                         .iter()
-                        .map(|(h_idx, claim_id, _)| (*h_idx, **claim_id))
+                        .take(hypotheses.len())
+                        .map(|(row, _, _)| rows[*row].2.as_slice())
+                        .collect();
+                    let assignments: Vec<(Uuid, usize)> = cluster_claims
+                        .iter()
+                        .filter_map(|(row, id, _)| {
+                            let nearest = epigraph_cli::dekg_frames::nearest_hypothesis(
+                                &rows[*row].2,
+                                &hypothesis_embeddings,
+                            )?;
+                            Some((**id, nearest))
+                        })
                         .collect();
                     claims_assigned += epigraph_cli::dekg_frames::assign_claims_to_frame(
-                        &pool,
+                        &mut tx,
                         frame_id,
                         &assignments,
                         hypotheses.len(),
                     )
                     .await?;
+                    tx.commit().await.context("commit frame")?;
 
                     frames_created += 1;
                 }
@@ -1390,8 +1374,8 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
                 println!("\n  DRY RUN — no frames created");
             } else {
                 println!(
-                    "\n  Created {} frames, assigned {} claims",
-                    frames_created, claims_assigned
+                    "\n  Created {} frames, assigned {} claims ({} frames already existed)",
+                    frames_created, claims_assigned, frames_present
                 );
             }
         }
@@ -1402,18 +1386,6 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
 // =============================================================================
 // UTILITIES
 // =============================================================================
-
-/// The longest prefix of `s` that is at most `max_bytes` long and ends on a
-/// character boundary. A plain `&s[..max_bytes]` panics when that offset falls
-/// inside a multi-byte character, which aborted `create-frames` on the first
-/// cluster whose claim text had one there.
-fn prefix_on_char_boundary(s: &str, max_bytes: usize) -> &str {
-    let mut end = max_bytes.min(s.len());
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
 
 fn fmt_opt(v: Option<f64>) -> String {
     v.map_or_else(|| "-".to_string(), |x| format!("{x:.3}"))

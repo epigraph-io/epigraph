@@ -1,9 +1,6 @@
 #![allow(clippy::wildcard_imports)]
 
-use std::collections::HashMap;
-
 use rmcp::model::*;
-use uuid::Uuid;
 
 use crate::errors::{internal_error, McpError};
 use crate::server::EpiGraphMcpFull;
@@ -233,83 +230,22 @@ pub async fn reconcile_sheaf(
         _ => epigraph_engine::sheaf::RestrictionProfile::scientific(),
     };
 
-    let cdst_obstructions: Vec<epigraph_engine::CdstSheafObstruction> = edge_pairs
-        .iter()
-        .filter_map(|ep| {
-            let source_betp = ep.source_betp?;
-            let target_betp = ep.target_betp?;
+    // Hand the connection back before computing: the run needs none.
+    read.commit().await.map_err(internal_error)?;
 
-            let source_iv = epigraph_engine::EpistemicInterval::from_scalar(
-                source_betp,
-                ep.source_belief.unwrap_or(source_betp),
-                ep.source_plausibility.unwrap_or(source_betp),
-            );
-            let source_iv = epigraph_engine::EpistemicInterval::new(
-                source_iv.bel,
-                source_iv.pl,
-                ep.source_open_world.unwrap_or(source_iv.open_world),
-            );
+    let recon_config = epigraph_engine::ReconciliationConfig::for_request(
+        params.min_inconsistency,
+        params.max_depth,
+    );
 
-            let target_iv = epigraph_engine::EpistemicInterval::from_scalar(
-                target_betp,
-                ep.target_belief.unwrap_or(target_betp),
-                ep.target_plausibility.unwrap_or(target_betp),
-            );
-            let target_iv = epigraph_engine::EpistemicInterval::new(
-                target_iv.bel,
-                target_iv.pl,
-                ep.target_open_world.unwrap_or(target_iv.open_world),
-            );
-
-            Some(epigraph_engine::compute_cdst_edge_inconsistency(
-                ep.source_id,
-                ep.target_id,
-                source_iv,
-                target_iv,
-                &ep.relationship,
-                &profile,
-            ))
-        })
-        .collect();
-
-    // Build interval map from all nodes seen in edge_pairs.
-    let mut all_intervals: HashMap<Uuid, epigraph_engine::EpistemicInterval> = HashMap::new();
-    for ep in &edge_pairs {
-        if let Some(source_betp) = ep.source_betp {
-            let source_iv = epigraph_engine::EpistemicInterval::from_scalar(
-                source_betp,
-                ep.source_belief.unwrap_or(source_betp),
-                ep.source_plausibility.unwrap_or(source_betp),
-            );
-            let source_iv = epigraph_engine::EpistemicInterval::new(
-                source_iv.bel,
-                source_iv.pl,
-                ep.source_open_world.unwrap_or(source_iv.open_world),
-            );
-            all_intervals.entry(ep.source_id).or_insert(source_iv);
-        }
-        if let Some(target_betp) = ep.target_betp {
-            let target_iv = epigraph_engine::EpistemicInterval::from_scalar(
-                target_betp,
-                ep.target_belief.unwrap_or(target_betp),
-                ep.target_plausibility.unwrap_or(target_betp),
-            );
-            let target_iv = epigraph_engine::EpistemicInterval::new(
-                target_iv.bel,
-                target_iv.pl,
-                ep.target_open_world.unwrap_or(target_iv.open_world),
-            );
-            all_intervals.entry(ep.target_id).or_insert(target_iv);
-        }
-    }
-
-    let recon_config = epigraph_engine::ReconciliationConfig {
-        min_inconsistency: params.min_inconsistency.unwrap_or(0.15),
-        max_depth: params.max_depth.unwrap_or(3),
-        ..epigraph_engine::ReconciliationConfig::default()
-    };
-
-    let result = epigraph_engine::reconcile(cdst_obstructions, &all_intervals, &[], &recon_config);
+    // CPU-bound over every epistemic edge the caller can read, so it runs off
+    // the async workers.
+    let (result, recon_config) = tokio::task::spawn_blocking(move || {
+        let result = epigraph_engine::reconcile_edge_pairs(&edge_pairs, &profile, &recon_config);
+        (result, recon_config)
+    })
+    .await
+    .map_err(internal_error)?;
 
     let updated_intervals: Vec<UpdatedIntervalEntry> = result
         .updated_intervals
@@ -355,6 +291,7 @@ pub async fn reconcile_sheaf(
         updated_intervals,
         frame_evidence_proposals,
         oversized_clusters,
+        edges_without_factor: result.edges_without_factor,
         min_inconsistency: recon_config.min_inconsistency,
         max_depth: recon_config.max_depth,
     })

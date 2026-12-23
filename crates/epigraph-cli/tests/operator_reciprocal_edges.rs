@@ -393,7 +393,7 @@ async fn each_rule_step_decides_its_pair_and_apply_is_idempotent_and_reversible(
         &["reverse-reciprocal-edges", "--manifest", p(&manifest)],
     )
     .await;
-    assert_eq!(dry_rev.code, 0, "{}", dry_rev.show());
+    assert_eq!(dry_rev.code, 3, "{}", dry_rev.show());
     assert!(
         !in_force(&pool, fx.paper.retract).await,
         "a dry reversal rolls back"
@@ -409,7 +409,7 @@ async fn each_rule_step_decides_its_pair_and_apply_is_idempotent_and_reversible(
         ],
     )
     .await;
-    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(rev.code, 3, "{}", rev.show());
     assert!(
         rev.stdout.contains("3 recorded edge(s); 2 restored"),
         "{}",
@@ -432,7 +432,7 @@ async fn each_rule_step_decides_its_pair_and_apply_is_idempotent_and_reversible(
         ],
     )
     .await;
-    assert_eq!(rev2.code, 0, "{}", rev2.show());
+    assert_eq!(rev2.code, 3, "{}", rev2.show());
     assert!(
         rev2.stdout.contains("3 recorded edge(s); 0 restored"),
         "a second reversal restores nothing: {}",
@@ -896,7 +896,7 @@ async fn the_pair_factor_is_rekeyed_to_the_kept_edge_and_back(pool: PgPool) {
     )
     .await;
     assert!(
-        rev.code == 0
+        rev.code == 3
             && rev.stdout.contains("3 recorded edge(s); 2 restored")
             && rev.stdout.contains(
                 "on their restored edge: 1; deleted since the run and inserted again: 0;"
@@ -989,7 +989,7 @@ async fn a_reversal_reinserts_a_factor_deleted_with_the_retired_kept_edge(pool: 
     )
     .await;
     assert!(
-        rev.code == 0
+        rev.code == 3
             && rev.stdout.contains("3 recorded edge(s); 3 restored")
             && rev.stdout.contains(
                 "on their restored edge: 0; deleted since the run and inserted again: 1; deleted \
@@ -1153,7 +1153,7 @@ async fn a_reversal_survives_a_factor_whose_frame_is_gone(pool: PgPool) {
     )
     .await;
     assert!(
-        rev.code == 0
+        rev.code == 3
             && rev.stdout.contains("2 recorded edge(s); 2 restored")
             && rev.stdout.contains("on their restored edge: 1;")
             && rev.stdout.contains("inserted again: 0;")

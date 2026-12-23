@@ -106,6 +106,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          backfill; a privileged operator act, output to the operator's terminal only",
     ),
     (
+        "epigraph-cli/src/operator/evidence_strip.rs",
+        "read_keys",
+        "operator evidence-strip CLI on the maintenance DSN: a name or ORCID is only compared \
+         with the agent's key (`Holder::gives`), never printed, stored or returned",
+    ),
+    (
         "epigraph-cli/src/operator/system_agent.rs",
         "identity",
         "operator system-agent CLI on the maintenance DSN (spec 7.J): prints a SYSTEM identity's \

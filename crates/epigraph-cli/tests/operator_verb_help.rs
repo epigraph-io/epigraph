@@ -43,6 +43,10 @@ fn each_verbs_help_opens_with_its_own_description() {
             "Move the world-owned public edges with a WORKFLOW end",
         ),
         (
+            "list-split-plans",
+            "List the workflows whose row, claims and `executes` edges",
+        ),
+        (
             "withdraw-claims-reverse",
             "Reverse one applied `withdraw-claims` manifest",
         ),

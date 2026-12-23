@@ -17,8 +17,8 @@ use epigraph_ingest::common::ids::{
     scoped_atom_id, scoped_seed, ID_SCOPE_KEY, ID_SCOPE_OWNER_GROUP,
 };
 use epigraph_ingest::document::{
-    adopt_recorded_ids, build_ingest_plan, build_ingest_plan_scoped, scoped_atom_hash_matches,
-    DocumentExtraction,
+    adopt_recorded_ids, build_ingest_plan, build_ingest_plan_keyed, build_ingest_plan_scoped,
+    scoped_atom_hash_matches, DocumentExtraction,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -147,6 +147,23 @@ fn scoped_document_ids_follow_the_documented_scheme() {
             "{:?} must carry the marker",
             c.content
         );
+    }
+}
+
+/// GOLDEN: with the document key, public and scoped plans follow the
+/// documented seed, and only compound ids move (atoms keep converging).
+#[test]
+fn keyed_document_ids_follow_the_documented_scheme() {
+    let ex = extraction();
+    let v = vectors();
+    let key = v["document_key"].as_str().expect("document_key");
+    for (scope, name) in [(None, "keyed_public"), (Some(group()), "keyed_scoped")] {
+        let keyed = build_ingest_plan_keyed(&ex, key, scope);
+        assert_eq!(rows(&keyed), expected(name), "{name}");
+        let unkeyed = build_ingest_plan_scoped(&ex, scope);
+        for (k, u) in keyed.claims.iter().zip(&unkeyed.claims) {
+            assert_eq!(k.id == u.id, k.level == 3, "{name}: {:?}", k.content);
+        }
     }
 }
 

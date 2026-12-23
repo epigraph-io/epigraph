@@ -653,6 +653,20 @@ async fn run(
         if wants(Entity::RegistryEdges) {
             remeet_registry_edges(pool, true, entity.is_some()).await?;
         }
+        // Only a full run settles (`settle_remaining`).
+        if entity.is_none() {
+            let arms = OracleArms::of(pool).await?;
+            let WorldEdgeTotals {
+                restamped,
+                dangling,
+            } = settle_world_edges_with_private_endpoints(pool, arms, false).await?;
+            println!(
+                "dry-run: edges: would re-stamp {restamped} world-owned edge(s) onto a \
+                 non-public endpoint to their endpoints' meet; {dangling} skipped with a \
+                 missing endpoint. (Counted on the rows as they are: the claims and \
+                 registry-edges steps, which run first, can re-stamp some of them.)"
+            );
+        }
         return Ok(RunEnd::Complete);
     }
 
@@ -1198,7 +1212,16 @@ async fn backfill_agent_keyed(
 /// rows `verify`'s edge checks fail on) to the meet of its endpoints, exactly
 /// as 070 arm (d) computes it (migration 122 section 8's set-based form, same
 /// CASE expressions and guards; every endpoint type 258's cascade reads from
-/// its own row, [`MET_ENDPOINTS`]). Returns the rows changed.
+/// its own row, [`MET_ENDPOINTS`]).
+///
+/// An edge that also names an endpoint which no longer exists is SKIPPED and
+/// counted: an UPDATE of `edges` fires `edges_validate_refs` on every row it
+/// writes, so writing one would abort the statement and leave every other edge
+/// unsettled (as [`REGISTRY_EDGE_DANGLING`]).
+///
+/// `apply` writes; otherwise the same rows are only counted, which is what
+/// `verify` fails on and what a full dry run reports: the check and the repair
+/// cannot read different endpoint types.
 ///
 /// `arms` is which of the oracle's later arms are applied ([`OracleArms`]):
 /// below 258 the oracle still meets a frame, context, perspective or
@@ -1215,14 +1238,31 @@ async fn backfill_agent_keyed(
 async fn settle_world_edges_with_private_endpoints(
     pool: &PgPool,
     arms: OracleArms,
-) -> anyhow::Result<u64> {
-    Ok(sqlx::query(&format!(
-        "UPDATE edges e
-            SET owner_group_id    = m.g,
-                visibility        = m.v,
-                co_owner_group_id = m.co
-           FROM (
+    apply: bool,
+) -> anyhow::Result<WorldEdgeTotals> {
+    let tail = if apply {
+        ", upd AS (
+             UPDATE edges e
+                SET owner_group_id    = m.g,
+                    visibility        = m.v,
+                    co_owner_group_id = m.co
+               FROM m
+              WHERE e.id = m.id
+                AND m.refs_ok
+                AND e.owner_group_id = $1
+             RETURNING 1
+         )
+         SELECT (SELECT count(*) FROM upd),
+                (SELECT count(*) FROM m WHERE NOT m.refs_ok)"
+    } else {
+        " SELECT count(*) FILTER (WHERE m.refs_ok),
+                 count(*) FILTER (WHERE NOT m.refs_ok) FROM m"
+    };
+    let (restamped, dangling): (i64, i64) = sqlx::query_as(&format!(
+        "WITH m AS MATERIALIZED (
              SELECT e2.id,
+                    (public.validate_edge_reference(e2.source_id, e2.source_type)
+                     AND public.validate_edge_reference(e2.target_id, e2.target_type)) AS refs_ok,
                     CASE WHEN s.v = 'public' AND t.v = 'public'
                               THEN '00000000-0000-0000-0000-000000000000'::uuid
                          WHEN s.v = 'public' THEN t.g
@@ -1239,20 +1279,26 @@ async fn settle_world_edges_with_private_endpoints(
                {t_side}
               WHERE e2.owner_group_id = $1
                 AND (s.v <> 'public' OR t.v <> 'public')
-           ) m
-          WHERE e.id = m.id
-            AND m.g IS NOT NULL
-            AND m.v = 'group'
-            AND NOT (e.visibility = 'group' AND m.v = 'public')
-            AND (e.owner_group_id, e.visibility, e.co_owner_group_id)
-                IS DISTINCT FROM (m.g, m.v, m.co)",
+         ){tail}",
         s_side = endpoint_side_sql("source", "s", arms),
         t_side = endpoint_side_sql("target", "t", arms),
     ))
     .bind(WORLD)
-    .execute(pool)
-    .await?
-    .rows_affected())
+    .fetch_one(pool)
+    .await?;
+    Ok(WorldEdgeTotals {
+        restamped,
+        dangling,
+    })
+}
+
+/// What [`settle_world_edges_with_private_endpoints`] did, or would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorldEdgeTotals {
+    /// Re-stamped (or, counting, to re-stamp) to their endpoints' meet.
+    restamped: i64,
+    /// Skipped: an endpoint no longer exists.
+    dangling: i64,
 }
 
 // =============================================================================
@@ -1659,13 +1705,14 @@ async fn remeet_registry_edges(pool: &PgPool, dry_run: bool, explicit: bool) -> 
 
 async fn settle_remaining(pool: &PgPool, mode: LegacyOwner) -> anyhow::Result<()> {
     let arms = OracleArms::of(pool).await?;
-    let edges = settle_world_edges_with_private_endpoints(pool, arms).await?;
-    if edges > 0 {
-        tracing::info!(
-            edges,
-            "re-stamped world-owned edges that touch a non-public endpoint to their endpoints' meet"
-        );
-    }
+    let WorldEdgeTotals {
+        restamped,
+        dangling,
+    } = settle_world_edges_with_private_endpoints(pool, arms, true).await?;
+    println!(
+        "run: edges: re-stamped {restamped} world-owned edge(s) onto a non-public endpoint to \
+         their endpoints' meet; {dangling} skipped with a missing endpoint."
+    );
     for t in CLAIM_DERIVED
         .iter()
         .chain(std::iter::once(&"edges"))
@@ -5622,36 +5669,39 @@ async fn verify(pool: &PgPool, mode: Option<LegacyOwner>) -> anyhow::Result<usiz
     // `edges` outright, which meant a mis-stamped edge passed the deploy
     // pre-flight whose exit code is supposed to be the gate.
     //
-    // Written against `claims` / `evidence` directly rather than through
-    // `epigraph_node_tenancy`, which carries `REVOKE EXECUTE … FROM PUBLIC`:
-    // `verify` must be runnable by an operator who is neither superuser nor the
-    // function owner.
-    let leaky_edges: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM edges e
-          WHERE e.owner_group_id = $1
-            AND (EXISTS (SELECT 1 FROM claims c
-                          WHERE c.id = e.source_id AND e.source_type = 'claim'
-                            AND c.visibility <> 'public')
-              OR EXISTS (SELECT 1 FROM claims c
-                          WHERE c.id = e.target_id AND e.target_type = 'claim'
-                            AND c.visibility <> 'public')
-              OR EXISTS (SELECT 1 FROM evidence v
-                          WHERE v.id = e.source_id AND e.source_type = 'evidence'
-                            AND v.visibility <> 'public')
-              OR EXISTS (SELECT 1 FROM evidence v
-                          WHERE v.id = e.target_id AND e.target_type = 'evidence'
-                            AND v.visibility <> 'public'))",
-    )
-    .bind(WORLD)
-    .fetch_one(pool)
-    .await?;
+    // Every endpoint type the settle meets ([`MET_ENDPOINTS`]) is read, by the
+    // settle's own statement with nothing written: a check that read fewer
+    // types passed an edge the run itself would have re-stamped. Read from the
+    // endpoints' own rows rather than through `epigraph_node_tenancy`, which
+    // carries `REVOKE EXECUTE … FROM PUBLIC`: `verify` must be runnable by an
+    // operator who is neither superuser nor the function owner. A type whose
+    // arm this database's oracle does not have yet counts as public
+    // ([`OracleArms`]), so this pre-flight still passes before the migration
+    // that adds it.
+    let arms = OracleArms::of(pool).await?;
+    let WorldEdgeTotals {
+        restamped: leaky_edges,
+        dangling: leaky_dangling,
+    } = settle_world_edges_with_private_endpoints(pool, arms, false).await?;
     if leaky_edges > 0 {
         failures += 1;
         eprintln!(
             "FAIL: {leaky_edges} world-owned edge(s) touch a non-public endpoint. \
              A ('public', world) edge onto a private node discloses that the node \
              exists and stands in a named relationship — 070 arm (b)'s meet must \
-             have stamped it group-private."
+             have stamped it group-private. Remediation: a full \
+             `epigraph-tenancy-backfill run --legacy-owner <decision>` re-stamps each \
+             to its endpoints' meet."
+        );
+    }
+    if leaky_dangling > 0 {
+        failures += 1;
+        eprintln!(
+            "FAIL: {leaky_dangling} world-owned edge(s) with a non-public endpoint also name an \
+             endpoint that no longer exists, so no UPDATE can re-stamp them \
+             (`edges_validate_refs` refuses the write) and `run` skips them. Remediation: an \
+             operator deletes each one (or restores its missing endpoint), then re-runs \
+             `verify`."
         );
     }
 
@@ -5686,28 +5736,18 @@ async fn verify(pool: &PgPool, mode: Option<LegacyOwner>) -> anyhow::Result<usiz
     // §6.5 puts this meet in `repos/privatization.rs::seal_boundary_edges`, a
     // BATCHED, RESUMABLE function scoped to `batch_ids`, which is PR-18's.
     //
-    // Same house style as `leaky_edges`: written against `claims` / `evidence`
-    // directly, never through `epigraph_node_tenancy` (which carries
-    // `REVOKE EXECUTE … FROM PUBLIC`), so `verify` stays runnable by an
-    // operator who is neither superuser nor the function owner. The
-    // `COALESCE(…, 'public')` on a missing endpoint is plan §6.5's rule: an
-    // edge onto a frame/agent/paper/task has no tenancy and contributes public.
-    let stale_cross_group_edges: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM (
-           SELECT COALESCE(cs.visibility, es.visibility, 'public')      AS sv,
-                  COALESCE(cs.owner_group_id, es.owner_group_id, $1)    AS sg,
-                  COALESCE(ct.visibility, et.visibility, 'public')      AS tv,
-                  COALESCE(ct.owner_group_id, et.owner_group_id, $1)    AS tg
-             FROM edges e
-             LEFT JOIN claims   cs ON e.source_type = 'claim'    AND cs.id = e.source_id
-             LEFT JOIN evidence es ON e.source_type = 'evidence' AND es.id = e.source_id
-             LEFT JOIN claims   ct ON e.target_type = 'claim'    AND ct.id = e.target_id
-             LEFT JOIN evidence et ON e.target_type = 'evidence' AND et.id = e.target_id
-            WHERE e.co_owner_group_id IS NULL
-         ) m
-          WHERE m.sv = 'group' AND m.tv = 'group' AND m.sg <> m.tg",
-    )
-    .bind(WORLD)
+    // Same endpoint types as `leaky_edges`, read the same way
+    // (`endpoint_side_sql`): an edge between a workflow or paper private to G
+    // and a claim private to H needs a co-owner as much as one between two
+    // claims. A missing endpoint, and a type with no tenancy of its own,
+    // contributes public (plan §6.5's rule).
+    let stale_cross_group_edges: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM edges e2 {s_side} {t_side}
+          WHERE e2.co_owner_group_id IS NULL
+            AND s.v = 'group' AND t.v = 'group' AND s.g <> t.g",
+        s_side = endpoint_side_sql("source", "s", arms),
+        t_side = endpoint_side_sql("target", "t", arms),
+    ))
     .fetch_one(pool)
     .await?;
     if stale_cross_group_edges > 0 {
@@ -5720,8 +5760,11 @@ async fn verify(pool: &PgPool, mode: Option<LegacyOwner>) -> anyhow::Result<usiz
              case expressible but does not reconcile rows stamped before it. \
              Remediation: re-fire the stamping arm by naming an endpoint column \
              in an UPDATE that changes nothing, e.g. \
-             `UPDATE edges SET source_id = source_id WHERE co_owner_group_id IS NULL;` \
-             — PostgreSQL fires `UPDATE OF source_id` on column MENTION, not on \
+             `UPDATE edges SET source_id = source_id WHERE co_owner_group_id IS NULL \
+             AND validate_edge_reference(source_id, source_type) \
+             AND validate_edge_reference(target_id, target_type);` \
+             (the last two conditions leave out an edge whose endpoint no longer exists, which \
+             no UPDATE can write) — PostgreSQL fires `UPDATE OF source_id` on column MENTION, not on \
              value change, so arm (b) re-runs and stamps the meet."
         );
     }
@@ -5862,16 +5905,20 @@ async fn linked_author_personal_residue(
 }
 
 /// Print up to 20 offending ids. Tables without an `id` column
-/// (`claim_frames`, `claim_cluster_membership`, `claim_neighborhood_membership`)
-/// are keyed on `claim_id` instead — a per-entity fact, not the uniform PK the
-/// acceptance line implies.
+/// (`claim_frames`, `claim_cluster_membership`, `claim_neighborhood_membership`,
+/// `claim_embeddings`) are keyed on `claim_id` instead — a per-entity fact, not
+/// the uniform PK the acceptance line implies. Several rows of such a table can
+/// name one claim (a vector per space), so each key is printed once.
 async fn print_offenders(pool: &PgPool, table: &str) -> anyhow::Result<()> {
     let key = match table {
-        "claim_frames" | "claim_cluster_membership" | "claim_neighborhood_membership" => "claim_id",
+        "claim_frames"
+        | "claim_cluster_membership"
+        | "claim_neighborhood_membership"
+        | "claim_embeddings" => "claim_id",
         _ => "id",
     };
     let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
-        "SELECT {key} FROM {table} WHERE owner_group_id = $1 ORDER BY {key} LIMIT 20"
+        "SELECT DISTINCT {key} FROM {table} WHERE owner_group_id = $1 ORDER BY {key} LIMIT 20"
     ))
     .bind(WORLD)
     .fetch_all(pool)
@@ -7351,6 +7398,26 @@ mod definer_register_tests {
                 "drift is reported after: {stmt}"
             );
         }
+    }
+}
+
+/// [`print_offenders`] names each tier-A table's key column by hand.
+#[cfg(test)]
+mod offender_key_tests {
+    use super::{print_offenders, TIER_A};
+
+    /// Every tier-A table can be listed: a table with no `id` column that is
+    /// missing from the `claim_id` arm fails here with a missing-column error,
+    /// not in the middle of an operator's `verify`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn every_tier_a_table_has_the_key_column_the_listing_reads(pool: sqlx::PgPool) {
+        let mut unreadable = Vec::new();
+        for table in TIER_A {
+            if let Err(e) = print_offenders(&pool, table).await {
+                unreadable.push(format!("{table}: {e}"));
+            }
+        }
+        assert!(unreadable.is_empty(), "{unreadable:#?}");
     }
 }
 

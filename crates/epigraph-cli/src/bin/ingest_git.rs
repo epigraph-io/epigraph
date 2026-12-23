@@ -27,6 +27,7 @@
 //! | Commit hash          | Content hash       |
 
 use async_trait::async_trait;
+use epigraph_cli::text::prefix_on_char_boundary;
 use epigraph_crypto::{AgentSigner, ContentHasher, SignedEntity};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -962,16 +963,24 @@ fn parse_commit_message(
 const RECORD_SEP: &str = "\x1e";
 const FIELD_SEP: &str = "\x1f";
 
+/// Hash, author name, author email, date, parent hashes and message, each
+/// closed by [`FIELD_SEP`]; what follows the last one is the `--name-only`
+/// file list. The list has to be marked off: a commit without one (a merge, an
+/// empty commit) would otherwise lose its last paragraph to it.
+fn git_log_format() -> String {
+    format!(
+        "{RECORD_SEP}%H{FIELD_SEP}%an{FIELD_SEP}%ae{FIELD_SEP}%aI{FIELD_SEP}%P{FIELD_SEP}\
+         %B{FIELD_SEP}"
+    )
+}
+
 /// Run `git log` and parse the output into ParsedCommits
 fn parse_git_log(
     repo: &std::path::Path,
     since: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Vec<ParsedCommit>, String> {
-    // Format: hash, author_name, author_email, date, parent_hashes, then subject+body
-    let format = format!(
-        "{RECORD_SEP}%H{FIELD_SEP}%an{FIELD_SEP}%ae{FIELD_SEP}%aI{FIELD_SEP}%P{FIELD_SEP}%B"
-    );
+    let format = git_log_format();
 
     let mut cmd = Command::new("git");
     cmd.arg("-C")
@@ -1013,9 +1022,7 @@ fn parse_git_log_range(
     repo: &std::path::Path,
     rev_range: &str,
 ) -> Result<Vec<ParsedCommit>, String> {
-    let format = format!(
-        "{RECORD_SEP}%H{FIELD_SEP}%an{FIELD_SEP}%ae{FIELD_SEP}%aI{FIELD_SEP}%P{FIELD_SEP}%B"
-    );
+    let format = git_log_format();
 
     let output = Command::new("git")
         .arg("-C")
@@ -1059,17 +1066,18 @@ fn parse_git_log_output(output: &str) -> Result<Vec<ParsedCommit>, String> {
         let author_email = fields[2].trim().to_string();
         let date = fields[3].trim().to_string();
         let parent_str = fields[4].trim();
-        let body_and_files = fields[5];
+        // From the right: a message may hold the separator, a file name (which
+        // git quotes) may not.
+        let Some((message, files_str)) = fields[5].rsplit_once(FIELD_SEP) else {
+            continue; // Malformed record
+        };
+        let message = message.trim();
 
         let parent_hashes: Vec<String> = if parent_str.is_empty() {
             Vec::new()
         } else {
             parent_str.split_whitespace().map(String::from).collect()
         };
-
-        // The body ends and file names begin after a double newline from git --name-only
-        // The body from %B already ends with a newline, then file names follow
-        let (message, files_str) = split_body_and_files(body_and_files);
 
         let files_changed: Vec<String> = files_str
             .lines()
@@ -1079,8 +1087,8 @@ fn parse_git_log_output(output: &str) -> Result<Vec<ParsedCommit>, String> {
             .collect();
 
         let (commit_type, scope, claim_text, evidence, reasoning, verification) =
-            parse_commit_message(&message);
-        let (_, trailers) = split_trailers(&message);
+            parse_commit_message(message);
+        let (_, trailers) = split_trailers(message);
 
         commits.push(ParsedCommit {
             hash,
@@ -1102,23 +1110,6 @@ fn parse_git_log_output(output: &str) -> Result<Vec<ParsedCommit>, String> {
     // Reverse so oldest commits come first (chronological order)
     commits.reverse();
     Ok(commits)
-}
-
-/// Split the combined body+files output from `git log --name-only`
-///
-/// `git log --name-only` appends file names after the commit body with
-/// a blank line separator. `%B` includes a trailing newline, so files
-/// appear after a double-newline boundary.
-fn split_body_and_files(combined: &str) -> (String, String) {
-    // Find the last double-newline — everything after it is file names
-    // The commit body from %B ends with \n, then --name-only adds \n<files>
-    if let Some(pos) = combined.rfind("\n\n") {
-        let body = combined[..pos].trim().to_string();
-        let files = combined[pos + 2..].to_string();
-        (body, files)
-    } else {
-        (combined.trim().to_string(), String::new())
-    }
 }
 
 // =============================================================================
@@ -1440,36 +1431,162 @@ fn resolve_orchestrator_agent(
     }
 }
 
-/// Candidate resolution references extracted from PR body + commit text.
+/// The claims and pull requests a text says it resolves.
 #[derive(Debug, Default, PartialEq)]
 struct References {
     claim_uuids: Vec<Uuid>,
     pr_numbers: Vec<u64>,
 }
 
-/// Extract resolution references from PR body + commit text:
-/// - any token parseable as a UUID that appears after "Resolves" or in a
-///   "Resolves-Claim:" trailer;
-/// - any `#<n>` token (PR/issue numbers).
+/// The words that say a change settles what is named right after them.
+fn is_resolving_word(word: &str) -> bool {
+    matches!(
+        word,
+        "close"
+            | "closes"
+            | "closed"
+            | "fix"
+            | "fixes"
+            | "fixed"
+            | "resolve"
+            | "resolves"
+            | "resolved"
+            | "resolves-claim"
+    )
+}
+
+/// Words that turn the resolving word after them around ("does not fix #1",
+/// "partly resolves #1").
+fn is_cancelling_word(word: &str) -> bool {
+    matches!(
+        word,
+        "not" | "never" | "cannot" | "without" | "partly" | "partially" | "no"
+    ) || word.ends_with("n't")
+        || word.ends_with("n\u{2019}t")
+}
+
+/// Words that may stand between a resolving word and a reference, or between
+/// two references of one list, without ending the list.
+fn is_list_filler(word: &str) -> bool {
+    matches!(
+        word,
+        "and"
+            | "&"
+            | "claim"
+            | "claims"
+            | "backlog"
+            | "item"
+            | "items"
+            | "issue"
+            | "issues"
+            | "pr"
+            | "prs"
+            | "bug"
+            | "bugs"
+    )
+}
+
+/// The claims (UUIDs) and pull requests (`#<n>`) that `text` explicitly says
+/// it resolves: those listed directly after a resolving word
+/// ([`is_resolving_word`]), as in `Fixes #12`, `Resolves claim <uuid>, #7 and
+/// #8` or `Resolves-Claim: <uuid>`.
 ///
-/// This deliberately treats *any* UUID in the text as a candidate claim
-/// reference (the `Resolves`/`Resolves-Claim:` context is human convention);
-/// existence is validated before any edge is created (`link_resolutions`), so a
-/// stray UUID that isn't a claim is simply dropped at lookup time.
+/// Any other mention ("see also #12", "follow-up to <uuid>", "not fixed here:
+/// #12") names nothing resolved, because each reference found here becomes a
+/// `RESOLVED_BY` edge. The rule is strict on purpose, since a missed link can
+/// be added later:
+///
+/// - a word that is neither a reference nor a filler ([`is_list_filler`]), the
+///   end of the sentence, or a bracket after the first reference ends the list;
+/// - a negation or "partly" earlier in the sentence cancels the resolving word;
+/// - the list goes on into the next line only after a comma, an "and" or a
+///   colon; a line ending in a colon ("Resolves:") may also head a bullet list,
+///   whose items each start with the reference.
 #[allow(dead_code)]
 fn extract_references(text: &str) -> References {
     let mut r = References::default();
-    for raw in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
-        let tok = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '#');
-        if let Ok(id) = tok.parse::<Uuid>() {
-            if !r.claim_uuids.contains(&id) {
-                r.claim_uuids.push(id);
+    // The current sentence holds a cancelling word.
+    let mut cancelled = false;
+    // The bullets below belong to a "Resolves:" line.
+    let mut heads_bullets = false;
+    // The previous line ended in the middle of its list.
+    let mut carries = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            cancelled = false;
+            carries = false;
+            continue;
+        }
+        let bullet = strip_bullet(trimmed);
+        if bullet.is_some() {
+            cancelled = false;
+        } else if !carries {
+            heads_bullets = false;
+        }
+        // A resolving word's list is open: the next token may be a reference.
+        let mut listing = carries || (heads_bullets && bullet.is_some());
+        // The open list already named something on this line.
+        let mut named = false;
+        let mut open_end = false;
+        let mut ends_in_colon = false;
+
+        for token in bullet.unwrap_or(trimmed).split_whitespace() {
+            if token.starts_with('(') && named {
+                listing = false;
             }
-        } else if let Some(num) = tok.strip_prefix('#').and_then(|n| n.parse::<u64>().ok()) {
-            if !r.pr_numbers.contains(&num) {
-                r.pr_numbers.push(num);
+            for piece in token.split_inclusive([',', ';', ':']) {
+                let separator = piece.chars().next_back().filter(|c| ",;:".contains(*c));
+                let ends_sentence = piece
+                    .trim_end_matches(['*', '_', '`', ')', ']', '"', '\''])
+                    .ends_with(['.', '!', '?']);
+                let word = piece
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '#' && c != '&')
+                    .to_ascii_lowercase();
+                open_end = false;
+                ends_in_colon = separator == Some(':');
+                if word.is_empty() {
+                    // Emphasis or a stray separator; a dash opens a remark.
+                    if piece.contains(['-', '\u{2013}', '\u{2014}']) {
+                        listing = false;
+                    }
+                } else if is_resolving_word(&word) {
+                    listing = !cancelled && matches!(separator, None | Some(':'));
+                    named = false;
+                    open_end = ends_in_colon;
+                } else if is_cancelling_word(&word) {
+                    cancelled = true;
+                    listing = false;
+                } else if !listing {
+                    // Not in a list: a mention, or plain text.
+                } else if let Ok(id) = word.parse::<Uuid>() {
+                    if !r.claim_uuids.contains(&id) {
+                        r.claim_uuids.push(id);
+                    }
+                    named = true;
+                    open_end = separator == Some(',');
+                } else if let Some(n) = word.strip_prefix('#').and_then(|n| n.parse().ok()) {
+                    if !r.pr_numbers.contains(&n) {
+                        r.pr_numbers.push(n);
+                    }
+                    named = true;
+                    open_end = separator == Some(',');
+                } else if is_list_filler(&word) {
+                    open_end = true;
+                } else {
+                    listing = false;
+                }
+                if ends_sentence {
+                    listing = false;
+                    cancelled = false;
+                }
             }
         }
+        if listing && !named && ends_in_colon {
+            heads_bullets = true;
+        }
+        carries = listing && open_end;
     }
     r
 }
@@ -2165,19 +2282,30 @@ async fn link_edge(
 // RESOLUTION LINKING
 // =============================================================================
 
-/// Confirm a claim exists (GET returns 200). `properties` are not exposed by the
-/// read endpoint, but existence is all we need before creating a resolution edge.
+/// Does a claim with this id exist, as far as the caller can see? `properties`
+/// are not exposed by the read endpoint, but existence is all we need before
+/// creating a resolution edge.
+///
+/// # Errors
+/// The question was not answered: a network failure, or any status other than
+/// success and 404.
 #[allow(dead_code)]
-async fn claim_exists(client: &reqwest::Client, endpoint: &str, id: Uuid) -> bool {
+async fn claim_exists(client: &reqwest::Client, endpoint: &str, id: Uuid) -> Result<bool, String> {
     let url = format!("{endpoint}/api/v1/claims/{id}");
-    matches!(
-        client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await,
-        Ok(r) if r.status().is_success()
-    )
+    let resp = client
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("look up claim {id}: {e}"))?;
+    match resp.status() {
+        s if s.is_success() => Ok(true),
+        reqwest::StatusCode::NOT_FOUND => Ok(false),
+        s => Err(format!(
+            "look up claim {id}: {s}: {}",
+            resp.text().await.unwrap_or_default()
+        )),
+    }
 }
 
 /// Does `content` cite exactly `PR #<n>`? The server's `content_contains` is a
@@ -2202,53 +2330,82 @@ fn content_cites_pr(content: &str, n: u64) -> bool {
 }
 
 /// The ids in a `GET /api/v1/claims` response whose content cites exactly
-/// `PR #<n>` (see `content_cites_pr`).
-fn claim_ids_citing_pr(v: &serde_json::Value, n: u64) -> Vec<Uuid> {
-    v["claims"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|c| {
-                    c["content"]
-                        .as_str()
-                        .is_some_and(|t| content_cites_pr(t, n))
-                })
-                .filter_map(|c| c["id"].as_str()?.parse::<Uuid>().ok())
-                .collect()
-        })
-        .unwrap_or_default()
+/// `PR #<n>` (see `content_cites_pr`). `None` when the body is not such a
+/// response.
+fn claim_ids_citing_pr(v: &serde_json::Value, n: u64) -> Option<Vec<Uuid>> {
+    Some(
+        v["claims"]
+            .as_array()?
+            .iter()
+            .filter(|c| {
+                c["content"]
+                    .as_str()
+                    .is_some_and(|t| content_cites_pr(t, n))
+            })
+            .filter_map(|c| c["id"].as_str()?.parse::<Uuid>().ok())
+            .collect(),
+    )
 }
 
-/// Find existing resolution/backlog claims whose CONTENT cites "PR #<n>".
+/// Find the current claims whose CONTENT cites "PR #<n>", reading every page.
+///
+/// # Errors
+/// A page could not be read, so the answer would be incomplete.
 #[allow(dead_code)]
-async fn find_claims_citing_pr(client: &reqwest::Client, endpoint: &str, n: u64) -> Vec<Uuid> {
+async fn find_claims_citing_pr(
+    client: &reqwest::Client,
+    endpoint: &str,
+    n: u64,
+) -> Result<Vec<Uuid>, String> {
     let needle = format!("PR #{n}");
     let url = format!("{endpoint}/api/v1/claims");
-    let resp = client
-        .get(&url)
-        .query(&[
+    let mut found = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut query = vec![
             ("content_contains", needle.as_str()),
             ("is_current", "true"),
-            ("limit", "25"),
-        ])
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await;
-    let Ok(resp) = resp else { return vec![] };
-    if !resp.status().is_success() {
-        return vec![];
+            ("limit", "100"),
+        ];
+        if let Some(cursor) = &after {
+            query.push(("after", cursor));
+        }
+        let resp = client
+            .get(&url)
+            .query(&query)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| format!("look up claims citing {needle}: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "look up claims citing {needle}: {status}: {}",
+                resp.text().await.unwrap_or_default()
+            ));
+        }
+        let page: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("decode claims citing {needle}: {e}"))?;
+        found
+            .extend(claim_ids_citing_pr(&page, n).ok_or_else(|| {
+                format!("claims citing {needle}: no `claims` list in the answer")
+            })?);
+        let next = page["next_cursor"].as_str().map(str::to_string);
+        if next.is_none() || next == after {
+            return Ok(found);
+        }
+        after = next;
     }
-    let Ok(v) = resp.json::<serde_json::Value>().await else {
-        return vec![];
-    };
-    claim_ids_citing_pr(&v, n)
 }
 
 /// For each resolved target, create `target --RESOLVED_BY--> PR`, datestamped at
 /// merge time. Direction reads "X was resolved by this PR". `RESOLVED_BY` is in
 /// `VALID_RELATIONSHIPS` and non-evidential (no DS recompute). Self-references and
 /// the PR's own claim are skipped; UUID refs are validated for existence first, so
-/// stray tokens from `extract_references` are harmless.
+/// an id that names no claim is dropped. A lookup that fails is an error: the
+/// run says so and can be repeated, every write before it being idempotent.
 #[allow(dead_code)]
 async fn link_resolutions(
     client: &reqwest::Client,
@@ -2259,7 +2416,7 @@ async fn link_resolutions(
 ) -> Result<usize, String> {
     let mut linked = 0;
     for uuid in &refs.claim_uuids {
-        if *uuid != pr_claim_id && claim_exists(client, endpoint, *uuid).await {
+        if *uuid != pr_claim_id && claim_exists(client, endpoint, *uuid).await? {
             link_edge(
                 client,
                 endpoint,
@@ -2273,7 +2430,7 @@ async fn link_resolutions(
         }
     }
     for n in &refs.pr_numbers {
-        for target in find_claims_citing_pr(client, endpoint, *n).await {
+        for target in find_claims_citing_pr(client, endpoint, *n).await? {
             if target != pr_claim_id {
                 link_edge(
                     client,
@@ -2431,12 +2588,12 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     let rev_range = args.rev_range.clone().ok_or("--rev-range required")?;
     let commits = parse_git_log_range(&args.repo, &rev_range)?;
 
-    // Resolution references (PR-level): UUID refs + PR-number citations from the
-    // PR body and commit messages. Computed up front so --dry-run can show the
+    // Resolution references (PR-level): the claims and PR numbers that the PR
+    // body and the commit claims say they resolve. Computed up front so --dry-run can show the
     // planned resolution targets, and reused by section 5 below.
     let mut ref_text = meta.body.clone();
     for c in &commits {
-        ref_text.push('\n');
+        ref_text.push_str("\n\n");
         ref_text.push_str(&c.claim_text);
     }
     let refs = extract_references(&ref_text);
@@ -2812,7 +2969,7 @@ async fn main() {
         println!("\n--- DRY RUN MODE ---");
         for (i, (packet, commit)) in packets.iter().zip(commits.iter()).enumerate() {
             let claim_preview = if packet.claim.content.len() > 80 {
-                format!("{}...", &packet.claim.content[..77])
+                format!("{}...", prefix_on_char_boundary(&packet.claim.content, 77))
             } else {
                 packet.claim.content.clone()
             };
@@ -2846,7 +3003,7 @@ async fn main() {
                 println!(
                     "  Edge: --[{}]--> {} (strength: {:.2})",
                     edge.relationship,
-                    &edge.target_hash[..12.min(edge.target_hash.len())],
+                    prefix_on_char_boundary(&edge.target_hash, 12),
                     edge.strength,
                 );
             }
@@ -2886,8 +3043,12 @@ async fn main() {
     )
     .await;
 
+    // Provenance the run could not record: the claims are stored all the same.
+    let mut provenance_failed = 0;
     if let Some(ref id) = activity_id {
         println!("Created activity: {id}");
+    } else {
+        provenance_failed += 1;
     }
 
     for (i, (packet, commit)) in packets.iter().zip(commits.iter()).enumerate() {
@@ -2903,157 +3064,40 @@ async fn main() {
             );
         }
 
-        match client
-            .post(&url)
-            .json(packet)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
-            .await
-        {
-            Ok(response) => {
-                let status = response.status();
-                if status.is_success() {
-                    match response.json::<SubmitResponse>().await {
-                        Ok(result) => {
-                            println!(
-                                "[{}/{}] Submitted: {} (truth={:.3})",
-                                i + 1,
-                                packets.len(),
-                                result.claim_id,
-                                result.truth_value,
-                            );
-                            tracker.record(commit, result.claim_id);
-                            submitted += 1;
+        let progress = format!("[{}/{}]", i + 1, packets.len());
+        match submit_with_retry(&client, &url, packet, &progress).await {
+            Submission::Stored(result) => {
+                println!(
+                    "{progress} Submitted: {} (truth={:.3})",
+                    result.claim_id, result.truth_value,
+                );
+                tracker.record(commit, result.claim_id);
+                submitted += 1;
 
-                            // Create edge: Activity --generated--> Claim
-                            if let Some(ref act_id) = activity_id {
-                                create_prov_edge(
-                                    &client,
-                                    &args.endpoint,
-                                    *act_id,
-                                    "activity",
-                                    result.claim_id,
-                                    "claim",
-                                    "generated",
-                                )
-                                .await;
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("[{}/{}] Response parse error: {e}", i + 1, packets.len());
-                            failed += 1;
-                        }
+                // Create edge: Activity --generated--> Claim
+                if let Some(act_id) = activity_id {
+                    if let Err(e) = create_prov_edge(
+                        &client,
+                        &args.endpoint,
+                        act_id,
+                        "activity",
+                        result.claim_id,
+                        "claim",
+                        "generated",
+                    )
+                    .await
+                    {
+                        eprintln!("{progress} Provenance edge not created: {e}");
+                        provenance_failed += 1;
                     }
-                } else if status.as_u16() == 400 {
-                    let body = response.text().await.unwrap_or_default();
-                    eprintln!(
-                        "[{}/{}] Validation error (skipping): {body}",
-                        i + 1,
-                        packets.len(),
-                    );
-                    skipped += 1;
-                } else if status.as_u16() == 429 {
-                    eprintln!("[{}/{}] Rate limited, waiting...", i + 1, packets.len());
-                    // Exponential backoff: 1s, 2s, 4s
-                    for delay in [1, 2, 4] {
-                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                        let retry = client
-                            .post(&url)
-                            .json(packet)
-                            .timeout(std::time::Duration::from_secs(30))
-                            .send()
-                            .await;
-                        if let Ok(resp) = retry {
-                            if resp.status().is_success() {
-                                if let Ok(result) = resp.json::<SubmitResponse>().await {
-                                    println!(
-                                        "[{}/{}] Submitted (retry): {} (truth={:.3})",
-                                        i + 1,
-                                        packets.len(),
-                                        result.claim_id,
-                                        result.truth_value,
-                                    );
-                                    tracker.record(commit, result.claim_id);
-                                    submitted += 1;
-                                    if let Some(ref act_id) = activity_id {
-                                        create_prov_edge(
-                                            &client,
-                                            &args.endpoint,
-                                            *act_id,
-                                            "activity",
-                                            result.claim_id,
-                                            "claim",
-                                            "generated",
-                                        )
-                                        .await;
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                } else if status.is_server_error() {
-                    let body = response.text().await.unwrap_or_default();
-                    eprintln!(
-                        "[{}/{}] Server error (HTTP {status}): {body}",
-                        i + 1,
-                        packets.len(),
-                    );
-                    // Retry up to 3 times with backoff
-                    let mut retried = false;
-                    for delay in [1, 2, 4] {
-                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                        let retry = client
-                            .post(&url)
-                            .json(packet)
-                            .timeout(std::time::Duration::from_secs(30))
-                            .send()
-                            .await;
-                        if let Ok(resp) = retry {
-                            if resp.status().is_success() {
-                                if let Ok(result) = resp.json::<SubmitResponse>().await {
-                                    println!(
-                                        "[{}/{}] Submitted (retry): {} (truth={:.3})",
-                                        i + 1,
-                                        packets.len(),
-                                        result.claim_id,
-                                        result.truth_value,
-                                    );
-                                    tracker.record(commit, result.claim_id);
-                                    submitted += 1;
-                                    retried = true;
-                                    if let Some(ref act_id) = activity_id {
-                                        create_prov_edge(
-                                            &client,
-                                            &args.endpoint,
-                                            *act_id,
-                                            "activity",
-                                            result.claim_id,
-                                            "claim",
-                                            "generated",
-                                        )
-                                        .await;
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    if !retried {
-                        failed += 1;
-                    }
-                } else {
-                    let body = response.text().await.unwrap_or_default();
-                    eprintln!(
-                        "[{}/{}] Failed (HTTP {status}): {body}",
-                        i + 1,
-                        packets.len(),
-                    );
-                    failed += 1;
                 }
             }
-            Err(e) => {
-                eprintln!("[{}/{}] Connection error: {e}", i + 1, packets.len());
+            Submission::Invalid(body) => {
+                eprintln!("{progress} Validation error (skipping): {body}");
+                skipped += 1;
+            }
+            Submission::Failed(e) => {
+                eprintln!("{progress} Failed: {e}");
                 failed += 1;
             }
         }
@@ -3083,7 +3127,7 @@ async fn main() {
 
     // Complete the activity record
     if let Some(ref act_id) = activity_id {
-        complete_activity(
+        let completed = complete_activity(
             &client,
             &args.endpoint,
             *act_id,
@@ -3094,18 +3138,99 @@ async fn main() {
             }),
         )
         .await;
+        if let Err(e) = completed {
+            eprintln!("Warning: failed to complete activity: {e}");
+            provenance_failed += 1;
+        }
     }
 
+    if provenance_failed > 0 {
+        println!("\nProvenance records failed: {provenance_failed}");
+    }
     println!("\nIngestion complete.");
 
-    if failed > 0 {
+    if failed > 0 || provenance_failed > 0 {
         std::process::exit(1);
+    }
+}
+
+// =============================================================================
+// PACKET SUBMISSION
+// =============================================================================
+
+/// How the submission of one packet ended.
+enum Submission {
+    Stored(SubmitResponse),
+    /// Refused as invalid (400): sending it again would not help.
+    Invalid(String),
+    Failed(String),
+}
+
+/// Submit one packet. A 429 or a 5xx is tried again after 1, 2 and 4 seconds;
+/// a packet still refused then is a failed one.
+async fn submit_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    packet: &EpistemicPacket,
+    progress: &str,
+) -> Submission {
+    let mut delays = [1, 2, 4].into_iter();
+    loop {
+        let sent = client
+            .post(url)
+            .json(packet)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(e) => return Submission::Failed(format!("connection error: {e}")),
+        };
+        let status = response.status();
+        if status.is_success() {
+            return match response.json().await {
+                Ok(result) => Submission::Stored(result),
+                Err(e) => Submission::Failed(format!("response parse error: {e}")),
+            };
+        }
+        let body = response.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            return Submission::Invalid(body);
+        }
+        let error = format!("HTTP {status}: {body}");
+        let retryable =
+            status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+        match delays.next().filter(|_| retryable) {
+            Some(delay) => {
+                eprintln!("{progress} {error}; trying again in {delay} s");
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            }
+            None => return Submission::Failed(error),
+        }
     }
 }
 
 // =============================================================================
 // PROV-O ACTIVITY HELPERS
 // =============================================================================
+
+/// Send a provenance request whose answer body is not needed.
+///
+/// # Errors
+/// No answer, or any status other than success.
+async fn send_prov(request: reqwest::RequestBuilder) -> Result<(), String> {
+    let resp = request
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(format!("HTTP {status}: {body}"))
+}
 
 /// Create a PROV-O Activity record via the API. Returns the activity ID on success.
 async fn create_activity(
@@ -3136,7 +3261,13 @@ async fn create_activity(
             struct ActivityResp {
                 id: Uuid,
             }
-            resp.json::<ActivityResp>().await.ok().map(|r| r.id)
+            match resp.json::<ActivityResp>().await {
+                Ok(r) => Some(r.id),
+                Err(e) => {
+                    eprintln!("Warning: activity created, but its answer was not read: {e}");
+                    None
+                }
+            }
         }
         Ok(resp) => {
             let status = resp.status();
@@ -3157,19 +3288,10 @@ async fn complete_activity(
     endpoint: &str,
     activity_id: Uuid,
     properties: serde_json::Value,
-) {
+) -> Result<(), String> {
     let url = format!("{endpoint}/api/v1/activities/{activity_id}/complete");
     let body = serde_json::json!({ "properties": properties });
-
-    if let Err(e) = client
-        .put(&url)
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-    {
-        eprintln!("Warning: failed to complete activity: {e}");
-    }
+    send_prov(client.put(&url).json(&body)).await
 }
 
 /// Create a provenance edge (Activity --> Entity) via the API.
@@ -3181,7 +3303,7 @@ async fn create_prov_edge(
     target_id: Uuid,
     target_type: &str,
     relationship: &str,
-) {
+) -> Result<(), String> {
     let url = format!("{endpoint}/api/v1/edges");
     let body = serde_json::json!({
         "source_id": source_id,
@@ -3191,16 +3313,7 @@ async fn create_prov_edge(
         "relationship": relationship,
         "properties": { "prov_type": format!("prov:{relationship}") },
     });
-
-    if let Err(e) = client
-        .post(&url)
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-    {
-        eprintln!("Warning: failed to create prov edge: {e}");
-    }
+    send_prov(client.post(&url).json(&body)).await
 }
 
 // =============================================================================

@@ -509,7 +509,7 @@ async fn main() {
         // plan EL-8), so its pool declares the recorder, migration 125's second
         // key. Sizing and statement timeout are EPIGRAPH_DB_MAX_CONNECTIONS
         // and EPIGRAPH_DB_STATEMENT_TIMEOUT_MS (read at the top of `main`;
-        // unset, `ScopedPoolOptions::default()`'s ten and none).
+        // unset, ten and five minutes).
         let scoped = epigraph_db::ScopedPool::connect_recording_elevated_access(
             &database_url,
             guc_mode,

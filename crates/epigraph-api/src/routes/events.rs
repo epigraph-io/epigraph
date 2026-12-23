@@ -283,11 +283,18 @@ pub struct SnapshotResponse {
     pub version: i64,
     /// Current latest version in the store
     pub current_version: i64,
-    /// All events up to the requested version
+    /// The events at or below the requested version, highest version first, at
+    /// most [`MAX_SNAPSHOT_EVENTS`]
     pub events: Vec<GraphEvent>,
     /// Number of events in this snapshot
     pub event_count: usize,
+    /// Whether older events were left out: ask again for the version below the
+    /// last event's `graph_version`
+    pub truncated: bool,
 }
+
+/// The most events one [`SnapshotResponse`] carries.
+pub const MAX_SNAPSHOT_EVENTS: usize = 1000;
 
 // ── Validation constants ─────────────────────────────────────────────────────
 
@@ -448,6 +455,7 @@ pub async fn list_events(
                 actor_id: None, // not part of the public filter
                 group_id: filter.group_id,
                 cursor,
+                max_version: None,
                 limit: overfetch as i64,
             },
         )
@@ -811,9 +819,12 @@ pub async fn create_event(
 /// is not classified — recorded
 /// as `F-PR25-event-suppression-is-claims-keyed-only`.
 ///
-/// The `version + 1` limit below fetches a superset and filters client-side.
-/// That is pre-existing and is tracked as `F-graph-snapshot-scan-cost`, not
-/// something PR-25 introduced or fixed.
+/// # Bounded (backlog 8ec97b71)
+///
+/// The version bound and the cut to [`MAX_SNAPSHOT_EVENTS`] both run in SQL,
+/// newest version first. `truncated` says older events were left out; a caller
+/// replaying the whole log asks again for one below the last event's
+/// `graph_version`.
 ///
 /// The signature is **not** `#[cfg]`-split; see `list_events`'s doc for why.
 pub async fn graph_snapshot(
@@ -844,23 +855,24 @@ pub async fn graph_snapshot(
             });
         }
 
-        // Fetch all events up to version via the event list (filter by version not yet in repo,
-        // so we fetch all and filter client-side for now)
-        let rows = epigraph_db::EventRepository::list(
+        // One more than is served, so a cut snapshot says so.
+        let mut rows = epigraph_db::EventRepository::list_query(
             &_state.db_pool,
             &viewer,
-            None,
-            None,
-            None,
-            version + 1,
+            &epigraph_db::EventQuery {
+                max_version: Some(version),
+                limit: MAX_SNAPSHOT_EVENTS as i64 + 1,
+                ..epigraph_db::EventQuery::default()
+            },
         )
         .await
         .map_err(|e| ApiError::InternalError {
             message: format!("Failed to fetch events for snapshot: {e}"),
         })?;
+        let truncated = rows.len() > MAX_SNAPSHOT_EVENTS;
+        rows.truncate(MAX_SNAPSHOT_EVENTS);
         let events: Vec<GraphEvent> = rows
             .into_iter()
-            .filter(|r| r.graph_version <= version)
             .map(|r| GraphEvent {
                 id: r.id,
                 event_type: r.event_type,
@@ -877,6 +889,7 @@ pub async fn graph_snapshot(
             current_version: current,
             events,
             event_count,
+            truncated,
         }))
     }
     #[cfg(not(feature = "db"))]
@@ -891,7 +904,10 @@ pub async fn graph_snapshot(
             });
         }
 
-        let events = store.get_up_to_version(version).await;
+        let mut events = store.get_up_to_version(version).await;
+        events.sort_by_key(|e| std::cmp::Reverse(e.graph_version));
+        let truncated = events.len() > MAX_SNAPSHOT_EVENTS;
+        events.truncate(MAX_SNAPSHOT_EVENTS);
         let event_count = events.len();
 
         Ok(Json(SnapshotResponse {
@@ -899,6 +915,7 @@ pub async fn graph_snapshot(
             current_version: current,
             events,
             event_count,
+            truncated,
         }))
     }
 }

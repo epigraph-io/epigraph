@@ -37,6 +37,53 @@ pub struct ReasoningEdge {
     pub strength: f64,
 }
 
+/// A support and a refutation of one target contradict only when BOTH are
+/// stronger than this.
+pub const CONTRADICTION_MIN_STRENGTH: f64 = 0.3;
+
+/// Which way one BBA points for the hypothesis `hypothesis`, as an edge
+/// relationship (`"supports"` / `"refutes"`) and its strength in `(0, 1]`.
+///
+/// - For: `Bel({hypothesis})`.
+/// - Against: the mass on focal elements that exclude the hypothesis, both the
+///   positive ones without it and the complements that name it (`~{h}`, which
+///   `epigraph_ds::measures::belief` does not count). Mass wholly on
+///   `undecided` (the frame's "uncertain" hypothesis, where it has one) says
+///   neither. Mass on the whole frame is ignorance and conflict mass is no
+///   verdict, so neither is counted.
+///
+/// The strength is the difference: evidence split evenly points nowhere.
+/// `None` when it is not above [`CONTRADICTION_MIN_STRENGTH`], which covers a
+/// vacuous or nearly vacuous BBA: no edge that weak can contradict anything.
+#[must_use]
+pub fn evidence_direction(
+    bba: &epigraph_ds::MassFunction,
+    hypothesis: usize,
+    undecided: Option<usize>,
+) -> Option<(&'static str, f64)> {
+    let (mut support, mut against) = (0.0_f64, 0.0_f64);
+    for (element, &mass) in bba.masses() {
+        let holds = element.subset.contains(&hypothesis);
+        if element.complement {
+            if holds {
+                against += mass;
+            }
+        } else if holds {
+            if element.subset.len() == 1 {
+                support += mass;
+            }
+        } else if element.subset.iter().any(|h| Some(*h) != undecided) {
+            against += mass;
+        }
+    }
+    let net = support - against;
+    if net.abs() <= CONTRADICTION_MIN_STRENGTH {
+        return None;
+    }
+    let relationship = if net > 0.0 { "supports" } else { "refutes" };
+    Some((relationship, net.abs().min(1.0)))
+}
+
 // ---------------------------------------------------------------------------
 // Internal: f64 wrapper for Ascent compatibility
 // ---------------------------------------------------------------------------
@@ -77,7 +124,7 @@ impl Hash for Strength {
     missing_docs
 )]
 mod datalog {
-    use super::Strength;
+    use super::{Strength, CONTRADICTION_MIN_STRENGTH};
     use ascent::aggregators::count;
     use ascent::ascent;
     use uuid::Uuid;
@@ -163,7 +210,7 @@ mod datalog {
         contradiction(a, b, target, s1, s2) <--
             supports(a, target, s1),
             refutes(b, target, s2),
-            if s1.0 > 0.3 && s2.0 > 0.3;
+            if s1.0 > CONTRADICTION_MIN_STRENGTH && s2.0 > CONTRADICTION_MIN_STRENGTH;
 
         // == Elaboration chains ===============================================
 
@@ -945,5 +992,47 @@ mod tests {
                 .any(|c| c.claim_a == id(4) && c.target == id(3)),
             "E2 should be in contradiction with refuter via corroboration"
         );
+    }
+
+    // ── evidence_direction ─────────────────────────────────────────────────
+
+    /// A BBA on a three-hypothesis frame, from `submit_evidence`-style keys.
+    fn bba(masses: serde_json::Value) -> epigraph_ds::MassFunction {
+        let names = ["supported", "refuted", "uncertain"].map(String::from);
+        let frame = epigraph_ds::FrameOfDiscernment::new("f", names.to_vec()).expect("frame");
+        epigraph_ds::MassFunction::from_json_masses(frame, &masses).expect("masses")
+    }
+
+    #[test]
+    fn evidence_direction_follows_the_mass() {
+        use serde_json::json;
+        let dir = |masses, h, undecided| {
+            evidence_direction(&bba(masses), h, undecided)
+                .map(|(rel, s)| (rel, (s * 1e6).round() / 1e6))
+        };
+        let support = json!({"0": 0.8, "0,1,2": 0.2});
+        assert_eq!(dir(support.clone(), 0, None), Some(("supports", 0.8)));
+        // The same mass is against the claim that asserts hypothesis 1.
+        assert_eq!(dir(support, 1, None), Some(("refutes", 0.8)));
+        assert_eq!(
+            dir(json!({"1": 0.5, "1,2": 0.3, "0,1,2": 0.2}), 0, None),
+            Some(("refutes", 0.8))
+        );
+        // "Not hypothesis 0", open world included.
+        let not_0 = json!({"~0": 0.7, "0,1,2": 0.3});
+        assert_eq!(dir(not_0.clone(), 0, None), Some(("refutes", 0.7)));
+        assert_eq!(dir(not_0, 1, None), None, "not-0 does not assert 1");
+        // Both ways: only the difference points anywhere.
+        assert_eq!(
+            dir(json!({"0": 0.7, "1": 0.2, "0,1,2": 0.1}), 0, None),
+            Some(("supports", 0.5))
+        );
+        assert_eq!(dir(json!({"0": 0.5, "1": 0.5}), 0, None), None);
+        // Ignorance is no verdict, however it is written.
+        assert_eq!(dir(json!({"0,1,2": 1.0}), 0, None), None);
+        assert_eq!(dir(json!({"1": 0.1, "0,1,2": 0.9}), 0, None), None);
+        let uncertain = json!({"2": 0.9, "0,1,2": 0.1});
+        assert_eq!(dir(uncertain.clone(), 0, Some(2)), None);
+        assert_eq!(dir(uncertain, 0, None), Some(("refutes", 0.9)));
     }
 }

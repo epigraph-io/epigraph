@@ -32,10 +32,36 @@ impl ScopeLimitation {
 }
 
 /// Direction of evidence relative to the hypothesis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Read from a request or a command line as exactly `supports` or `refutes`.
+/// Any other spelling is an error, never one of the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EvidenceDirection {
     Supports,
     Refutes,
+}
+
+impl EvidenceDirection {
+    /// The spelling it is read from and stored as.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Supports => "supports",
+            Self::Refutes => "refutes",
+        }
+    }
+}
+
+impl std::str::FromStr for EvidenceDirection {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        [Self::Supports, Self::Refutes]
+            .into_iter()
+            .find(|direction| direction.as_str() == text)
+            .ok_or_else(|| format!("unknown direction {text:?}: expected `supports` or `refutes`"))
+    }
 }
 
 /// Input parameters for building an error-derived mass function.

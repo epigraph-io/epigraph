@@ -343,6 +343,10 @@ pub struct WorkflowIngestExecutionResult {
     /// row when [`Self::row_created`]; `None` on an idempotent re-ingest
     /// (nothing created).
     pub decl: Option<epigraph_core::TenancyDecl>,
+    /// Why the plan this call created is private, when nothing was declared
+    /// or inherited and the caller's default is not a team
+    /// ([`crate::owner::CallerOwner::note`]). `None` otherwise.
+    pub visibility_note: Option<String>,
     /// `true` exactly when THIS call's row insert created the `workflows`
     /// row (`WorkflowRepository::insert_root`'s own answer). `false` on a
     /// re-ingest and on a walk admitted under a row that already existed
@@ -354,6 +358,15 @@ pub struct WorkflowIngestExecutionResult {
 }
 
 impl WorkflowIngestExecutionResult {
+    /// The `(visibility, owner group)` of what this call created, in the
+    /// `tenancy` parameter's words (`group` / `public`); `None` when it
+    /// created nothing.
+    #[must_use]
+    pub fn landed(&self) -> Option<(&'static str, Uuid)> {
+        self.decl
+            .and_then(|d| Some((d.visibility_bind()?, d.owner_group_bind()?)))
+    }
+
     /// Every claim this run left current without a vector: the ones it
     /// [`inserted`](Self::inserted) and the ones it [`revived`](Self::revived).
     /// What a caller embeds post-commit (CLAUDE.md "Embedding policy").
@@ -562,9 +575,14 @@ pub async fn execute_workflow_ingest_plan(
 ///   it would publish the lineage.
 /// * Otherwise [`crate::owner::resolve_caller_owner`]: a new generation of a
 ///   PUBLIC lineage stays public, in the lineage's owner group when the caller
-///   writes it, else in the caller's own group; a new lineage is private to
-///   the caller's one team group, else to its default group. The parent link
-///   is kept whatever the group.
+///   writes it, else in the caller's own group; a new lineage lands where a
+///   claim the caller submits without naming a visibility lands (its default
+///   team, else private, with
+///   [`WorkflowIngestExecutionResult::visibility_note`]). The parent link is
+///   kept whatever the group.
+/// * A plan written under a row that already exists (`admitted`, below) and
+///   declares nothing takes THAT ROW's tenancy, as an inherited one, so the
+///   row, its claims and its edges stay together.
 ///
 /// Claims the walk reuses keep their tenancy; a declared ingest reports those
 /// of another tenancy in [`WorkflowIngestExecutionResult::reused_items`]. A
@@ -666,7 +684,10 @@ pub async fn execute_workflow_ingest_plan_in_group(
 /// head, then the row the ingest links as its parent
 /// (`WorkflowRepository::ingest_anchors`, the anchors the callers' authority
 /// check reads, in the same order). Both fields are `None` for a re-ingest or
-/// a brand-new lineage. Read on the plan walk's own (stamped) transaction.
+/// a brand-new lineage. When the walk was `admitted` over an existing row that
+/// carries no plan, that row is the one anchor: the claims written under it
+/// take its tenancy, not the caller's default, which would split the plan.
+/// Read on the plan walk's own (stamped) transaction.
 #[derive(Debug, Default)]
 struct InheritedTenancy {
     /// The group of the first GROUP-visibility anchor (ruling R-98 Q6(a)):
@@ -680,6 +701,7 @@ struct InheritedTenancy {
 async fn inherited_generation_tenancy(
     conn: &mut sqlx::PgConnection,
     extraction: &WorkflowExtraction,
+    admitted: Option<Uuid>,
 ) -> Result<InheritedTenancy, IngestExecutorError> {
     let anchors = WorkflowRepository::ingest_anchors(
         &mut *conn,
@@ -689,13 +711,12 @@ async fn inherited_generation_tenancy(
     )
     .await?;
     let mut inherited = InheritedTenancy::default();
-    if anchors.existing.is_some() {
-        return Ok(inherited);
-    }
-    for anchor in [anchors.lineage_head, anchors.linked_parent]
-        .into_iter()
-        .flatten()
-    {
+    let sources = match anchors.existing {
+        None => [anchors.lineage_head, anchors.linked_parent],
+        Some(row) if admitted == Some(row) => [Some(row), None],
+        Some(_) => return Ok(inherited),
+    };
+    for anchor in sources.into_iter().flatten() {
         if let Some((visibility, group)) =
             WorkflowRepository::tenancy_of(&mut *conn, anchor).await?
         {
@@ -841,7 +862,7 @@ async fn execute_plan(
             }
         }
     }
-    let inherited = inherited_generation_tenancy(&mut *conn, extraction).await?;
+    let inherited = inherited_generation_tenancy(&mut *conn, extraction, admitted).await?;
     // Declaring PUBLIC on a new generation of a group-private lineage would
     // publish the lineage: refused, before anything is written. (Declaring
     // another GROUP the caller writes moves the generation, privately.)
@@ -986,14 +1007,20 @@ async fn execute_plan(
     // The `workflows` row takes the same declaration (ruling R-74, migration
     // 183): the row is the plan's, and its tenancy is what every reader of
     // the plan and the outcome report decide on.
+    let mut visibility_note = None;
     let (author_id, decl) = match caller_agent {
         Some(agent) => {
             let decl = match declared {
                 Some(decl) => decl,
                 None => {
-                    crate::owner::resolve_caller_owner(&mut *conn, agent, inherited.public_owner)
-                        .await?
-                        .decl
+                    let owner = crate::owner::resolve_caller_owner(
+                        &mut *conn,
+                        agent,
+                        inherited.public_owner,
+                    )
+                    .await?;
+                    visibility_note = owner.note;
+                    owner.decl
                 }
             };
             (agent, decl)
@@ -1515,6 +1542,7 @@ async fn execute_plan(
         author_id: Some(author_id),
         reused_items,
         decl: Some(decl),
+        visibility_note,
         row_created,
     })
 }
@@ -1582,6 +1610,7 @@ async fn already_ingested_result(
         author_id: None,
         reused_items,
         decl: None,
+        visibility_note: None,
         row_created: false,
     }))
 }

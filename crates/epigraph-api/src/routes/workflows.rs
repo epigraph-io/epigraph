@@ -460,7 +460,8 @@ fn slugify_goal(s: &str) -> String {
 /// `WorkflowExtraction` (single `"Body"` phase, thesis = goal) and runs
 /// `execute_workflow_ingest_plan_in_group` AS THE CALLER (the request's
 /// principal authors every claim). Without `tenancy` the workflow is private
-/// to its owner group: the caller's one team group, else its default group;
+/// to its owner group: where the caller's undeclared claims land (its default
+/// team, else private to its home group, with a `visibility_note`);
 /// `tenancy` declares a group or, explicitly, public (see
 /// [`IngestWorkflowRequest`]). Each step becomes a first-class claim.
 /// Idempotent on `(slugify(goal), generation=0)`: a re-store writes nothing,
@@ -712,7 +713,7 @@ pub async fn store_workflow(
         "step_count": request.steps.len(),
         "already_ingested": result.already_ingested,
     });
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "workflow_id": result.workflow_id,
         "canonical_name": result.canonical_name,
         "goal": request.goal,
@@ -722,6 +723,7 @@ pub async fn store_workflow(
         "already_ingested": result.already_ingested,
         "matched_existing": false,
     });
+    report_workflow_tenancy(&mut body, &result);
     // `events` has no row security: every reader of the event stream sees a
     // row's payload. So the event announces only a workflow this call CREATED
     // as PUBLIC; a group-private plan's goal and id stay with its group.
@@ -736,6 +738,25 @@ pub async fn store_workflow(
     }
 
     Ok(Json(body))
+}
+
+/// Say in a workflow write's answer where what it created landed
+/// (`visibility`, `owner_group_id`, in the `tenancy` parameter's words) and,
+/// when nothing was declared and it fell back to private, why
+/// (`visibility_note`). Nothing is added when nothing was created. The MCP
+/// twins return the same three fields.
+#[cfg(feature = "db")]
+fn report_workflow_tenancy(
+    body: &mut serde_json::Value,
+    result: &epigraph_ingest_executor::WorkflowIngestExecutionResult,
+) {
+    if let Some((visibility, owner_group_id)) = result.landed() {
+        body["visibility"] = visibility.into();
+        body["owner_group_id"] = owner_group_id.to_string().into();
+    }
+    if let Some(note) = &result.visibility_note {
+        body["visibility_note"] = note.as_str().into();
+    }
 }
 
 /// Record a workflow ingest's embed opt-out (migration 382, backlog 58b5433e)
@@ -2577,15 +2598,21 @@ pub async fn deprecate_workflow(
     let caller = viewer.principal().ok_or_else(|| ApiError::Unauthorized {
         reason: "deprecate_workflow requires a caller principal".into(),
     })?;
+    // The ids whose claim is public and whose hierarchical row, when there is
+    // one, is public too: what the event below may speak of.
+    let mut public_ids: Vec<Uuid> = Vec::new();
     for id in &ids_to_deprecate {
-        let group = epigraph_db::ClaimRepository::tenancy_of_conn(&mut tx, &viewer, &[*id])
+        let claim_tenancy = epigraph_db::ClaimRepository::tenancy_of_conn(&mut tx, &viewer, &[*id])
             .await
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to read workflow claim {id}'s owner group: {e}"),
             })?
             .into_iter()
-            .next()
-            .map(|(_, _, owner)| owner);
+            .next();
+        let claim_public = claim_tenancy
+            .as_ref()
+            .is_some_and(|(_, v, _)| v == "public");
+        let group = claim_tenancy.map(|(_, _, owner)| owner);
         if !caller_admins(&mut tx, caller, group).await? {
             return Err(ApiError::Forbidden {
                 reason: format!(
@@ -2598,11 +2625,15 @@ pub async fn deprecate_workflow(
         // The hierarchical row sharing the id, as this transaction's stamp
         // reaches it (the same reach `retire_if_live` has), when it is live
         // and owned by another group than the claim.
-        let row_group = epigraph_db::WorkflowRepository::tenancy_of(&mut *tx, *id)
+        let row_tenancy = epigraph_db::WorkflowRepository::tenancy_of(&mut *tx, *id)
             .await
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to read workflow {id}'s owner group: {e}"),
-            })?
+            })?;
+        if claim_public && row_tenancy.as_ref().is_none_or(|(v, _)| v == "public") {
+            public_ids.push(*id);
+        }
+        let row_group = row_tenancy
             .map(|(_, owner)| owner)
             .filter(|owner| Some(*owner) != group);
         if let Some(row_group) = row_group {
@@ -2717,19 +2748,23 @@ pub async fn deprecate_workflow(
         message: format!("Failed to commit the deprecation: {e}"),
     })?;
 
-    // Emit event
-    let _ = epigraph_db::EventRepository::insert(
-        &state.db_pool,
-        "workflow.deprecated",
-        None,
-        &serde_json::json!({
-            "workflow_id": workflow_id,
-            "reason": params.reason,
-            "cascade": cascade,
-            "deprecated_count": ids_to_deprecate.len(),
-        }),
-    )
-    .await;
+    // As for `workflow.created`, the event announces only a PUBLIC workflow, and
+    // counts only the public ones a cascade retired; a group's own retirement,
+    // its id and its reason stay with the group.
+    if public_ids.contains(&workflow_id) {
+        let _ = epigraph_db::EventRepository::insert(
+            &state.db_pool,
+            "workflow.deprecated",
+            None,
+            &serde_json::json!({
+                "workflow_id": workflow_id,
+                "reason": params.reason,
+                "cascade": cascade,
+                "deprecated_count": public_ids.len(),
+            }),
+        )
+        .await;
+    }
 
     Ok(Json(serde_json::json!({
         "deprecated_ids": ids_to_deprecate,
@@ -2888,8 +2923,9 @@ pub async fn record_behavioral_execution(
 ///   creates; `{"visibility": "public", "owner_group_id": G}` declares
 ///   `('public', G)`, the only way to publish a new workflow. The caller must
 ///   write G either way. Absent: a new workflow is private to the caller's
-///   owner group (its one team group, else its default group), and a new
-///   generation keeps its lineage's visibility.
+///   owner group (the team its undeclared claims default to, else its home
+///   group, with a `visibility_note` in the answer), and a new generation
+///   keeps its lineage's visibility.
 /// * `embed`: `false` embeds nothing (default `true`). It is stored on the
 ///   workflow row (`embed_opt_out`, migration 382): a new generation inherits
 ///   it, and `add_step` / `evolve_step` on the workflow embed nothing either.
@@ -3050,8 +3086,8 @@ async fn ingest_goal_match(
 /// principal and stamped from its viewer. Without `tenancy` the tenancy is
 /// `epigraph_ingest_executor::owner`'s order: a new generation of a public
 /// lineage stays public (in the lineage's group when the caller writes it,
-/// else in the caller's own); a new workflow is private to the caller's one
-/// live team group, else to its default group.
+/// else in the caller's own); a new workflow lands where the caller's
+/// undeclared claims do (its default team, else private with a note).
 #[cfg(feature = "db")]
 #[utoipa::path(
     post,
@@ -3274,6 +3310,7 @@ pub async fn ingest_workflow(
         "already_ingested": result.already_ingested,
         "matched_existing": false,
     });
+    report_workflow_tenancy(&mut body, &result);
     if declared.is_some() {
         body["reused_items"] = result
             .reused_items

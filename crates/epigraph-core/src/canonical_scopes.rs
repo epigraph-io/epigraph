@@ -256,6 +256,20 @@ pub fn read_only_scopes() -> Vec<String> {
 /// Canonical client name → scope-set lookup. Used by `bootstrap_clients`.
 pub const CANONICAL_CLIENT_NAMES: &[&str] = &["epigraph-admin", "epigraph-ro", "epigraph-wo"];
 
+/// Whether `name` is one of [`CANONICAL_CLIENT_NAMES`], ignoring ASCII case and
+/// surrounding whitespace.
+///
+/// Those names belong to the service clients `bootstrap_clients` provisions, so
+/// no other path that creates an `oauth_clients` row stores one under them
+/// (`POST /oauth/register`, external sign-in, `POST /api/v1/agents` with a
+/// login).
+#[must_use]
+pub fn is_reserved_client_name(name: &str) -> bool {
+    CANONICAL_CLIENT_NAMES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(name.trim()))
+}
+
 /// Resolve a canonical client name to its scope set. Returns `None` for
 /// unknown names.
 pub fn scopes_for(name: &str) -> Option<Vec<String>> {

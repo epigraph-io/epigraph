@@ -100,7 +100,7 @@ async fn act_does_not_rewrite_the_verdict_of_a_decided_candidate(pool: PgPool) {
     let repo = MatchCandidateRepo::new(pool.clone());
 
     // Night 1 — staged for review with a `contradicts` verdict.
-    let policy1 = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), false);
+    let policy1 = Policy::new(pool.clone(), Uuid::new_v4(), false);
     policy1
         .act(
             PolicyAction::WriteContradicts,
@@ -140,7 +140,7 @@ async fn act_does_not_rewrite_the_verdict_of_a_decided_candidate(pool: PgPool) {
     // `"derives_from"`, which reached `Distinct` only because that vocabulary
     // string had no arm (issue #388). It now maps to `Overlapping`, so the
     // literal would no longer express "the verifier said no".
-    let policy2 = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), false);
+    let policy2 = Policy::new(pool.clone(), Uuid::new_v4(), false);
     policy2
         .act(
             PolicyAction::Reject,
@@ -210,7 +210,7 @@ async fn act_still_updates_the_verdict_of_an_undecided_candidate(pool: PgPool) {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     let repo = MatchCandidateRepo::new(pool.clone());
 
-    let policy = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), false);
+    let policy = Policy::new(pool.clone(), Uuid::new_v4(), false);
     policy
         .act(
             PolicyAction::Reject,
@@ -268,7 +268,7 @@ async fn act_with_no_verdict_preserves_an_existing_one(pool: PgPool) {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     let repo = MatchCandidateRepo::new(pool.clone());
 
-    let policy = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), false);
+    let policy = Policy::new(pool.clone(), Uuid::new_v4(), false);
     policy
         .act(
             PolicyAction::AutoPromote,
@@ -306,5 +306,135 @@ async fn act_with_no_verdict_preserves_an_existing_one(pool: PgPool) {
         0,
         "not attempting a verdict is not a suppression — counting it would make \
          the telemetry fire on every unverified pair and drown the real signal"
+    );
+}
+
+/// Matcher edges between `a` and `b`, in either direction and any state.
+async fn edges_between(pool: &PgPool, a: Uuid, b: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM edges
+         WHERE (source_id = $1 AND target_id = $2) OR (source_id = $2 AND target_id = $1)",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(pool)
+    .await
+    .expect("edge count")
+}
+
+/// A decided candidate gets no edge from the matcher, whichever edge-writing
+/// action the re-scan asks for. The pair a person never ruled on still does:
+/// that half keeps the first from passing because nothing writes edges.
+#[sqlx::test(migrations = "../../migrations")]
+async fn act_writes_no_edge_for_a_decided_candidate(pool: PgPool) {
+    let agent = insert_agent(&pool).await;
+    let repo = MatchCandidateRepo::new(pool.clone());
+
+    for (action, relationship) in [
+        (PolicyAction::AutoPromote, "supports"),
+        (PolicyAction::WriteContradicts, "contradicts"),
+    ] {
+        for decided in ["rejected", "stale"] {
+            let a = insert_claim(&pool, agent).await;
+            let b = insert_claim(&pool, agent).await;
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let staged = repo
+                .upsert(
+                    lo,
+                    hi,
+                    0.7,
+                    serde_json::json!({}),
+                    "pending",
+                    None,
+                    Some("same"),
+                    Some("staged"),
+                )
+                .await
+                .expect("stage");
+            repo.set_status(staged.id, decided, Some(agent))
+                .await
+                .expect("decide");
+
+            let policy = Policy::new(pool.clone(), Uuid::new_v4(), true);
+            policy
+                .act(
+                    action,
+                    a,
+                    b,
+                    &features(0.95),
+                    Some(verdict(a, b, relationship, "re-scan")),
+                )
+                .await
+                .expect("re-scan act");
+
+            assert_eq!(
+                repo.get(staged.id).await.expect("get").status,
+                decided,
+                "the decision stands"
+            );
+            assert_eq!(
+                edges_between(&pool, a, b).await,
+                0,
+                "{action:?} on a pair decided `{decided}` must write no edge"
+            );
+        }
+
+        let a = insert_claim(&pool, agent).await;
+        let b = insert_claim(&pool, agent).await;
+        let policy = Policy::new(pool.clone(), Uuid::new_v4(), true);
+        policy
+            .act(
+                action,
+                a,
+                b,
+                &features(0.95),
+                Some(verdict(a, b, relationship, "first scan")),
+            )
+            .await
+            .expect("first act");
+        assert_eq!(
+            edges_between(&pool, a, b).await,
+            1,
+            "{action:?} on an undecided pair writes its edge"
+        );
+    }
+}
+
+/// A promotion is one unit: when the edge insert fails, the candidate row is
+/// not left `promoted` with no edge behind it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_edge_write_leaves_no_promoted_candidate(pool: PgPool) {
+    let agent = insert_agent(&pool).await;
+    let a = insert_claim(&pool, agent).await;
+    let b = insert_claim(&pool, agent).await;
+
+    for ddl in [
+        "CREATE FUNCTION refuse_edge_insert() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'edge insert refused by the test'; END $$",
+        "CREATE TRIGGER refuse_edge_insert BEFORE INSERT ON edges
+         FOR EACH ROW EXECUTE FUNCTION refuse_edge_insert()",
+    ] {
+        sqlx::query(ddl).execute(&pool).await.expect("ddl");
+    }
+
+    let policy = Policy::new(pool.clone(), Uuid::new_v4(), true);
+    let failed = policy
+        .act(
+            PolicyAction::AutoPromote,
+            a,
+            b,
+            &features(0.95),
+            Some(verdict(a, b, "supports", "same finding")),
+        )
+        .await;
+    assert!(failed.is_err(), "the refused edge insert must surface");
+
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM match_candidates")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(
+        rows, 0,
+        "a promotion whose edge failed must leave no candidate row behind"
     );
 }

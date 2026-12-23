@@ -231,7 +231,10 @@ Notes:
   - `refines` → `overlapping_but_distinct`
   - `contradicts` → `distinct` (and surfaces a contradiction signal — see §Failure Modes)
   - `derives_from` → `distinct` (related-but-not-same)
-- Verdict and rationale stored on the match-candidate row; never re-asked.
+- Verdict and rationale stored on the match-candidate row. A pair that has been
+  decided (`decided_at` set) is never re-asked: it is held back from the
+  verifier and counted in `RunReport::already_decided`. An undecided pair is
+  asked again when a sweep reaches it, so its row follows the latest answer.
 - **No answer is not a verdict.** `VerifierClient::verify` returns one *slot*
   per input pair (`Vec<Option<Verdict>>`); `None` means the verifier learned
   nothing about the pair — the model omitted it from the batch, the batch's LLM

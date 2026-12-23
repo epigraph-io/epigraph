@@ -1204,7 +1204,8 @@ impl LineageRepository {
     /// The root and its ancestor claim ids within `max_depth` (default 100),
     /// ancestors first, and whether a readable ancestor lies past the bound.
     ///
-    /// "Ancestor" means reached over an incoming edge whose relationship is in
+    /// "Ancestor" means reached over an incoming edge in force (a retracted one
+    /// is not followed) whose relationship is in
     /// [`ANCESTOR_ID_RELATIONSHIPS`] ([`LINEAGE_INCOMING`] compared
     /// lower-cased, [`ANCESTOR_DERIVATION_RELATIONSHIPS`] exactly, so a
     /// `paraphrase -DERIVED_FROM-> claim` row is not walked). A disputing claim
@@ -1249,12 +1250,12 @@ impl LineageRepository {
         // invisible claim re-enters through the recursive arm and is returned
         // in full, and `visibility_lint.rs` -- which checks that a marker is
         // present, not where -- would not catch it.
-        let sql = viewer.splice(
+        let template = format!(
             r#"
             WITH RECURSIVE lineage(frontier, visited, depth) AS (
                 SELECT ARRAY[claims.id], ARRAY[claims.id], 0
                 FROM claims WHERE id = $1
-                  /* {VISIBILITY:claims} */
+                  /* {{VISIBILITY:claims}} */
 
                 -- One row per BFS layer; the next layer is the frontier's
                 -- neighbours minus every claim already visited (see the SQL pattern
@@ -1272,8 +1273,8 @@ impl LineageRepository {
                                     AND (lower(e.relationship) = ANY($3::text[])
                                          OR e.relationship = ANY($4::text[]))
                         JOIN claims c ON e.source_id = c.id AND e.source_type = 'claim'
-                        WHERE true
-                          /* {VISIBILITY:c} */ /* {EDGE_VISIBILITY:e} */
+                        WHERE {in_force}
+                          /* {{VISIBILITY:c}} */ /* {{EDGE_VISIBILITY:e}} */
                         EXCEPT
                         SELECT unnest(w.visited)
                     ) AS ids
@@ -1286,8 +1287,9 @@ impl LineageRepository {
             CROSS JOIN LATERAL unnest(w.frontier) AS u(id)
             ORDER BY u.id
             "#,
-            5,
+            in_force = crate::repos::edge::EDGE_IN_FORCE,
         );
+        let sql = viewer.splice(&template, 5);
         let mut q = sqlx::query_as::<_, IdDepthRow>(&sql)
             .bind(claim_id)
             .bind(probe_depth(max_depth))

@@ -465,3 +465,49 @@ async fn it_refuses_without_a_maintenance_database_url(pool: PgPool) {
         r.stderr
     );
 }
+
+/// A capped run takes claims in id order, so the dry run previews the very
+/// claim the capped `--apply` then places. The higher id is stored first and
+/// is nearest the other theme, so "whichever row the scan meets" shows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_capped_run_takes_claims_in_id_order(pool: PgPool) {
+    let filer = agent(&pool).await;
+    let theme_a = theme(&pool, "d5f9829a theme A", AXIS_A).await;
+    let theme_b = theme(&pool, "d5f9829a theme B", AXIS_B).await;
+    let high = Uuid::from_u128(0xf000_0000_0000_4000_8000_0000_0000_0001);
+    let low = Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0001);
+    for (id, axis) in [(high, AXIS_A), (low, AXIS_B)] {
+        sqlx::query(
+            "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, embedding) \
+             VALUES ($1, $1::text, sha256($1::text::bytea), 0.6, $2, $3::vector)",
+        )
+        .bind(id)
+        .bind(filer)
+        .bind(vector(axis, 1))
+        .execute(&pool)
+        .await
+        .expect("seed claim");
+    }
+
+    let capped = ["--max-batches", "1", "--batch-size", "1"];
+    let dry = run_deployed(&pool, &capped).await;
+    assert_ok(&dry, "the capped dry run");
+    let would = dry.summary()["would_assign"].clone();
+    assert_eq!(would.as_array().map(Vec::len), Some(1), "{would}");
+    assert_eq!(
+        would[0]["theme_id"],
+        theme_b.to_string(),
+        "the preview takes the lowest id first: {would}"
+    );
+
+    let mut apply_args = vec!["--apply"];
+    apply_args.extend(capped);
+    let apply = run_deployed(&pool, &apply_args).await;
+    assert_ok(&apply, "the capped apply");
+    assert_eq!(theme_of(&pool, low).await, Some(theme_b), "the lowest id");
+    assert_eq!(theme_of(&pool, high).await, None, "the rest is untouched");
+
+    let rest = run_deployed(&pool, &apply_args).await;
+    assert_ok(&rest, "the next capped apply");
+    assert_eq!(theme_of(&pool, high).await, Some(theme_a), "the next id");
+}

@@ -103,8 +103,8 @@ pub async fn lineage_name_taken_conn(
 /// (the undeclared default, or a declared group) land on another team's
 /// public plan, or on a plan of another group the caller is also in. So the
 /// target tenancy is decided first, exactly as the ingest would: `declared`,
-/// else [`crate::owner::resolve_caller_owner`] for a new lineage (the caller's
-/// one team, else its own default). Only a head with the same
+/// else [`crate::owner::resolve_caller_owner`] for a new lineage (where the
+/// caller's undeclared writes land). Only a head with the same
 /// `(visibility, owner_group_id)` is a match. When the target cannot be
 /// resolved (an unbound author), nothing is matched and the ingest reports
 /// its own refusal.

@@ -185,15 +185,32 @@ async fn status_of(pool: &PgPool, candidate: Uuid) -> String {
 /// Run `retire_match_candidates --apply` over `candidates` as the non-superuser
 /// LOGIN roles; returns (exit code, stdout, stderr).
 async fn run_retire_apply(pool: &PgPool, candidates: &[Uuid]) -> (Option<i32>, String, String) {
+    let dump = temp_dump();
+    let out = run_retire(pool, candidates, &dump, &["--apply"]).await;
+    let _ = std::fs::remove_file(&dump);
+    out
+}
+
+fn temp_dump() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("u043-dump-{}.json", Uuid::new_v4().simple()))
+}
+
+/// As [`run_retire_apply`], with the `--dump` path and further arguments given.
+async fn run_retire(
+    pool: &PgPool,
+    candidates: &[Uuid],
+    dump: &std::path::Path,
+    args: &[&str],
+) -> (Option<i32>, String, String) {
     let (app_role, app_url) = create_login(pool, "epigraph_app").await;
     let (maint_role, maint_url) = create_login(pool, "epigraph_maintenance").await;
     let dir = std::env::temp_dir();
     let tag = Uuid::new_v4().simple().to_string();
     let ids = dir.join(format!("u043-ids-{tag}.txt"));
-    let dump = dir.join(format!("u043-dump-{tag}.json"));
     let body: String = candidates.iter().map(|c| format!("{c}\n")).collect();
     std::fs::write(&ids, body).expect("write the ids file");
-    let out = Command::new(RETIRE)
+    let mut command = Command::new(RETIRE);
+    command
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("DATABASE_URL", &app_url)
@@ -202,13 +219,15 @@ async fn run_retire_apply(pool: &PgPool, candidates: &[Uuid]) -> (Option<i32>, S
         .arg("--ids-file")
         .arg(&ids)
         .arg("--dump")
-        .arg(&dump)
-        .arg("--apply")
-        .current_dir(&dir)
-        .output()
+        .arg(dump)
+        .args(args)
+        .current_dir(&dir);
+    // Off the runtime: a test may hold a lock the binary waits for.
+    let out = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .expect("join")
         .expect("run the binary");
     let _ = std::fs::remove_file(&ids);
-    let _ = std::fs::remove_file(&dump);
     drop_login(pool, &app_role).await;
     drop_login(pool, &maint_role).await;
     (
@@ -466,4 +485,216 @@ async fn retire_apply_leaves_an_already_retired_pair_alone(pool: PgPool) {
         stdout.contains("Belief re-derived on the 2 affected endpoint(s)"),
         "only the live pair's two endpoints are re-derived:\n{stdout}"
     );
+}
+
+/// The matcher edge between `a` and `b`.
+async fn matcher_edge(pool: &PgPool, a: Uuid, b: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM edges WHERE source_id = $1 AND target_id = $2")
+        .bind(a)
+        .bind(b)
+        .fetch_one(pool)
+        .await
+        .expect("the matcher edge")
+}
+
+async fn in_force(pool: &PgPool, edge: Uuid) -> bool {
+    sqlx::query_scalar("SELECT valid_to IS NULL FROM edges WHERE id = $1")
+        .bind(edge)
+        .fetch_one(pool)
+        .await
+        .expect("read the edge")
+}
+
+fn read_dump(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).expect("the dump")).expect("JSON")
+}
+
+/// The edge's BBA is retired with the edge, as online, so the re-derived
+/// belief does not count it; and the undo record holds every row the run
+/// changed, whole, as it was before.
+#[sqlx::test(migrations = "../../migrations")]
+async fn retire_apply_takes_the_edges_bba_and_records_every_row(pool: PgPool) {
+    let operator = seed_agent(&pool).await;
+    let a = viewer_fixture::seed_public_claim(&pool, operator, "u043 bba a").await;
+    let b = viewer_fixture::seed_public_claim(&pool, operator, "u043 bba b").await;
+    let candidate = promoted_candidate(&pool, a, b).await;
+    let edge = matcher_edge(&pool, a, b).await;
+    let d = seed_surviving_bba_and_derive(&pool, b, operator).await;
+    let bba: Uuid = sqlx::query_scalar(
+        "INSERT INTO mass_functions \
+           (claim_id, frame_id, source_agent_id, masses, source_strength, evidence_type, \
+            slot_kind, slot_id) \
+         SELECT claim_id, frame_id, source_agent_id, '{\"0\": 0.9, \"0,1\": 0.1}'::jsonb, 1.0, \
+                'supports', 'edge', $2 \
+           FROM mass_functions WHERE claim_id = $1 LIMIT 1 RETURNING id",
+    )
+    .bind(b)
+    .bind(edge)
+    .fetch_one(&pool)
+    .await
+    .expect("the matcher edge's BBA");
+    let image = |sql: &'static str, id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, serde_json::Value>(sql)
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("a row image")
+        }
+    };
+    let before = serde_json::json!({
+        "candidates": [image("SELECT to_jsonb(m) FROM match_candidates m WHERE id = $1", candidate).await],
+        "edges": [image("SELECT to_jsonb(e) FROM edges e WHERE id = $1", edge).await],
+        "factors": [image(
+            "SELECT to_jsonb(f) FROM factors f WHERE properties->>'source_edge_id' = $1::text",
+            edge,
+        ).await],
+        "mass_functions": [image("SELECT to_jsonb(m) FROM mass_functions m WHERE id = $1", bba).await],
+    });
+
+    let dump = temp_dump();
+    let (code, stdout, stderr) = run_retire(&pool, &[candidate], &dump, &["--apply"]).await;
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE id = $1")
+        .bind(bba)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(left, 0, "the retired edge's BBA stays\n{stdout}");
+    let after = betp_of(&pool, b).await.expect("b is backed");
+    assert!(
+        (after - d).abs() < 1e-9,
+        "b still counts the retired edge: expected {d}, found {after}\n{stdout}"
+    );
+    let record = read_dump(&dump);
+    let _ = std::fs::remove_file(&dump);
+    for (table, rows) in before.as_object().expect("an object") {
+        assert_eq!(&record[table], rows, "the undo record's {table}");
+    }
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT details->>'reason' FROM security_events \
+          WHERE event_type = 'match_candidates.bulk_retired'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("one audit row");
+    assert!(reason.is_some_and(|r| !r.is_empty()));
+}
+
+/// An earlier run's undo record is the only copy of what it deleted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_existing_dump_is_never_overwritten(pool: PgPool) {
+    let operator = seed_agent(&pool).await;
+    let a = viewer_fixture::seed_public_claim(&pool, operator, "u043 dump a").await;
+    let b = viewer_fixture::seed_public_claim(&pool, operator, "u043 dump b").await;
+    let candidate = promoted_candidate(&pool, a, b).await;
+    let dump = temp_dump();
+    std::fs::write(&dump, "an earlier record").expect("write");
+
+    let (code, stdout, stderr) = run_retire(&pool, &[candidate], &dump, &["--apply"]).await;
+    let kept = std::fs::read_to_string(&dump).expect("the earlier record");
+    let _ = std::fs::remove_file(&dump);
+    assert_eq!(kept, "an earlier record", "{stdout}\n{stderr}");
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+    assert_eq!(status_of(&pool, candidate).await, "promoted");
+    assert!(in_force(&pool, matcher_edge(&pool, a, b).await).await);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unknown_id_is_in_the_exit_code(pool: PgPool) {
+    let operator = seed_agent(&pool).await;
+    let a = viewer_fixture::seed_public_claim(&pool, operator, "u043 missing a").await;
+    let b = viewer_fixture::seed_public_claim(&pool, operator, "u043 missing b").await;
+    let candidate = promoted_candidate(&pool, a, b).await;
+    let unknown = Uuid::new_v4();
+
+    let (code, stdout, stderr) = run_retire_apply(&pool, &[candidate, unknown]).await;
+    assert_eq!(code, Some(3), "{stdout}\n{stderr}");
+    assert!(stdout.contains(&format!("missing: {unknown}")), "{stdout}");
+    assert_eq!(
+        status_of(&pool, candidate).await,
+        "stale",
+        "the rest is done"
+    );
+}
+
+/// One candidate that cannot be retired: none is, and no undo record of a run
+/// that changed nothing is left behind.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_candidate_leaves_the_whole_batch_unchanged(pool: PgPool) {
+    let operator = seed_agent(&pool).await;
+    let mut claims = Vec::new();
+    for tag in ["a", "b", "c", "e"] {
+        let tag = format!("u043 atomic {tag}");
+        claims.push(viewer_fixture::seed_public_claim(&pool, operator, &tag).await);
+    }
+    let one = promoted_candidate(&pool, claims[0], claims[1]).await;
+    let two = promoted_candidate(&pool, claims[2], claims[3]).await;
+    let last = one.max(two);
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.test_refuse() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$; \
+         CREATE TRIGGER test_refuse BEFORE UPDATE ON match_candidates FOR EACH ROW \
+           WHEN (NEW.id = '{last}') EXECUTE FUNCTION public.test_refuse();"
+    ))
+    .execute(&pool)
+    .await
+    .expect("install the refusal");
+
+    let dump = temp_dump();
+    let (code, stdout, stderr) = run_retire(&pool, &[one, two], &dump, &["--apply"]).await;
+    let left_behind = dump.exists();
+    let _ = std::fs::remove_file(&dump);
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+    for id in [one, two] {
+        assert_eq!(status_of(&pool, id).await, "promoted");
+    }
+    assert!(in_force(&pool, matcher_edge(&pool, claims[0], claims[1]).await).await);
+    assert!(
+        !left_behind,
+        "nothing was changed, so there is nothing to undo"
+    );
+}
+
+/// A decision still open when the run starts: the run waits for it, and its
+/// record holds the status it retired, not the one it saw first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_record_is_read_after_a_concurrent_decision(pool: PgPool) {
+    let operator = seed_agent(&pool).await;
+    let a = viewer_fixture::seed_public_claim(&pool, operator, "u043 race a").await;
+    let b = viewer_fixture::seed_public_claim(&pool, operator, "u043 race b").await;
+    let candidate = edgeless_candidate(&pool, a, b, "pending").await;
+    let mut decision = pool.begin().await.expect("begin");
+    sqlx::query("UPDATE match_candidates SET status = 'rejected' WHERE id = $1")
+        .bind(candidate)
+        .execute(&mut *decision)
+        .await
+        .expect("decide");
+
+    let dump = temp_dump();
+    let release = async {
+        for _ in 0..200 {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                 WHERE datname = current_database() \
+                                   AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("read pg_stat_activity");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        decision.commit().await.expect("commit the decision");
+    };
+    let candidates = [candidate];
+    let (r, ()) = tokio::join!(run_retire(&pool, &candidates, &dump, &["--apply"]), release);
+    assert_eq!(r.0, Some(0), "{}\n{}", r.1, r.2);
+    let record = read_dump(&dump);
+    let _ = std::fs::remove_file(&dump);
+    assert_eq!(record["candidates"][0]["status"], "rejected", "{record}");
+    assert_eq!(status_of(&pool, candidate).await, "stale");
 }

@@ -238,6 +238,40 @@ async fn empty_allowlist_permits_when_allow_all_identities_is_true(pool: PgPool)
     assert_eq!(client_count(&pool, "google:anyone-2").await, 1);
 }
 
+/// An external identity whose display name is a canonical service-client name
+/// still signs in; its client is stored under the email instead, or under the
+/// provider's own id for it when the email is no better.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_external_identity_is_never_stored_under_a_canonical_client_name(pool: PgPool) {
+    use epigraph_api::oauth::providers::{provision_external_user_client, ExternalIdentity};
+
+    let provider = GoogleProvider::from_config(
+        &google_cfg("https://example/jwks", "RESERVED", vec![], vec![]),
+        JwksCache::new(),
+    )
+    .unwrap();
+    let state = AppState::with_db(pool.clone(), config(true));
+    for (subject, name, email, stored) in [
+        ("r-1", "epigraph-admin", "r1@example.com", "r1@example.com"),
+        ("r-2", "Epigraph-RO", "epigraph-wo", "google:r-2"),
+        // CALIBRATION: any other name is kept as given.
+        ("r-3", "Epigraph Admin", "r3@example.com", "Epigraph Admin"),
+    ] {
+        let identity = ExternalIdentity {
+            subject: subject.into(),
+            email: Some(email.into()),
+            email_verified: true,
+            name: Some(name.into()),
+            raw_claims: json!({}),
+        };
+        let row = provision_external_user_client(&state, &provider, &identity)
+            .await
+            .unwrap_or_else(|e| panic!("{subject} signs in: {e}"));
+        assert_eq!(row.client_name, stored, "{subject}");
+        assert_eq!(row.status, "active", "{subject}");
+    }
+}
+
 // =============================================================================
 // 3. REFRESH RE-RUNS THE GATE
 // =============================================================================

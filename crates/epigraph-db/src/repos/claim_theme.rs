@@ -1363,7 +1363,9 @@ impl ClaimThemeRepository {
     ///
     /// Uses a CTE: find claims with embeddings but no theme_id, assign each
     /// to the nearest theme centroid via pgvector `<=>`. Returns count assigned.
-    /// Call in a loop until it returns 0.
+    /// Call in a loop until it returns 0. A batch takes the lowest ids first,
+    /// so which claims a capped run places is determined, and
+    /// [`Self::preview_unthemed_assignment`] can preview them.
     pub async fn assign_unthemed_batch<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         _viewer: &crate::visibility::Viewer,
@@ -1374,6 +1376,7 @@ impl ClaimThemeRepository {
                 SELECT id, embedding \
                 FROM claims \
                 WHERE embedding IS NOT NULL AND theme_id IS NULL \
+                ORDER BY id \
                 LIMIT $1 \
             ), \
             nearest AS ( \
@@ -1402,9 +1405,9 @@ impl ClaimThemeRepository {
     /// every claim with an embedding and no theme that `viewer` may read, the
     /// theme whose centroid is nearest (the same `<=>` ordering the writer
     /// uses), counted per theme, largest first. `limit` caps how many unthemed
-    /// claims are looked at (`None`: all of them); with a cap the claims are
-    /// whichever the scan meets first, as in the writer's own `LIMIT`, so a
-    /// capped preview is a sample, not a promise about which rows a batch takes.
+    /// claims are looked at (`None`: all of them); with a cap they are the lowest
+    /// ids, the order the writer takes them in, so a capped preview covers the
+    /// claims a run capped at the same number places.
     ///
     /// A row with `theme_id = None` counts claims no theme can take because no
     /// theme has a centroid (the writer leaves those unthemed).
@@ -1425,6 +1428,7 @@ impl ClaimThemeRepository {
                  SELECT c.embedding FROM claims c \
                   WHERE c.theme_id IS NULL AND c.embedding IS NOT NULL \
                     /* {VISIBILITY:c} */ \
+                  ORDER BY c.id \
                   LIMIT $1 \
              ), nearest AS ( \
                  SELECT (SELECT ct.id FROM claim_themes ct \
@@ -1455,101 +1459,110 @@ impl ClaimThemeRepository {
             .collect())
     }
 
-    /// Recompute centroid and claim_count for a single theme.
+    /// Recompute `centroid` (1536) and `claim_count` over EVERY embedded member
+    /// of each theme in `only` (`None`: of every theme), in one statement, and
+    /// return the themes written, largest first.
     ///
-    /// Centroid = avg(member embeddings)::vector(1536). Returns (label, count).
-    /// Returns None if the theme has no claims with embeddings.
-    pub async fn recompute_centroid_for_theme(
-        pool: &PgPool,
-        _viewer: &crate::visibility::Viewer,
-        theme_id: Uuid,
-    ) -> Result<Option<(String, i32)>, DbError> {
-        let count_row = sqlx::query(
-            "-- VISIBILITY-EXEMPT: corpus-wide theme clustering maintenance, SystemReason::ThemeClustering.\n             -- A theme centroid is an average over EVERY member claim; computing it\n             -- per-viewer would give each tenant a different, wrong centroid for the\n             -- same theme row and make assignment non-deterministic. Takes a viewer\n             -- so the exemption is visible at the call site.\n             SELECT ct.label, COUNT(c.id)::int4 AS n \
-             FROM claim_themes ct \
-             LEFT JOIN claims c ON c.theme_id = ct.id AND c.embedding IS NOT NULL \
-             WHERE ct.id = $1 \
-             GROUP BY ct.label",
-        )
-        .bind(theme_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(DbError::from)?;
-
-        let (label, count): (String, i32) = match count_row {
-            Some(row) => (row.get("label"), row.get("n")),
-            None => return Ok(None),
-        };
-
-        if count == 0 {
-            return Ok(Some((label, 0)));
-        }
-
-        sqlx::query(
-            "-- VISIBILITY-EXEMPT: corpus-wide theme clustering maintenance, SystemReason::ThemeClustering.\n             -- A theme centroid is an average over EVERY member claim; computing it\n             -- per-viewer would give each tenant a different, wrong centroid for the\n             -- same theme row and make assignment non-deterministic. Takes a viewer\n             -- so the exemption is visible at the call site.\n             UPDATE claim_themes SET \
-                centroid = (SELECT avg(c.embedding)::vector(1536) \
-                            FROM claims c \
-                            WHERE c.theme_id = $1 AND c.embedding IS NOT NULL), \
-                claim_count = $2, \
-                updated_at = NOW() \
-             WHERE id = $1",
-        )
-        .bind(theme_id)
-        .bind(count)
-        .execute(pool)
-        .await
-        .map_err(DbError::from)?;
-
-        Ok(Some((label, count)))
-    }
-
-    /// Recompute centroids for all themes. Returns list of (id, label, count).
-    pub async fn recompute_all_centroids(
-        pool: &PgPool,
-        _viewer: &crate::visibility::Viewer,
+    /// Takes no viewer and refuses a session that is not privileged. A
+    /// centroid is one value shared by every reader of the theme, so it must
+    /// average every member; an application connection sees only some of them
+    /// and would store a partial value (backlog ea506ff9). The operator CLI
+    /// `recompute_theme_centroids` runs this on the maintenance connection.
+    ///
+    /// A theme with no embedded member is left as it is and not returned
+    /// ([`Self::settle_seal_emptied_themes`] owns that case).
+    ///
+    /// The transaction is its own (`conn` must not be in one) and holds the
+    /// global privatization batch lock
+    /// ([`PrivatizationRepository::begin_batch_conn`]): without it, a seal that
+    /// commits while the averages are being read would have its own recompute
+    /// overwritten by one that still includes the sealed vector. A
+    /// privatization batch that starts meanwhile fails on its lock timeout and
+    /// is retried. The statement is bounded at 15 minutes.
+    ///
+    /// # Errors
+    /// `DbError::InvalidData` on a session that is not privileged, or a failed
+    /// statement (the batch lock's timeout included); nothing is written
+    /// either way.
+    pub async fn recompute_centroids(
+        conn: &mut sqlx::PgConnection,
+        only: Option<&[Uuid]>,
     ) -> Result<Vec<RecomputedThemeRow>, DbError> {
-        let themes = sqlx::query(
-            "-- VISIBILITY-EXEMPT: corpus-wide theme clustering maintenance, SystemReason::ThemeClustering.\n             -- A theme centroid is an average over EVERY member claim.\n             SELECT ct.id, ct.label, COUNT(c.id)::int4 AS n \
-             FROM claim_themes ct \
-             LEFT JOIN claims c ON c.theme_id = ct.id AND c.embedding IS NOT NULL \
-             GROUP BY ct.id, ct.label \
-             ORDER BY n DESC",
+        super::claim::require_privileged_session(&mut *conn, "recomputing theme centroids").await?;
+        // READ COMMITTED, whatever the login's default: the averages must be
+        // read after the lock is held, not on an earlier snapshot.
+        let mut tx = conn
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+            .map_err(DbError::from)?;
+        PrivatizationRepository::begin_batch_conn(&mut tx).await?;
+        sqlx::query("SET LOCAL statement_timeout = '15min'")
+            .execute(&mut *tx)
+            .await
+            .map_err(DbError::from)?;
+        let rows: Vec<(Uuid, String, i32)> = sqlx::query_as(
+            r"
+            UPDATE public.claim_themes t
+               SET centroid = m.centroid, claim_count = m.n, updated_at = now()
+              FROM (SELECT c.theme_id, avg(c.embedding)::vector(1536) AS centroid,
+                           count(*)::int4 AS n
+                      FROM public.claims c
+                     WHERE c.theme_id IS NOT NULL AND c.embedding IS NOT NULL
+                       AND ($1::uuid[] IS NULL OR c.theme_id = ANY($1))
+                     GROUP BY c.theme_id) m
+             WHERE t.id = m.theme_id
+            RETURNING t.id, t.label, t.claim_count
+            ",
         )
-        .fetch_all(pool)
+        .bind(only)
+        .fetch_all(&mut *tx)
         .await
         .map_err(DbError::from)?;
-
-        let mut results = Vec::new();
-        for row in &themes {
-            let id: Uuid = row.get("id");
-            let label: String = row.get("label");
-            let count: i32 = row.get("n");
-
-            if count > 0 {
-                sqlx::query(
-                    "-- VISIBILITY-EXEMPT: corpus-wide theme clustering maintenance, SystemReason::ThemeClustering.\n             -- A theme centroid is an average over EVERY member claim; computing it\n             -- per-viewer would give each tenant a different, wrong centroid for the\n             -- same theme row and make assignment non-deterministic. Takes a viewer\n             -- so the exemption is visible at the call site.\n             UPDATE claim_themes SET \
-                        centroid = (SELECT avg(c.embedding)::vector(1536) \
-                                    FROM claims c \
-                                    WHERE c.theme_id = $1 AND c.embedding IS NOT NULL), \
-                        claim_count = $2, \
-                        updated_at = NOW() \
-                     WHERE id = $1",
-                )
-                .bind(id)
-                .bind(count)
-                .execute(pool)
-                .await
-                .map_err(DbError::from)?;
-            }
-
-            results.push(RecomputedThemeRow {
+        tx.commit().await.map_err(DbError::from)?;
+        let mut out: Vec<RecomputedThemeRow> = rows
+            .into_iter()
+            .map(|(id, label, claim_count)| RecomputedThemeRow {
                 id,
                 label,
-                claim_count: count,
-            });
-        }
+                claim_count,
+            })
+            .collect();
+        out.sort_by_key(|r| (std::cmp::Reverse(r.claim_count), r.id));
+        Ok(out)
+    }
 
-        Ok(results)
+    /// What [`Self::recompute_centroids`] would write, read-only: the same
+    /// themes with the count each would get, in the same order.
+    ///
+    /// # Errors
+    /// As [`Self::recompute_centroids`].
+    pub async fn preview_recompute_centroids(
+        conn: &mut sqlx::PgConnection,
+        only: Option<&[Uuid]>,
+    ) -> Result<Vec<RecomputedThemeRow>, DbError> {
+        super::claim::require_privileged_session(&mut *conn, "counting every theme member").await?;
+        let rows: Vec<(Uuid, String, i32)> = sqlx::query_as(
+            r"
+            SELECT t.id, t.label, count(*)::int4 AS n
+              FROM public.claim_themes t
+              JOIN public.claims c ON c.theme_id = t.id AND c.embedding IS NOT NULL
+             WHERE $1::uuid[] IS NULL OR t.id = ANY($1)
+             GROUP BY t.id, t.label
+             ORDER BY n DESC, t.id
+            ",
+        )
+        .bind(only)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(DbError::from)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, label, claim_count)| RecomputedThemeRow {
+                id,
+                label,
+                claim_count,
+            })
+            .collect())
     }
 
     /// The themes with no centroid, classified, read-only (backlog 288801f8):
@@ -1609,7 +1622,7 @@ impl ClaimThemeRepository {
     ///
     /// * one that holds an embedded member again (a member that was waiting
     ///   for its embedding got one) is RE-SEEDED: its centroid and count are
-    ///   recomputed with [`Self::recompute_centroid_for_theme`]'s
+    ///   recomputed with [`Self::recompute_centroids`]'s
     ///   definitions, so it takes claims again;
     /// * one that still holds none, at 1536 or at 3072 dimensions, and has no
     ///   `centroid_3072`, is RETIRED: its members become unthemed (the
@@ -1878,8 +1891,8 @@ impl ClaimThemeRepository {
     /// read (backlog 06f5c5b2): `claim_count`, the `min_claims` floor and both
     /// distances count the same set. A theme with no such member never
     /// appears. Embedded-only is deliberate: the stored count this replaces
-    /// was written as a count of embedded members (`recompute_centroid_for_theme`,
-    /// `recompute_all_centroids`, `scripts/split_theme.py`), and a member with
+    /// was written as a count of embedded members (`recompute_centroids`,
+    /// `scripts/split_theme.py`), and a member with
     /// no embedding has no distance, so counting it would let a theme with a
     /// few far embedded members clear the floor that gates
     /// `scripts/maintain_themes.py`'s auto-split. This number can therefore be

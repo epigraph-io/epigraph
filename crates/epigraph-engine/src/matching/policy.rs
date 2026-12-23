@@ -10,9 +10,9 @@ use crate::matching::scorer::MatchFeatures;
 use crate::matching::verifier::{
     map_relationship, Verdict, CONTRADICTS_RELATIONSHIP, CORROBORATES_RELATIONSHIP,
 };
-use epigraph_db::repos::match_candidate::MatchCandidateRepo;
+use epigraph_db::repos::match_candidate::{MatchCandidateRepo, UpsertOutcome};
 use epigraph_db::EdgeRepository;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
@@ -23,9 +23,18 @@ pub enum PolicyAction {
     Reject,
 }
 
+/// What [`Policy::act`] did with the pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActOutcome {
+    /// The action was recorded, with its edge where it writes one.
+    Recorded,
+    /// The candidate had already been decided (`decided_at` set): its status
+    /// and verdict stand, and no edge was written.
+    AlreadyDecided,
+}
+
 pub struct Policy {
     pool: PgPool,
-    repo: MatchCandidateRepo,
     run_id: Uuid,
     auto_promote: bool,
     /// Count of verdict writes the `decided_at` gate refused. See
@@ -34,10 +43,9 @@ pub struct Policy {
 }
 
 impl Policy {
-    pub fn new(pool: PgPool, repo: MatchCandidateRepo, run_id: Uuid, auto_promote: bool) -> Self {
+    pub fn new(pool: PgPool, run_id: Uuid, auto_promote: bool) -> Self {
         Self {
             pool,
-            repo,
             run_id,
             auto_promote,
             suppressed: AtomicUsize::new(0),
@@ -51,8 +59,9 @@ impl Policy {
     /// gate, every such overwrite left a trace in `verifier_rationale` — which
     /// is how the 123 corrupted prod rows were found at all. Gating the
     /// rationale destroys that detector, so this counter is its replacement,
-    /// not a nicety: a nonzero value means the verifier is re-scoring pairs a
-    /// human has already ruled on.
+    /// not a nicety: a nonzero value means the verifier re-scored a pair a
+    /// human has ruled on. `run_pipeline` holds decided pairs back from the
+    /// verifier, so there it means the ruling landed during the run.
     pub fn verdict_writes_suppressed(&self) -> usize {
         self.suppressed.load(Ordering::Relaxed)
     }
@@ -60,31 +69,30 @@ impl Policy {
     /// Upsert the candidate row, recording a suppressed verdict write.
     async fn upsert_candidate(
         &self,
+        conn: &mut PgConnection,
         lo: Uuid,
         hi: Uuid,
         f: &MatchFeatures,
-        features_json: serde_json::Value,
         status: &str,
         verdict: Option<&Verdict>,
-    ) -> anyhow::Result<Uuid> {
+    ) -> anyhow::Result<UpsertOutcome> {
         // Persist the matcher-level vocabulary (`same|paraphrase|overlapping|
         // contradicts|distinct`) per spec §5, NOT the raw reranker relationship
         // string. The raw string is preserved in edge properties for debug.
         let column_verdict =
             verdict.map(|v| map_relationship(&v.relationship, v.strength).as_column_str());
-        let outcome = self
-            .repo
-            .upsert(
-                lo,
-                hi,
-                f.score,
-                features_json,
-                status,
-                Some(self.run_id),
-                column_verdict,
-                verdict.map(|v| v.rationale.as_str()),
-            )
-            .await?;
+        let outcome = MatchCandidateRepo::upsert_conn(
+            conn,
+            lo,
+            hi,
+            f.score,
+            serde_json::to_value(f)?,
+            status,
+            Some(self.run_id),
+            column_verdict,
+            verdict.map(|v| v.rationale.as_str()),
+        )
+        .await?;
         if outcome.verdict_write_suppressed(column_verdict) {
             self.suppressed.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
@@ -95,9 +103,21 @@ impl Policy {
                 "verdict write suppressed: candidate already decided",
             );
         }
-        Ok(outcome.id)
+        Ok(outcome)
     }
 
+    /// Record `action` on the pair's candidate row and, when `auto_promote` is
+    /// set, write the edge the action calls for.
+    ///
+    /// A candidate that is already decided gets no edge, whatever its status:
+    /// a rejection or a retirement says there is none to write, and a
+    /// promotion wrote its own on the decide path.
+    ///
+    /// The row and the edge are one transaction, so a `promoted` row always has
+    /// its edge.
+    ///
+    /// # Errors
+    /// The upsert or the edge insert failing; neither is stored then.
     pub async fn act(
         &self,
         action: PolicyAction,
@@ -105,18 +125,17 @@ impl Policy {
         b: Uuid,
         f: &MatchFeatures,
         verdict: Option<Verdict>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<ActOutcome> {
         // Canonicalize: match_candidates has a CHECK (claim_a < claim_b).
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
 
-        // Verifier verdict + rationale are persisted on the row so we don't
-        // re-ask the LLM (spec §4, "Verdict and rationale stored on the match-
-        // candidate row; never re-asked"). They go through
+        // Verifier verdict + rationale are persisted on the row: the decide
+        // paths read them, and once the pair is decided `run_pipeline` does not
+        // ask the LLM about it again (spec §4). They go through
         // `MatchCandidateRepo::upsert` in the SAME statement as `status`, so
         // the `decided_at` guard covers the decision as a whole. Do not
         // reintroduce a follow-up UPDATE here: an out-of-band verdict write is
         // exactly the defect this replaced.
-        let features_json = serde_json::to_value(f)?;
 
         // `auto_promote` gates BOTH the edge write (below) AND whether the
         // candidate is committed (`promoted`) or staged for human review
@@ -131,42 +150,39 @@ impl Policy {
             "pending"
         };
 
-        match action {
-            PolicyAction::AutoPromote => {
-                let id = self
-                    .upsert_candidate(lo, hi, f, features_json, promote_status, verdict.as_ref())
-                    .await?;
-                if self.auto_promote {
-                    self.write_edge(a, b, CORROBORATES_RELATIONSHIP, f, id, verdict.as_ref())
-                        .await?;
-                }
-            }
-            PolicyAction::WriteContradicts => {
-                let id = self
-                    .upsert_candidate(lo, hi, f, features_json, promote_status, verdict.as_ref())
-                    .await?;
-                if self.auto_promote {
-                    // Lowercase 'contradicts' — the directional factor graph
-                    // maps it to mutual_exclusion with strength 0. Shared with
-                    // the human-decide path (`decide_candidate` /
-                    // `decide_match_candidate`) via the constant so the two
-                    // producers of this edge cannot drift on casing; edge dedup
-                    // compares the relationship string exactly.
-                    self.write_edge(a, b, CONTRADICTS_RELATIONSHIP, f, id, verdict.as_ref())
-                        .await?;
-                }
-            }
-            PolicyAction::Reject => {
-                self.upsert_candidate(lo, hi, f, features_json, "rejected", verdict.as_ref())
-                    .await?;
-            }
+        let (status, relationship) = match action {
+            PolicyAction::AutoPromote => (promote_status, Some(CORROBORATES_RELATIONSHIP)),
+            // Lowercase 'contradicts' — the directional factor graph
+            // maps it to mutual_exclusion with strength 0. Shared with
+            // the human-decide path (`decide_candidate` /
+            // `decide_match_candidate`) via the constant so the two
+            // producers of this edge cannot drift on casing; edge dedup
+            // compares the relationship string exactly.
+            PolicyAction::WriteContradicts => (promote_status, Some(CONTRADICTS_RELATIONSHIP)),
+            PolicyAction::Reject => ("rejected", None),
+        };
+        let mut tx = self.pool.begin().await?;
+        let candidate = self
+            .upsert_candidate(&mut tx, lo, hi, f, status, verdict.as_ref())
+            .await?;
+        if let (false, true, Some(relationship)) =
+            (candidate.decided, self.auto_promote, relationship)
+        {
+            let v = verdict.as_ref();
+            self.write_edge(&mut tx, a, b, relationship, f, candidate.id, v)
+                .await?;
         }
-        Ok(())
+        tx.commit().await?;
+        Ok(if candidate.decided {
+            ActOutcome::AlreadyDecided
+        } else {
+            ActOutcome::Recorded
+        })
     }
 
     /// Insert a claim→claim edge, skipping if the same relationship already
     /// connects the two claims in either direction. Delegates the dedup SQL to
-    /// [`EdgeRepository::create_symmetric_if_absent`] so the bidirectional
+    /// [`EdgeRepository::create_symmetric_if_absent_conn`] so the bidirectional
     /// `WHERE NOT EXISTS` form lives in one place. The explicit existence check
     /// is the FAST PATH, not the guarantee: migrations 017/018 dropped the
     /// unique triple index, and migration 090's
@@ -176,8 +192,10 @@ impl Policy {
     /// concurrent re-run, or an edge whose ownership no longer follows its
     /// endpoints' — is refused by the constraint and resolved to "already
     /// linked" by the `ON CONFLICT DO NOTHING` behind the guard.
+    #[allow(clippy::too_many_arguments)]
     async fn write_edge(
         &self,
+        conn: &mut PgConnection,
         a: Uuid,
         b: Uuid,
         relationship: &str,
@@ -194,7 +212,7 @@ impl Policy {
             "verifier_rationale": v.map(|x| &x.rationale),
             "source":             "cross_source_matcher",
         });
-        EdgeRepository::create_symmetric_if_absent(&self.pool, a, b, relationship, props).await?;
+        EdgeRepository::create_symmetric_if_absent_conn(conn, a, b, relationship, props).await?;
         Ok(())
     }
 }

@@ -268,7 +268,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // derive (the source interval and its locality) + write (the frame
     // assignment and the BBA in the edge's slot) + calibration + keyed (the
-    // stored row's cache admissibility, R-22's viewer-free rule). The body
+    // stored row's cache admissibility, R-22's viewer-free rule; whether the
+    // edge to wire is in force). The body
     // moved into the refold-policy form (`TargetRefold`, backlog 2ab4d695);
     // `auto_wire_ds_for_edge` delegates to it with the viewer.
     (
@@ -276,6 +277,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "auto_wire_ds_for_edge_with",
         &[
             "DerivationScopeRepository::cache_admissible",
+            "EdgeRepository::lock_in_force",
             "FrameRepository::assign_claim",
             "MassFunctionRepository::store_in_slot",
             "edge_intra_locality_factor",
@@ -334,11 +336,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // untenanted: agent names through migration 309's disclosure definer, on
-    // the caller's stamped connection (MCP `server.read_as`).
+    // the caller's stamped connection (MCP `server.read_as`). no SQL on a
+    // table: `EdgeRepository::db_now` (`SELECT now()`, the clock the in-force
+    // test of the edge rows compares against).
     (
         "export/prov.rs",
         "export_provenance_prov_o",
-        &["AgentDisclosureRepository::names"],
+        &["AgentDisclosureRepository::names", "EdgeRepository::db_now"],
     ),
     // write, on the caller's transaction (a route's is stamped with this
     // viewer, a command's is the maintenance connection; backlog 2e64b8a2):

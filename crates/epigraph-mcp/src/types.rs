@@ -718,7 +718,16 @@ pub struct SweepSemanticDuplicatesParams {
     #[serde(default)]
     pub limit: Option<i64>,
 
-    #[schemars(description = "Resume offset for paging through the corpus (default 0).")]
+    #[schemars(
+        description = "Continue past a previous page: pass its next_cursor, and repeat until \
+                       next_cursor is null. Skips no claim, whatever is retired between pages."
+    )]
+    #[serde(default)]
+    pub after: Option<String>,
+
+    #[schemars(
+        description = "Resume offset: a previous page's next_offset (default 0). It allows for the claims that page retired, not for another writer's. Not with after."
+    )]
     #[serde(default)]
     pub offset: Option<i64>,
 }
@@ -1022,7 +1031,7 @@ pub struct StoreWorkflowParams {
     pub tags: Option<Vec<String>>,
 
     #[schemars(
-        description = "Optional declared tenancy, as for ingest_workflow: {\"visibility\": \"group\", \"owner_group_id\": <uuid>} keeps the workflow private to that group; {\"visibility\": \"public\", \"owner_group_id\": <uuid>} publishes it, owned by that group (the only way to make a new workflow public). You must yourself hold a live writer or admin membership of the group. Omitted: the workflow is private to its owner group, your one team group if you write exactly one, else your own default (personal) group."
+        description = "Optional declared tenancy, as for ingest_workflow: {\"visibility\": \"group\", \"owner_group_id\": <uuid>} keeps the workflow private to that group; {\"visibility\": \"public\", \"owner_group_id\": <uuid>} publishes it, owned by that group (the only way to make a new workflow public). You must yourself hold a live writer or admin membership of the group. Omitted: the workflow is private to its owner group: the team your claims default to when they name no visibility, else your home group (visibility_note then says why)."
     )]
     #[serde(default)]
     pub tenancy: Option<epigraph_ingest::workflow::WorkflowTenancy>,
@@ -1238,7 +1247,7 @@ pub struct IngestWorkflowParams {
     pub extraction: epigraph_ingest::workflow::WorkflowExtraction,
 
     #[schemars(
-        description = "Optional declared tenancy for the workflow row and the claims this ingest creates. {\"visibility\": \"group\", \"owner_group_id\": <uuid>}: readable only by live members of the group. {\"visibility\": \"public\", \"owner_group_id\": <uuid>}: readable by everyone, owned by the group; this is the only way to make a new workflow public. Either way the calling agent ITSELF must hold a live writer or admin membership of the group (its operator's membership does not count), else the call is refused and nothing is written. Omitted: a NEW workflow is private to its owner group (your one team group if you write exactly one, else your own default group: your personal group, or your operator's for an operated agent); a new generation keeps its lineage's visibility (a public lineage stays public, in its group when you write it, else in your own group; a group lineage stays in its group, which you must write). Declaring public on a new generation of a group-private lineage is refused. Claims the plan reuses (an unchanged step of an earlier generation, a shared operation atom, a whole re-ingest) keep their tenancy and, when tenancy is given, are listed in the response's reused_items; a reused claim private to a group the calling agent does not write refuses the ingest."
+        description = "Optional declared tenancy for the workflow row and the claims this ingest creates. {\"visibility\": \"group\", \"owner_group_id\": <uuid>}: readable only by live members of the group. {\"visibility\": \"public\", \"owner_group_id\": <uuid>}: readable by everyone, owned by the group; this is the only way to make a new workflow public. Either way the calling agent ITSELF must hold a live writer or admin membership of the group (its operator's membership does not count), else the call is refused and nothing is written. Omitted: a NEW workflow is private to its owner group (the team your claims default to when they name no visibility, else your home group: your personal group, or your operator's for an operated agent; visibility_note then says why); a new generation keeps its lineage's visibility (a public lineage stays public, in its group when you write it, else in your own group; a group lineage stays in its group, which you must write). Declaring public on a new generation of a group-private lineage is refused. Claims the plan reuses (an unchanged step of an earlier generation, a shared operation atom, a whole re-ingest) keep their tenancy and, when tenancy is given, are listed in the response's reused_items; a reused claim private to a group the calling agent does not write refuses the ingest."
     )]
     #[serde(default)]
     pub tenancy: Option<epigraph_ingest::workflow::WorkflowTenancy>,
@@ -2105,7 +2114,7 @@ pub struct AuthorResponse {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct IngestDocumentParams {
     #[schemars(
-        description = "Absolute or working-directory-relative path to a JSON file containing a hierarchical DocumentExtraction (thesis -> sections -> paragraphs -> atoms). The JSON may carry an optional top-level `labels` array of caller labels (e.g. a stage tag), applied to every claim the ingest writes in addition to the writer's own `doi:<document key>` label; a claim another agent authored that the ingest converges onto gets the doi: label only."
+        description = "STDIO ONLY (refused over HTTP; use ingest_document_inline). Absolute or working-directory-relative path to a JSON file containing a hierarchical DocumentExtraction (thesis -> sections -> paragraphs -> atoms). The JSON may carry an optional top-level `labels` array of caller labels (e.g. a stage tag), applied to every claim the ingest writes in addition to the writer's own `doi:<document key>` label; a claim another agent authored that the ingest converges onto gets the doi: label only."
     )]
     pub file_path: String,
     /// Synchronous by default (backlog 81d8afe0): `None`/`true` waits for the
@@ -2720,6 +2729,17 @@ pub struct StoreWorkflowResponse {
     /// `true` if a workflow with this `(canonical_name, generation)` was
     /// already present and the call short-circuited.
     pub already_ingested: bool,
+    /// Where the workflow landed: `group` or `public`, as `tenancy` spells
+    /// it. Absent when nothing was stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<&'static str>,
+    /// The group that owns it, with `visibility`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_group_id: Option<uuid::Uuid>,
+    /// Set when no tenancy was declared and the workflow fell back to
+    /// private: what happened and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility_note: Option<String>,
     /// `true` when nothing was stored because an existing hierarchical
     /// workflow under ANOTHER canonical_name, in the same tenancy this store
     /// would use, has a near-identical goal (backlog 5e54282f);
@@ -2948,9 +2968,11 @@ pub struct NeighborhoodResponse {
     pub node_types: Vec<String>,
     pub edge_count: usize,
     pub edges: Vec<NeighborhoodEdge>,
+    /// Whether more edges matched than `limit` let through (backlog 8ec97b71).
+    pub truncated: bool,
     /// Retired edges that matched the filters but were left out because
     /// `include_retired` was not set. 0 when it was.
-    pub retired_omitted: usize,
+    pub retired_omitted: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -2987,8 +3009,13 @@ pub struct TraverseResponse {
     /// Edges the walk followed (relationship filter already applied) that are
     /// not in `edges` because an endpoint was not returned: the node `limit`
     /// was reached, or `min_truth` dropped it. Always present, 0 when nothing
-    /// was left out (backlog cdd8d097).
+    /// was left out (backlog cdd8d097). A lower bound when `truncated`: edges
+    /// past a node's cap were never read.
     pub edges_omitted: usize,
+    /// Whether the walk is incomplete within `max_depth`: a reached node was
+    /// left unvisited at the node `limit`, or a node had more outgoing edges
+    /// than the walk follows from one node (backlog 8ec97b71).
+    pub truncated: bool,
     pub depth_reached: i32,
 }
 
@@ -3828,7 +3855,7 @@ pub struct ReconcileSheafParams {
     pub min_inconsistency: Option<f64>,
 
     #[schemars(
-        description = "Maximum outer reconciliation iterations (default 3). Each pass re-checks which obstructions remain after the previous BP run."
+        description = "Maximum outer reconciliation iterations (default 3, clamped to 1..=10; the response's max_depth is the value used). Each pass re-checks which obstructions remain after the previous BP run."
     )]
     pub max_depth: Option<usize>,
 
@@ -3942,6 +3969,9 @@ pub struct ReconcileSheafResponse {
     pub updated_intervals: Vec<UpdatedIntervalEntry>,
     pub frame_evidence_proposals: Vec<FrameEvidenceProposalEntry>,
     pub oversized_clusters: Vec<OversizedClusterEntry>,
+    /// Obstructed edges whose relationship constrains no belief
+    /// (`frame_validates`): left out of the clusters, not corrected.
+    pub edges_without_factor: usize,
     pub min_inconsistency: f64,
     pub max_depth: usize,
 }

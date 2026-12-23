@@ -54,6 +54,17 @@ pub struct IngestWorkflowResponse {
     /// sends no text to the embedder at all.
     #[serde(skip)]
     pub embed_opt_out: bool,
+    /// Where what this call created landed: `group` or `public`, as `tenancy`
+    /// spells it. Absent when nothing was created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<&'static str>,
+    /// The group that owns it, with `visibility`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_group_id: Option<uuid::Uuid>,
+    /// Set when no tenancy was declared and the workflow fell back to
+    /// private: what happened and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility_note: Option<String>,
     /// Present only when the call DECLARED a tenancy: every planned claim the
     /// call did not create whose tenancy differs from the declared one
     /// (`epigraph_ingest_executor::ReusedClaim`). `visibility` and
@@ -95,6 +106,9 @@ impl IngestWorkflowResponse {
             already_ingested: false,
             row_created: false,
             embed_opt_out: false,
+            visibility: None,
+            owner_group_id: None,
+            visibility_note: None,
             reused_items: None,
             matched_existing: true,
             goal: Some(hit.goal),
@@ -189,8 +203,8 @@ pub(crate) async fn caller_viewer(
 /// (`require_caller_writes_group`, so a refusal begins nothing), and again
 /// LIVE by the executor on the stamped transaction. `None` lands where
 /// `epigraph_ingest_executor::owner` decides: a new generation keeps its
-/// lineage's visibility; a new workflow is private to the caller's one team
-/// group, else to its default group.
+/// lineage's visibility; a new workflow lands where the caller's undeclared
+/// claims do (its default team, else private with a note).
 ///
 /// # The embed opt-out (`opt_out`, migration 382)
 ///
@@ -536,6 +550,7 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
     // Every claim the walk left current without a vector: the ones it created
     // and the ones it revived from a workflow deprecation (backlog 1767f2ae).
     let inserted = result.claims_to_embed();
+    let (visibility, owner_group_id) = result.landed().unzip();
     let response = IngestWorkflowResponse {
         workflow_id: result.workflow_id.to_string(),
         canonical_name: result.canonical_name,
@@ -547,6 +562,9 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
         already_ingested: result.already_ingested,
         row_created: result.row_created,
         embed_opt_out,
+        visibility,
+        owner_group_id,
+        visibility_note: result.visibility_note,
         reused_items: declared.map(|_| {
             result
                 .reused_items
@@ -763,6 +781,9 @@ pub async fn do_ingest_workflow_via_pool(
         row_created: result.row_created,
         // The unstamped fixture records no opt-out and embeds nothing.
         embed_opt_out: false,
+        visibility: None,
+        owner_group_id: None,
+        visibility_note: None,
         reused_items: None,
         matched_existing: false,
         goal: None,

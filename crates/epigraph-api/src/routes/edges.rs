@@ -97,7 +97,7 @@ use uuid::Uuid;
 
 use crate::middleware::bearer::ViewerExtractor;
 #[cfg(feature = "db")]
-use epigraph_db::EdgeRepository;
+use epigraph_db::{EdgeEnd, EdgeRepository, IncidentEdges};
 
 /// Valid relationship types for edge creation.
 ///
@@ -740,9 +740,16 @@ pub struct EdgeQueryParams {
 pub struct NeighborhoodResponse {
     pub center_id: Uuid,
     pub edges: Vec<EdgeResponse>,
+    /// The entities the returned `edges` reach, without the center.
     pub connected_entity_ids: Vec<Uuid>,
     pub depth: u32,
+    /// Whether the walk stopped at [`MAX_NEIGHBORHOOD_EDGES`] with more edges
+    /// to read within `depth` (backlog 8ec97b71).
+    pub truncated: bool,
 }
+
+/// The most edges one [`NeighborhoodResponse`] carries.
+pub const MAX_NEIGHBORHOOD_EDGES: usize = 500;
 
 // =============================================================================
 // HANDLERS
@@ -2135,76 +2142,72 @@ pub async fn claim_neighborhood(
 
     let max_depth = params.depth.unwrap_or(2).min(3); // Cap at 3 hops
 
-    // 1-hop: edges where this claim is source or target
-    let mut all_edges = Vec::new();
+    // Breadth-first, both directions, one hop per pass (the first always runs).
+    // Each read asks SQL for one row more than the answer may hold and the walk
+    // stops at the first edge past the cap, so neither a hub nor a wide
+    // frontier is loaded whole (backlog 8ec97b71). A page of cap + 1 distinct
+    // edges always holds one this answer has no room for, so a cut read is
+    // never missed by `truncated`.
+    let mut unique: Vec<epigraph_db::EdgeRow> = Vec::new();
+    let mut seen_edge_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     let mut visited_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     visited_ids.insert(claim_id);
-
-    let outgoing = EdgeRepository::get_by_source(&mut *read, &viewer, claim_id, "claim").await?;
-    let incoming = EdgeRepository::get_by_target(&mut *read, &viewer, claim_id, "claim").await?;
-
-    // Collect 1-hop neighbor IDs
-    let mut frontier: Vec<Uuid> = Vec::new();
-    for edge in outgoing.iter().chain(incoming.iter()) {
-        let neighbor_id = if edge.source_id == claim_id {
-            edge.target_id
-        } else {
-            edge.source_id
-        };
-        if visited_ids.insert(neighbor_id) {
-            frontier.push(neighbor_id);
-        }
-    }
-    all_edges.extend(outgoing);
-    all_edges.extend(incoming);
-
-    // 2+ hop: expand frontier
-    for _hop in 1..max_depth {
+    let mut frontier = vec![claim_id];
+    let mut truncated = false;
+    'walk: for _hop in 0..max_depth.max(1) {
         let mut next_frontier = Vec::new();
         for &node_id in &frontier {
-            let out = EdgeRepository::get_by_source(&mut *read, &viewer, node_id, "claim").await?;
-            let inc = EdgeRepository::get_by_target(&mut *read, &viewer, node_id, "claim").await?;
-
-            for edge in out.iter().chain(inc.iter()) {
-                let neighbor_id = if edge.source_id == node_id {
-                    edge.target_id
-                } else {
-                    edge.source_id
+            for end in [EdgeEnd::Source, EdgeEnd::Target] {
+                let of = IncidentEdges {
+                    node_id,
+                    node_type: "claim",
+                    end,
+                    relationship: None,
                 };
-                if visited_ids.insert(neighbor_id) {
-                    next_frontier.push(neighbor_id);
+                let page = EdgeRepository::incident_page(
+                    &mut *read,
+                    &viewer,
+                    &of,
+                    None,
+                    MAX_NEIGHBORHOOD_EDGES as i64 + 1,
+                )
+                .await?;
+                for edge in page {
+                    if !seen_edge_ids.insert(edge.id) {
+                        continue;
+                    }
+                    if unique.len() == MAX_NEIGHBORHOOD_EDGES {
+                        truncated = true;
+                        break 'walk;
+                    }
+                    let neighbor_id = if edge.source_id == node_id {
+                        edge.target_id
+                    } else {
+                        edge.source_id
+                    };
+                    if visited_ids.insert(neighbor_id) {
+                        next_frontier.push(neighbor_id);
+                    }
+                    unique.push(edge);
                 }
             }
-            all_edges.extend(out);
-            all_edges.extend(inc);
         }
         frontier = next_frontier;
     }
-
-    // Cap total edges to prevent unbounded growth
-    const MAX_NEIGHBORHOOD_EDGES: usize = 500;
-    if all_edges.len() > MAX_NEIGHBORHOOD_EDGES {
-        all_edges.truncate(MAX_NEIGHBORHOOD_EDGES);
+    if truncated {
         tracing::warn!(
             claim_id = %claim_id,
-            total_edges = all_edges.len(),
             "Neighborhood truncated to {} edges", MAX_NEIGHBORHOOD_EDGES
         );
     }
 
-    // Deduplicate edges by ID
-    let mut seen_edge_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    let mut deduped: Vec<_> = all_edges
-        .into_iter()
-        .filter(|e| seen_edge_ids.insert(e.id))
-        .collect();
     // As in `list_edges`: no `authored` edge keeps a spelling of a name.
-    epigraph_db::AgentDisclosureRepository::redact_authored_edges(&mut read, &mut deduped).await?;
+    epigraph_db::AgentDisclosureRepository::redact_authored_edges(&mut read, &mut unique).await?;
 
-    // Every `get_by_source`/`get_by_target` hop above was spliced with
-    // `&viewer`, so an edge onto an unreadable claim never entered `deduped`
+    // Every `incident_page` above was spliced with `&viewer`, so an edge onto
+    // an unreadable claim never entered `unique`
     // and there is no second population to subtract.
-    let unique_edges: Vec<EdgeResponse> = deduped
+    let unique_edges: Vec<EdgeResponse> = unique
         .into_iter()
         .map(|row| EdgeResponse {
             id: row.id,
@@ -2230,6 +2233,7 @@ pub async fn claim_neighborhood(
         edges: unique_edges,
         connected_entity_ids: connected,
         depth: max_depth,
+        truncated,
     }))
 }
 
@@ -3509,6 +3513,7 @@ mod tests {
             edges: vec![],
             connected_entity_ids: vec![Uuid::new_v4()],
             depth: 2,
+            truncated: false,
         };
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["depth"], 2);

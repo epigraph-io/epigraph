@@ -11,6 +11,7 @@
 //!   cargo run --bin analyze_graph
 //! ```
 
+use epigraph_cli::text::prefix_on_char_boundary;
 use epigraph_engine::{ReasoningClaim, ReasoningEdge, ReasoningEngine};
 use sqlx::Row;
 use std::collections::HashMap;
@@ -162,7 +163,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .get(id)
             .map(|s: &String| {
                 if s.len() > 80 {
-                    format!("{}...", &s[..77])
+                    format!("{}...", prefix_on_char_boundary(s, 77))
                 } else {
                     s.clone()
                 }

@@ -598,6 +598,18 @@ name = "assign_unthemed_themes"
 path = "tests/assign_unthemed_themes.rs"
 required-features = ["db"]
 
+# Backlog ea506ff9: theme centroids over every member claim, which only the
+# maintenance connection sees.
+[[bin]]
+name = "recompute_theme_centroids"
+path = "src/bin/recompute_theme_centroids.rs"
+required-features = ["db"]
+
+[[test]]
+name = "recompute_theme_centroids"
+path = "tests/recompute_theme_centroids.rs"
+required-features = ["db"]
+
 # PR-12's tenancy backfill. A [[bin]] here rather than a new
 # `crates/epigraph-tenancy-backfill` workspace member, deliberately: the plan
 # names the binary with no path, the PR's own title is `feat(cli)`, every
@@ -664,14 +676,12 @@ ed25519-dalek = { workspace = true }
 epigraph-embeddings = { workspace = true }
 epigraph-interfaces = { workspace = true }
 epigraph-ds = { workspace = true }
-epigraph-mcp = { workspace = true }
 # The operations shared with the MCP server and the API (the semantic-duplicate
 # sweep, backlog ac09c8d7; ds_auto, backlog 9a826a1a, which the db-only
 # binaries call without the MCP crate) and, with `llm`, the LLM client factory
 # that `enrichment::llm_client` re-exports (backlog 365f85a4). Not optional: the
 # ungated `enrichment` module and the ungated `ingest_git` bin need the factory
-# in the no-`db` build too, and that build already links this crate (and
-# epigraph-db) through epigraph-mcp, so making it unconditional adds no crate.
+# in the no-`db` build too.
 epigraph-service = { workspace = true, features = ["llm"] }
 epigraph-ingest = { workspace = true }
 # v5: the Atlas "by meaning" group ids (atlas_meaning::tree). Already enabled
@@ -735,6 +745,10 @@ sqlx = { workspace = true }
 # PR-hierarchical ingest integration test (tests/pr_hierarchical_ingest_test.rs):
 # oneshot the real epigraph-api handlers the CLI hits against epigraph_db_repo_test.
 epigraph-api = { workspace = true }
+# The MCP server's tools, which the belief tests (`tests/recompute_betp_wave.rs`,
+# `tests/beta_replay.rs`, ...) drive beside this crate's commands. Test-only: no
+# binary links it (backlog ac09c8d7).
+epigraph-mcp = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 http-body-util = "0.1"

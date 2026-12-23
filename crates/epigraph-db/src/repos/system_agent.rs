@@ -146,6 +146,18 @@ pub fn is_reserved_author_key(key: &[u8; 32]) -> bool {
         .any(|r| &r.legacy_public_key() == key)
 }
 
+/// Whether `key` is the legacy public-constant key of any role
+/// `system_agents` may hold ([`SystemAgentRole::REGISTRABLE`], wider than the
+/// roles [`is_reserved_author_key`] refuses as an author). Anyone can compute
+/// such a key, so a signature under it does not identify its signer. It only
+/// compares: the caller never holds a derived key to resolve an agent by.
+#[must_use]
+pub fn is_legacy_system_key(key: &[u8]) -> bool {
+    SystemAgentRole::REGISTRABLE
+        .iter()
+        .any(|role| role.legacy_public_key().as_slice() == key)
+}
+
 /// What the registry says about a role, read together with the arming state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemAgentLookup {

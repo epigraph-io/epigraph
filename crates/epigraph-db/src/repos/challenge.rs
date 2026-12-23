@@ -264,6 +264,39 @@ impl ChallengeRepository {
         q.fetch_all(executor).await.map_err(DbError::from)
     }
 
+    /// How many OPEN challenges (`pending`, `under_review`) each of `claim_ids`
+    /// carries that `viewer` can read (backlog 9bc507f2): the open rows
+    /// [`Self::list_for_claim`] would list for the same viewer, counted in one
+    /// round-trip. A claim with none, or one the viewer cannot read, is ABSENT
+    /// from the map.
+    ///
+    /// A count for a reader, nothing more: an open challenge is an unapproved
+    /// objection, so it changes no belief, rank or contested flag.
+    pub async fn open_counts_by_claim_ids<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, i64>, DbError> {
+        if claim_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let sql = viewer.splice(
+            "SELECT claim_id, COUNT(*) \
+             FROM challenges \
+             WHERE claim_id = ANY($1) AND state IN ('pending', 'under_review') \
+             /* {VISIBILITY:challenges} */ \
+               AND EXISTS (SELECT 1 FROM claims c WHERE c.id = challenges.claim_id \
+                           /* {VISIBILITY:c} */) \
+             GROUP BY claim_id",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, i64)>(&sql).bind(claim_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?.into_iter().collect())
+    }
+
     /// The OPEN challenges (`pending`, `under_review`) on the in-force
     /// `decomposes_to` PARENTS of `claim_id`, each with the parent it was
     /// filed on (backlog d8108186). A dispute of a compound is a dispute of
