@@ -1781,6 +1781,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "skipped_item_counts_conn",
+        "READ of `privatization_plan_items`, GROUPed by skip reason, with a count of the ones whose \
+         claim is public now. `item_state_counts_conn`'s argument: it serves the same block of \
+         `GET /plans/:id` on the actor's STAMPED app connection, whose 087 policy scopes the items, \
+         and it returns counts and no ids. The `claims` half counts public rows only, which every \
+         session reads.",
+    ),
+    (
+        "privatization.rs",
         "item_state_counts_conn",
         "READ of `privatization_plan_items`, GROUPed to `state -> count`. Serves `GET /plans/:id`'s \
          live-progress block, so it MUST be given the actor's STAMPED app connection: 087's policy \

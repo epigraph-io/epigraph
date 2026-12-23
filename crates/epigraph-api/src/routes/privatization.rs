@@ -527,6 +527,17 @@ pub struct PlanSummary {
     /// endpoint, which would otherwise run one aggregate per row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub items_by_state: Option<std::collections::BTreeMap<String, i64>>,
+    /// `reason -> count` of the items the plan left as they stood. An apply
+    /// gives `already_in_target`, `changed_since_preview` and
+    /// `owned_by_another_group`; a revert gives `decided_later` and
+    /// `left_target`. Served with `items_by_state`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_by_reason: Option<std::collections::BTreeMap<String, i64>>,
+    /// How many of those are public claims now. **Not zero on an `applied` plan
+    /// means that many of its claims are not private.** Served with
+    /// `items_by_state`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_still_public: Option<i64>,
     /// When the plan was created.
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Derived: `created_at + 4h`.
@@ -1411,10 +1422,13 @@ pub async fn get_plan(
     // aggregate returns counts and no entity ids either way.
     let mut read = state.read_as(&viewer).await.map_err(scoped_read_error)?;
     let by_state = PrivatizationRepository::item_state_counts_conn(&mut read, plan_id).await?;
+    let skipped = PrivatizationRepository::skipped_item_counts_conn(&mut read, plan_id).await?;
     read.commit().await.map_err(scoped_read_error)?;
 
     let mut summary = summarise(plan);
     summary.items_by_state = Some(by_state);
+    summary.skipped_by_reason = Some(skipped.by_reason);
+    summary.skipped_still_public = Some(skipped.still_public);
     Ok(Json(summary))
 }
 
@@ -3672,6 +3686,8 @@ fn summarise(row: epigraph_db::repos::privatization::PlanRow) -> PlanSummary {
         drift_count: row.drift_count,
         drift_unknown: row.drift_unknown,
         items_by_state: None,
+        skipped_by_reason: None,
+        skipped_still_public: None,
         created_at: row.created_at,
         expires_at: row.created_at + chrono::Duration::hours(PLAN_TTL_HOURS),
     }

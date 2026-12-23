@@ -1229,6 +1229,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "get_plan",
         &[
             "PrivatizationRepository::item_state_counts_conn",
+            "PrivatizationRepository::skipped_item_counts_conn",
             "lifecycle_served",
             "require_plan_authority",
         ],

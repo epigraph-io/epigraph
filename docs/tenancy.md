@@ -2635,7 +2635,10 @@ captured pre-image is the state a revert restores. The rest stay as they are:
 
   The job judges the same condition again before its first batch.
 
-The job's output counts the skipped rows by reason.
+`GET /plans/:id` counts the skipped rows by reason (`skipped_by_reason`) and says
+how many of them are public claims now (`skipped_still_public`). Read it before
+relying on `applied`: that state means every item was decided, not that every
+claim is private. The job's output has the same reasons.
 
 After an apply, a rescan looks for claims that restate the applied rows and are
 not in the plan. If it finds some, the plan lands in `applied_with_drift` and a

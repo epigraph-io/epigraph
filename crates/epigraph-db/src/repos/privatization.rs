@@ -707,6 +707,16 @@ impl SkipReason {
     }
 }
 
+/// The items a plan left as they stood
+/// ([`PrivatizationRepository::skipped_item_counts_conn`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkippedItemCounts {
+    /// [`SkipReason::key`] to a count. `other` is a text no reason has.
+    pub by_reason: BTreeMap<String, i64>,
+    /// How many of them are claims that are public now.
+    pub still_public: i64,
+}
+
 /// One pending plan item that is private to a group other than the plan's
 /// target, and still stands as the preview froze it.
 ///
@@ -5929,6 +5939,49 @@ impl PrivatizationRepository {
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
         Ok(rows.into_iter().collect())
+    }
+
+    /// The items a plan left as they stood: how many by [`SkipReason`], and how
+    /// many of them are claims that are public NOW.
+    ///
+    /// The second number is what a plan's terminal state cannot say. `applied`
+    /// means the run decided every item, and a row that changed after the
+    /// preview is decided by leaving it, public if it was public.
+    ///
+    /// Counts only, for the actor's stamped connection like
+    /// [`Self::item_state_counts_conn`]. Every session reads a public claim, so
+    /// the row policy on `claims` does not narrow the second number.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn skipped_item_counts_conn(
+        conn: &mut PgConnection,
+        plan_id: Uuid,
+    ) -> Result<SkippedItemCounts, DbError> {
+        let rows: Vec<(Option<String>, i64, i64)> = sqlx::query_as(
+            r#"
+            SELECT i.error, count(*), count(*) FILTER (WHERE c.visibility = 'public')
+              FROM public.privatization_plan_items i
+              LEFT JOIN public.claims c ON c.id = i.entity_id AND i.kind = 'claim'
+             WHERE i.plan_id = $1 AND i.state = 'skipped'
+             GROUP BY i.error
+            "#,
+        )
+        .bind(plan_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        let mut out = SkippedItemCounts::default();
+        for (error, items, public) in rows {
+            let key = SkipReason::ALL
+                .into_iter()
+                .find(|r| Some(r.text()) == error.as_deref())
+                .map_or("other", SkipReason::key);
+            *out.by_reason.entry(key.to_string()).or_default() += items;
+            out.still_public += public;
+        }
+        Ok(out)
     }
 
     /// Append one PLAN-level row to `privatization_audit`.

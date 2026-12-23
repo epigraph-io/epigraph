@@ -483,6 +483,31 @@ async fn an_apply_leaves_a_row_that_changed_since_the_preview_alone(pool: PgPool
         "the job must report how many rows it left behind and why: {}",
         result.output
     );
+    // The plan itself says so too, to whoever reads it: `applied` alone would
+    // hide that one of its claims is still public.
+    let axum::Json(summary) = epigraph_api::routes::privatization::get_plan(
+        epigraph_api::middleware::bearer::ViewerExtractor(
+            epigraph_db::visibility::Viewer::resolve(&pool, world.actor)
+                .await
+                .expect("resolve the actor's viewer"),
+        ),
+        axum::extract::State(fx::split_state(&pool).await),
+        Some(axum::Extension(fx::auth_for(world.actor))),
+        axum::extract::Path(plan),
+    )
+    .await
+    .expect("read the plan");
+    assert_eq!(summary.state, "applied");
+    assert_eq!(
+        summary.skipped_by_reason,
+        Some([("changed_since_preview".to_string(), 2)].into())
+    );
+    assert_eq!(
+        summary.skipped_still_public,
+        Some(1),
+        "the re-owned claim is public; the taken one is private to another group"
+    );
+
     let states: std::collections::BTreeMap<Uuid, String> = fx::items(&pool, plan)
         .await
         .into_iter()
