@@ -437,6 +437,43 @@ async fn a_resolution_written_since_holds_the_reversal(pool: PgPool) {
     );
 }
 
+/// The same for a re-own, whose reversal is another path: the public
+/// resolution would follow its claim back to the old owner.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_resolution_written_since_holds_the_reversal_of_a_reown(pool: PgPool) {
+    let fx = seed(pool).await;
+    let a = fx
+        .claim(fx.agent, fx.agent_group, "public", "settled since")
+        .await;
+    let b = fx
+        .claim(fx.agent, fx.agent_group, "public", "nothing since")
+        .await;
+    let (run, manifest) = fx.mv("reown-claims", &[a, b], Some(2)).await;
+    assert_eq!(run.code, 0, "{}", run.out);
+    let ch = ResolutionSubject::Challenge(fx.challenge(fx.stranger, a).await);
+    let since = fx
+        .act(fx.operator, ch, "accepted")
+        .await
+        .resolution_claim_id;
+
+    let back = fx.reverse(&manifest).await;
+    assert!(
+        back.out
+            .contains(&format!("its resolution {since} would follow")),
+        "{}",
+        back.out
+    );
+    assert!(!back.out.contains("ROLLED BACK"), "{}", back.out);
+    assert_eq!(
+        fx.places(&[a, since, b]).await,
+        [
+            at(fx.own, "public"),
+            at(fx.own, "public"),
+            at(fx.agent_group, "public")
+        ]
+    );
+}
+
 /// Hiding evidence of a claim with resolutions hides that evidence and nothing
 /// of theirs, and unhides it.
 #[sqlx::test(migrations = "../../migrations")]

@@ -833,6 +833,35 @@ async fn a_reversed_conflict_reaches_both_sides(pool: PgPool) {
     w.rows_agree().await;
 }
 
+/// The readers of a conflict's challenge need not read the other claim, so its
+/// details stay with the record of the resolution.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_conflicts_challenge_carries_no_details(pool: PgPool) {
+    let w = world(pool).await;
+    let (a, b) = (w.public("a").await, w.public("b").await);
+    let details = serde_json::json!({ "note": "of the pair" });
+    let v = w.viewer(w.bob).await;
+    let mut tx = w.app.begin_as(&v).await.expect("begin");
+    let decision = Decision {
+        details: Some(&details),
+        ..says("accepted", "x")
+    };
+    let r = resolve(&mut tx, &v, None, w.bob, conflict(a, b, a), decision)
+        .await
+        .expect("resolves");
+    tx.commit().await.expect("commit");
+    let kept: (Option<String>, Option<serde_json::Value>, String) = sqlx::query_as(
+        "SELECT r.details ->> 'note', ch.resolution_details, ch.state::text \
+           FROM claim_resolutions r JOIN challenges ch ON ch.id = r.decided_challenge_id \
+          WHERE r.resolution_claim_id = $1",
+    )
+    .bind(r.resolution_claim_id)
+    .fetch_one(&w.pool)
+    .await
+    .expect("the record and the row");
+    assert_eq!(kept, (Some("of the pair".into()), None, "accepted".into()));
+}
+
 /// An accepted answer that is reopened, and one that is answered again, leave
 /// no trace of the answer that no longer stands beside the new state.
 #[sqlx::test(migrations = "../../migrations")]
