@@ -74,7 +74,8 @@ async fn stamp(conn: &mut PgConnection, pool: &PgPool, agent: Uuid) {
 // 1. Share: the owner group's writers control it
 // ===========================================================================
 
-/// An agent, its personal (home) group, and its OWN membership of that group
+/// A registered person (455: nobody else shares), its personal (home) group,
+/// and its OWN membership of that group
 /// at `role` (production gives the creator `admin`; a `writer` or `reader`
 /// row is the shape whose authority the share arm decides).
 async fn principal_with_home(pool: &PgPool, label: &str, role: &str) -> (Uuid, Uuid) {
@@ -97,6 +98,7 @@ async fn principal_with_home(pool: &PgPool, label: &str, role: &str) -> (Uuid, U
     .await
     .expect("seed personal group");
     add_member(pool, home, agent, role).await;
+    fixture::make_human_operator(pool, agent).await;
     (agent, home)
 }
 

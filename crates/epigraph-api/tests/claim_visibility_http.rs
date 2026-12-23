@@ -16,6 +16,9 @@ mod common;
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+#[path = "../../epigraph-db/tests/support/deadlock_fixture.rs"]
+mod deadlock;
+
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::{ScopedPool, SessionGucMode};
 use serde_json::{json, Value};
@@ -109,10 +112,20 @@ async fn send(
     agent: Uuid,
     body: Value,
 ) -> (u16, Value) {
-    let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
+    let token = common::mint_person_token(&["claims:read", "claims:write"], agent);
+    send_as(addr, method, path, &token, body).await
+}
+
+async fn send_as(
+    addr: SocketAddr,
+    method: reqwest::Method,
+    path: &str,
+    token: &str,
+    body: Value,
+) -> (u16, Value) {
     let resp = reqwest::Client::new()
         .request(method, format!("http://{addr}{path}"))
-        .bearer_auth(&token)
+        .bearer_auth(token)
         .json(&body)
         .send()
         .await
@@ -150,7 +163,7 @@ fn claim_body(agent: Uuid, content: &str, extra: Value) -> Value {
 async fn post_claims_defaults_to_the_team_and_refuses_a_reader(pool: PgPool) {
     let (addr, _stop) = spawn_app(&pool).await;
     let t = team(&pool, "http-team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "http-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "http-bob").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
@@ -221,8 +234,8 @@ async fn publicize_over_http_is_for_team_admins(pool: PgPool) {
     let (addr, _stop) = spawn_app(&pool).await;
     let t = team(&pool, "http-team").await;
     let other = team(&pool, "http-other").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "http-writer").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "http-admin").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "http-writer").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "http-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "http-stranger").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, eve, "admin").await;
@@ -309,7 +322,7 @@ async fn publicize_over_http_is_for_team_admins(pool: PgPool) {
 async fn a_rest_resubmit_reports_the_stored_private_tenancy_and_the_note(pool: PgPool) {
     let (addr, _stop) = spawn_app_with(&pool, true).await;
     let t = team(&pool, "http-team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "http-resubmit").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-resubmit").await;
     add_member(&pool, t, alice, "writer").await;
 
     let (status, body) = send(
@@ -507,7 +520,7 @@ async fn belief_cache(pool: &PgPool, claim: Uuid) -> (Option<f64>, Option<f64>, 
 async fn publicize_over_http_refolds_the_belief_for_the_public(pool: PgPool) {
     let (addr, _stop) = spawn_app(&pool).await;
     let t = team(&pool, "http-team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "http-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "http-admin").await;
     add_member(&pool, t, eve, "admin").await;
     let eve_viewer = epigraph_db::Viewer::resolve(&pool, eve)
         .await
@@ -604,7 +617,7 @@ async fn private_claim(pool: &PgPool, agent: Uuid, home: Uuid, content: &str) ->
 async fn share_a_selection_over_http_with_a_dry_run(pool: PgPool) {
     let (addr, _stop) = spawn_app(&pool).await;
     let t = team(&pool, "http-team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "http-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-alice").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "http-carol").await;
     add_member(&pool, t, alice, "writer").await;
     let r = private_claim(&pool, alice, home, "http root").await;
@@ -770,4 +783,149 @@ async fn narrow_over_http_admits_no_reader_losing_and_refuses_shr11(pool: PgPool
     )
     .await;
     assert_eq!(status, 400, "{body}");
+}
+
+/// Both acts are a person's own (share-with-team ruling R1): an agent
+/// client's token naming the registered person who may do both is refused
+/// 403 with nothing moved, and so is a person who was never registered; the
+/// registered person's own token then does both.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_registered_persons_own_token_shares_or_publicizes(pool: PgPool) {
+    let (addr, _stop) = spawn_app(&pool).await;
+    let t = team(&pool, "http-own-token").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-alice").await;
+    let (bob, bobs_home) = fixture::seed_agent_with_group(&pool, "http-bob").await;
+    add_member(&pool, t, alice, "admin").await;
+    add_member(&pool, t, bob, "admin").await;
+    let mine = fixture::seed_group_claim(&pool, alice, home, "alice's draft").await;
+    let bobs = fixture::seed_group_claim(&pool, bob, bobs_home, "bob's draft").await;
+    let scopes = ["claims:read", "claims:write"];
+    let agents = common::mint_token_with_agent(&scopes, alice);
+    let unregistered = common::mint_person_token(&scopes, bob);
+    let own = common::mint_person_token(&scopes, alice);
+    let share = |id: Uuid| json!({"claim_ids": [id], "group_id": t, "reason": "test"});
+    let publish = |id: Uuid| json!({"claim_ids": [id], "reason": "test"});
+    const SHARE: &str = "/api/v1/claims/share-with-team";
+    const PUBLISH: &str = "/api/v1/claims/publicize";
+    for (token, id, group) in [(&agents, mine, home), (&unregistered, bobs, bobs_home)] {
+        for (path, body) in [(SHARE, share(id)), (PUBLISH, publish(id))] {
+            let (status, body) = send_as(addr, reqwest::Method::POST, path, token, body).await;
+            assert_eq!(status, 403, "{path}: {body}");
+        }
+        assert_eq!(tenancy(&pool, id).await, ("group".to_string(), group));
+    }
+    for (path, body) in [(SHARE, share(mine)), (PUBLISH, publish(mine))] {
+        let (status, body) = send_as(addr, reqwest::Method::POST, path, &own, body).await;
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    assert_eq!(tenancy(&pool, mine).await, ("public".to_string(), t));
+}
+
+/// Taking back a share or a publicize needs the sign-in the act needs: on an
+/// agent client's token naming the registered person who made both, 403 with
+/// the way out and nothing moved, whether or not a reader would lose the
+/// claim; 403 too on the person's own token once their sign-in is suspended,
+/// and for a delegated run token naming them, which the bearer check stops
+/// before the route. A claim no act shared still moves on the agent client's
+/// token, and the person's own token takes both acts back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_registered_persons_own_token_takes_back_an_act(pool: PgPool) {
+    const NARROW: &str = "/api/v1/claims/narrow";
+    let (addr, _stop) = spawn_app(&pool).await;
+    let solo = team(&pool, "http-undo-solo").await;
+    let read = team(&pool, "http-undo-read").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-undo-alice").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "http-undo-bob").await;
+    add_member(&pool, solo, alice, "admin").await;
+    add_member(&pool, read, alice, "admin").await;
+    add_member(&pool, read, bob, "reader").await;
+    let shared = fixture::seed_group_claim(&pool, alice, home, "shared").await;
+    let public = fixture::seed_group_claim(&pool, alice, read, "published").await;
+    let written = fixture::seed_group_claim(&pool, alice, solo, "written into the team").await;
+    let scopes = ["claims:read", "claims:write"];
+    let own = common::mint_person_token(&scopes, alice);
+    let agents = common::mint_token_with_agent(&scopes, alice);
+    let delegated = common::mint_delegated_token(&scopes, alice, bob);
+    for (path, body) in [
+        (
+            "/api/v1/claims/share-with-team",
+            json!({"claim_ids": [shared], "group_id": solo, "reason": "test"}),
+        ),
+        (
+            "/api/v1/claims/publicize",
+            json!({"claim_ids": [public], "reason": "test"}),
+        ),
+    ] {
+        let (status, body) = send_as(addr, reqwest::Method::POST, path, &own, body).await;
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    let undo = |id: Uuid, to: &str| json!({"claim_ids": [id], "to": to, "reason": "test"});
+    let suspend = |status: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE oauth_clients SET status = $1 WHERE agent_id = $2")
+                .bind(status)
+                .bind(alice)
+                .execute(&pool)
+                .await
+                .expect("set the client's status");
+        }
+    };
+    for (who, token, says) in [
+        ("an agent client's token", &agents, "Sign in as yourself"),
+        ("a suspended person", &own, "Sign in as yourself"),
+        ("a delegated run token", &delegated, "delegation"),
+    ] {
+        if who == "a suspended person" {
+            suspend("suspended").await;
+        }
+        for (id, to) in [(shared, "private"), (public, "group")] {
+            let (status, body) =
+                send_as(addr, reqwest::Method::POST, NARROW, token, undo(id, to)).await;
+            assert_eq!(status, 403, "{who}, {to}: {body}");
+            assert!(body.to_string().contains(says), "{who}, {to}: {body}");
+        }
+        suspend("active").await;
+        assert_eq!(tenancy(&pool, shared).await, ("group".to_string(), solo));
+        assert_eq!(tenancy(&pool, public).await, ("public".to_string(), read));
+    }
+    for (token, id, to, by) in [
+        (&agents, written, "private", "no_reader_loses"),
+        (&own, shared, "private", "undo_no_reader_loses"),
+        (&own, public, "group", "undo_window"),
+    ] {
+        let (status, body) =
+            send_as(addr, reqwest::Method::POST, NARROW, token, undo(id, to)).await;
+        assert_eq!(status, 200, "{by}: {body}");
+        assert_eq!(body["results"][0]["admitted_by"], by, "{body}");
+    }
+}
+
+/// An act PostgreSQL aborts to break a deadlock with another change is a 409
+/// that says to retry, not a 500; nothing moved, and the retry goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_narrowing_that_lost_a_deadlock_answers_409_retry(pool: PgPool) {
+    deadlock::slow_check(&pool).await;
+    let (addr, _stop) = spawn_app(&pool).await;
+    let t = team(&pool, "http-deadlock").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-deadlock-alice").await;
+    add_member(&pool, t, alice, "admin").await;
+    let a = fixture::seed_group_claim(&pool, alice, t, "one").await;
+    let b = fixture::seed_group_claim(&pool, alice, t, "the other").await;
+    let narrow = || {
+        send(
+            addr,
+            reqwest::Method::POST,
+            "/api/v1/claims/narrow",
+            alice,
+            json!({"claim_ids": [a, b], "to": "private", "reason": "test"}),
+        )
+    };
+    let (status, body) = deadlock::as_victim(&pool, [a, b], narrow()).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("retry"), "{body}");
+    assert_eq!(tenancy(&pool, a).await, ("group".to_string(), t));
+    let (status, body) = narrow().await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(tenancy(&pool, b).await, ("group".to_string(), home));
 }

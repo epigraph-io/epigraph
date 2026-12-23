@@ -221,8 +221,19 @@ pub struct NarrowOutcome {
     pub outcome: String,
     /// Readers the act removed (migration 396, `readers_losing`).
     pub readers_losing: Option<i64>,
-    /// `no_reader_loses` or `undo_window`: why the app was allowed to narrow.
+    /// Why the app was allowed to narrow: `no_reader_loses`, `undo_window`
+    /// or, for a shared claim no reader loses, `undo_no_reader_loses`.
     pub admitted_by: Option<String>,
+}
+
+impl NarrowOutcome {
+    /// Whether this narrowing took back a share or a publicize (migration
+    /// 455, section 6). Anything but `no_reader_loses` counts, so an answer
+    /// this build does not know is held to the stricter rule.
+    #[must_use]
+    pub fn is_undo(&self) -> bool {
+        self.admitted_by.as_deref() != Some("no_reader_loses")
+    }
 }
 
 /// The refusal the act named `act` (`publicize_claims` /
@@ -292,9 +303,52 @@ fn label_of(visibility: Visibility, owner: Uuid, home: Uuid) -> &'static str {
 
 /// Map a migration-206/209 refusal (`VIS01`..`VIS06`) to a designed refusal
 /// of the kind the refusal-code registry gives it, and anything else to the
-/// ordinary conversion.
+/// ordinary conversion, a deadlock as [`deadlock_as_retry`] answers it.
 fn map_vis_error(e: sqlx::Error) -> DbError {
-    DbError::from_definer(e, crate::refusal_codes::Family::Vis)
+    deadlock_as_retry(DbError::from_definer(e, crate::refusal_codes::Family::Vis))
+}
+
+/// A visibility act PostgreSQL aborted to break a deadlock (`40P01`), as the
+/// state refusal it is for the caller: another change held the claims, nothing
+/// of this one was kept, and the same call may be made again. Any other error
+/// is returned as it came.
+#[must_use]
+pub fn deadlock_as_retry(e: DbError) -> DbError {
+    let deadlock = e
+        .unclassified_database_error()
+        .and_then(|d| d.code().map(|c| c == "40P01"))
+        .unwrap_or(false);
+    if deadlock {
+        deadlock_refusal()
+    } else {
+        e
+    }
+}
+
+/// The refusal of [`deadlock_as_retry`].
+#[must_use]
+pub fn deadlock_refusal() -> DbError {
+    DbError::Refused {
+        kind: RefusalKind::State,
+        message: "another change to the same claims was running at the same time, so the \
+                  database stopped this one; nothing was changed: retry the call"
+            .to_string(),
+    }
+}
+
+/// Whether a widening act's refusal is about the claim's STATE (a conflict the
+/// caller, a reviewer or an unseal can resolve), not about who is asking.
+fn is_state_refusal(outcome: &str) -> bool {
+    matches!(
+        outcome,
+        "refused_not_private"
+            | "refused_sealed"
+            | "refused_sealed_version"
+            | "refused_sealed_evidence"
+            | "refused_sealed_edge"
+            | "refused_rejected"
+            | "refused_not_committed"
+    )
 }
 
 /// The refusal for one act's classification, or the outcomes when every claim
@@ -316,9 +370,7 @@ fn outcomes_or_refusal(
         .filter(|(_, o)| !ok.contains(&o.as_str()))
         .collect();
     if !refused.is_empty() {
-        let state_only = refused
-            .iter()
-            .all(|(_, o)| o == "refused_sealed" || o == "refused_not_private");
+        let state_only = refused.iter().all(|(_, o)| is_state_refusal(o));
         let detail = refused
             .iter()
             .map(|(id, o)| format!("{id}: {}", refusal_text(o)))
@@ -358,13 +410,18 @@ fn narrow_outcomes_or_refusal(
         let state_only = refused.iter().all(|(_, o, ..)| {
             matches!(
                 o.as_str(),
-                "refused_not_narrowable" | "refused_sealed" | "refused_no_home"
+                "refused_not_narrowable"
+                    | "refused_sealed"
+                    | "refused_sealed_version"
+                    | "refused_sealed_evidence"
+                    | "refused_sealed_edge"
+                    | "refused_no_home"
             )
         });
         let detail = refused
             .iter()
             .map(|(id, o, losing, _)| match losing {
-                Some(n) if *n > 0 => {
+                Some(n) if *n > 0 && o != "refused_undo_not_human" => {
                     format!("{id}: {} ({n} reader(s) would lose it)", refusal_text(o))
                 }
                 _ => format!("{id}: {}", refusal_text(o)),
@@ -455,12 +512,71 @@ async fn preview_conn(
     Ok(out)
 }
 
+/// The refusal of `act` to a request that is not a person's own (spec ruling
+/// R1): what a front end answers when its token check fails, before the
+/// database is asked. The same words as the definer's `refused_not_human`.
+#[must_use]
+pub fn not_a_persons_request(act: &str) -> DbError {
+    DbError::Refused {
+        kind: RefusalKind::Authority,
+        message: format!(
+            "{act}: refused, and nothing was changed: {}",
+            refusal_text("refused_not_human")
+        ),
+    }
+}
+
+/// The refusal of a narrowing that takes back a share or a publicize, on a
+/// request that is not the person's own: `None` when no outcome is such an
+/// undo ([`NarrowOutcome::is_undo`]). The same words as the definer's
+/// `refused_undo_not_human`; the caller drops the act's transaction.
+#[must_use]
+pub fn undo_needs_own_sign_in(outcomes: &[NarrowOutcome]) -> Option<DbError> {
+    let undone: Vec<String> = outcomes
+        .iter()
+        .filter(|o| o.is_undo())
+        .map(|o| format!("{}: {}", o.claim_id, refusal_text("refused_undo_not_human")))
+        .collect();
+    (!undone.is_empty()).then(|| DbError::Refused {
+        kind: RefusalKind::Authority,
+        message: format!(
+            "narrow_claims: refused, and nothing was changed ({})",
+            undone.join("; ")
+        ),
+    })
+}
+
 fn refusal_text(outcome: &str) -> &'static str {
     match outcome {
         "refused_not_admin" => {
             "only a live admin of the claim's owning group may publish it (owner decision D-V2)"
         }
         "refused_sealed" => "the claim is sealed (encrypted); unseal it first",
+        // Migration 455: sealed rows the claim would carry with it.
+        "refused_sealed_version" => {
+            "a saved version of the claim is sealed (encrypted) for the group that owns it now; \
+             unseal it first"
+        }
+        "refused_sealed_evidence" => {
+            "evidence on the claim is sealed (encrypted) for the group that owns it now; unseal \
+             it first"
+        }
+        "refused_sealed_edge" => {
+            "an edge on the claim or its evidence is sealed (encrypted) for the group that owns \
+             it now; unseal it first"
+        }
+        "refused_rejected" => {
+            "the claim is a rejected proposal; a rejected proposal is neither shared nor published"
+        }
+        "refused_not_committed" => {
+            "the claim is a proposal nobody has accepted yet; accept it before publishing (it may \
+             be shared with a team for review)"
+        }
+        "refused_share_readers_losing" => {
+            "SHR11 narrowing: maintenance only: someone else who reads your private group does \
+             not read the target team and would lose the claim; add them to the team or remove \
+             them from your group, or an operator moves it (epigraph-operator regroup-claims)"
+        }
         "refused_not_private" => {
             "the claim is not private to your home group (it is public, or already a team's)"
         }
@@ -469,18 +585,20 @@ fn refusal_text(outcome: &str) -> &'static str {
             "you are not a live writer or admin of the group this claim is private to (writing \
              the claim does not count: its owner group's writers control it)"
         }
-        // The same arm's answer on a database below migration 430.
+        // Below migration 430 the author arm; since 455 a registered person
+        // whose home group is another person's (an operator link they carry).
         "refused_not_author" => {
-            "you did not write this claim and are not an admin of the group it is private to"
+            "you did not write this claim, and the group it is private to is not yours alone to \
+             share from"
         }
         "refused_not_team_writer" => {
             "the target is not a team you may write (your own live writer or admin membership)"
         }
-        // Migration 242 (spec ruling R1, backlog ecd842bf).
+        // Spec ruling R1 (migrations 242 and 455).
         "refused_not_human" => {
-            "only a human moves existing work out of its group: you are an operated agent, and \
-             an operated agent does not share or publish work on its own authority, whatever \
-             memberships it holds; your human operator makes this call"
+            "only a registered person, signed in as themselves, moves existing work out of its \
+             group; an agent, a delegated run or a local stdio session does not, whatever \
+             memberships it holds; a person makes this call"
         }
         _ => narrow_refusal_text(outcome),
     }
@@ -490,11 +608,21 @@ fn refusal_text(outcome: &str) -> &'static str {
 fn narrow_refusal_text(outcome: &str) -> &'static str {
     match outcome {
         "refused_not_person" => {
-            "only a person narrows their own claims from the app: an operated agent or a service \
-             does not; the person makes this call"
+            "only a person narrows claims from the app: an operated agent or a service does not; the \
+             person makes this call"
         }
         "refused_not_own" => {
-            "the claim is not yours: you did not write it, and no agent you operate did"
+            "the claim is not yours: neither you nor an agent you operate wrote it, and its audience \
+             does not come from a share or publicize of yours inside the undo window"
+        }
+        // Migration 455, section 6.
+        "refused_undo_not_human" => {
+            "taking back a share or a publicize asks for the same person as the act itself: a \
+             registered person, signed in as themselves, not an agent client's token, a delegated \
+             run or a local stdio session. Sign in as yourself and call narrow_claims again; if \
+             you are not registered, ask an operator to register you (epigraph-operator \
+             register-human-operator) or to narrow the claim (epigraph-operator restrict-claims \
+             or regroup-claims)"
         }
         "refused_no_home" => "you have no home group to take the claim private into",
         "refused_not_narrowable" => {
@@ -987,13 +1115,15 @@ impl ClaimRepository {
         outcomes_or_refusal("share_claims_with_team", rows, &["shared"])
     }
 
-    /// Narrow the caller's OWN claims (migration 396,
-    /// `epigraph_narrow_claims`): `to` [`NarrowTo::Group`] takes public claims
+    /// Narrow the caller's own claims, or take back the caller's own act
+    /// (migrations 396 and 455, `epigraph_narrow_claims`): `to` [`NarrowTo::Group`] takes public claims
     /// back to their group, [`NarrowTo::Private`] takes team claims back to
-    /// the caller's home group. Admitted only for a person, only on its own
-    /// claims, and only when the act removes no current reader or falls
-    /// inside the undo window of the caller's own publicize or share of the
-    /// claim (and nobody outside the narrower audience has built on it since).
+    /// the caller's home group. Admitted only for a person, and only when the
+    /// act removes no current reader or falls inside the undo window of the
+    /// caller's own publicize or share of the claim (and nobody outside the
+    /// narrower audience has built on it since). A claim someone else wrote
+    /// is admitted by that window alone, and only while no later act has
+    /// replaced the caller's (migration 455).
     /// All or nothing; one `claim.narrowed` audit row.
     ///
     /// Nothing is refolded: a cached belief folded for a wider audience leaks
@@ -1004,7 +1134,7 @@ impl ClaimRepository {
     /// `DbError::NotFound` for a claim the caller cannot read (as if missing);
     /// `DbError::Refused` for the act's refusals with nothing changed:
     /// `Authority` for `SHR11` (readers would lose it, outside the window),
-    /// `SHR13` (built on), not a person, not the caller's own claim, not a
+    /// `SHR13` (built on), not a person, neither the caller's claim nor its act, not a
     /// member of its group; `State` for a claim not in the state the
     /// narrowing leaves, a sealed claim, no home group, and `VIS04`; `Input`
     /// for `VIS03`; `DbError::QueryFailed` for faults.
@@ -1173,6 +1303,13 @@ mod tests {
             ("42501", "VIS05: x", "Refused(Authority): VIS05: x"),
             ("55000", "VIS06: x", "Refused(State): VIS06: x"),
             ("P0001", "VIS07: x", "QueryFailed"),
+            (
+                "40P01",
+                "deadlock detected",
+                "Refused(State): another change to the same claims was running at the same time, \
+                 so the database stopped this one; nothing was changed: retry the call",
+            ),
+            ("40001", "could not serialize access", "QueryFailed"),
             ("P0001", "x VIS01: x", "QueryFailed"),
             ("OPL02", "OPL02: x", "OperatorScopeRefused: OPL02: x"),
             ("P0001", "PVS01: x", "QueryFailed"),
@@ -1203,6 +1340,26 @@ mod tests {
                 message,
             }) => assert!(message.contains("live writer or admin"), "{message}"),
             other => panic!("expected an authority refusal, got {other:?}"),
+        }
+    }
+
+    /// Every sealed row a narrowing is refused for is the claim's state (a
+    /// conflict), as it is for the widening acts.
+    #[test]
+    fn a_narrowing_held_by_a_sealed_row_is_a_state_refusal() {
+        for o in [
+            "refused_sealed",
+            "refused_sealed_version",
+            "refused_sealed_evidence",
+            "refused_sealed_edge",
+        ] {
+            match narrow_outcomes_or_refusal(vec![(g(1), o.to_string(), None, None)]) {
+                Err(DbError::Refused {
+                    kind: RefusalKind::State,
+                    message,
+                }) => assert!(message.contains("sealed"), "{o}: {message}"),
+                other => panic!("{o}: expected a state refusal, got {other:?}"),
+            }
         }
     }
 
@@ -1264,7 +1421,7 @@ mod tests {
             Err(DbError::Refused {
                 kind: RefusalKind::Authority,
                 message,
-            }) => assert!(message.contains("operated agent"), "{message}"),
+            }) => assert!(message.contains("registered person"), "{message}"),
             other => panic!("expected an authority refusal, got {other:?}"),
         }
     }

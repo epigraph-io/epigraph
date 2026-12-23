@@ -10,10 +10,12 @@
 //!   private → a team the caller writes by its own membership, never by an
 //!   operated agent (migration 242);
 //! * `POST /api/v1/claims/narrow` `{claim_ids, to: group | private, reason}`:
-//!   a person takes their OWN claims back from public to their group, or
-//!   from a team to their home group, admitted only when no current reader
-//!   loses them or inside the undo window of their own publicize or share
-//!   (migration 396; refused `SHR11` / `SHR13` otherwise);
+//!   a person takes claims back from public to their group, or from a team
+//!   to their home group, admitted when the claims are their own and no
+//!   current reader loses them, or inside the undo window of their own
+//!   publicize or share (migration 396; refused `SHR11` / `SHR13` otherwise).
+//!   Taking a publicize or a share back needs a registered person's own
+//!   sign-in, as those acts do (migration 455);
 //! * `PUT /api/v1/agents/me/default-group` `{group_id}` | `{private: true}` |
 //!   `{}` / `null`: the caller's default (D-V1; private since migration 209);
 //! * `PUT /api/v1/agents/:id/default-group`, the same body: the default of an
@@ -98,7 +100,7 @@ pub struct NarrowClaimsItem {
     pub outcome: String,
     /// The readers the act removed.
     pub readers_losing: Option<i64>,
-    /// `no_reader_loses` or `undo_window`.
+    /// `no_reader_loses`, `undo_window` or `undo_no_reader_loses`.
     pub admitted_by: Option<String>,
 }
 
@@ -209,6 +211,30 @@ fn require_write(
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])
 }
 
+/// Whether the request carries a person's own token.
+fn is_own_sign_in(
+    auth_ctx: Option<&axum::Extension<crate::middleware::bearer::AuthContext>>,
+) -> bool {
+    auth_ctx.is_some_and(|a| a.0.is_persons_own_token())
+}
+
+/// Refuse a request that is not a person making the call themselves
+/// (spec ruling R1): a human client's own token, not an agent client's and
+/// not a delegated run's. The act's definer then confirms the principal is a
+/// registered human operator.
+fn require_person(
+    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    act: &str,
+) -> Result<(), ApiError> {
+    if is_own_sign_in(auth_ctx.as_ref()) {
+        Ok(())
+    } else {
+        Err(ApiError::from(
+            epigraph_db::repos::claim_visibility::not_a_persons_request(act),
+        ))
+    }
+}
+
 fn bounded(ids: &[Uuid]) -> Result<(), ApiError> {
     if ids.is_empty() || ids.len() > 500 {
         return Err(ApiError::ValidationError {
@@ -295,7 +321,8 @@ pub async fn publicize_claims(
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Json(body): Json<PublicizeClaimsRequest>,
 ) -> Result<Json<VisibilityActResponse>, ApiError> {
-    require_write(auth_ctx, "POST /api/v1/claims/publicize")?;
+    require_write(auth_ctx.clone(), "POST /api/v1/claims/publicize")?;
+    require_person(auth_ctx, "publicize_claims")?;
     let target = target_of(&body.claim_ids, body.selection.as_ref())?;
     let mut tx = state.write_as(&viewer, "publicize_claims").await?;
     // The act and the moved claims' cached-belief refold, in this transaction
@@ -323,13 +350,15 @@ pub async fn publicize_claims(
 }
 
 /// `POST /api/v1/claims/narrow` (migration 396, backlog c83619e4): the
-/// definer decides who may narrow what; this route only stamps the caller.
+/// definer decides who may narrow what; this route stamps the caller and
+/// says whether the request is the person's own, which taking back a share or
+/// a publicize needs.
 ///
 /// # Errors
 /// 400 bad request, 404 a claim the caller cannot read, 403 `SHR11` (current
 /// readers would lose it outside the undo window), `SHR13` (built on inside
-/// it), not a person, not the caller's own claim or not a member of its
-/// group, 409 a claim not in the state the narrowing leaves or sealed;
+/// it), not a person, an undo that is not a registered person's own request,
+/// neither the caller's claim nor its act, or not a member of its group, 409 a claim not in the state the narrowing leaves or sealed;
 /// nothing changes on any of them.
 pub async fn narrow_claims(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -337,6 +366,7 @@ pub async fn narrow_claims(
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Json(body): Json<NarrowClaimsRequest>,
 ) -> Result<Json<NarrowClaimsResponse>, ApiError> {
+    let own_sign_in = is_own_sign_in(auth_ctx.as_ref());
     require_write(auth_ctx, "POST /api/v1/claims/narrow")?;
     bounded(&body.claim_ids)?;
     let to = NarrowTo::parse(&body.to).ok_or_else(|| ApiError::ValidationError {
@@ -344,9 +374,10 @@ pub async fn narrow_claims(
         reason: "\"group\" (leave public) or \"private\" (leave a team)".to_string(),
     })?;
     let mut tx = state.write_as(&viewer, "narrow_claims").await?;
-    let outcomes = visibility_act::narrow_claims(&mut tx, &body.claim_ids, to, &body.reason)
-        .await
-        .map_err(act_error)?;
+    let outcomes =
+        visibility_act::narrow_claims(&mut tx, &body.claim_ids, to, &body.reason, own_sign_in)
+            .await
+            .map_err(act_error)?;
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit: {e}"),
     })?;
@@ -373,7 +404,8 @@ pub async fn share_claims_with_team(
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Json(body): Json<ShareClaimsWithTeamRequest>,
 ) -> Result<Json<VisibilityActResponse>, ApiError> {
-    require_write(auth_ctx, "POST /api/v1/claims/share-with-team")?;
+    require_write(auth_ctx.clone(), "POST /api/v1/claims/share-with-team")?;
+    require_person(auth_ctx, "share_claims_with_team")?;
     let target = target_of(&body.claim_ids, body.selection.as_ref())?;
     let mut tx = state.write_as(&viewer, "share_claims_with_team").await?;
     let report = visibility_act::act(

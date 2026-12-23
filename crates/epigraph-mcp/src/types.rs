@@ -3607,7 +3607,7 @@ pub struct ShareClaimsWithTeamParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct NarrowClaimsParams {
     #[schemars(
-        description = "UUIDs of YOUR OWN claims to narrow (1 to 500): claims you wrote, or an agent you operate wrote. All or nothing."
+        description = "UUIDs to narrow (1 to 500): claims you or an agent you operate wrote, or ones your own share or publicize moved. All or nothing."
     )]
     pub claim_ids: Vec<String>,
 
@@ -3633,7 +3633,7 @@ pub struct NarrowClaimsItem {
     pub outcome: String,
     /// The readers the act removed.
     pub readers_losing: Option<i64>,
-    /// `no_reader_loses` or `undo_window`.
+    /// `no_reader_loses`, `undo_window` or `undo_no_reader_loses`.
     pub admitted_by: Option<String>,
 }
 

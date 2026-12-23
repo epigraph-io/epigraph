@@ -350,19 +350,27 @@ Every id is classified first, in this order, and nothing changes unless every id
 
 1. The row must exist and be readable by the session. Otherwise it is answered as `not_found`;
    existence of an unreadable claim is never disclosed.
-2. The caller must not be an operated agent (migration 242, share-with-team ruling R1): when
-   `epigraph_human_of(caller, false)` is another agent (an operator link of any state, or a
-   client allowance), every readable id is `refused_not_human`, whatever memberships the agent
-   holds itself. Its human makes the call.
+2. The caller must be a registered person (migration 455, share-with-team ruling R1:
+   `epigraph_is_human_operator`, a live registry row whose own OAuth client is a human one and
+   active), else every readable id is `refused_not_human`, whatever memberships the caller holds.
+   An operated agent, an agent that belongs to nobody and a suspended person are all refused; a
+   declared `share_publicize` scope (370) admits none of them. The front ends refuse first a
+   request that is not a person's own (a stdio session, an agent client's token, a delegated run
+   token). An assistant that a person signed in as themselves is that person to EpiGraph.
 3. It must be `visibility = 'group'`. An already-public claim is a no-op, `already_public`.
 4. The caller must be authorized under **D-V2**, else `refused_not_admin`.
 5. It must not be sealed (`claim_encryption` row), else `refused_sealed`. This is a returned
    outcome, not a raised error, and it is checked before anything changes. The 074 trigger is
-   the backstop.
+   the backstop. Nor may anything sealed go with it (455, `epigraph_visibility_act_block`): a
+   sealed saved version (`refused_sealed_version`), sealed evidence that is not pinned
+   (`refused_sealed_evidence`), a sealed edge on the claim or its evidence
+   (`refused_sealed_edge`). The claims' evidence is locked before this is read.
+6. It must not be a proposal (455): a rejected candidate is `refused_rejected`, an unreviewed one
+   `refused_not_committed`.
 
 Then, for the `publicize` claims:
 
-6. `set_config('epigraph.allow_declassify','yes', true)`, then `UPDATE claims SET
+7. `set_config('epigraph.allow_declassify','yes', true)`, then `UPDATE claims SET
    visibility='public'` with the owner unchanged, then reset the GUC to `''` in the same body.
    The UPDATE moves a claim only while it is still `group` and still owned by the group it was
    classified under. If fewer claims move than were classified (a claim that was not locked
@@ -370,19 +378,19 @@ Then, for the `publicize` claims:
    (SQLSTATE 40001) and nothing is changed; the repo maps it to a `State` refusal (409 over
    REST), and a retry classifies the new state. Propagation copies `public` onto the 17 derived
    tables. Pinned evidence stays `group`, and its owner never moves.
-7. Recompute the edge meet for every edge incident to the claims, **widening allowed**. This is
+8. Recompute the edge meet for every edge incident to the claims, **widening allowed**. This is
    the same CASE as `recompute_boundary_meet_conn`: both endpoints public and in writer scope →
    `('public', writer_group_id)`, otherwise world. One endpoint still private → the private
    side's group. An edge explicitly declared `('group', G)` between public endpoints is kept,
    as 120 does on INSERT. That declaration is not recorded, so the rule is narrowed: only edges
    whose whole `(visibility, owner_group_id, co_owner_group_id)` tuple equals the meet that the
    old tenancy produces get rewritten. Anything else was a declaration and is left alone.
-8. Insert one `security_events` row, `event_type = 'claim.publicized'`, with `agent_id` set to
+9. Insert one `security_events` row, `event_type = 'claim.publicized'`, with `agent_id` set to
    the principal and details `{claim_ids, owner_group_ids, reason, edges_widened,
    evidence_kept_private, migration, session_user}`.
 
 It returns per-claim `(claim_id, outcome)` where outcome is `publicized | already_public |
-not_found | refused_not_human | refused_not_admin | refused_sealed`. If any id is `not_found` or `refused_*`,
+not_found` or one of the `refused_*` outcomes above. If any id is `not_found` or `refused_*`,
 nothing is changed and the classification is returned as it stands. The repo wrapper
 (`ClaimRepository::publicize_conn`) answers `not_found` as a missing claim and any refusal as a
 designed refusal, so a caller never sees a partial act.
@@ -429,21 +437,26 @@ control follows the owner group, and the credit in `claims.agent_id` confers non
 with no write membership of `H` is refused and a writer of `H` shares what another member wrote
 there). Below 430 the arm was "the claim's author, or a live admin of `H`". `p_group_id` must be a team
 the caller writes by its **own** live membership (`epigraph_writable_teams(caller)` rows with
-`via = 'own'`, migration 242) and must not be `H`. An operated caller (an agent whose
-`epigraph_human_of(caller, false)` is another agent) is refused outright (242, share-with-team
-ruling R1): it may write into its human's teams (D-V3), but it does not move existing work out
-of a group on its own authority.
+`via = 'own'`, migration 242) and must not be `H`. Only a registered person shares (455, §4.2
+item 2): an operated agent may write into its human's teams (D-V3), but it does not move existing
+work out of a group on its own authority.
+
+A registered person who still carries an operator link has the OPERATOR's personal group as `H`.
+It is another person's, so from it they share only what they wrote (455).
 
 Every id is classified first, in this order, all or nothing as in §4.2:
 
 | Outcome | When |
 |---|---|
 | `not_found` | no such claim, or the session cannot read it |
-| `refused_not_human` | the caller is an operated agent (242); every readable id gets it |
+| `refused_not_human` | the caller is not a registered person (455); every readable id gets it |
 | `refused_not_private` | the claim is public, or owned by a group other than `H` |
 | `refused_not_writer` | the caller is not a live writer or admin of `H` (430; `refused_not_author`, "neither wrote it nor is a live admin of `H`", below 430) |
-| `refused_sealed` | it has a `claim_encryption` row (its key material is bound to its group) |
+| `refused_not_author` | `H` is an operator's group and the caller did not write the claim (455) |
+| `refused_sealed`, `refused_sealed_version`, `refused_sealed_evidence`, `refused_sealed_edge` | the claim, or a row that would go with it, is sealed (its key material is bound to its group); §4.2 item 5 |
+| `refused_rejected` | it is a rejected proposal; an unreviewed one may be shared, so that a team can review it |
 | `refused_not_team_writer` | the caller has no own writer or admin membership of the target, or it is `H` |
+| `refused_share_readers_losing` | a live member of `H`, other than the caller and the agents they operate or operated, does not read the target and would lose the claim (455; ruling R2 leaves such an act to an operator) |
 | `share` | to be moved; returned as `shared` once moved |
 
 The rows are locked before they are classified, as in §4.2. If every id is `share`, the
@@ -453,8 +466,8 @@ it never answers `shared` or writes the audit row for a claim it did not move. V
 `group`, so this is not a widening and the GUC is not armed. Propagation re-owns the derived
 rows. Pinned evidence keeps its pin owner. Edges take the meet as usual, since narrowing and
 group-to-group moves are not blocked. One `security_events` row, `claim.shared_with_team`, is
-written. There is no `team → private` and no `team → other team`. Those are privatization's
-job (another session), not this one.
+written. `narrow_claims` (396) is the way back, and since 455 it asks for what the act asks: a
+registered person, signed in as themselves. There is no `team → other team`.
 
 ### 4.4 Surfaces
 
@@ -494,7 +507,8 @@ The walk (`epigraph_engine::visibility_act::plan`) adds no authority:
 * A claim the definer would move joins the plan, and the walk continues from it (for publicize,
   an `already_public` claim too). Any other claim is a **boundary**: it is reported with the
   definer's reason (`refused_not_private`, `refused_not_writer`, `refused_not_admin`,
-  `refused_sealed`, `refused_not_team_writer`, `refused_not_human`), or as `not_current` for a
+  the `refused_sealed*` family, `refused_not_team_writer`, `refused_not_human`, and the rest of
+  §4.2 and §4.3), or as `not_current` for a
   superseded claim, the root included (a superseded root refuses the act as a state refusal:
   409 over REST, `INVALID_REQUEST` over MCP). A boundary is left untouched and the walk does not pass through it.
 * The act then runs on the planned ids exactly as on an explicit list: the same definer, the same
@@ -594,8 +608,8 @@ now measures the stamped structural edges), and the explicit-`public` fixtures.
   audited (`agent.default_group_set`). Amended 2026-11-12 (section 7): a default can also be
   private, which beats every team in this chain.
 * **D-V2 who may publicize: team admins only.** It takes the caller's **own** live `admin`
-  membership of the claim's owning group. An operated agent does not inherit its human's admin
-  role for this act. There is no second approver, and every publicize writes a
+  membership of the claim's owning group, and the caller must be a registered person (455). An
+  operated agent does not inherit its human's admin role for this act. There is no second approver, and every publicize writes a
   `claim.publicized` `security_events` row. A private claim can be publicized too, because its
   owner is the human's personal group, where the human is admin.
 * **D-V3 readers and crew agents: the operator's membership counts for writes.** A `reader`

@@ -7586,6 +7586,31 @@ the commit that closes it. No block is open.
   A deadlock with a live write can cancel either side: stop the writers, or expect a few writes to
   fail with 40P01. **Validated on a throwaway
   database when written.**
+- **455**: `visibility_acts_person_gate` (share-with-team P1, `docs/tenancy/share-with-team.md`
+  rulings R1, R2, R11 and R12). Re-states three definers, each md5-gated on its current body (55000 over any
+  other): 430's `epigraph_share_claims_with_team`, 413's `epigraph_publicize_claims`, 396's
+  `epigraph_narrow_claims`. Share and publicize answer `refused_not_human` to every principal that
+  is not a registered human operator (`epigraph_is_human_operator`, 122), so an agent that belongs
+  to nobody and a person whose client is suspended no longer pass; 370's agent-scope door stays and
+  admits no agent. New refusals, from the invoker helper `epigraph_visibility_act_block`:
+  `refused_sealed_version`, `refused_sealed_evidence` (a pinned row stays behind and is not
+  counted), `refused_sealed_edge`, `refused_rejected` and, for publicize, `refused_not_committed`.
+  Share alone: `refused_share_readers_losing` while a live member of the home group, the caller's
+  own operated agents aside, does not read the target (`epigraph_share_readers_losing`); and
+  `refused_not_author` for a claim the caller did not write while their home group is an operator's
+  (an operator link they still carry). `epigraph_narrow_claims` to `private` answers
+  `refused_not_narrowable` for a claim already in the caller's own personal group; and it takes
+  back the caller's own share or publicize of a claim someone else wrote (ruling R12), inside the
+  undo window, until a later act of that kind replaces it and unless the claim was built on since.
+  It refuses the sealed rows share refuses (`refused_sealed*`).
+  Taking back a share or a publicize asks for a registered person too (`refused_undo_not_human`;
+  a claim no act shared keeps the former rule), and the front ends for their own token.
+  No row is rewritten; the audit rows keep `migration` 354. Pinned by
+  `epigraph-db/tests/visibility_acts_person_gate_455.rs`. Undo: `docs/runbooks/455-undo.sql`
+  (re-states the three predecessors; guarded; run it before 430-undo, 413-undo and 396-undo).
+  **Deploy order:** either; register every person who shares BEFORE it
+  (`epigraph-operator register-human-operator`), they are refused otherwise. **Validated on a throwaway
+  database when written.**
 - **457**: `provenance_patch_rows_keep_tenancy` (backlog 4e88eb1c, the open question of 95c3f4fc).
   421 re-stamps a `provenance_log` row whenever its record's pair changes, in both directions, so
   publishing a group claim also published its earlier patches (and its edges'), whose

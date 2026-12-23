@@ -754,21 +754,36 @@ not-found error as an unknown id, and nothing is written.
 
 ## narrow_claims
 
-Narrows the caller's own claims through the definer
-`epigraph_narrow_claims(claim_ids, to, reason)` (migration 396).
+Narrows the caller's own claims, or takes back the caller's own share or
+publicize, through the definer `epigraph_narrow_claims(claim_ids, to, reason)`
+(migrations 396 and 455).
 
 **Whose claims.** Claims the caller wrote, or that an agent the caller operates
-wrote. Only a person may narrow: an operated agent or a service is refused.
+wrote; and claims anyone wrote that the caller's own share or publicize moved,
+inside the undo window and until a later share, publicize or undo replaces that
+act. Only a person may narrow: an operated agent or a service is refused.
+
+**Taking back a share or a publicize** asks for the same caller as the act
+itself: a registered person, signed in as themselves. An agent client's token
+that names the person, a delegated run token, a stdio session, and a person who
+is not registered or whose sign-in is suspended are refused, and nothing
+changes; sign in as yourself, or ask an operator to narrow the claim. Leaving
+public is always such an undo. Leaving a team is one when a share, by anyone
+and at any time, put the claim in that team. A claim written into the team and
+never shared is not: its author takes it private as below.
 
 **The two moves.**
 
 - `to: "group"` takes PUBLIC claims back to their owning group. The caller
   must be a live member of that group.
-- `to: "private"` takes TEAM claims back to the caller's home group.
+- `to: "private"` takes TEAM claims back to the caller's home group. A claim
+  already in the caller's own personal group is refused: it is private.
 
 **When it is admitted.**
 
-- When no current reader loses the claim (`admitted_by: no_reader_loses`), or
+- When no current reader loses the claim and it is the caller's own
+  (`admitted_by: no_reader_loses`, or `undo_no_reader_loses` when it had been
+  shared), or
 - inside the undo window (48 hours by default) of the caller's OWN
   `publicize_claims` or `share_claims_with_team` of those same claims
   (`admitted_by: undo_window`), and only while nobody outside the narrower
@@ -785,7 +800,7 @@ claims; edges are narrowed, never widened. Audited as one `claim.narrowed`
 security event carrying the caller's reason.
 
 **Response.** `{results: [{claim_id, outcome: narrowed, readers_losing,
-admitted_by: no_reader_loses | undo_window}]}`.
+admitted_by: no_reader_loses | undo_window | undo_no_reader_loses}]}`.
 
 ## find_agent
 

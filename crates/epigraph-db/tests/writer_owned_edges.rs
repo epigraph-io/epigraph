@@ -1492,7 +1492,9 @@ async fn the_legacy_reown_never_follows_a_server_signer_whatever_the_list(pool: 
 /// `docs/runbooks/253-undo.sql` puts 120's body back, byte for byte, on the
 /// path 190 gave it, keeping owner and grant; at head the body is not 120's.
 /// 430 re-states 253's body and 253's undo has no guard, so
-/// `docs/runbooks/430-undo.sql` runs first (its runbook's ORDER note).
+/// `docs/runbooks/430-undo.sql` runs first, and before it
+/// `docs/runbooks/455-undo.sql`, which re-states 430's share (their runbooks'
+/// ORDER notes).
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
     const BODY_120: &str = "7dc872eea3f514c5bedd2cc656ac5df7";
@@ -1517,6 +1519,15 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
         "447's path; the undo files state the older one"
     );
 
+    let undo_455 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/455-undo.sql"
+    ))
+    .expect("read 455's undo");
+    sqlx::raw_sql(&undo_455)
+        .execute(&pool)
+        .await
+        .expect("455's undo applies first");
     let undo_430 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/430-undo.sql"
@@ -1525,7 +1536,7 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
     sqlx::raw_sql(&undo_430)
         .execute(&pool)
         .await
-        .expect("430's undo applies first");
+        .expect("430's undo applies next");
     let undo = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/253-undo.sql"

@@ -219,8 +219,11 @@
 //! it only when the act removes no current reader (`readers_losing = 0`) or
 //! when it falls inside the undo window of the caller's own publicize or
 //! share of those claims, and nobody outside the narrower audience has built
-//! on them since (R8); every other narrowing is refused with `SHR11` and stays
-//! an operator act (`docs/tenancy/share-with-team.md` section 4.5). The
+//! on them since (R8). The window alone also admits a claim someone else
+//! wrote, while the caller's act is still the latest (migration 455); every
+//! other narrowing is refused with `SHR11` and stays an operator act
+//! (`docs/tenancy/share-with-team.md` section 4.5). Taking back a share or a
+//! publicize asks for the registered person's own sign-in, as the act did. The
 //! claim-derived rows follow the claim through the propagation trigger; the
 //! definer re-meets the edges on the claims' evidence, never widening one.
 //!
@@ -255,11 +258,29 @@ pub enum VisibilityActError {
     /// claim (a [`DbError::Refused`]). Map it as the transport maps any
     /// visibility refusal.
     #[error(transparent)]
-    Db(#[from] DbError),
+    Db(DbError),
     /// The refold of a moved claim's cached belief, or the rebuild of its
     /// Beta track, failed. The act must not commit.
     #[error("cached belief recompute after the act: {0}")]
     Cache(String),
+}
+
+impl From<DbError> for VisibilityActError {
+    /// A deadlock anywhere in the act is a refusal that asks for a retry
+    /// ([`epigraph_db::repos::claim_visibility::deadlock_as_retry`]).
+    fn from(e: DbError) -> Self {
+        Self::Db(epigraph_db::repos::claim_visibility::deadlock_as_retry(e))
+    }
+}
+
+/// A failed refold. The recompute reports its database errors as text, so a
+/// deadlock there is known by PostgreSQL's own words for it.
+fn refold_error(message: String) -> VisibilityActError {
+    if message.contains("deadlock detected") {
+        VisibilityActError::Db(epigraph_db::repos::claim_visibility::deadlock_refusal())
+    } else {
+        VisibilityActError::Cache(message)
+    }
 }
 
 /// `publicize_claims` (migration 215 section 4), then the refold of every
@@ -316,7 +337,8 @@ pub async fn share_claims_with_team(
     Ok(outcomes)
 }
 
-/// `narrow_claims` (migration 396): the caller's own claims back to their
+/// `narrow_claims` (migrations 396 and 455): the caller's own claims, or those
+/// the caller's own act moved, back to their
 /// group (`NarrowTo::Group`) or to its home group (`NarrowTo::Private`), on
 /// the caller's stamped transaction. See the module doc, "Narrowing".
 ///
@@ -325,13 +347,27 @@ pub async fn share_claims_with_team(
 /// when current readers would lose the claim outside the undo window, `SHR13`
 /// when it was built on inside it, and the act's other refusals. The caller
 /// must drop the transaction on any error.
+///
+/// `own_sign_in` is whether the request is the person's own
+/// (`AuthContext::is_persons_own_token`; no token is not one). The definer
+/// decides which narrowings take back a share or a publicize; without it such
+/// a one is refused here, as the act it reverses would be. The rest pass.
 pub async fn narrow_claims(
     conn: &mut sqlx::PgConnection,
     claim_ids: &[Uuid],
     to: NarrowTo,
     reason: &str,
+    own_sign_in: bool,
 ) -> Result<Vec<NarrowOutcome>, VisibilityActError> {
-    Ok(ClaimRepository::narrow_conn(conn, claim_ids, to, reason).await?)
+    let outcomes = ClaimRepository::narrow_conn(conn, claim_ids, to, reason).await?;
+    if !own_sign_in {
+        if let Some(refused) =
+            epigraph_db::repos::claim_visibility::undo_needs_own_sign_in(&outcomes)
+        {
+            return Err(refused.into());
+        }
+    }
+    Ok(outcomes)
 }
 
 /// The `ds_combined_beliefs` keys of each of `claim_ids` the caller reads,
@@ -400,13 +436,13 @@ async fn refold_moved(
         let written =
             edge_factor::recompute_widened_claim_cached_belief(&mut *conn, viewer, claim_id)
                 .await
-                .map_err(VisibilityActError::Cache)?;
+                .map_err(refold_error)?;
         // The Beta track, rebuilt from the evidence the new audience may read
         // (see the module doc, "The Beta track"). For every moved claim, with
         // or without a cache-owner frame: the track is served either way.
         let track = crate::ds_divergence::rebuild_beta_track(&mut *conn, viewer, claim_id)
             .await
-            .map_err(|e| VisibilityActError::Cache(format!("Beta track: {e}")))?;
+            .map_err(|e| refold_error(format!("Beta track: {e}")))?;
         tracing::debug!(%claim_id, ?track, "{act}: Beta track rebuilt");
         // `truth_value` may be a copy of the cache as folded for the OLD
         // audience (see the module doc, "truth_value"): replace it with the
@@ -420,7 +456,7 @@ async fn refold_moved(
         if let Some(keys) = scoped.get(&claim_id).filter(|k| !k.is_empty()) {
             let report = scoped_belief::refresh_scoped_beliefs(&mut *conn, viewer, claim_id, keys)
                 .await
-                .map_err(VisibilityActError::Cache)?;
+                .map_err(refold_error)?;
             tracing::debug!(%claim_id, ?report, "{act}: scoped beliefs recomputed");
         }
     }
@@ -1464,5 +1500,28 @@ async fn apply(
         WideningAct::ShareWithTeam { group_id } => {
             share_claims_with_team(conn, viewer, ids, group_id, reason).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A deadlock during the refold, which reports text, asks for a retry as
+    /// one inside the definer does; any other failed refold stays one.
+    #[test]
+    fn a_deadlock_in_the_refold_asks_for_a_retry() {
+        let text = "Beta track: Query failed: error returned from database: deadlock detected";
+        assert!(matches!(
+            refold_error(text.to_string()),
+            VisibilityActError::Db(DbError::Refused {
+                kind: RefusalKind::State,
+                message,
+            }) if message.contains("retry")
+        ));
+        assert!(matches!(
+            refold_error("Beta track: no frame".to_string()),
+            VisibilityActError::Cache(_)
+        ));
     }
 }

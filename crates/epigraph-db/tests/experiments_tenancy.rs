@@ -57,7 +57,7 @@ struct World {
 }
 
 async fn world(pool: &PgPool) -> World {
-    let (m, g) = fixture::seed_agent_with_group(pool, "exp-member").await;
+    let (m, g) = fixture::seed_human_operator(pool, "exp-member").await;
     let (s, _) = fixture::seed_agent_with_group(pool, "exp-stranger").await;
     let private_hypothesis = fixture::seed_group_claim(pool, m, g, "exp private hypothesis").await;
     // A public hypothesis OWNED by the member's group (public claims written

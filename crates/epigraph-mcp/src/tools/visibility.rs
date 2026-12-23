@@ -103,6 +103,26 @@ fn act_error(e: epigraph_engine::visibility_act::VisibilityActError) -> McpError
     }
 }
 
+/// Whether the request carries a person's own token. A stdio session has none.
+fn is_own_sign_in(auth: Option<&epigraph_auth::AuthContext>) -> bool {
+    crate::caller_authority::CallerAuthority::of(auth)
+        .auth()
+        .is_some_and(epigraph_auth::AuthContext::is_persons_own_token)
+}
+
+/// Refuse a call that is not a person's own signed-in request (spec ruling
+/// R1): a stdio session, an agent client's token, a delegated run token. The
+/// database then confirms the principal is a registered human operator
+/// (`refused_not_human`), on every transport.
+fn require_person(auth: Option<&epigraph_auth::AuthContext>, act: &str) -> Result<(), McpError> {
+    if is_own_sign_in(auth) {
+        return Ok(());
+    }
+    Err(visibility_caller_error(
+        epigraph_db::repos::claim_visibility::not_a_persons_request(act),
+    ))
+}
+
 /// `publicize_claims`: group → public, team admins only (D-V2), all or nothing.
 /// By explicit ids, or by a selection walked from a root (backlog 02d9e9a1);
 /// `dry_run` returns the plan and changes nothing.
@@ -117,6 +137,7 @@ pub async fn publicize_claims(
     params: PublicizeClaimsParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
+    require_person(auth, "publicize_claims")?;
     let target = target_of(&params.claim_ids, params.selection.as_ref())?;
     let dry_run = params.dry_run.unwrap_or(false);
     let caller = server.write_identity(auth, viewer).await?;
@@ -152,6 +173,7 @@ pub async fn share_claims_with_team(
     params: ShareClaimsWithTeamParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
+    require_person(auth, "share_claims_with_team")?;
     let target = target_of(&params.claim_ids, params.selection.as_ref())?;
     let dry_run = params.dry_run.unwrap_or(false);
     let group = Uuid::parse_str(params.group_id.trim())
@@ -179,17 +201,19 @@ pub async fn share_claims_with_team(
     respond(report, dry_run)
 }
 
-/// `narrow_claims` (migration 396, backlog c83619e4): a person takes their own
-/// claims back from public to their group (`to: group`) or from a team to
+/// `narrow_claims` (migrations 396 and 455): a person takes their own claims, or
+/// the claims their own act moved, back from public to their group (`to: group`) or from a team to
 /// their home group (`to: private`), admitted only when no current reader
 /// loses them or inside the undo window of their own publicize or share
 /// (`epigraph_engine::visibility_act::narrow_claims`). One stamped
-/// transaction, committed only when the definer narrowed every claim.
+/// transaction, committed only when the definer narrowed every claim. Taking
+/// back a share or a publicize needs the person's own token, as the act did;
+/// a claim no act shared does not.
 ///
 /// # Errors
 /// `INVALID_PARAMS` for a bad request or a claim the caller cannot read (as if
 /// missing); `INVALID_REQUEST` for a refusal (`SHR11`, `SHR13`, not a person,
-/// not the caller's own claim, ...), with nothing changed.
+/// neither the caller's claim nor its act, ...), with nothing changed.
 pub async fn narrow_claims(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -206,9 +230,10 @@ pub async fn narrow_claims(
     let caller = server.write_identity(auth, viewer).await?;
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, caller, "narrow_claims").await?;
-    let outcomes = visibility_act::narrow_claims(&mut tx, &ids, to, &params.reason)
-        .await
-        .map_err(act_error)?;
+    let outcomes =
+        visibility_act::narrow_claims(&mut tx, &ids, to, &params.reason, is_own_sign_in(auth))
+            .await
+            .map_err(act_error)?;
     tx.commit().await.map_err(internal_error)?;
     success_json(&NarrowClaimsResponse {
         results: outcomes

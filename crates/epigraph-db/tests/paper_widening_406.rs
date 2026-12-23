@@ -443,7 +443,7 @@ async fn events(pool: &PgPool, event_type: &str) -> Vec<serde_json::Value> {
 /// public claims stayed the group's.
 #[sqlx::test(migrations = "../../migrations")]
 async fn publicizing_every_claim_of_a_group_paper_widens_the_paper(pool: PgPool) {
-    let (a, ga) = fixture::seed_agent_with_group(&pool, "widen-a").await;
+    let (a, ga) = fixture::seed_human_operator(&pool, "widen-a").await;
     let s = paper(&pool, "10.5555/widen-solo", "group", ga).await;
     let c1 = fixture::seed_group_claim(&pool, a, ga, "the first claim").await;
     let c2 = fixture::seed_group_claim(&pool, a, ga, "the second claim").await;
@@ -493,8 +493,8 @@ async fn publicizing_every_claim_of_a_group_paper_widens_the_paper(pool: PgPool)
 /// it. Before 406 it stayed in the sharer's personal group.
 #[sqlx::test(migrations = "../../migrations")]
 async fn sharing_every_claim_of_a_paper_moves_the_paper_to_the_team(pool: PgPool) {
-    let (a, home) = fixture::seed_agent_with_group(&pool, "share-a").await;
-    let (b, _) = fixture::seed_agent_with_group(&pool, "share-b").await;
+    let (a, home) = fixture::seed_human_operator(&pool, "share-a").await;
+    let (b, _) = fixture::seed_human_operator(&pool, "share-b").await;
     let team = team_with_writer(&pool, a).await;
     add_member(&pool, team, b, "reader").await;
     let s = paper(&pool, "10.5555/share-solo", "group", home).await;
@@ -522,7 +522,7 @@ async fn sharing_every_claim_of_a_paper_moves_the_paper_to_the_team(pool: PgPool
 /// writes no paper event.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_act_without_a_paper_is_unchanged(pool: PgPool) {
-    let (a, ga) = fixture::seed_agent_with_group(&pool, "plain-a").await;
+    let (a, ga) = fixture::seed_human_operator(&pool, "plain-a").await;
     let c = fixture::seed_group_claim(&pool, a, ga, "a claim from no document").await;
     assert_eq!(
         publicize(&pool, a, &[c]).await,
@@ -697,7 +697,7 @@ struct Merged {
 /// the document publicly earlier (A's own assertion of P on T), so A's
 /// converged assertion of P is parallel to one T already holds.
 async fn seed_private_copy_of_a_public_document(pool: &PgPool) -> Merged {
-    let (a, ga) = fixture::seed_agent_with_group(pool, "merge-a").await;
+    let (a, ga) = fixture::seed_human_operator(pool, "merge-a").await;
     let (o, go) = fixture::seed_agent_with_group(pool, "merge-o").await;
     let doi = "10.5555/merge-doc";
     let t = paper(pool, doi, "public", go).await;
@@ -986,7 +986,7 @@ async fn a_private_copy_with_an_edge_to_the_target_row_is_kept(pool: PgPool) {
 /// personal copy into the team's row.
 #[sqlx::test(migrations = "../../migrations")]
 async fn sharing_into_a_team_that_holds_the_document_merges_into_its_row(pool: PgPool) {
-    let (a, home) = fixture::seed_agent_with_group(&pool, "merge-share-a").await;
+    let (a, home) = fixture::seed_human_operator(&pool, "merge-share-a").await;
     let team = team_with_writer(&pool, a).await;
     let doi = "10.5555/merge-team-doc";
     let team_row = paper(&pool, doi, "group", team).await;
@@ -1133,8 +1133,8 @@ async fn the_406_undo_refuses_while_a_merge_is_live(pool: PgPool) {
 /// into it).
 #[sqlx::test(migrations = "../../migrations")]
 async fn two_groups_private_copies_publicized_become_one_public_row(pool: PgPool) {
-    let (a, ga) = fixture::seed_agent_with_group(&pool, "done-a").await;
-    let (b, gb) = fixture::seed_agent_with_group(&pool, "done-b").await;
+    let (a, ga) = fixture::seed_human_operator(&pool, "done-a").await;
+    let (b, gb) = fixture::seed_human_operator(&pool, "done-b").await;
     let doi = "10.5555/two-teams-doc";
     let sa = paper(&pool, doi, "group", ga).await;
     let sb = paper(&pool, doi, "group", gb).await;

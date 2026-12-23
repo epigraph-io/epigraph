@@ -36,12 +36,12 @@
 //!   (`cache_owner_frame_keeping_recorded`); the claim's NEXT ordinary
 //!   recompute applies the admissible-first owner rule (8d720490) and refolds
 //!   the cache from `claim_validity`.
-//! * backlog ecd842bf (migration 242): an operated agent does not share or
+//! * backlog ecd842bf (migration 455): an operated agent does not share or
 //!   publicize on its own authority, even when it holds the target team's
 //!   writer (share) or the owning team's admin (publicize) membership itself,
 //!   and even when its human's team is the target; its human makes the same
 //!   call and succeeds. (Before 242 the agent's session also failed the
-//!   refold check when only its human wrote the team; 242 refuses it first.)
+//!   refold check when only its human wrote the team; the act refuses it first.)
 //! * backlog 0d9dfd24: `claims.truth_value`, which `update_with_evidence`
 //!   persisted as a copy of a fold that took in a BBA on evidence that stays
 //!   behind (pinned), is replaced by the refolded value: the new audience is
@@ -325,7 +325,7 @@ async fn audit(pool: &PgPool, event: &str) -> Vec<serde_json::Value> {
 async fn share_re_meets_the_edges_on_the_moved_claims_evidence(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "casc-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "casc-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "casc-bob").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "casc-carol").await;
     add_member(&pool, t, alice, "writer").await;
@@ -379,7 +379,7 @@ async fn share_re_meets_the_edges_on_the_moved_claims_evidence(pool: PgPool) {
 async fn publicize_re_meets_the_edges_on_the_moved_claims_evidence(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "casc-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "casc-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "casc-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = write(&pool, &s, eve, "finding to publish", "team", Some(t)).await;
@@ -438,7 +438,7 @@ const HARVESTER_AUDIT_KEYS: [&str; 3] = [
 async fn share_and_publicize_carry_no_harvester_arm(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "casc-alice").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "casc-alice").await;
     add_member(&pool, t, alice, "admin").await;
     let c = write(&pool, &s, alice, "a finding to share", "private", None).await;
     share(&pool, &s, alice, &[c], t).await.expect("shared");
@@ -614,7 +614,7 @@ async fn scoped_count(pool: &PgPool, claim: Uuid) -> (i64, i64) {
 async fn publicize_refolds_the_belief_without_the_bba_on_evidence_left_behind(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "casc-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "casc-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "casc-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = write(&pool, &s, eve, "a team finding", "team", Some(t)).await;
@@ -670,7 +670,7 @@ async fn publicize_refolds_the_belief_without_the_bba_on_evidence_left_behind(po
 async fn share_refolds_the_belief_without_the_bba_on_evidence_left_at_home(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "casc-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "casc-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "casc-bob").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
@@ -729,7 +729,7 @@ async fn operated(pool: &PgPool, label: &str) -> (Uuid, Uuid, Uuid) {
 
 /// Backlog ecd842bf, the shape 215 already refused (through the refold check)
 /// and 242 refuses in the definer: the agent shares its private draft into a
-/// team only its HUMAN writes. Refused as an operated agent; nothing moves.
+/// team only its HUMAN writes. Refused as not a person; nothing moves.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_operated_agent_does_not_share_into_its_humans_team(pool: PgPool) {
     let s = app_role(&pool).await;
@@ -743,7 +743,7 @@ async fn an_operated_agent_does_not_share_into_its_humans_team(pool: PgPool) {
         .await
         .expect_err("an operated agent does not share on its own authority");
     assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{err:?}");
-    assert!(err.message.contains("operated agent"), "{err:?}");
+    assert!(err.message.contains("only a registered person"), "{err:?}");
     assert_eq!(
         tenancy(&pool, "claims", c).await,
         group(human_home),
@@ -776,7 +776,7 @@ async fn an_operated_agent_that_writes_the_team_itself_does_not_share_into_it(po
         .await
         .expect_err("an operated agent does not share on its own authority");
     assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{err:?}");
-    assert!(err.message.contains("operated agent"), "{err:?}");
+    assert!(err.message.contains("only a registered person"), "{err:?}");
     assert_eq!(
         tenancy(&pool, "claims", c).await,
         group(human_home),
@@ -826,7 +826,10 @@ async fn an_operated_agent_that_admins_the_team_itself_does_not_publicize(pool: 
             rmcp::model::ErrorCode::INVALID_REQUEST,
             "{who}: {err:?}"
         );
-        assert!(err.message.contains("operated agent"), "{who}: {err:?}");
+        assert!(
+            err.message.contains("only a registered person"),
+            "{who}: {err:?}"
+        );
         assert_eq!(
             tenancy(&pool, "claims", c).await,
             group(t),
@@ -962,7 +965,7 @@ async fn publicize_vacates_a_cache_whose_owner_frame_cites_only_evidence_left_be
     let s = app_role(&pool).await;
     let (binary, validity) = frames(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "owner-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "owner-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "owner-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = fixture::seed_group_claim(&pool, eve, t, "a team finding, two frames").await;
@@ -1018,7 +1021,7 @@ async fn share_vacates_a_cache_whose_owner_frame_holds_only_a_home_edge_factor_b
     let s = app_role(&pool).await;
     let (_, validity) = frames(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "owner-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "owner-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "owner-bob").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
@@ -1155,7 +1158,7 @@ fn assert_truth_premise(stale: (f64, Option<f64>), expected: f64) {
 async fn share_replaces_a_truth_value_copied_from_a_fold_of_evidence_left_at_home(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "truth-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "truth-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "truth-bob").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
@@ -1207,7 +1210,7 @@ async fn share_replaces_a_truth_value_copied_from_a_fold_of_evidence_left_at_hom
 async fn publicize_replaces_a_truth_value_copied_from_a_fold_of_evidence_left_behind(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "truth-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "truth-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "truth-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = write(
@@ -1289,7 +1292,7 @@ async fn publicize_vacates_a_compounds_cache_and_truth_value_folded_from_evidenc
 ) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "cmp-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "cmp-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = write(
@@ -1333,7 +1336,7 @@ async fn share_vacates_a_compounds_cache_and_truth_value_folded_from_evidence_le
 ) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "cmp-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "cmp-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "cmp-bob").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
@@ -1383,7 +1386,7 @@ async fn publicize_keeps_a_compounds_cache_folded_before_its_hidden_input_was_st
     let s = app_role(&pool).await;
     let (binary, _) = frames(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "cmp-keep-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "cmp-keep-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-keep-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = write(
@@ -1462,7 +1465,7 @@ async fn publicize_replaces_a_workflow_truth_value_copied_from_an_outcome_left_b
 ) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "wf-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "wf-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "wf-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = write(
@@ -1547,7 +1550,7 @@ async fn publicize_replaces_a_workflow_truth_value_copied_from_an_outcome_left_b
 async fn publicize_keeps_a_current_claim_at_the_deprecation_marker(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "marker-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "marker-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "marker-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = write(&pool, &s, eve, "a soft-deleted team step", "team", Some(t)).await;
@@ -1619,7 +1622,7 @@ async fn publicize_writes_the_moved_claims_scoped_rows_afresh_for_the_public(poo
     let s = app_role(&pool).await;
     let (binary, _) = frames(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "scoped-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "scoped-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "scoped-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = fixture::seed_group_claim(&pool, eve, t, "a team finding, two perspectives").await;
@@ -1720,7 +1723,7 @@ async fn share_writes_the_moved_claims_perspective_and_community_rows_afresh(poo
     let s = app_role(&pool).await;
     let (binary, _) = frames(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "comm-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "comm-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "comm-bob").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
@@ -1776,7 +1779,7 @@ async fn publicize_writes_a_community_row_from_the_members_public_bbas_alone(poo
     let s = app_role(&pool).await;
     let (binary, _) = frames(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "comm-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "comm-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "comm-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = fixture::seed_group_claim(&pool, eve, t, "a team finding, a community").await;
@@ -1841,7 +1844,7 @@ async fn publicize_writes_no_row_for_a_scope_the_public_may_not_read(pool: PgPoo
     let s = app_role(&pool).await;
     let (binary, _) = frames(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "scope-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "scope-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "scope-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = fixture::seed_group_claim(&pool, eve, t, "a team finding, team-only scopes").await;
@@ -1898,7 +1901,7 @@ async fn share_writes_a_community_row_only_where_the_team_may_read_the_community
     let s = app_role(&pool).await;
     let (binary, _) = frames(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "scope-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "scope-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "scope-bob").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
@@ -2023,7 +2026,7 @@ fn same_track(a: Track, b: Track) -> bool {
 async fn share_rebuilds_the_beta_track_without_the_evidence_left_at_home(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "beta-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "beta-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "beta-bob").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
@@ -2073,7 +2076,7 @@ async fn share_rebuilds_the_beta_track_without_the_evidence_left_at_home(pool: P
 async fn publicize_rebuilds_the_beta_track_without_the_evidence_left_behind(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "beta-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "beta-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "beta-stranger").await;
     add_member(&pool, t, eve, "admin").await;
     let c = write(&pool, &s, eve, "a team finding, tracked", "team", Some(t)).await;
@@ -2137,7 +2140,7 @@ async fn divergence_rows(pool: &PgPool, claim: Uuid) -> i64 {
 async fn the_one_off_rebuild_fixes_a_claim_shared_before_the_act_rebuilt_its_track(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "backfill-alice").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "backfill-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "backfill-bob").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
