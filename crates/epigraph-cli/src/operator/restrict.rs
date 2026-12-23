@@ -421,6 +421,31 @@ async fn pre_pass(
     Ok(out)
 }
 
+/// `agent` holds its OWN unrevoked admin row in `group`, and the database
+/// counts that row now: in a keyless team a row lapses, unrevoked, while its
+/// holder resolves to no registered human (`epigraph_live_memberships`). An
+/// admin role held only through a group role does not count.
+///
+/// # Errors
+/// A failed read.
+pub async fn is_live_admin(
+    conn: &mut PgConnection,
+    group: Uuid,
+    agent: Uuid,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_memberships \
+                         WHERE group_id = $1 AND agent_id = $2 AND role = 'admin' \
+                           AND revoked_at IS NULL) \
+            AND EXISTS (SELECT 1 FROM public.epigraph_live_memberships($2) l \
+                         WHERE l.group_id = $1 AND l.role = 'admin')",
+    )
+    .bind(group)
+    .bind(agent)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 /// The target group: it exists, is `active`, is neither the world nor the
 /// seed group, and `operator` is a live admin of it (the D4 "admin role in the
 /// target group" condition). Returns its kind.
@@ -449,15 +474,7 @@ pub async fn check_target(
     if kind == "world" || kind == "seed" {
         bail!("--target-group {target} is kind {kind}; refusing");
     }
-    let admin: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM group_memberships \
-                         WHERE group_id = $1 AND agent_id = $2 AND role = 'admin' \
-                           AND revoked_at IS NULL)",
-    )
-    .bind(target)
-    .bind(operator)
-    .fetch_one(&mut *conn)
-    .await?;
+    let admin = is_live_admin(conn, target, operator).await?;
     if !admin {
         bail!(
             "--operator {operator} is not a live admin of --target-group {target}; refusing \
