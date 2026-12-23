@@ -2577,15 +2577,21 @@ pub async fn deprecate_workflow(
     let caller = viewer.principal().ok_or_else(|| ApiError::Unauthorized {
         reason: "deprecate_workflow requires a caller principal".into(),
     })?;
+    // The ids whose claim is public and whose hierarchical row, when there is
+    // one, is public too: what the event below may speak of.
+    let mut public_ids: Vec<Uuid> = Vec::new();
     for id in &ids_to_deprecate {
-        let group = epigraph_db::ClaimRepository::tenancy_of_conn(&mut tx, &viewer, &[*id])
+        let claim_tenancy = epigraph_db::ClaimRepository::tenancy_of_conn(&mut tx, &viewer, &[*id])
             .await
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to read workflow claim {id}'s owner group: {e}"),
             })?
             .into_iter()
-            .next()
-            .map(|(_, _, owner)| owner);
+            .next();
+        let claim_public = claim_tenancy
+            .as_ref()
+            .is_some_and(|(_, v, _)| v == "public");
+        let group = claim_tenancy.map(|(_, _, owner)| owner);
         if !caller_admins(&mut tx, caller, group).await? {
             return Err(ApiError::Forbidden {
                 reason: format!(
@@ -2598,11 +2604,15 @@ pub async fn deprecate_workflow(
         // The hierarchical row sharing the id, as this transaction's stamp
         // reaches it (the same reach `retire_if_live` has), when it is live
         // and owned by another group than the claim.
-        let row_group = epigraph_db::WorkflowRepository::tenancy_of(&mut *tx, *id)
+        let row_tenancy = epigraph_db::WorkflowRepository::tenancy_of(&mut *tx, *id)
             .await
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to read workflow {id}'s owner group: {e}"),
-            })?
+            })?;
+        if claim_public && row_tenancy.as_ref().is_none_or(|(v, _)| v == "public") {
+            public_ids.push(*id);
+        }
+        let row_group = row_tenancy
             .map(|(_, owner)| owner)
             .filter(|owner| Some(*owner) != group);
         if let Some(row_group) = row_group {
@@ -2717,19 +2727,23 @@ pub async fn deprecate_workflow(
         message: format!("Failed to commit the deprecation: {e}"),
     })?;
 
-    // Emit event
-    let _ = epigraph_db::EventRepository::insert(
-        &state.db_pool,
-        "workflow.deprecated",
-        None,
-        &serde_json::json!({
-            "workflow_id": workflow_id,
-            "reason": params.reason,
-            "cascade": cascade,
-            "deprecated_count": ids_to_deprecate.len(),
-        }),
-    )
-    .await;
+    // As for `workflow.created`, the event announces only a PUBLIC workflow, and
+    // counts only the public ones a cascade retired; a group's own retirement,
+    // its id and its reason stay with the group.
+    if public_ids.contains(&workflow_id) {
+        let _ = epigraph_db::EventRepository::insert(
+            &state.db_pool,
+            "workflow.deprecated",
+            None,
+            &serde_json::json!({
+                "workflow_id": workflow_id,
+                "reason": params.reason,
+                "cascade": cascade,
+                "deprecated_count": public_ids.len(),
+            }),
+        )
+        .await;
+    }
 
     Ok(Json(serde_json::json!({
         "deprecated_ids": ids_to_deprecate,

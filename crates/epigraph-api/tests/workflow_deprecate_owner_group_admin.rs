@@ -583,3 +583,101 @@ async fn claims_admin_retires_nothing_over_rest_app_role(pool: PgPool) {
 async fn claims_admin_retires_nothing_over_rest_superuser(pool: PgPool) {
     claims_admin_retires_nothing(pool, Harness::Superuser).await;
 }
+
+/// Payloads of the `workflow.deprecated` events that name `id`.
+async fn deprecated_events(pool: &PgPool, id: Uuid) -> Vec<serde_json::Value> {
+    sqlx::query_scalar(
+        "SELECT payload FROM events \
+          WHERE event_type = 'workflow.deprecated' AND payload->>'workflow_id' = $1",
+    )
+    .bind(id.to_string())
+    .fetch_all(pool)
+    .await
+    .expect("workflow.deprecated events")
+}
+
+/// `workflow.deprecated` announces only a PUBLIC workflow, as
+/// `workflow.created` does (backlog 02b9337d). A group's own retirement, by its
+/// claim or by its hierarchical row alone, leaves no event, so an outsider's
+/// `GET /api/v1/events` shows neither its id nor its reason; a public one is
+/// announced, counting only the public claims a cascade retired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_public_workflow_s_deprecation_is_announced(pool: PgPool) {
+    let router = router(&pool, Harness::AppRole).await;
+    let (adm, group) = fixture::seed_human_operator(&pool, "wfoga-event-admin").await;
+    let (outsider, _) = fixture::seed_human_operator(&pool, "wfoga-event-outsider").await;
+    let narrow = |table: &'static str, id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let n = sqlx::query(&format!(
+                "UPDATE {table} SET visibility = 'group' WHERE id = $1"
+            ))
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("narrow")
+            .rows_affected();
+            assert_eq!(n, 1, "PREMISE: {table} row narrowed");
+        }
+    };
+
+    let private_claim = claim(&pool, adm, group, &["workflow"]).await;
+    narrow("claims", private_claim).await;
+    // The claim is public; the hierarchical row that shares its id is not.
+    let private_row = claim(&pool, adm, group, &["workflow"]).await;
+    row_with_id(&pool, private_row, group).await;
+    narrow("workflows", private_row).await;
+    let public = claim(&pool, adm, group, &["workflow"]).await;
+    row_with_id(&pool, public, group).await;
+    let private_variant = claim(&pool, adm, group, &["workflow"]).await;
+    narrow("claims", private_variant).await;
+    supersedes(&pool, private_variant, public).await;
+
+    for id in [private_claim, private_row, public] {
+        let (status, body) = deprecate(&router, id, adm, true).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!state_of(&pool, id).await.0, "PREMISE: deprecated");
+    }
+    assert!(
+        !state_of(&pool, private_variant).await.0,
+        "PREMISE: the cascade retired the private variant"
+    );
+
+    for (id, what) in [(private_claim, "claim"), (private_row, "row")] {
+        assert_eq!(
+            deprecated_events(&pool, id).await,
+            Vec::<serde_json::Value>::new(),
+            "a group-private {what} is not announced"
+        );
+    }
+    let announced = deprecated_events(&pool, public).await;
+    assert_eq!(announced.len(), 1, "{announced:?}");
+    assert_eq!(announced[0]["reason"], "owner-group-admin");
+    assert_eq!(
+        announced[0]["deprecated_count"], 1,
+        "the private variant is not counted"
+    );
+
+    let token = common::mint_token_with_agent(&["claims:read"], outsider);
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events?event_type=workflow.deprecated")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("router");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let seen = String::from_utf8_lossy(&bytes);
+    assert!(
+        seen.contains(&public.to_string()),
+        "CONTROL: the outsider reads the public event: {seen}"
+    );
+    for id in [private_claim, private_row, private_variant] {
+        assert!(!seen.contains(&id.to_string()), "{id} is announced: {seen}");
+    }
+}
