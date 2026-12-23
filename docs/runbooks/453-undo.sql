@@ -44,6 +44,7 @@ END $undo$;
 DROP TRIGGER IF EXISTS challenges_resolution_withdrawn ON public.challenges;
 DROP TRIGGER IF EXISTS claims_resolutions_follow ON public.claims;
 DROP TRIGGER IF EXISTS claims_resolution_width_guard ON public.claims;
+DROP TRIGGER IF EXISTS claims_resolution_not_retired ON public.claims;
 CREATE OR REPLACE FUNCTION public.epigraph_resolve_challenge(
     p_challenge uuid, p_state text, p_details jsonb)
 RETURNS void
@@ -126,6 +127,7 @@ END $$;
 DROP FUNCTION IF EXISTS public.epigraph_resolution_challenge_withdrawn();
 DROP FUNCTION IF EXISTS public.epigraph_claim_resolutions_follow();
 DROP FUNCTION IF EXISTS public.epigraph_claim_resolution_width_guard();
+DROP FUNCTION IF EXISTS public.epigraph_claim_resolution_not_retired();
 DROP FUNCTION IF EXISTS public.epigraph_resolution_record(
     uuid, uuid, uuid, uuid, uuid, text, uuid[], jsonb);
 DROP FUNCTION IF EXISTS public.epigraph_resolution_project(text[]);

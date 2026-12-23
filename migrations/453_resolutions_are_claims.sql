@@ -20,8 +20,8 @@
 --      disputed, until the challenge on it is settled"); change it by
 --      replacing this function.
 --   4. `epigraph_resolution_begin` / `_record`: the checks and the write.
---   5. Triggers on `claims`: a resolution follows the claims it names and is
---      never wider than they are. One on `challenges`: a
+--   5. Triggers on `claims`: a resolution follows the claims it names, is
+--      never wider than they are, and is not retired. One on `challenges`: a
 --      withdrawal keeps the record and the rows in step.
 --
 -- WHAT IT CHANGES
@@ -1103,6 +1103,26 @@ CREATE TRIGGER claims_resolution_width_guard
           IS DISTINCT FROM (NEW.owner_group_id, NEW.visibility))
     EXECUTE FUNCTION public.epigraph_claim_resolution_width_guard();
 
+-- RSV08 (55000): a resolution is not superseded, retracted or merged away. It
+-- says what somebody decided; a different answer is a new resolution.
+CREATE FUNCTION public.epigraph_claim_resolution_not_retired() RETURNS trigger
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM public.claim_resolutions r WHERE r.resolution_claim_id = NEW.id) THEN
+        RAISE EXCEPTION 'RSV08: claim % is a resolution and is not superseded, retracted or '
+            'merged; resolve the same challenge or conflict again, or challenge this claim; '
+            'nothing was changed', NEW.id USING ERRCODE = '55000';
+    END IF;
+    RETURN NEW;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_claim_resolution_not_retired() FROM PUBLIC;
+CREATE TRIGGER claims_resolution_not_retired
+    BEFORE UPDATE OF is_current ON public.claims
+    FOR EACH ROW
+    WHEN (COALESCE(OLD.is_current, true) AND NEW.is_current IS FALSE)
+    EXECUTE FUNCTION public.epigraph_claim_resolution_not_retired();
+
 -- ===================================================================
 -- 8. OWNERSHIP AND GRANTS
 -- ===================================================================
@@ -1125,7 +1145,8 @@ BEGIN
             'epigraph_resolution_challenge_withdrawn()',
             'epigraph_resolution_tenancy(uuid)',
             'epigraph_claim_resolutions_follow()',
-            'epigraph_claim_resolution_width_guard()'] LOOP
+            'epigraph_claim_resolution_width_guard()',
+            'epigraph_claim_resolution_not_retired()'] LOOP
             EXECUTE 'ALTER FUNCTION public.' || f || ' OWNER TO epigraph_maintenance';
         END LOOP;
     ELSE

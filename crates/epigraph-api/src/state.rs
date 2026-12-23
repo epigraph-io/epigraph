@@ -1490,6 +1490,7 @@ const MIGRATION_426_MARKERS: &[&str] = &[
 const TENANCY_TRIGGERS_453: &[(&str, &str)] = &[
     ("claims", "claims_resolutions_follow"),
     ("claims", "claims_resolution_width_guard"),
+    ("claims", "claims_resolution_not_retired"),
     ("challenges", "challenges_resolution_withdrawn"),
 ];
 
@@ -1499,6 +1500,7 @@ const TENANCY_TRIGGERS_453: &[(&str, &str)] = &[
 const MIGRATION_453_MARKERS: &[&str] = &[
     "epigraph_claim_resolutions_follow",
     "epigraph_claim_resolution_width_guard",
+    "epigraph_claim_resolution_not_retired",
     "epigraph_resolution_challenge_withdrawn",
 ];
 
@@ -2408,6 +2410,7 @@ impl AppState {
                                      'edges_atlas_map_stale', 'evidence_atlas_map_stale', \
                                      'claims_resolutions_follow', \
                                      'claims_resolution_width_guard', \
+                                     'claims_resolution_not_retired', \
                                      'challenges_resolution_withdrawn')) \
               ORDER BY c.relname, t.tgname",
         )

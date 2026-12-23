@@ -1006,6 +1006,24 @@ async fn withdrawing_a_challenge_keeps_the_record_and_the_rows_in_step(pool: PgP
     w.rows_agree().await;
 }
 
+/// No tool retires a resolution claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_resolution_is_not_superseded_retracted_or_merged(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let r = w.settle(w.alice, ch, "accepted").await.resolution_claim_id;
+    let retire = |id: Uuid| {
+        sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+            .bind(id)
+            .execute(&w.pool)
+    };
+    let e = retire(r).await.expect_err("refused").to_string();
+    assert!(e.contains("RSV08") && e.contains("resolve the same"), "{e}");
+    retire(claim).await.expect("CONTROL: another claim");
+    assert_eq!(w.standing(w.bob, r).await, (true, false));
+}
+
 /// Deep disputes end in a refusal that says what to do, not in an exhausted
 /// stack; the first challenge can always be answered afresh.
 #[sqlx::test(migrations = "../../migrations")]

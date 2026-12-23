@@ -447,6 +447,7 @@ pub const REGISTRY: &[RefusalCode] = &[
     prefix("RSV04", STATE), prefix("RSV05", AUTHORITY),
     in_42501("RSV06", Answer::Guard(RefusalKind::Authority)),
     in_42501("RSV07", Answer::Guard(RefusalKind::Authority)),
+    prefix("RSV08", Answer::Guard(RefusalKind::State)),
     prefix("RSV09", Answer::Guard(RefusalKind::State)),
 ];
 
