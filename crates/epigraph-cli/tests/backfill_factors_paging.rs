@@ -1,5 +1,5 @@
-//! `backfill_factors --phase evidence|edges` pages by claim and wires a claim
-//! whole or not at all.
+//! `backfill_factors --phase evidence|edges` pages by claim, wires a claim
+//! whole or not at all, and reports a failure in its exit code.
 //!
 //! Both phases select only claims with no BBA, so one stored BBA takes the
 //! whole claim out of the selection. A page that ended inside a claim, or one
@@ -266,11 +266,72 @@ async fn one_failed_row_keeps_its_claim_selectable(pool: PgPool) {
     let r = backfill(&pool, &["--phase", "evidence"]).await;
     assert_eq!(bbas(&pool, broken).await, 0, "whole or not: {}", r.all);
     assert_eq!(bbas(&pool, fine).await, 1, "the run goes on: {}", r.all);
+    assert_eq!(r.code, Some(1), "a failure is in the exit code: {}", r.all);
 
     allow(&pool).await;
     let r = backfill(&pool, &["--phase", "evidence"]).await;
     assert_eq!(r.code, Some(0), "{}", r.all);
     assert_eq!(bbas(&pool, broken).await, 2, "the re-run heals it");
+}
+
+/// The BBA and the cache it is folded into are one write: a failed refold
+/// leaves no BBA behind under a cache that does not count it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_refold_stores_nothing(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let target = claim(&pool, agent, 1, None).await;
+    let source = claim(&pool, agent, 10, Some((0.7, 0.9))).await;
+    supports(&pool, source, target).await;
+    refuse(
+        &pool,
+        "claims",
+        "UPDATE",
+        &format!("NEW.id = '{target}' AND NEW.belief IS NOT NULL"),
+    )
+    .await;
+
+    let r = backfill(&pool, &["--phase", "edges"]).await;
+    assert_eq!(bbas(&pool, target).await, 0, "{}", r.all);
+    assert_eq!(r.code, Some(1), "{}", r.all);
+
+    allow(&pool).await;
+    let r = backfill(&pool, &["--phase", "edges"]).await;
+    assert_eq!(r.code, Some(0), "{}", r.all);
+    assert_eq!(bbas(&pool, target).await, 1);
+    let belief: Option<f64> = sqlx::query_scalar("SELECT belief FROM claims WHERE id = $1")
+        .bind(target)
+        .fetch_one(&pool)
+        .await
+        .expect("read the cache");
+    assert!(belief.is_some(), "the healed wire refolded the cache");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_rewire_is_in_the_exit_code(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let target = claim(&pool, agent, 1, None).await;
+    let source = claim(&pool, agent, 10, Some((0.7, 0.9))).await;
+    supports(&pool, source, target).await;
+    let r = backfill(&pool, &["--phase", "edges"]).await;
+    assert_eq!(bbas(&pool, target).await, 1, "PREMISE: {}", r.all);
+    sqlx::query("UPDATE claims SET belief = 0.3, plausibility = 0.8 WHERE id = $1")
+        .bind(source)
+        .execute(&pool)
+        .await
+        .expect("move the source");
+
+    let r = backfill(&pool, &["--phase", "rewire-edges", "--dry-run"]).await;
+    assert_eq!(r.code, Some(0), "{}", r.all);
+    assert!(
+        r.stdout.contains("rewrite or remove"),
+        "the dry run names both things an apply does: {}",
+        r.all
+    );
+
+    refuse(&pool, "mass_functions", "UPDATE", "true").await;
+    let r = backfill(&pool, &["--phase", "rewire-edges"]).await;
+    assert!(r.stdout.contains("failed=1"), "PREMISE: {}", r.all);
+    assert_eq!(r.code, Some(1), "{}", r.all);
 }
 
 /// One `--offset` cannot fit two selections: the evidence phase's next offset

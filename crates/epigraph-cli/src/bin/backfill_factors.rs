@@ -25,6 +25,9 @@
 //! `next --offset`, not by `--limit`. Each phase has its own next offset:
 //! `--offset` needs one `--phase`.
 //!
+//! The exit code is 1 when any row or edge of any phase failed; the summary
+//! lines are printed either way.
+//!
 //! Phase 3 (`--phase rewire-edges`, never part of `all`): re-derives every
 //! ALREADY-wired edge-factor BBA from its source's current interval, so rows
 //! written under an older BBA shape (before #401's open-world discount) are
@@ -342,27 +345,38 @@ async fn main() {
         .await
         .expect("maintenance viewer");
     let viewer = session.viewer();
-    if let Err(e) = run(cli, maint.pool().clone(), viewer).await {
-        eprintln!("Error: {e}");
-        std::process::exit(1);
+    match run(cli, maint.pool().clone(), viewer).await {
+        Ok(0) => {}
+        Ok(failed) => {
+            eprintln!("backfill_factors: {failed} failed; see the warnings above");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
+/// Run the chosen phases; returns how many rows or edges failed.
 async fn run(
     cli: Cli,
     pool: sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut failed = 0;
     let (limit, offset) = (cli.limit.unwrap_or(0), cli.offset.unwrap_or(0));
     if matches!(cli.phase, Phase::All | Phase::Evidence) {
         let summary = run_evidence_phase(&pool, viewer, limit, offset, cli.dry_run).await?;
         println!("evidence phase: {summary}");
         summary.print_paging("evidence", limit, offset, cli.dry_run);
+        failed += summary.failed;
     }
     if matches!(cli.phase, Phase::All | Phase::Edges) {
         let summary = run_edge_phase(&pool, viewer, limit, offset, cli.dry_run).await?;
         println!("edge phase: {summary}");
         summary.print_paging("edge", limit, offset, cli.dry_run);
+        failed += summary.failed;
     }
     if cli.phase == Phase::RewireEdges && !cli.sources_from_waves.is_empty() {
         return run_targeted(&cli, &pool, viewer).await;
@@ -376,6 +390,7 @@ async fn run(
         };
         let summary = run_rewire_phase(&pool, viewer, &opts).await?;
         println!("rewire-edges phase: {summary}");
+        failed += summary.failed;
         if !cli.dry_run && summary.is_last_page(limit) {
             println!("rewire-edges paging: last page (fewer than --limit rows selected)");
         } else if !cli.dry_run && summary.eligible > 0 {
@@ -394,7 +409,7 @@ async fn run(
             }
         }
     }
-    Ok(())
+    Ok(failed)
 }
 
 fn create_new(path: &Path) -> Result<BufWriter<File>, Box<dyn std::error::Error>> {
@@ -424,12 +439,12 @@ fn read_edge_list(path: &Path) -> Result<BTreeSet<Uuid>, Box<dyn std::error::Err
 }
 
 /// `--phase rewire-edges --sources-from-waves ...`: predict (`--dry-run`) or
-/// apply the targeted rewire.
+/// apply the targeted rewire. Returns how many edges failed.
 async fn run_targeted(
     cli: &Cli,
     pool: &PgPool,
     viewer: &epigraph_db::visibility::Viewer,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<usize, Box<dyn std::error::Error>> {
     let mut records = Vec::new();
     for p in &cli.sources_from_waves {
         let f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -496,7 +511,7 @@ async fn run_targeted(
             std::io::Write::flush(&mut w)?;
             println!("predict report: {}", path.display());
         }
-        return Ok(());
+        return Ok(0);
     }
     let (Some(snapshot), Some(edge_rows)) = (&cli.snapshot, &cli.edge_rows) else {
         return Err("a real targeted rewire needs --snapshot and --edge-rows".into());
@@ -531,7 +546,7 @@ async fn run_targeted(
         report.unconverged_edges.len(),
         report.not_selectable
     );
-    Ok(())
+    Ok(report.passes.iter().map(|p| p.failed).sum())
 }
 
 /// What the evidence or the edge phase did. The counters are rows (evidence

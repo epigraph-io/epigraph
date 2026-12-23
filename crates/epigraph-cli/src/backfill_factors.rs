@@ -320,7 +320,9 @@ pub async fn run_rewire_phase(
     };
     if opts.dry_run {
         println!(
-            "DRY RUN: would rewire {} edge factors (showing first 5):",
+            "DRY RUN: would rewrite or remove {} edge factors (removed: a source with no \
+             belief left, or a restriction that carries none; duplicate rows of an edge are \
+             merged) (showing first 5):",
             summary.eligible
         );
         for e in edges.iter().take(5) {
