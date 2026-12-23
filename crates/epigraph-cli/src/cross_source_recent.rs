@@ -53,8 +53,8 @@ use uuid::Uuid;
 /// The `--window` default: one day.
 pub const DEFAULT_WINDOW: &str = "1d";
 
-/// The structural marker for a status claim. Like `telemetry`, it is now one
-/// of [`STATUS_CLAIM_LABELS`]' generic entries (backlog 093a17b1); kept here
+/// The structural marker for a status claim. Like `telemetry`, it is one of
+/// the [`STATUS_CLAIM_LABELS`] entries (backlog 093a17b1); kept here
 /// so the drain excludes it whatever that list holds.
 pub const STATUS_MARKER_LABEL: &str = "status";
 
