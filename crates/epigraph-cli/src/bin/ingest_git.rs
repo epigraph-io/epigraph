@@ -963,16 +963,24 @@ fn parse_commit_message(
 const RECORD_SEP: &str = "\x1e";
 const FIELD_SEP: &str = "\x1f";
 
+/// Hash, author name, author email, date, parent hashes and message, each
+/// closed by [`FIELD_SEP`]; what follows the last one is the `--name-only`
+/// file list. The list has to be marked off: a commit without one (a merge, an
+/// empty commit) would otherwise lose its last paragraph to it.
+fn git_log_format() -> String {
+    format!(
+        "{RECORD_SEP}%H{FIELD_SEP}%an{FIELD_SEP}%ae{FIELD_SEP}%aI{FIELD_SEP}%P{FIELD_SEP}\
+         %B{FIELD_SEP}"
+    )
+}
+
 /// Run `git log` and parse the output into ParsedCommits
 fn parse_git_log(
     repo: &std::path::Path,
     since: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Vec<ParsedCommit>, String> {
-    // Format: hash, author_name, author_email, date, parent_hashes, then subject+body
-    let format = format!(
-        "{RECORD_SEP}%H{FIELD_SEP}%an{FIELD_SEP}%ae{FIELD_SEP}%aI{FIELD_SEP}%P{FIELD_SEP}%B"
-    );
+    let format = git_log_format();
 
     let mut cmd = Command::new("git");
     cmd.arg("-C")
@@ -1014,9 +1022,7 @@ fn parse_git_log_range(
     repo: &std::path::Path,
     rev_range: &str,
 ) -> Result<Vec<ParsedCommit>, String> {
-    let format = format!(
-        "{RECORD_SEP}%H{FIELD_SEP}%an{FIELD_SEP}%ae{FIELD_SEP}%aI{FIELD_SEP}%P{FIELD_SEP}%B"
-    );
+    let format = git_log_format();
 
     let output = Command::new("git")
         .arg("-C")
@@ -1060,17 +1066,18 @@ fn parse_git_log_output(output: &str) -> Result<Vec<ParsedCommit>, String> {
         let author_email = fields[2].trim().to_string();
         let date = fields[3].trim().to_string();
         let parent_str = fields[4].trim();
-        let body_and_files = fields[5];
+        // From the right: a message may hold the separator, a file name (which
+        // git quotes) may not.
+        let Some((message, files_str)) = fields[5].rsplit_once(FIELD_SEP) else {
+            continue; // Malformed record
+        };
+        let message = message.trim();
 
         let parent_hashes: Vec<String> = if parent_str.is_empty() {
             Vec::new()
         } else {
             parent_str.split_whitespace().map(String::from).collect()
         };
-
-        // The body ends and file names begin after a double newline from git --name-only
-        // The body from %B already ends with a newline, then file names follow
-        let (message, files_str) = split_body_and_files(body_and_files);
 
         let files_changed: Vec<String> = files_str
             .lines()
@@ -1080,8 +1087,8 @@ fn parse_git_log_output(output: &str) -> Result<Vec<ParsedCommit>, String> {
             .collect();
 
         let (commit_type, scope, claim_text, evidence, reasoning, verification) =
-            parse_commit_message(&message);
-        let (_, trailers) = split_trailers(&message);
+            parse_commit_message(message);
+        let (_, trailers) = split_trailers(message);
 
         commits.push(ParsedCommit {
             hash,
@@ -1103,23 +1110,6 @@ fn parse_git_log_output(output: &str) -> Result<Vec<ParsedCommit>, String> {
     // Reverse so oldest commits come first (chronological order)
     commits.reverse();
     Ok(commits)
-}
-
-/// Split the combined body+files output from `git log --name-only`
-///
-/// `git log --name-only` appends file names after the commit body with
-/// a blank line separator. `%B` includes a trailing newline, so files
-/// appear after a double-newline boundary.
-fn split_body_and_files(combined: &str) -> (String, String) {
-    // Find the last double-newline — everything after it is file names
-    // The commit body from %B ends with \n, then --name-only adds \n<files>
-    if let Some(pos) = combined.rfind("\n\n") {
-        let body = combined[..pos].trim().to_string();
-        let files = combined[pos + 2..].to_string();
-        (body, files)
-    } else {
-        (combined.trim().to_string(), String::new())
-    }
 }
 
 // =============================================================================
@@ -3053,8 +3043,12 @@ async fn main() {
     )
     .await;
 
+    // Provenance the run could not record: the claims are stored all the same.
+    let mut provenance_failed = 0;
     if let Some(ref id) = activity_id {
         println!("Created activity: {id}");
+    } else {
+        provenance_failed += 1;
     }
 
     for (i, (packet, commit)) in packets.iter().zip(commits.iter()).enumerate() {
@@ -3070,157 +3064,40 @@ async fn main() {
             );
         }
 
-        match client
-            .post(&url)
-            .json(packet)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
-            .await
-        {
-            Ok(response) => {
-                let status = response.status();
-                if status.is_success() {
-                    match response.json::<SubmitResponse>().await {
-                        Ok(result) => {
-                            println!(
-                                "[{}/{}] Submitted: {} (truth={:.3})",
-                                i + 1,
-                                packets.len(),
-                                result.claim_id,
-                                result.truth_value,
-                            );
-                            tracker.record(commit, result.claim_id);
-                            submitted += 1;
+        let progress = format!("[{}/{}]", i + 1, packets.len());
+        match submit_with_retry(&client, &url, packet, &progress).await {
+            Submission::Stored(result) => {
+                println!(
+                    "{progress} Submitted: {} (truth={:.3})",
+                    result.claim_id, result.truth_value,
+                );
+                tracker.record(commit, result.claim_id);
+                submitted += 1;
 
-                            // Create edge: Activity --generated--> Claim
-                            if let Some(ref act_id) = activity_id {
-                                create_prov_edge(
-                                    &client,
-                                    &args.endpoint,
-                                    *act_id,
-                                    "activity",
-                                    result.claim_id,
-                                    "claim",
-                                    "generated",
-                                )
-                                .await;
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("[{}/{}] Response parse error: {e}", i + 1, packets.len());
-                            failed += 1;
-                        }
+                // Create edge: Activity --generated--> Claim
+                if let Some(act_id) = activity_id {
+                    if let Err(e) = create_prov_edge(
+                        &client,
+                        &args.endpoint,
+                        act_id,
+                        "activity",
+                        result.claim_id,
+                        "claim",
+                        "generated",
+                    )
+                    .await
+                    {
+                        eprintln!("{progress} Provenance edge not created: {e}");
+                        provenance_failed += 1;
                     }
-                } else if status.as_u16() == 400 {
-                    let body = response.text().await.unwrap_or_default();
-                    eprintln!(
-                        "[{}/{}] Validation error (skipping): {body}",
-                        i + 1,
-                        packets.len(),
-                    );
-                    skipped += 1;
-                } else if status.as_u16() == 429 {
-                    eprintln!("[{}/{}] Rate limited, waiting...", i + 1, packets.len());
-                    // Exponential backoff: 1s, 2s, 4s
-                    for delay in [1, 2, 4] {
-                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                        let retry = client
-                            .post(&url)
-                            .json(packet)
-                            .timeout(std::time::Duration::from_secs(30))
-                            .send()
-                            .await;
-                        if let Ok(resp) = retry {
-                            if resp.status().is_success() {
-                                if let Ok(result) = resp.json::<SubmitResponse>().await {
-                                    println!(
-                                        "[{}/{}] Submitted (retry): {} (truth={:.3})",
-                                        i + 1,
-                                        packets.len(),
-                                        result.claim_id,
-                                        result.truth_value,
-                                    );
-                                    tracker.record(commit, result.claim_id);
-                                    submitted += 1;
-                                    if let Some(ref act_id) = activity_id {
-                                        create_prov_edge(
-                                            &client,
-                                            &args.endpoint,
-                                            *act_id,
-                                            "activity",
-                                            result.claim_id,
-                                            "claim",
-                                            "generated",
-                                        )
-                                        .await;
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                } else if status.is_server_error() {
-                    let body = response.text().await.unwrap_or_default();
-                    eprintln!(
-                        "[{}/{}] Server error (HTTP {status}): {body}",
-                        i + 1,
-                        packets.len(),
-                    );
-                    // Retry up to 3 times with backoff
-                    let mut retried = false;
-                    for delay in [1, 2, 4] {
-                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                        let retry = client
-                            .post(&url)
-                            .json(packet)
-                            .timeout(std::time::Duration::from_secs(30))
-                            .send()
-                            .await;
-                        if let Ok(resp) = retry {
-                            if resp.status().is_success() {
-                                if let Ok(result) = resp.json::<SubmitResponse>().await {
-                                    println!(
-                                        "[{}/{}] Submitted (retry): {} (truth={:.3})",
-                                        i + 1,
-                                        packets.len(),
-                                        result.claim_id,
-                                        result.truth_value,
-                                    );
-                                    tracker.record(commit, result.claim_id);
-                                    submitted += 1;
-                                    retried = true;
-                                    if let Some(ref act_id) = activity_id {
-                                        create_prov_edge(
-                                            &client,
-                                            &args.endpoint,
-                                            *act_id,
-                                            "activity",
-                                            result.claim_id,
-                                            "claim",
-                                            "generated",
-                                        )
-                                        .await;
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    if !retried {
-                        failed += 1;
-                    }
-                } else {
-                    let body = response.text().await.unwrap_or_default();
-                    eprintln!(
-                        "[{}/{}] Failed (HTTP {status}): {body}",
-                        i + 1,
-                        packets.len(),
-                    );
-                    failed += 1;
                 }
             }
-            Err(e) => {
-                eprintln!("[{}/{}] Connection error: {e}", i + 1, packets.len());
+            Submission::Invalid(body) => {
+                eprintln!("{progress} Validation error (skipping): {body}");
+                skipped += 1;
+            }
+            Submission::Failed(e) => {
+                eprintln!("{progress} Failed: {e}");
                 failed += 1;
             }
         }
@@ -3250,7 +3127,7 @@ async fn main() {
 
     // Complete the activity record
     if let Some(ref act_id) = activity_id {
-        complete_activity(
+        let completed = complete_activity(
             &client,
             &args.endpoint,
             *act_id,
@@ -3261,18 +3138,99 @@ async fn main() {
             }),
         )
         .await;
+        if let Err(e) = completed {
+            eprintln!("Warning: failed to complete activity: {e}");
+            provenance_failed += 1;
+        }
     }
 
+    if provenance_failed > 0 {
+        println!("\nProvenance records failed: {provenance_failed}");
+    }
     println!("\nIngestion complete.");
 
-    if failed > 0 {
+    if failed > 0 || provenance_failed > 0 {
         std::process::exit(1);
+    }
+}
+
+// =============================================================================
+// PACKET SUBMISSION
+// =============================================================================
+
+/// How the submission of one packet ended.
+enum Submission {
+    Stored(SubmitResponse),
+    /// Refused as invalid (400): sending it again would not help.
+    Invalid(String),
+    Failed(String),
+}
+
+/// Submit one packet. A 429 or a 5xx is tried again after 1, 2 and 4 seconds;
+/// a packet still refused then is a failed one.
+async fn submit_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    packet: &EpistemicPacket,
+    progress: &str,
+) -> Submission {
+    let mut delays = [1, 2, 4].into_iter();
+    loop {
+        let sent = client
+            .post(url)
+            .json(packet)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(e) => return Submission::Failed(format!("connection error: {e}")),
+        };
+        let status = response.status();
+        if status.is_success() {
+            return match response.json().await {
+                Ok(result) => Submission::Stored(result),
+                Err(e) => Submission::Failed(format!("response parse error: {e}")),
+            };
+        }
+        let body = response.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            return Submission::Invalid(body);
+        }
+        let error = format!("HTTP {status}: {body}");
+        let retryable =
+            status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+        match delays.next().filter(|_| retryable) {
+            Some(delay) => {
+                eprintln!("{progress} {error}; trying again in {delay} s");
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            }
+            None => return Submission::Failed(error),
+        }
     }
 }
 
 // =============================================================================
 // PROV-O ACTIVITY HELPERS
 // =============================================================================
+
+/// Send a provenance request whose answer body is not needed.
+///
+/// # Errors
+/// No answer, or any status other than success.
+async fn send_prov(request: reqwest::RequestBuilder) -> Result<(), String> {
+    let resp = request
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(format!("HTTP {status}: {body}"))
+}
 
 /// Create a PROV-O Activity record via the API. Returns the activity ID on success.
 async fn create_activity(
@@ -3303,7 +3261,13 @@ async fn create_activity(
             struct ActivityResp {
                 id: Uuid,
             }
-            resp.json::<ActivityResp>().await.ok().map(|r| r.id)
+            match resp.json::<ActivityResp>().await {
+                Ok(r) => Some(r.id),
+                Err(e) => {
+                    eprintln!("Warning: activity created, but its answer was not read: {e}");
+                    None
+                }
+            }
         }
         Ok(resp) => {
             let status = resp.status();
@@ -3324,19 +3288,10 @@ async fn complete_activity(
     endpoint: &str,
     activity_id: Uuid,
     properties: serde_json::Value,
-) {
+) -> Result<(), String> {
     let url = format!("{endpoint}/api/v1/activities/{activity_id}/complete");
     let body = serde_json::json!({ "properties": properties });
-
-    if let Err(e) = client
-        .put(&url)
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-    {
-        eprintln!("Warning: failed to complete activity: {e}");
-    }
+    send_prov(client.put(&url).json(&body)).await
 }
 
 /// Create a provenance edge (Activity --> Entity) via the API.
@@ -3348,7 +3303,7 @@ async fn create_prov_edge(
     target_id: Uuid,
     target_type: &str,
     relationship: &str,
-) {
+) -> Result<(), String> {
     let url = format!("{endpoint}/api/v1/edges");
     let body = serde_json::json!({
         "source_id": source_id,
@@ -3358,16 +3313,7 @@ async fn create_prov_edge(
         "relationship": relationship,
         "properties": { "prov_type": format!("prov:{relationship}") },
     });
-
-    if let Err(e) = client
-        .post(&url)
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-    {
-        eprintln!("Warning: failed to create prov edge: {e}");
-    }
+    send_prov(client.post(&url).json(&body)).await
 }
 
 // =============================================================================

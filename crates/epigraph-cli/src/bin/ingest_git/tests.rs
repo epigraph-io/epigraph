@@ -189,13 +189,13 @@ fn orchestrator_trailer_last_occurrence_wins() {
 // Repo-node find-or-create packet tests
 // -------------------------------------------------------------------------
 
-/// One `git log --format=<RS>%H<FS>%an<FS>%ae<FS>%aI<FS>%P<FS>%B --name-only`
-/// record, as `parse_git_log` reads it (`%B` ends with a newline, then
-/// `--name-only` adds a blank line and the file names).
+/// One `git log --format=<RS>%H<FS>%an<FS>%ae<FS>%aI<FS>%P<FS>%B<FS>
+/// --name-only` record, as `parse_git_log` reads it (`%B` ends with a newline;
+/// `--name-only` puts a blank line before the file names).
 fn git_log_record(hash: &str, email: &str, message: &str) -> String {
     format!(
         "{RECORD_SEP}{hash}{FIELD_SEP}A{FIELD_SEP}{email}{FIELD_SEP}2026-11-14T00:00:00Z\
-         {FIELD_SEP}{FIELD_SEP}{message}\n\nsrc/lib.rs\n"
+         {FIELD_SEP}{FIELD_SEP}{message}\n{FIELD_SEP}\n\nsrc/lib.rs\n"
     )
 }
 
@@ -986,7 +986,7 @@ fn test_build_all_packets() {
 #[test]
 fn test_parse_git_log_output_single_commit() {
     let output = format!(
-        "{RS}abc123{FS}Test Author{FS}test@example.com{FS}2026-02-10T12:00:00+00:00{FS}parent1{FS}feat(core): add truth validation\n\n**Evidence:**\n- Plan requires it\n\n**Reasoning:**\n- Chose f64\n\n**Verification:**\n- Tests pass\n\nsrc/core/claim.rs",
+        "{RS}abc123{FS}Test Author{FS}test@example.com{FS}2026-02-10T12:00:00+00:00{FS}parent1{FS}feat(core): add truth validation\n\n**Evidence:**\n- Plan requires it\n\n**Reasoning:**\n- Chose f64\n\n**Verification:**\n- Tests pass\n{FS}\n\nsrc/core/claim.rs",
         RS = RECORD_SEP,
         FS = FIELD_SEP,
     );
@@ -1011,7 +1011,7 @@ fn test_parse_git_log_output_single_commit() {
 #[test]
 fn test_parse_git_log_output_multiple_commits() {
     let output = format!(
-        "{RS}bbb{FS}B{FS}b@x.com{FS}2026-02-02{FS}aaa{FS}fix(db): fix query\n\nfile2.rs\n{RS}aaa{FS}A{FS}a@x.com{FS}2026-02-01{FS}{FS}feat(core): initial\n\nfile1.rs",
+        "{RS}bbb{FS}B{FS}b@x.com{FS}2026-02-02{FS}aaa{FS}fix(db): fix query\n{FS}\n\nfile2.rs\n{RS}aaa{FS}A{FS}a@x.com{FS}2026-02-01{FS}{FS}feat(core): initial\n{FS}\n\nfile1.rs",
         RS = RECORD_SEP,
         FS = FIELD_SEP,
     );
@@ -1026,7 +1026,7 @@ fn test_parse_git_log_output_multiple_commits() {
 #[test]
 fn test_parse_git_log_output_non_protocol_commit() {
     let output = format!(
-        "{RS}xyz{FS}Someone{FS}someone@mail.com{FS}2026-01-01{FS}{FS}Initial commit\n\nREADME.md",
+        "{RS}xyz{FS}Someone{FS}someone@mail.com{FS}2026-01-01{FS}{FS}Initial commit\n{FS}\n\nREADME.md",
         RS = RECORD_SEP,
         FS = FIELD_SEP,
     );
@@ -1041,26 +1041,6 @@ fn test_parse_git_log_output_non_protocol_commit() {
 fn test_parse_git_log_output_empty() {
     let commits = parse_git_log_output("").unwrap();
     assert!(commits.is_empty());
-}
-
-// -------------------------------------------------------------------------
-// split_body_and_files tests
-// -------------------------------------------------------------------------
-
-#[test]
-fn test_split_body_and_files() {
-    let combined = "feat(core): something\n\n**Evidence:**\n- item\n\nsrc/file.rs\nCargo.toml";
-    let (body, files) = split_body_and_files(combined);
-    assert!(body.contains("feat(core)"));
-    assert!(files.contains("src/file.rs") || body.contains("src/file.rs"));
-}
-
-#[test]
-fn test_split_body_and_files_no_files() {
-    let combined = "Just a message";
-    let (body, files) = split_body_and_files(combined);
-    assert_eq!(body, "Just a message");
-    assert!(files.is_empty());
 }
 
 // -------------------------------------------------------------------------
@@ -1348,7 +1328,7 @@ fn realistic_git_log_output() -> String {
         // Newest commit first (git log order)
         // Commit 10: Non-protocol commit
         "{rs}jjj000{fs}Bob{fs}bob@epigraph.dev{fs}2026-01-24T14:00:00+00:00{fs}iii999{fs}\
-Initial commit\n\n\
+Initial commit\n{fs}\n\n\
 README.md\
 \n\
 {rs}iii999{fs}Alice{fs}alice@epigraph.dev{fs}2026-01-23T09:30:00+00:00{fs}hhh888{fs}\
@@ -1361,11 +1341,11 @@ feat(engine): implement Bayesian truth update for claim propagation\n\n\
 - Chose to clamp posterior to [0.01, 0.99] to prevent certainty lock-in\n\n\
 **Verification:**\n\
 - test_bayesian_update validates formula\n\
-- test_evidence_accumulation shows convergence\n\n\
+- test_evidence_accumulation shows convergence\n{fs}\n\n\
 crates/epigraph-engine/src/propagation.rs\
 \n\
 {rs}hhh888{fs}Charlie{fs}charlie@epigraph.dev{fs}2026-01-22T16:00:00+00:00{fs}ggg777{fs}\
-chore: update dependencies to latest patch versions\n\n\
+chore: update dependencies to latest patch versions\n{fs}\n\n\
 Cargo.toml\n\
 Cargo.lock\
 \n\
@@ -1374,7 +1354,7 @@ docs: add API endpoint documentation\n\n\
 **Evidence:**\n\
 - No existing API docs for external consumers\n\n\
 **Reasoning:**\n\
-- Used utoipa for OpenAPI spec generation\n\n\
+- Used utoipa for OpenAPI spec generation\n{fs}\n\n\
 docs/api.md\
 \n\
 {rs}fff666{fs}Bob{fs}bob@epigraph.dev{fs}2026-01-20T15:00:00+00:00{fs}eee555{fs}\
@@ -1383,7 +1363,7 @@ refactor(db): extract repository pattern from monolithic data layer\n\n\
 - Data layer grew to 800 lines, violating single-responsibility\n\n\
 **Reasoning:**\n\
 - Split into ClaimRepo, EvidenceRepo, AgentRepo\n\
-- Each repo owns one table's queries\n\n\
+- Each repo owns one table's queries\n{fs}\n\n\
 crates/epigraph-db/src/repos/claim.rs\n\
 crates/epigraph-db/src/repos/evidence.rs\n\
 crates/epigraph-db/src/repos/agent.rs\
@@ -1396,7 +1376,7 @@ test(engine): add property-based tests for truth propagation\n\n\
 - Property tests cover edge cases unit tests miss\n\
 - quickcheck generates random claim graphs\n\n\
 **Verification:**\n\
-- 100 iterations pass with no panics\n\n\
+- 100 iterations pass with no panics\n{fs}\n\n\
 crates/epigraph-engine/tests/property_tests.rs\
 \n\
 {rs}ddd444{fs}Charlie{fs}charlie@epigraph.dev{fs}2026-01-18T11:00:00+00:00{fs}ccc333{fs}\
@@ -1409,7 +1389,7 @@ security(crypto): prevent timing attacks in signature verification\n\n\
 - Cannot use short-circuit comparison on cryptographic material\n\n\
 **Verification:**\n\
 - cargo test passes\n\
-- Manual review confirms no early returns in verify path\n\n\
+- Manual review confirms no early returns in verify path\n{fs}\n\n\
 crates/epigraph-crypto/src/verifier.rs\
 \n\
 {rs}ccc333{fs}Alice{fs}alice@epigraph.dev{fs}2026-01-17T09:00:00+00:00{fs}bbb222{fs}\
@@ -1420,7 +1400,7 @@ fix(core): prevent NaN truth values from bypassing validation\n\n\
 - Added explicit is_nan() check before bounds validation\n\
 - NaN is not a valid epistemic state\n\n\
 **Verification:**\n\
-- test_claim_rejects_nan_truth: passes\n\n\
+- test_claim_rejects_nan_truth: passes\n{fs}\n\n\
 crates/epigraph-core/src/domain/claim.rs\
 \n\
 {rs}bbb222{fs}Bob{fs}bob@epigraph.dev{fs}2026-01-16T14:30:00+00:00{fs}aaa111{fs}\
@@ -1432,7 +1412,7 @@ feat(crypto): add BLAKE3 content hashing and Ed25519 signing\n\n\
 - Ed25519 for signatures: small keys, fast verification\n\n\
 **Verification:**\n\
 - test_hash_deterministic: passes\n\
-- test_sign_verify_roundtrip: passes\n\n\
+- test_sign_verify_roundtrip: passes\n{fs}\n\n\
 crates/epigraph-crypto/src/hasher.rs\n\
 crates/epigraph-crypto/src/signer.rs\
 \n\
@@ -1447,7 +1427,7 @@ feat(core): define Claim model with bounded truth values\n\n\
 **Verification:**\n\
 - test_claim_rejects_negative_truth: passes\n\
 - test_claim_rejects_truth_above_one: passes\n\
-- cargo build: no warnings\n\n\
+- cargo build: no warnings\n{fs}\n\n\
 crates/epigraph-core/src/domain/claim.rs\n\
 crates/epigraph-core/src/domain/mod.rs",
     )

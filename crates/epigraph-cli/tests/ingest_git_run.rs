@@ -1,5 +1,6 @@
 //! `ingest_git`, driven as the real binary on a scratch repository against a
-//! stub API: which references of a pull request it links.
+//! stub API: what it counts as failed, what it reads out of a commit that
+//! lists no files, and which references of a pull request it links.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -167,6 +168,117 @@ async fn resolved(api: &MockServer) -> Vec<Uuid> {
         .filter(|b| b["relationship"] == "RESOLVED_BY")
         .map(|b| b["source_id"].as_str().unwrap().parse().unwrap())
         .collect()
+}
+
+/// A packet refused on every attempt is a failed packet, whether the server
+/// answers 429 or 5xx.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_packet_refused_on_every_attempt_is_counted_as_failed() {
+    for status in [429u16, 503] {
+        let api = MockServer::start().await;
+        stub_registration(&api).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/submit/packet"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(4)
+            .mount(&api)
+            .await;
+        let repo = Repo::new();
+        repo.empty_commit("feat(x): one commit");
+
+        let r = repo.run(&["--endpoint", &api.uri()]);
+        assert!(
+            r.stdout
+                .contains("0 submitted, 0 skipped, 1 failed, 1 total"),
+            "{status}: {}",
+            r.show()
+        );
+        assert_eq!(r.code, Some(1), "{status}: {}", r.show());
+    }
+}
+
+/// A packet accepted on a retry is a submitted packet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_packet_accepted_on_a_retry_is_submitted() {
+    let api = MockServer::start().await;
+    stub_registration(&api).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/submit/packet"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .mount(&api)
+        .await;
+    stub_submit_ok(&api).await;
+    stub_edges(&api, 201).await;
+    let repo = Repo::new();
+    repo.empty_commit("feat(x): one commit");
+
+    let r = repo.run(&["--endpoint", &api.uri()]);
+    assert!(
+        r.stdout
+            .contains("1 submitted, 0 skipped, 0 failed, 1 total"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(r.code, Some(0), "{}", r.show());
+}
+
+/// The claim is stored but the edge that records which run made it is
+/// refused: the refusal is shown and the exit status is 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_provenance_edge_is_reported() {
+    let api = MockServer::start().await;
+    stub_registration(&api).await;
+    stub_submit_ok(&api).await;
+    stub_edges(&api, 403).await;
+    let repo = Repo::new();
+    repo.empty_commit("feat(x): one commit");
+
+    let r = repo.run(&["--endpoint", &api.uri()]);
+    assert!(
+        r.stdout
+            .contains("1 submitted, 0 skipped, 0 failed, 1 total"),
+        "{}",
+        r.show()
+    );
+    assert!(
+        r.stderr.contains("403") && r.stderr.contains("stub edge"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(r.code, Some(1), "{}", r.show());
+}
+
+/// A commit that lists no files (an empty commit here; a merge commit in a
+/// real history) keeps its last paragraph, and the paragraph is not counted
+/// as changed files. A commit with a file still lists it.
+#[test]
+fn a_commit_without_files_keeps_its_last_paragraph() {
+    let repo = Repo::new();
+    let message = "feat(x): one commit\n\n**Evidence:**\n- a reason\n\n\
+                   **Verification:**\n- first check\n- second check";
+    repo.empty_commit(message);
+    let r = repo.run(&["--dry-run"]);
+    assert_eq!(r.code, Some(0), "{}", r.show());
+    assert!(
+        r.stdout
+            .contains("Evidence: 1 item(s), Verification: 2 item(s)"),
+        "{}",
+        r.show()
+    );
+    assert!(r.stdout.contains("Files changed: 0"), "{}", r.show());
+
+    std::fs::write(repo.0.join("a.txt"), "a").unwrap();
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "-q", "-m", message]);
+    let r = repo.run(&["--dry-run", "--limit", "1"]);
+    assert!(
+        r.stdout
+            .contains("Evidence: 1 item(s), Verification: 2 item(s)")
+            && r.stdout.contains("Files changed: 1"),
+        "{}",
+        r.show()
+    );
 }
 
 /// Mentioning a claim or a pull request links nothing; only a resolving word
