@@ -263,6 +263,35 @@ impl MatchCandidateRepo {
             .await
     }
 
+    /// The candidate, or `None` when there is none or `viewer` cannot read BOTH
+    /// of its claims: the rule [`Self::list_conn`] lists by, so a decide sees
+    /// exactly the candidates its caller can list, and an unreadable one
+    /// answers like a missing one.
+    ///
+    /// Run it on a connection stamped with `viewer`, so row security on the
+    /// `claims` joins agrees with the predicate.
+    ///
+    /// # Errors
+    /// Any database error, unmapped.
+    pub async fn get_readable_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> sqlx::Result<Option<MatchCandidateRow>> {
+        let sql = viewer.splice(
+            "SELECT mc.* FROM match_candidates mc
+             JOIN claims ca ON ca.id = mc.claim_a
+             JOIN claims cb ON cb.id = mc.claim_b
+             WHERE mc.id = $1 /* {VISIBILITY:ca} */ /* {VISIBILITY:cb} */",
+            2,
+        );
+        let mut q = sqlx::query_as(&sql).bind(id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        q.fetch_optional(&mut *conn).await
+    }
+
     pub async fn set_status(&self, id: Uuid, status: &str, by: Option<Uuid>) -> sqlx::Result<()> {
         sqlx::query(
             "UPDATE match_candidates
