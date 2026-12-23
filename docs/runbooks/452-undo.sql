@@ -7,14 +7,22 @@
 --
 -- ORDER. Stop the Atlas builders and the operator movers, run this, then
 -- restart the API on a binary from before 452. In between, a binary from 452
--- answers the Atlas routes with an error (42P01): nothing stale is served.
+-- answers the Atlas routes, `/claims/:id/placement` and `/graph/links` with an
+-- error (42P01): nothing stale is served.
+--
+-- THE OLD BINARY MAY REFUSE TO START. 452's `_sqlx_migrations` row stays, so a
+-- binary from before 452 that migrates on boot (EPIGRAPH_MIGRATE_ON_BOOT)
+-- finds the database ahead of it and refuses (`DbAheadOfBinary`). Start it
+-- with migrate-on-boot off, or with EPIGRAPH_MIGRATE_ALLOW_DB_AHEAD=1.
+--
 -- Run it BEFORE 210-undo.sql when 210 is to go too.
 --
 -- THE COUNTERS ARE CARRIED BACK AS THEY STAND NOW, never as they were before
 -- 452 and never as 0: a counter that went back would make a run that was
 -- withheld after a narrowing servable again. The tables a bump starts from
 -- are locked first (452, section 3), so no change is lost while this runs;
--- each lock waits at most 3 s, and a timeout rolls everything back. A
+-- each lock waits at most 3 s, and a timeout rolls everything back (in a
+-- deadlock with a live write either side can be cancelled, as in 452). A
 -- REPEATABLE READ writer whose snapshot predates this undo is refused with
 -- 40001 by 210's restored upsert, as 452's refuses one (452, section 3).
 --

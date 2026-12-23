@@ -7425,9 +7425,12 @@ the commit that closes it. No block is open.
   `docs/runbooks/452-undo.sql` (carries the CURRENT counters back). **Deploy order:** stop the Atlas
   builders and the operator movers, apply 452, then restart every binary that reads the Atlas tables
   at once. Neither order serves anything stale: a binary from before 452 on this schema, and one
-  from 452 on an older schema, answer the Atlas routes with an error (42P01) and nothing else is
-  affected; an operator mover from the wrong side refuses its batch when that batch moves an epoch.
-  Reads of `claims` wait while the locks are held, so pick a quiet time. **Applied to throwaway
+  from 452 on an older schema, answer with an error (42P01, a 500) on the Atlas routes and on the two
+  other routes that read the layout run, `GET /api/v1/claims/:id/placement` and
+  `GET /api/v1/graph/links`; an operator mover from the wrong side refuses its batch when that batch
+  moves an epoch. Reads of `claims` and `groups` wait while the locks are held, so pick a quiet time.
+  A deadlock with a live write can cancel either side: stop the writers, or expect a few writes to
+  fail with 40P01. **Applied to throwaway
   databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations

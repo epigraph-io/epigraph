@@ -50,6 +50,10 @@
 -- `narrowed_n` is NULL for every other row. A reader must compare it so that
 -- NULL, or no row at all, reads as "changed" (withhold), never as 0.
 --
+-- A missing row of a team or community GROUP reads as 0, as it did in 210:
+-- its row is made by its first bump, so no row means that no bump was ever
+-- recorded for it. Only the public row is required to exist.
+--
 -- The world row is created here and never by a trigger's INSERT in ordinary
 -- use. Were it ever lost, 210's upsert would make it again with `narrowed_n`
 -- NULL, which no recorded epoch equals.
@@ -79,8 +83,13 @@
 --     40001, so the change is refused and never commits unrecorded.
 -- `groups` is locked first because dropping the old foreign keys needs ACCESS
 -- EXCLUSIVE on it too, and a stamped session reads `groups` before it writes a
--- claim. Each lock waits at most `lock_timeout` (3 s); on a timeout or a
--- deadlock the whole migration rolls back and is run again. While it holds the
+-- claim. Each lock waits at most `lock_timeout` (3 s). On a timeout the whole
+-- migration rolls back and is run again. In a deadlock EITHER side can be the
+-- victim: a writer that already holds a row lock on `claims` and then needs
+-- `groups` (it changes an owner) closes the cycle, and PostgreSQL cancels
+-- whichever session finds it. If that is 452, it rolls back and is run again;
+-- if it is the writer, that write fails with 40P01 and its client must retry.
+-- Stop the writers first, or expect a few 40P01. While it holds the
 -- locks every read of `claims` waits, so run it at a quiet time and not while
 -- the Atlas nightly holds its build snapshot open. The work under the locks is
 -- catalog changes and a copy of a handful of counter rows; no row of
@@ -108,10 +117,12 @@
 --
 -- The old tables and functions are dropped, not kept as frozen copies or
 -- views: a frozen `atlas_layout_epoch` would keep an old binary serving a run
--- after a narrowing it can no longer see. So on either mismatch the Atlas
--- routes, builders and operator movers FAIL CLOSED:
+-- after a narrowing it can no longer see. So on either mismatch every reader
+-- of the epochs FAILS CLOSED: the Atlas routes, two routes outside them that
+-- read the layout run (`GET /api/v1/claims/:id/placement` and
+-- `GET /api/v1/graph/links`), the builders and the operator movers:
 --   * a binary from before 452 on this database: its reads of the old tables
---     are errors (42P01); no layout or map is served;
+--     are errors (42P01), so those routes answer 500 and nothing is served;
 --   * a binary from 452 on an older database: the same, for the new table.
 -- Apply 452, then restart the binaries at once. Do not run the Atlas builders
 -- or an operator mover from one side against the other.
