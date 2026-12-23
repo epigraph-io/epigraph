@@ -859,7 +859,7 @@ async fn asserted(pool: &PgPool, doi: &str) -> (Vec<Uuid>, Vec<Uuid>) {
     (of(false), of(true))
 }
 
-/// `(claim, its in-force decomposes_to parents)` for each of `claims`.
+/// The claims with an in-force `decomposes_to` edge to any of `claims`.
 async fn parents(pool: &PgPool, claims: &[Uuid]) -> Vec<Uuid> {
     sqlx::query_scalar(
         "SELECT DISTINCT source_id FROM edges \
