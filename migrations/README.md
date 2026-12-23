@@ -7737,6 +7737,20 @@ the commit that closes it. No block is open.
   and APIs from before 459 keep working on it. **Validated on a throwaway
   database when written.**
 
+- **468**: `group_role_roster_set_based` (backlog 2fd92c55). `epigraph_group_role_roster(uuid,
+  timestamptz)` (165) derives a group's members as one set instead of calling
+  `epigraph_role_derived_memberships` once per candidate, which took seconds for a group with a
+  role binding and a few hundred candidates. Same rows, same order (the holder now breaks ties);
+  signature, maintenance-only refusal, owner, grants and 447's `search_path` unchanged. The
+  holder, operator-link and client-allowance decisions are still the functions the derivation
+  calls; 179's, 195's and 249's attached-agents rule is stated a second time, as a set. **A later
+  migration that re-states `epigraph_role_derived_memberships` must re-state this function with the
+  same delta**: 468 refuses (55000) over any derivation but 459's, and
+  `epigraph-db/tests/group_role_roster_set.rs` compares the two row for row on a named and on
+  generated teams and pins the derivation's md5. Undo: `docs/runbooks/468-undo.sql` (md5-guarded,
+  idempotent), BEFORE `459-undo.sql` and `447-undo.sql`. **Deploy order:** after 459; no binary
+  depends on it. **Validated on a throwaway database when written.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
