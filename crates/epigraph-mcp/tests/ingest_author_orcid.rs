@@ -389,6 +389,88 @@ async fn a_name_only_entry_keeps_an_orcid_author_only_when_no_other_has_the_name
     }
 }
 
+/// Every author the document lists, in id order.
+async fn authors_of(pool: &PgPool, doi: &str) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.source_id FROM edges e JOIN papers p ON p.id = e.target_id \
+          WHERE e.relationship = 'authored' AND p.doi = $1 \
+            AND (e.valid_to IS NULL OR e.valid_to > now()) ORDER BY 1",
+    )
+    .bind(doi)
+    .fetch_all(pool)
+    .await
+    .expect("authors")
+}
+
+/// Re-ingest `doi` with one more atom, so what the run credits shows.
+async fn ingest_more(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    who: Uuid,
+    doi: &str,
+    authors: Value,
+    atom: &str,
+) -> Vec<Value> {
+    let mut extraction = doc(doi, authors);
+    extraction.sections[0].paragraphs[0]
+        .atoms
+        .push(format!("{atom} of {doi}."));
+    extraction.sections[0].paragraphs[0].generality.push(3);
+    let out = try_ingest(pool, server, who, &extraction, VisibilityChoice::Public)
+        .await
+        .expect("ingest");
+    out["authors"].as_array().expect("authors").clone()
+}
+
+fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
+    ids.sort();
+    ids
+}
+
+/// Another ingester's name-only entry says nothing about this one's: the
+/// ORCID author it gave stays its author, whoever ingested first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_ingesters_name_only_entry_does_not_change_a_re_run(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-own-a").await;
+    let other = agent(&pool, "orcid-own-b").await;
+    let given = json!([{"name": "Ines Hoff", "orcid": ORCID_A}]);
+    let by_name = json!([{"name": "Ines Hoff"}]);
+    for (n, other_first) in [(1, false), (2, true)] {
+        let doi = format!("10.9999/orcid-own-{n}");
+        let (mine, theirs) = if other_first {
+            let theirs = ingest(&pool, &server, other, &doi, by_name.clone()).await;
+            let mine = ingest(&pool, &server, who, &doi, given.clone()).await;
+            (node(&mine[0]), node(&theirs[0]))
+        } else {
+            let mine = ingest(&pool, &server, who, &doi, given.clone()).await;
+            let theirs = ingest(&pool, &server, other, &doi, by_name.clone()).await;
+            (node(&mine[0]), node(&theirs[0]))
+        };
+        assert_ne!(mine, theirs, "case {n}: a name is no proof");
+        let had = (
+            credit(&pool, mine, &doi).await,
+            credit(&pool, theirs, &doi).await,
+        );
+        let again = ingest_more(&pool, &server, who, &doi, by_name.clone(), "New atom").await;
+        assert_eq!(again[0]["action"], "kept_orcid", "case {n}: {again:?}");
+        assert_eq!(node(&again[0]), mine, "case {n}: {again:?}");
+        assert!(credit(&pool, mine, &doi).await.1 > had.0 .1, "case {n}");
+        assert_eq!(credit(&pool, theirs, &doi).await, had.1, "case {n}");
+
+        // The other ingester's re-run is still its own author.
+        let own = ingest(&pool, &server, other, &doi, by_name.clone()).await;
+        assert_eq!(node(&own[0]), theirs, "case {n}: {own:?}");
+        let original = ingest(&pool, &server, who, &doi, given.clone()).await;
+        assert_eq!(node(&original[0]), mine, "case {n}: {original:?}");
+        assert_eq!(
+            authors_of(&pool, &doi).await,
+            sorted(vec![mine, theirs]),
+            "case {n}"
+        );
+    }
+}
+
 /// The ORCID alone decides who the author is. A node that carries another
 /// name keeps it, the ingest says so, and each paper lists its own spelling.
 #[sqlx::test(migrations = "../../migrations")]
@@ -1220,16 +1302,10 @@ async fn a_later_orcid_leaves_another_ingesters_author_beside_it(pool: PgPool) {
     );
     assert_eq!(credit(&pool, by_orcid, doi).await.0, 1);
 
-    // The document now lists a name-only author of the name, so a name-only
-    // entry is that author, whoever ingests it, and the other one is named.
+    // Each ingester's name-only re-run keeps the author it gave.
     let again = ingest(&pool, &server, other, doi, json!([{"name": "Ines Hoff"}])).await;
-    assert_eq!(again[0]["action"], "reused_name_key", "{again:?}");
-    assert_eq!(node(&again[0]), by_name);
-    assert_eq!(
-        again[0]["also_at_position"],
-        json!([by_orcid.to_string()]),
-        "{again:?}"
-    );
+    assert_eq!(again[0]["action"], "kept_orcid", "{again:?}");
+    assert_eq!(node(&again[0]), by_orcid);
     let own = ingest(&pool, &server, who, doi, json!([{"name": "Ines Hoff"}])).await;
     assert_eq!(node(&own[0]), by_name, "{own:?}");
 }

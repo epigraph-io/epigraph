@@ -732,6 +732,12 @@ pub async fn resolve_document_authors(
             .map_err(internal_error)?
             .into_iter()
             .collect();
+    // What another ingester lists says nothing about this one's entries.
+    let own: Vec<PaperAuthorEdge> = edges
+        .iter()
+        .filter(|e| e.written_by.map_or(true, |w| w == writer))
+        .cloned()
+        .collect();
     for (i, a) in authors.iter().enumerate() {
         if explicit.contains_key(&i) || orcids[i].is_some() || a.is_placeholder() {
             continue;
@@ -770,13 +776,13 @@ pub async fn resolve_document_authors(
                 .filter(same_spelling)
                 .any(|e| attached_with_orcid.contains(&e.agent_id));
         let sole = by_orcid_here
-            && sole_author_of_spelling(authors, &edges, writer, &a.name)
+            && sole_author_of_spelling(authors, &own, writer, &a.name)
             && listed_by_name(
                 conn,
                 viewer,
                 &Document {
                     scope,
-                    edges: &edges,
+                    edges: &own,
                     removed: &HashSet::new(),
                 },
                 &a.name,
