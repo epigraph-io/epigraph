@@ -1199,6 +1199,7 @@ async fn find_workflow_evolved_steps_name_the_current_head_and_flag_retirement(p
         &server,
         &viewer,
         FindWorkflowParams {
+            space: None,
             portability: None,
             goal: "retired step probe".to_string(),
             min_truth: Some(0.0),

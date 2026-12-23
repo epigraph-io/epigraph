@@ -768,7 +768,21 @@ pub async fn find_workflow(
     // run (offline embedders shouldn't blank the whole tool). The post-embed
     // pipeline (extracted to mirror recall.rs's recall_with_context split) lets
     // integration tests skip the OpenAI embedder via `__test_only`.
-    let pgvec_opt = match server.embedder.generate(&params.goal).await {
+    //
+    // A space other than the default is embedded by its own provider, and is
+    // refused, not degraded to the text fallback, when this server has none or
+    // the provider fails.
+    let space =
+        crate::tools::memory::resolve_space(server, viewer, params.space.as_deref()).await?;
+    let embedded = match &space {
+        None => server
+            .embedder
+            .generate(&params.goal)
+            .await
+            .map_err(|e| e.to_string()),
+        Some(space) => Ok(server.embed_in_space(space, &params.goal).await?),
+    };
+    let pgvec_opt = match embedded {
         Ok(v) => Some(pgvector_literal(&v)),
         Err(e) => {
             tracing::warn!("embedder failed in find_workflow; relying on text fallback: {e}");
@@ -776,7 +790,28 @@ pub async fn find_workflow(
         }
     };
 
-    find_workflow_post_embed(server, viewer, &params, pgvec_opt).await
+    find_workflow_post_embed(server, viewer, &params, space.as_ref(), pgvec_opt).await
+}
+
+/// A read's rows, or, when it failed: nothing and a warning in the default
+/// space, the error in a named one.
+///
+/// Dropping a workflow without a word reads as "no such workflow". A caller
+/// that names a space has asked for that space's answer, and gets no text
+/// matches in its place, so it is told the search failed. The default space
+/// keeps the behaviour it always had.
+fn best_effort_in_default<T: Default>(
+    read: Result<T, epigraph_db::DbError>,
+    space: Option<&epigraph_db::StoredSpace>,
+    what: &str,
+) -> Result<T, McpError> {
+    match read {
+        Err(e) if space.is_none() => {
+            tracing::warn!("{what} failed: {e}");
+            Ok(T::default())
+        }
+        read => read.map_err(internal_error),
+    }
 }
 
 /// Post-embedding pipeline: shared by `find_workflow` and the
@@ -790,6 +825,7 @@ async fn find_workflow_post_embed(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: &FindWorkflowParams,
+    space: Option<&epigraph_db::StoredSpace>,
     pgvec_opt: Option<String>,
 ) -> Result<CallToolResult, McpError> {
     let limit = params.limit.unwrap_or(5).clamp(1, 20);
@@ -815,9 +851,10 @@ async fn find_workflow_post_embed(
     // group's workflows included.
     let mut read = server.read_as(viewer, "find_workflow").await?;
     let semantic_hits = if let Some(pgvec) = pgvec_opt.as_deref().filter(|_| flat_admitted) {
-        ClaimRepository::search_by_embedding_scoped(
+        ClaimRepository::search_by_embedding_scoped_in_space(
             &mut read,
             viewer,
+            space,
             pgvec,
             limit * 3,
             Some(&workflow_tag),
@@ -830,8 +867,12 @@ async fn find_workflow_post_embed(
     };
 
     // Behavioral affinity lookup (best-effort; only when embedding is available).
+    // `behavioral_executions.goal_embedding` holds the default space only, so a
+    // query vector from another space must not reach either affinity read: a
+    // result found in that space carries no affinity.
+    let affinity_pgvec = pgvec_opt.as_deref().filter(|_| space.is_none());
     let affinity_map: std::collections::HashMap<uuid::Uuid, (f64, i64)> =
-        if let Some(pgvec) = pgvec_opt.as_deref() {
+        if let Some(pgvec) = affinity_pgvec {
             match BehavioralExecutionRepository::behavioral_affinity_lineage(
                 &mut *read, viewer, pgvec, 0.5, // min_similarity
                 1,   // min_executions
@@ -858,7 +899,7 @@ async fn find_workflow_post_embed(
     // are disjoint (a `workflows.id` is never a claim id), so extending the
     // map cannot overwrite a flat entry.
     let mut affinity_map = affinity_map;
-    if let Some(pgvec) = pgvec_opt.as_deref() {
+    if let Some(pgvec) = affinity_pgvec {
         match BehavioralExecutionRepository::behavioral_affinity_hierarchical(
             &mut *read, pgvec, 0.5, // min_similarity
             1,   // min_executions
@@ -880,22 +921,37 @@ async fn find_workflow_post_embed(
     // that tool's output permanently invisible to the tool named to find it,
     // which is the long-standing convention in epiclaw scheduled-task prompts.
     //
-    // Best-effort: a failure here degrades to the flat-only behaviour rather
-    // than blanking the whole tool.
+    // Best-effort in the default space: a failure here degrades to the flat-only
+    // behaviour rather than blanking the whole tool. In a named space it is an
+    // error (`best_effort_in_default`).
     let hierarchical_hits = if let Some(pgvec) = pgvec_opt.as_deref() {
-        WorkflowRepository::search_hierarchical_by_embedding_scored(
-            &mut read,
-            viewer,
-            pgvec,
-            min_truth,
-            limit * 3,
-            portability.as_ref(),
-        )
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("hierarchical workflow embedding search failed: {e}");
-            Vec::new()
-        })
+        let hits = match space {
+            None => {
+                WorkflowRepository::search_hierarchical_by_embedding_scored(
+                    &mut read,
+                    viewer,
+                    pgvec,
+                    min_truth,
+                    limit * 3,
+                    portability.as_ref(),
+                )
+                .await
+            }
+            // The goal vectors are the default space's; see the function.
+            Some(space) => {
+                WorkflowRepository::search_hierarchical_by_thesis_in_space(
+                    &mut read,
+                    viewer,
+                    space,
+                    pgvec,
+                    min_truth,
+                    limit * 3,
+                    portability.as_ref(),
+                )
+                .await
+            }
+        };
+        best_effort_in_default(hits, space, "hierarchical workflow embedding search")?
     } else {
         Vec::new()
     };
@@ -906,13 +962,11 @@ async fn find_workflow_post_embed(
     // rows whose steps cannot be resolved are dropped below rather than
     // surfaced hollow.
     let hierarchical_ids: Vec<uuid::Uuid> = hierarchical_hits.iter().map(|r| r.id).collect();
-    let mut hierarchical_steps =
-        WorkflowRepository::step_texts_for_hierarchical(&mut read, viewer, &hierarchical_ids)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("hierarchical step resolution failed: {e}");
-                std::collections::HashMap::new()
-            });
+    let mut hierarchical_steps = best_effort_in_default(
+        WorkflowRepository::step_texts_for_hierarchical(&mut read, viewer, &hierarchical_ids).await,
+        space,
+        "hierarchical step resolution",
+    )?;
 
     // Merge both stores onto ONE ranked list before truncating to `limit`.
     // Appending the hierarchical leg after the flat leg had already consumed
@@ -945,12 +999,14 @@ async fn find_workflow_post_embed(
         }
         match candidate {
             Candidate::Flat(hit) => {
-                if let Ok(Some(claim)) = ClaimRepository::get_by_id(
+                let claim = ClaimRepository::get_by_id(
                     &mut *read,
                     viewer,
                     epigraph_core::ClaimId::from_uuid(hit.claim_id),
                 )
-                .await
+                .await;
+                if let Some(claim) =
+                    best_effort_in_default(claim, space, "flat workflow claim read")?
                 {
                     if let Some(r) = enrich_workflow_result(
                         &mut read,
@@ -987,9 +1043,13 @@ async fn find_workflow_post_embed(
     // so we search claims directly. When semantic hits came in below half the
     // requested limit, augment with an ILIKE pass on workflow-labeled claims.
     // Resolves claim 903e5120.
+    //
+    // Default space only, like the hierarchical half below: a match on words
+    // alone, echoed with a named space, would pass for that space's answer. An
+    // empty page there says what is true, that the space holds no match.
     let limit_usize = limit as usize;
     let half = (limit_usize / 2).max(1);
-    if flat_admitted && results.len() < half {
+    if space.is_none() && flat_admitted && results.len() < half {
         let text_hits = ClaimRepository::search_by_label_and_text(
             &mut *read,
             viewer,
@@ -1036,7 +1096,7 @@ async fn find_workflow_post_embed(
     // unavailable (`pgvec_opt` is None), which is also the configuration the
     // integration tests run in — without this leg the union would be
     // unreachable exactly where it is cheapest to verify.
-    if results.len() < half {
+    if space.is_none() && results.len() < half {
         let text_rows = WorkflowRepository::search_hierarchical_by_text(
             &mut *read,
             &params.goal,
@@ -1096,6 +1156,11 @@ async fn find_workflow_post_embed(
     }
 
     attach_workflow_references(&mut read, viewer, &hierarchical_results, &mut results).await;
+    if let Some(space) = space {
+        for result in &mut results {
+            result.space = Some(space.name().to_string());
+        }
+    }
 
     read.commit().await.map_err(internal_error)?;
     success_json(&results)
@@ -1331,6 +1396,7 @@ async fn hierarchical_workflow_result(
         references: None,
         portability: epigraph_db::PortabilityMarker::of_metadata(&row.metadata)
             .map(|m| m.as_stored()),
+        space: None,
     })
 }
 
@@ -1434,6 +1500,7 @@ async fn enrich_workflow_result(
         // reference names it, and it carries no portability marker.
         references: None,
         portability: None,
+        space: None,
     })
 }
 
@@ -2730,7 +2797,9 @@ pub mod __test_only {
         params: FindWorkflowParams,
         pgvec: Option<String>,
     ) -> Result<CallToolResult, McpError> {
-        find_workflow_post_embed(server, viewer, &params, pgvec).await
+        let space =
+            crate::tools::memory::resolve_space(server, viewer, params.space.as_deref()).await?;
+        find_workflow_post_embed(server, viewer, &params, space.as_ref(), pgvec).await
     }
 }
 

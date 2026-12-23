@@ -16,6 +16,7 @@ use crate::errors::{
     from_service, internal_error, internal_error_logged, invalid_params, McpError,
 };
 use crate::server::EpiGraphMcpFull;
+use crate::tools::memory::resolve_space;
 
 pub use epigraph_service::recall_context::{
     assemble_neighbor_paragraphs, fetch_batched_context, AtomChild, BatchedContext, CorpusScope,
@@ -60,6 +61,7 @@ async fn render_post_embed(
     viewer: &epigraph_db::visibility::Viewer,
     params: &RecallWithContextParams,
     centroid_dim: u32,
+    space: Option<&epigraph_db::StoredSpace>,
     pgvec: &str,
 ) -> Result<CallToolResult, McpError> {
     let response = epigraph_service::recall_context::recall_with_context_post_embed(
@@ -67,6 +69,7 @@ async fn render_post_embed(
         viewer,
         params,
         centroid_dim,
+        space,
         pgvec,
     )
     .await
@@ -88,17 +91,35 @@ pub async fn recall_with_context(
     let centroid_dim =
         epigraph_service::recall_context::resolve_centroid_dim(&params).map_err(from_service)?;
 
-    // Stage 2: embed the query (`generate` is the 1536-d -small model).
-    let query_embedding = server
-        .embedder
-        .generate(&params.query)
-        .await
-        .map_err(|e| recall_fault("could not embed the query", e))?;
+    // The space, and what cannot be combined with it, also before the
+    // embedding.
+    let space = resolve_space(server, viewer, params.space.as_deref()).await?;
+    epigraph_service::recall_context::reject_space_combinations(&params, space.as_ref())
+        .map_err(from_service)?;
+
+    // Stage 2: embed the query, with the space's own provider (`generate` is
+    // the default space's 1536-d -small model).
+    let query_embedding = match &space {
+        None => server
+            .embedder
+            .generate(&params.query)
+            .await
+            .map_err(|e| recall_fault("could not embed the query", e))?,
+        Some(space) => server.embed_in_space(space, &params.query).await?,
+    };
     let pgvec = epigraph_db::pgvector_literal(&query_embedding);
 
     // The lens is resolved and existence-checked once, in the service's
     // post-embed step, before the page loop.
-    render_post_embed(server, viewer, &params, centroid_dim, &pgvec).await
+    render_post_embed(
+        server,
+        viewer,
+        &params,
+        centroid_dim,
+        space.as_ref(),
+        &pgvec,
+    )
+    .await
 }
 
 /// Weight applied to `in_epistemic_degree` in the graph-expansion rerank
@@ -188,6 +209,7 @@ pub async fn claim_context(
         viewer,
         &recall_params,
         1536,
+        None,
         "",
         1,
         // No belief gate: the caller asked for this claim, whatever it scores.
@@ -262,7 +284,8 @@ pub mod __test_only {
         centroid_dim: u32,
         pgvec: &str,
     ) -> Result<CallToolResult, McpError> {
-        render_post_embed(server, viewer, &params, centroid_dim, pgvec).await
+        let space = super::resolve_space(server, viewer, params.space.as_deref()).await?;
+        render_post_embed(server, viewer, &params, centroid_dim, space.as_ref(), pgvec).await
     }
 }
 

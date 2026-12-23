@@ -75,6 +75,7 @@ async fn find_workflow_semantic_path_uses_claims_embedding(pool: PgPool) {
     // any result arriving here came through the vector path, not ILIKE.
     let server = build_test_server(pool.clone());
     let params = epigraph_mcp::types::FindWorkflowParams {
+        space: None,
         portability: None,
         goal: "xyzzy_semantic_probe_42".to_string(),
         limit: Some(5),

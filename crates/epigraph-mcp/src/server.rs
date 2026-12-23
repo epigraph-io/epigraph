@@ -30,6 +30,25 @@ use epigraph_crypto::AgentSigner;
 /// minutes is one upsert per active principal per process per five minutes.
 pub const DEFAULT_AUTH_LINEAGE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// The query embedder of one embedding space other than the default, with the
+/// identity of the model it runs (backlog e54da21d).
+///
+/// `space`, `model` and `weights_hash` are what the PROVIDER was started with
+/// and checked, not what the registry says. [`EpiGraphMcpFull::space_embedder`]
+/// compares them with the registry row on every use, so a provider bound to
+/// another space's model is refused rather than searched with: two models of
+/// one dimension would otherwise give a plausible, wrong ranking.
+#[derive(Clone)]
+pub struct SpaceEmbedder {
+    /// The registered name of the space the provider is bound to.
+    pub space: String,
+    /// The model the provider runs, as `embedding_spaces.model` spells it.
+    pub model: String,
+    /// The hash of the weights it loaded; `None` for an API model.
+    pub weights_hash: Option<String>,
+    pub service: Arc<dyn epigraph_embeddings::service::EmbeddingService>,
+}
+
 #[derive(Clone)]
 pub struct EpiGraphMcpFull {
     pub(crate) tool_router: ToolRouter<Self>,
@@ -51,6 +70,11 @@ pub struct EpiGraphMcpFull {
     /// [`Deref`]: std::ops::Deref
     ctx: epigraph_service::Ctx,
     pub(crate) embedder: Arc<McpEmbedder>,
+    /// The query embedders of the spaces other than the default, by registered
+    /// space name (backlog e54da21d). Empty unless
+    /// [`Self::with_space_embedder`] is called: a reader asked for a space
+    /// missing here is refused, never answered from `embedder`'s space.
+    pub(crate) space_embedders: Arc<HashMap<String, SpaceEmbedder>>,
     pub(crate) read_only: bool,
     /// The federation gateway's routing table over downstream extension MCPs.
     /// Built once in `main` (from `EPIGRAPH_MCP_EXTENSIONS`) and injected into
@@ -1003,6 +1027,71 @@ impl EpiGraphMcpFull {
         self
     }
 
+    /// Serve the readers' `space` parameter for the space `embedder` is bound
+    /// to (backlog e54da21d).
+    ///
+    /// Consumed-self builder, like [`Self::with_auth_lineage_ttl`].
+    #[must_use]
+    pub fn with_space_embedder(mut self, embedder: SpaceEmbedder) -> Self {
+        let mut embedders = (*self.space_embedders).clone();
+        embedders.insert(embedder.space.clone(), embedder);
+        self.space_embedders = Arc::new(embedders);
+        self
+    }
+
+    /// The query embedder of `space`.
+    ///
+    /// # Errors
+    /// `invalid_params` when this server has none for it, an internal error
+    /// when the configured one does not run the space's model, weights and
+    /// dimension.
+    fn space_embedder(
+        &self,
+        space: &epigraph_db::StoredSpace,
+    ) -> Result<&dyn epigraph_embeddings::service::EmbeddingService, McpError> {
+        let embedder = self.space_embedders.get(space.name()).ok_or_else(|| {
+            crate::errors::from_service(epigraph_service::spaces::no_provider(space))
+        })?;
+        let differs = if embedder.model != space.model() {
+            "model"
+        } else if embedder.weights_hash.as_deref() != space.weights_hash() {
+            "weights"
+        } else if embedder.service.dimension() != space.dimension() as usize {
+            "dimension"
+        } else {
+            return Ok(embedder.service.as_ref());
+        };
+        Err(crate::errors::internal_error_text(format!(
+            "the embedder configured for space {} does not match the registered {differs} of that \
+             space, so nothing was searched",
+            space.name()
+        )))
+    }
+
+    /// `text` embedded by `space`'s own provider, for every reader that embeds.
+    ///
+    /// A failure is an error in all of them. The default space's readers may
+    /// fall back to text matches when their embedder fails; a page of those
+    /// labelled with a named space would pass for that space's answer.
+    pub(crate) async fn embed_in_space(
+        &self,
+        space: &epigraph_db::StoredSpace,
+        text: &str,
+    ) -> Result<Vec<f32>, McpError> {
+        self.space_embedder(space)?
+            .generate_query(text)
+            .await
+            .map_err(|e| {
+                crate::errors::internal_error_logged(
+                    format!(
+                        "could not embed the query for space {}; the detail is in the server log",
+                        space.name()
+                    ),
+                    e,
+                )
+            })
+    }
+
     /// Return an error if the server is in read-only mode.
     ///
     /// Not the dispatch gate: [`Self::refuse_if_read_only`] refuses every
@@ -1075,6 +1164,7 @@ impl EpiGraphMcpFull {
             signer_identity_declared: true,
             seen_auth_lineage: Arc::new(Mutex::new(HashMap::new())),
             auth_lineage_ttl: DEFAULT_AUTH_LINEAGE_TTL,
+            space_embedders: Arc::default(),
             connector_elevation: false,
             run_tokens: epigraph_db::RunTokens::Off,
             admin_scope_arming: Arc::new(epigraph_db::AdminScopeArmingCache::default()),
@@ -1243,6 +1333,7 @@ impl EpiGraphMcpFull {
             signer_identity_declared: true,
             seen_auth_lineage: Arc::new(Mutex::new(HashMap::new())),
             auth_lineage_ttl: DEFAULT_AUTH_LINEAGE_TTL,
+            space_embedders: Arc::default(),
             connector_elevation: false,
             run_tokens: epigraph_db::RunTokens::Off,
             admin_scope_arming: Arc::new(epigraph_db::AdminScopeArmingCache::default()),
@@ -2082,7 +2173,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Recall relevant memories using semantic search with epistemic quality scoring. theme_id / theme_label (from list_themes) PINS the candidate pool to one theme in SQL on every leg and echoes it as theme_scope; with offset it walks the theme until paging.more_available is false (min_truth / exclude_contested filter after the page, so a page can be empty while pages remain). Both are rejected with include_workflows=true. epistemic_partition=true CHANGES THE RESPONSE SHAPE: `results` is omitted and hits are grouped as confirmed / uncertain / open_question by belief_score (the value min_truth gates on), contest first, so a 0.9 claim with a live refutation lands in open_question. diversity_radius (cosine, try 0.15) drops near-copies of better-ranked hits and shrinks the page. n_total_candidates counts well-matched candidates before limit/offset, coverage_rate is the share returned, and candidate_pool_saturated=true means the true total may be higher (absent on the embedder-down lexical fallback). `results` holds current claims only, on every leg (the lexical fallback included); retired claims carry no embedding, and include_superseded=true adds `historical`, up to 10 retired claims you may read, found by lineage or lexical match. See docs/architecture/mcp-tool-overlaps.md. Opt-in recency_weight and retention_diagnostics. Details: docs/architecture/mcp-tool-reference.md#recall"
+        description = "Recall relevant memories using semantic search with epistemic quality scoring. theme_id / theme_label (from list_themes) PINS the candidate pool to one theme in SQL on every leg and echoes it as theme_scope; with offset it walks the theme until paging.more_available is false (min_truth / exclude_contested filter after the page, so a page can be empty while pages remain). Both are rejected with include_workflows=true. epistemic_partition=true CHANGES THE RESPONSE SHAPE: `results` is omitted and hits are grouped as confirmed / uncertain / open_question by belief_score (the value min_truth gates on), contest first, so a 0.9 claim with a live refutation lands in open_question. diversity_radius (cosine, try 0.15) drops near-copies of better-ranked hits and shrinks the page. n_total_candidates counts well-matched candidates before limit/offset, coverage_rate is the share returned, and candidate_pool_saturated=true means the true total may be higher (absent on the embedder-down lexical fallback). `results` holds current claims only, on every leg (the lexical fallback included); retired claims carry no embedding, and include_superseded=true adds `historical`, up to 10 retired claims you may read, found by lineage or lexical match. See docs/architecture/mcp-tool-overlaps.md. Opt-in recency_weight, retention_diagnostics and space. Details: docs/architecture/mcp-tool-reference.md#recall"
     )]
     async fn recall(
         &self,

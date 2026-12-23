@@ -584,7 +584,20 @@ pub async fn recall(
     // leg below). `None` on embedder failure degrades both legs: claims fall
     // back to lexical-only (existing behavior) and the workflows leg is
     // skipped entirely (there is no lexical fallback for goal_embedding).
-    let pgvec_opt = match server.embedder.generate(&params.query).await {
+    // The space is resolved, and its embedder found, before anything is
+    // embedded: a space this server has no provider for is refused, never
+    // answered from the default's vectors, and a provider that fails on this
+    // query is an error, not a lexical-only page labelled with the space.
+    let space = resolve_space(server, viewer, params.space.as_deref()).await?;
+    let embedded = match &space {
+        None => server
+            .embedder
+            .generate(&params.query)
+            .await
+            .map_err(|e| e.to_string()),
+        Some(space) => Ok(server.embed_in_space(space, &params.query).await?),
+    };
+    let pgvec_opt = match embedded {
         Ok(v) => Some(pgvector_literal(&v)),
         Err(e) => {
             tracing::warn!(
@@ -596,7 +609,19 @@ pub async fn recall(
         }
     };
 
-    serve_recall(server, viewer, params, pgvec_opt).await
+    serve_recall(server, viewer, params, space.as_ref(), pgvec_opt).await
+}
+
+/// [`epigraph_service::spaces::resolve_space`] with this crate's error shape:
+/// the readers' `space` parameter, `None` for the default space.
+pub(crate) async fn resolve_space(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    name: Option<&str>,
+) -> Result<Option<epigraph_db::StoredSpace>, McpError> {
+    epigraph_service::spaces::resolve_space(&**server, viewer, name)
+        .await
+        .map_err(crate::errors::from_service)
 }
 
 /// The recall core ([`epigraph_service::recall::recall_post_embed`], shared
@@ -606,10 +631,11 @@ async fn serve_recall(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: RecallParams,
+    space: Option<&epigraph_db::StoredSpace>,
     pgvec_opt: Option<String>,
 ) -> Result<CallToolResult, McpError> {
     let envelope =
-        epigraph_service::recall::recall_post_embed(&**server, viewer, params, pgvec_opt)
+        epigraph_service::recall::recall_post_embed(&**server, viewer, params, space, pgvec_opt)
             .await
             .map_err(crate::errors::from_service)?;
     success_json(&envelope)
@@ -633,7 +659,8 @@ pub mod __test_only {
         params: RecallParams,
         pgvec: Option<String>,
     ) -> Result<CallToolResult, McpError> {
-        serve_recall(server, viewer, params, pgvec).await
+        let space = super::resolve_space(server, viewer, params.space.as_deref()).await?;
+        serve_recall(server, viewer, params, space.as_ref(), pgvec).await
     }
 }
 

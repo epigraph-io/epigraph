@@ -746,6 +746,7 @@ async fn find_workflow_filters_both_stores(pool: PgPool) {
                 server,
                 view,
                 FindWorkflowParams {
+                    space: None,
                     goal: GOAL.to_string(),
                     min_truth: Some(0.0),
                     limit: Some(20),
@@ -807,6 +808,7 @@ async fn find_workflow_filters_both_stores_by_embedding(pool: PgPool) {
             &server,
             &view,
             FindWorkflowParams {
+                space: None,
                 goal: "xyzzy matches no text".to_string(),
                 min_truth: Some(0.0),
                 limit: Some(20),

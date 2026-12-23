@@ -176,6 +176,7 @@ fn all_ids(env: &Value, key: &str) -> Vec<String> {
 
 fn recall_params(query: &str, min_truth: f64) -> RecallParams {
     RecallParams {
+        space: None,
         query: query.to_string(),
         min_truth: Some(min_truth),
         limit: Some(10),
@@ -374,6 +375,7 @@ async fn seed_atom(pool: &PgPool, agent: Uuid, paragraph: Uuid, content: &str, t
 
 fn ctx_params(epistemic_partition: bool, min_truth: f64) -> RecallWithContextParams {
     RecallWithContextParams {
+        space: None,
         query: "gated score probe".to_string(),
         limit: Some(10),
         min_truth: Some(min_truth),

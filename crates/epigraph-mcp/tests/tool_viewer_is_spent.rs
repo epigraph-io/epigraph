@@ -2449,6 +2449,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "workflow_ingest::store_workflow_goal_embedding",
         ],
     ),
+    // untenanted: `EmbeddingSpaceRepository::list` reads `embedding_spaces`, the registry of
+    // embedding spaces, which names no claim and no group.
+    (
+        "epigraph-service/src/spaces.rs",
+        "resolve_space",
+        &["EmbeddingSpaceRepository::list"],
+    ),
 ];
 
 /// The crate-root helpers a tool hands its viewer to (`claim_helper.rs`,

@@ -222,6 +222,10 @@ pub use repos::{
     DelegationLive, RunTokens, SignerAgentType, KEY_KIND_SEED_DERIVED, RUN_TOKENS_ENV,
 };
 pub use repos::{
+    EmbeddingSpaceAudit, EmbeddingSpaceRepository, EmbeddingSpaceRow, StoredSpace,
+    DEFAULT_EMBEDDING_SPACE, OFFLINE_EMBEDDING_SPACE,
+};
+pub use repos::{
     IngestAssertedClaimRow, PaperAuthorEdge, PaperAuthorListing, PaperIngestPrincipal,
     AUTHORED_EXPLICIT_KEY, AUTHORED_INGESTED_BY_KEY, AUTHORED_NAME_KEY, AUTHORED_PENDING_KEY,
     AUTHORED_REPLACES_KEY, AUTHORED_REPLACES_KEY_RESERVED,

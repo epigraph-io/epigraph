@@ -26,7 +26,7 @@ pub mod types;
 pub mod unauthenticated_reader;
 pub mod write_identity;
 
-pub use server::{EpiGraphMcpFull, SessionFactory};
+pub use server::{EpiGraphMcpFull, SessionFactory, SpaceEmbedder};
 
 use std::time::Duration;
 

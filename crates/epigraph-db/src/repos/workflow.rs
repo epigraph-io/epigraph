@@ -10,8 +10,9 @@ use uuid::Uuid;
 
 use crate::errors::DbError;
 use crate::repos::claim::{ClaimRepository, LineageHead};
+use crate::repos::embedding_space::StoredSpace;
 use crate::repos::vector_scan::{
-    begin_exact_vector_scan, begin_iterative_ivfflat, exact_retry_or_first_pass,
+    begin_bounded_scan, begin_exact_vector_scan, begin_iterative_ivfflat, exact_retry_or_first_pass,
 };
 use crate::repos::workflow_portability::{
     self, portability_predicate, PortabilityFilter, StoredPortability,
@@ -3140,6 +3141,76 @@ impl WorkflowRepository {
             );
         }
         Ok(rows)
+    }
+
+    /// [`Self::search_hierarchical_by_embedding_scored`] in `space`.
+    ///
+    /// `workflows.goal_embedding` holds the default space only, so in another
+    /// space a workflow is ranked by the vector of its thesis claim: the
+    /// level-0 claim its `executes` edge names, whose text is the goal unless
+    /// the plan was ingested with a thesis of its own. A workflow whose thesis
+    /// has no vector in `space` is not returned.
+    ///
+    /// The thesis is reached from the workflow, so no vector index can serve
+    /// this: it computes one distance per readable workflow, under the exact
+    /// scan's timeout ([`begin_bounded_scan`]). A timeout is an error here, as
+    /// there is no first pass to fall back to.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] if the database query fails.
+    pub async fn search_hierarchical_by_thesis_in_space(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        space: &StoredSpace,
+        query_embedding_pgvector: &str,
+        min_truth: f64,
+        limit: i64,
+        portability: Option<&PortabilityFilter>,
+    ) -> Result<Vec<ScoredHierarchicalWorkflowRow>, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                "SELECT w.id, w.canonical_name, w.generation, w.goal, w.parent_id, w.metadata, \
+                        w.created_at, w.truth_value, w.retired_at, \
+                        (1 - t.distance)::float8 AS similarity \
+                   FROM workflows w \
+                   JOIN LATERAL ( \
+                        SELECT MIN({vector} <=> $1::vector) AS distance \
+                          FROM edges e \
+                          JOIN claims c ON c.id = e.target_id \
+                          JOIN claim_embeddings sv ON sv.claim_id = c.id AND {rows} \
+                         WHERE e.source_id = w.id \
+                           AND e.source_type = 'workflow' AND e.target_type = 'claim' \
+                           AND e.relationship = 'executes' \
+                           AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                           AND c.is_current \
+                           AND c.properties->>'kind' = 'workflow_thesis' \
+                           /* {{VISIBILITY:c}} */ \
+                   ) t ON t.distance IS NOT NULL \
+                  WHERE w.truth_value >= $2 \
+                    AND (w.retired_at IS NULL OR $4) \
+                    AND {portable} \
+                    /* {{VISIBILITY:w}} */ \
+                  ORDER BY t.distance, w.id \
+                  LIMIT $3",
+                vector = space.vector_sql("sv"),
+                rows = space.rows_sql("sv"),
+                portable = portability_predicate("w", 5),
+            ),
+            6,
+        );
+        let mut q = sqlx::query_as::<_, ScoredHierarchicalWorkflowRow>(&sql)
+            .bind(query_embedding_pgvector)
+            .bind(min_truth)
+            .bind(limit)
+            .bind(Self::min_truth_includes_retired(min_truth))
+            .bind(workflow_portability::sql_arg(portability));
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let mut tx = begin_bounded_scan(&mut *conn).await?;
+        let fetched = q.fetch_all(&mut *tx).await;
+        tx.rollback().await?;
+        Ok(fetched?)
     }
 
     /// Step texts for hierarchical workflows, in plan order, keyed by workflow.
