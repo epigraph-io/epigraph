@@ -546,7 +546,13 @@ dimension but `ONLINE_RECALL_DIM` (1536): online recall and search read
 offline comparison (fine-grained clustering and cross-source matching). Do
 not add an online reader of it without also giving it an online writer.
 
-The retirement paths, all in `crates/epigraph-db/src/repos/claim.rs`:
+**Per-space vectors (migration 420).** The same statement also deletes the
+claim's `claim_embeddings` rows: it starts with
+`claim_embedding::drop_space_vectors_cte`. A retirement without it aborts at
+COMMIT with 23514 for a claim that has such a row. The seal deletes them too
+(`SEAL_DELETE_TABLES`).
+
+The retirement paths, in `crates/epigraph-db/src/repos/claim/` unless named:
 
 - **`ClaimRepository::supersede_act_conn`** — `"UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL"`
 - **`ClaimRepository::evolve_step_conn`** — same statement, under `if edge_type == "supersedes"`
@@ -554,6 +560,7 @@ The retirement paths, all in `crates/epigraph-db/src/repos/claim.rs`:
 - **`ClaimRepository::retire_for_workflow_deprecation`** — the same `SET` list plus a `workflow_deprecation_retired` marker in `properties` (the hierarchical `deprecate_workflow`); `revive_workflow_deprecation_retired` undoes a marked retirement when a later generation or `add_step` reuses the claim, and the caller re-embeds it
 - **`ClaimRepository::consolidate_act_conn`** — `SET supersedes = $1, is_current = false, embedding = NULL, embedding_3072 = NULL` (mode `merge` only: `abstract` retires nothing, and `identity` goes through `mark_duplicate_act` below)
 - **`mark_duplicate_act`** (free fn behind `ClaimRepository::mark_duplicate_act_conn` / `mark_duplicate_with_repair_conn`) — `SET supersedes = $1, is_current = false, embedding = NULL,`
+- **`ClaimRepository::retract_act_conn`** (`repos/claim_retraction.rs`) — `SET is_current = false, embedding = NULL, embedding_3072 = NULL`
 
 `scripts/fuzzy_dedup_claims.py` marks through `POST /api/v1/claims/:id/dedup`
 (the act above, with its identity edge and cascade) and only reads the
@@ -568,8 +575,9 @@ reconstruct is refused with the reason. On the re-embed side,
 (`ReembedTarget::eligible_predicate`), so `epigraph-cli reembed` never writes a
 3072 vector back onto a retired claim.
 
-If you add another path that flips `is_current = false`, null both columns in
-that same statement and add it to this list.
+If you add another path that flips `is_current = false`, null both columns and
+delete the per-space vectors in that same statement, and add it to this list
+and to `crates/epigraph-db/tests/claim_embeddings_retirement.rs`.
 
 ### Auditing the gap
 

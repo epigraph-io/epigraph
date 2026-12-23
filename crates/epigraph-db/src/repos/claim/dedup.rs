@@ -1488,10 +1488,12 @@ async fn mark_duplicate_act(
     // The typed retirement record (an identity, into the canonical) lands in
     // the same statement.
     let retire_sql = format!(
-        "UPDATE claims \
+        "{drop_space_vectors}\
+         UPDATE claims \
          SET supersedes = $1, is_current = false, embedding = NULL, \
              embedding_3072 = NULL, {record}, updated_at = NOW() \
          WHERE id = $2",
+        drop_space_vectors = drop_space_vectors_cte("= $2"),
         record = retirement_record_set_sql("$3", "$1", "$4"),
     );
     sqlx::query(&retire_sql)

@@ -6987,19 +6987,20 @@ the commit that closes it. No block is open.
   and two re-embeds of one claim beside an UPDATE of it queue instead of deadlocking; a writer
   that locks several claims takes them in `claim_id` order) and the space row `FOR SHARE`. Two DEFERRABLE
   INITIALLY DEFERRED constraint triggers refuse a COMMIT that retires (`claims.is_current` to
-  false) or seals (`claim_encryption` insert) a claim that still has rows: fail-closed until the
-  retirement and seal paths delete them. Tier-A tenancy: the claim's tenancy is stamped on insert
+  false) or seals (`claim_encryption` insert) a claim that still has rows; since backlog a05fa2ba
+  the retirement and seal paths delete them. Tier-A tenancy: the claim's tenancy is stamped on insert
   (070's require/inherit triggers, owner-immutable, role-agent check), RLS ENABLEd and FORCEd with
   the tenancy, owner-delete and 126 elevated-arm policies, a `tenancy_backfill_progress` row, and
   405's `epigraph_propagate_tenancy()` re-stated with `claim_embeddings` in its derived list (a
   re-own carries the rows). The API's boot check requires the two tenancy triggers once the row
-  guard exists. No writer or reader uses the store yet; the copy of the existing vectors,
-  dual-write and the readers are later steps. Pinned by
+  guard exists. The first writer is `embed_backfill --space` (a05fa2ba); the copy of the existing
+  vectors, dual-write and the readers are later steps. Pinned by
   `epigraph-db/tests/claim_embeddings_migration_420.rs` and
   `epigraph-api/tests/tenancy_trigger_boot_refusal.rs`. Undo: `docs/runbooks/420-undo.sql` (roll
-  the binary back first; refuses unless propagation holds 420's or 405's body; loses the store's
-  rows). **Deploy order:** migrate, then the binary. **Validated on a
-  throwaway database when written.**
+  the binary back below a05fa2ba's change first, whose retirement and seal paths fail without the
+  table; refuses unless propagation holds 420's or 405's body; loses the store's rows, and the
+  vectors of a local space are not recoverable). **Deploy order:** migrate, then the binary.
+  **Validated on a throwaway database when written.**
 - **421**: `provenance_log_tenancy` (backlog 95c3f4fc). `provenance_log` had no tenancy and no
   row security, so every application session read every row, including the patch payload of a
   patch to a group-private claim. Adds `owner_group_id`, `visibility` (062's tier-A shape and

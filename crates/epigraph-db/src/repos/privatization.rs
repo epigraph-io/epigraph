@@ -1167,6 +1167,7 @@ pub const SEAL_DELETE_TABLES: &[&str] = &[
     "reasoning_traces",
     "challenges",
     "experiment_triples",
+    "claim_embeddings",
 ];
 
 /// Tables keyed on an EVIDENCE row whose rows a seal deletes, for the evidence

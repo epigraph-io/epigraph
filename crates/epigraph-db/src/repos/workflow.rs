@@ -3481,6 +3481,26 @@ impl WorkflowRepository {
         .map_err(DbError::from)
     }
 
+    /// The goal of `workflow_id`, or `None` when it is not owed a
+    /// `goal_embedding`: the condition of
+    /// [`Self::find_needing_goal_embedding`] for one row, as of now. The
+    /// backfill reads each goal here just before it sends it.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the database query fails.
+    pub async fn goal_to_backfill<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        workflow_id: Uuid,
+    ) -> Result<Option<String>, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT goal FROM workflows \
+             WHERE id = $1 AND goal_embedding IS NULL AND btrim(goal) <> '' AND NOT embed_opt_out",
+        )
+        .bind(workflow_id)
+        .fetch_optional(executor)
+        .await?)
+    }
+
     /// Retire `workflows` row `workflow_id`: `retired_at = now()` where it is
     /// still NULL (migration 364, backlog 99f6dd92). Writes nothing else; the
     /// row's `truth_value` is belief and a deprecation leaves it alone.

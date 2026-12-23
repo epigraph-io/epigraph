@@ -324,6 +324,11 @@ impl ClaimRepository {
         let content_hash = ContentHasher::hash(new_content.as_bytes());
         let new_truth_val = new_truth.value();
 
+        sqlx::query(LOCK_CLAIM_TO_RETIRE)
+            .bind(old_uuid)
+            .execute(&mut *conn)
+            .await?;
+
         // Retire the old claim and read the labels the replacement carries in
         // ONE statement. `AND is_current` is what makes two concurrent
         // supersessions of one claim mutually exclusive: under READ COMMITTED
@@ -352,9 +357,11 @@ impl ClaimRepository {
         // pointer at a claim the session cannot see, and the successor does
         // not exist yet.
         let retire_sql = format!(
-            "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
+            "{drop_space_vectors}\
+             UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
              {record}, updated_at = NOW() WHERE id = $1 AND is_current \
              RETURNING COALESCE(labels, ARRAY[]::text[])",
+            drop_space_vectors = drop_space_vectors_cte("= $1"),
             record = retirement_record_set_sql("$2", "NULL", "$3"),
         );
         let retired: Option<Vec<String>> = sqlx::query_scalar(&retire_sql)
@@ -651,34 +658,42 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// Returns `DbError` if the database query fails.
-    /// # The executor is generic, and that is what makes this table writable
+    /// # The connection is generic, and that is what makes this table writable
     ///
     /// This is an `UPDATE claims`, so migration 077's `claims_tenancy`
     /// `WITH CHECK (owner_group_id = ANY(epigraph_writable_groups()))` governs
     /// it, and an unstamped application session's writable set is `{}` — the
     /// UPDATE is refused with `42501`. Only a `ScopedPool::begin_as` connection
     /// can satisfy it, and that is a transaction rather than a pool. `&PgPool`
-    /// and `&mut PgConnection` both satisfy [`sqlx::PgExecutor`], so existing
-    /// pool-taking callers compile unchanged.
-    pub async fn deprecate_claim<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    /// and `&mut PgConnection` both satisfy [`sqlx::Acquire`]; the lock and the
+    /// UPDATE are one transaction on a pool, a savepoint on a transaction.
+    pub async fn deprecate_claim<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
         id: ClaimId,
     ) -> Result<u64, DbError> {
         let uuid: Uuid = id.into();
+        let mut tx = conn.begin().await?;
+        sqlx::query(LOCK_CLAIM_TO_RETIRE)
+            .bind(uuid)
+            .execute(&mut *tx)
+            .await?;
         // The typed retirement record (a withdrawal: no successor) is written
         // only on a row this call retires; a row already retired keeps its own.
         let sql = format!(
-            "UPDATE claims \
+            "{drop_space_vectors}\
+             UPDATE claims \
              SET truth_value = 0.05, is_current = false, embedding = NULL, \
                  embedding_3072 = NULL, {record}, updated_at = NOW() \
              WHERE id = $1",
+            drop_space_vectors = drop_space_vectors_cte("= $1"),
             record = retirement_record_set_sql("$2", "NULL", "NULL"),
         );
         let result = sqlx::query(&sql)
             .bind(uuid)
             .bind(RETIRED_KIND_WITHDRAWAL)
-            .execute(executor)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
     }
 
@@ -694,11 +709,11 @@ impl ClaimRepository {
     /// # Errors
     /// Returns `DbError` if the statement fails, including a `42501` refusal
     /// by `claims_tenancy`'s `WITH CHECK` on a session that may not write it.
-    pub async fn deprecate_claim_if_current<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    pub async fn deprecate_claim_if_current<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
         id: ClaimId,
     ) -> Result<u64, DbError> {
-        Self::deprecate_claim_if_current_by(executor, id, None).await
+        Self::deprecate_claim_if_current_by(conn, id, None).await
     }
 
     /// [`Self::deprecate_claim_if_current`] naming the agent the retirement
@@ -709,25 +724,36 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// As [`Self::deprecate_claim_if_current`].
-    pub async fn deprecate_claim_if_current_by<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    pub async fn deprecate_claim_if_current_by<
+        'c,
+        A: sqlx::Acquire<'c, Database = sqlx::Postgres>,
+    >(
+        conn: A,
         id: ClaimId,
         actor: Option<Uuid>,
     ) -> Result<u64, DbError> {
         let uuid: Uuid = id.into();
+        let mut tx = conn.begin().await?;
+        sqlx::query(LOCK_CLAIM_TO_RETIRE)
+            .bind(uuid)
+            .execute(&mut *tx)
+            .await?;
         let sql = format!(
-            "UPDATE claims \
+            "{drop_space_vectors}\
+             UPDATE claims \
              SET truth_value = 0.05, is_current = false, embedding = NULL, \
                  embedding_3072 = NULL, {record}, updated_at = NOW() \
              WHERE id = $1 AND is_current",
+            drop_space_vectors = drop_space_vectors_cte("= $1"),
             record = retirement_record_set_sql("$2", "NULL", "$3"),
         );
         let result = sqlx::query(&sql)
             .bind(uuid)
             .bind(RETIRED_KIND_WITHDRAWAL)
             .bind(actor)
-            .execute(executor)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
     }
 
@@ -745,27 +771,38 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// As [`Self::deprecate_claim_if_current`].
-    pub async fn retire_for_workflow_deprecation<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    pub async fn retire_for_workflow_deprecation<
+        'c,
+        A: sqlx::Acquire<'c, Database = sqlx::Postgres>,
+    >(
+        conn: A,
         id: ClaimId,
     ) -> Result<u64, DbError> {
         let uuid: Uuid = id.into();
+        let mut tx = conn.begin().await?;
+        sqlx::query(LOCK_CLAIM_TO_RETIRE)
+            .bind(uuid)
+            .execute(&mut *tx)
+            .await?;
         let sql = format!(
-            "UPDATE claims \
+            "{drop_space_vectors}\
+             UPDATE claims \
              SET truth_value = 0.05, is_current = false, embedding = NULL, \
                  embedding_3072 = NULL, {record}, updated_at = NOW(), \
                  properties = COALESCE(properties, '{{}}'::jsonb) \
                      || jsonb_build_object($2::text, \
                                            jsonb_build_object('truth_value', truth_value)) \
              WHERE id = $1 AND is_current",
+            drop_space_vectors = drop_space_vectors_cte("= $1"),
             record = retirement_record_set_sql("$3", "NULL", "NULL"),
         );
         let result = sqlx::query(&sql)
             .bind(uuid)
             .bind(Self::WORKFLOW_DEPRECATION_RETIRED_KEY)
             .bind(RETIRED_KIND_WITHDRAWAL)
-            .execute(executor)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
     }
 

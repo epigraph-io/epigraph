@@ -363,6 +363,7 @@ pub const SEAL_DESTROYS: &[&str] = &[
     "challenges",
     "experiment_triples",
     "evidence_embeddings",
+    "claim_embeddings",
 ];
 
 /// The tables of [`SEAL_DESTROYS`] whose writer-owned rows a seal KEEPS, as the

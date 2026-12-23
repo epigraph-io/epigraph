@@ -1,15 +1,18 @@
 # Embedding spaces: a per-space vector store
 
-**Status:** Option (a) is accepted and being built (design backlog a5589fe9). In place:
+**Status:** Option (a) is adopted (backlog a5589fe9) and partly built.
 
-- the registry and `claim_embeddings`, with their guards (migration 420, whose text is the
-  authority on the schema);
-- the readers' `space` parameter and the audits per space (backlog e54da21d; "What the readers
-  accept today" and "Audits per space" below).
+- Built: the registry, `claim_embeddings` and its guards (migration 420, whose text is the
+  authority on the schema); the retirement and seal deletes; the local provider and its per-space
+  backfill, `embed_backfill --space` (backlog a05fa2ba, see "Running a local space"); the readers'
+  `space` parameter and the audits per space (backlog e54da21d; "What the readers accept today" and
+  "Audits per space" below); and the table for evidence vectors (migration 449).
+- Not built: a server that searches a local space (the readers accept one, but no server
+  configures a provider for it yet, so its vectors are stored and not searched), online writes into
+  a local space, the outbox `space_id`, the copy of today's columns, and the tables that would hold
+  theme centroids and workflow goal vectors per space.
 
-Not in place: a local provider, writers of `claim_embeddings`, and the tables that would hold theme
-centroids, workflow goal vectors and evidence vectors per space. "Today" describes the columns,
-which every default read still uses.
+"Today" describes the columns, which every default read still uses.
 
 ## Why
 
@@ -67,11 +70,10 @@ The rules a new store has to keep:
 - **Audits** (CLAUDE.md, "Auditing the gap"): `live_missing`, `stale_present` and
   `sealed_with_embedding` read `claims.embedding` and `claims.embedding_3072` by name.
 
-Providers in `crates/epigraph-embeddings/src/providers/`: `openai.rs`, `jina.rs` and `mock.rs`. No
-local model exists yet. The MCP server still has its own OpenAI client (`McpEmbedder`,
-`crates/epigraph-mcp/src/embed.rs`), which backlog ef32cdeb replaces with a delegate to
-`EmbeddingService`. This design depends on that: a write path that bypasses `EmbeddingService`
-cannot be routed to a configured space.
+Providers in `crates/epigraph-embeddings/src/providers/`: `openai.rs`, `jina.rs`, `mock.rs` and
+`loopback.rs` (the local model). The MCP server's `McpEmbedder` (`crates/epigraph-mcp/src/embed.rs`)
+generates through `OpenAiProvider` and implements `EmbeddingService` (backlog ef32cdeb), so no
+write path bypasses that trait.
 
 ## The design
 
@@ -230,15 +232,57 @@ have no semantic neighbourhoods, and recall over them is noise.
 
 `embedding_audit` (`epigraph-cli`) reports them (`EmbeddingSpaceRepository::audit`). Which groups are
 configured for which space is not recorded anywhere yet, so its `live_missing` for a space other
-than the default counts EVERY embeddable claim, and is null for a retired space. For the two column
+than the default counts EVERY embeddable claim, and is null for a retired space and for a
+space that holds evidence. For the two column
 spaces, stale and sealed rows are counted in the column and in `claim_embeddings`; missing is
 counted in the column, which is what their readers read.
 
 The report also counts sealed evidence that still has a vector: in `evidence.embedding` or
-`embedding_3072` for a column space, and in `evidence_embeddings` for any other, once that table
-exists (null before). The registry does not record whether a space holds claims or evidence, so
-`live_missing` for a space of evidence vectors (images) is overstated: it counts every embeddable
-claim.
+`embedding_3072` for a column space, and in `evidence_embeddings` for any other.
+
+## Running a local space
+
+`LoopbackProvider` talks to a Text-Embeddings-Inference (TEI) server on this host. An in-process
+runtime (ONNX Runtime, candle) would have added native or large dependencies; the server adds none.
+
+1. Start the server on a loopback address, with the model stored on disk.
+2. Register the space on the maintenance login. `model` must equal the `model_id` the server
+   reports at `GET /info`, and `weights_hash` is the SHA-256 of the weights file it loaded:
+
+   ```sql
+   INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash)
+   VALUES (gen_random_uuid(), '<name>', 'local', '<model_id>', <dimension>, 'sha256:<hex>');
+   ```
+
+3. Fill it: `embed_backfill --space <name> --local-embedding-url http://127.0.0.1:<port>
+   --local-embedding-weights <path>`. `--dry-run` counts the claims without contacting the server.
+   Each claim's text is read just before its request, under the same conditions as the selection, so
+   a claim retired, sealed, marked as telemetry or opted out of embedding before its turn is not
+   sent. A window of one request remains: a claim that changes while its own request is running has
+   been sent to the local server. The store checks the same conditions, so its vector is not kept.
+   Both cases count as skipped, not failed. `--limit` counts stored
+   vectors: a claim that fails is named on stderr and the run goes on to the claims after it, so it
+   is tried again by every run but holds up none. A run ends early, with exit code 2, when the
+   space is retired or the server stops answering (three requests in a row with no answer, or a
+   whole failed page, and then a failed probe).
+
+Retiring or sealing a claim deletes its vectors. A claim made current again (`unmark_duplicate`, an
+unseal, a revived workflow step) has none until the next `--space` run.
+
+What the provider checks before it embeds anything: the endpoint is `http` on a loopback IP address
+(a hostname, `localhost` included, is refused); the weights file has the space's hash; the server
+reports the space's model; a probe vector has the space's dimension. It ignores proxy settings and
+follows no redirect. Any failure ends the run with nothing written; no other provider is tried.
+
+After every embedding request it asks for the model again before it returns the vectors, so a server
+restarted with another model is refused even when both models have the same dimension.
+
+What it does not prove: that the server loaded the file that was hashed (it checks the name the
+server reports, so other weights served under the same name go unnoticed), or that the tokenizer and
+pooling settings are the pinned ones. It pins one weights file, not a sharded set. It adds no query
+or passage prefix, so a model that needs one is not supported yet.
+
+A space has no vector index until a migration adds its partial HNSW index (see "The store").
 
 ## Migration path from today's columns
 

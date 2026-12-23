@@ -10,14 +10,26 @@
 //! failure; see `epigraph_cli::embed_backfill`. Both legs run on every
 //! invocation, each limited to `--limit` rows, and the run exits 2 if either
 //! leg had a failure.
+//!
+//! `--space <name>` fills a LOCAL embedding space instead
+//! (`claim_embeddings`, migration 420): claims only, embedded by a model served
+//! on this host's loopback address, with no external provider involved.
 
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
 use clap::Parser;
-use epigraph_cli::embed_backfill::{backfill_workflow_goal_embeddings, WorkflowBackfillSummary};
-use epigraph_db::{ClaimRepository, WorkflowRepository};
-use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider, OpenAiProvider};
+use epigraph_cli::embed_backfill::{
+    backfill_claims, backfill_space, backfill_workflow_goal_embeddings, connect_local_space,
+    WorkflowBackfillSummary,
+};
+use epigraph_db::{
+    ClaimRepository, ClaimVectorRepository, EmbeddingSpaceRepository, WorkflowRepository,
+};
+use epigraph_embeddings::{
+    config::OPENAI_SMALL_SPACE, EmbeddingConfig, EmbeddingService, LoopbackSettings, MockProvider,
+    OpenAiProvider,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -30,7 +42,9 @@ struct Cli {
     database_url: String,
 
     /// Maximum rows to process this run, applied to each leg (claims,
-    /// workflows) independently. Keep this modest on small VMs.
+    /// workflows) independently. Keep this modest on small VMs. With --space
+    /// it is the number of vectors stored: a claim that fails or is skipped
+    /// does not count, and the run goes on to the claims after it.
     #[arg(long, default_value_t = 500)]
     limit: i64,
 
@@ -51,6 +65,22 @@ struct Cli {
     /// OpenAI API key for 1536d text-embedding-3-small generation.
     #[arg(long, env = "OPENAI_API_KEY", hide_env_values = true)]
     openai_api_key: Option<String>,
+
+    /// Fill this registered local embedding space (`embedding_spaces.name`)
+    /// instead of the OpenAI columns. Only the local model is used: if it
+    /// cannot start or does not match the space, the run fails.
+    #[arg(long, conflicts_with = "allow_mock")]
+    space: Option<String>,
+
+    /// The local model's Text-Embeddings-Inference server, a loopback IP
+    /// address, e.g. http://127.0.0.1:8080. Used with --space only.
+    #[arg(long, env = "EPIGRAPH_LOCAL_EMBEDDING_URL", hide_env_values = true)]
+    local_embedding_url: Option<String>,
+
+    /// The weights file that server loaded; its SHA-256 must be the space's
+    /// `weights_hash`. Used with --space only.
+    #[arg(long, env = "EPIGRAPH_LOCAL_EMBEDDING_WEIGHTS", hide_env_values = true)]
+    local_embedding_weights: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -92,6 +122,9 @@ async fn run(
     pool: &sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,
 ) -> anyhow::Result<()> {
+    if let Some(space) = &cli.space {
+        return run_space(&cli, space, pool, viewer).await;
+    }
     if cli.allow_mock {
         refuse_mock_outside_tests(pool).await?;
     }
@@ -131,7 +164,7 @@ async fn run(
             0
         }
         (Some(provider), false) => {
-            let (written, failed) = backfill_claims(pool, provider.as_ref(), claims).await;
+            let (written, failed) = backfill_claims(pool, viewer, provider.as_ref(), claims).await;
             println!("embed_backfill: {written} claims embedded, {failed} failed");
             failed
         }
@@ -149,6 +182,52 @@ async fn run(
     );
 
     if claims_failed > 0 || wf.failed > 0 {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+/// `--space`: fill one local space, claims only.
+async fn run_space(
+    cli: &Cli,
+    name: &str,
+    pool: &sqlx::PgPool,
+    viewer: &epigraph_db::visibility::Viewer,
+) -> anyhow::Result<()> {
+    let space = EmbeddingSpaceRepository::by_name(pool, name)
+        .await
+        .context("read the embedding space")?
+        .ok_or_else(|| anyhow!("no embedding space named {name:?} is registered"))?;
+    if cli.dry_run {
+        let claims =
+            ClaimVectorRepository::find_claims_missing(pool, viewer, space.id, None, cli.limit)
+                .await
+                .context("find claims missing from the space")?;
+        println!(
+            "embed_backfill: {} claims need embeddings in space {name}",
+            claims.len()
+        );
+        return Ok(());
+    }
+    // Connected even with nothing to embed, so a wrong server or wrong weights
+    // fail the run that configures them, not the first later run with work.
+    let settings = LoopbackSettings {
+        base_url: cli
+            .local_embedding_url
+            .clone()
+            .context("--space needs --local-embedding-url")?,
+        weights_path: cli
+            .local_embedding_weights
+            .clone()
+            .context("--space needs --local-embedding-weights")?,
+    };
+    let provider = connect_local_space(&space, &settings).await?;
+    let done = backfill_space(pool, viewer, &provider, space.id, cli.limit).await?;
+    println!(
+        "embed_backfill: {} claims embedded in space {name}, {} skipped, {} failed",
+        done.written, done.skipped, done.failed
+    );
+    if done.failed > 0 || done.stopped {
         std::process::exit(2);
     }
     Ok(())
@@ -188,47 +267,19 @@ async fn refuse_mock_outside_tests(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     )
 }
 
-/// The claims leg: embed and store each row. Returns `(written, failed)`.
-async fn backfill_claims(
-    pool: &sqlx::PgPool,
-    provider: &dyn EmbeddingService,
-    rows: Vec<(uuid::Uuid, String)>,
-) -> (usize, usize) {
-    let mut written = 0usize;
-    let mut failed = 0usize;
-
-    for (claim_id, content) in rows {
-        match provider.generate(&content).await {
-            Ok(embedding) => {
-                let pgvec = epigraph_db::pgvector_literal(&embedding);
-                match ClaimRepository::store_embedding(pool, claim_id, &pgvec).await {
-                    Ok(true) => written += 1,
-                    Ok(false) => {
-                        failed += 1;
-                        eprintln!("{claim_id}: store affected 0 rows");
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        eprintln!("{claim_id}: store failed: {e}");
-                    }
-                }
-            }
-            Err(e) => {
-                failed += 1;
-                eprintln!("{claim_id}: embedding failed: {e}");
-            }
-        }
-    }
-    (written, failed)
-}
-
 fn build_1536d_provider(
     openai_api_key: Option<String>,
     allow_mock: bool,
 ) -> anyhow::Result<Arc<dyn EmbeddingService>> {
     let config = EmbeddingConfig::openai(1536);
     if let Some(key) = openai_api_key.filter(|k| !k.is_empty()) {
-        return Ok(Arc::new(OpenAiProvider::new(config, key)?));
+        let provider = OpenAiProvider::new(config, key)?;
+        tracing::info!(
+            provider = "openai",
+            space = OPENAI_SMALL_SPACE,
+            "Embedding service: OpenAI"
+        );
+        return Ok(Arc::new(provider));
     }
     if allow_mock {
         tracing::warn!("OPENAI_API_KEY unset; using deterministic mock embeddings");

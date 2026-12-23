@@ -1,6 +1,7 @@
 //! Claim repository for database operations
 
 use crate::errors::DbError;
+use crate::repos::claim_embedding::{drop_space_vectors_cte, LOCK_CLAIM_TO_RETIRE};
 use crate::repos::claim_role::is_compound_sql;
 use crate::repos::edge_signature::EdgeSigningKey;
 use crate::repos::embedding_space::{StoredSpace, VectorSource};
@@ -8131,6 +8132,44 @@ impl ClaimRepository {
         Ok(row.map(|(content,)| content))
     }
 
+    /// [`claim_text_if_embedding_missing`](Self::claim_text_if_embedding_missing)
+    /// for a bulk backfill, which also leaves out the plan of a workflow that
+    /// opted out of embedding: the condition of
+    /// [`find_claims_needing_embeddings`](Self::find_claims_needing_embeddings)
+    /// for one claim, as of now. A backfill reads each text here just before it
+    /// sends it, because its selection can be hours old by then.
+    ///
+    /// Maintenance only: under row security a hidden opted-out workflow would
+    /// not exclude its plan.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn claim_text_to_backfill<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<String>, DbError> {
+        debug_assert!(
+            viewer.is_bypass(),
+            "claim_text_to_backfill reads every workflow's opt-out; a Scoped viewer's row \
+             security would hide an opted-out plan from it"
+        );
+        let sql = viewer.splice(
+            &format!(
+                "SELECT content FROM claims WHERE id = $1 AND embedding IS NULL \
+                 AND {EMBEDDABLE_POPULATION} AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
+                 /* {{VISIBILITY:claims}} */"
+            ),
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, String>(&sql).bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?)
+    }
+
     /// Read a claim's cached CDST classification label (`supported` |
     /// `contradicted` | `not_enough_info`), or `None` if unclassified or the
     /// claim does not exist. Written by `recompute_combined_belief` via
@@ -9030,8 +9069,10 @@ impl ClaimRepository {
             // `retired_into` is pointed at the successor once it exists, as
             // in `supersede_act_conn`.
             let retire_sql = format!(
-                "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
+                "{drop_space_vectors}\
+                 UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
                  {record}, updated_at = NOW() WHERE id = $1",
+                drop_space_vectors = drop_space_vectors_cte("= $1"),
                 record = retirement_record_set_sql("$2", "NULL", "$3"),
             );
             let retired = sqlx::query(&retire_sql)
@@ -10471,10 +10512,12 @@ impl ClaimRepository {
         // exists already) lands in the same statement.
         if mode.retires_sources() {
             let retire_sql = format!(
-                "UPDATE claims \
+                "{drop_space_vectors}\
+                 UPDATE claims \
                  SET supersedes = $1, is_current = false, embedding = NULL, \
                      embedding_3072 = NULL, {record}, updated_at = NOW() \
                  WHERE id = ANY($2)",
+                drop_space_vectors = drop_space_vectors_cte("= ANY($2)"),
                 record = retirement_record_set_sql("$3", "$1", "$4"),
             );
             sqlx::query(&retire_sql)

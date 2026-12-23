@@ -106,7 +106,7 @@ use std::path::{Path, PathBuf};
 /// Three categories, all reviewed:
 ///
 /// * **Corpus-wide maintenance enumerators** — `find_claims_needing_embeddings`,
-///   `list_claim_ids`, the three `claim_theme` centroid functions. A `Scoped`
+///   its per-space form `find_claims_missing`, `list_claim_ids`, the three `claim_theme` centroid functions. A `Scoped`
 ///   viewer here is not safer, it is WRONG: the enumerator would silently skip
 ///   every other tenant's rows, leaving them unembedded or their beliefs stale
 ///   forever, and report success. A theme centroid computed per-viewer would
@@ -121,6 +121,8 @@ use std::path::{Path, PathBuf};
 /// exemption appearing on a READ path is almost always a leak being annotated.
 const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     ("claim.rs", "find_claims_needing_embeddings"),
+    // Its per-space form (backlog a05fa2ba): same population, same reason.
+    ("claim_embedding.rs", "find_claims_missing"),
     ("claim_theme.rs", "assign_unthemed_batch"),
     ("claim_theme.rs", "recompute_all_centroids"),
     ("claim_theme.rs", "recompute_centroid_for_theme"),
@@ -3039,7 +3041,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `UPDATE claims … WHERE id = $1 AND is_current RETURNING` that retires the old claim \
          (nulling both vectors) and returns what the replacement inherits, then the replacement \
          INSERT, the `supersedes` edge and the actor's `AUTHORED` edge; authorised by \
-         claims_tenancy's / edges_tenancy's USING and WITH CHECK. Its one read runs only when \
+         claims_tenancy's / edges_tenancy's USING and WITH CHECK. A row lock of the old claim \
+         runs first and returns nothing to the caller. Its one read runs only when \
          that UPDATE matched no row: `SELECT is_current` of the old claim under the caller's \
          row security, to classify the refusal. No row is NotFound, so a claim the caller \
          cannot read refuses exactly as a missing one; a readable retired claim is the State \
@@ -4251,6 +4254,35 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          reading the hypothesis through the viewer) decides which edges it sees. Moved verbatim \
          from the route (backlog 04ab6607).",
     ),
+    // Backlog a05fa2ba: the per-space vector store (migration 420).
+    (
+        "embedding_space.rs",
+        "by_name",
+        "READ of `embedding_spaces`, the registry of embedding models. It has no tenancy columns \
+         and holds no tenant data (migration 420's table comment); the application role may read \
+         every row.",
+    ),
+    (
+        "embedding_space.rs",
+        "is_live",
+        "READ of `embedding_spaces`, as `by_name`: whether one space is registered and not \
+         retired. The registry has no tenancy columns and holds no tenant data.",
+    ),
+    (
+        "claim_embedding.rs",
+        "store_if_missing",
+        "WRITE of one `claim_embeddings` row, returning only whether it was stored. It locks the \
+         claim first and stores nothing for one it can see is not to be embedded. Its authority \
+         is the database's: 420's row guard refuses (42501) a session that neither writes the \
+         claim's owning group nor is a maintenance session.",
+    ),
+    (
+        "workflow.rs",
+        "goal_to_backfill",
+        "READ of one workflow's goal by id, for the `embed_backfill` CLI on its maintenance \
+         connection, as `find_needing_goal_embedding` lists them. `workflows` has row security \
+         (migration 183), so an application-role session would read public rows only.",
+    ),
     // Backlog 57943a39: a verifier holding key BYTES asks whether they are a
     // signature verifier.
     (
@@ -5070,7 +5102,8 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "UPDATE `claims` SET `is_current = false`, `truth_value = 0.05`, `embedding = NULL`. A \
          write, so the control is `claims_tenancy`'s `WITH CHECK` against the connection's GUCs; \
          a `&Viewer` would be spendable only through `splice_write`, which is PR-16's marker and \
-         not this change's, and the UPDATE is by primary key. WHY THE EXECUTOR MOVED: \
+         not this change's, and the UPDATE is by primary key, after a lock of the same row in one \
+         transaction (hence `sqlx::Acquire`). WHY THE EXECUTOR MOVED: \
          `deprecate_workflow` calls this once per node while CASCADING over a variant tree, so a \
          refusal partway through left a HALF-DEPRECATED hierarchy — some variants flipped, some \
          still current, and `find_workflow_hierarchical` returning the ones that were missed. One \
@@ -6442,6 +6475,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "claim.rs",
         "find_claims_needing_embeddings",
+        &["sqlx::query_as(dynamic).fetch_all"],
+    ),
+    // exempt: a corpus-wide maintenance enumerator in EXPECTED_EXEMPTIONS.
+    (
+        "claim_embedding.rs",
+        "find_claims_missing",
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
     // privileged: refuses unless the session is the privileged maintenance session, then

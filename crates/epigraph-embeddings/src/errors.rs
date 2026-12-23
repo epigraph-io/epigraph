@@ -92,7 +92,7 @@ pub enum EmbeddingError {
     },
 }
 
-#[cfg(any(feature = "openai", feature = "jina"))]
+#[cfg(any(feature = "openai", feature = "jina", feature = "local"))]
 impl From<reqwest::Error> for EmbeddingError {
     fn from(err: reqwest::Error) -> Self {
         Self::NetworkError(err.to_string())

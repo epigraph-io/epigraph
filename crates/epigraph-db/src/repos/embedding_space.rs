@@ -19,9 +19,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use tracing::instrument;
 use uuid::Uuid;
 
 use super::claim::{EMBEDDABLE_POPULATION, NOT_EMBED_OPTED_OUT_PLAN_CLAIM};
+use super::claim_embedding::RegisteredSpace;
 use crate::errors::DbError;
 
 /// The space `claims.embedding` holds.
@@ -203,6 +205,41 @@ const NO_RESTORATION_IN_FLIGHT: &str = "NOT EXISTS ( \
 pub struct EmbeddingSpaceRepository;
 
 impl EmbeddingSpaceRepository {
+    /// The space named `name`, retired or not, or `None`.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor))]
+    pub async fn by_name<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        name: &str,
+    ) -> Result<Option<RegisteredSpace>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT id, name, provider, model, dimension, weights_hash, retired_at \
+               FROM embedding_spaces WHERE name = $1",
+        )
+        .bind(name)
+        .fetch_optional(executor)
+        .await?)
+    }
+
+    /// Whether the space `id` is registered and not retired.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor))]
+    pub async fn is_live<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM embedding_spaces WHERE id = $1 AND retired_at IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(executor)
+        .await?)
+    }
+
     /// Every registered space, retired ones included, by name.
     ///
     /// # Errors
