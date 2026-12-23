@@ -66,6 +66,10 @@
 //! or `reown-reverse` HELD at least one claim or hidden row (it is not fully
 //! restored), or `regroup-claims --apply` held a listed claim or moved a count
 //! other than `--confirm-count` (the list is not fully regrouped).
+//! `restrict-claims`, `reown-claims` and `reown-linked` exit 3 under `--apply`
+//! when they held a claim or left an eligible one unmoved (a `--max-batches`
+//! stop included): the list is not fully done, though the claims moved are
+//! committed and recorded. Their dry run exits 0 and prints what it holds.
 //! `arm-operator-binding --apply` exits 1 when the census of unbound
 //! recent writers refused it. `verify-confirmations` exits 2 when at least one
 //! stored confirmation does not verify (each is recorded).
@@ -4934,11 +4938,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             };
             reown::validate(&opts)?;
             let report = reown::run(&mut conn, &opts, &ids, &mut stdout).await?;
-            Ok(if report.batch_failures.is_empty() {
-                0
-            } else {
-                2
-            })
+            Ok(reown::exit_code(&report, &opts))
         }
         Command::LinkRetired {
             agents_file,
@@ -5015,11 +5015,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             };
             reown::validate(&opts)?;
             let report = reown::run(&mut conn, &opts, &ids, &mut stdout).await?;
-            Ok(if report.batch_failures.is_empty() {
-                0
-            } else {
-                2
-            })
+            Ok(reown::exit_code(&report, &opts))
         }
         Command::ReownSeed { .. } => match seed_opts.expect("built above") {
             (Some(opts), _) => {
@@ -5270,11 +5266,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 anyhow::bail!("no claim ids in {}", claims_file.display());
             }
             let report = restrict::run(&mut conn, &opts, &ids, &mut stdout).await?;
-            Ok(if report.batch_failures.is_empty() {
-                0
-            } else {
-                2
-            })
+            Ok(restrict::exit_code(&report, &opts))
         }
         Command::RegroupClaims { claims_file, .. } => {
             let opts = regroup_opts.expect("built above");

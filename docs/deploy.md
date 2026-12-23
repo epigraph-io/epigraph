@@ -3885,6 +3885,12 @@ Every verb runs on `EPIGRAPH_OPERATOR_MAINTENANCE_DSN`. Writes are audited,
 and without `--apply` they roll back. `epigraph-operator <verb> --help` gives
 the flags.
 
+**Exit codes: 3 means "not all of it".** `restrict-claims`, `reown-claims` and
+`reown-linked` exit 3 under `--apply` when they held a claim or left an
+eligible one unmoved (a `--max-batches` stop included). What they moved is
+committed and in the manifest; read the held lines, then run again for the
+rest. A script that runs them under `set -e` must expect it.
+
 | Area | Verbs |
 |---|---|
 | Humans and links | `register-human-operator`, `revoke-human-operator`, `link`, `retire-link`, `link-retired`, `link-legacy-authors`, `arm-operator-binding`, `register-system-agent`, `allow-author-binding-client`, `revoke-author-binding-client` |

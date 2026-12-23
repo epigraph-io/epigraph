@@ -1543,6 +1543,24 @@ pub struct RunReport {
     pub unenforced: BTreeMap<String, Vec<String>>,
 }
 
+/// The exit code for `report`: 2 when a batch was rolled back; under `apply`,
+/// 3 when a listed claim was held or an eligible one was not moved (a
+/// `--max-batches` stop included), so the list is not fully restricted.
+#[must_use]
+pub fn exit_code(report: &RunReport, opts: &Options) -> i32 {
+    if !report.batch_failures.is_empty() {
+        2
+    } else if opts.apply
+        && (!report.held_at_plan.is_empty()
+            || !report.held_under_lock.is_empty()
+            || report.claims_moved < report.eligible)
+    {
+        3
+    } else {
+        0
+    }
+}
+
 /// Count the edges whose endpoint is EVIDENCE of one of `claims`: the trigger
 /// does not re-meet them, so they keep their tenancy (reported, not changed).
 async fn evidence_endpoint_edges(conn: &mut PgConnection, claims: &[Uuid]) -> anyhow::Result<i64> {

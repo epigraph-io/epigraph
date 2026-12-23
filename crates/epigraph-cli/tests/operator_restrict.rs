@@ -887,7 +887,7 @@ async fn a_claim_whose_row_would_widen_into_the_target_is_held(pool: PgPool) {
         },
     )
     .await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     assert!(
         r.stdout.contains(&format!(
             "HELD-UNDER-LOCK\t{}\tedges {}",
@@ -939,7 +939,7 @@ async fn a_non_world_owned_claim_is_held_unless_allowed(pool: PgPool) {
         },
     )
     .await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     assert!(
         r.stdout.contains(&format!(
             "HELD\t{personal}\tpublic but owned by group {}",
@@ -1357,7 +1357,7 @@ async fn an_interrupted_run_resumes_and_both_manifests_reverse(pool: PgPool) {
         },
     )
     .await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     assert!(
         r.stdout.contains("STOPPED by --max-batches"),
         "{}",
@@ -1687,7 +1687,7 @@ async fn a_claim_whose_evidence_edge_would_widen_is_held(pool: PgPool) {
         },
     )
     .await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     assert!(
         r.stdout
             .contains(&format!("HELD-UNDER-LOCK\t{h2}\tedges {x}")),

@@ -714,7 +714,7 @@ async fn apply_follow_claim_gives_exact_owners(pool: PgPool) {
     let dir = scratch_dir();
     let edges_before = snapshot(&pool, true).await["edges"].clone();
     let r = reown(&pool, &dir, &fx, "follow-claim", "m.jsonl", true).await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     let t = fx.target;
     for c in [fx.c_world, fx.c_personal, fx.c_actor] {
         assert_eq!(tenancy(&pool, "claims", c).await, public(t));
@@ -771,7 +771,7 @@ async fn apply_keep_writer_keeps_non_linked_rows(pool: PgPool) {
     let fx = seed(&pool).await;
     let dir = scratch_dir();
     let r = reown(&pool, &dir, &fx, "keep-writer", "m.jsonl", true).await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     let t = fx.target;
     assert_eq!(tenancy(&pool, "claims", fx.c_world).await, public(t));
     // Stranger-written: kept.
@@ -824,7 +824,7 @@ async fn apply_then_reverse_is_byte_for_byte(pool: PgPool, derived: &str) {
     let dir = scratch_dir();
     let before = snapshot(&pool, true).await;
     let r = reown(&pool, &dir, &fx, derived, "m.jsonl", true).await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     let moved = snapshot(&pool, true).await;
     assert_ne!(
         moved["claims"], before["claims"],
@@ -864,7 +864,7 @@ async fn a_dry_run_reverse_writes_nothing(pool: PgPool) {
     let fx = seed(&pool).await;
     let dir = scratch_dir();
     let r = reown(&pool, &dir, &fx, "follow-claim", "m.jsonl", true).await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     let moved = snapshot(&pool, false).await;
     let rv = reverse(&pool, &dir.join("m.jsonl"), false).await;
     assert_eq!(rv.code, 0, "{}", rv.show());
@@ -878,7 +878,7 @@ async fn a_rerun_is_a_noop(pool: PgPool) {
     let fx = seed(&pool).await;
     let dir = scratch_dir();
     let r = reown(&pool, &dir, &fx, "follow-claim", "m1.jsonl", true).await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     let first = std::fs::read_to_string(dir.join("m1.jsonl")).unwrap();
     let settled = snapshot(&pool, false).await;
 
@@ -896,7 +896,7 @@ async fn a_rerun_is_a_noop(pool: PgPool) {
     );
 
     let r2 = reown(&pool, &dir, &fx, "follow-claim", "m2.jsonl", true).await;
-    assert_eq!(r2.code, 0, "{}", r2.show());
+    assert_eq!(r2.code, 3, "{}", r2.show());
     assert!(r2.stdout.contains("0 eligible"), "{}", r2.show());
     assert!(
         r2.stdout.contains("3 already owned by the target"),
@@ -914,7 +914,7 @@ async fn the_manifest_records_each_rows_own_prior_owner(pool: PgPool) {
     let fx = seed(&pool).await;
     let dir = scratch_dir();
     let r = reown(&pool, &dir, &fx, "follow-claim", "m.jsonl", true).await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     let text = std::fs::read_to_string(dir.join("m.jsonl")).unwrap();
     let lines: Vec<serde_json::Value> = text
         .lines()
@@ -1387,7 +1387,7 @@ async fn a_row_changed_by_another_writer_since_the_plan_holds_its_claim(pool: Pg
     holder.commit().await.expect("the other writer commits");
     let r = run.await.expect("join");
 
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     assert!(
         r.stdout.contains(&format!(
             "HELD-UNDER-LOCK\t{}\tevidence {} changed since the plan",
@@ -1665,7 +1665,7 @@ async fn a_drifted_claim_is_held_and_the_rest_of_the_manifest_still_reverses(poo
     let fx = seed(&pool).await;
     let dir = scratch_dir();
     let r = reown(&pool, &dir, &fx, "follow-claim", "m.jsonl", true).await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     exec(
         &pool,
         &format!(
@@ -1725,7 +1725,7 @@ async fn a_private_row_written_after_the_reown_holds_its_claim(pool: PgPool) {
     let fx = seed(&pool).await;
     let dir = scratch_dir();
     let r = reown(&pool, &dir, &fx, "follow-claim", "m.jsonl", true).await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     let private = evidence(&pool, fx.c_personal, None, "private, written later").await;
     sqlx::query("UPDATE evidence SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
         .bind(private)
@@ -1809,7 +1809,7 @@ async fn a_group_private_evidence_row_holds_its_claim_and_nothing_is_written(poo
         ],
     )
     .await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     assert!(
         r.stdout.contains(&format!(
             "HELD\t{}\tnon-public rows would move with it: evidence=1",
@@ -3031,7 +3031,7 @@ async fn reown_then_hide_then_one_reverse_of_both_restores_everything(pool: PgPo
     let h = hide_fixture(&pool).await;
     let before = snapshot(&pool, true).await;
     let m1 = reown(&pool, &h.dir, &h.fx, "follow-claim", "m1.jsonl", true).await;
-    assert_eq!(m1.code, 0, "{}", m1.show());
+    assert_eq!(m1.code, 3, "{}", m1.show());
     assert!(m1.stdout.contains("claims moved: 3"), "{}", m1.show());
     assert_eq!(
         tenancy_of(&pool, h.ev_testimony).await,
@@ -3095,7 +3095,7 @@ async fn a_reverse_that_writes_outside_the_set_rolls_back(pool: PgPool) {
     let fx = seed(&pool).await;
     let dir = scratch_dir();
     let r = reown(&pool, &dir, &fx, "follow-claim", "m.jsonl", true).await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     exec(
         &pool,
         "CREATE FUNCTION test_touch_recall() RETURNS trigger LANGUAGE plpgsql AS $$ \
@@ -3806,7 +3806,7 @@ async fn followers_survive_apply_and_reverse(pool: PgPool, derived: &str, kind: 
     let dir = scratch_dir();
     let before = snapshot(&pool, true).await;
     let r = reown(&pool, &dir, &fx, derived, "m.jsonl", true).await;
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.code, 3, "{}", r.show());
     let moved = snapshot(&pool, true).await;
     assert_ne!(moved["claims"], before["claims"], "the apply moved nothing");
     assert_every_follower_carries_its_parent(&pool, "after the apply").await;
