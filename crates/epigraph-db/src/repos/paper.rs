@@ -2032,9 +2032,14 @@ pub type BoundedAuthorListings =
 /// `oauth:<client row id>` placeholder a nameless service principal carries
 /// (migration 322, operator ruling C7); its position, role and affiliations are the
 /// ingester's edge data and shown as for any author.
+///
+/// An author matched on ORCID is one node for every spelling, so a named one
+/// is listed under the spelling THIS paper's ingest recorded
+/// ([`crate::AuthorRecord`]), not under the name its node carries.
 fn author_listing_columns() -> String {
     format!(
-        "a.id, CASE WHEN public.epigraph_human_named_to_viewer(a.id) THEN a.display_name \
+        "a.id, CASE WHEN public.epigraph_human_named_to_viewer(a.id) \
+                    THEN COALESCE(e.properties -> '{marker}' ->> '{spelling}', a.display_name) \
                     ELSE public.epigraph_unnamed_agent_name(a.id) END, \
          CASE WHEN e.properties ->> 'position' ~ '^[0-9]{{1,9}}$' \
               THEN (e.properties ->> 'position')::bigint END, \
@@ -2044,6 +2049,8 @@ fn author_listing_columns() -> String {
          {pending}, \
          CASE WHEN {pending} THEN e.properties ->> '{ingested_by}' END, \
          {written_by}",
+        marker = crate::repos::ingest_written::INGEST_WRITTEN_PROPERTY,
+        spelling = crate::repos::ingest_written::AUTHOR_SPELLING_FIELD,
         pending = crate::agent_lookup::authorship_pending_sql("e"),
         ingested_by = AUTHORED_INGESTED_BY_KEY,
         written_by = crate::repos::ingest_written::ingest_written_by_sql("e"),
@@ -2109,6 +2116,8 @@ fn author_listing(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaperAuthorListing {
     pub agent_id: Uuid,
+    /// This paper's own spelling for an author its ingest matched on ORCID,
+    /// else the agent's name (both only where the reader may see it named).
     pub display_name: Option<String>,
     /// `properties.position` (the extraction's index), when it is a
     /// non-negative integer.
