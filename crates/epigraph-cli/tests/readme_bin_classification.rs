@@ -244,11 +244,10 @@ fn after_the_tests() { q(\"INSERT INTO claims (g)\"); }
 /// except a `[[bin]]` root file the README classifies as `one-shot` or `admin`
 /// (backlog 832e89a8). Only the class is checked here; that such a binary runs
 /// on the maintenance DSN is a review rule. `tests/` and `#[cfg(test)]`
-/// module bodies are not scanned. `hypothesis` and `method_search` (both
-/// `experiment`) used to insert claims themselves, each with an INSERT
-/// carrying the embedding, labels and properties inline; they now create the
-/// row through `ClaimRepository` and store the vector through its sealed-safe
-/// writer in the same transaction.
+/// module bodies are not scanned. `hypothesis` (`experiment`) used to insert
+/// its claim itself, with an INSERT carrying the embedding, labels and
+/// properties inline; it now creates the row through `ClaimRepository` and
+/// stores the vector through its sealed-safe writer in the same transaction.
 #[test]
 fn only_one_shot_or_admin_bins_insert_claims_with_their_own_sql() {
     let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

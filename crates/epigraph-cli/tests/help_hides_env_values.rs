@@ -137,11 +137,6 @@ const BINS: &[(&str, Option<&str>, &str)] = &[
         "src/bin/ingest_document.rs",
     ),
     (
-        "method_search",
-        Some(env!("CARGO_BIN_EXE_method_search")),
-        "src/bin/method_search.rs",
-    ),
-    (
         "epigraph-privatize",
         Some(env!("CARGO_BIN_EXE_epigraph-privatize")),
         "src/bin/privatize.rs",

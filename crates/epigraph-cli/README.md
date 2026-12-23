@@ -83,7 +83,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `reembed` | experiment | Batch re-embedding at 3072 dimensions for side-by-side large-model experiments. |
 | `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. |
 | `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. |
-| `method_search` | experiment | Web search for experimental method evidence for a hypothesis. |
+| `method_search` | experiment | List the methods of a hypothesis's experiments that lack evidence and print unverified leads recalled by an LLM. Runs no search and stores nothing. |
 | `protocol_gen` | experiment | LLM-generated experimental protocol for a hypothesis. |
 
 ## Examples

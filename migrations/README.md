@@ -59,8 +59,8 @@ lock on `(content_hash, agent_id)` (`ClaimRepository::lock_content_hash_agent`)
 before their find, so concurrent first creates serialize rather than both
 inserting. The other find-then-insert writers of the pair take the same lock
 before their find: the legacy content-hash creates (`ClaimRepository::create`,
-`create_conn`, `create_with_tx`), `consolidate_act_conn`'s existing-merge
-probe, and the `method_search` maintenance binary. Writers that do not take it:
+`create_conn`, `create_with_tx`) and `consolidate_act_conn`'s existing-merge
+probe. Writers that do not take it:
 the unconditional INSERTs, which have no find (`create_strict`, supersede,
 `evolve_step`, `batch_create`, hypothesis creation, raw-SQL fixtures); the
 deterministic-id paths (`create_with_id_if_absent` and the ingest-executor's

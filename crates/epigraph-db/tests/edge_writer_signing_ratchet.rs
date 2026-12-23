@@ -506,12 +506,6 @@ const REGISTER: &[Site] = &[
         Unsigned(NO_KEY_CLI),
     ),
     site(
-        "crates/epigraph-cli/src/bin/method_search.rs",
-        "run",
-        1,
-        Unsigned(NO_KEY_CLI),
-    ),
-    site(
         "crates/epigraph-cli/src/rerank/core.rs",
         "create_edge",
         1,
