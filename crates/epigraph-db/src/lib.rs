@@ -106,6 +106,7 @@ pub use refusal_codes::{
     caller_refusal_code, supersede_refusal_code, CALLER_REFUSAL_CODES, SUPERSEDE_REFUSAL_CODES,
 };
 pub use repos::bug_report::{BugReportInput, BugReportReceipt, BugReportRepository, BugReportRow};
+pub use repos::declared_edge::{DeclaredEdge, EdgeOrigin, UNSETTLED_EDGE_REFUSAL};
 pub use repos::person_team_group::{
     AcceptedInvitation, MyGroup, MyInvitation, PersonTeamGroupRepository, INVITATION_ROLES,
 };

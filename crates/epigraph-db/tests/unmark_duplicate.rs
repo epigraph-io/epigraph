@@ -1704,3 +1704,321 @@ async fn a_revert_record_from_before_the_minted_slots_unmarks_as_before(pool: Pg
         "with no record of the unfactored edge, the freed slot is re-filled from it, as before"
     );
 }
+
+/// `supporter -> dup`, declared private to `owner` (and `co`).
+async fn declared_edge(
+    pool: &PgPool,
+    supporter: Uuid,
+    dup: Uuid,
+    owner: Uuid,
+    co: Option<Uuid>,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id, co_owner_group_id) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports', 'group', $3, $4) RETURNING id",
+    )
+    .bind(supporter)
+    .bind(dup)
+    .bind(owner)
+    .bind(co)
+    .fetch_one(pool)
+    .await
+    .expect("declare an edge")
+}
+
+/// An edge's tuple, then its declaration, each `(owner, co-owner)`.
+async fn groups_of(pool: &PgPool, edge: Uuid) -> [(Uuid, Option<Uuid>); 2] {
+    let (o, c, d, dc): (Uuid, Option<Uuid>, Uuid, Option<Uuid>) = sqlx::query_as(
+        "SELECT owner_group_id, co_owner_group_id, \
+                declared_owner_group_id, declared_co_owner_group_id \
+           FROM edges WHERE id = $1 AND visibility = 'group'",
+    )
+    .bind(edge)
+    .fetch_one(pool)
+    .await
+    .expect("a declared edge");
+    [(o, c), (d, dc)]
+}
+
+/// An un-mark restores a declared edge's DECLARATION; the tuple follows from it
+/// and the endpoints as they are now. The group of an endpoint that has left it
+/// since the mark is not put back; a recorded declared group is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_edge_goes_back_by_its_declaration(pool: PgPool) {
+    let (a, _) = fixture::seed_agent_with_group(&pool, "writer").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "group-h").await;
+    let (kk, k) = fixture::seed_agent_with_group(&pool, "group-k").await;
+    let dup = fixture::seed_public_claim(&pool, a, "duplicate").await;
+    let canonical = fixture::seed_public_claim(&pool, a, "canonical").await;
+    let private = fixture::seed_group_claim(&pool, kk, k, "K's supporter").await;
+    let open = fixture::seed_public_claim(&pool, a, "public supporter").await;
+    let left = declared_edge(&pool, private, dup, h, None).await;
+    let narrowed = declared_edge(&pool, open, dup, h, Some(k)).await;
+    let [(o, co), declared] = groups_of(&pool, left).await;
+    assert!([(h, Some(k)), (k, Some(h))].contains(&(o, co)));
+    assert_eq!(declared, (h, None));
+
+    let repair = mark(&pool, dup, canonical).await;
+    assert_eq!(repair.retargeted_edges.len(), 2, "calibration");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL epigraph.allow_declassify = 'yes'")
+        .execute(&mut *tx)
+        .await
+        .expect("allow declassify");
+    sqlx::query("UPDATE claims SET visibility = 'public', owner_group_id = $2 WHERE id = $1")
+        .bind(private)
+        .bind(Uuid::nil())
+        .execute(&mut *tx)
+        .await
+        .expect("the supporter leaves K");
+    sqlx::query(
+        "UPDATE edges SET co_owner_group_id = NULL, declared_co_owner_group_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(narrowed)
+    .execute(&mut *tx)
+    .await
+    .expect("one declaration loses K");
+    tx.commit().await.expect("commit");
+
+    unmark(&pool, dup, &repair.revert).await;
+    assert_eq!(groups_of(&pool, left).await, [(h, None), (h, None)]);
+    assert_eq!(
+        groups_of(&pool, narrowed).await,
+        [(h, Some(k)), (h, Some(k))]
+    );
+    for e in [left, narrowed] {
+        let target: Uuid = sqlx::query_scalar("SELECT target_id FROM edges WHERE id = $1")
+            .bind(e)
+            .fetch_one(&pool)
+            .await
+            .expect("target");
+        assert_eq!(target, dup);
+    }
+}
+
+/// A record whose tuple names a group nothing explains (one written before the
+/// record kept a declaration) refuses the un-mark and names the edge: the edge
+/// is never widened silently. Recording the group on the edge lets it through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_recorded_group_of_unknown_origin_refuses_the_unmark(pool: PgPool) {
+    let (a, _) = fixture::seed_agent_with_group(&pool, "writer").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "group-h").await;
+    let (_, k) = fixture::seed_agent_with_group(&pool, "group-k").await;
+    let dup = fixture::seed_public_claim(&pool, a, "duplicate").await;
+    let canonical = fixture::seed_public_claim(&pool, a, "canonical").await;
+    let open = fixture::seed_public_claim(&pool, a, "public supporter").await;
+    let e = declared_edge(&pool, open, dup, h, None).await;
+    let mut record = mark(&pool, dup, canonical).await.revert;
+    // The record as it was before it kept the declaration, of an edge narrowed
+    // to K: such a record is a JSON object without the three keys.
+    let mut old = serde_json::to_value(&record.edge_tenancy).expect("json");
+    for t in old.as_array_mut().expect("an array") {
+        let t = t.as_object_mut().expect("an object");
+        for key in [
+            "declared_owner_group_id",
+            "declared_co_owner_group_id",
+            "endpoint_group_ids",
+        ] {
+            assert!(t.remove(key).is_some(), "calibration: the record has {key}");
+        }
+        t.insert("co_owner_group_id".into(), serde_json::json!(k));
+    }
+    record.edge_tenancy = serde_json::from_value(old).expect("an old record still parses");
+    let before = snapshot(&pool, &[dup, canonical, open]).await;
+
+    let viewer = bypass_viewer(&pool).await;
+    let mut tx = pool.begin().await.expect("begin");
+    let err = ClaimRepository::unmark_duplicate_with_reversal_conn(
+        &mut tx,
+        &viewer,
+        ClaimId::from_uuid(dup),
+        &record,
+    )
+    .await
+    .expect_err("the un-mark must be refused");
+    tx.rollback().await.expect("rollback");
+    let text = err.to_string();
+    assert!(
+        text.contains(epigraph_db::UNSETTLED_EDGE_REFUSAL)
+            && text.contains(&e.to_string())
+            && text.contains("declared_co_owner_group_id"),
+        "{text}"
+    );
+    assert_eq!(snapshot(&pool, &[dup, canonical, open]).await, before);
+
+    sqlx::query(
+        "UPDATE edges SET co_owner_group_id = $2, declared_co_owner_group_id = $2 WHERE id = $1",
+    )
+    .bind(e)
+    .bind(k)
+    .execute(&pool)
+    .await
+    .expect("record the group");
+    unmark(&pool, dup, &record).await;
+    assert_eq!(groups_of(&pool, e).await, [(h, Some(k)), (h, Some(k))]);
+}
+
+/// Un-mark `dup` in a transaction that is rolled back; the refusal's text.
+async fn unmark_refusal(pool: &PgPool, dup: Uuid, record: &epigraph_db::DedupRevert) -> String {
+    let viewer = bypass_viewer(pool).await;
+    let mut tx = pool.begin().await.expect("begin");
+    let err = ClaimRepository::unmark_duplicate_with_reversal_conn(
+        &mut tx,
+        &viewer,
+        ClaimId::from_uuid(dup),
+        record,
+    )
+    .await
+    .expect_err("the un-mark must be refused");
+    tx.rollback().await.expect("rollback");
+    err.to_string()
+}
+
+/// The groups the MOVE gave a declared edge (the private canonical's) are no
+/// narrowing: the un-mark drops them and is not refused. A group written to the
+/// tuple alone since the mark is one, and refuses it by name.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_canonicals_group_is_explained_and_an_unrecorded_narrowing_is_not(pool: PgPool) {
+    let (a, g) = fixture::seed_agent_with_group(&pool, "writer").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "group-h").await;
+    let (_, k) = fixture::seed_agent_with_group(&pool, "group-k").await;
+    let open = fixture::seed_public_claim(&pool, a, "public supporter").await;
+    for (private_canonical, narrowed) in [(true, false), (false, true), (false, false)] {
+        let dup = fixture::seed_public_claim(&pool, a, "duplicate").await;
+        let canonical = if private_canonical {
+            fixture::seed_group_claim(&pool, a, g, "private canonical").await
+        } else {
+            fixture::seed_public_claim(&pool, a, "public canonical").await
+        };
+        let e = declared_edge(&pool, open, dup, h, None).await;
+        let repair = mark(&pool, dup, canonical).await;
+        let [(o, co), _] = groups_of(&pool, e).await;
+        assert_eq!(
+            [o, co.unwrap_or(o)].contains(&g),
+            private_canonical,
+            "calibration: the move gave the edge the canonical's group"
+        );
+        if narrowed {
+            let guard = "TRIGGER edges_tenancy_declared_guard";
+            for (state, sql) in [
+                (
+                    "DISABLE",
+                    "UPDATE edges SET co_owner_group_id = $2 WHERE id = $1",
+                ),
+                ("ENABLE", "SELECT $1::uuid, $2::uuid"),
+            ] {
+                sqlx::raw_sql(&format!("ALTER TABLE edges {state} {guard}"))
+                    .execute(&pool)
+                    .await
+                    .expect("the guard");
+                sqlx::query(sql)
+                    .bind(e)
+                    .bind(k)
+                    .execute(&pool)
+                    .await
+                    .expect("narrow by the tuple alone");
+            }
+            let claims = [dup, canonical, open];
+            let before = snapshot(&pool, &claims).await;
+            let text = unmark_refusal(&pool, dup, &repair.revert).await;
+            assert!(
+                text.contains(epigraph_db::UNSETTLED_EDGE_REFUSAL) && text.contains(&e.to_string()),
+                "{text}"
+            );
+            assert_eq!(snapshot(&pool, &claims).await, before);
+            assert_eq!(groups_of(&pool, e).await, [(h, Some(k)), (h, None)]);
+            continue;
+        }
+        unmark(&pool, dup, &repair.revert).await;
+        assert_eq!(groups_of(&pool, e).await, [(h, None), (h, None)]);
+    }
+}
+
+/// A record written before it kept an origin, of an edge that still carries the
+/// private duplicate's group after its move (before 460 a re-point between
+/// public ends left it): the duplicate explains the group once it is an
+/// endpoint again, so the un-mark is not refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_duplicates_own_group_is_explained_by_an_older_record(pool: PgPool) {
+    let (a, g) = fixture::seed_agent_with_group(&pool, "writer").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "group-h").await;
+    let dup = fixture::seed_group_claim(&pool, a, g, "private duplicate").await;
+    let canonical = fixture::seed_public_claim(&pool, a, "canonical").await;
+    let open = fixture::seed_public_claim(&pool, a, "public supporter").await;
+    let e = declared_edge(&pool, open, dup, h, None).await;
+    let was = groups_of(&pool, e).await;
+    let mut record = mark(&pool, dup, canonical).await.revert;
+    assert_eq!(groups_of(&pool, e).await, [(h, None), (h, None)]);
+    let t = record
+        .edge_tenancy
+        .iter_mut()
+        .find(|t| t.id == e)
+        .expect("the record keeps the edge's tenancy");
+    t.declared_owner_group_id = None;
+    t.endpoint_group_ids = None;
+    for sql in [
+        "ALTER TABLE edges DISABLE TRIGGER edges_tenancy_declared_guard",
+        &format!("UPDATE edges SET co_owner_group_id = '{g}' WHERE id = '{e}'"),
+        "ALTER TABLE edges ENABLE TRIGGER edges_tenancy_declared_guard",
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.expect(sql);
+    }
+
+    unmark(&pool, dup, &record).await;
+    let back = groups_of(&pool, e).await;
+    let set = |(o, c): (Uuid, Option<Uuid>)| std::collections::BTreeSet::from([Some(o), c]);
+    assert_eq!((set(back[0]), back[1]), (set(was[0]), was[1]));
+}
+
+/// A declared edge from the duplicate to a frame goes back by its declaration
+/// like one to a claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_edge_to_a_frame_goes_back_by_its_declaration(pool: PgPool) {
+    let (a, _) = fixture::seed_agent_with_group(&pool, "writer").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "group-h").await;
+    let (_, k) = fixture::seed_agent_with_group(&pool, "group-k").await;
+    let dup = fixture::seed_public_claim(&pool, a, "duplicate").await;
+    let canonical = fixture::seed_public_claim(&pool, a, "canonical").await;
+    let frame = FrameRepository::create(
+        &pool,
+        "unmark-declared-frame",
+        None,
+        &["TRUE".to_string(), "FALSE".to_string()],
+    )
+    .await
+    .expect("frame")
+    .id;
+    let e: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id, co_owner_group_id) \
+         VALUES ($1, 'claim', $2, 'frame', 'relates_to', 'group', $3, $4) RETURNING id",
+    )
+    .bind(dup)
+    .bind(frame)
+    .bind(h)
+    .bind(k)
+    .fetch_one(&pool)
+    .await
+    .expect("declare an edge to a frame");
+    let repair = mark(&pool, dup, canonical).await;
+    assert_eq!(repair.revert.resourced_edges, vec![e], "calibration");
+    sqlx::query(
+        "UPDATE edges SET co_owner_group_id = NULL, declared_co_owner_group_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(e)
+    .execute(&pool)
+    .await
+    .expect("the declaration loses K");
+
+    unmark(&pool, dup, &repair.revert).await;
+    let source: Uuid = sqlx::query_scalar("SELECT source_id FROM edges WHERE id = $1")
+        .bind(e)
+        .fetch_one(&pool)
+        .await
+        .expect("source");
+    assert_eq!(source, dup);
+    assert_eq!(groups_of(&pool, e).await, [(h, Some(k)), (h, Some(k))]);
+}

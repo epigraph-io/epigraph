@@ -3395,6 +3395,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // so every registration that stores one is refused 55000 at commit: fail
     // CLOSED (loud).
     ("epigraph_agent_prompt_snapshot_has_its_parts", 459),
+    // 460: ends the hold of a declared edge when its endpoint's tenancy makes
+    // room. Under a non-member owner it is RLS-filtered: the hold outlives its
+    // cause, so the edge stays unreadable (quiet, fail CLOSED).
+    ("epigraph_declared_edges_follow", 460),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -7188,6 +7192,8 @@ mod definer_register_tests {
         "epigraph_workflow_outcome_reports_follow",
         // 368: a workflow row's edges re-met on its re-tenant.
         "epigraph_workflow_edges_follow",
+        // 460: an endpoint row's held declared edges, settled on its re-tenant.
+        "epigraph_declared_edges_follow",
         // 387: an anchored enrollment's two pending-credential guards.
         "epigraph_passkey_enrollments_guard_insert_pending",
         "epigraph_person_authenticators_guard_insert_pending",

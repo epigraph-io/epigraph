@@ -57,6 +57,7 @@ pub mod context;
 pub mod corpus_stats;
 pub mod counterfactual;
 pub mod countersign;
+pub mod declared_edge;
 pub mod decomposition_priority;
 pub mod derivation_scope;
 pub mod divergence;

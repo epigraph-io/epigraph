@@ -1867,11 +1867,18 @@ async fn repair_marked_duplicate(
     // record keeps the re-pointed ones.
     let edge_tenancy_before: Vec<EdgeTenancy> = sqlx::query_as(
         r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
-         SELECT id, owner_group_id, visibility::text AS visibility, co_owner_group_id
-           FROM edges
-          WHERE valid_to IS NULL
-            AND ((target_id = $1 AND target_type = 'claim')
-                 OR (source_id = $1 AND source_type = 'claim'))"#,
+         SELECT e.id, e.owner_group_id, e.visibility::text AS visibility, e.co_owner_group_id,
+                e.declared_owner_group_id, e.declared_co_owner_group_id,
+                CASE WHEN e.declared_owner_group_id IS NOT NULL THEN ARRAY(
+                    SELECT s.g FROM public.epigraph_node_tenancy(e.source_id, e.source_type) s
+                     WHERE s.v = 'group'
+                    UNION
+                    SELECT t.g FROM public.epigraph_node_tenancy(e.target_id, e.target_type) t
+                     WHERE t.v = 'group') END AS endpoint_group_ids
+           FROM edges e
+          WHERE e.valid_to IS NULL
+            AND ((e.target_id = $1 AND e.target_type = 'claim')
+                 OR (e.source_id = $1 AND e.source_type = 'claim'))"#,
     )
     .bind(dup_uuid)
     .fetch_all(&mut *conn)
@@ -2476,6 +2483,43 @@ async fn reverse_marked_duplicate(
         drifted.extend(asked.iter().filter(|id| !done.contains(id)).copied());
     };
 
+    // What a DECLARED edge's reversal cannot settle is a refusal of the state:
+    // the record, or the edge, no longer says why it is as private as it is.
+    let unsettled = |why: String| DbError::Refused {
+        kind: crate::RefusalKind::State,
+        message: format!(
+            "{}{why}; nothing was changed",
+            crate::UNSETTLED_EDGE_REFUSAL
+        ),
+    };
+    let recorded_tenancy = |id: Uuid| record.edge_tenancy.iter().find(|t| t.id == id);
+    // Asked before the edges move back, while the canonical is still an
+    // endpoint and explains the group the mark's re-point gave them.
+    let on_canonical: Vec<Uuid> = sqlx::query_scalar(
+        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
+         SELECT id FROM edges
+          WHERE valid_to IS NULL
+            AND ((id = ANY($2) AND source_id = ANY($1) AND source_type = 'claim')
+                 OR (id = ANY($3) AND target_id = ANY($1) AND target_type = 'claim'))
+          ORDER BY id FOR UPDATE"#,
+    )
+    .bind(&chain)
+    .bind(&record.resourced_edges)
+    .bind(&record.retargeted_edges)
+    .fetch_all(&mut *conn)
+    .await?;
+    for edge in crate::DeclaredEdge::fetch(&mut *conn, &on_canonical).await? {
+        // A group the edge had before the mark too is no narrowing since: the
+        // record is asked for its origin below, with the duplicate an endpoint
+        // again (an older record does not say it was the duplicate's).
+        let mut known = crate::EdgeOrigin::default();
+        if let Some(before) = recorded_tenancy(edge.id) {
+            known = before.origin().unwrap_or_default();
+            known.endpoints.extend(before.groups());
+        }
+        edge.explained(Some(&known)).map_err(unsettled)?;
+    }
+
     // Edges first, so the BBAs below go back beside the edges they are keyed
     // to. Only an edge still in force and still on the canonical moves.
     let resourced: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
@@ -2489,8 +2533,8 @@ async fn reverse_marked_duplicate(
     .bind(&record.resourced_edges)
     .fetch_all(&mut *conn)
     .await?;
-    let done: Vec<Uuid> = resourced.iter().map(|r| r.0).collect();
-    note_drift(&record.resourced_edges, &done, &mut drifted);
+    let resourced_ids: Vec<Uuid> = resourced.iter().map(|r| r.0).collect();
+    note_drift(&record.resourced_edges, &resourced_ids, &mut drifted);
     out.resourced_back = resourced
         .into_iter()
         .filter(|(_, _, _, tt)| tt == "claim")
@@ -2523,6 +2567,25 @@ async fn reverse_marked_duplicate(
         .copied()
         .chain(out.resourced_back.iter().map(|(id, _, _)| *id))
         .collect();
+    // A DECLARED edge takes back its declaration instead, and the tuple it and
+    // the endpoints give now (`crate::DeclaredEdge`), whatever their tenancy
+    // and whatever the type of its other end.
+    let moved_edges: Vec<Uuid> = out
+        .retargeted_back
+        .iter()
+        .chain(&resourced_ids)
+        .copied()
+        .collect();
+    let mut declared_edges: Vec<Uuid> = Vec::new();
+    for edge in crate::DeclaredEdge::fetch(&mut *conn, &moved_edges).await? {
+        declared_edges.push(edge.id);
+        if let Some(before) = recorded_tenancy(edge.id) {
+            let declared = edge
+                .restored(&before.groups(), before.origin().as_ref())
+                .map_err(unsettled)?;
+            edge.settle(&mut *conn, &declared).await?;
+        }
+    }
     if !repointed.is_empty() && !record.edge_tenancy.is_empty() {
         let tenancy =
             serde_json::to_value(&record.edge_tenancy).map_err(|e| DbError::InvalidData {
@@ -2536,7 +2599,7 @@ async fn reverse_marked_duplicate(
                     co_owner_group_id = r.co_owner_group_id
                FROM jsonb_to_recordset($1)
                     AS r(id uuid, owner_group_id uuid, visibility text, co_owner_group_id uuid)
-              WHERE e.id = r.id AND e.id = ANY($2)
+              WHERE e.id = r.id AND e.id = ANY($2) AND e.id <> ALL($3)
                 AND e.source_type = 'claim' AND e.target_type = 'claim'
                 AND EXISTS (SELECT 1 FROM claims s
                              WHERE s.id = e.source_id AND s.visibility::text = 'public')
@@ -2547,6 +2610,7 @@ async fn reverse_marked_duplicate(
         )
         .bind(&tenancy)
         .bind(&repointed)
+        .bind(&declared_edges)
         .execute(&mut *conn)
         .await?;
     }

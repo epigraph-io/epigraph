@@ -24,7 +24,8 @@
 -- WHAT IT LEAVES: every `edges` row. A declaration 450 recorded stays recorded,
 -- and 284's re-meets keep honouring it. 450's `_sqlx_migrations` row.
 -- Re-introducing any of it is a NEW migration, never a re-run of 450. Run this
--- BEFORE `284-undo.sql` and `260-undo.sql`. Idempotent.
+-- BEFORE `284-undo.sql` and `260-undo.sql`, and AFTER `460-undo.sql` where 460
+-- was applied (refused otherwise, 55000). Idempotent.
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
@@ -39,6 +40,11 @@ BEGIN
             '9e83ebc1663aa111669ee9a14656716b', '8310ef58797fcf7412743ba9aa61fb0b') THEN
         RAISE EXCEPTION '450-undo: epigraph_edges_record_declaration() is absent or its body is '
                         'neither 450''s nor 260''s; undo the later migration first; nothing was '
+                        'changed' USING ERRCODE = '55000';
+    END IF;
+    -- 460's triggers rely on the guard this file drops.
+    IF pg_catalog.to_regprocedure('public.epigraph_declared_edges_follow()') IS NOT NULL THEN
+        RAISE EXCEPTION '450-undo: migration 460 is applied; run 460-undo.sql first; nothing was '
                         'changed' USING ERRCODE = '55000';
     END IF;
 END $$;

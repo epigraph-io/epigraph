@@ -547,18 +547,21 @@ async fn a_plain_update_does_not_widen_a_declared_edge(pool: PgPool) {
         assert_eq!(tuple(&pool, edge).await, t(w.g, "group", None));
 
         // An UPDATE that touches nothing of the tenancy, and one that NARROWS
-        // the edge, both pass.
+        // the edge and declares it (460 asks for that), both pass.
         sqlx::query("UPDATE edges SET properties = '{\"n\": 1}' WHERE id = $1")
             .bind(edge)
             .execute(&pool)
             .await
             .expect("an unrelated update");
-        sqlx::query("UPDATE edges SET co_owner_group_id = $2 WHERE id = $1")
-            .bind(edge)
-            .bind(w.h)
-            .execute(&pool)
-            .await
-            .expect("a narrowing update");
+        sqlx::query(
+            "UPDATE edges SET co_owner_group_id = $2, declared_co_owner_group_id = $2 \
+              WHERE id = $1",
+        )
+        .bind(edge)
+        .bind(w.h)
+        .execute(&pool)
+        .await
+        .expect("a narrowing update");
         assert_eq!(tuple(&pool, edge).await, t(w.g, "group", Some(w.h)));
     }
 }
@@ -795,16 +798,32 @@ async fn objects(pool: &PgPool) -> (String, Vec<String>, Vec<String>, Vec<String
 }
 
 /// `docs/runbooks/450-undo.sql` puts 260's body back and drops what 450 added,
-/// twice over; recorded declarations stay, and 450 re-applies.
+/// twice over; recorded declarations stay, and 450 re-applies. It is refused
+/// while 460, whose triggers rely on 450's guard, is applied.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_450_undo_restores_260s_record_and_450_re_applies(pool: PgPool) {
     let w = world(&pool).await;
     let c = fixture::seed_group_claim(&pool, w.a, w.g, "private to G").await;
     let edge = declare(&pool, (c, w.p), w.g, None).await.expect("declare");
+    let undo = repo_file("docs/runbooks/450-undo.sql");
+    let mut conn = pool.acquire().await.expect("acquire");
+    let e = sqlx::raw_sql(&undo)
+        .execute(&mut *conn)
+        .await
+        .expect_err("460 first");
+    assert!(e.to_string().contains("460-undo.sql first"), "{e}");
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *conn)
+        .await
+        .expect("rollback");
+    drop(conn);
+    sqlx::raw_sql(&repo_file("docs/runbooks/460-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("460's undo");
     let at_450 = objects(&pool).await;
     assert_eq!(at_450.2.len(), 3, "CALIBRATION: {at_450:?}");
 
-    let undo = repo_file("docs/runbooks/450-undo.sql");
     for _ in 0..2 {
         sqlx::raw_sql(&undo).execute(&pool).await.expect("the undo");
         let (md5, triggers, functions, policies) = objects(&pool).await;

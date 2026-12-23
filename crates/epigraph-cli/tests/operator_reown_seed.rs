@@ -32,6 +32,8 @@
 //! sorted, with `claims.updated_at` stripped (migration 001's trigger stamps
 //! it and no tool can put it back). `security_events` is compared on its own.
 
+#[path = "fixtures/declared_edges.rs"]
+mod declared_edges;
 mod viewer_fixture;
 
 use sqlx::PgPool;
@@ -1044,6 +1046,64 @@ async fn claims_carry_non_public_for_moves_a_listed_claim_with_its_edges(pool: P
     );
 }
 
+/// A carried DECLARED edge goes back by its declaration, and its tuple is
+/// settled from that and its endpoints as they are at the reversal. A recorded
+/// group that was an endpoint's then is not put back; a recorded declared group
+/// is; a group nothing explains, in the record or on the edge, holds the claim,
+/// names the edge and changes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_edge_goes_back_by_its_declaration(pool: PgPool) {
+    use declared_edges as de;
+    let fx = seed(&pool).await;
+    let l = claim(&pool, fx.alice, SEED, "alice, seed-owned, declared edges").await;
+    let p = fixture::seed_public_claim(&pool, fx.operator, "a public neighbour").await;
+    let left = de::declare(&pool, l, p, fx.gb, None).await;
+    let narrowed = de::declare(&pool, p, l, fx.gb, Some(fx.team)).await;
+    let (alone, both) = ([fx.gb], [fx.gb, fx.team]);
+    let dir = scratch_dir();
+    let list = dir.join("carry.txt");
+    std::fs::write(&list, format!("{l}\n")).expect("carry file");
+    let mf = dir.join("m.jsonl");
+    let r = carry_run(&pool, &fx, &mf, Some(&list), Some("5")).await;
+    // N1 is held, so the act did not empty the seed group.
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert_eq!(tenancy(&pool, "claims", l).await, public(fx.ga));
+    assert_eq!(de::groups_of(&pool, left).await, de::want(&alone, &alone));
+    assert_eq!(de::groups_of(&pool, narrowed).await, de::want(&both, &both));
+
+    // Since the run: one declaration lost the team, and the other edge was
+    // narrowed by its tuple alone, which the reversal would lose.
+    de::drop_declared_co_owner(&pool, narrowed).await;
+    de::narrow_unrecorded(&pool, left, fx.team).await;
+    let narrowed_since = snapshot(&pool).await;
+    let rv = reverse(&pool, &mf).await;
+    assert_eq!(rv.code, 3, "{}", rv.show());
+    assert!(de::names_the_edge(&rv.stdout, left), "{}", rv.show());
+    assert_eq!(tenancy(&pool, "claims", l).await, public(fx.ga));
+    assert_eq!(de::groups_of(&pool, left).await, de::want(&both, &alone));
+    assert_eq!(snapshot(&pool).await["edges"], narrowed_since["edges"]);
+    de::drop_declared_co_owner(&pool, left).await;
+
+    let third = (fx.gb, Some(fx.team));
+    let old = de::with_record(&mf, "old.jsonl", narrowed, third, None);
+    let rv = reverse(&pool, &old).await;
+    assert_eq!(rv.code, 3, "{}", rv.show());
+    assert!(de::names_the_edge(&rv.stdout, narrowed), "{}", rv.show());
+    assert_eq!(tenancy(&pool, "claims", l).await, public(fx.ga));
+    assert_eq!(
+        de::groups_of(&pool, narrowed).await,
+        de::want(&alone, &alone)
+    );
+
+    // The public neighbour was the team's when the record was made.
+    let m = de::with_record(&mf, "m2.jsonl", left, third, Some((&alone, &[fx.team])));
+    let rv = reverse(&pool, &m).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(tenancy(&pool, "claims", l).await, public(SEED));
+    assert_eq!(de::groups_of(&pool, left).await, de::want(&alone, &alone));
+    assert_eq!(de::groups_of(&pool, narrowed).await, de::want(&both, &both));
+}
+
 /// A listed claim whose non-public edge is NOT at its meet cannot be carried:
 /// moving the claim makes the propagation re-meet the edge (here from bob's
 /// group to the team), which re-owns it, so the batch's invariants refuse it
@@ -1646,4 +1706,47 @@ async fn a_seed_successor_goes_to_its_chain_roots_authors_group(pool: PgPool) {
         r.show()
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The applied reversal of `manifest`, as a command to spawn.
+async fn reverse_command(pool: &PgPool, manifest: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.args([
+        "reown-reverse",
+        "--lock-timeout",
+        "120s",
+        "--apply",
+        "--manifest",
+    ])
+    .arg(manifest)
+    .env("RUST_LOG", "warn")
+    .env_remove("DATABASE_URL")
+    .env_remove("MAINTENANCE_DATABASE_URL")
+    .env(DSN_ENV, fixture::database_url_for(pool).await);
+    cmd
+}
+
+/// A narrowing another session declares while the reversal runs is waited for
+/// and kept: the edge is read under its lock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_keeps_a_narrowing_declared_meanwhile(pool: PgPool) {
+    use declared_edges as de;
+    let fx = seed(&pool).await;
+    let l = claim(&pool, fx.alice, SEED, "alice, seed-owned, declared edges").await;
+    let p = fixture::seed_public_claim(&pool, fx.operator, "a public neighbour").await;
+    let edge = de::declare(&pool, l, p, fx.gb, None).await;
+    let dir = scratch_dir();
+    let list = dir.join("carry.txt");
+    std::fs::write(&list, format!("{l}\n")).expect("carry file");
+    let mf = dir.join("m.jsonl");
+    let r = carry_run(&pool, &fx, &mf, Some(&list), Some("5")).await;
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert_eq!(tenancy(&pool, "claims", l).await, public(fx.ga));
+    let other = de::narrow_open(&pool, edge, fx.team).await;
+    let cmd = reverse_command(&pool, &mf).await;
+    let (code, out, err) = de::reverse_behind(&pool, other, cmd).await;
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(tenancy(&pool, "claims", l).await, public(SEED));
+    let both = [fx.gb, fx.team];
+    assert_eq!(de::groups_of(&pool, edge).await, de::want(&both, &both));
 }

@@ -38,6 +38,9 @@ const MIGRATION_359_CODES: &[&str] = &["TEN03", "TEN04", "TEN05", "TEN06"];
 /// The codes 450 introduces (its own test file raises each).
 const MIGRATION_450_CODES: &[&str] = &["TEN07", "TEN08"];
 
+/// The code 460 introduces (its own test file raises it).
+const MIGRATION_460_CODES: &[&str] = &["TEN09", "TEN10"];
+
 /// The functions 176 restates, by identity signature.
 const RESTATED: &[&str] = &[
     "epigraph_admin_act_args(p_kind text, p_args jsonb)",
@@ -337,7 +340,15 @@ async fn migration_176_changes_only_raise_statements(pool: PgPool) {
     }
     let mut expected: Vec<String> = epigraph_db::CALLER_REFUSAL_CODES
         .iter()
-        .filter(|c| !MIGRATION_359_CODES.contains(c) && !MIGRATION_450_CODES.contains(c))
+        .filter(|c| {
+            ![
+                MIGRATION_359_CODES,
+                MIGRATION_450_CODES,
+                MIGRATION_460_CODES,
+            ]
+            .concat()
+            .contains(c)
+        })
         .map(|c| (*c).to_string())
         .collect();
     expected.sort();
@@ -345,7 +356,7 @@ async fn migration_176_changes_only_raise_statements(pool: PgPool) {
     got.sort();
     assert_eq!(
         got, expected,
-        "176 introduces exactly CALLER_REFUSAL_CODES less 359's and 450's, each once"
+        "176 introduces exactly CALLER_REFUSAL_CODES less 359's, 450's and 460's, each once"
     );
 }
 

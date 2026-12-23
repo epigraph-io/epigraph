@@ -850,6 +850,27 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          definer walks only the three workflow-reference relationships.",
     ),
     (
+        "declared_edge.rs",
+        "fetch",
+        "READ of `edges` and its endpoints' groups by edge id, for the acts that put a recorded \
+         edge back (un-mark, the operator reversals), on their maintenance connection: the \
+         group a declaration names may be one the caller cannot read, and it decides only how \
+         private the edge stays.",
+    ),
+    (
+        "declared_edge.rs",
+        "lock_touching",
+        "Row locks on the declared `edges` of given nodes, for the acts that then write them (the \
+         privatization re-meet, `reown-reverse`), on their maintenance connection. It returns no \
+         row.",
+    ),
+    (
+        "declared_edge.rs",
+        "settle",
+        "WRITE of one `edges` tuple and declaration, for the same acts on the same connection. \
+         It returns whether it wrote.",
+    ),
+    (
         "admin_act.rs",
         "get",
         "READ of one `pending_admin_acts` row by id for the maintenance CLI (migration 130): an \

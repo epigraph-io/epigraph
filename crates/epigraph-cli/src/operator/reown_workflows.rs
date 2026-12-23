@@ -364,6 +364,7 @@
 //! decrements it). `claims.updated_at` (migration 001's trigger) is the one
 //! column neither direction can put back.
 
+use super::declared;
 use super::manifest::{self, Record, Sink, Writer};
 use super::reown::{counter_delta, counter_violations, BatchError};
 use super::restrict::{
@@ -3165,6 +3166,7 @@ fn rec(
         after,
         neighbour: seen,
         writer_owned,
+        origin: None,
     }
 }
 
@@ -3407,6 +3409,7 @@ pub async fn run_batch(
     for c in &comps {
         prior.extend(prior_records(c, ctx.specs));
     }
+    declared::record_origins(conn, &mut prior).await?;
     sink.record(&prior)?;
 
     if let Some((details, operator)) = audit {
@@ -5089,6 +5092,11 @@ async fn reverse_tx(
     let mut held: Vec<(Uuid, String)> = Vec::new();
     let mut restore: Vec<&RowKey> = Vec::new();
     let mut already = 0usize;
+    // A declared edge goes back by its declaration (see `declared`), also when
+    // it followed an endpoint that moved since.
+    let decl =
+        declared::Restore::read(conn, rec.post.keys(), |k| rec.prior.get(k).cloned()).await?;
+    let mut followed: Vec<&RowKey> = Vec::new();
     for (k, p) in &rec.post {
         let Some(pr) = rec.prior.get(k) else {
             held.push((
@@ -5117,8 +5125,12 @@ async fn reverse_tx(
                     recorded_shape.map(|s| (&s.0, &s.1, &s.2)),
                 ),
             )),
+            Some(_) if decl.refusal(k).is_some() => {
+                held.extend(decl.refusal(k).map(|why| (anchor, why)));
+            }
             Some(t) if matches(p, &t, shapes) => restore.push(k),
             Some(t) if matches(pr, &t, shapes) => already += 1,
+            Some(_) if decl.contains(k) => followed.push(k),
             Some(t) => held.push((
                 anchor,
                 format!(
@@ -5131,6 +5143,13 @@ async fn reverse_tx(
                 ),
             )),
         }
+    }
+
+    // With nothing else to restore, such an edge is already settled.
+    if restore.is_empty() {
+        already += followed.len();
+    } else {
+        restore.extend(followed);
     }
 
     // ---- growth since the run ----
@@ -5432,7 +5451,7 @@ async fn reverse_tx(
         .collect();
     let edge_payload: Vec<Value> = restore
         .iter()
-        .filter(|k| k.0 == "edges")
+        .filter(|k| k.0 == "edges" && !decl.contains(k))
         .filter_map(|k| {
             let r = &rec.prior[*k];
             let want = state_of_record(r).tenancy;
@@ -5457,6 +5476,11 @@ async fn reverse_tx(
         *restored_writes.entry("edges".to_string()).or_default() +=
             i64::try_from(n_edges).unwrap_or(i64::MAX);
     }
+    let n = decl.settle(conn, restore.iter().copied()).await?;
+    if n > 0 {
+        *restored_writes.entry("edges".to_string()).or_default() += n;
+    }
+    let decl_violations = decl.violations(conn, restore.iter().copied()).await?;
 
     let counters_after = xact_counters(conn).await?;
     let epoch_after = narrowed_epoch(conn).await?;
@@ -5475,7 +5499,7 @@ async fn reverse_tx(
     let readable_after =
         readable(conn, specs, &claim_ids, &attached_keys, &wf_ids, &edge_ids).await?;
 
-    let mut v = Vec::new();
+    let mut v = decl_violations;
     for (what, n, want) in [
         ("workflows", n_wf, count("workflows")),
         ("claims", n_claims, count("claims")),
@@ -5499,6 +5523,10 @@ async fn reverse_tx(
                 .map(|e| plain(e.tenancy.clone())),
             _ => attached_after.get(*k).map(RowState::of),
         };
+        // A declared edge's own check is `decl_violations`.
+        if decl.contains(k) {
+            continue;
+        }
         match now {
             Some(t) if matches(pr, &t, None) => {}
             other => v.push(format!(

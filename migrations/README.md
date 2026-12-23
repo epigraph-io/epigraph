@@ -7774,6 +7774,30 @@ the commit that closes it. No block is open.
   **Deploy order:** any (an attach lands with either half alone); migration first is usual.
   **Validated on throwaway databases only.**
 
+- **460**: `declared_edge_hold` (no backlog item; the follow-up 450's LIMITS names). A row names at
+  most two owning groups. When a declared edge's groups and its endpoints' own groups are more, 284
+  stored the endpoints' tuple; 460 decides by the cause. **A re-point** (the edge's source or target
+  changes) is refused (`TEN09`, 23514), whoever asks. **An endpoint's own change** (narrow, share,
+  publicize, seal, re-own) always goes through and the edge is HELD: its declaration stays recorded
+  and its tuple is ('group', declared owner, co-owner the reserved memberless group of 062), which
+  only a maintenance session (or an audited elevated read) reads, its events included. The hold ends
+  in the statement that makes room; with both endpoints public the edge is back on its exact
+  declaration. `epigraph_edges_declared_guard()` (450's, re-stated under an md5 guard) decides it for
+  every writer; NEW `epigraph_declared_edges_follow()` with one AFTER UPDATE trigger per endpoint table
+  (`<table>_declared_edges_follow`, eleven) has the guard settle a declared edge again whenever an
+  endpoint's tenancy changes, into a hold or out of it, under the edge's lock and from both endpoints
+  as they are then. **A narrowing written to a declared edge itself** must be declared: an UPDATE
+  whose tuple names a group that is neither declared nor an endpoint's is refused (`TEN10`, 23514)
+  unless it sets `declared_co_owner_group_id` in the same statement, because the tuple is computed
+  from the declaration and the endpoints and an unrecorded group would be lost at the next change of
+  an endpoint. A reversal that puts a recorded edge tuple back (un-mark, `reown-reverse`) restores the
+  declaration instead and settles the tuple from it (`epigraph_db::DeclaredEdge`). An undeclared edge
+  and a role projection edge behave as under 450. **No backfill** (the header has the measuring
+  queries, one of them for rows narrowed before 460 without a declaration).
+  Pinned by `epigraph-db/tests/declared_edge_hold_460.rs`. **Deploy order:** none against the
+  binaries; after 450. Undo: `docs/runbooks/460-undo.sql`, before 450's; an edge held then stays
+  held. **Applied to throwaway databases only, NOT to any deployed database.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
