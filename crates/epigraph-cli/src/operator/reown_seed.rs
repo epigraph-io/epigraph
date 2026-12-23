@@ -103,6 +103,7 @@
 //! them with a read-only `count(*) ... WHERE owner_group_id = <seed>` per
 //! table after the acts.
 
+use super::declared;
 use super::manifest::{Sink, Writer};
 use super::reown::{self, Caches, Classified, Ctx, DerivedMode, Hold, Known, Rule};
 use super::reown_workflows;
@@ -504,13 +505,15 @@ pub async fn run_claims(
         header["carried_non_public_edges"] = json!(carried_json);
     }
     let header_sha256 = sha256_hex(serde_json::to_string(&header)?.as_bytes());
+    let mut prior = reown::records_for(&plan.eligible, &plan.attached, &specs);
+    declared::record_origins(conn, &mut prior).await?;
     let mut sink = if opts.apply {
         let mut w = Writer::create_new(&opts.manifest_out, &header)?;
-        w.append(&reown::records_for(&plan.eligible, &plan.attached, &specs))?;
+        w.append(&prior)?;
         Sink::File(w)
     } else {
         let mut s = Sink::Memory(Default::default(), 0);
-        s.record(&reown::records_for(&plan.eligible, &plan.attached, &specs))?;
+        s.record(&prior)?;
         s
     };
     writeln!(

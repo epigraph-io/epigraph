@@ -46,6 +46,8 @@
 //! it and no tool can put it back). `security_events` is compared on its own:
 //! an applied run and an applied reversal each add exactly one row there.
 
+#[path = "fixtures/declared_edges.rs"]
+mod declared_edges;
 mod viewer_fixture;
 
 use sqlx::PgPool;
@@ -5277,5 +5279,88 @@ async fn an_outcome_report_the_follow_trigger_missed_rolls_the_batch_back(pool: 
         r.show()
     );
     assert_eq!(tenancy(&pool, "workflows", fx.w_a0).await.1, "public");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A declared edge goes back by its declaration, and its tuple is settled from
+/// that and its endpoints as they are at the reversal. The group of an endpoint
+/// that has left it is not put back; a recorded declared group is; a recorded
+/// group nothing explains refuses the reversal, names the edge and changes
+/// nothing.
+///
+/// The verb holds a lineage whose edge names a third group, so the records that
+/// name one are edited in: the shape an older manifest can have.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_edge_goes_back_by_its_declaration(pool: PgPool) {
+    use declared_edges as de;
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    narrowed(&pool, &fx, &dir).await;
+    let p = fixture::seed_public_claim(&pool, fx.operator, "a public neighbour").await;
+    let left = de::declare(&pool, fx.tb, p, fx.target, None).await;
+    let recorded = de::declare(&pool, p, fx.tb, fx.target, None).await;
+    let both = [fx.target, fx.src];
+    for e in [left, recorded] {
+        assert_eq!(de::groups_of(&pool, e).await, de::want(&both, &[fx.target]));
+    }
+    let mf = dir.join("private.jsonl");
+    let r = run_names(
+        &pool,
+        &fx,
+        &dir,
+        &mf,
+        &["beta"],
+        fx.target,
+        None,
+        Some("1"),
+        PRIVATE,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let moved = (fx.target, "group".to_string());
+    assert_eq!(tenancy(&pool, "claims", fx.tb).await, moved);
+    for e in [left, recorded] {
+        assert_eq!(
+            de::groups_of(&pool, e).await,
+            de::want(&[fx.target], &[fx.target])
+        );
+    }
+    // An edge narrowed since by its tuple alone: the reversal would lose it.
+    de::narrow_unrecorded(&pool, left, fx.other_team).await;
+    let narrowed_since = snapshot(&pool).await;
+    let rv = reverse(&pool, &mf, true).await;
+    assert_eq!(rv.code, 3, "{}", rv.show());
+    assert!(de::names_the_edge(&rv.stdout, left), "{}", rv.show());
+    assert_eq!(snapshot(&pool).await, narrowed_since, "a held reversal");
+    de::drop_declared_co_owner(&pool, left).await;
+    let before = snapshot(&pool).await;
+
+    let third = (fx.target, Some(fx.other_team));
+    let old = de::with_record(&mf, "old.jsonl", left, third, None);
+    let rv = reverse(&pool, &old, true).await;
+    assert_eq!(rv.code, 3, "{}", rv.show());
+    assert!(de::names_the_edge(&rv.stdout, left), "{}", rv.show());
+    assert_eq!(snapshot(&pool).await, before, "a held reversal");
+
+    // The public neighbour was another team's when the record was made; the
+    // other edge was declared to SRC too.
+    let ends = [fx.src, fx.other_team];
+    let m = de::with_record(&mf, "a.jsonl", left, third, Some((&[fx.target], &ends)));
+    let m = de::with_record(
+        &m,
+        "b.jsonl",
+        recorded,
+        (fx.target, Some(fx.src)),
+        Some((&both, &[fx.src])),
+    );
+    let rv = reverse(&pool, &m, true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    let back = (fx.src, "group".to_string());
+    assert_eq!(tenancy(&pool, "claims", fx.tb).await, back);
+    assert_eq!(
+        de::groups_of(&pool, left).await,
+        de::want(&both, &[fx.target])
+    );
+    assert_eq!(de::groups_of(&pool, recorded).await, de::want(&both, &both));
     std::fs::remove_dir_all(&dir).ok();
 }

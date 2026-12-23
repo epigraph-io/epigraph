@@ -842,6 +842,7 @@ async fn apply_in(
             after: false,
             neighbour: false,
             writer_owned: None,
+            origin: None,
         })
         .collect();
     w.append(&prior)?;
@@ -1000,6 +1001,7 @@ async fn apply_in(
             after: true,
             neighbour: true,
             writer_owned: None,
+            origin: None,
         })
         .collect();
     post.extend(p_now.rows.iter().map(|r| Record {
@@ -1013,6 +1015,7 @@ async fn apply_in(
         after: true,
         neighbour: false,
         writer_owned: None,
+        origin: None,
     }));
     w.append_post(&post)?;
     writeln!(

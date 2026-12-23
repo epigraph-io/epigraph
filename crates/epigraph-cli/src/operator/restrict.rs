@@ -134,6 +134,7 @@
 //! skip tenancy-only updates; this tool does neither (docs/deploy.md, the
 //! `restrict-claims` section).
 
+use super::declared;
 use super::manifest::{self, Record, Sink, Writer};
 use super::reown::{counter_delta, counter_violations, BatchError};
 use super::tables::{
@@ -817,6 +818,7 @@ pub(super) fn record_of(
         after,
         neighbour: false,
         writer_owned: st.writer_owned,
+        origin: None,
     }
 }
 
@@ -832,6 +834,7 @@ pub(super) fn claim_record(c: &ClaimRow, after: bool, neighbour: bool) -> Record
         after,
         neighbour,
         writer_owned: None,
+        origin: None,
     }
 }
 
@@ -1235,6 +1238,7 @@ async fn run_batch(
             false,
         ));
     }
+    declared::record_origins(conn, &mut prior).await?;
     out.newly_recorded = sink.record(&prior)?;
 
     let readable_before = app_readable(conn, ctx.specs, &claim_ids, &keys).await?;
@@ -2007,10 +2011,13 @@ async fn reverse_batch(
     );
 
     // ---- rows: the CAS; an unrecorded non-public row would be widened ----
+    // A declared edge goes back by its declaration (see `declared`).
+    let decl = declared::Restore::read(conn, attached.keys(), |k| res.prior_of(k).cloned()).await?;
     let mut drift: BTreeMap<Uuid, String> = BTreeMap::new();
     for (k, a) in &attached {
         let cur = RowState::of(a);
         let why = match res.rows.get(k) {
+            Some(_) if decl.contains(k) => decl.refusal(k),
             Some(prior) => {
                 let p = RowState::of_record(prior);
                 let q = res.row_posts.get(k).map(RowState::of_record);
@@ -2222,6 +2229,9 @@ async fn reverse_batch(
             deferred.insert(k.1.clone());
             continue;
         }
+        if decl.contains(k) {
+            continue;
+        }
         let want = RowState::of_record(rec);
         if *cur != want {
             edge_rows.push((k.1.clone(), want));
@@ -2232,6 +2242,12 @@ async fn reverse_batch(
         *restored.entry("edges".into()).or_default() += i64::try_from(n).unwrap_or(i64::MAX);
     }
 
+    let n = decl.settle(conn, keys.iter()).await?;
+    if n > 0 {
+        *restored.entry("edges".into()).or_default() += n;
+    }
+    let decl_violations = decl.violations(conn, keys.iter()).await?;
+
     let s2 = states_of(conn, specs, &claim_ids, &keys).await?;
     let after = fetch_claims(conn, &claim_ids, false).await?;
     let ends_after = edge_ends(conn, &edge_ids(&keys)).await?;
@@ -2239,7 +2255,7 @@ async fn reverse_batch(
     let readable_after = app_readable(conn, specs, &claim_ids, &keys).await?;
 
     // ---- invariants ----
-    let mut v = Vec::new();
+    let mut v = decl_violations;
     let recs: BTreeMap<Uuid, &Record> = work.iter().map(|(id, r)| (*id, *r)).collect();
     for c in &after {
         let r = recs[&c.id];
@@ -2262,6 +2278,10 @@ async fn reverse_batch(
         let Some(rec) = res.rows.get(k) else {
             continue;
         };
+        // A declared edge's own check is `decl_violations`.
+        if decl.contains(k) {
+            continue;
+        }
         if k.0 == "edges" && deferred.contains(&k.1) {
             match ends_after
                 .get(&k.1)

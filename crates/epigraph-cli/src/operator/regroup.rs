@@ -197,6 +197,7 @@
 //! rolled back; 3 under `--apply`, any listed claim was held or the moved count
 //! differs from `--confirm-count` (the list is not fully regrouped).
 
+use super::declared;
 use super::manifest::{self, Record, Sink, Writer};
 use super::reown::{counter_delta, counter_violations, BatchError};
 use super::restrict::{
@@ -1465,6 +1466,7 @@ async fn run_batch(
             false,
         ));
     }
+    declared::record_origins(conn, &mut prior).await?;
     sink.record(&prior)?;
 
     let views_before = three_views(conn, ctx, &claim_ids, &keys).await?;
@@ -2631,10 +2633,13 @@ async fn reverse_batch(
         |node: &Pair, state: &Pair| -> bool { recorded_prior(node).is_some_and(|r| r != *state) };
 
     // ---- rows: the CAS; an unrecorded row would be carried into the source ----
+    // A declared edge goes back by its declaration (see `declared`).
+    let decl = declared::Restore::read(conn, attached.keys(), |k| res.prior_of(k).cloned()).await?;
     let mut drift: BTreeMap<Uuid, String> = BTreeMap::new();
     for (k, a) in &attached {
         let cur = RowState::of(a);
         let why = match res.rows.get(k) {
+            Some(_) if decl.contains(k) => decl.refusal(k),
             Some(prior) => {
                 let p = RowState::of_record(prior);
                 let q = res.row_posts.get(k).map(RowState::of_record);
@@ -2788,7 +2793,11 @@ async fn reverse_batch(
         .collect();
     loop {
         let mut newly: Vec<(Uuid, String)> = Vec::new();
-        for (k, a) in attached.iter().filter(|(k, _)| k.0 == "edges") {
+        // A declared edge is settled from its endpoints, never on the record.
+        for (k, a) in attached
+            .iter()
+            .filter(|(k, _)| k.0 == "edges" && !decl.contains(k))
+        {
             let Some(rec) = res.rows.get(k) else {
                 continue;
             };
@@ -2945,8 +2954,14 @@ async fn reverse_batch(
         let (Some(rec), Some(cur), Some(e)) = (res.rows.get(k), s1.get(k), ends.get(&k.1)) else {
             continue;
         };
-        let want = if pending(&e.source, &e.source_state) || pending(&e.target, &e.target_state) {
+        let waits = pending(&e.source, &e.source_state) || pending(&e.target, &e.target_state);
+        if waits {
             deferred.insert(k.1.clone());
+        }
+        if decl.contains(k) {
+            continue;
+        }
+        let want = if waits {
             match meet(&e.source_state, &e.target_state) {
                 Some(m) => RowState {
                     tenancy: m,
@@ -2967,13 +2982,19 @@ async fn reverse_batch(
         *restored.entry("edges".into()).or_default() += i64::try_from(n).unwrap_or(i64::MAX);
     }
 
+    let n = decl.settle(conn, keys.iter()).await?;
+    if n > 0 {
+        *restored.entry("edges".into()).or_default() += n;
+    }
+    let decl_violations = decl.violations(conn, keys.iter()).await?;
+
     let s2 = states_of(conn, specs, &claim_ids, &keys).await?;
     let after = fetch_claims(conn, &claim_ids, false).await?;
     let counters_after = xact_counters(conn).await?;
     let views_after = three_views(conn, &ctx, &claim_ids, &keys).await?;
 
     // ---- invariants ----
-    let mut v = Vec::new();
+    let mut v = decl_violations;
     let recs: BTreeMap<Uuid, &Record> = work.iter().map(|(id, r)| (*id, *r)).collect();
     for c in &after {
         let r = recs[&c.id];
@@ -2993,6 +3014,10 @@ async fn reverse_batch(
             continue;
         };
         rows_after.insert(k.clone(), (got.tenancy.clone(), a.claim));
+        // A declared edge's own check is `decl_violations`.
+        if decl.contains(k) {
+            continue;
+        }
         let want = match edge_want.get(k) {
             Some(w) => w.clone(),
             None => match res.rows.get(k) {

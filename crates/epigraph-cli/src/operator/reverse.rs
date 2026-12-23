@@ -67,6 +67,7 @@
 //! already in its recorded state is not written, so a second run changes
 //! nothing and its counter census is all zeros.
 
+use super::declared;
 use super::manifest::{self, Record};
 use super::reown::{counter_delta, counter_violations, BatchError};
 use super::tables::{
@@ -119,6 +120,16 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    /// The PRIOR record of a row, a claim's included.
+    pub(super) fn prior_of(&self, k: &RowKey) -> Option<&Record> {
+        if k.0 == "claims" {
+            let id = Uuid::parse_str(&k.1).ok()?;
+            self.claims.iter().find(|(i, _)| *i == id).map(|(_, r)| r)
+        } else {
+            self.rows.get(k)
+        }
+    }
+
     /// The header's one target group, for the verbs whose manifests always
     /// name one (`restrict-claims`, `regroup-claims`).
     ///
@@ -302,11 +313,21 @@ pub async fn run_batch(
     let cand_ids: BTreeSet<Uuid> = candidates.iter().map(|(id, _)| *id).collect();
     let cand_vec: Vec<Uuid> = cand_ids.iter().copied().collect();
     let attached = fetch_attached(conn, specs, &cand_vec).await?;
+    // A declared edge goes back by its declaration (see `declared`).
+    let decl = declared::Restore::read(conn, attached.keys(), |k| res.prior_of(k).cloned()).await?;
     let mut drift: BTreeMap<Uuid, String> = BTreeMap::new();
     for (k, a) in &attached {
         let Some(prior) = res.rows.get(k) else {
             continue;
         };
+        if decl.contains(k) {
+            if let Some(why) = decl.refusal(k) {
+                for cl in a.claims.intersection(&cand_ids) {
+                    drift.entry(*cl).or_insert_with(|| why.clone());
+                }
+            }
+            continue;
+        }
         let prior_t = recorded_tenancy(prior, &a.tenancy);
         let post_t = res
             .row_posts
@@ -476,7 +497,7 @@ pub async fn run_batch(
         }
     }
     let mut to_write: BTreeMap<String, Vec<(String, Tenancy)>> = BTreeMap::new();
-    for k in &keys {
+    for k in keys.iter().filter(|k| !decl.contains(k)) {
         if let (Some(rec), Some(cur)) = (res.rows.get(k), s1.get(k)) {
             let want = recorded_tenancy(rec, cur);
             if *cur != want {
@@ -493,13 +514,18 @@ pub async fn run_batch(
         let n = write_tenancy(conn, spec, &claim_ids, rows).await?;
         restored.insert(t.clone(), i64::try_from(n).unwrap_or(i64::MAX));
     }
+    let n = decl.settle(conn, keys.iter()).await?;
+    if n > 0 {
+        *restored.entry("edges".into()).or_default() += n;
+    }
+    let decl_violations = decl.violations(conn, keys.iter()).await?;
     let s2 = refetch_tenancy(conn, specs, &claim_ids, &keys).await?;
     let after = fetch_claims(conn, &claim_ids, false).await?;
     let counters_after = xact_counters(conn).await?;
     let readable_after = app_readable(conn, specs, &claim_ids, &keys).await?;
 
     // ---- invariants ----
-    let mut v = Vec::new();
+    let mut v = decl_violations;
     let recs: BTreeMap<Uuid, &Record> = work.iter().map(|(id, r)| (*id, *r)).collect();
     for c in &after {
         let r = recs[&c.id];
@@ -523,6 +549,10 @@ pub async fn run_batch(
                 "{} {} visibility changed {} -> {}",
                 k.0, k.1, a.tenancy.visibility, got.visibility
             ));
+        }
+        // A declared edge's own check is `decl_violations`.
+        if decl.contains(k) {
+            continue;
         }
         if let Some(rec) = res.rows.get(k) {
             let want = recorded_tenancy(rec, got);

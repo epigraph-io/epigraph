@@ -101,6 +101,7 @@
 //! the reversal. It is the one column neither this module nor
 //! `reown-reverse` can put back.
 
+use super::declared;
 use super::manifest::{Record, Sink, Writer};
 use super::tables::{
     self, app_readable, fetch_attached, fetch_claims, refetch_tenancy, write_tenancy,
@@ -609,6 +610,7 @@ pub fn records_for(claims: &[ClaimRow], attached: &Snapshot, specs: &[TableSpec]
             after: false,
             neighbour: false,
             writer_owned: None,
+            origin: None,
         });
     }
     for a in attached.values() {
@@ -624,6 +626,7 @@ pub fn records_for(claims: &[ClaimRow], attached: &Snapshot, specs: &[TableSpec]
             after: false,
             neighbour: false,
             writer_owned: None,
+            origin: None,
         });
     }
     out
@@ -666,6 +669,7 @@ fn post_records_for(
             after: true,
             neighbour: true,
             writer_owned: None,
+            origin: None,
         });
     }
     for c in claims {
@@ -680,6 +684,7 @@ fn post_records_for(
             after: true,
             neighbour: false,
             writer_owned: None,
+            origin: None,
         });
     }
     for (k, t) in s2 {
@@ -695,6 +700,7 @@ fn post_records_for(
             after: true,
             neighbour: false,
             writer_owned: None,
+            origin: None,
         });
     }
     out
@@ -878,7 +884,9 @@ pub async fn run_batch(
 
     // Manifest first: any row the plan did not see is recorded, and fsynced,
     // before the write that moves it.
-    out.newly_recorded = sink.record(&records_for(&eligible, &s0, ctx.specs))?;
+    let mut prior = records_for(&eligible, &s0, ctx.specs);
+    declared::record_origins(conn, &mut prior).await?;
+    out.newly_recorded = sink.record(&prior)?;
 
     let keep = kept_rows(conn, &s0, ctx.mode, ctx.rule, caches).await?;
     let keys: BTreeSet<RowKey> = s0.keys().cloned().collect();
@@ -1314,6 +1322,8 @@ pub async fn run(
     }
 
     // ---- manifest ----
+    let mut prior = records_for(&plan.eligible, &plan.attached, &specs);
+    declared::record_origins(conn, &mut prior).await?;
     let mut sink = if opts.apply {
         let header = json!({
             "manifest": "epigraph-operator reown-claims",
@@ -1324,11 +1334,11 @@ pub async fn run(
             "created_at": chrono::Utc::now().to_rfc3339(),
         });
         let mut w = Writer::create_new(&opts.manifest_out, &header)?;
-        w.append(&records_for(&plan.eligible, &plan.attached, &specs))?;
+        w.append(&prior)?;
         Sink::File(w)
     } else {
         let mut s = Sink::Memory(Default::default(), 0);
-        s.record(&records_for(&plan.eligible, &plan.attached, &specs))?;
+        s.record(&prior)?;
         s
     };
     writeln!(
