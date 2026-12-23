@@ -6,6 +6,11 @@
 //!
 //! All three are on the `protected` router and require a Bearer token; the
 //! `GET` was anonymous until PR-03's router inversion.
+//!
+//! An activity is attributed to the caller, or to an agent the caller speaks
+//! for ([`epigraph_db::AgentRepository::speaks_for`]), and only they may
+//! complete it. Both writes run on a connection stamped with the caller's
+//! viewer.
 
 use crate::errors::ApiError;
 use crate::state::AppState;
@@ -53,13 +58,36 @@ const VALID_ACTIVITY_TYPES: &[&str] = &["extraction", "ingestion", "reasoning", 
 // HANDLERS (db feature)
 // =============================================================================
 
+/// Whether the authenticated caller is `agent`, or the human `agent` acts for
+/// through a live operator binding.
+#[cfg(feature = "db")]
+async fn speaks_for(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    agent: Uuid,
+) -> Result<bool, ApiError> {
+    let Some(caller) = viewer.principal() else {
+        return Ok(false);
+    };
+    let speaks = epigraph_db::AgentRepository::speaks_for(&mut *conn, caller, &[agent]).await?;
+    Ok(speaks.contains_key(&agent))
+}
+
 /// Create a new activity record.
 ///
 /// `POST /api/v1/activities`
+///
+/// `agent_id` defaults to the caller. The response carries the agent the row
+/// was stored with.
+///
+/// # Errors
+/// 400 for an unknown `activity_type`; 403, with nothing written, for an
+/// `agent_id` the caller does not speak for.
 #[cfg(feature = "db")]
 pub async fn create_activity(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
     _scope: crate::middleware::bearer::RequireScopeWrite,
+    crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Json(request): Json<CreateActivityRequest>,
 ) -> Result<(StatusCode, Json<ActivityResponse>), ApiError> {
@@ -74,19 +102,34 @@ pub async fn create_activity(
         });
     }
 
-    let pool = &state.db_pool;
     let started_at = chrono::Utc::now();
     let properties = request.properties;
 
+    let mut tx = state.write_as(&viewer, "create_activity").await?;
+    let Some(agent_id) = request.agent_id.or(viewer.principal()) else {
+        return Err(ApiError::Forbidden {
+            reason: "an activity needs an authenticated caller".to_string(),
+        });
+    };
+    if !speaks_for(&mut tx, &viewer, agent_id).await? {
+        return Err(ApiError::Forbidden {
+            reason: "the caller does not speak for the agent named in agent_id; \
+                     nothing was written"
+                .to_string(),
+        });
+    }
     let id = epigraph_db::ActivityRepository::create(
-        pool,
+        &mut *tx,
         &request.activity_type,
         started_at,
-        request.agent_id,
+        Some(agent_id),
         request.description.as_deref(),
         properties.clone(),
     )
     .await?;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the activity: {e}"),
+    })?;
 
     Ok((
         StatusCode::CREATED,
@@ -95,7 +138,7 @@ pub async fn create_activity(
             activity_type: request.activity_type,
             started_at: started_at.to_rfc3339(),
             ended_at: None,
-            agent_id: request.agent_id,
+            agent_id: Some(agent_id),
             description: request.description,
             properties,
         }),
@@ -133,18 +176,42 @@ pub async fn get_activity(
 /// Mark an activity as completed.
 ///
 /// `PUT /api/v1/activities/:id/complete`
+///
+/// # Errors
+/// 404 when there is no such activity; 403, with nothing written, when the
+/// caller does not speak for the activity's agent, or it records none.
 #[cfg(feature = "db")]
 pub async fn complete_activity(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
     _scope: crate::middleware::bearer::RequireScopeWrite,
+    crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(request): Json<CompleteActivityRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let pool = &state.db_pool;
     let ended_at = chrono::Utc::now();
 
-    epigraph_db::ActivityRepository::complete(pool, id, ended_at, request.properties).await?;
+    let mut tx = state.write_as(&viewer, "complete_activity").await?;
+    let activity = epigraph_db::ActivityRepository::get_by_id(&mut *tx, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound {
+            entity: "activity".to_string(),
+            id: id.to_string(),
+        })?;
+    let allowed = match activity.agent_id {
+        Some(agent) => speaks_for(&mut tx, &viewer, agent).await?,
+        None => false,
+    };
+    if !allowed {
+        return Err(ApiError::Forbidden {
+            reason: "the caller does not speak for this activity's agent; nothing was written"
+                .to_string(),
+        });
+    }
+    epigraph_db::ActivityRepository::complete(&mut *tx, id, ended_at, request.properties).await?;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the activity: {e}"),
+    })?;
 
     Ok(Json(serde_json::json!({
         "id": id,

@@ -43,7 +43,6 @@
 //! | claims.rs | create_claim | claim -> trace HAS_TRACE | no | structural |
 //! | claims.rs | create_claim | claim -> evidence DERIVED_FROM | yes | holds a `Viewer`; a post-commit best-effort statement; conversion deferred (no direct test harness for the signed create path yet) |
 //! | community.rs | add_member | perspective -> community MEMBER_OF | no | structural |
-//! | perspective.rs | create_perspective | perspective -> agent PERSPECTIVE_OF | no |
 //! | spans.rs | close_span | span -> claim generated | no |
 //! | spans.rs | close_span | span -> claim uses_evidence | no |
 //!
@@ -154,7 +153,6 @@ const UNSTAMPED: &[(&str, usize)] = &[
     // `experiment_loop.rs` (4) left with the D1127c-03 conversion: `create_experiment`,
     // `submit_results` and `analyze_result` write their edges on the caller's
     // viewer-stamped transaction, so the file has no raw-pool edge write to count.
-    ("perspective.rs", 1),
     // 3 -> 2 (backlog 1dea9589): `create_span`'s attributed_to edge is written
     // on the caller's stamped transaction. `close_span`'s two remain.
     ("spans.rs", 2),
