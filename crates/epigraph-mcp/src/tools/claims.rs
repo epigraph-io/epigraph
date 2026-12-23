@@ -1045,6 +1045,15 @@ pub async fn get_claim(
     let classification = ClaimRepository::get_classification(&mut *read, viewer, id)
         .await
         .map_err(internal_error)?;
+    // The open challenges on it this caller can read, always (possibly 0): a
+    // reader's cue to call `list_challenges`, with no effect on belief
+    // (backlog 9bc507f2).
+    let open_challenge_count =
+        epigraph_db::ChallengeRepository::open_counts_by_claim_ids(&mut *read, viewer, &[id])
+            .await
+            .map_err(internal_error)?
+            .remove(&id)
+            .unwrap_or(0);
     // The typed retirement record (migration 398; backlog 5f0c974a): which
     // relation a retired claim's retirement asserts and, for a retraction,
     // the retracting claim, which is named only when this caller may read it.
@@ -1153,6 +1162,7 @@ pub async fn get_claim(
         #[serde(flatten)]
         claim: ClaimResponse,
         classification: Option<String>,
+        open_challenge_count: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
         lensed_belief: Option<LensedBelief>,
         source_urls: Vec<String>,
@@ -1181,6 +1191,7 @@ pub async fn get_claim(
             belief_score: None,
         },
         classification,
+        open_challenge_count,
         lensed_belief,
         source_urls,
         datasets,

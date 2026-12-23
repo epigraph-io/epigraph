@@ -463,6 +463,14 @@ pub struct RecallResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contesting_claim_ids: Vec<uuid::Uuid>,
 
+    /// Open challenges (`pending`, `under_review`) on this claim that the
+    /// caller can read; `list_challenges` returns them (backlog 9bc507f2).
+    /// Apart from `dispute_count` on purpose: an open challenge is an
+    /// unapproved objection, so it does not set `is_contested`, and no filter,
+    /// rank or partition reads it. Omitted when `0` and on workflow hits.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub open_challenge_count: u32,
+
     /// `true` when `recall` moved this hit below a candidate for the same page
     /// that replaced its value: it is the source of an in-force `shifted_to`
     /// edge to that current claim (backlog 3e52ecff). The move runs before
@@ -1436,6 +1444,7 @@ pub async fn recall_post_embed(
                             dispute_count: 0,
                             is_contested: false,
                             contesting_claim_ids: Vec::new(),
+                            open_challenge_count: 0,
                             deranked_by_shift: deranked_by_shift.contains(&hit.claim_id),
                             // The claim's real creation instant, straight off
                             // the row `get_by_id` already fetched — no extra
@@ -1479,6 +1488,7 @@ pub async fn recall_post_embed(
                         dispute_count: 0,
                         is_contested: false,
                         contesting_claim_ids: Vec::new(),
+                        open_challenge_count: 0,
                         // Succession is a claim relation; a workflow hit is
                         // never moved by it.
                         deranked_by_shift: false,
@@ -1671,6 +1681,38 @@ pub async fn recall_post_embed(
                 tracing::warn!(
                     error = %e,
                     "diversity filter failed; serving the page without it"
+                );
+            }
+        }
+    }
+
+    // Open challenges (backlog 9bc507f2), once per page, after every filter so
+    // the count cannot change which hits are served. Degrade-not-fail, like the
+    // dispute post-pass.
+    {
+        let claim_ids: Vec<uuid::Uuid> = results
+            .iter()
+            .filter(|r| r.result_type.is_none()) // workflows aren't claims
+            .filter_map(|r| uuid::Uuid::parse_str(&r.claim_id).ok())
+            .collect();
+        match epigraph_db::ChallengeRepository::open_counts_by_claim_ids(
+            &mut *read, viewer, &claim_ids,
+        )
+        .await
+        {
+            Ok(counts) => {
+                for r in results.iter_mut().filter(|r| r.result_type.is_none()) {
+                    let open = uuid::Uuid::parse_str(&r.claim_id)
+                        .ok()
+                        .and_then(|id| counts.get(&id).copied())
+                        .unwrap_or(0);
+                    r.open_challenge_count = u32::try_from(open).unwrap_or(u32::MAX);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "open-challenge count failed; serving page without it"
                 );
             }
         }

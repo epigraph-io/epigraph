@@ -225,6 +225,10 @@ server's working directory. It is the same writer, with the same contract, as
 [ingest_document_inline](#ingest_document_inline); everything in that section
 applies, with these differences:
 
+- Stdio only. The file is read from the server's own disk, so over HTTP every
+  call is refused, before the path is read and with the same answer whatever
+  the path is. Pass the extraction to
+  [ingest_document_inline](#ingest_document_inline) instead.
 - A synchronous error means nothing was written, the paper row included. The
   errors are a write-authority refusal, a relationship path that names no node
   (see [ingest_document_inline](#ingest_document_inline)), the verbatim guard,
@@ -1412,6 +1416,13 @@ with another workflow, a re-ingest) keeps its creator's edge and gets none.
 
 ## get_claim
 
+**open_challenge_count.** How many open challenges (`pending` or
+`under_review`) the claim carries that you may read: the open rows
+`list_challenges` returns to you. Always present, 0 when there is none. A
+challenge you may not read is not counted, so 0 does not say that nobody
+objects. An open challenge is an objection nobody has settled yet, so it
+changes no belief and no `classification`.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
@@ -1754,6 +1765,12 @@ top_evicted_ids, saturated}`, outside `results`.
 - *Effect on the rest of the response.* `results` and `historical` are
   unchanged by the flag. The audit row records the flag and the ids it
   disclosed.
+
+**open_challenge_count.** On a claim hit, how many open challenges it carries
+that you may read, as on [get_claim](#get_claim). Omitted when there is none
+and on workflow hits. It is counted after every filter and is separate from
+`dispute_count`: it does not set `is_contested`, so `exclude_contested`,
+`epistemic_partition` and the ranking ignore it.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
