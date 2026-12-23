@@ -1577,14 +1577,13 @@ receives nothing.
   by the caller only.
 - **The VOI score is scoped to the hypothesis's readers.** `voi.score`,
   `voi.neighbor_count`, `voi.avg_belief_gap` and `neighborhood_size`
-  aggregate an embedding-neighbourhood scan of `claims`, and the score is
-  cached in the claim's `properties->>'voi_score'`, where every reader of the
-  hypothesis sees it. A neighbour (and the edge that grounds it) therefore
-  counts only when those readers may read it. A hypothesis created over HTTP
-  is public, so only public neighbours count and every caller gets the same
-  number for the same statement. The `hypothesis create` command follows the
-  same rule: `--public` counts public neighbours, `--group <uuid>` also counts
-  that group's. Scores cached before this rule are not recomputed.
+  aggregate an embedding-neighbourhood scan of `claims`. The score is computed
+  once, when the hypothesis is created, from the neighbours (and the edges that
+  ground them) that the readers it is created for may read, and is kept in the
+  claim's `properties->>'voi_score'`. A hypothesis created over HTTP is public,
+  so public neighbours count. The `hypothesis create` command follows the same
+  rule: `--public` counts public neighbours, `--group <uuid>` also counts that
+  group's.
 - **A measurement's `source` is a claim the hypothesis's readers may read.**
   `POST /api/v1/experiments/:eid/results/:rid/analyze` stores the measurements
   in evidence on the hypothesis. A `source` that is a claim id must therefore
