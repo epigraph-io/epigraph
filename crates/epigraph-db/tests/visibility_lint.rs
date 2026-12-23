@@ -831,6 +831,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_in_force",
+        "`is_in_force` on the row held FOR SHARE: READ of one `edges` row by primary key, \
+         returning only whether it is in force. Its caller is the DS edge-factor wire, about \
+         to store that edge's BBA; `edges_tenancy` on the stamped connection backstops the \
+         read, and its UPDATE arm the lock.",
+    ),
+    (
+        "edge.rs",
         "reaches_in_force_conn",
         "READ of `edges` only, returning one boolean: whether one node reaches another along \
          in-force edges of the named relationships (backlog 41d7b27a, the cycle guard for \
@@ -6586,6 +6594,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_exact_vector_scan",
             "begin_iterative_hnsw",
         ],
+    ),
+    // write: the `FOR UPDATE` row lock before the backfill's `{WRITABLE}` update; it returns
+    // nothing.
+    (
+        "claim.rs",
+        "store_backfilled_embedding",
+        &["sqlx::query(SELECT).fetch_optional"],
     ),
     // write: the `FOR UPDATE` row lock before the `{WRITABLE}` update; it returns nothing.
     (

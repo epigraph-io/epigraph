@@ -1992,6 +1992,52 @@ async fn an_undo_reports_a_holder_deleted_since_the_sweep_as_missing(pool: PgPoo
     l.drop(&pool).await;
 }
 
+/// An edge retracted since the sweep: a retraction deletes the edge's BBAs, so
+/// the undo leaves its row out, names it and holds its holder's cache back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_undo_leaves_out_the_row_of_an_edge_retracted_since(pool: PgPool) {
+    let w = world(&pool).await;
+    let l = Logins::new(&pool).await;
+    let dir = TempDir::new();
+    let agent = w.owner.to_string();
+    let (snap, snapshot) = applied(&dir, &l, &agent).await;
+    let row = deleted_row_of(&snapshot, w.lonely);
+    let swept = cache(&pool, w.lonely).await;
+    sqlx::query("UPDATE edges SET valid_to = now() WHERE target_id = $1")
+        .bind(w.lonely)
+        .execute(&pool)
+        .await
+        .expect("retract the edge since the sweep");
+
+    let report = dir.path("undo.json");
+    let r = run(
+        SWEEP,
+        &dir.0,
+        &owned(&undo_to(&snap, &report, &agent, "k10r retracted undo")),
+        &l.app,
+        Some(&l.maint),
+    );
+    assert!(r.ok(), "{r}");
+    assert!(
+        !exists(&pool, row).await,
+        "the retracted edge's row is back"
+    );
+    assert_eq!(cache(&pool, w.lonely).await, swept, "nor is its mass");
+    let out = read_report(&report);
+    assert_eq!(
+        id_list(&out["rows"]["edge_retracted_since"]),
+        vec![row.to_string()],
+        "{out}"
+    );
+    assert_eq!(id_list(&out["rows"]["restored"]).len(), 2, "{out}");
+    assert_eq!(
+        id_list(&out["caches_held_back"]),
+        vec![w.lonely.to_string()],
+        "{out}"
+    );
+    l.drop(&pool).await;
+}
+
 /// A row written since the sweep under a deleted row's ID (another claim,
 /// another key): the deleted row is not re-inserted, the undo reports it
 /// `superseded_since_sweep`, and the newer row is untouched.

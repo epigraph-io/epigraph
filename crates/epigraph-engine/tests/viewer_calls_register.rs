@@ -268,7 +268,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // derive (the source interval and its locality) + write (the frame
     // assignment and the BBA in the edge's slot) + calibration + keyed (the
-    // stored row's cache admissibility, R-22's viewer-free rule). The body
+    // stored row's cache admissibility, R-22's viewer-free rule; whether the
+    // edge to wire is in force). The body
     // moved into the refold-policy form (`TargetRefold`, backlog 2ab4d695);
     // `auto_wire_ds_for_edge` delegates to it with the viewer.
     (
@@ -276,6 +277,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "auto_wire_ds_for_edge_with",
         &[
             "DerivationScopeRepository::cache_admissible",
+            "EdgeRepository::lock_in_force",
             "FrameRepository::assign_claim",
             "MassFunctionRepository::store_in_slot",
             "edge_intra_locality_factor",

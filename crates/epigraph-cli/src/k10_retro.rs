@@ -41,7 +41,9 @@
 //!
 //! [`restore_rows`] re-inserts each deleted row from its stored image
 //! (`to_jsonb(row)::text`, every column exact) where neither its id nor its
-//! upsert key is taken; the binary then restores the holders' caches by
+//! upsert key is taken and its edge was not retracted since the sweep (a
+//! retraction deletes the edge's BBAs, so a row put back after it would be
+//! mass nothing withdraws again); the binary then restores the holders' caches by
 //! compare-and-set from the snapshot's wave records
 //! (`belief_cache::restore_wave`), only for holders whose every row came
 //! back. Last in, first out: rows before caches. Nothing is re-derived.
@@ -615,6 +617,10 @@ pub struct RowRestoreReport {
     pub superseded_since_sweep: Vec<Uuid>,
     /// Its holder claim no longer exists.
     pub missing: Vec<Uuid>,
+    /// Its edge was in force when the row was deleted and is retracted, or
+    /// gone, now: left out.
+    #[serde(default)]
+    pub edge_retracted_since: Vec<Uuid>,
     /// The insert failed (a referenced row gone, a guard): left alone, with
     /// the error.
     pub failed: Vec<(Uuid, String)>,
@@ -640,6 +646,16 @@ impl RowRestoreReport {
         whole
     }
 }
+
+/// Whether the row's edge was retracted after `$2`, when the row was deleted.
+/// The edge row is held until the caller's transaction ends, so a retraction
+/// either is seen here or starts after the row is back and deletes it. An edge
+/// already out of force at `$2` held its row then, and the undo puts back what
+/// was there. The clock, not `now()`: a retraction may have begun after this
+/// transaction did.
+const EDGE_RETRACTED_SINCE_SQL: &str = r#"-- VISIBILITY-EXEMPT: an undo of deleted edge BBAs runs on the privileged maintenance connection only.
+SELECT COALESCE(e.valid_to > $2 AND e.valid_to <= clock_timestamp(), false)
+  FROM edges e WHERE e.id = $1 FOR SHARE"#;
 
 /// Re-insert the row from its image where neither its id nor its upsert key
 /// is taken and its holder exists. `INSERT ... SELECT` from the image, so
@@ -690,7 +706,8 @@ fn row_image(d: &DeletedEdgeBba) -> String {
 }
 
 /// The row half of the undo: re-insert every deleted row (last deleted
-/// first) from its image, in ONE transaction on `conn`, each in its own
+/// first) whose edge was not retracted after `at` (when the sweep ran) from
+/// its image, in ONE transaction on `conn`, each in its own
 /// savepoint so one failure is reported alone. With `dry_run` the whole
 /// transaction is rolled back. A non-dry run that restored anything appends
 /// one audit row in the same transaction. An undo that re-inserts no row but
@@ -703,12 +720,13 @@ fn row_image(d: &DeletedEdgeBba) -> String {
 pub async fn restore_rows(
     conn: &mut sqlx::PgConnection,
     deleted: &[DeletedEdgeBba],
+    at: DateTime<Utc>,
     operator: &Operator,
     snapshot_audit: Option<Uuid>,
     dry_run: bool,
 ) -> anyhow::Result<RowRestoreReport> {
     let mut tx = conn.begin().await?;
-    let report = reinsert_rows(&mut tx, deleted).await?;
+    let report = reinsert_rows(&mut tx, deleted, at).await?;
     if dry_run {
         tx.rollback().await?;
         return Ok(report);
@@ -726,6 +744,7 @@ pub async fn restore_rows(
                 "rows_already_restored": report.already_restored,
                 "rows_superseded_since_sweep": report.superseded_since_sweep,
                 "rows_missing": report.missing,
+                "rows_edge_retracted_since": report.edge_retracted_since,
                 "rows_failed": report.failed.iter().map(|(id, _)| id).collect::<Vec<_>>(),
             }),
         )
@@ -738,7 +757,8 @@ pub async fn restore_rows(
 /// The re-insert step of [`restore_rows`], on a transaction the CALLER owns
 /// and ends, writing no audit row: every deleted row (last deleted first)
 /// from its image, each in its own savepoint so one failure is reported
-/// alone. For another verb's undo that re-inserts edge-keyed BBA images taken
+/// alone. A row whose edge was retracted after `at` (when the rows were
+/// deleted) is left out. For another verb's undo that re-inserts edge-keyed BBA images taken
 /// by [`sweep_retired_source_bbas`] and records the act in its own audit row
 /// (`epigraph-operator withdraw-claims-reverse`).
 ///
@@ -747,11 +767,42 @@ pub async fn restore_rows(
 pub async fn reinsert_rows(
     tx: &mut sqlx::PgConnection,
     deleted: &[DeletedEdgeBba],
+    at: DateTime<Utc>,
 ) -> anyhow::Result<RowRestoreReport> {
     let mut report = RowRestoreReport::default();
     for d in deleted.iter().rev() {
         let image = row_image(d);
         let mut sp = Acquire::begin(&mut *tx).await?;
+        match sqlx::query_scalar::<_, bool>(EDGE_RETRACTED_SINCE_SQL)
+            .bind(d.edge_id)
+            .bind(at)
+            .fetch_optional(&mut *sp)
+            .await
+        {
+            Ok(Some(false)) => {}
+            Ok(edge) => {
+                sp.rollback().await?;
+                // An edge that is gone went with its holder, or by itself.
+                let holder: bool = sqlx::query_scalar(
+                    "-- VISIBILITY-EXEMPT: privileged maintenance connection only.\n\
+                     SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1)",
+                )
+                .bind(d.holder_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if edge.is_some() || holder {
+                    report.edge_retracted_since.push(d.id);
+                } else {
+                    report.missing.push(d.id);
+                }
+                continue;
+            }
+            Err(e) => {
+                sp.rollback().await?;
+                report.failed.push((d.id, e.to_string()));
+                continue;
+            }
+        }
         match sqlx::query_scalar::<_, Uuid>(RESTORE_ROW_SQL)
             .bind(&image)
             .fetch_optional(&mut *sp)
@@ -845,6 +896,7 @@ pub async fn audit_cache_undo(
             "rows_already_restored": rows.already_restored,
             "rows_superseded_since_sweep": rows.superseded_since_sweep,
             "rows_missing": rows.missing,
+            "rows_edge_retracted_since": rows.edge_retracted_since,
             "rows_failed": rows.failed.iter().map(|(id, _)| id).collect::<Vec<_>>(),
             "caches": cache_buckets,
         }),

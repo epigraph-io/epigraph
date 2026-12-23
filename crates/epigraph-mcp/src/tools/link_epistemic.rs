@@ -569,6 +569,7 @@ pub(crate) async fn wire_link_belief(
         Some(EdgeFactorOutcome::NonEpistemic) => Some("structural_relationship"),
         Some(EdgeFactorOutcome::Vacuous) => Some("vacuous_source_mass"),
         Some(EdgeFactorOutcome::Candidate) => Some("candidate_not_committed"),
+        Some(EdgeFactorOutcome::NotInForce) => Some("edge_retracted"),
         None if in_force == Some(false) => Some("edge_retracted"),
         None if already_wired == Some(true) => Some("already_wired"),
         None => Some("refused_or_failed"),

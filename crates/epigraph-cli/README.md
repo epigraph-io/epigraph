@@ -60,10 +60,10 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `r131_factor_mint` | one-shot | Mints the missing BP factors of factorless claim-to-claim `corroborates`/`refutes` edges (backlog `5094766c`). |
 | `decomposes_to_factor_sweep` | one-shot | Exports and deletes the BP factors of `decomposes_to` edges minted before migration 262 (backlog `444b1f4a`). *Undo path:* its `--restore` mode is the factor-restore step of the migration 262 undo runbook (`docs/runbooks/262-undo.sql`). |
 | `sweep_retired_source_bbas` | one-shot | Retroactively removes the BBAs retired claims froze onto current claims, with dry run and undo. |
-| `backfill_factors` | one-shot | Tier A factor backfill (evidence phase, edge rewire phases). |
+| `backfill_factors` | one-shot | Tier A factor backfill (evidence phase, edge rewire phases). `--limit`/`--offset` page the evidence and edge phases by claim; exit 1 when a row failed. |
 | `restore_edge_factors` | one-shot | Undoes a targeted edge-factor rewire's row writes by compare-and-swap. *Undo path* of `backfill_factors`'s rewire phases. |
 | `refresh_truth_mirrors` | one-shot | Compare-and-set refresh of `claims.truth_value` copies of an old belief cache, from recompute wave files, and its undo. |
-| `retire_match_candidates` | one-shot | Retires listed match candidates and retracts the evidential edges they promoted (a same-source provenance leak). |
+| `retire_match_candidates` | one-shot | Retires listed match candidates and retracts the evidential edges they promoted (a same-source provenance leak), all or nothing, with a new undo record per run. |
 | `backfill_evidence_type` | one-shot | Types legacy mass-function rows whose provenance determines their evidence type (backlog `bc06ec6f`). |
 | `replay_beta_track` | one-shot | Rebuilds the Beta-Bernoulli track of claims still on the prior by replaying their BBAs. |
 | `rebuild_moved_beta_tracks` | one-shot | Rebuilds the Beta-Bernoulli track of claims moved to a new audience before the act rebuilt it (backlog `6e4ff46e`). |
@@ -81,7 +81,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `bridge_sweep` | experiment | Bridges many disconnected components, with a combined spine-destination report. |
 | `calibrate_matcher` | experiment | SciFact-driven calibration harness for the cross-source matcher thresholds. |
 | `contamination_split` | experiment | Post-sweep contamination split of a cross-source run's pairs. |
-| `reembed` | experiment | Batch re-embedding at 3072 dimensions for side-by-side large-model experiments. |
+| `reembed` | experiment | Batch re-embedding at 3072 dimensions for side-by-side large-model experiments. Needs `OPENAI_API_KEY`. |
 | `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. |
 | `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. |
 | `method_search` | experiment | Web search for experimental method evidence for a hypothesis. |
