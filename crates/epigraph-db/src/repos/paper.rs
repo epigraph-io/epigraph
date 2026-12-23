@@ -1037,9 +1037,12 @@ impl PaperRepository {
     /// never as a plain author: the same predicate the agent card counts by
     /// ([`crate::agent_lookup::authorship_pending_sql`]).
     ///
-    /// One row per authorship EDGE: every principal whose ingest names an
-    /// author keeps an edge of its own (`crate::ingest_written`), so an author
-    /// two principals' ingests named is listed once per principal, each row
+    /// One row per author and INGEST PRINCIPAL: every principal whose ingest
+    /// names an author keeps an edge of its own (`crate::ingest_written`), and
+    /// where one principal has several in-force edges for one author (two rows
+    /// of a document merged into one) the author is listed from the edge not
+    /// awaiting countersignature, then the oldest. An author two principals'
+    /// ingests named is listed once per principal, each row
     /// with its own `written_by`. A reader groups by `written_by`; it never
     /// shows one principal's rows beside another's claims.
     ///
@@ -1085,17 +1088,25 @@ impl PaperRepository {
     ) -> Result<Vec<PaperAuthorListing>, DbError> {
         let sql = viewer.splice(
             &format!(
-                "SELECT {columns} \
-                   FROM edges e \
-                   JOIN agents a ON a.id = e.source_id \
-                  WHERE e.target_id = $1 AND {authored} \
-                    AND ($2::text IS NULL OR {written_by} = $2::text) \
-                    /* {{EDGE_VISIBILITY:e}} */ \
-                  ORDER BY {order} \
+                "SELECT d.agent, d.name, d.position, d.role, d.affiliations, \
+                        d.pending, d.ingested_by, d.written_by \
+                   FROM (SELECT DISTINCT ON (e.source_id, {written_by}) \
+                                {columns}, {pos}, e.created_at, e.id \
+                           FROM edges e \
+                           JOIN agents a ON a.id = e.source_id \
+                          WHERE e.target_id = $1 AND {authored} \
+                            AND ($2::text IS NULL OR {written_by} = $2::text) \
+                            /* {{EDGE_VISIBILITY:e}} */ \
+                          ORDER BY e.source_id, {written_by}, {pending}, \
+                                   e.created_at, e.id) \
+                        AS d(agent, name, position, role, affiliations, pending, \
+                             ingested_by, written_by, pos, at, edge) \
+                  ORDER BY d.pos NULLS LAST, d.at, d.edge \
                   LIMIT $3",
                 columns = author_listing_columns(),
                 authored = authored_in_force_readable(),
-                order = AUTHOR_LISTING_ORDER,
+                pos = AUTHOR_LISTING_POSITION,
+                pending = crate::agent_lookup::authorship_pending_sql("e"),
                 written_by = crate::repos::ingest_written::ingest_written_by_sql("e"),
             ),
             4,
@@ -2115,10 +2126,6 @@ fn authored_in_force_readable() -> String {
 /// integer.
 const AUTHOR_LISTING_POSITION: &str = "CASE WHEN e.properties ->> 'position' ~ '^[0-9]{1,9}$' \
      THEN (e.properties ->> 'position')::bigint END";
-
-/// The listing order: the extraction's position (missing last), then age.
-const AUTHOR_LISTING_ORDER: &str = "CASE WHEN e.properties ->> 'position' ~ '^[0-9]{1,9}$' \
-     THEN (e.properties ->> 'position')::bigint END NULLS LAST, e.created_at, e.id";
 
 type AuthorListingRow = (
     Uuid,
