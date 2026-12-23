@@ -1,5 +1,5 @@
-//! `epigraph-operator agent-scopes list|grant|revoke|seed|reverse` (backlog
-//! 4331effc, over migration 356's `agent_scopes`), driven through the real
+//! `epigraph-operator agent-scopes list|grant|revoke|handover|seed|reverse`
+//! (backlogs 4331effc and 88195c94, over migration 356's `agent_scopes`), driven through the real
 //! binary against a `#[sqlx::test]` database migrated 001 -> head, as a real
 //! NOSUPERUSER maintenance login.
 //!
@@ -28,7 +28,12 @@
 //!   370's, reads only registered operators and catalogued role nodes;
 //! * `reverse` re-grants a revoked row from the RECORD's window, not the
 //!   manifest line's (a manifest with its `valid_to` dropped still re-grants
-//!   the row's end date).
+//!   the row's end date);
+//! * provisioning a newly registered identity: its personal group and the
+//!   three default classes are declared by a maintenance login, exactly;
+//! * `handover` moves what rides one role attachment to another agent's live
+//!   attachment of the same role and nothing else, all or nothing; a
+//!   registration's succession copy carries NO scope until it is run.
 
 mod viewer_fixture;
 
@@ -903,4 +908,538 @@ async fn seed_follows_the_live_guard_for_a_default_typed_agent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("drop role");
+}
+
+const FOLDER: &str = "ags-handover";
+
+/// Define `role` over a new team group, attached agents only; returns the group.
+async fn attached_role(pool: &PgPool, role: &'static str) -> Uuid {
+    let (owner, _) = fixture::seed_human_operator(pool, &format!("ags-owner-{role}")).await;
+    fixture::as_role(pool, "epigraph_maintenance", move |mut c| async move {
+        let group: Uuid =
+            sqlx::query_scalar("SELECT public.epigraph_create_team_group($1, $2, 'scope test')")
+                .bind(format!("Synthetic Scope Team {role}"))
+                .bind(owner)
+                .fetch_one(&mut *c)
+                .await
+                .expect("create the team group");
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT public.epigraph_define_group_role($1, 'synthetic', $2, 'writer', \
+                    'attached_agents'::text, 'scope test')",
+        )
+        .bind(role)
+        .bind(group)
+        .fetch_one(&mut *c)
+        .await
+        .expect("define the role");
+        (c, group)
+    })
+    .await
+}
+
+/// Register an identity through the attestor, naming `parent`.
+async fn register(pool: &PgPool, parent: Option<Uuid>) -> Uuid {
+    let key = [
+        Uuid::new_v4().as_bytes().to_vec(),
+        Uuid::new_v4().as_bytes().to_vec(),
+    ]
+    .concat();
+    let hash = blake3::hash(&key).to_hex().to_string();
+    fixture::as_role(
+        pool,
+        "epigraph_identity_attestor",
+        move |mut c| async move {
+            let id: Uuid = sqlx::query_scalar(
+                "SELECT agent_id FROM public.epigraph_register_agent_identity( \
+                 $1, $2, 'test-model-scopes', $3, $4, NULL, $5)",
+            )
+            .bind(&key)
+            .bind(parent)
+            .bind(&hash)
+            .bind(FOLDER)
+            .bind(serde_json::json!({"in_prompt": {}}))
+            .fetch_one(&mut *c)
+            .await
+            .expect("the attestor registers the identity");
+            (c, id)
+        },
+    )
+    .await
+}
+
+/// Attach `agent` to `role` for `from`..`to` seconds from now.
+async fn attach(
+    pool: &PgPool,
+    role: &'static str,
+    agent: Uuid,
+    from: Option<f64>,
+    to: Option<f64>,
+) -> Uuid {
+    fixture::as_role(pool, "epigraph_maintenance", move |mut c| async move {
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT public.epigraph_attach_agent_to_role($1, $2, \
+                    now() + make_interval(secs => $3), now() + make_interval(secs => $4), \
+                    'scope test')",
+        )
+        .bind(role)
+        .bind(agent)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&mut *c)
+        .await
+        .expect("attach the agent");
+        (c, id)
+    })
+    .await
+}
+
+async fn detach(pool: &PgPool, role: &'static str, agent: Uuid) {
+    fixture::as_role(pool, "epigraph_maintenance", move |mut c| async move {
+        sqlx::query("SELECT * FROM public.epigraph_detach_agent_from_role($1, $2, 'scope test')")
+            .bind(role)
+            .bind(agent)
+            .execute(&mut *c)
+            .await
+            .expect("detach the agent");
+        (c, ())
+    })
+    .await;
+}
+
+/// Declare one scope through the grant definer.
+async fn declare(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    class: &'static str,
+    window: (Option<f64>, Option<f64>),
+    attachment: Option<Uuid>,
+) -> Uuid {
+    fixture::as_role(pool, "epigraph_maintenance", move |mut c| async move {
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT public.epigraph_agent_scope_grant($1, $2, $3, 'declared', \
+                    now() + make_interval(secs => $4), now() + make_interval(secs => $5), $6)",
+        )
+        .bind(agent)
+        .bind(group)
+        .bind(class)
+        .bind(window.0)
+        .bind(window.1)
+        .bind(attachment)
+        .fetch_one(&mut *c)
+        .await
+        .expect("declare the scope");
+        (c, id)
+    })
+    .await
+}
+
+type Held = (
+    Uuid,
+    String,
+    Option<Uuid>,
+    Option<chrono::DateTime<chrono::Utc>>,
+);
+
+/// An agent's un-revoked rows: (group, class, attachment, end).
+async fn held(pool: &PgPool, agent: Uuid) -> Vec<Held> {
+    sqlx::query_as(
+        "SELECT group_id, action_class, role_attachment_id, valid_to FROM agent_scopes \
+          WHERE agent_id = $1 AND revoked_at IS NULL ORDER BY action_class, group_id",
+    )
+    .bind(agent)
+    .fetch_all(pool)
+    .await
+    .expect("agent_scopes")
+}
+
+fn run_handover(from: Uuid, to: Uuid, manifest: Option<&Path>, dsn: &str) -> Run {
+    let (from, to) = (from.to_string(), to.to_string());
+    let mut args = vec![
+        "agent-scopes",
+        "handover",
+        "--from-attachment",
+        &from,
+        "--to-attachment",
+        &to,
+        "--reason",
+        "role handover",
+    ];
+    if let Some(m) = manifest {
+        args.extend(["--apply", "--manifest-out", m.to_str().expect("utf-8")]);
+    }
+    run_dsn(&args, dsn)
+}
+
+async fn drop_login(pool: &PgPool, role: &str) {
+    sqlx::query(&format!("DROP ROLE {role}"))
+        .execute(pool)
+        .await
+        .expect("drop role");
+}
+
+/// Provisioning on the migrated schema: registration declares nothing; the
+/// maintenance login may create the personal group and declare the three
+/// default classes in it, and exactly those rows exist.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_provisioned_identity_holds_exactly_the_scopes_declared_for_it(pool: PgPool) {
+    let agent = register(&pool, None).await;
+    assert_eq!(
+        totals(&pool).await,
+        (0, 0, 0),
+        "a registration declares none"
+    );
+    let (role, dsn) = maintenance_login(&pool).await;
+
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(&dsn)
+        .await
+        .expect("connect as the maintenance login");
+    let personal: Uuid = sqlx::query_scalar("SELECT public.epigraph_ensure_personal_group($1)")
+        .bind(agent)
+        .fetch_one(&mut conn)
+        .await
+        .expect("the maintenance login may create the personal group");
+    sqlx::Connection::close(conn).await.expect("close");
+
+    let (a, g) = (agent.to_string(), personal.to_string());
+    let m = tmp("provision");
+    let done = run_dsn(
+        &[
+            "agent-scopes",
+            "grant",
+            "--agent",
+            &a,
+            "--group",
+            &g,
+            "--class",
+            "claim_write",
+            "--class",
+            "evidence_write",
+            "--class",
+            "edge_write",
+            "--reason",
+            "provisioned",
+            "--apply",
+            "--manifest-out",
+            m.to_str().expect("utf-8"),
+        ],
+        &dsn,
+    );
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert_eq!(
+        live_scopes(&pool, &[agent]).await,
+        BTreeMap::from([(
+            (agent, personal),
+            set(&["claim_write", "evidence_write", "edge_write"])
+        )])
+    );
+    assert_eq!(totals(&pool).await, (3, 3, 0));
+    let _ = std::fs::remove_file(&m);
+    drop_login(&pool, &role).await;
+}
+
+/// What a handover moves, what it leaves, and its reverse.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_handover_moves_exactly_the_scopes_riding_the_old_attachment(pool: PgPool) {
+    let team = attached_role(&pool, "role:ags-one").await;
+    let other_team = attached_role(&pool, "role:ags-two").await;
+    let (old, new) = (register(&pool, None).await, register(&pool, None).await);
+    let old_att = attach(&pool, "role:ags-one", old, None, None).await;
+    let old_other = attach(&pool, "role:ags-two", old, None, None).await;
+    let new_att = attach(&pool, "role:ags-one", new, None, Some(86_400.0)).await;
+
+    declare(&pool, old, team, "claim_write", (None, None), Some(old_att)).await;
+    declare(
+        &pool,
+        old,
+        team,
+        "edge_write",
+        (Some(3_600.0), Some(7_200.0)),
+        Some(old_att),
+    )
+    .await;
+    declare(
+        &pool,
+        old,
+        team,
+        "evidence_write",
+        (None, None),
+        Some(old_att),
+    )
+    .await;
+    declare(
+        &pool,
+        old,
+        team,
+        "label_write",
+        (None, Some(0.5)),
+        Some(old_att),
+    )
+    .await;
+    // Not the role's: declared off it, and on another role's attachment.
+    declare(&pool, old, other_team, "label_write", (None, None), None).await;
+    declare(
+        &pool,
+        old,
+        other_team,
+        "claim_write",
+        (None, None),
+        Some(old_other),
+    )
+    .await;
+    // Held by the new identity on the new attachment already.
+    declare(
+        &pool,
+        new,
+        team,
+        "evidence_write",
+        (None, None),
+        Some(new_att),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert_eq!(totals(&pool).await, (7, 7, 0));
+    let old_before = held(&pool, old).await;
+    let edge_end = old_before
+        .iter()
+        .find(|r| r.1 == "edge_write")
+        .expect("the edge row")
+        .3;
+    let (role, dsn) = maintenance_login(&pool).await;
+
+    let dry = run_handover(old_att, new_att, None, &dsn);
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(dry.stdout.contains("DRY RUN"), "{}", dry.show());
+    assert_eq!(totals(&pool).await, (7, 7, 0), "a dry run writes nothing");
+    assert_eq!(held(&pool, old).await, old_before);
+
+    let m1 = tmp("handover");
+    let done = run_handover(old_att, new_att, Some(&m1), &dsn);
+    assert_eq!(done.code, 0, "{}", done.show());
+    for (state, n) in [
+        ("MOVED\t", 2),
+        ("PRESENT\t", 1),
+        ("ENDED\t", 1),
+        ("NOTICE\t", 1),
+    ] {
+        assert_eq!(
+            done.stdout.lines().filter(|l| l.starts_with(state)).count(),
+            n,
+            "{state}{}",
+            done.show()
+        );
+    }
+    let kept_old = vec![
+        (other_team, "claim_write".to_string(), Some(old_other), None),
+        (other_team, "label_write".to_string(), None, None),
+    ];
+    assert_eq!(held(&pool, old).await, kept_old);
+    assert_eq!(
+        held(&pool, new).await,
+        vec![
+            (team, "claim_write".to_string(), Some(new_att), None),
+            (team, "edge_write".to_string(), Some(new_att), edge_end),
+            (team, "evidence_write".to_string(), Some(new_att), None),
+        ],
+        "the same keys and window ends, on the new attachment, and no other"
+    );
+    let still_closed: bool = sqlx::query_scalar(
+        "SELECT valid_from > now() + interval '50 minutes' FROM agent_scopes \
+          WHERE agent_id = $1 AND action_class = 'edge_write'",
+    )
+    .bind(new)
+    .fetch_one(&pool)
+    .await
+    .expect("the moved edge scope");
+    assert!(still_closed, "a scope not yet open does not open early");
+    assert_eq!(totals(&pool).await, (9, 9, 4), "one audit row per act");
+    assert_eq!(
+        manifest_ops(&m1),
+        ["revoked", "granted", "revoked", "granted", "revoked", "revoked"]
+    );
+
+    // Reversible while the old attachment stands. The ended row cannot come
+    // back, so the run reports it HELD (exit 3).
+    let m1s = m1.to_str().expect("utf-8").to_string();
+    let m2 = tmp("handover-undo");
+    let undo_args = |m: &Path| {
+        [
+            "agent-scopes",
+            "reverse",
+            "--manifest",
+            &m1s,
+            "--reason",
+            "undo",
+            "--apply",
+            "--manifest-out",
+            m.to_str().expect("utf-8"),
+        ]
+        .map(str::to_string)
+    };
+    let undo = run_dsn(&undo_args(&m2), &dsn);
+    assert_eq!(undo.code, 3, "{}", undo.show());
+    assert_eq!(
+        undo.stdout.matches("REGRANTED\t").count(),
+        3,
+        "{}",
+        undo.show()
+    );
+    assert_eq!(undo.stdout.matches("HELD\t").count(), 1, "{}", undo.show());
+    let mut want: Vec<Held> = old_before
+        .into_iter()
+        .filter(|r| !(r.0 == team && r.1 == "label_write"))
+        .collect();
+    want.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+    let mut got = held(&pool, old).await;
+    got.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+    assert_eq!(got, want);
+    assert_eq!(
+        held(&pool, new).await,
+        vec![(team, "evidence_write".to_string(), Some(new_att), None)]
+    );
+
+    // Move again, then detach the old identity: the reverse can only take the
+    // new identity's rows back, not return the old one's.
+    let m3 = tmp("handover-again");
+    let again = run_handover(old_att, new_att, Some(&m3), &dsn);
+    assert_eq!(again.code, 0, "{}", again.show());
+    detach(&pool, "role:ags-one", old).await;
+    let m4 = tmp("handover-late-undo");
+    let late = run_dsn(
+        &[
+            "agent-scopes",
+            "reverse",
+            "--manifest",
+            m3.to_str().expect("utf-8"),
+            "--reason",
+            "undo",
+            "--apply",
+            "--manifest-out",
+            m4.to_str().expect("utf-8"),
+        ],
+        &dsn,
+    );
+    assert_eq!(late.code, 3, "{}", late.show());
+    assert_eq!(held(&pool, old).await, kept_old, "{}", late.show());
+
+    for m in [&m1, &m2, &m3, &m4] {
+        let _ = std::fs::remove_file(m);
+    }
+    drop_login(&pool, &role).await;
+}
+
+/// Every refusal writes nothing: no row, no audit row, no manifest.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_handover_writes_nothing(pool: PgPool) {
+    let team = attached_role(&pool, "role:ags-one").await;
+    attached_role(&pool, "role:ags-two").await;
+    let old = register(&pool, None).await;
+    let old_att = attach(&pool, "role:ags-one", old, None, None).await;
+    let old_other = attach(&pool, "role:ags-two", old, None, None).await;
+    declare(&pool, old, team, "claim_write", (None, None), Some(old_att)).await;
+    declare(&pool, old, team, "edge_write", (None, None), Some(old_att)).await;
+
+    // Holds one of the two keys, but off the role.
+    let off_role = register(&pool, None).await;
+    let off_role_att = attach(&pool, "role:ags-one", off_role, None, None).await;
+    declare(&pool, off_role, team, "edge_write", (None, None), None).await;
+    // Holds it on the new attachment, but in a window that is not open yet.
+    let unopened = register(&pool, None).await;
+    let unopened_att = attach(&pool, "role:ags-one", unopened, None, None).await;
+    declare(
+        &pool,
+        unopened,
+        team,
+        "edge_write",
+        (Some(3_600.0), None),
+        Some(unopened_att),
+    )
+    .await;
+    let elsewhere = register(&pool, None).await;
+    let elsewhere_att = attach(&pool, "role:ags-two", elsewhere, None, None).await;
+    let future = register(&pool, None).await;
+    let future_att = attach(&pool, "role:ags-one", future, Some(3_600.0), None).await;
+    let ended = register(&pool, None).await;
+    let ended_att = attach(&pool, "role:ags-one", ended, None, Some(0.5)).await;
+    let gone = register(&pool, None).await;
+    let gone_att = attach(&pool, "role:ags-one", gone, None, None).await;
+    detach(&pool, "role:ags-one", gone).await;
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+
+    let before = totals(&pool).await;
+    assert_eq!(before, (4, 4, 0));
+    let (role, dsn) = maintenance_login(&pool).await;
+    for (to, why) in [
+        (off_role_att, "is not on the new attachment"),
+        (unopened_att, "is not live"),
+        (elsewhere_att, "only within one role"),
+        (old_other, "only within one role"),
+        (future_att, "has not opened yet"),
+        (ended_att, "has ended"),
+        (gone_att, "is detached"),
+        (old_att, "are the same attachment"),
+        (Uuid::new_v4(), "no role attachment"),
+    ] {
+        let m = tmp("refused");
+        let r = run_handover(old_att, to, Some(&m), &dsn);
+        assert_eq!(r.code, 1, "{why}: {}", r.show());
+        assert!(r.stderr.contains(why), "{why}: {}", r.show());
+        assert!(!m.exists(), "{why}: a refused run writes no manifest");
+        assert_eq!(totals(&pool).await, before, "{why}: nothing is written");
+    }
+    // The same agent, attached to the role again after a detach.
+    detach(&pool, "role:ags-one", old).await;
+    let old_again = attach(&pool, "role:ags-one", old, None, None).await;
+    let m = tmp("same-agent");
+    let same = run_handover(old_att, old_again, Some(&m), &dsn);
+    assert_eq!(same.code, 1, "{}", same.show());
+    assert!(
+        same.stderr.contains("to another identity"),
+        "{}",
+        same.show()
+    );
+    assert_eq!(totals(&pool).await, before);
+    drop_login(&pool, &role).await;
+}
+
+/// A re-registered identity receives its parent's role attachment as a
+/// succession copy, and NO scope: only the explicit handover moves them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_registered_successor_gets_no_scope_until_the_handover(pool: PgPool) {
+    let team = attached_role(&pool, "role:ags-one").await;
+    let parent = register(&pool, None).await;
+    let parent_att = attach(&pool, "role:ags-one", parent, None, None).await;
+    declare(
+        &pool,
+        parent,
+        team,
+        "claim_write",
+        (None, None),
+        Some(parent_att),
+    )
+    .await;
+
+    let child = register(&pool, Some(parent)).await;
+    let copy: Uuid = sqlx::query_scalar(
+        "SELECT id FROM role_agents WHERE agent_id = $1 AND inherited_from = $2",
+    )
+    .bind(child)
+    .bind(parent_att)
+    .fetch_one(&pool)
+    .await
+    .expect("the registration copies the attachment");
+    assert!(held(&pool, child).await.is_empty(), "no scope is implied");
+    assert_eq!(totals(&pool).await, (1, 1, 0));
+
+    let (role, dsn) = maintenance_login(&pool).await;
+    let m = tmp("successor");
+    let done = run_handover(parent_att, copy, Some(&m), &dsn);
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert!(held(&pool, parent).await.is_empty());
+    assert_eq!(
+        held(&pool, child).await,
+        vec![(team, "claim_write".to_string(), Some(copy), None)]
+    );
+    let _ = std::fs::remove_file(&m);
+    drop_login(&pool, &role).await;
 }
