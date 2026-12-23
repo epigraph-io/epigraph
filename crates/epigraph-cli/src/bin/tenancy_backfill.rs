@@ -5891,16 +5891,20 @@ async fn linked_author_personal_residue(
 }
 
 /// Print up to 20 offending ids. Tables without an `id` column
-/// (`claim_frames`, `claim_cluster_membership`, `claim_neighborhood_membership`)
-/// are keyed on `claim_id` instead — a per-entity fact, not the uniform PK the
-/// acceptance line implies.
+/// (`claim_frames`, `claim_cluster_membership`, `claim_neighborhood_membership`,
+/// `claim_embeddings`) are keyed on `claim_id` instead — a per-entity fact, not
+/// the uniform PK the acceptance line implies. Several rows of such a table can
+/// name one claim (a vector per space), so each key is printed once.
 async fn print_offenders(pool: &PgPool, table: &str) -> anyhow::Result<()> {
     let key = match table {
-        "claim_frames" | "claim_cluster_membership" | "claim_neighborhood_membership" => "claim_id",
+        "claim_frames"
+        | "claim_cluster_membership"
+        | "claim_neighborhood_membership"
+        | "claim_embeddings" => "claim_id",
         _ => "id",
     };
     let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
-        "SELECT {key} FROM {table} WHERE owner_group_id = $1 ORDER BY {key} LIMIT 20"
+        "SELECT DISTINCT {key} FROM {table} WHERE owner_group_id = $1 ORDER BY {key} LIMIT 20"
     ))
     .bind(WORLD)
     .fetch_all(pool)
@@ -7380,6 +7384,26 @@ mod definer_register_tests {
                 "drift is reported after: {stmt}"
             );
         }
+    }
+}
+
+/// [`print_offenders`] names each tier-A table's key column by hand.
+#[cfg(test)]
+mod offender_key_tests {
+    use super::{print_offenders, TIER_A};
+
+    /// Every tier-A table can be listed: a table with no `id` column that is
+    /// missing from the `claim_id` arm fails here with a missing-column error,
+    /// not in the middle of an operator's `verify`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn every_tier_a_table_has_the_key_column_the_listing_reads(pool: sqlx::PgPool) {
+        let mut unreadable = Vec::new();
+        for table in TIER_A {
+            if let Err(e) = print_offenders(&pool, table).await {
+                unreadable.push(format!("{table}: {e}"));
+            }
+        }
+        assert!(unreadable.is_empty(), "{unreadable:#?}");
     }
 }
 

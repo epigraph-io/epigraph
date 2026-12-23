@@ -2092,6 +2092,45 @@ async fn a_full_run_skips_and_counts_a_world_edge_with_a_missing_endpoint(pool: 
     );
 }
 
+/// `verify` names the offending rows of `claim_embeddings`, which has no `id`
+/// column (its key is the claim and the vector space), once per claim, and
+/// goes on to its remaining checks.
+///
+/// Verified to fail with the table keyed on `id`: `verify` stops with a
+/// missing-column error and prints no offender.
+#[sqlx::test(migrations = "../../migrations")]
+async fn verify_names_a_world_owned_claim_embeddings_row(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "embedding-author").await;
+    let claim = seed_undeclared_claim(&pool, agent, "undeclared, with a stored vector").await;
+    // Migration 420's store, in its seeded 1536 space.
+    sqlx::query(
+        "INSERT INTO claim_embeddings (claim_id, space_id, vector) \
+         VALUES ($1, '0d01ec9b-2228-46e1-a944-7325d8df81e0', \
+                 array_fill(0.1::real, ARRAY[1536])::vector)",
+    )
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("seed a stored vector");
+    assert_eq!(
+        world_owned(&pool, "claim_embeddings").await,
+        1,
+        "CALIBRATION: the vector row takes its claim's world owner"
+    );
+
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(code, 1, "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("1 row(s) in claim_embeddings still owned by the world group")
+            && stderr.contains(&format!("claim_embeddings.claim_id = {claim}")),
+        "the offender is named; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("verify: "),
+        "and verify reaches its own summary; stderr:\n{stderr}"
+    );
+}
+
 /// Below migration 258 the registry arm refuses to WRITE when asked for by
 /// name: the database's own re-meets still meet a registry row as public
 /// there, and 258's section 4 performs this re-meet when it applies. Its dry
