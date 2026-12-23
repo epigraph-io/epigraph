@@ -362,6 +362,63 @@ async fn a_deleted_conclusion_never_opens_the_analysis(pool: PgPool) {
     assert_eq!(read_unstamped(&w).await, ["control"]);
 }
 
+/// A result published for good keeps the owner it had, which decides who may
+/// delete it: here the conclusion's group, not the writing agent's own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_published_result_keeps_its_owner(pool: PgPool) {
+    let w = world(&pool).await;
+    let (third, third_group) = fixture::seed_agent_with_group(&pool, "ana-third").await;
+    let a = seeded(&pool, "x", third, &[w.private]).await;
+    assert_eq!(pair(&pool, "analyses", a).await, grp(w.group));
+    assert_ne!(w.group, third_group);
+
+    set_claim_visibility(&pool, w.private, "public").await;
+    assert_eq!(
+        pair(&pool, "analyses", a).await,
+        ("public".to_string(), w.group)
+    );
+}
+
+/// Until a session of this database is seen waiting for a lock.
+async fn wait_for_a_lock(pool: &PgPool) {
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("activity");
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// An analysis filed while its conclusion is being narrowed waits for that
+/// transaction and is stamped from what it left: the follow of the narrowing
+/// cannot see a row that is not committed, so nothing else would close it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_insert_waits_for_an_uncommitted_narrowing(pool: PgPool) {
+    let w = world(&pool).await;
+    let mut narrowing = pool.begin().await.expect("begin");
+    sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+        .bind(w.public)
+        .execute(&mut *narrowing)
+        .await
+        .expect("narrow");
+    let insert = tokio::spawn({
+        let (pool, author, claim) = (pool.clone(), w.author, w.public);
+        async move { seeded(&pool, "x", author, &[claim]).await }
+    });
+    wait_for_a_lock(&pool).await;
+    narrowing.commit().await.expect("commit");
+    let a = insert.await.expect("join");
+    assert_eq!(pair(&pool, "analyses", a).await, grp(w.group));
+    assert_eq!(read_as(&w, &w.stranger).await, [""; 0]);
+}
+
 /// Two conclusions narrowed by two concurrent transactions: the second waits
 /// for the first and derives from both.
 #[sqlx::test(migrations = "../../migrations")]
@@ -383,20 +440,7 @@ async fn concurrent_narrowings_of_two_conclusions_are_both_counted(pool: PgPool)
         let pool = pool.clone();
         async move { sqlx::query(narrow).bind(theirs).execute(&pool).await }
     });
-    // Until the second is seen waiting for a lock.
-    for _ in 0..200 {
-        let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("activity");
-        if waiting {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    wait_for_a_lock(&pool).await;
     assert!(!second.is_finished(), "the second narrowing waits");
     first.commit().await.expect("commit first");
     second.await.expect("join").expect("second");
