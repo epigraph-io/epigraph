@@ -383,7 +383,7 @@ pub async fn run_claims(
             plan.carried.extend(c.carried);
         }
     }
-    // A resolution (migration 461) belongs with the claim it settles, not in
+    // A resolution (migration 471) belongs with the claim it settles, not in
     // its author's group, and this verb has one target per author: a claim
     // with a resolution, and the resolution, are held for reown-claims.
     plan.hold_for_resolutions(super::resolutions::held(conn, &goes_to).await?);

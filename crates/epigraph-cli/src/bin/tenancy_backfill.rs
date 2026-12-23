@@ -2045,30 +2045,30 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // and its UPDATE by 077's WITH CHECK (the outsider's row is not the
     // owner's), so every resolution is refused "not found" or 42501 (loud).
     ("epigraph_resolve_challenge", 168),
-    // 461 (backlog 915dc064): the resolution claims. Under a non-member owner
+    // 471 (backlog 915dc064): the resolution claims. Under a non-member owner
     // `_begin` finds no hidden earlier resolution and `_record`'s INSERT is
     // refused by the table's WITH CHECK, so every resolution errors with
     // nothing written (loud); `_statuses` reads public resolutions only; and
     // the trigger bodies miss a private resolution, so a claim that narrows
     // would leave a resolution of it public, and a seal would leave its words
     // (silent, the reason to check).
-    ("epigraph_resolution_home", 461),
-    ("epigraph_resolution_readable", 461),
-    ("epigraph_resolution_subject", 461),
-    ("epigraph_resolution_answer", 461),
-    ("epigraph_resolution_statuses", 461),
-    ("epigraph_resolution_lineage", 461),
-    ("epigraph_resolution_lock", 461),
-    ("epigraph_resolution_lock_challenge", 461),
-    ("epigraph_resolution_begin", 461),
-    ("epigraph_resolution_project", 461),
-    ("epigraph_resolution_record", 461),
-    ("epigraph_resolution_challenge_withdrawn", 461),
-    ("epigraph_resolution_tenancy", 461),
-    ("epigraph_claim_resolutions_follow", 461),
-    ("epigraph_claim_resolution_width_guard", 461),
-    ("epigraph_claim_resolution_not_retired", 461),
-    ("epigraph_resolution_scrub", 461),
+    ("epigraph_resolution_home", 471),
+    ("epigraph_resolution_readable", 471),
+    ("epigraph_resolution_subject", 471),
+    ("epigraph_resolution_answer", 471),
+    ("epigraph_resolution_statuses", 471),
+    ("epigraph_resolution_lineage", 471),
+    ("epigraph_resolution_lock", 471),
+    ("epigraph_resolution_lock_challenge", 471),
+    ("epigraph_resolution_begin", 471),
+    ("epigraph_resolution_project", 471),
+    ("epigraph_resolution_record", 471),
+    ("epigraph_resolution_challenge_withdrawn", 471),
+    ("epigraph_resolution_tenancy", 471),
+    ("epigraph_claim_resolutions_follow", 471),
+    ("epigraph_claim_resolution_width_guard", 471),
+    ("epigraph_claim_resolution_not_retired", 471),
+    ("epigraph_resolution_scrub", 471),
     // 184 (ruling R-79), the audited BBA retraction. Fails CLOSED under a
     // non-member owner: its `security_events` audit INSERT and its UPDATE of
     // another group's row are refused by the tenancy policies, and the retract
@@ -4696,7 +4696,7 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_resolve_challenge(uuid, text, jsonb)",
         true,
     ),
-    // 461: resolving calls `_begin` and `_record`, a withdrawal calls
+    // 471: resolving calls `_begin` and `_record`, a withdrawal calls
     // `_lock_challenge`, and every reader of a resolution calls `_statuses`, on
     // the request DSN; the rest run only inside them or a trigger.
     ("epigraph_resolution_home", "public.epigraph_resolution_home(uuid[], uuid)", false),

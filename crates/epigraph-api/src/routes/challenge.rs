@@ -630,7 +630,7 @@ fn sqlstate(e: &epigraph_db::DbError) -> Option<String> {
 /// (`docs/architecture/resolutions-are-claims.md`); on a challenge that has one
 /// already, the new claim challenges it and the first answer stands until that
 /// challenge is settled. One transaction stamped with the caller's viewer
-/// calls migration 461's definers and, through them, migration 168's
+/// calls migration 471's definers and, through them, migration 168's
 /// `epigraph_resolve_challenge`, which:
 ///
 /// * admits only a writer of the CHALLENGED CLAIM's owning group (ruling R-3):
@@ -715,7 +715,7 @@ pub async fn resolve_challenge(
     )
     .await
     .map_err(|e| match sqlstate(&e).as_deref() {
-        // A coded refusal, in its own words: migration 461's, or one of the
+        // A coded refusal, in its own words: migration 471's, or one of the
         // claim write's (an unbound or role writer).
         _ if matches!(e, epigraph_db::DbError::Refused { .. })
             || e.is_write_authority_refusal() =>

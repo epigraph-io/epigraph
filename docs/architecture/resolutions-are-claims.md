@@ -1,6 +1,6 @@
 # Resolutions are claims
 
-Status: built with migration 461 (backlog 915dc064).
+Status: built with migration 471 (backlog 915dc064).
 
 A person who settles a challenge, or a conflict between two claims, makes an
 assertion: "this was weighed, and this is the answer". That assertion is now a
@@ -171,7 +171,7 @@ act id, so two identical decisions are two claims.
 
 ## Limits
 
-* Challenges settled before migration 461 have no resolution claim. The next
+* Challenges settled before migration 471 have no resolution claim. The next
   resolution is recorded as the first, keeps the old answers in
   `prior_decision`, and takes over an older conflict that was settled the other
   way, so one side is marked as the loser. No claim is written in an earlier
@@ -198,7 +198,7 @@ act id, so two identical decisions are two claims.
   public again; another widening of the claim does not.
 * A resolution written after a regroup or re-own run is in no manifest, so the
   reversal holds the claim it settles.
-* A binary older than 461 still settles by overwriting the challenge row, and
+* A binary older than 471 still settles by overwriting the challenge row, and
   is refused (`RSV04`) on a challenge that a resolution claim answers. Its
   conflict route files another accepted challenge without a resolution claim;
   the next resolution takes that one over.

@@ -1,5 +1,5 @@
 //! The operator verbs that move or hide claims, over claims that have
-//! resolutions (migration 461): the resolutions go along, are recorded and
+//! resolutions (migration 471): the resolutions go along, are recorded and
 //! counted, and come back with the reversal. Driven through the real binary;
 //! the resolutions are written by the service on the application role.
 

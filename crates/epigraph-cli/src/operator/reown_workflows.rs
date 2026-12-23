@@ -85,7 +85,7 @@
 //!   exits 3. Each batch locks the moving claims, edges and evidence rows
 //!   `FOR UPDATE` (which blocks a new seal's foreign key) and re-plans, so a
 //!   seal that lands after the dry run holds too;
-//! * a plan claim that a RESOLUTION claim (migration 461) settles holds its
+//! * a plan claim that a RESOLUTION claim (migration 471) settles holds its
 //!   lineage: the resolution would follow it, and this act records plan rows
 //!   only. (The public narrowing holds it too; `keep` leaves the claim);
 //! * a generation or an unshared plan claim that is PUBLIC is public input,
@@ -1160,7 +1160,7 @@ pub enum Left {
     EdgeEndpointNotPublic {
         edge: Uuid,
     },
-    /// A resolution claim (migration 461) would follow it unrecorded.
+    /// A resolution claim (migration 471) would follow it unrecorded.
     Resolution {
         why: String,
     },

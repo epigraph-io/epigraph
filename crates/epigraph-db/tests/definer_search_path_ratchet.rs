@@ -151,7 +151,7 @@ const PUBLIC_PATH_REGISTER: &[&str] = &[
 // 179 -> 14: 447 pins the 165 definers whose bodies already qualify every
 // public name (path only, no body re-stated). What is left either needs its
 // body changed first or is re-stated by other work: 447's header lists each.
-// 461 re-states `epigraph_resolve_challenge` on the path 447 gave it: 14 unchanged.
+// 471 re-states `epigraph_resolve_challenge` on the path 447 gave it: 14 unchanged.
 const HIGH_WATER: usize = 14;
 
 /// The family 190 re-states on 172's form, plus 172's own rotate definer.

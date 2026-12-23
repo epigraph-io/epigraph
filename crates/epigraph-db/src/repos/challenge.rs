@@ -463,7 +463,7 @@ impl ChallengeRepository {
             2,
         );
         // Before the row, in the order a resolution takes them: the withdrawal
-        // may change what a resolution's record says (migration 461).
+        // may change what a resolution's record says (migration 471).
         sqlx::query("SELECT public.epigraph_resolution_lock_challenge($1)")
             .bind(challenge_id)
             .execute(&mut *conn)

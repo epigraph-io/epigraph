@@ -591,7 +591,7 @@ const PROTECTED: &[&str] = &[
     // Migration 449 (backlog 770e32e0): a vector carries its evidence row's
     // tenancy.
     "evidence_embeddings",
-    // Migration 461 (backlog 915dc064): the record of a resolution claim
+    // Migration 471 (backlog 915dc064): the record of a resolution claim
     // carries that claim's tenancy.
     "claim_resolutions",
 ];
@@ -1972,7 +1972,7 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
         (
             "claim_resolutions_claims_readable",
             "claim_resolutions.resolution_claim_id",
-            "461's RESTRICTIVE read policy: every claim the record names must be readable. The \
+            "471's RESTRICTIVE read policy: every claim the record names must be readable. The \
              subselects on `claims` run as the reader, under `claims`' own row security, so they \
              ARE the session test; and the policy is AND-ed with `claim_resolutions_tenancy`, so \
              it narrows and grants nothing.",

@@ -5,7 +5,7 @@
 //! tool. On the caller's stamped transaction it writes one resolution claim and
 //! one pending challenge on each earlier resolution of the same subject that is
 //! in force or still undecided. It writes nothing in answer to either, so it
-//! does not recurse. Migration 461 decides who may resolve, where
+//! does not recurse. Migration 471 decides who may resolve, where
 //! the claim belongs and what is in force; see
 //! `docs/architecture/resolutions-are-claims.md`.
 

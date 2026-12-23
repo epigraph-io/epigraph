@@ -138,7 +138,7 @@ async fn a1_no_tier_a_tenancy_column_has_a_default_or_is_nullable(pool: PgPool) 
     // 34 unchanged (backlog f5b980b5): migration 452 replaces 210's
     // `atlas_map_epochs` with `readable_set_epochs`.
     // 34 -> 35 (backlog 770e32e0): migration 449's `evidence_embeddings`.
-    // 35 -> 36 (backlog 915dc064): migration 461's `claim_resolutions`.
+    // 35 -> 36 (backlog 915dc064): migration 471's `claim_resolutions`.
     assert_eq!(
         covered, 36,
         "expected the 25 tier-A tables from migration 062's tier_a array less the two \
@@ -148,7 +148,7 @@ async fn a1_no_tier_a_tenancy_column_has_a_default_or_is_nullable(pool: PgPool) 
          behavioral_executions, migration 246's papers, migration 363's \
          workflow_outcome_reports, migration 420's claim_embeddings, migration \
          421's provenance_log, migration 426's experiments and experiment_results, \
-         migration 449's evidence_embeddings and migration 461's claim_resolutions, to carry \
+         migration 449's evidence_embeddings and migration 471's claim_resolutions, to carry \
          owner_group_id; \
          found {covered}. A different number means the tier-A set \
          moved, which is a D1 change and needs a decision, not a silent edit — and \

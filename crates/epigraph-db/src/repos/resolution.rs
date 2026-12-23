@@ -1,4 +1,4 @@
-//! `claim_resolutions` (migration 461): what each resolution claim settled.
+//! `claim_resolutions` (migration 471): what each resolution claim settled.
 //!
 //! The act that writes a resolution is `epigraph_service::resolutions`; this
 //! is its database half and the read every front end shows a resolution
@@ -105,7 +105,7 @@ impl ResolutionRepository {
     /// `epigraph_resolve_challenge`'s own SQLSTATEs (`P0002` missing or
     /// unreadable, `42501` not a writer of the claim's group, `55000`
     /// withdrawn, `22023` not a status) for the rest; and `42883` on a
-    /// database below migration 461. Nothing is written.
+    /// database below migration 471. Nothing is written.
     pub async fn begin(
         conn: &mut PgConnection,
         subject: ResolutionSubject,

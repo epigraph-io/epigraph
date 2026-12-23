@@ -101,7 +101,7 @@ const ARMED_REFUSE_ONLY: &[(&str, &str)] = &[
     // runs.
     ("experiments", "T-PLAN"),
     ("experiment_results", "T-PLAN"),
-    // T-PLAN (migration 461, backlog 915dc064): the record of what a resolution
+    // T-PLAN (migration 471, backlog 915dc064): the record of what a resolution
     // claim settled carries that claim's tenancy; an elevated session reads it
     // as its plain viewer does and writes none.
     ("claim_resolutions", "T-PLAN"),

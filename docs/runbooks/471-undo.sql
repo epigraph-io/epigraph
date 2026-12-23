@@ -1,9 +1,9 @@
 -- ===================================================================
--- 461-undo.sql: take migration 461 (`claim_resolutions` and its functions and
+-- 471-undo.sql: take migration 471 (`claim_resolutions` and its functions and
 -- triggers; backlog 915dc064) back out, in ONE transaction, on the migration
 -- (superuser) DSN.
 --
--- ORDER: the binary FIRST. A binary built with 461 calls
+-- ORDER: the binary FIRST. A binary built with 471 calls
 -- `epigraph_resolution_begin` and reads `claim_resolutions`; without them it
 -- cannot settle a challenge or list challenges. Roll it back, then run this.
 --
@@ -21,7 +21,7 @@
 --
 -- WHAT IT LEAVES: the resolution claims (ordinary claims labelled `resolution`),
 -- the challenges filed on them, each settled challenge's state, the
--- `security_events` rows, and 461's `_sqlx_migrations` row. From then on a
+-- `security_events` rows, and 471's `_sqlx_migrations` row. From then on a
 -- resolution claim NO LONGER FOLLOWS the claims it is about: a claim that is
 -- narrowed later leaves its resolutions where they are, and one that is sealed
 -- later leaves their words readable. Idempotent.

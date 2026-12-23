@@ -3115,7 +3115,7 @@ async fn every_lifecycle_response_field_names_only_what_the_reader_can_read(pool
     }
 }
 
-// ── resolutions of what is sealed (migration 461) ─────────────────────────
+// ── resolutions of what is sealed (migration 471) ─────────────────────────
 
 /// Every text and JSON value of every table a resolution writes to, as one
 /// string per row, on the superuser connection.
@@ -3225,7 +3225,7 @@ async fn nothing_a_resolution_said_of_a_sealed_claim_stays_readable(pool: PgPool
         }
     };
 
-    // Answered before 461, by an insider and by an outsider; then twice more,
+    // Answered before 471, by an insider and by an outsider; then twice more,
     // and the dispute settled; then a conflict with another group's claim.
     let insider = challenge(world.actor, sealed, "LEAK by an insider").await;
     let outside = challenge(outsider, sealed, "kept: the outsider's own words").await;
