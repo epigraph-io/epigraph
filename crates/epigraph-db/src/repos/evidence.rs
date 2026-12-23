@@ -747,16 +747,10 @@ impl EvidenceRepository {
     ///
     /// # A public row in a group the session does not write
     ///
-    /// An operated agent's row on a public claim of its operator's team is the
-    /// team's (migration 466), while what the same session attaches as a
-    /// non-owner is its writer group's (114). Both are public rows of one
-    /// party's evidence, so a new row of the first kind is also compared with
-    /// the session's own `writer_owned` public rows: a body it attached as a
-    /// non-owner (before 466, or before its operator joined the team) is a
-    /// duplicate, not a second count. The caller could write a row in that
-    /// tenancy too, so the paragraph above holds. The other direction is not
-    /// folded: a body the TEAM holds, attached again as a non-owner, lands as
-    /// the writer's own.
+    /// Such a row (an operated agent's on a public claim of its operator's team,
+    /// migration 466) is compared with two sets: the rows of its own tenancy,
+    /// and the public `writer_owned` rows of the session's writer group (114).
+    /// The caller could write a row in either, so the paragraph above holds.
     ///
     /// A row the session cannot read back (no such row, or RLS) is not
     /// de-duplicated: there is no tenancy to key the lock on.

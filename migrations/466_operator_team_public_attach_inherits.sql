@@ -38,11 +38,8 @@
 -- 392's function owns all of those tests; none is restated here. A role with no
 -- EXECUTE on it, or a database without it, also keeps 114's answer.
 --
--- Every answer for a public claim outside the stamp's write set is taken from
--- the claim row 114's `epigraph_lock_public_claim_for_attach` has locked: an
--- attach waits for a change of the claim's owner or visibility in progress and
--- inherits what that change left. 114 took the lock only for a session with a
--- group to own the row; it is taken before that test now.
+-- A row this arm admits takes its owner and visibility from the claim row that
+-- 114's `epigraph_lock_public_claim_for_attach` has locked.
 --
 -- NOT CHANGED: edges between two public claims stay the writer's group's
 -- (120); rows already stored are not re-owned. An inherited BBA is the team's,

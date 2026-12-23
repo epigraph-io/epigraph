@@ -7745,25 +7745,15 @@ the commit that closes it. No block is open.
   `epigraph_session_operator_teams(<class>)` inherits the claim's owner when it is a row 392's
   INSERT policies admit (a BBA filed by the acting agent, or 392's exact `truth_value_seed` and
   `edge_factor` shapes). Every other row keeps 114's answer, `reasoning_traces` and `challenges`
-  included. Each answer for a public claim outside the stamp's write set is taken from the locked
-  claim row, so an attach waits for a change of the claim in progress. The Rust half,
-  `foreign_attach.rs::FOREIGN_PUBLIC_CLAIM`, stops counting such a claim as another party's, so
+  included. A row the arm admits takes its owner and visibility from the locked claim row. The Rust
+  half, `foreign_attach.rs::FOREIGN_PUBLIC_CLAIM`, stops counting such a claim as another party's, so
   `update_with_evidence` moves its truth and merges labels. Pinned by
   `epigraph-db/tests/operated_agent_team_writer_grant.rs` and
   `epigraph-mcp/tests/operated_agent_team_writes_app_role.rs`. Rows stored before 466 are not
-  re-owned. A body the agent attached before 466 and attaches again after it is refused as a
-  duplicate (`EvidenceRepository::same_tenancy_duplicate` also looks at the session's own
-  `writer_owned` rows). The reverse is not folded: a body the team holds, attached again once the
-  operator no longer writes the team, lands as the writer's own and counts beside the team's.
-  Read-only counts, on a session that sees every row: such pairs already stored,
-  `SELECT count(*) FROM evidence a JOIN evidence b ON b.claim_id = a.claim_id AND b.content_hash =
-  a.content_hash WHERE a.writer_owned AND NOT b.writer_owned AND a.visibility = 'public' AND
-  b.visibility = 'public'`; rows attached before 466 that it would now make the team's,
-  `SELECT count(DISTINCT e.id) FROM evidence e JOIN claims c ON c.id = e.claim_id JOIN
-  operator_links l ON l.operator_group_id = e.owner_group_id AND NOT l.retired JOIN
-  group_memberships m ON m.agent_id = l.operator_id AND m.group_id = c.owner_group_id AND
-  m.revoked_at IS NULL AND m.role IN ('writer', 'admin') WHERE e.writer_owned AND c.visibility =
-  'public'`. An inherited BBA follows the rules of a team's row since 392: the agent corrects its own
+  re-owned. For an evidence row this arm makes the team's,
+  `EvidenceRepository::same_tenancy_duplicate` recognises the same body on the same claim in the
+  team's public rows and in the session's own public `writer_owned` rows.
+  An inherited BBA follows the rules of a team's row since 392: the agent corrects its own
   by filing again at the same key, a writer of the team or a `claims:admin` holder retracts it, the
   factor of an edge the agent deletes goes with the maintenance replay, and an agent does not update
   a seed or factor stored under a claim author's id. Undo: `docs/runbooks/466-undo.sql`, BEFORE `392-undo.sql`.
