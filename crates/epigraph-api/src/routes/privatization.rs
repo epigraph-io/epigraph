@@ -341,12 +341,12 @@ pub struct SideEffects {
 /// The tables a `mode='seal'` plan empties of rows, named in the preview.
 ///
 /// Kept beside [`SideEffects`] rather than aliased to the repo layer's
-/// `SEAL_DELETE_TABLES`, because these are two different statements: that one
-/// is what the mutation DOES, this one is what the operator is TOLD. A single
-/// shared constant would make them agree by construction and therefore stop
-/// saying anything about the consent surface.
+/// `SEAL_DELETE_TABLES` and `SEAL_DELETE_EVIDENCE_TABLES`, because these are
+/// two different statements: those are what the mutation DOES, this one is what
+/// the operator is TOLD. A single shared constant would make them agree by
+/// construction and therefore stop saying anything about the consent surface.
 ///
-/// The agreement is asserted instead, as an exact set, by
+/// The agreement is asserted instead, against the DELETEs a real seal runs, by
 /// `epigraph-api/tests/privatization_seal.rs::the_preview_names_exactly_the_tables_the_seal_deletes`.
 /// Drift here is a preview that under-reports what a seal destroys, which is
 /// consent the operator did not give.
@@ -362,6 +362,7 @@ pub const SEAL_DESTROYS: &[&str] = &[
     "reasoning_traces",
     "challenges",
     "experiment_triples",
+    "evidence_embeddings",
 ];
 
 /// The tables of [`SEAL_DESTROYS`] whose writer-owned rows a seal KEEPS, as the

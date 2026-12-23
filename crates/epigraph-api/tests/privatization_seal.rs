@@ -2554,15 +2554,6 @@ fn the_drain_registers_a_handler_for_the_job_the_unseal_enqueues() {
     );
 }
 
-/// The preview's list and the mutation's list are the SAME set.
-///
-/// `routes::SEAL_DESTROYS` is what the operator is told a seal destroys;
-/// `epigraph_db::repos::privatization::SEAL_DELETE_TABLES` is what it actually
-/// deletes. They are deliberately two constants — one is a consent surface and
-/// the other is a statement — and this is what keeps them honest. A table added
-/// to the mutation without being added to the preview is a seal that destroys
-/// something the admin was not warned about; the reverse is a warning about a
-/// loss that does not happen.
 /// The preview's KEPT list and the mutation's KEPT list are the SAME set
 /// (ruling R-5), and every kept table is also one the preview names as
 /// destroyed (its non-writer-owned rows are).
@@ -2593,23 +2584,67 @@ fn the_preview_names_exactly_the_tables_whose_writer_owned_rows_the_seal_keeps()
     );
 }
 
-#[test]
-fn the_preview_names_exactly_the_tables_the_seal_deletes() {
-    let told: std::collections::BTreeSet<&str> = routes::SEAL_DESTROYS.iter().copied().collect();
-    let done: std::collections::BTreeSet<&str> =
-        epigraph_db::repos::privatization::SEAL_DELETE_TABLES
-            .iter()
-            .copied()
+/// Tables the seal deletes from that the preview does not name, with why. A row
+/// here is a decision, not a default.
+const SEAL_DELETES_OUTSIDE_THE_PREVIEW: &[(&str, &str)] = &[(
+    "cluster_centroids",
+    "an aggregate over member claims, recomputed by the next clustering run; not a row derived \
+     from one claim's text",
+)];
+
+/// The preview names every table a REAL seal deletes from, and no other.
+///
+/// `routes::SEAL_DESTROYS` is what the operator is told a seal destroys. It is
+/// compared with the DELETE statements the seal route actually runs, recorded
+/// by a statement trigger on every table (it fires on a DELETE that matches no
+/// row, so the fixture needs no row in each table). Comparing it with the repo
+/// layer's constants would not see a DELETE written outside them. A table
+/// deleted and not named is a loss the admin was not warned about; the reverse
+/// is a warning about a loss that does not happen.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_preview_names_exactly_the_tables_the_seal_deletes(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "what a seal deletes").await;
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    sqlx::raw_sql(
+        "CREATE TABLE public.seal_delete_log (rel text PRIMARY KEY); \
+         CREATE FUNCTION public.log_seal_delete() RETURNS trigger LANGUAGE plpgsql \
+         SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ \
+         BEGIN \
+             INSERT INTO public.seal_delete_log VALUES (TG_TABLE_NAME) ON CONFLICT DO NOTHING; \
+             RETURN NULL; \
+         END $$; \
+         DO $$ DECLARE t text; BEGIN \
+             FOR t IN SELECT c.relname FROM pg_class c \
+                       WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') \
+                         AND NOT c.relispartition AND c.relname <> 'seal_delete_log' LOOP \
+                 EXECUTE format('CREATE TRIGGER log_seal_delete AFTER DELETE ON public.%I \
+                                 FOR EACH STATEMENT EXECUTE FUNCTION public.log_seal_delete()', t); \
+             END LOOP; \
+         END $$;",
+    )
+    .execute(&pool)
+    .await
+    .expect("record every DELETE");
+    seal_through_routes(&pool, &world, plan, 1).await;
+
+    let deleted: std::collections::BTreeSet<String> =
+        sqlx::query_scalar("SELECT rel FROM public.seal_delete_log")
+            .fetch_all(&pool)
+            .await
+            .expect("read the recorded DELETEs")
+            .into_iter()
             .collect();
+    let accounted: std::collections::BTreeSet<String> = routes::SEAL_DESTROYS
+        .iter()
+        .copied()
+        .chain(SEAL_DELETES_OUTSIDE_THE_PREVIEW.iter().map(|(t, _)| *t))
+        .map(str::to_string)
+        .collect();
     assert_eq!(
-        told, done,
-        "the seal preview's destroyed-table list and the seal mutation's DELETE list disagree"
-    );
-    assert!(
-        told.len() >= 6,
-        "the list shrank to {}; a seal that stopped deleting a derived extraction would pass a \
-         set-equality check while leaving plaintext behind",
-        told.len()
+        accounted, deleted,
+        "left: what the preview (or a stated exception) names; right: what the seal deleted from"
     );
 }
 
