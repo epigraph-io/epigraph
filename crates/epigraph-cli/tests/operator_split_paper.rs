@@ -1216,3 +1216,39 @@ async fn an_apply_takes_the_claims_before_the_paper(pool: PgPool) {
     assert!(waited, "{}", run.show());
     assert_eq!(run.code, 0, "{}", run.show());
 }
+
+/// Nor may an act that has the paper and goes on to its edges, as a merge or a
+/// narrowing of the paper does, nor one that has the claim and goes on to its
+/// edges and then the paper: the apply waits for each and goes on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_waits_for_the_acts_that_reach_the_edges_first(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "split-paper-acts").await;
+    let paper_first = "SELECT 1 FROM papers WHERE id = $1 AND $2::uuid IS NOT NULL FOR UPDATE";
+    let claim_first =
+        "SELECT 1 FROM claims WHERE id = $2 AND $1::uuid IS NOT NULL FOR NO KEY UPDATE";
+    let edges = "UPDATE edges SET source_id = source_id, target_id = target_id \
+                  WHERE source_type = 'paper'";
+    let edges_then_paper = "WITH e AS (UPDATE edges SET source_id = source_id \
+                                        WHERE source_type = 'paper' RETURNING source_id) \
+                            SELECT 1 FROM papers WHERE id IN (SELECT source_id FROM e) \
+                               FOR UPDATE";
+    for (n, key, hold, act) in [
+        (0, "unknown", paper_first, edges),
+        (1, "n/a", claim_first, edges_then_paper),
+    ] {
+        let merged = paper(&pool, key).await;
+        let t = fixture::seed_public_claim(&pool, agent, &format!("split thesis, act {n}")).await;
+        ingest_edges(&pool, merged, t, agent).await;
+        let (works, manifest) = (scratch("works.tsv"), scratch("split.jsonl"));
+        std::fs::write(&works, format!("{t}\tact{n}\tT\n")).unwrap();
+        let id = merged.to_string();
+        let mut args = vec!["split-paper", "--paper", &id, "--works", p(&works)];
+        let digest = confirmed(&run_op(&pool, &args).await);
+        args.extend(["--apply", "--confirm-count", "2"]);
+        args.extend(["--confirm-tenancy", &digest]);
+        args.extend(["--manifest-out", p(&manifest), "--reason", "test"]);
+        let (run, waited) = run_while_acting(&pool, &args, hold, merged, t, act).await;
+        assert!(waited, "{key}: {}", run.show());
+        assert_eq!(run.code, 0, "{key}: {}", run.show());
+    }
+}

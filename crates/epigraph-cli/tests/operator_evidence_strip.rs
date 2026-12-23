@@ -922,8 +922,19 @@ async fn a_bare_body_is_stripped_only_from_a_signer_the_operator_names(pool: PgP
 async fn run_op_blocked_by(
     pool: &PgPool,
     args: &[&str],
+    holder: sqlx::Transaction<'_, sqlx::Postgres>,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> Run {
+    run_op_blocked_then(pool, args, holder, meanwhile, &[]).await
+}
+
+/// [`run_op_blocked_by`], the holder running `then` before it commits.
+async fn run_op_blocked_then(
+    pool: &PgPool,
+    args: &[&str],
     mut holder: sqlx::Transaction<'_, sqlx::Postgres>,
     meanwhile: impl std::future::Future<Output = ()>,
+    then: &[&str],
 ) -> Run {
     let url = fixture::database_url_for(pool).await;
     let mut child = Command::new(BIN)
@@ -956,6 +967,12 @@ async fn run_op_blocked_by(
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     meanwhile.await;
+    for sql in then {
+        sqlx::query(sql)
+            .execute(&mut *holder)
+            .await
+            .expect("the act is not the victim of a deadlock");
+    }
     holder.commit().await.unwrap();
     let out = child.wait_with_output().unwrap();
     let run = Run {
@@ -1970,4 +1987,39 @@ async fn an_open_write_on_the_papers_or_edges_stops_the_run(pool: PgPool) {
     ingest.commit().await.unwrap();
     let dry = run_op(&pool, &["strip-evidence-passages"]).await;
     assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
+}
+
+/// An act that has a claim and its evidence and goes on to the claim's edges
+/// and the papers asserting it, as one that publicizes the claim does, must not
+/// meet a batch coming the other way.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_waits_for_an_act_that_takes_evidence_then_edges_then_papers(pool: PgPool) {
+    let dir = scratch();
+    let (closed, _, args) = two_rows(&pool, &dir, 92).await;
+    let claim: Uuid = sqlx::query_scalar("SELECT claim_id FROM evidence WHERE id = $1")
+        .bind(closed)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    asserts(&pool, claim, CLOSED).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let args = confirm(&pool, &args).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut act = pool.begin().await.unwrap();
+    for (sql, id) in [
+        (
+            "SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE",
+            claim,
+        ),
+        ("SELECT 1 FROM evidence WHERE id = $1 FOR UPDATE", closed),
+    ] {
+        sqlx::query(sql).bind(id).execute(&mut *act).await.unwrap();
+    }
+    let then = [
+        "UPDATE edges SET source_id = source_id WHERE source_type = 'paper'",
+        "SELECT 1 FROM papers ORDER BY id FOR UPDATE",
+    ];
+    let done = run_op_blocked_then(&pool, &args, act, async {}, &then).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert!(done.stdout.contains("APPLIED: 1 row(s)"), "{}", done.show());
 }
