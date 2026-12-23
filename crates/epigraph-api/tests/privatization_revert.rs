@@ -423,6 +423,49 @@ async fn a_revert_leaves_a_claim_its_owner_took_back(pool: PgPool) {
     );
 }
 
+/// A later plan that finds a claim already in the group covers it without
+/// moving it, and that is a decision too: while that plan stands, an older
+/// plan's revert leaves the claim. Reverting the covering plan first lifts it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_leaves_a_claim_a_later_plan_covers(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+
+    // Two rounds of the same history, reverted in the two possible orders.
+    let mut rounds = Vec::new();
+    for tag in ["older plan first", "covering plan first"] {
+        let shared = viewer_fixture::seed_public_claim(&pool, world.actor, tag).await;
+        let own = viewer_fixture::seed_public_claim(&pool, world.actor, &format!("{tag}, y")).await;
+        let (first, _) = fx::create_plan(&pool, &world, &[shared]).await;
+        fx::run_plan(&pool, &world, &scoped, first, "applying").await;
+        let (second, _) = fx::create_plan(&pool, &world, &[shared, own]).await;
+        let output = fx::run_plan(&pool, &world, &scoped, second, "applying").await;
+        assert_eq!(output["skipped"]["already_in_target"], 1, "CALIBRATION");
+        rounds.push((shared, own, first, second));
+    }
+
+    let (shared, own, first, second) = rounds[0];
+    let output = fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(fx::tenancy(&pool, shared).await, here);
+    fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, own).await.0, "public");
+    assert_eq!(
+        fx::tenancy(&pool, shared).await,
+        here,
+        "a plan gives back only what it moved"
+    );
+    fx::publicize(&pool, &world, shared).await;
+
+    let (shared, _, first, second) = rounds[1];
+    fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, shared).await, here, "CALIBRATION");
+    let output = fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 0, "{output}");
+    assert_eq!(fx::tenancy(&pool, shared).await.0, "public");
+}
+
 /// An apply moves only the rows that still stand where the preview froze them,
 /// so the pre-image of every row it moved is where the row came from. Whether a
 /// revert may still use that pre-image is a second question, which

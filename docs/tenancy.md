@@ -2673,14 +2673,24 @@ before you revert.
 **A revert restores a row only while the plan's own move is the newest decision
 about it.** The rest stay as they are, item state `skipped`:
 
-- `decided_later`: a later plan moved the row, or somebody published, shared or
-  narrowed it after this plan did. If a later plan holds it, revert that plan.
+- `decided_later`: a later plan moved the row, or a later plan that still stands
+  found it already in the target group (`already_in_target` on that plan), or
+  somebody published, shared or narrowed it after this plan did.
 - `left_target`: the row is no longer in the target group.
 
+**Where two plans cover one claim, revert the newer plan first, then the older
+one.** A plan gives back only what it moved: reverting a plan that found the
+claim already in the group leaves the claim there, and reverting the plan that
+moved it then puts it back. If the older plan was reverted first, it is done and
+has left the claim private. Publish such a claim with the publish act
+(`publicize_claims`); no revert brings it back.
+
 A `workflows` row stays private while one of its claims was left private this
-way; an `item.skip` audit row records it. The operator tools that re-own rows in
-bulk record no claim ids, so a row one of them moved back into the target group
-still looks like this plan's.
+way; an `item.skip` audit row records it.
+
+Before you revert a plan over claims that an operator re-owned in bulk since the
+apply, compare where those claims stand now with the plan's items, and settle
+any difference first.
 
 After an apply, a rescan looks for claims that restate the applied rows and are
 not in the plan. If it finds some, the plan lands in `applied_with_drift` and a

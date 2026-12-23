@@ -634,7 +634,8 @@ pub struct PlanItemReverts {
     /// revert puts back.
     pub revertible: Vec<Uuid>,
     /// Rows that stand in the target group by a LATER decision than this
-    /// plan's: another plan, or a publicize, share or narrow.
+    /// plan's: another plan that moved them or found them there, or a
+    /// publicize, share or narrow.
     pub decided_later: Vec<Uuid>,
     /// Rows that no longer stand in the target group, or no longer exist.
     pub left_target: Vec<Uuid>,
@@ -696,8 +697,8 @@ impl SkipReason {
                 "another group privately owns the row and on_conflict left it with that group"
             }
             Self::DecidedLater => {
-                "a later decision than this plan's put the row where it stands; the revert left it \
-                 there"
+                "a later decision than this plan's put the row where it stands, or relies on it \
+                 being there; the revert left it there"
             }
             Self::LeftTarget => {
                 "the row no longer stands in this plan's target group; the revert left it as it \
@@ -3725,6 +3726,10 @@ impl PrivatizationRepository {
     ///   every plan, is this plan's. A move whose own plan has since reverted
     ///   it does not count: it is undone, and the move before it is the newest
     ///   again;
+    /// * no plan that still stands has found the row already in the target
+    ///   group since ([`SkipReason::AlreadyInTarget`], on its `item.skip`
+    ///   record). That plan covers the row although it did not move it, until
+    ///   it is `reverted`;
     /// * no publicize, share or narrow has named the row since that record
     ///   (`security_events`, which migration 396 lets only those acts write).
     ///
@@ -3765,12 +3770,19 @@ impl PrivatizationRepository {
                     SELECT a.plan_id, a.created_at
                       FROM public.privatization_audit a
                      WHERE a.entity_id = u.id AND a.kind = 'claim'
-                       AND a.action IN ('item.apply', 'item.reassign')
-                       AND NOT EXISTS (
-                           SELECT 1 FROM public.privatization_audit r
-                            WHERE r.entity_id = a.entity_id AND r.kind = 'claim'
-                              AND r.action = 'item.revert'
-                              AND r.plan_id = a.plan_id AND r.id > a.id)
+                       AND ((a.action IN ('item.apply', 'item.reassign')
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM public.privatization_audit r
+                                  WHERE r.entity_id = a.entity_id AND r.kind = 'claim'
+                                    AND r.action = 'item.revert'
+                                    AND r.plan_id = a.plan_id AND r.id > a.id))
+                            OR (a.action = 'item.skip'
+                                AND EXISTS (
+                                 SELECT 1 FROM public.privatization_plan_items i
+                                   JOIN public.privatization_plans p ON p.id = i.plan_id
+                                  WHERE i.plan_id = a.plan_id AND i.kind = 'claim'
+                                    AND i.entity_id = a.entity_id AND i.error = $4
+                                    AND p.state <> 'reverted')))
                      ORDER BY a.id DESC
                      LIMIT 1) newest ON true
               ORDER BY u.id"
@@ -3779,6 +3791,7 @@ impl PrivatizationRepository {
             .bind(plan_id)
             .bind(target_group_id)
             .bind(claim_ids)
+            .bind(SkipReason::AlreadyInTarget.text())
             .fetch_all(&mut *conn)
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
