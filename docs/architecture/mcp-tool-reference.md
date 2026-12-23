@@ -871,6 +871,24 @@ undo_no_reader_loses}], revisions_left_behind}`: the last
 names saved revisions of these claims the wider audience still reads. To take a
 share back whole, pass every id in its `undo.claim_ids`.
 
+## publicize_claims
+
+**Authors, here and in `share_claims_with_team`.** Both acts take the ingest author records of what they move along (migration 476), and both list
+them, also on a dry run, as `authors: [{agent_id, outcome, why?, other_agent_id?,
+display_name?}]`:
+
+- `widened`: the new audience can now read this author record, name included.
+  `display_name` is that name.
+- `merged`: the audience's own record with the same ORCID, `other_agent_id`, took over its edges.
+  `get_agent` with the old id answers that record, to a caller who may read both.
+- `kept`: nothing changed, and `why` says what stopped it. `name_match`: the audience has a record
+  of the same name and no ORCID says they are one person, so readers outside your group see no
+  author on the claim. The other values are listed in
+  [papers-tenancy-followup.md](../tenancy/papers-tenancy-followup.md), section 8.
+
+`other_agent_id` is given only when you can read that record. Taking the act back with
+`narrow_claims` does not take a widened or merged author back.
+
 ## find_agent
 
 The mechanics behind the card fields `find_agent` describes. The description
@@ -944,7 +962,8 @@ readers that human is named to (else its placeholder); null once retired or
 revoked; model and prompt are not on the card), linked_identities (on a
 person, shown to readers it is named to: ingest author records an admin linked
 to it, each folded into its result; get_agent still returns a record's own
-card), created_at, and counts (authored_papers: papers it authored, not
+card, except that the id of a record merged into another one answers that
+other record), created_at, and counts (authored_papers: papers it authored, not
 awaiting its countersignature; pending_authored_papers: papers an ingester
 named it on that await its countersignature, with no other authorship;
 asserted_claims: claims it filed plus those an ingest naming it as an author

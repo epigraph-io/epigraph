@@ -218,6 +218,31 @@ pub struct VisibilityActOutcome {
     pub revision_of: Option<Uuid>,
 }
 
+/// What a widening act did with one author record of the claims it moved and
+/// of the documents that moved with them (migration 476), from
+/// [`ClaimRepository::author_outcomes_conn`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuthorOutcome {
+    /// The author record.
+    pub agent_id: Uuid,
+    /// `widened`: its name is now readable to the new audience. `merged`: it
+    /// had the same ORCID as `other_agent_id`, which its papers and claims now
+    /// name. `kept`: left as it was, for the reason in `why`.
+    pub outcome: String,
+    /// Why it was kept: `principal`, `organisation`, `conflicting_orcid`,
+    /// `author_replacement`, `narrower_reference`, `name_match`,
+    /// `kept_distinct`, `identity_held`, `declared_edge`,
+    /// `identity_link_conflict` or `edge_conflict`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The other author record concerned, when the caller may read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_agent_id: Option<Uuid>,
+    /// The name of a `widened` record, which the new audience can now read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
 impl VisibilityActOutcome {
     /// The user-facing reason for a refused outcome (`refused_*`), as the
     /// act's refusal message words it; `None` for an outcome the act accepts
@@ -1254,6 +1279,62 @@ impl ClaimRepository {
         hull: bool,
     ) -> Result<Vec<VisibilityActOutcome>, DbError> {
         preview_conn(conn, claim_ids, Some((group_id, hull))).await
+    }
+
+    /// Forget the author report of an earlier act in this transaction, so
+    /// [`Self::author_outcomes_conn`] answers for the next one only.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the statement fails.
+    pub async fn clear_author_outcomes_conn(conn: &mut PgConnection) -> Result<(), DbError> {
+        sqlx::query("SELECT pg_catalog.set_config('epigraph.author_widening_report', '', true)")
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// What the widening act that just ran on this transaction did with the
+    /// authors (migration 476's report, in the act's order). The names are
+    /// read on the caller's own session, so one it may not read is left out.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if a read fails; `DbError::InvalidData` for a
+    /// report that is not the act's.
+    pub async fn author_outcomes_conn(
+        conn: &mut PgConnection,
+    ) -> Result<Vec<AuthorOutcome>, DbError> {
+        let report: Option<String> = sqlx::query_scalar(
+            "SELECT NULLIF(pg_catalog.current_setting('epigraph.author_widening_report', true), '')",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        let Some(report) = report else {
+            return Ok(Vec::new());
+        };
+        let mut authors: Vec<AuthorOutcome> =
+            serde_json::from_str(&report).map_err(|e| DbError::InvalidData {
+                reason: format!("epigraph.author_widening_report: {e}"),
+            })?;
+        let widened: Vec<Uuid> = authors
+            .iter()
+            .filter(|a| a.outcome == "widened")
+            .map(|a| a.agent_id)
+            .collect();
+        if !widened.is_empty() {
+            let names: std::collections::HashMap<Uuid, Option<String>> =
+                sqlx::query_as::<_, (Uuid, Option<String>)>(
+                    "SELECT id, display_name FROM agents WHERE id = ANY($1)",
+                )
+                .bind(&widened)
+                .fetch_all(&mut *conn)
+                .await?
+                .into_iter()
+                .collect();
+            for a in &mut authors {
+                a.display_name = names.get(&a.agent_id).cloned().flatten();
+            }
+        }
+        Ok(authors)
     }
 
     /// Saved revisions of `claim_ids` (the `supersedes` neighbours and the
