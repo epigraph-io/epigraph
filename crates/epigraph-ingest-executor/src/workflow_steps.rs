@@ -984,6 +984,9 @@ pub async fn add_step_as(
 /// longer holds its slot; an [`add_step`] of the same text puts it back
 /// through a new edge.
 ///
+/// Plan edits of one workflow run one after another: this takes the lock
+/// [`add_step`] takes, before it reads the chain.
+///
 /// A repeat call finds no in-force edge and answers
 /// [`StepOpError::StepNotFound`]. A session that writes neither the plan's
 /// owner group nor the edge's (the definer's `42501`) answers
@@ -997,6 +1000,10 @@ pub async fn delete_step(
 ) -> Result<DeleteStepResult, StepOpError> {
     refuse_hidden_lineage(&mut *conn, canonical_name).await?;
     let (workflow_id, _generation) = find_workflow_head(&mut *conn, canonical_name).await?;
+    // Before the plan is read, as `add_step` does: two deletes of adjacent
+    // steps that both read the chain first each bridge to the step the other
+    // retires, and the chain splits there (backlog 6da423e7).
+    epigraph_db::WorkflowRepository::lock_for_plan_edit(&mut *conn, workflow_id).await?;
 
     let sql = format!(
         "SELECT e.id, c.id FROM claims c \
