@@ -16,7 +16,6 @@ use crate::matching::calibration::MatcherConfig;
 use crate::matching::policy::{ActOutcome, Policy, PolicyAction};
 use crate::matching::scorer::{score_pair, MatchFeatures};
 use crate::matching::verifier::{map_relationship, MatchVerdict, VerifierClient};
-use epigraph_db::repos::match_candidate::MatchCandidateRepo;
 use epigraph_db::MaintenanceSession;
 use epigraph_embeddings::EmbeddingService;
 use sqlx::PgPool;
@@ -147,8 +146,7 @@ pub async fn run_pipeline(
     let mut rejected = 0usize;
     let mut already_decided = 0usize;
     let mut skipped_no_verdict = 0usize;
-    let repo = MatchCandidateRepo::new(pool.clone());
-    let policy = Policy::new(pool.clone(), repo, run_id, inputs.auto_promote);
+    let policy = Policy::new(pool.clone(), run_id, inputs.auto_promote);
 
     // First pass: score every pair, route by band. Mid-band goes to a queue
     // for the verifier so we batch its LLM call once.

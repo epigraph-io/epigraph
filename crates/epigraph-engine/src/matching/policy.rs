@@ -12,7 +12,7 @@ use crate::matching::verifier::{
 };
 use epigraph_db::repos::match_candidate::{MatchCandidateRepo, UpsertOutcome};
 use epigraph_db::EdgeRepository;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
@@ -35,7 +35,6 @@ pub enum ActOutcome {
 
 pub struct Policy {
     pool: PgPool,
-    repo: MatchCandidateRepo,
     run_id: Uuid,
     auto_promote: bool,
     /// Count of verdict writes the `decided_at` gate refused. See
@@ -44,10 +43,9 @@ pub struct Policy {
 }
 
 impl Policy {
-    pub fn new(pool: PgPool, repo: MatchCandidateRepo, run_id: Uuid, auto_promote: bool) -> Self {
+    pub fn new(pool: PgPool, run_id: Uuid, auto_promote: bool) -> Self {
         Self {
             pool,
-            repo,
             run_id,
             auto_promote,
             suppressed: AtomicUsize::new(0),
@@ -70,6 +68,7 @@ impl Policy {
     /// Upsert the candidate row, recording a suppressed verdict write.
     async fn upsert_candidate(
         &self,
+        conn: &mut PgConnection,
         lo: Uuid,
         hi: Uuid,
         f: &MatchFeatures,
@@ -82,19 +81,18 @@ impl Policy {
         // string. The raw string is preserved in edge properties for debug.
         let column_verdict =
             verdict.map(|v| map_relationship(&v.relationship, v.strength).as_column_str());
-        let outcome = self
-            .repo
-            .upsert(
-                lo,
-                hi,
-                f.score,
-                features_json,
-                status,
-                Some(self.run_id),
-                column_verdict,
-                verdict.map(|v| v.rationale.as_str()),
-            )
-            .await?;
+        let outcome = MatchCandidateRepo::upsert_conn(
+            conn,
+            lo,
+            hi,
+            f.score,
+            features_json,
+            status,
+            Some(self.run_id),
+            column_verdict,
+            verdict.map(|v| v.rationale.as_str()),
+        )
+        .await?;
         if outcome.verdict_write_suppressed(column_verdict) {
             self.suppressed.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
@@ -115,8 +113,11 @@ impl Policy {
     /// a rejection or a retirement says there is none to write, and a
     /// promotion wrote its own on the decide path.
     ///
+    /// The row and the edge are one transaction, so a `promoted` row always has
+    /// its edge.
+    ///
     /// # Errors
-    /// The upsert or the edge insert failing.
+    /// The upsert or the edge insert failing; neither is stored then.
     pub async fn act(
         &self,
         action: PolicyAction,
@@ -161,22 +162,28 @@ impl Policy {
             PolicyAction::WriteContradicts => (promote_status, Some(CONTRADICTS_RELATIONSHIP)),
             PolicyAction::Reject => ("rejected", None),
         };
+        let mut tx = self.pool.begin().await?;
         let candidate = self
-            .upsert_candidate(lo, hi, f, features_json, status, verdict.as_ref())
+            .upsert_candidate(&mut tx, lo, hi, f, features_json, status, verdict.as_ref())
             .await?;
-        if candidate.decided {
-            return Ok(ActOutcome::AlreadyDecided);
-        }
-        if let (true, Some(relationship)) = (self.auto_promote, relationship) {
-            self.write_edge(a, b, relationship, f, candidate.id, verdict.as_ref())
+        if let (false, true, Some(relationship)) =
+            (candidate.decided, self.auto_promote, relationship)
+        {
+            let v = verdict.as_ref();
+            self.write_edge(&mut tx, a, b, relationship, f, candidate.id, v)
                 .await?;
         }
-        Ok(ActOutcome::Recorded)
+        tx.commit().await?;
+        Ok(if candidate.decided {
+            ActOutcome::AlreadyDecided
+        } else {
+            ActOutcome::Recorded
+        })
     }
 
     /// Insert a claim→claim edge, skipping if the same relationship already
     /// connects the two claims in either direction. Delegates the dedup SQL to
-    /// [`EdgeRepository::create_symmetric_if_absent`] so the bidirectional
+    /// [`EdgeRepository::create_symmetric_if_absent_conn`] so the bidirectional
     /// `WHERE NOT EXISTS` form lives in one place. The explicit existence check
     /// is the FAST PATH, not the guarantee: migrations 017/018 dropped the
     /// unique triple index, and migration 090's
@@ -186,8 +193,10 @@ impl Policy {
     /// concurrent re-run, or an edge whose ownership no longer follows its
     /// endpoints' — is refused by the constraint and resolved to "already
     /// linked" by the `ON CONFLICT DO NOTHING` behind the guard.
+    #[allow(clippy::too_many_arguments)]
     async fn write_edge(
         &self,
+        conn: &mut PgConnection,
         a: Uuid,
         b: Uuid,
         relationship: &str,
@@ -204,7 +213,7 @@ impl Policy {
             "verifier_rationale": v.map(|x| &x.rationale),
             "source":             "cross_source_matcher",
         });
-        EdgeRepository::create_symmetric_if_absent(&self.pool, a, b, relationship, props).await?;
+        EdgeRepository::create_symmetric_if_absent_conn(conn, a, b, relationship, props).await?;
         Ok(())
     }
 }

@@ -100,7 +100,7 @@ async fn act_does_not_rewrite_the_verdict_of_a_decided_candidate(pool: PgPool) {
     let repo = MatchCandidateRepo::new(pool.clone());
 
     // Night 1 — staged for review with a `contradicts` verdict.
-    let policy1 = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), false);
+    let policy1 = Policy::new(pool.clone(), Uuid::new_v4(), false);
     policy1
         .act(
             PolicyAction::WriteContradicts,
@@ -140,7 +140,7 @@ async fn act_does_not_rewrite_the_verdict_of_a_decided_candidate(pool: PgPool) {
     // `"derives_from"`, which reached `Distinct` only because that vocabulary
     // string had no arm (issue #388). It now maps to `Overlapping`, so the
     // literal would no longer express "the verifier said no".
-    let policy2 = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), false);
+    let policy2 = Policy::new(pool.clone(), Uuid::new_v4(), false);
     policy2
         .act(
             PolicyAction::Reject,
@@ -210,7 +210,7 @@ async fn act_still_updates_the_verdict_of_an_undecided_candidate(pool: PgPool) {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     let repo = MatchCandidateRepo::new(pool.clone());
 
-    let policy = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), false);
+    let policy = Policy::new(pool.clone(), Uuid::new_v4(), false);
     policy
         .act(
             PolicyAction::Reject,
@@ -268,7 +268,7 @@ async fn act_with_no_verdict_preserves_an_existing_one(pool: PgPool) {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     let repo = MatchCandidateRepo::new(pool.clone());
 
-    let policy = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), false);
+    let policy = Policy::new(pool.clone(), Uuid::new_v4(), false);
     policy
         .act(
             PolicyAction::AutoPromote,
@@ -355,7 +355,7 @@ async fn act_writes_no_edge_for_a_decided_candidate(pool: PgPool) {
                 .await
                 .expect("decide");
 
-            let policy = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), true);
+            let policy = Policy::new(pool.clone(), Uuid::new_v4(), true);
             policy
                 .act(
                     action,
@@ -381,7 +381,7 @@ async fn act_writes_no_edge_for_a_decided_candidate(pool: PgPool) {
 
         let a = insert_claim(&pool, agent).await;
         let b = insert_claim(&pool, agent).await;
-        let policy = Policy::new(pool.clone(), repo.clone(), Uuid::new_v4(), true);
+        let policy = Policy::new(pool.clone(), Uuid::new_v4(), true);
         policy
             .act(
                 action,
@@ -398,4 +398,43 @@ async fn act_writes_no_edge_for_a_decided_candidate(pool: PgPool) {
             "{action:?} on an undecided pair writes its edge"
         );
     }
+}
+
+/// A promotion is one unit: when the edge insert fails, the candidate row is
+/// not left `promoted` with no edge behind it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_edge_write_leaves_no_promoted_candidate(pool: PgPool) {
+    let agent = insert_agent(&pool).await;
+    let a = insert_claim(&pool, agent).await;
+    let b = insert_claim(&pool, agent).await;
+
+    for ddl in [
+        "CREATE FUNCTION refuse_edge_insert() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'edge insert refused by the test'; END $$",
+        "CREATE TRIGGER refuse_edge_insert BEFORE INSERT ON edges
+         FOR EACH ROW EXECUTE FUNCTION refuse_edge_insert()",
+    ] {
+        sqlx::query(ddl).execute(&pool).await.expect("ddl");
+    }
+
+    let policy = Policy::new(pool.clone(), Uuid::new_v4(), true);
+    let failed = policy
+        .act(
+            PolicyAction::AutoPromote,
+            a,
+            b,
+            &features(0.95),
+            Some(verdict(a, b, "supports", "same finding")),
+        )
+        .await;
+    assert!(failed.is_err(), "the refused edge insert must surface");
+
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM match_candidates")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(
+        rows, 0,
+        "a promotion whose edge failed must leave no candidate row behind"
+    );
 }

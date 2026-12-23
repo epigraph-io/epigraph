@@ -213,6 +213,33 @@ impl MatchCandidateRepo {
         verdict: Option<&str>,
         rationale: Option<&str>,
     ) -> sqlx::Result<UpsertOutcome> {
+        let mut conn = self.pool.acquire().await?;
+        Self::upsert_conn(
+            &mut conn, claim_a, claim_b, score, features, status, run_id, verdict, rationale,
+        )
+        .await
+    }
+
+    /// [`Self::upsert`] on a connection the caller owns, so the matcher can
+    /// write the candidate and its edge on ONE transaction. The row stays
+    /// locked until that transaction ends, so a concurrent decide or
+    /// retirement waits for both. The pool form above delegates here, so there
+    /// is one statement.
+    ///
+    /// # Errors
+    /// The statement's error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_conn(
+        conn: &mut sqlx::PgConnection,
+        claim_a: Uuid,
+        claim_b: Uuid,
+        score: f32,
+        features: serde_json::Value,
+        status: &str,
+        run_id: Option<Uuid>,
+        verdict: Option<&str>,
+        rationale: Option<&str>,
+    ) -> sqlx::Result<UpsertOutcome> {
         debug_assert!(claim_a < claim_b, "callers must pass canonical order");
         let (id, verifier_verdict, decided): (Uuid, Option<String>, bool) = sqlx::query_as(
             "INSERT INTO match_candidates
@@ -253,7 +280,7 @@ impl MatchCandidateRepo {
         .bind(run_id)
         .bind(verdict)
         .bind(rationale)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await?;
         Ok(UpsertOutcome {
             id,
@@ -497,7 +524,7 @@ impl MatchCandidateRepo {
     /// through `MatchCandidateRepo::promote_if_pending` / `promote_if_pending_conn`
     /// and `EdgeRepository::create_symmetric_if_absent_signed_conn`, and the
     /// matcher's auto-promote, `epigraph-engine/src/matching/policy.rs::write_edge`,
-    /// through `EdgeRepository::create_symmetric_if_absent`) never call
+    /// through `EdgeRepository::create_symmetric_if_absent_conn`) never call
     /// `auto_wire_edge_if_epistemic`, so today that count is 0 — but
     /// `epigraph-engine/src/retraction_cascade.rs` documents why leaving one
     /// behind is unrecoverable: `auto_wire_edge_if_epistemic` short-circuits on
