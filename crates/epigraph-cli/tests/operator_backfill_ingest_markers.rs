@@ -1475,7 +1475,7 @@ async fn a_reversal_killed_part_way_leaves_the_readers_agreeing(pool: PgPool) {
     );
 
     let rerun = run_op(&pool, &args).await;
-    assert_eq!(rerun.code, 0, "{}", rerun.show());
+    assert_eq!(rerun.code, 3, "{}", rerun.show());
     assert!(
         rerun.stdout.contains(
             "REVERSED\tedges_restored=16\tedges_held=8\trecords_deleted=6\trecords_held=1"

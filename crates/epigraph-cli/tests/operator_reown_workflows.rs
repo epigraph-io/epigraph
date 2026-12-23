@@ -1157,6 +1157,68 @@ async fn a_source_group_the_operator_does_not_administer_is_refused(pool: PgPool
     }
 }
 
+/// An admin row of a team lapses while its holder resolves to no registered
+/// human (`epigraph_live_memberships`), though nothing revoked it. Neither
+/// group check of a public run counts a lapsed one: not `--from-group`, not
+/// `--target-group`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lapsed_admin_of_the_source_or_the_target_is_refused(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    // In place (source = target): only the source check authorizes it.
+    let team = fx.target.to_string();
+    let in_place = ["--from-group", team.as_str(), "--visibility", "group"];
+    let runs: [(&[&str], &str); 2] = [(&in_place, "--from-group"), (&[], "--target-group")];
+
+    // CALIBRATION: while the operator is a registered human both pass the
+    // group checks.
+    for (i, (extra, _)) in runs.iter().enumerate() {
+        let m = dir.join(format!("before-{i}.jsonl"));
+        let r = reown_run(&pool, &fx, &dir, &m, fx.target, None, extra).await;
+        assert!(
+            !r.stderr.contains("not a live admin"),
+            "run {i}: {}",
+            r.show()
+        );
+    }
+
+    sqlx::query(
+        "UPDATE human_operators SET revoked_at = now(), revoked_by = session_user, \
+                revoked_reason = 'test' WHERE agent_id = $1",
+    )
+    .bind(fx.operator)
+    .execute(&pool)
+    .await
+    .expect("end the operator's registration");
+    let unrevoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_memberships WHERE group_id = $1 AND agent_id = $2 \
+                         AND role = 'admin' AND revoked_at IS NULL)",
+    )
+    .bind(fx.target)
+    .bind(fx.operator)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(unrevoked, "PREMISE: the row itself was not revoked");
+
+    let before = snapshot(&pool).await;
+    for (i, (extra, flag)) in runs.iter().enumerate() {
+        for confirm in [None, Some("3")] {
+            let m = dir.join(format!("after-{i}.jsonl"));
+            let r = reown_run(&pool, &fx, &dir, &m, fx.target, confirm, extra).await;
+            assert_eq!(r.code, 1, "run {i} {confirm:?}: {}", r.show());
+            assert!(
+                r.stderr.contains(&format!("is not a live admin of {flag}")),
+                "run {i} {confirm:?}: {}",
+                r.show()
+            );
+            assert!(!m.exists(), "run {i} {confirm:?}: a manifest was written");
+        }
+    }
+    assert_eq!(snapshot(&pool).await, before, "a refused run wrote");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Reversal
 // ─────────────────────────────────────────────────────────────────────────────

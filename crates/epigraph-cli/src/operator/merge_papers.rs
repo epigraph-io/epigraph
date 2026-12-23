@@ -852,11 +852,27 @@ pub struct ReverseReport {
     /// Of `restored`, the edges the merge closed as parallel and the reversal
     /// re-opened.
     pub reopened: u64,
+    /// Of `restored`, the edges the merge closed whose window changed since:
+    /// re-pointed back, the window left alone.
+    pub left_closed: u64,
     pub not_matched: u64,
     pub key_restored: bool,
     /// The duplicate's unresolved-key mark was put back.
     pub mark_restored: bool,
     pub records_left: u64,
+}
+
+impl ReverseReport {
+    /// 3 when a recorded edge, its validity window or the duplicate's key was
+    /// not put back, else 0. `records_left` does not count: no run removes them.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        if self.not_matched > 0 || self.left_closed > 0 || !self.key_restored {
+            3
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1051,7 +1067,7 @@ async fn reverse_inner(
             // the window the merge set (one closed or re-opened since is
             // left alone).
             if let Some((prior, set)) = &l.closed {
-                r.reopened += sqlx::query(
+                let reopened = sqlx::query(
                     "UPDATE public.edges SET valid_to = $2::timestamptz \
                       WHERE id = $1 AND valid_to = $3::timestamptz",
                 )
@@ -1061,6 +1077,8 @@ async fn reverse_inner(
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
+                r.reopened += reopened;
+                r.left_closed += u64::from(reopened == 0);
             }
         } else {
             r.not_matched += 1;
@@ -1140,7 +1158,7 @@ async fn reverse_inner(
     }
     writeln!(
         out,
-        "{}: {} recorded edge(s); {} re-pointed back ({} re-opened); {} moved or changed since \
+        "{}: {} recorded edge(s); {} re-pointed back ({} re-opened{}); {} moved or changed since \
          (left alone); \
          duplicate key {}{}; {} copied ingest record(s) left on the canonical row (the \
          maintenance role holds no DELETE on paper_ingest_records)",
@@ -1152,6 +1170,14 @@ async fn reverse_inner(
         r.recorded,
         r.restored,
         r.reopened,
+        if r.left_closed > 0 {
+            format!(
+                ", {} with a window changed since, left alone",
+                r.left_closed
+            )
+        } else {
+            String::new()
+        },
         r.not_matched,
         if r.key_restored {
             format!("restored to {:?}", m.retired.old_key)

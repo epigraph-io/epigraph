@@ -523,6 +523,25 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
     assert_eq!(edges_naming(&pool, fx.duplicate).await, 0);
     assert_eq!(key_of(&pool, fx.duplicate).await, retired);
 
+    // The edge the merge closed got another window since: the reversal would
+    // re-point it but leave the window, so it says so and exits 3.
+    for (shift, code) in [("1 hour", 3), ("-1 hour", 0)] {
+        sqlx::query("UPDATE edges SET valid_to = valid_to + $2::text::interval WHERE id = $1")
+            .bind(fx.ingested)
+            .bind(shift)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = run_with(&["reverse-merge-papers", "--manifest", p(&manifest)], &dsn);
+        assert_eq!(r.code, code, "{shift}: {}", r.show());
+        assert_eq!(
+            r.stdout.contains("1 with a window changed since"),
+            code == 3,
+            "{shift}: {}",
+            r.show()
+        );
+    }
+
     let rev = run_with(
         &[
             "reverse-merge-papers",
@@ -572,7 +591,7 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
         ],
         &dsn,
     );
-    assert_eq!(rev2.code, 0, "{}", rev2.show());
+    assert_eq!(rev2.code, 3, "{}", rev2.show());
     assert!(rev2.stdout.contains("0 re-pointed back"), "{}", rev2.show());
     assert!(rev2.stdout.contains("not restored"), "{}", rev2.show());
     assert_eq!(events(&pool, "paper.merge_reverse").await, 1);

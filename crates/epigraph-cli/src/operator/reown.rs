@@ -1101,6 +1101,24 @@ pub struct RunReport {
     pub manifest_rows: usize,
 }
 
+/// The exit code for `report`: 2 when a batch was rolled back; under `apply`,
+/// 3 when a listed claim was held or an eligible one was not moved, so the
+/// list is not fully re-owned.
+#[must_use]
+pub fn exit_code(report: &RunReport, opts: &Options) -> i32 {
+    if !report.batch_failures.is_empty() {
+        2
+    } else if opts.apply
+        && (!report.plan_held.is_empty()
+            || !report.held_under_lock.is_empty()
+            || report.claims_moved < report.plan_eligible)
+    {
+        3
+    } else {
+        0
+    }
+}
+
 /// Fold one batch's result into the report and print it. Returns `false` when
 /// the run must stop (a failed batch under `--apply`).
 pub fn tally(

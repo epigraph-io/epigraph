@@ -1965,6 +1965,23 @@ client has its `allowed_scopes` and `granted_scopes` rewritten to
 `scopes_for(<name>)` and is reported `EXISTS: … scopes=RECONCILED`.
 Non-canonical clients are untouched.
 
+Each canonical name must lead to exactly one approved service client, which is
+then reconciled by its row id. Any other unrevoked `oauth_clients` row under
+the name (a second row, another client type, a registration still pending)
+makes the run refuse, list the rows and write nothing for all three names: end
+the rows that are not the canonical client with `epigraph-operator
+revoke-client`, then re-run. A canonical client an operator suspended is
+reconciled and stays suspended (`status=suspended`); one an operator revoked
+is reported (`status=revoked`) and neither rewritten nor replaced.
+
+The three clients are written in one transaction. When the run fails, none was
+created and no secret was lost: fix the cause and re-run.
+
+The three names are reserved: `POST /oauth/register` answers 400 for them (any
+case, surrounding spaces ignored), `POST /api/v1/agents` refuses one as the
+display name of an agent with a login, and an external sign-in whose display
+name is one of them stores its client under the email instead.
+
 Scopes are persisted per client at registration, so when a release adds a
 canonical scope (for example `groups:write` and `groups:admin`, which the
 group routes check), clients bootstrapped before it keep their old arrays and
@@ -2734,7 +2751,10 @@ workflow-ingest system agent, arm, and smoke-test.
      is recorded but does not bind (`ALLOWED-BUT-INEFFECTIVE`);
      `revoke-author-binding-client` ends it.
    - Read `link`'s `FOREIGN-WRITE` lines (writer rows in groups the operator
-     does not write) and decide each; `--revoke-foreign-writes` revokes them.
+     does not write) and decide each; `--revoke-foreign-writes` revokes them
+     and writes one `operator.foreign_writes_revoked` row to `security_events`.
+     A row that is its group's LAST admin is kept and says so: make another
+     member an admin first, then re-run.
    - Linking a SHARED system identity (the workflow-ingest agent) to one
      human makes that human own every workflow row, and the request paths
      then refuse other humans' callers.
@@ -3961,6 +3981,18 @@ whatever the frames hold.
 Every verb runs on `EPIGRAPH_OPERATOR_MAINTENANCE_DSN`. Writes are audited,
 and without `--apply` they roll back. `epigraph-operator <verb> --help` gives
 the flags.
+
+**Exit codes: 3 means "not all of it".** `restrict-claims`, `reown-claims` and
+`reown-linked` exit 3 under `--apply` when they held a claim or left an
+eligible one unmoved (a `--max-batches` stop included). What they moved is
+committed and in the manifest; read the held lines, then run again for the
+rest. A script that runs them under `set -e` must expect it.
+
+`reverse-ingest-markers`, `reverse-retirement-types`,
+`reverse-evidence-edges`, `reverse-reciprocal-edges` and
+`reverse-merge-papers` exit 3, dry run or not, when they left a recorded row
+as it is (it changed since the run, or is in use). A repeated reversal exits 3
+too: the rows the first one put back no longer match the manifest.
 
 | Area | Verbs |
 |---|---|

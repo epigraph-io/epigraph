@@ -692,8 +692,8 @@ default declaration falls back to its own personal group, which `OPL02`
 refuses); ending an agent's writes is a revoke or a retire. Residual, named: a
 writer row that predates the link, or outlives the operator's own membership,
 is not revisited by the door; `epigraph-operator link` lists such rows as
-`FOREIGN-WRITE` and revokes them with `--revoke-foreign-writes` (it does not
-refuse the link, because any application session can enrol an unlinked agent as
+`FOREIGN-WRITE` and revokes them with `--revoke-foreign-writes`, except a
+group's last admin row, which it keeps and reports (it does not refuse the link, because any application session can enrol an unlinked agent as
 a writer in its own group), and the query in "Existing rows" audits them. `OPL02`
 holds whenever the database is armed, whatever the valve says. The refusal is a
 trigger on `claims` (`claims_require_tenancy_then_operator_binding`, migration
@@ -948,7 +948,9 @@ human (`OPL02`).
   are not refused by the binding, although its claims there are (`OPL02`).
   `allow-author-binding-client` lists the agent's live writer/admin rows in
   such groups (`FOREIGN-WRITE`) and revokes them under
-  `--revoke-foreign-writes`.
+  `--revoke-foreign-writes`, except a group's last admin row, which it keeps
+  and reports. Each revoke marks the group for re-keying, and the run writes
+  one audit row.
 * **Authoring as itself.** The allowance binds a WRITER into its operator's
   groups; it does not re-home the agent's own authorship. A write that names
   the allowlisted agent as its own author on the default declaration lands in

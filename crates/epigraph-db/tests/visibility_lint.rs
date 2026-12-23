@@ -2920,6 +2920,29 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          their `security_events` row on the same transaction.",
     ),
     (
+        "oauth_client.rs",
+        "lock_by_client_name_conn",
+        "READ, `FOR UPDATE`, of the `oauth_clients` rows stored under one name: a table with no \
+         tenancy (see `get_by_id_conn`). Its one caller is `bootstrap_clients`, an operator-run \
+         binary, which must see EVERY row under a canonical name to refuse an ambiguous one; a \
+         filter would hide the row it exists to find.",
+    ),
+    (
+        "oauth_client.rs",
+        "reconcile_scopes_by_id_conn",
+        "WRITE of `allowed_scopes` and `granted_scopes` on one `oauth_clients` row by primary \
+         key, a table with no tenancy (see `get_by_id_conn`). Its one caller is \
+         `bootstrap_clients`, on the row `lock_by_client_name_conn` resolved in the same \
+         transaction, and the scopes are the release's own `scopes_for(name)`.",
+    ),
+    (
+        "oauth_client.rs",
+        "create_conn",
+        "WRITE of one `oauth_clients` row, a table with no tenancy (see `get_by_id_conn`). It is \
+         `create`'s body on the caller's connection, so `bootstrap_clients` can store its three \
+         clients in one transaction; what may be registered is decided by the caller.",
+    ),
+    (
         "privatization.rs",
         "create_previewed_plan",
         "WRITE of one `privatization_plans` row in the `previewed` state. `privatization_plans` \

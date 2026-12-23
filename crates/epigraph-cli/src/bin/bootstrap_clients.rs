@@ -14,8 +14,10 @@
 //! ```
 //!
 //! The plaintext secret is printed ONCE per creation. Capture it; the DB
-//! stores only the blake3 hash. Re-runs are safe — existing rows are
-//! reported and not touched.
+//! stores only the blake3 hash. Re-runs are safe: an existing canonical
+//! client is reported and its scopes are brought up to the release's set. A
+//! name that does not lead to exactly one approved service client is refused
+//! and nothing is written.
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -80,12 +82,17 @@ async fn main() -> Result<()> {
             ClientOutcome::Existing {
                 name,
                 client_id,
+                status,
                 scopes_reconciled,
             } => {
                 let note = if *scopes_reconciled {
-                    " scopes=RECONCILED"
+                    " scopes=RECONCILED".to_string()
                 } else {
-                    ""
+                    String::new()
+                } + &if status == "active" {
+                    String::new()
+                } else {
+                    format!(" status={status}")
                 };
                 println!("EXISTS:  name={name:<16} client_id={client_id}{note}");
             }

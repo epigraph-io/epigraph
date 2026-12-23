@@ -653,7 +653,7 @@ async fn apply_types_each_class_and_the_reversal_clears_it(pool: PgPool) {
         &["reverse-retirement-types", "--manifest", p(&manifest)],
     )
     .await;
-    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert_eq!(dry.code, 3, "{}", dry.show());
     assert!(dry.stdout.contains("cleared=11\tkept=1"), "{}", dry.show());
     assert_eq!(rec(&pool, fx.unknown).await, expected[10].1);
     let rev = run_op(
@@ -666,7 +666,7 @@ async fn apply_types_each_class_and_the_reversal_clears_it(pool: PgPool) {
         ],
     )
     .await;
-    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(rev.code, 3, "{}", rev.show());
     assert!(
         rev.stdout.contains("REVERSED: cleared=11\tkept=1"),
         "{}",

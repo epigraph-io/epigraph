@@ -123,11 +123,22 @@ pub async fn provision_external_user_client(
                     "providers.toml default_scopes lists retired scopes; not granted (remove them)"
                 );
             }
+            // The canonical service-client names are `bootstrap_clients`' own.
+            // An identity that carries one still signs in; only the stored
+            // label differs.
+            let reserved = epigraph_core::canonical_scopes::is_reserved_client_name;
+            let client_name = if !reserved(&name) {
+                &name
+            } else if !email.is_empty() && !reserved(&email) {
+                &email
+            } else {
+                &oauth_client_id
+            };
             let id = OAuthClientRepository::create(
                 &state.db_pool,
                 &oauth_client_id,
                 None,
-                &name,
+                client_name,
                 "human",
                 &scopes,
                 &scopes,
