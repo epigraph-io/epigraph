@@ -290,7 +290,11 @@ async fn require_columns(
     Ok(())
 }
 
-async fn has_column(conn: &mut PgConnection, table: &str, col: &str) -> anyhow::Result<bool> {
+pub(super) async fn has_column(
+    conn: &mut PgConnection,
+    table: &str,
+    col: &str,
+) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
           WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2)",
@@ -912,6 +916,13 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// results, when the parent's pair changes. The snapshot names the experiments
 /// of the parents and their results, and each must afterwards carry its
 /// parent's pair. The experiment halves are a no-op before 426.
+///
+/// Since migration 453 (backlog 915dc064) the record of a resolution claim
+/// carries that claim's pair (`epigraph_claim_resolutions_follow`). The
+/// snapshot names the records of the resolutions among the parents: a batch
+/// moves a resolution as one of its own claims (`resolutions::Links`), so a
+/// record that changed for any other claim fails the census. A no-op before
+/// 453.
 #[derive(Debug, Default)]
 pub struct RunsFollow {
     /// Run id -> `(owner_group_id, visibility)` before the batch's first write.
@@ -928,6 +939,9 @@ pub struct RunsFollow {
     /// Experiment result id -> `(owner_group_id, visibility)` before the
     /// batch's first write; empty before migration 426.
     experiment_results_before: BTreeMap<Uuid, (Uuid, String)>,
+    /// Resolution claim id -> its record's `(owner_group_id, visibility)`
+    /// before the batch's first write; empty before migration 453.
+    resolutions_before: BTreeMap<Uuid, (Uuid, String)>,
 }
 
 /// A `provenance_log` row's `(owner_group_id, visibility, co_owner_group_id)`.
@@ -1049,7 +1063,25 @@ impl RunsFollow {
             } else {
                 (Vec::new(), Vec::new())
             };
+        // 453: a resolution claim's record follows the claim.
+        let resolutions: Vec<(Uuid, Uuid, String)> =
+            if has_column(conn, "claim_resolutions", "owner_group_id").await? {
+                sqlx::query_as(
+                    "SELECT resolution_claim_id, owner_group_id, visibility::text \
+                       FROM claim_resolutions WHERE resolution_claim_id = ANY($1)",
+                )
+                .bind(parents)
+                .fetch_all(&mut *conn)
+                .await
+                .context("reading the resolution records of the batch's parents")?
+            } else {
+                Vec::new()
+            };
         Ok(Some(Self {
+            resolutions_before: resolutions
+                .into_iter()
+                .map(|(id, g, v)| (id, (g, v)))
+                .collect(),
             before: rows.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
             reports_before: reports.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
             provenance_before: provenance
@@ -1197,6 +1229,29 @@ impl RunsFollow {
                 "experiment_results",
                 ("the result", "its experiment"),
                 "426",
+                expected,
+                &mut v,
+            );
+        }
+        if !self.resolutions_before.is_empty() {
+            let ids: Vec<Uuid> = self.resolutions_before.keys().copied().collect();
+            let rows: Vec<RowAndParentPair> = sqlx::query_as(
+                "SELECT r.resolution_claim_id, r.owner_group_id, r.visibility::text, \
+                        c.owner_group_id, c.visibility::text \
+                   FROM claim_resolutions r \
+                   LEFT JOIN claims c ON c.id = r.resolution_claim_id \
+                  WHERE r.resolution_claim_id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await
+            .context("re-reading the resolution records of the batch's parents")?;
+            tally(
+                &self.resolutions_before,
+                rows,
+                "claim_resolutions",
+                ("the record", "its resolution claim"),
+                "453",
                 expected,
                 &mut v,
             );
