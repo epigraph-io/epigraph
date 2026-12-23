@@ -748,7 +748,7 @@ impl EvidenceRepository {
     /// # A public row in a group the session does not write
     ///
     /// Such a row (an operated agent's on a public claim of its operator's team,
-    /// migration 466) is compared with two sets: the rows of its own tenancy,
+    /// migration 469) is compared with two sets: the rows of its own tenancy,
     /// and the public `writer_owned` rows of the session's writer group (114).
     /// The caller could write a row in either, so the paragraph above holds.
     ///

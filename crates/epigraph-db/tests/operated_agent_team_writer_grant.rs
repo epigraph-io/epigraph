@@ -49,17 +49,17 @@
 //! * `the_definer_is_principal_bound_and_maintenance_owned`: no agent
 //!   argument (only a class list), owner `epigraph_maintenance`, pinned
 //!   search path, EXECUTE for the application role only;
-//! * `on_a_public_team_claim_the_attached_rows_are_the_teams` (migration 466):
+//! * `on_a_public_team_claim_the_attached_rows_are_the_teams` (migration 469):
 //!   with the two claims public, the evidence and each BBA shape above inherit
 //!   the team; a BBA under another id, a reasoning trace, an operator who only
 //!   reads the team, a retired link, an older snapshot, and an armed agent with
 //!   no declared scope of the row's class all keep 114's writer-owned row;
-//! * `an_attach_follows_a_claim_change_committed_while_it_ran` (466): with the
+//! * `an_attach_follows_a_claim_change_committed_while_it_ran` (469): with the
 //!   claim narrowed or moved to another team by a second session, the attach
 //!   waits and stores a row with the tenancy the committed claim calls for;
-//! * `a_bba_shape_392_does_not_admit_is_the_writers_own_row` (466): a seed or
+//! * `a_bba_shape_392_does_not_admit_is_the_writers_own_row` (469): a seed or
 //!   an edge factor off 392's two shapes is stored writer-owned;
-//! * `the_466_undo_restores_the_writer_owned_row`: the undo restores 114's
+//! * `the_469_undo_restores_the_writer_owned_row`: the undo restores 114's
 //!   body exactly, twice, and refuses over a body it does not know;
 //! * `the_392_undo_removes_the_arm`: the undo drops every policy, the guard
 //!   and the definer, the write is refused again, and a second run changes
@@ -97,9 +97,9 @@
 //! * The edge-factor attribution arm removed:
 //!   `a_bba_is_filed_as_the_acting_agent_or_the_authors_seed` is refused the
 //!   edge's factor under its source claim's author.
-//! * Migration 466's arm (g) removed (114's body restored): the public-claim
+//! * Migration 469's arm (g) removed (114's body restored): the public-claim
 //!   test finds every row writer-owned.
-//! * 466's arm (g) admitting every `truth_value_seed` and `edge_factor` row:
+//! * 469's arm (g) admitting every `truth_value_seed` and `edge_factor` row:
 //!   the shape test's off-shape rows are refused by row security.
 
 #[path = "viewer_fixture.rs"]
@@ -1152,7 +1152,7 @@ async fn the_392_undo_removes_the_arm(pool: PgPool) {
 }
 
 // ===========================================================================
-// Migration 466: public claims of the team
+// Migration 469: public claims of the team
 // ===========================================================================
 
 /// Publish the two team claims with their owner kept, as the publicize
@@ -1507,35 +1507,35 @@ async fn attach_body(pool: &PgPool) -> (String, String, String, bool, String) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_466_undo_restores_the_writer_owned_row(pool: PgPool) {
+async fn the_469_undo_restores_the_writer_owned_row(pool: PgPool) {
     let w = world(&pool).await;
     publish(&pool, &w).await;
-    let with_466 = attach_body(&pool).await;
+    let with_469 = attach_body(&pool).await;
     assert_teams(&pool, &w, &[Write::Evidence], "before the undo").await;
 
-    let undo = repo_text("docs/runbooks/466-undo.sql");
+    let undo = repo_text("docs/runbooks/469-undo.sql");
     for pass in 1..=2 {
         pool.execute(undo.as_str())
             .await
             .unwrap_or_else(|e| panic!("undo pass {pass}: {e}"));
         let undone = attach_body(&pool).await;
-        // 114's body, as migration 466's own precondition names it.
+        // 114's body, as migration 469's own precondition names it.
         assert_eq!(undone.0, "fc77fa399fe6595fbc3f92cabb61af6f", "pass {pass}");
         assert_eq!(
             (&undone.1, &undone.2, undone.3, &undone.4),
-            (&with_466.1, &with_466.2, with_466.3, &with_466.4),
+            (&with_469.1, &with_469.2, with_469.3, &with_469.4),
             "pass {pass}: owner, ACL, security and path are unchanged"
         );
     }
     assert_writers_own(&pool, &w, "READ COMMITTED", &ATTACHED, "after the undo").await;
 
-    // 466 applies again over 114's body, and neither file touches another one.
-    let migration = repo_text("migrations/466_operator_team_public_attach_inherits.sql");
+    // 469 applies again over 114's body, and neither file touches another one.
+    let migration = repo_text("migrations/469_operator_team_public_attach_inherits.sql");
     let transact = format!("BEGIN;\n{migration}\nCOMMIT;");
     pool.execute(transact.as_str())
         .await
-        .expect("466 re-applies");
-    assert_eq!(attach_body(&pool).await, with_466);
+        .expect("469 re-applies");
+    assert_eq!(attach_body(&pool).await, with_469);
     pool.execute(
         "CREATE OR REPLACE FUNCTION public.epigraph_attach_writer_owner() RETURNS trigger \
          LANGUAGE plpgsql SECURITY INVOKER SET search_path = public, pg_temp \
@@ -1544,7 +1544,7 @@ async fn the_466_undo_restores_the_writer_owned_row(pool: PgPool) {
     .await
     .expect("a later body");
     let later = attach_body(&pool).await;
-    for (what, sql) in [("466", &transact), ("466-undo", &undo)] {
+    for (what, sql) in [("469", &transact), ("469-undo", &undo)] {
         let mut conn = pool.acquire().await.expect("acquire");
         let r = conn.execute(sql.as_str()).await;
         conn.execute("ROLLBACK").await.expect("rollback");

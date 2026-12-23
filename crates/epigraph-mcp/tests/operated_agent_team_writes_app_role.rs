@@ -32,11 +32,11 @@
 //!   written, once `H` is only a READER of `T` (the claim is still readable,
 //!   so the write arm decides), and refused once the link is retired;
 //! * on a PUBLIC `T` claim the same `update_with_evidence` moves the truth,
-//!   merges the labels and stores rows `T` owns (migration 466 and
+//!   merges the labels and stores rows `T` owns (migration 469 and
 //!   `foreign_attach`); once `H` only reads `T`, once the link is retired, and
 //!   on another team's public claim, `A` is a non-owner (labels refused,
 //!   evidence its own, truth unmoved);
-//! * the same body attached to a public `T` claim before migration 466 and
+//! * the same body attached to a public `T` claim before migration 469 and
 //!   again after it is one piece of evidence: the second attach is refused and
 //!   moves nothing;
 //! * on a public `T` claim, with 370's scopes armed, each half follows its own
@@ -64,7 +64,7 @@
 //! arm dropped, `link_epistemic`'s edge wiring is refused by row security and
 //! swallowed (`belief_wired: false`), so the armed link test finds no factor.
 //! With `EvidenceRepository`'s look at the session's own `writer_owned` rows
-//! removed, the body attached before 466 lands again and moves the truth. With
+//! removed, the body attached before 469 lands again and moves the truth. With
 //! `submit_ds_evidence`'s row-security mapping removed, the demoted operator's
 //! agent gets an internal error.
 
@@ -1094,11 +1094,11 @@ async fn set_operator_role(pool: &PgPool, w: &World, role: &str) {
         .expect("set the operator's role");
 }
 
-/// A body the agent attached as a non-owner before migration 466 and attaches
+/// A body the agent attached as a non-owner before migration 469 and attaches
 /// again after it is one piece of evidence: refused like any same-party
 /// duplicate, the truth and the rows as they were.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_body_attached_before_466_is_not_counted_again_after_it(pool: PgPool) {
+async fn a_body_attached_before_469_is_not_counted_again_after_it(pool: PgPool) {
     use sqlx::Executor;
     let w = world(&pool).await;
     let v = viewer(&pool, w.agent).await;
@@ -1109,12 +1109,12 @@ async fn a_body_attached_before_466_is_not_counted_again_after_it(pool: PgPool) 
         ..evidence_params(claim, &[])
     };
 
-    pool.execute(repo_text("docs/runbooks/466-undo.sql").as_str())
+    pool.execute(repo_text("docs/runbooks/469-undo.sql").as_str())
         .await
-        .expect("the database before 466");
+        .expect("the database before 469");
     update_with_evidence(&w.server, &v, params(), None)
         .await
-        .expect("the attach before 466");
+        .expect("the attach before 469");
     let owners = attached_owners(&pool, claim).await;
     assert!(
         !owners.is_empty() && owners.iter().all(|(o, own)| *own && *o != w.team),
@@ -1125,10 +1125,10 @@ async fn a_body_attached_before_466_is_not_counted_again_after_it(pool: PgPool) 
         ds_state_of(&pool, claim).await,
     );
 
-    let migration = repo_text("migrations/466_operator_team_public_attach_inherits.sql");
+    let migration = repo_text("migrations/469_operator_team_public_attach_inherits.sql");
     pool.execute(format!("BEGIN;\n{migration}\nCOMMIT;").as_str())
         .await
-        .expect("466 applies");
+        .expect("469 applies");
     let again = update_with_evidence(&w.server, &v, params(), None).await;
     assert!(again.is_err(), "the same body again: {again:?}");
     assert_eq!(
@@ -1143,7 +1143,7 @@ async fn a_body_attached_before_466_is_not_counted_again_after_it(pool: PgPool) 
     // A new body lands, as the team's.
     update_with_evidence(&w.server, &v, evidence_params(claim, &[]), None)
         .await
-        .expect("another body after 466");
+        .expect("another body after 469");
     let (.., evidence, _) = state_of(&pool, claim).await;
     assert_eq!(evidence, 2, "the new body landed");
     assert!(
@@ -1267,7 +1267,7 @@ async fn armed_scopes_split_a_public_team_claims_halves_by_class(pool: PgPool) {
 }
 
 /// `A`'s own BBA on a team claim is the team's row, on a group-visible claim
-/// (392) and on a public one (466) alike: `A` cannot retract it and is told so,
+/// (392) and on a public one (469) alike: `A` cannot retract it and is told so,
 /// it can re-file it at its key, and a writer of the team can retract it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_agents_bba_on_a_team_claim_is_retracted_by_a_team_writer(pool: PgPool) {

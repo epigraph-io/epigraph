@@ -1474,7 +1474,7 @@ pub(crate) async fn wire_attached_evidence_in_tx(
 ///   `evidence_owner = "claim_owner"`);
 /// * an operated agent does so too on a claim, group-visible or public, of a
 ///   team its live human operator writes, holding no membership of its own
-///   (migrations 392 and 466);
+///   (migrations 392 and 469);
 /// * any other caller outside that group never does. On a group-private claim it
 ///   cannot read, the call is refused as not found with nothing written; on
 ///   a PUBLIC claim it may attach to (migration 114), the evidence and its

@@ -25,7 +25,7 @@
 //! session's live human operator writes (migration 392's
 //! `epigraph_session_operator_teams`, asked for `evidence_write`): an operated
 //! agent's attach to such a claim is the team's own, and 392's policies admit
-//! it (backlog bc68d4f8; migration 466 is the trigger half). In every other
+//! it (backlog bc68d4f8; migration 469 is the trigger half). In every other
 //! case — the owner, an admin writing its own group, a maintenance
 //! session, a claim the session cannot see, a private claim — the caller's
 //! statement is exactly the one it always ran, and fails or succeeds as it
@@ -42,7 +42,7 @@ use crate::errors::DbError;
 /// `epigraph_session_is_privileged_writer()` is migration 114's; it is the
 /// same test the `<table>_attach_writer` trigger applies, so a row the trigger
 /// leaves to the claim's owner is never sent down the definer path, and vice
-/// versa. The operator-team arm is 466's too, with one difference: the trigger
+/// versa. The operator-team arm is 469's too, with one difference: the trigger
 /// asks `edge_write` for an edge slot's BBA, this asks `evidence_write` always.
 /// They part only for an agent whose armed scopes (370) declare one class and not
 /// the other, and then the claim's cache still goes through the definer path.
@@ -81,7 +81,7 @@ pub async fn is_foreign_public_claim(
 
 /// Whether `claim_id` is a PUBLIC claim of a team this session's live human
 /// operator writes, so that evidence attached to it is the team's (migrations
-/// 392 and 466). The complement of [`is_foreign_public_claim`] for a session
+/// 392 and 469). The complement of [`is_foreign_public_claim`] for a session
 /// that is not itself a writer of the team, asked with the same scope class.
 ///
 /// # Errors

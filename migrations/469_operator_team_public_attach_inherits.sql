@@ -1,4 +1,4 @@
--- 466: what an operated agent attaches to a PUBLIC claim of a team its live
+-- 469: what an operated agent attaches to a PUBLIC claim of a team its live
 -- human operator writes is the TEAM's row, as it already is on that team's
 -- group-visible claims (backlog bc68d4f8; completes migration 392).
 --
@@ -60,7 +60,7 @@
 -- Either order with the binaries is safe: with only one half in place an attach
 -- still lands, owned by the group that half names. Migration first is the usual
 -- order. The precondition below refuses (55000) over any body but 114's.
--- Undo: `docs/runbooks/466-undo.sql`, BEFORE `392-undo.sql`.
+-- Undo: `docs/runbooks/469-undo.sql`, BEFORE `392-undo.sql`.
 -- **Applied to throwaway databases only.**
 SET LOCAL lock_timeout = '3s';
 
@@ -71,8 +71,8 @@ BEGIN
     SELECT md5(p.prosrc) INTO v_got FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_attach_writer_owner()');
     IF v_got IS DISTINCT FROM 'fc77fa399fe6595fbc3f92cabb61af6f' THEN
-        RAISE EXCEPTION '466: epigraph_attach_writer_owner (prosrc md5 %) is not migration '
-                        '114''s body; re-derive 466 from the live body. Nothing was changed',
+        RAISE EXCEPTION '469: epigraph_attach_writer_owner (prosrc md5 %) is not migration '
+                        '114''s body; re-derive 469 from the live body. Nothing was changed',
                         v_got
               USING ERRCODE = '55000';
     END IF;
@@ -104,7 +104,7 @@ BEGIN
     SELECT l.o_owner, l.o_vis INTO g, v
       FROM public.epigraph_lock_public_claim_for_attach(NEW.claim_id) l;
     IF NOT FOUND OR g = ANY (public.epigraph_writable_groups()) THEN RETURN NEW; END IF;
-    -- (g) 466: the locked row's owner is a team the session's live human
+    -- (g) 469: the locked row's owner is a team the session's live human
     -- operator writes, and the row is one 392's policies admit there: inherit,
     -- as (d) does. The three BBA shapes are 392's `mass_functions` INSERT
     -- policy's, column for column.

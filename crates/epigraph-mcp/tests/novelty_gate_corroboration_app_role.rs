@@ -1432,7 +1432,7 @@ async fn a_failed_read_back_still_reports_the_committed_corroboration(pool: PgPo
 /// The operated agent of a team's human submits a public paraphrase of the
 /// team's PUBLIC claim, holding no membership of its own there. It corroborates
 /// (rather than inserting a duplicate), and the evidence and BBA it adds are
-/// the team's (migrations 392 and 466, backlog bc68d4f8); the claim's
+/// the team's (migrations 392 and 469, backlog bc68d4f8); the claim's
 /// truth_value and labels stay as they were.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_operated_agents_paraphrase_corroborates_its_operators_public_team_claim(pool: PgPool) {
