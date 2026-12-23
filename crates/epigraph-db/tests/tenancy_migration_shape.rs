@@ -1343,6 +1343,10 @@ async fn every_tier_a_table_has_both_columns(pool: PgPool) {
         // 75d6dd3c): each row takes its parent's pair from that migration
         // itself, which refuses when it cannot, so neither has a ledger row.
         .chain(["experiments", "experiment_results"])
+        // Plus migration 461's `claim_resolutions` (backlog 915dc064): a new
+        // table declared at creation, written only by its record definer with
+        // the owner of the claim it settles, so there is nothing to backfill.
+        .chain(std::iter::once("claim_resolutions"))
         .collect();
     assert_eq!(
         observed, expected,
