@@ -279,7 +279,7 @@ pub async fn list_challenges(
         // filed it. Absent when there is none the caller can read.
         let about: Vec<_> = resolutions
             .iter()
-            .filter(|r| r.challenge_id == c.id || r.filed_challenge_id == Some(c.id))
+            .filter(|r| r.challenge_id == c.id || r.filed_challenge_ids.contains(&c.id))
             .collect();
         let mut e = serde_json::json!({
             "id": c.id,
@@ -471,9 +471,9 @@ pub async fn resolve_challenge(
     });
     if let Some(r) = resolved {
         answer["resolution_claim_id"] = serde_json::json!(r.resolution_claim_id);
-        if let Some(earlier) = r.challenges_resolution_id {
-            answer["challenges_resolution_id"] = serde_json::json!(earlier);
-            answer["filed_challenge_id"] = serde_json::json!(r.filed_challenge_id);
+        if !r.challenges_resolution_ids.is_empty() {
+            answer["challenges_resolution_ids"] = serde_json::json!(r.challenges_resolution_ids);
+            answer["filed_challenge_ids"] = serde_json::json!(r.filed_challenge_ids);
         }
     }
     Ok(CallToolResult::success(vec![ContentBlock::text(

@@ -289,7 +289,7 @@ async fn the_claims_owner_resolves_an_outsiders_challenge_and_nobody_else_does(
         .as_str()
         .expect("a claim")
         .to_string();
-    assert!(v.get("challenges_resolution_id").is_none(), "{v}");
+    assert!(v.get("challenges_resolution_ids").is_none(), "{v}");
 
     // Re-resolution (R-14): a second claim, which challenges the first.
     let (s, b) = resolve_as(
@@ -306,10 +306,10 @@ async fn the_claims_owner_resolves_an_outsiders_challenge_and_nobody_else_does(
     );
     let again: Value = serde_json::from_str(&b).expect("json");
     assert_eq!(again["state"], "accepted", "the first answer stands: {b}");
-    assert_eq!(again["challenges_resolution_id"], first, "{b}");
+    assert_eq!(again["challenges_resolution_ids"], json!([first]), "{b}");
     assert_eq!(resolution(&w, theirs).await.0, "accepted");
     let second = again["resolution_claim_id"].as_str().expect("a claim");
-    let filed: Uuid = again["filed_challenge_id"]
+    let filed: Uuid = again["filed_challenge_ids"][0]
         .as_str()
         .and_then(|s| s.parse().ok())
         .expect("a challenge");
@@ -356,7 +356,7 @@ async fn the_claims_owner_resolves_an_outsiders_challenge_and_nobody_else_does(
     )
     .await;
     assert_eq!(s, 200, "{b}");
-    assert!(!b.contains("filed_challenge_id"), "{b}");
+    assert!(!b.contains("filed_challenge_ids"), "{b}");
     assert_eq!(resolution(&w, theirs).await.0, "rejected");
     assert_eq!(
         audit(&w, theirs).await,

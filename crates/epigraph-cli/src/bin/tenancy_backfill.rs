@@ -2001,16 +2001,22 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // 453 (backlog 915dc064): the resolution claims. Under a non-member owner
     // `_begin` finds no hidden earlier resolution and `_record`'s INSERT is
     // refused by the table's WITH CHECK, so every resolution errors with
-    // nothing written (loud); `_status` reads public resolutions only; and the
-    // two trigger bodies miss a private resolution, so a claim that narrows
-    // would leave a resolution of it public (silent, the reason to check).
+    // nothing written (loud); `_statuses` reads public resolutions only; and
+    // the trigger bodies miss a private resolution, so a claim that narrows
+    // would leave a resolution of it public, and a seal would leave its words
+    // (silent, the reason to check).
     ("epigraph_resolution_home", 453),
-    ("epigraph_resolution_in_force", 453),
-    ("epigraph_resolution_challenge_state", 453),
-    ("epigraph_resolution_status", 453),
+    ("epigraph_resolution_readable", 453),
+    ("epigraph_resolution_subject", 453),
+    ("epigraph_resolution_answer", 453),
+    ("epigraph_resolution_statuses", 453),
+    ("epigraph_resolution_lineage", 453),
+    ("epigraph_resolution_lock", 453),
+    ("epigraph_resolution_lock_challenge", 453),
     ("epigraph_resolution_begin", 453),
     ("epigraph_resolution_project", 453),
     ("epigraph_resolution_record", 453),
+    ("epigraph_resolution_challenge_withdrawn", 453),
     ("epigraph_resolution_tenancy", 453),
     ("epigraph_claim_resolutions_follow", 453),
     ("epigraph_claim_resolution_width_guard", 453),
@@ -4559,59 +4565,24 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_resolve_challenge(uuid, text, jsonb)",
         true,
     ),
-    // 453: resolving calls `_begin` and `_record`, and every reader of a
-    // resolution calls `_status`, on the request DSN; the rest run only inside
-    // them or a trigger.
-    (
-        "epigraph_resolution_home",
-        "public.epigraph_resolution_home(uuid, uuid, uuid)",
-        false,
-    ),
-    (
-        "epigraph_resolution_in_force",
-        "public.epigraph_resolution_in_force(text)",
-        false,
-    ),
-    (
-        "epigraph_resolution_challenge_state",
-        "public.epigraph_resolution_challenge_state(uuid)",
-        false,
-    ),
-    (
-        "epigraph_resolution_status",
-        "public.epigraph_resolution_status(uuid)",
-        true,
-    ),
-    (
-        "epigraph_resolution_begin",
-        "public.epigraph_resolution_begin(uuid, uuid, uuid, uuid, text)",
-        true,
-    ),
-    (
-        "epigraph_resolution_project",
-        "public.epigraph_resolution_project(uuid)",
-        false,
-    ),
-    (
-        "epigraph_resolution_record",
-        "public.epigraph_resolution_record(uuid, uuid, uuid, uuid, uuid, text, uuid, jsonb)",
-        true,
-    ),
-    (
-        "epigraph_resolution_tenancy",
-        "public.epigraph_resolution_tenancy(uuid)",
-        false,
-    ),
-    (
-        "epigraph_claim_resolutions_follow",
-        "public.epigraph_claim_resolutions_follow()",
-        false,
-    ),
-    (
-        "epigraph_claim_resolution_width_guard",
-        "public.epigraph_claim_resolution_width_guard()",
-        false,
-    ),
+    // 453: resolving calls `_begin` and `_record`, a withdrawal calls
+    // `_lock_challenge`, and every reader of a resolution calls `_statuses`, on
+    // the request DSN; the rest run only inside them or a trigger.
+    ("epigraph_resolution_home", "public.epigraph_resolution_home(uuid[], uuid)", false),
+    ("epigraph_resolution_readable", "public.epigraph_resolution_readable(uuid)", false),
+    ("epigraph_resolution_subject", "public.epigraph_resolution_subject(text)", false),
+    ("epigraph_resolution_answer", "public.epigraph_resolution_answer(uuid)", false),
+    ("epigraph_resolution_statuses", "public.epigraph_resolution_statuses(uuid[])", true),
+    ("epigraph_resolution_lineage", "public.epigraph_resolution_lineage(uuid[])", false),
+    ("epigraph_resolution_lock", "public.epigraph_resolution_lock(uuid[])", false),
+    ("epigraph_resolution_lock_challenge", "public.epigraph_resolution_lock_challenge(uuid)", true),
+    ("epigraph_resolution_begin", "public.epigraph_resolution_begin(uuid, uuid, uuid, uuid, text)", true),
+    ("epigraph_resolution_project", "public.epigraph_resolution_project(text[])", false),
+    ("epigraph_resolution_record", "public.epigraph_resolution_record(uuid, uuid, uuid, uuid, uuid, text, uuid[], jsonb)", true),
+    ("epigraph_resolution_challenge_withdrawn", "public.epigraph_resolution_challenge_withdrawn()", false),
+    ("epigraph_resolution_tenancy", "public.epigraph_resolution_tenancy(uuid)", false),
+    ("epigraph_claim_resolutions_follow", "public.epigraph_claim_resolutions_follow()", false),
+    ("epigraph_claim_resolution_width_guard", "public.epigraph_claim_resolution_width_guard()", false),
     // 184: `retract_bba` / `unretract_bba` call them on the request DSN; each
     // decides the caller's own authority over the BBA.
     (

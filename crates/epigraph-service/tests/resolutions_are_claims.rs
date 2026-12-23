@@ -201,6 +201,16 @@ fn says<'a>(verdict: &'a str, words: &'a str) -> Decision<'a> {
     }
 }
 
+/// The resolution that was in force, which `r` challenges.
+fn earlier(r: &Resolved) -> Option<Uuid> {
+    r.challenges_resolution_ids.first().copied()
+}
+
+/// The challenge `r` filed on it.
+fn dispute(r: &Resolved) -> Uuid {
+    r.filed_challenge_ids[0]
+}
+
 const fn conflict(a: Uuid, b: Uuid, winner: Uuid) -> ResolutionSubject {
     ResolutionSubject::Conflict { a, b, winner }
 }
@@ -258,8 +268,8 @@ async fn settling_a_challenge_writes_one_claim_by_the_resolver_with_evidence_and
 
     assert_eq!(done.decided_challenge_id, ch);
     assert_eq!(
-        (done.challenges_resolution_id, done.filed_challenge_id),
-        (None, None)
+        (&done.challenges_resolution_ids, &done.filed_challenge_ids),
+        (&vec![], &vec![])
     );
     let after = w.sizes().await;
     assert_eq!(
@@ -392,22 +402,23 @@ async fn a_second_and_a_third_resolution_challenge_the_first_and_change_nothing_
             .expect("challenge row");
 
     let mut filed = Vec::new();
+    let mut competing = vec![first.resolution_claim_id];
     for (by, verdict) in [(w.bob, "rejected"), (w.alice, "rejected")] {
         let before = w.sizes().await;
         let next = w.settle(by, ch, verdict).await;
         let after = w.sizes().await;
         assert_eq!(
             (after.0 - before.0, after.1 - before.1, after.2 - before.2),
-            (1, 1, 1),
-            "one claim and one challenge"
+            (1, competing.len() as i64, 1),
+            "one claim, and one challenge on each it competes with"
         );
         assert_ne!(next.resolution_claim_id, first.resolution_claim_id);
         assert_eq!(
-            next.challenges_resolution_id,
-            Some(first.resolution_claim_id),
-            "the one in force, which is still the first"
+            next.challenges_resolution_ids, competing,
+            "the one in force, which is still the first, then the undecided"
         );
-        let auto = next.filed_challenge_id.expect("a challenge");
+        competing.push(next.resolution_claim_id);
+        let auto = dispute(&next);
         let row: (Uuid, Option<Uuid>, String) = sqlx::query_as(
             "SELECT claim_id, challenger_id, state::text FROM challenges WHERE id = $1",
         )
@@ -427,14 +438,18 @@ async fn a_second_and_a_third_resolution_challenge_the_first_and_change_nothing_
             .expect("ground");
         assert_eq!(ground.len(), 1);
         assert_eq!(ground[0].resolution_claim_id, next.resolution_claim_id);
-        assert_eq!(ground[0].filed_challenge_id, Some(auto));
+        assert_eq!(ground[0].filed_challenge_ids, next.filed_challenge_ids);
         assert_eq!(
             w.standing(w.stranger, next.resolution_claim_id).await,
             (false, false)
         );
-        filed.push(auto);
+        filed.extend(next.filed_challenge_ids);
     }
-    assert_ne!(filed[0], filed[1]);
+    assert_eq!(
+        filed.iter().collect::<BTreeSet<_>>().len(),
+        3,
+        "each a challenge of its own"
+    );
     assert_eq!(
         w.standing(w.stranger, first.resolution_claim_id).await,
         (true, true),
@@ -463,7 +478,7 @@ async fn the_same_person_in_the_same_words_twice_makes_two_claims(pool: PgPool) 
         .await
         .expect("second");
     assert_ne!(one.resolution_claim_id, two.resolution_claim_id);
-    assert_eq!(two.challenges_resolution_id, Some(one.resolution_claim_id));
+    assert_eq!(earlier(&two), Some(one.resolution_claim_id));
 }
 
 // ---- settling the automatic challenge -------------------------------------
@@ -479,7 +494,7 @@ async fn settling_the_automatic_challenge_is_one_claim_and_decides_which_stands(
         let ch = w.challenge(w.stranger, claim).await;
         let first = w.settle(w.alice, ch, "accepted").await;
         let second = w.settle(w.bob, ch, "rejected").await;
-        let auto = second.filed_challenge_id.expect("auto");
+        let auto = dispute(&second);
         assert_eq!(w.state(ch).await, "accepted", "until it is settled");
 
         let before = w.sizes().await;
@@ -490,7 +505,7 @@ async fn settling_the_automatic_challenge_is_one_claim_and_decides_which_stands(
             (1, 0, 1),
             "{verdict}: it ends here: one claim, no new challenge"
         );
-        assert_eq!(judged.filed_challenge_id, None);
+        assert_eq!(judged.filed_challenge_ids, Vec::<Uuid>::new());
         assert_eq!(
             w.standing(w.stranger, first.resolution_claim_id).await,
             (!stands_second, false),
@@ -515,13 +530,11 @@ async fn a_withdrawn_automatic_challenge_leaves_the_first_undisputed(pool: PgPoo
     let second = w.settle(w.bob, ch, "rejected").await;
     let v = w.viewer(w.bob).await;
     let mut tx = w.app.begin_as(&v).await.expect("begin");
-    assert!(ChallengeRepository::withdraw_as_challenger(
-        &mut *tx,
-        &v,
-        second.filed_challenge_id.expect("auto")
-    )
-    .await
-    .expect("withdraw"));
+    assert!(
+        ChallengeRepository::withdraw_as_challenger(&mut *tx, &v, dispute(&second))
+            .await
+            .expect("withdraw")
+    );
     tx.commit().await.expect("commit");
     assert_eq!(
         w.standing(w.alice, first.resolution_claim_id).await,
@@ -539,14 +552,13 @@ async fn an_answer_reversed_two_levels_up_reaches_the_first_challenge(pool: PgPo
     let ch = w.challenge(w.stranger, claim).await;
     let first = w.settle(w.alice, ch, "accepted").await;
     let second = w.settle(w.bob, ch, "rejected").await;
-    let auto = second.filed_challenge_id.expect("auto");
+    let auto = dispute(&second);
     w.settle(w.alice, auto, "accepted").await;
     assert_eq!(w.state(ch).await, "rejected");
     // Bob's side is contested in turn, and the contest succeeds.
     let again = w.settle(w.alice, auto, "rejected").await;
     assert_eq!(w.state(ch).await, "rejected", "pending changes nothing");
-    w.settle(w.bob, again.filed_challenge_id.expect("auto"), "accepted")
-        .await;
+    w.settle(w.bob, dispute(&again), "accepted").await;
     assert_eq!(w.state(auto).await, "rejected");
     assert_eq!(w.state(ch).await, "accepted");
     assert_eq!(
@@ -575,7 +587,7 @@ async fn an_accepted_ordinary_challenge_on_a_resolution_reopens_the_subject(pool
     );
     assert_eq!(w.state(ch).await, "under_review");
     let next = w.settle(w.bob, ch, "rejected").await;
-    assert_eq!(next.challenges_resolution_id, None);
+    assert_eq!(earlier(&next), None);
     assert_eq!(
         w.standing(w.stranger, next.resolution_claim_id).await,
         (true, false)
@@ -637,20 +649,24 @@ async fn two_opposite_resolutions_at_once_both_land_and_one_challenges_the_other
             run(w.alice, conflict(a, b, a)),
             run(w.bob, conflict(b, a, b))
         );
-        let (first, second) = if x.challenges_resolution_id.is_none() {
+        let (first, second) = if earlier(&x).is_none() {
             firsts.insert("alice");
             (x, y)
         } else {
             firsts.insert("bob");
             (y, x)
         };
-        assert_eq!(first.challenges_resolution_id, None, "round {round}");
+        assert_eq!(earlier(&first), None, "round {round}");
         assert_eq!(
-            second.challenges_resolution_id,
+            earlier(&second),
             Some(first.resolution_claim_id),
             "round {round}"
         );
-        assert_eq!(first.decided_challenge_id, second.decided_challenge_id);
+        assert_ne!(
+            first.decided_challenge_id, second.decided_challenge_id,
+            "each losing side has its own"
+        );
+        assert_eq!(w.state(second.decided_challenge_id).await, "pending");
         let keys: Vec<(String, i32)> = sqlx::query_as(
             "SELECT subject_key, seq FROM claim_resolutions WHERE claim_lo = $1 ORDER BY seq",
         )
@@ -695,7 +711,602 @@ async fn a_resolver_waits_for_the_one_before_it(pool: PgPool) {
     }
     tx.commit().await.expect("commit");
     let two = later.await.expect("second");
-    assert_eq!(two.challenges_resolution_id, Some(one.resolution_claim_id));
+    assert_eq!(earlier(&two), Some(one.resolution_claim_id));
+}
+
+// ---- the rows say what stands ---------------------------------------------
+
+impl World {
+    /// Every challenge row that a resolution answers carries the state, the
+    /// resolver and the time of the resolution in force, for a reader of
+    /// `challenges` alone.
+    async fn rows_agree(&self) {
+        let stale: Vec<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT ch.id, ch.state::text, a.o_state FROM challenges ch \
+              CROSS JOIN LATERAL epigraph_resolution_answer(ch.id) a \
+               LEFT JOIN claims c ON c.id = a.o_resolution \
+              WHERE ch.state <> 'withdrawn' \
+                AND EXISTS (SELECT 1 FROM claim_resolutions r \
+                             WHERE r.decided_challenge_id = ch.id \
+                                OR ch.id = ANY (r.taken_over_ids)) \
+                AND (ch.state::text, ch.resolved_by, ch.resolved_at) \
+                    IS DISTINCT FROM (a.o_state, c.agent_id, \
+                        CASE WHEN a.o_resolution IS NOT NULL THEN a.o_at END)",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .expect("compare the rows with the record");
+        assert!(stale.is_empty(), "stale challenge rows: {stale:?}");
+    }
+
+    /// A second team that alice writes in too, and carol, who writes only
+    /// there.
+    async fn second_team(&self) -> (Uuid, Uuid) {
+        let (carol, _) = fixture::seed_human_operator(&self.pool, "rac-carol").await;
+        let other = fixture::verb_team_group(&self.pool, "rac-other", self.alice).await;
+        fixture::verb_team_group_add(&self.pool, other, carol, "writer").await;
+        (carol, other)
+    }
+
+    /// Move `claims` in one statement, with the declassification key set.
+    async fn widen(&self, claims: &[Uuid], group: Uuid) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        (&mut *tx)
+            .execute("SET LOCAL epigraph.allow_declassify = 'yes'")
+            .await?;
+        sqlx::query(
+            "UPDATE claims SET owner_group_id = $2, visibility = 'public' WHERE id = ANY ($1)",
+        )
+        .bind(claims)
+        .bind(group)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    }
+
+    async fn views(&self, reader: Uuid, resolution: Uuid) -> Option<ResolutionView> {
+        self.about(reader, resolution)
+            .await
+            .into_iter()
+            .find(|v| v.resolution_claim_id == resolution)
+    }
+}
+
+const PUBLIC: &str = "public";
+const GROUP: &str = "group";
+
+/// Turning a conflict round, once its dispute is accepted, tells both sides:
+/// the old loser's challenge is rejected and the new loser has one of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversed_conflict_reaches_both_sides(pool: PgPool) {
+    let w = world(pool).await;
+    let (a, b) = (w.public("a").await, w.public("b").await);
+    let one = w
+        .act(w.bob, conflict(a, b, a), "accepted", "x")
+        .await
+        .expect("a wins");
+    let two = w
+        .act(w.alice, conflict(b, a, b), "accepted", "y")
+        .await
+        .expect("b wins");
+    let (on_b, on_a) = (one.decided_challenge_id, two.decided_challenge_id);
+    let side = |ch: Uuid| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query_as::<_, (Uuid, String, Option<Uuid>, String)>(
+                "SELECT claim_id, state::text, resolved_by, explanation FROM challenges \
+                  WHERE id = $1",
+            )
+            .bind(ch)
+            .fetch_one(&pool)
+            .await
+            .expect("row")
+        }
+    };
+    let told = "This claim was not upheld when it was reviewed.".to_string();
+    assert_eq!(
+        side(on_b).await,
+        (b, "accepted".into(), Some(w.bob), told.clone())
+    );
+    assert_eq!(side(on_a).await, (a, "pending".into(), None, told.clone()));
+    w.settle(w.bob, dispute(&two), "accepted").await;
+    assert_eq!(
+        side(on_b).await,
+        (b, "rejected".into(), Some(w.alice), told.clone())
+    );
+    assert_eq!(
+        side(on_a).await,
+        (a, "accepted".into(), Some(w.alice), told)
+    );
+    // Round again, on the same two rows.
+    let three = w
+        .act(w.bob, conflict(a, b, a), "accepted", "z")
+        .await
+        .expect("a wins again");
+    assert_eq!(three.decided_challenge_id, on_b);
+    assert_eq!(w.state(on_b).await, "pending");
+    w.settle(w.alice, dispute(&three), "accepted").await;
+    assert_eq!(
+        (w.state(on_a).await, w.state(on_b).await),
+        ("rejected".into(), "accepted".into())
+    );
+    w.rows_agree().await;
+}
+
+/// An accepted answer that is reopened, and one that is answered again, leave
+/// no trace of the answer that no longer stands beside the new state.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_row_names_the_resolver_whose_answer_stands(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let act = |by: Uuid, verdict: &'static str, note: &'static str| {
+        let w = &w;
+        async move {
+            let details = serde_json::json!({ "note": note });
+            let v = w.viewer(by).await;
+            let mut tx = w.app.begin_as(&v).await.expect("begin");
+            let r = resolve(
+                &mut tx,
+                &v,
+                None,
+                by,
+                ResolutionSubject::Challenge(ch),
+                Decision {
+                    details: Some(&details),
+                    ..says(verdict, "because")
+                },
+            )
+            .await
+            .expect("resolves");
+            tx.commit().await.expect("commit");
+            r
+        }
+    };
+    let row = || async {
+        sqlx::query_as::<_, (String, Option<Uuid>, Option<String>, bool)>(
+            "SELECT state::text, resolved_by, resolution_details ->> 'note', \
+                    resolved_at IS NOT NULL FROM challenges WHERE id = $1",
+        )
+        .bind(ch)
+        .fetch_one(&w.pool)
+        .await
+        .expect("row")
+    };
+    let first = act(w.alice, "accepted", "alice's").await;
+    assert_eq!(
+        row().await,
+        (
+            "accepted".into(),
+            Some(w.alice),
+            Some("alice's".into()),
+            true
+        )
+    );
+    // The same verdict by somebody else, upheld by a third act: the row names
+    // whose answer it is, not who settled the dispute.
+    let second = act(w.bob, "accepted", "bob's").await;
+    w.settle(w.alice, dispute(&second), "accepted").await;
+    assert_eq!(
+        row().await,
+        ("accepted".into(), Some(w.bob), Some("bob's".into()), true)
+    );
+    let theirs = w.challenge(w.stranger, second.resolution_claim_id).await;
+    w.settle(w.alice, theirs, "accepted").await;
+    assert_eq!(row().await, ("under_review".into(), None, None, false));
+    assert!(!w.standing(w.bob, first.resolution_claim_id).await.0);
+    w.rows_agree().await;
+}
+
+/// Three resolutions, and the second one upheld against the first: the third
+/// still competes with it, and wins when its challenge is accepted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_third_resolution_outlives_the_second_ones_victory(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let r1 = w.settle(w.alice, ch, "accepted").await;
+    let r2 = w.settle(w.bob, ch, "rejected").await;
+    let r3 = w.settle(w.alice, ch, "accepted").await;
+    assert_eq!(
+        r3.challenges_resolution_ids,
+        vec![r1.resolution_claim_id, r2.resolution_claim_id]
+    );
+    let shown = w
+        .views(w.stranger, r3.resolution_claim_id)
+        .await
+        .expect("shown");
+    assert_eq!(
+        (shown.challenges_resolution_ids, shown.filed_challenge_ids),
+        (r3.challenges_resolution_ids, r3.filed_challenge_ids.clone())
+    );
+    w.settle(w.alice, r2.filed_challenge_ids[0], "accepted")
+        .await;
+    assert_eq!(
+        w.standing(w.bob, r2.resolution_claim_id).await,
+        (true, true),
+        "in force, and disputed by the third"
+    );
+    assert_eq!(w.state(ch).await, "rejected");
+    // A fourth meets the one in force and the undecided third, not the first.
+    let r4 = w.settle(w.bob, ch, "rejected").await;
+    assert_eq!(
+        r4.challenges_resolution_ids,
+        vec![r2.resolution_claim_id, r3.resolution_claim_id]
+    );
+    w.settle(w.bob, r3.filed_challenge_ids[1], "accepted").await;
+    assert_eq!(
+        w.standing(w.bob, r3.resolution_claim_id).await,
+        (true, true),
+        "disputed by the fourth"
+    );
+    assert_eq!(w.state(ch).await, "accepted");
+    // One that lost is not competed with again.
+    w.settle(w.bob, r4.filed_challenge_ids[1], "rejected").await;
+    let r5 = w.settle(w.bob, ch, "rejected").await;
+    assert_eq!(r5.challenges_resolution_ids, vec![r3.resolution_claim_id]);
+    w.rows_agree().await;
+}
+
+// ---- withdrawal, retirement, depth ----------------------------------------
+
+/// The challenge that shows a conflict's answer is not its filer's to take
+/// back, reopened or not. One a resolution filed on another is, and what it
+/// held open closes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn withdrawing_a_challenge_keeps_the_record_and_the_rows_in_step(pool: PgPool) {
+    let w = world(pool).await;
+    let (a, b) = (w.public("a").await, w.public("b").await);
+    let withdraw = |by: Uuid, ch: Uuid| {
+        let w = &w;
+        async move {
+            let v = w.viewer(by).await;
+            let mut tx = w.app.begin_as(&v).await.expect("begin");
+            let r = ChallengeRepository::withdraw_as_challenger(&mut tx, &v, ch).await;
+            if r.is_ok() {
+                tx.commit().await.expect("commit");
+            }
+            r
+        }
+    };
+    let one = w
+        .act(w.bob, conflict(a, b, a), "accepted", "x")
+        .await
+        .expect("first");
+    let theirs = w.challenge(w.stranger, one.resolution_claim_id).await;
+    w.settle(w.alice, theirs, "accepted").await;
+    assert_eq!(w.state(one.decided_challenge_id).await, "under_review");
+    let e = withdraw(w.bob, one.decided_challenge_id)
+        .await
+        .expect_err("refused")
+        .to_string();
+    assert!(e.contains("RSV09"), "{e}");
+    let two = w
+        .act(w.alice, conflict(a, b, a), "accepted", "again")
+        .await
+        .expect("the conflict is still open to a new answer");
+    assert_eq!(two.decided_challenge_id, one.decided_challenge_id);
+    assert_eq!(w.state(one.decided_challenge_id).await, "accepted");
+
+    let three = w
+        .act(w.bob, conflict(a, b, b), "accepted", "other way")
+        .await
+        .expect("disputes it");
+    assert_eq!(w.state(three.decided_challenge_id).await, "pending");
+    assert!(withdraw(w.bob, dispute(&three)).await.expect("his own"));
+    assert_eq!(
+        w.state(three.decided_challenge_id).await,
+        "rejected",
+        "nothing undecided speaks against that side any more"
+    );
+    assert_eq!(
+        w.standing(w.bob, two.resolution_claim_id).await,
+        (true, false)
+    );
+    w.rows_agree().await;
+}
+
+/// Deep disputes end in a refusal that says what to do, not in an exhausted
+/// stack; the first challenge can always be answered afresh.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dispute_about_a_dispute_has_a_floor(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let first = w.challenge(w.stranger, claim).await;
+    let mut ch = first;
+    let mut depth = 0;
+    let e = loop {
+        let r = w
+            .act(w.alice, ResolutionSubject::Challenge(ch), "rejected", "x")
+            .await;
+        match r {
+            Ok(r) => ch = w.challenge(w.stranger, r.resolution_claim_id).await,
+            Err(_) => break refusal(r),
+        }
+        depth += 1;
+        assert!(depth < 40, "no floor");
+    };
+    assert_eq!(depth, 12);
+    assert!(e.contains("RSV03") && e.contains("first challenge"), "{e}");
+    let again = w.settle(w.bob, first, "accepted").await;
+    assert_eq!(again.challenges_resolution_ids.len(), 1);
+    w.rows_agree().await;
+}
+
+/// Thirty-two undecided resolutions are the most one act answers to.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pile_of_undecided_resolutions_is_settled_before_it_grows(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let mut last = None;
+    for _ in 0..32 {
+        last = Some(w.settle(w.alice, ch, "accepted").await);
+    }
+    let last = last.expect("some");
+    assert_eq!(last.challenges_resolution_ids.len(), 31);
+    w.settle(w.alice, ch, "accepted").await;
+    let more = || w.act(w.bob, ResolutionSubject::Challenge(ch), "rejected", "x");
+    let e = refusal(more().await);
+    assert!(e.contains("RSV03") && e.contains("undecided"), "{e}");
+    for filed in &last.filed_challenge_ids {
+        w.settle(w.bob, *filed, "rejected").await;
+    }
+    // The last one's own challenges are all answered: one fewer is undecided.
+    more().await.expect("room again");
+}
+
+// ---- two resolutions, or a resolution and a move, at once ------------------
+
+/// A resolver that waits for one claim holds up nobody who resolves another.
+#[sqlx::test(migrations = "../../migrations")]
+async fn resolutions_about_unrelated_claims_do_not_wait_for_each_other(pool: PgPool) {
+    let w = world(pool).await;
+    let (c1, c2) = (w.public("c1").await, w.public("c2").await);
+    let ch1 = w.challenge(w.stranger, c1).await;
+    let ch2 = w.challenge(w.stranger, c2).await;
+    let mut hold = w.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(c1)
+        .execute(&mut *hold)
+        .await
+        .expect("hold c1");
+    let one = w.act(w.alice, ResolutionSubject::Challenge(ch1), "accepted", "1");
+    tokio::pin!(one);
+    tokio::select! {
+        r = &mut one => panic!("CALIBRATION: did not wait: {r:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        w.settle(w.bob, ch2, "accepted"),
+    )
+    .await
+    .expect("another claim's resolver does not wait");
+    hold.rollback().await.expect("release");
+    one.await.expect("then the first goes on");
+}
+
+/// A move that commits while a resolver waits is seen by it: the resolution
+/// goes where the claim now is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_resolver_that_waited_for_a_move_writes_where_the_claim_went(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let mut mover = w.pool.begin().await.expect("begin");
+    sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+        .bind(claim)
+        .execute(&mut *mover)
+        .await
+        .expect("narrow");
+    let act = w.act(w.bob, ResolutionSubject::Challenge(ch), "accepted", "x");
+    tokio::pin!(act);
+    tokio::select! {
+        r = &mut act => panic!("did not wait for the move: {r:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+    }
+    mover.commit().await.expect("commit");
+    let r = act.await.expect("resolves");
+    assert_eq!(
+        w.tenancy(r.resolution_claim_id).await,
+        (w.team, GROUP.to_string())
+    );
+}
+
+/// The other way round: a move waits for a resolution in progress, and takes it
+/// along.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_waits_for_a_resolution_and_takes_it_along(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let v = w.viewer(w.bob).await;
+    let mut tx = w.app.begin_as(&v).await.expect("begin");
+    let r = resolve(
+        &mut tx,
+        &v,
+        None,
+        w.bob,
+        ResolutionSubject::Challenge(ch),
+        says("accepted", "x"),
+    )
+    .await
+    .expect("resolves");
+    let named = [claim];
+    let mover = w.home(&named, w.team, GROUP);
+    tokio::pin!(mover);
+    tokio::select! {
+        r = &mut mover => panic!("the claim moved under a resolution: {r:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+    }
+    tx.commit().await.expect("commit");
+    mover.await.expect("moves");
+    assert_eq!(
+        w.tenancy(r.resolution_claim_id).await,
+        (w.team, GROUP.to_string())
+    );
+}
+
+// ---- what the recorder admits ---------------------------------------------
+
+/// The recorder takes only the caller's own new claim, labelled and placed as
+/// the resolution calls for, and only the caller's own new challenges.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_recorder_admits_only_what_this_resolution_calls_for(pool: PgPool) {
+    let w = world(pool).await;
+    let (_, other) = w.second_team().await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let first = w.settle(w.alice, ch, "accepted").await;
+    let make = |by: Uuid, owner: Uuid, labels: &'static [&'static str]| {
+        let w = &w;
+        async move {
+            let id = fixture::seed_public_claim(&w.pool, by, &Uuid::new_v4().to_string()).await;
+            w.home(&[id], owner, PUBLIC).await.expect("own");
+            sqlx::query("UPDATE claims SET labels = $2 WHERE id = $1")
+                .bind(id)
+                .bind(labels)
+                .execute(&w.pool)
+                .await
+                .expect("label");
+            id
+        }
+    };
+    let theirs = w.challenge(w.stranger, first.resolution_claim_id).await;
+    let mine = w.challenge(w.bob, first.resolution_claim_id).await;
+    let elsewhere = w.challenge(w.bob, claim).await;
+    let label: &[&str] = &["resolution"];
+    let good = make(w.bob, w.team, label).await;
+    let record = |r: Uuid, filed: Vec<Uuid>| {
+        let w = &w;
+        async move {
+            let v = w.viewer(w.bob).await;
+            let mut tx = w.app.begin_as(&v).await.expect("begin");
+            let done = ResolutionRepository::record(
+                &mut tx,
+                r,
+                ResolutionSubject::Challenge(ch),
+                "rejected",
+                &filed,
+                None,
+            )
+            .await;
+            done.map(|()| tx).map_err(|e| e.to_string())
+        }
+    };
+    for (what, r, filed) in [
+        (
+            "another person's claim",
+            make(w.alice, w.team, label).await,
+            vec![mine],
+        ),
+        (
+            "a claim of another group",
+            make(w.bob, other, label).await,
+            vec![mine],
+        ),
+        (
+            "a claim not labelled",
+            make(w.bob, w.team, &[]).await,
+            vec![mine],
+        ),
+        (
+            "one already recorded",
+            first.resolution_claim_id,
+            vec![mine],
+        ),
+        ("another person's challenge", good, vec![theirs]),
+        ("a challenge on another claim", good, vec![elsewhere]),
+        ("no challenge", good, vec![]),
+        ("one too many", good, vec![mine, elsewhere]),
+    ] {
+        match record(r, filed).await {
+            Ok(_) => panic!("{what} was admitted"),
+            Err(e) => assert!(e.contains("RSV05"), "{what}: {e}"),
+        }
+    }
+    let tx = record(good, vec![mine])
+        .await
+        .expect("CONTROL: what is right");
+    tx.commit().await.expect("commit");
+    // One challenge serves one resolution.
+    let r = make(w.bob, w.team, label).await;
+    let mine2 = w.challenge(w.bob, good).await;
+    let e = record(r, vec![mine, mine2]).await.err().expect("refused");
+    assert!(e.contains("RSV05"), "{e}");
+}
+
+/// A challenge withdrawn while the resolver was writing is refused by the
+/// recorder too, and what a session cannot read it is told nothing about.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_withdrawn_challenge_takes_no_answer_and_hidden_ones_no_question(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    sqlx::query("UPDATE challenges SET state = 'withdrawn' WHERE id = $1")
+        .bind(ch)
+        .execute(&w.pool)
+        .await
+        .expect("withdraw");
+    assert_eq!(
+        refusal(
+            w.act(w.bob, ResolutionSubject::Challenge(ch), "accepted", "x")
+                .await
+        ),
+        "55000"
+    );
+    let hidden = w.private(w.team, "hidden").await;
+    let ch = w.challenge(w.bob, hidden).await;
+    let r = w.settle(w.bob, ch, "accepted").await.resolution_claim_id;
+    let asks = |by: Uuid| {
+        let w = &w;
+        async move {
+            let v = w.viewer(by).await;
+            let mut tx = w.app.begin_as(&v).await.expect("begin");
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM epigraph_resolution_statuses(ARRAY[$1]::uuid[])",
+            )
+            .bind(r)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("statuses")
+        }
+    };
+    assert_eq!((asks(w.bob).await, asks(w.stranger).await), (1, 0));
+}
+
+/// Settling the dispute about one's own answer is allowed, and shown.
+#[sqlx::test(migrations = "../../migrations")]
+async fn settling_ones_own_dispute_is_shown(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let first = w.settle(w.alice, ch, "accepted").await;
+    let second = w.settle(w.bob, ch, "rejected").await;
+    let own = |r: Uuid| {
+        let w = &w;
+        async move {
+            w.views(w.stranger, r)
+                .await
+                .expect("shown")
+                .settled_own_dispute
+        }
+    };
+    assert!(!own(first.resolution_claim_id).await && !own(second.resolution_claim_id).await);
+    w.settle(w.bob, dispute(&second), "accepted").await;
+    assert!(
+        own(second.resolution_claim_id).await,
+        "bob upheld his own challenge"
+    );
+    assert!(!own(first.resolution_claim_id).await);
+
+    let claim = w.public("d").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let mine = w.settle(w.alice, ch, "accepted").await.resolution_claim_id;
+    let on_it = w.challenge(w.stranger, mine).await;
+    w.settle(w.alice, on_it, "rejected").await;
+    assert!(own(mine).await, "alice turned down a challenge on her own");
 }
 
 // ---- authority ------------------------------------------------------------
@@ -733,7 +1344,7 @@ async fn only_a_writer_of_the_challenged_claims_group_resolves(pool: PgPool) {
     let second = w.settle(w.bob, on_open, "rejected").await;
     // R-3 one level up: the challenge on the resolution claim is settled by the
     // group that owns that claim, which is the challenged claim's.
-    let auto = second.filed_challenge_id.expect("auto");
+    let auto = dispute(&second);
     assert_eq!(refusal(as_stranger(auto).await), "42501");
     w.settle(w.alice, auto, "rejected").await;
     assert_eq!(
@@ -753,8 +1364,8 @@ async fn the_application_role_cannot_write_the_record_itself(pool: PgPool) {
         "INSERT INTO claim_resolutions SELECT * FROM claim_resolutions",
         "UPDATE claim_resolutions SET verdict = 'rejected'",
         "DELETE FROM claim_resolutions",
-        "SELECT public.epigraph_resolution_project(gen_random_uuid())",
-        "SELECT public.epigraph_resolution_in_force('x')",
+        "SELECT public.epigraph_resolution_project(ARRAY['x'])",
+        "SELECT public.epigraph_resolution_subject('x')",
     ] {
         let mut tx = w.app.begin_as(&v).await.expect("begin");
         let e = (&mut *tx).execute(sql).await.expect_err(sql);
@@ -772,7 +1383,7 @@ async fn the_application_role_cannot_write_the_record_itself(pool: PgPool) {
         mine,
         ResolutionSubject::Challenge(ch),
         "rejected",
-        None,
+        &[],
         None,
     )
     .await
@@ -842,53 +1453,373 @@ async fn a_resolution_belongs_to_the_settled_claims_team_and_is_no_wider_than_it
     );
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn two_private_teams_are_refused_and_an_unwritable_home_too(pool: PgPool) {
-    let w = world(pool).await;
-    let other = fixture::verb_team_group(&w.pool, "rac-other", w.alice).await;
-    let ours = w.private(w.team, "ours").await;
-    let theirs = w.private(other, "theirs").await;
-    let open = w.public("open").await;
-    let before = w.sizes().await;
-    // Alice reads and writes both.
-    let e = refusal(
-        w.act(w.alice, conflict(ours, theirs, ours), "accepted", "x")
-            .await,
-    );
-    assert!(e.contains("RSV02"), "{e}");
-    // Bob reads the other team's claim but does not write there.
-    fixture::verb_team_group_add(&w.pool, other, w.bob, "reader").await;
-    let e = refusal(
-        w.act(w.bob, conflict(open, theirs, theirs), "accepted", "x")
-            .await,
-    );
-    assert!(e.contains("RSV03"), "{e}");
-    assert_eq!(w.sizes().await, before);
+/// A claim's row, evidence, trace and challenges as one text.
+async fn everything_kept_with(pool: &PgPool, claim: Uuid) -> String {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_array( \
+             (SELECT to_jsonb(c) FROM claims c WHERE id = $1), \
+             (SELECT jsonb_agg(to_jsonb(e)) FROM evidence e WHERE claim_id = $1), \
+             (SELECT jsonb_agg(to_jsonb(t)) FROM reasoning_traces t WHERE claim_id = $1), \
+             (SELECT jsonb_agg(to_jsonb(ch)) FROM challenges ch WHERE claim_id = $1))::text",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("text")
 }
 
-/// Bob settled a public claim against the other team's private one through
-/// Alice; a team mate who cannot read the decision is not told what it was.
+/// Two claims private in different groups, and a winner whose group the
+/// resolver reads but does not write: the resolution goes to the settled
+/// claim's own group, in words that name no other claim, and its record is
+/// shown only to a reader of both.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_decision_the_session_cannot_read_is_refused_without_naming_it(pool: PgPool) {
+async fn a_conflict_across_groups_is_kept_with_the_settled_claim_and_names_no_other(pool: PgPool) {
     let w = world(pool).await;
-    let other = fixture::verb_team_group(&w.pool, "rac-other", w.alice).await;
+    let (carol, other) = w.second_team().await;
+    let ours = w.private(w.team, "ours").await;
     let theirs = w.private(other, "theirs").await;
+    let r = w
+        .act(w.alice, conflict(ours, theirs, ours), "accepted", "x")
+        .await
+        .expect("alice reads both and writes the loser's group");
+    assert_eq!(
+        w.tenancy(r.resolution_claim_id).await,
+        (other, GROUP.to_string())
+    );
+    assert_eq!(w.state(r.decided_challenge_id).await, "accepted");
+    for claim in [r.resolution_claim_id, theirs] {
+        let text = everything_kept_with(&w.pool, claim).await;
+        assert!(!text.contains(&ours.to_string()), "{text}");
+        assert!(text.contains("This claim was not upheld"), "{text}");
+    }
+    assert!(
+        w.views(carol, r.resolution_claim_id).await.is_none(),
+        "carol reads the claim that lost, not the one it lost to"
+    );
+    assert!(w.views(w.alice, r.resolution_claim_id).await.is_some());
+
+    // Its words may not name it either, wherever they are.
+    let id = ours.to_string();
+    let details = serde_json::json!({ "see": id.to_uppercase() });
+    for d in [
+        says("accepted", &id),
+        Decision {
+            evidence: Some(&id),
+            ..says("accepted", "x")
+        },
+        Decision {
+            details: Some(&details),
+            ..says("accepted", "x")
+        },
+    ] {
+        let v = w.viewer(w.alice).await;
+        let mut tx = w.app.begin_as(&v).await.expect("begin");
+        let e = refusal(resolve(&mut tx, &v, None, w.alice, conflict(ours, theirs, ours), d).await);
+        assert!(e.contains("RSV01") && !e.contains(&id), "{e}");
+    }
+
+    // Bob reads the other group's claim but does not write there.
+    fixture::verb_team_group_add(&w.pool, other, w.bob, "reader").await;
     let open = w.public("open").await;
+    let hidden = w.private(other, "hidden").await;
+    let r = w
+        .act(w.bob, conflict(open, hidden, hidden), "accepted", "y")
+        .await
+        .expect("bob writes the losing claim's group");
+    assert_eq!(
+        w.tenancy(r.resolution_claim_id).await,
+        (w.team, GROUP.to_string())
+    );
+    // Not even when the settled claim is public may it be made public.
+    let e = w
+        .widen(&[r.resolution_claim_id], w.team)
+        .await
+        .expect_err("kept to one side")
+        .to_string();
+    assert!(e.contains("RSV06"), "{e}");
+    w.rows_agree().await;
+}
+
+/// A writer of a claim's group can always answer the challenge on it, also
+/// when that challenge shows a conflict whose other claim it cannot read. The
+/// challenge then has a subject of its own, which decides its state from then
+/// on; a later resolution by the pair takes another row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_unreadable_decision_locks_a_writer_out_of_its_own_claim(pool: PgPool) {
+    let w = world(pool).await;
+    let (_, other) = w.second_team().await;
+    let (lose, win) = (w.public("lose").await, w.public("win").await);
+    w.home(&[win], other, PUBLIC).await.expect("the other's");
+    let hidden = w
+        .act(w.alice, conflict(lose, win, win), "accepted", "x")
+        .await
+        .expect("settled while both are public");
+    w.home(&[win], other, GROUP).await.expect("win narrows");
+    let ch = hidden.decided_challenge_id;
+    assert!(w.about(w.bob, lose).await.is_empty(), "CALIBRATION");
+
+    let first = w.settle(w.bob, ch, "rejected").await;
+    assert_eq!(first.challenges_resolution_ids, Vec::<Uuid>::new());
+    assert_eq!(w.state(ch).await, "rejected");
+    assert_eq!(
+        w.tenancy(first.resolution_claim_id).await,
+        (w.team, PUBLIC.to_string())
+    );
+    assert_eq!(
+        w.standing(w.alice, hidden.resolution_claim_id).await,
+        (true, false),
+        "the conflict's own answer is neither changed nor challenged"
+    );
+    let text = everything_kept_with(&w.pool, first.resolution_claim_id).await;
+    assert!(!text.contains(&win.to_string()), "{text}");
+
+    // Alice reads everything. By the challenge: its own subject, always.
+    let second = w.settle(w.alice, ch, "accepted").await;
+    assert_eq!(
+        second.challenges_resolution_ids,
+        vec![first.resolution_claim_id]
+    );
+    // By the pair: the conflict, and another row than the one answered apart.
+    let third = w
+        .act(w.alice, conflict(lose, win, win), "accepted", "again")
+        .await
+        .expect("by the pair");
+    assert_eq!(
+        third.challenges_resolution_ids,
+        vec![hidden.resolution_claim_id]
+    );
+    assert_ne!(third.decided_challenge_id, ch);
+    w.settle(w.alice, dispute(&third), "accepted").await;
+    assert_eq!(w.state(third.decided_challenge_id).await, "accepted");
+    assert_eq!(w.state(ch).await, "rejected", "still bob's answer");
+    w.rows_agree().await;
+
+    // `under_review` stays refused, whatever the caller can read of it.
+    let (lose, win) = (w.public("lose 2").await, w.public("win 2").await);
+    let r = w
+        .act(w.alice, conflict(lose, win, win), "accepted", "x")
+        .await
+        .expect("settled");
+    w.home(&[win], other, GROUP).await.expect("narrow");
+    let v = w.viewer(w.bob).await;
+    let mut tx = w.app.begin_as(&v).await.expect("begin");
+    let e = set_challenge_status(
+        &mut tx,
+        &v,
+        None,
+        w.bob,
+        r.decided_challenge_id,
+        says("under_review", ""),
+    )
+    .await
+    .expect_err("refused")
+    .to_string();
+    assert!(e.contains("RSV04") && !e.contains(&win.to_string()), "{e}");
+}
+
+/// Both claims readable, the conflict's answer in force not: written while one
+/// was private, it stays with that group. The caller settles its own side and
+/// is told nothing of the other answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_decided_out_of_sight_is_settled_on_ones_own_side(pool: PgPool) {
+    let w = world(pool).await;
+    let (carol, other) = w.second_team().await;
+    let ours = w.public("ours").await;
+    let theirs = w.private(other, "theirs").await;
+    let unseen = w
+        .act(
+            carol,
+            conflict(ours, theirs, ours),
+            "accepted",
+            "between us",
+        )
+        .await
+        .expect("carol settles her own group's claim");
+    w.widen(&[theirs], other).await.expect("publicized since");
+    assert_eq!(
+        w.tenancy(unseen.resolution_claim_id).await,
+        (other, GROUP.to_string()),
+        "written private, it stays private"
+    );
+
+    let mine = w
+        .act(w.bob, conflict(ours, theirs, theirs), "accepted", "mine")
+        .await
+        .expect("bob writes the group of the claim he decides against");
+    assert_eq!(mine.challenges_resolution_ids, Vec::<Uuid>::new());
+    assert_eq!(w.state(mine.decided_challenge_id).await, "accepted");
+    assert_eq!(
+        w.tenancy(mine.resolution_claim_id).await,
+        (w.team, GROUP.to_string())
+    );
+    assert_eq!(
+        w.standing(carol, unseen.resolution_claim_id).await,
+        (true, false)
+    );
+    // The same act again is a dispute with the first, on the same row.
+    let again = w
+        .act(w.bob, conflict(theirs, ours, theirs), "accepted", "mine")
+        .await
+        .expect("again");
+    assert_eq!(again.decided_challenge_id, mine.decided_challenge_id);
+    assert_eq!(
+        again.challenges_resolution_ids,
+        vec![mine.resolution_claim_id]
+    );
+    w.rows_agree().await;
+}
+
+/// An answer about one claim is put out of force only by somebody who could
+/// have given it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dispute_decides_no_more_than_its_judge_could(pool: PgPool) {
+    let w = world(pool).await;
+    let (carol, other) = w.second_team().await;
+    let open = w.public("open").await;
+    let theirs = w.private(other, "theirs").await;
     let r = w
         .act(w.alice, conflict(open, theirs, theirs), "accepted", "x")
         .await
         .expect("alice writes both groups");
-    let e = refusal(
-        w.act(
-            w.bob,
-            ResolutionSubject::Challenge(r.decided_challenge_id),
-            "rejected",
-            "x",
-        )
-        .await,
+    assert_eq!(
+        w.tenancy(r.resolution_claim_id).await,
+        (other, GROUP.to_string()),
+        "CALIBRATION: carol's group owns the resolution about the team's claim"
     );
-    assert!(e.contains("RSV01"), "{e}");
-    assert!(!e.contains(&theirs.to_string()), "{e}");
+    let ch = w.challenge(carol, r.resolution_claim_id).await;
+    let before = w.sizes().await;
+    let e = refusal(
+        w.act(carol, ResolutionSubject::Challenge(ch), "accepted", "no")
+            .await,
+    );
+    assert!(e.contains("RSV02") && !e.contains(&open.to_string()), "{e}");
+    assert_eq!(w.sizes().await, before);
+    assert_eq!(w.state(r.decided_challenge_id).await, "accepted");
+    // An answer that changes nothing is hers to give, and alice may take it
+    // back, which she could have done at once.
+    let no = w.settle(carol, ch, "rejected").await;
+    let yes = w.settle(w.alice, ch, "accepted").await;
+    assert_eq!(yes.challenges_resolution_ids, vec![no.resolution_claim_id]);
+    let auto = dispute(&yes);
+    let e = refusal(
+        w.act(carol, ResolutionSubject::Challenge(auto), "accepted", "ok")
+            .await,
+    );
+    assert!(e.contains("RSV02"), "two levels up is the same act: {e}");
+    w.settle(w.alice, auto, "accepted").await;
+    assert_eq!(w.state(r.decided_challenge_id).await, "under_review");
+    w.rows_agree().await;
+}
+
+/// A public resolution, and the authority to settle a dispute about it, goes
+/// with its public claim to a new owner.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_resolution_goes_to_its_claims_new_owner(pool: PgPool) {
+    let w = world(pool).await;
+    let (carol, other) = w.second_team().await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    let first = w.settle(w.bob, ch, "accepted").await;
+    let about_it = w.challenge(w.stranger, first.resolution_claim_id).await;
+    let upheld = w.settle(w.bob, about_it, "rejected").await;
+    // Not without its claim.
+    let e = w
+        .home(&[first.resolution_claim_id], other, PUBLIC)
+        .await
+        .expect_err("it stays with its claim")
+        .to_string();
+    assert!(e.contains("RSV06"), "{e}");
+
+    w.home(&[claim], other, PUBLIC).await.expect("re-own");
+    for r in [&first, &upheld] {
+        assert_eq!(
+            w.tenancy(r.resolution_claim_id).await,
+            (other, PUBLIC.to_string())
+        );
+    }
+    let second = w.settle(carol, ch, "rejected").await;
+    assert_eq!(
+        refusal(
+            w.act(
+                w.bob,
+                ResolutionSubject::Challenge(dispute(&second)),
+                "accepted",
+                "no longer ours"
+            )
+            .await
+        ),
+        "42501"
+    );
+    w.settle(carol, dispute(&second), "accepted").await;
+    assert_eq!(w.state(ch).await, "rejected");
+    w.rows_agree().await;
+}
+
+/// A resolution written under a private claim stays private when the claim is
+/// published; the claim's new owners can still answer, over one they cannot
+/// read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_published_and_handed_over_leaves_the_private_answer_behind(pool: PgPool) {
+    let w = world(pool).await;
+    let (carol, other) = w.second_team().await;
+    let claim = w.private(w.team, "c").await;
+    let ch = w.challenge(w.bob, claim).await;
+    let private = w.settle(w.bob, ch, "accepted").await;
+    w.widen(&[claim], other).await.expect("published");
+    assert_eq!(
+        w.tenancy(private.resolution_claim_id).await,
+        (w.team, GROUP.to_string())
+    );
+    let new = w.settle(carol, ch, "rejected").await;
+    assert_eq!(new.challenges_resolution_ids, Vec::<Uuid>::new());
+    assert_eq!(w.state(ch).await, "rejected");
+    assert_eq!(
+        w.standing(carol, new.resolution_claim_id).await,
+        (true, false)
+    );
+    w.rows_agree().await;
+}
+
+/// Narrowing a claim and making it public again leaves a public resolution
+/// where it was; one a person put private stays private.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_resolution_narrowed_only_with_its_claims_is_public_again_with_them(pool: PgPool) {
+    let w = world(pool).await;
+    let (_, other) = w.second_team().await;
+    let (a, b) = (w.public("a").await, w.public("b").await);
+    let r1 = w
+        .act(w.bob, conflict(a, b, a), "accepted", "x")
+        .await
+        .expect("first")
+        .resolution_claim_id;
+    let on_r1 = w.challenge(w.stranger, r1).await;
+    let r2 = w.settle(w.bob, on_r1, "rejected").await.resolution_claim_id;
+    w.home(&[a, b], w.team, GROUP).await.expect("narrow both");
+    let written_private = w
+        .act(w.bob, conflict(a, b, b), "accepted", "y")
+        .await
+        .expect("a private one")
+        .resolution_claim_id;
+    let is = |r: Uuid, owner: Uuid, vis: &'static str| {
+        let w = &w;
+        async move { assert_eq!(w.tenancy(r).await, (owner, vis.to_string())) }
+    };
+    w.widen(&[a], w.team).await.expect("one of the two");
+    is(r1, w.team, GROUP).await;
+    // On the way, through the split and another group.
+    w.home(&[a], other, GROUP).await.expect("split");
+    w.widen(&[a], w.team).await.expect("a again");
+    w.widen(&[b], w.team).await.expect("the other");
+    is(r1, w.team, PUBLIC).await;
+    is(r2, w.team, PUBLIC).await;
+    assert_eq!(w.tenancy(written_private).await.1, GROUP);
+
+    // By hand: narrower than its claims, and then for good.
+    w.home(&[r2], w.team, GROUP).await.expect("put private");
+    w.home(&[a], w.team, GROUP).await.expect("narrow");
+    w.widen(&[a], w.team).await.expect("widen");
+    is(r1, w.team, PUBLIC).await;
+    is(r2, w.team, GROUP).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -907,11 +1838,7 @@ async fn a_resolution_follows_its_claims_when_they_narrow_and_is_never_widened(p
         .expect("second");
     let r2 = second.resolution_claim_id;
     let judged = w
-        .settle(
-            w.alice,
-            second.filed_challenge_id.expect("auto"),
-            "accepted",
-        )
+        .settle(w.alice, dispute(&second), "accepted")
         .await
         .resolution_claim_id;
     assert!(!w.about(w.stranger, a).await.is_empty(), "CALIBRATION");
@@ -1038,8 +1965,7 @@ async fn no_resolution_moves_belief(pool: PgPool) {
         .act(w.alice, conflict(a, b, b), "accepted", "y")
         .await
         .expect("second");
-    w.settle(w.bob, two.filed_challenge_id.expect("auto"), "accepted")
-        .await;
+    w.settle(w.bob, dispute(&two), "accepted").await;
     assert_eq!(look().await, before, "nor does any resolution");
     // A resolution claim is owed a fold of its own (its evidence edge); no claim
     // it concerns is.
@@ -1097,7 +2023,7 @@ async fn a_challenge_settled_the_old_way_keeps_its_old_answer_on_record(pool: Pg
     );
 
     let next = w.settle(w.bob, ch, "rejected").await;
-    assert_eq!(next.challenges_resolution_id, None);
+    assert_eq!(earlier(&next), None);
     let prior: serde_json::Value = sqlx::query_scalar(
         "SELECT prior_decision FROM claim_resolutions WHERE resolution_claim_id = $1",
     )
@@ -1105,9 +2031,117 @@ async fn a_challenge_settled_the_old_way_keeps_its_old_answer_on_record(pool: Pg
     .fetch_one(&w.pool)
     .await
     .expect("record");
-    assert_eq!(prior["state"], "accepted");
-    assert_eq!(prior["resolved_by"], w.alice.to_string());
+    assert_eq!(prior[0]["state"], "accepted");
+    assert_eq!(prior[0]["resolved_by"], w.alice.to_string());
     assert_eq!(w.state(ch).await, "rejected");
+}
+
+/// A pair settled both ways before 453 shows both claims as losers. The first
+/// resolution by the pair takes both rows over: one side loses, the other does
+/// not, what they said is kept, and no claim is written in the old resolver's
+/// name.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_conflict_settled_both_ways_before_453_ends_with_one_loser(pool: PgPool) {
+    let w = world(pool).await;
+    let (a, b, c) = (
+        w.public("a").await,
+        w.public("b").await,
+        w.public("c").await,
+    );
+    let old = |on: Uuid, winner: Uuid| {
+        let w = &w;
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO challenges (claim_id, challenger_id, challenge_type, explanation, \
+                        state, resolved_by, resolved_at, resolution_details) \
+                 VALUES ($1, $2, 'contradicting_evidence', 'old', 'accepted', $2, now(), \
+                         jsonb_build_object('winner_id', $3::text)) RETURNING id",
+            )
+            .bind(on)
+            .bind(w.alice)
+            .bind(winner)
+            .fetch_one(&w.pool)
+            .await
+            .expect("an answer from before 453")
+        }
+    };
+    let (on_a, on_b, unrelated) = (old(a, b).await, old(b, a).await, old(a, c).await);
+    let r = w
+        .act(w.bob, conflict(a, b, a), "accepted", "x")
+        .await
+        .expect("resolves");
+    assert_eq!(r.decided_challenge_id, on_b, "no second row on that side");
+    assert_eq!(
+        (w.state(on_b).await, w.state(on_a).await),
+        ("accepted".into(), "rejected".into())
+    );
+    assert_eq!(
+        w.state(unrelated).await,
+        "accepted",
+        "another conflict's answer is left alone"
+    );
+    let prior: serde_json::Value = sqlx::query_scalar(
+        "SELECT prior_decision FROM claim_resolutions WHERE resolution_claim_id = $1",
+    )
+    .bind(r.resolution_claim_id)
+    .fetch_one(&w.pool)
+    .await
+    .expect("record");
+    let kept: BTreeSet<(String, String)> = prior
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|p| {
+            (
+                p["challenge_id"].as_str().unwrap_or_default().to_string(),
+                p["resolved_by"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    let alice = w.alice.to_string();
+    assert_eq!(
+        kept,
+        BTreeSet::from([(on_a.to_string(), alice.clone()), (on_b.to_string(), alice)])
+    );
+    let authors: Vec<Uuid> =
+        sqlx::query_scalar("SELECT agent_id FROM claims WHERE 'resolution' = ANY (labels)")
+            .fetch_all(&w.pool)
+            .await
+            .expect("resolution claims");
+    assert_eq!(authors, vec![w.bob], "none in alice's name");
+    // And round: the other side's old row comes back into use.
+    let back = w
+        .act(w.alice, conflict(a, b, b), "accepted", "y")
+        .await
+        .expect("b wins");
+    assert_eq!(back.decided_challenge_id, on_a);
+    w.settle(w.bob, dispute(&back), "accepted").await;
+    assert_eq!(
+        (w.state(on_a).await, w.state(on_b).await),
+        ("accepted".into(), "rejected".into())
+    );
+    w.rows_agree().await;
+}
+
+/// A binary older than 453 keeps settling, but not over a resolution claim,
+/// which would leave the row and the record at odds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_old_way_does_not_overwrite_a_resolution(pool: PgPool) {
+    let w = world(pool).await;
+    let claim = w.public("c").await;
+    let ch = w.challenge(w.stranger, claim).await;
+    w.settle(w.alice, ch, "accepted").await;
+    let v = w.viewer(w.bob).await;
+    let mut tx = w.app.begin_as(&v).await.expect("begin");
+    let e = ChallengeRepository::resolve_as_claim_owner(&mut *tx, ch, "rejected", None)
+        .await
+        .expect_err("refused");
+    let DbError::QueryFailed { source } = &e else {
+        panic!("{e:?}")
+    };
+    assert!(source.to_string().contains("RSV04"), "{source}");
+    drop(tx);
+    assert_eq!(w.state(ch).await, "accepted");
 }
 
 fn repo_file(rel: &str) -> String {
@@ -1123,7 +2157,7 @@ fn repo_file(rel: &str) -> String {
 async fn catalog(pool: &PgPool) -> BTreeSet<String> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT 'fn ' || p.oid::regprocedure::text || ' ' || md5(p.prosrc) || ' ' \
-                || COALESCE(p.proacl::text, '-') \
+                || COALESCE(p.proacl::text, '-') || ' ' || COALESCE(p.proconfig::text, '-') \
            FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace \
          UNION ALL \
          SELECT 'trg ' || pg_get_triggerdef(t.oid) \
@@ -1150,6 +2184,11 @@ async fn below_453_the_new_code_writes_nothing_and_the_undo_is_clean(pool: PgPoo
     let w = world(pool).await;
     let claim = w.public("c").await;
     let ch = w.challenge(w.stranger, claim).await;
+    let (a, b) = (w.public("a").await, w.public("b").await);
+    let settled = w
+        .act(w.alice, conflict(a, b, a), "accepted", "x")
+        .await
+        .expect("a conflict");
     let with = catalog(&w.pool).await;
     let undo = &repo_file("docs/runbooks/453-undo.sql");
     let mut below = None;
@@ -1165,7 +2204,29 @@ async fn below_453_the_new_code_writes_nothing_and_the_undo_is_clean(pool: PgPoo
                 .all(|l| l.contains("epigraph_resolve") || l.contains("epigraph_challenge")),
             "{run}: left behind {left:?}"
         );
-        assert!(now.is_subset(&with), "{run}: the undo only removes");
+        // It only removes, but for the one body 453 replaced, which is 168's
+        // again.
+        let new: Vec<_> = now.difference(&with).collect();
+        assert_eq!(new.len(), 1, "{run}: {new:?}");
+        let body: String = sqlx::query_scalar(
+            "SELECT prosrc FROM pg_proc \
+              WHERE oid = 'public.epigraph_resolve_challenge(uuid, text, jsonb)'::regprocedure",
+        )
+        .fetch_one(&w.pool)
+        .await
+        .expect("body");
+        assert!(
+            repo_file("migrations/168_outsider_owned_challenges.sql").contains(&body),
+            "{run}: {body}"
+        );
+        let winner: Option<String> = sqlx::query_scalar(
+            "SELECT resolution_details ->> 'winner_id' FROM challenges WHERE id = $1",
+        )
+        .bind(settled.decided_challenge_id)
+        .fetch_one(&w.pool)
+        .await
+        .expect("details");
+        assert_eq!(winner, Some(a.to_string()), "{run}: where 168 reads it");
         assert!(below.is_none_or(|b: BTreeSet<String>| b == now));
         below = Some(now);
     }

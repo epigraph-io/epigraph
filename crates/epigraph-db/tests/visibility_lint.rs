@@ -779,7 +779,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "`SELECT .. FROM public.epigraph_resolution_begin(..)` (migration 453). The read control is \
          inside the definer, from the session GUCs a Viewer is stamped from: each claim the caller \
          names must be public or in `epigraph_session_groups()` (else 'challenge not found', as for \
-         a random id), and a decision the session cannot read is refused (RSV01) without naming it. \
+         a random id), and a decision the session cannot read is left out without naming it. \
          Needs the stamped transaction of `ScopedPool::begin_as`.",
     ),
     (

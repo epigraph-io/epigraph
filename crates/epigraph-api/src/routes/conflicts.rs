@@ -313,8 +313,9 @@ const RESOLVE_NOT_CLAIM_WRITER: &str = "resolving a conflict accepts a challenge
 /// (`docs/architecture/resolutions-are-claims.md`). The first resolution of a
 /// pair, in either order, also files a `contradicting_evidence` challenge on
 /// the losing claim and accepts it. A later one leaves the first alone and
-/// files a pending challenge on its claim instead; the answer's `state` is then
-/// `pending`, and `challenges_resolution_id` names the claim challenged. The
+/// files a pending challenge on its claim, and on every other resolution of the
+/// pair that is still undecided; the answer's `state` is then `pending`, and
+/// `challenges_resolution_ids` names the claims challenged. The
 /// lesson, when one is given, and `conflict.resolved` go with it, on
 /// ONE transaction stamped with the caller's viewer. The caller is the
 /// challenger and the resolver (migration 170 fixes both to the session
@@ -328,8 +329,8 @@ const RESOLVE_NOT_CLAIM_WRITER: &str = "resolving a conflict accepts a challenge
 /// # Errors
 /// - 400: a claim paired with itself, or a `winner_id` that is neither claim
 /// - 403: no `claims:admin`, an elevated (read-only) request, or a caller that
-///   does not write the losing claim's owning group, or the group the
-///   resolution claim would belong to; two claims private in different groups
+///   does not write the losing claim's owning group; a resolution kept where
+///   the other claim may be unreadable whose words give that claim's id
 /// - 404: a claim that does not exist or that the caller cannot read
 #[cfg(feature = "db")]
 pub async fn resolve_conflict(
@@ -457,7 +458,7 @@ pub async fn resolve_conflict(
             "winner_id": request.winner_id,
             "challenge_id": challenge_id,
             "resolution_claim_id": resolved.resolution_claim_id,
-            "challenges_resolution_id": resolved.challenges_resolution_id,
+            "challenges_resolution_ids": resolved.challenges_resolution_ids,
         }),
     )
     .await;
@@ -473,10 +474,10 @@ pub async fn resolve_conflict(
         "winner_id": request.winner_id,
         // A later resolution takes effect only if its challenge on the one in
         // force is accepted.
-        "state": if resolved.challenges_resolution_id.is_none() { "accepted" } else { "pending" },
+        "state": if resolved.challenges_resolution_ids.is_empty() { "accepted" } else { "pending" },
         "resolution_claim_id": resolved.resolution_claim_id,
-        "challenges_resolution_id": resolved.challenges_resolution_id,
-        "filed_challenge_id": resolved.filed_challenge_id,
+        "challenges_resolution_ids": resolved.challenges_resolution_ids,
+        "filed_challenge_ids": resolved.filed_challenge_ids,
     })))
 }
 

@@ -505,7 +505,11 @@ async fn a_database_with_426_undone_still_boots(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_dropped_453_trigger_is_refused(pool: PgPool) {
     let state = AppState::with_db(pool.clone(), ApiConfig::default());
-    for trigger in ["claims_resolutions_follow", "claims_resolution_width_guard"] {
+    for (table, trigger) in [
+        ("claims", "claims_resolutions_follow"),
+        ("claims", "claims_resolution_width_guard"),
+        ("challenges", "challenges_resolution_withdrawn"),
+    ] {
         state
             .assert_tenancy_triggers_armed()
             .await
@@ -517,7 +521,7 @@ async fn a_dropped_453_trigger_is_refused(pool: PgPool) {
                 .fetch_one(&mut *tx)
                 .await
                 .expect("the trigger's definition");
-        sqlx::query(&format!("DROP TRIGGER {trigger} ON public.claims"))
+        sqlx::query(&format!("DROP TRIGGER {trigger} ON public.{table}"))
             .execute(&mut *tx)
             .await
             .expect("drop it");
@@ -527,7 +531,7 @@ async fn a_dropped_453_trigger_is_refused(pool: PgPool) {
             .await
             .expect_err("a database at 453 without this trigger must not serve")
             .to_string();
-        assert!(msg.contains(&format!("claims.{trigger}")), "{msg}");
+        assert!(msg.contains(&format!("{table}.{trigger}")), "{msg}");
         sqlx::query(&def).execute(&pool).await.expect("restore it");
     }
 }

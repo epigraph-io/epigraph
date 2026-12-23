@@ -39,13 +39,18 @@ pub struct ResolutionPlan {
     /// The claim decided about.
     #[sqlx(rename = "o_settled")]
     pub settled_claim_id: Uuid,
-    /// The challenge whose state shows the answer; `None` for the first
-    /// resolution of a conflict, which files it.
+    /// The challenge whose state shows the answer; `None` when a conflict is
+    /// decided against a claim that has none for it yet, which files one.
     #[sqlx(rename = "o_decided")]
     pub decided_challenge_id: Option<Uuid>,
-    /// The resolution in force, which this one challenges.
-    #[sqlx(rename = "o_earlier")]
-    pub earlier_resolution_id: Option<Uuid>,
+    /// The resolutions it competes with, each of which it challenges: the one
+    /// in force first, then every undecided one.
+    #[sqlx(rename = "o_challenges")]
+    pub challenges: Vec<Uuid>,
+    /// Kept in the settled claim's own group, for readers who may not be able
+    /// to read the other claim: its words must not name that claim.
+    #[sqlx(rename = "o_own_home")]
+    pub own_home: bool,
     /// Where the resolution claim belongs.
     #[sqlx(rename = "o_owner")]
     pub owner_group_id: Uuid,
@@ -76,23 +81,27 @@ pub struct ResolutionView {
     pub in_force: bool,
     /// Whether a challenge on the resolution claim is open.
     pub disputed: bool,
-    /// The earlier resolution it challenges, when the reader can read it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub challenges_resolution_id: Option<Uuid>,
-    /// The challenge it filed there.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub filed_challenge_id: Option<Uuid>,
+    /// Whether its author also settled a challenge on it, or one it filed: the
+    /// same person on both sides of a dispute.
+    pub settled_own_dispute: bool,
+    /// The earlier resolutions it challenges, of those the reader can read;
+    /// the one that was in force first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub challenges_resolution_ids: Vec<Uuid>,
+    /// The challenge it filed on each, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filed_challenge_ids: Vec<Uuid>,
 }
 
 pub struct ResolutionRepository;
 
 impl ResolutionRepository {
     /// Check that the session may resolve `subject` with `verdict` and say
-    /// what the resolution will be. Holds the resolution lock until the
-    /// transaction ends, so `conn` must be inside one.
+    /// what the resolution will be. Holds the locks of the claims concerned
+    /// until the transaction ends, so `conn` must be inside one.
     ///
     /// # Errors
-    /// `DbError::Refused` for `RSV01` to `RSV04`; `DbError::QueryFailed` with
+    /// `DbError::Refused` for `RSV03` and `RSV04`; `DbError::QueryFailed` with
     /// `epigraph_resolve_challenge`'s own SQLSTATEs (`P0002` missing or
     /// unreadable, `42501` not a writer of the claim's group, `55000`
     /// withdrawn, `22023` not a status) for the rest; and `42883` on a
@@ -104,7 +113,8 @@ impl ResolutionRepository {
     ) -> Result<ResolutionPlan, DbError> {
         let (challenge, a, b, winner) = subject.binds();
         sqlx::query_as::<_, ResolutionPlan>(
-            "SELECT o_settled, o_decided, o_earlier, o_owner, o_visibility::text AS o_visibility \
+            "SELECT o_settled, o_decided, o_challenges, o_own_home, o_owner, \
+                    o_visibility::text AS o_visibility \
                FROM public.epigraph_resolution_begin($1, $2, $3, $4, $5)",
         )
         .bind(challenge)
@@ -118,18 +128,22 @@ impl ResolutionRepository {
     }
 
     /// Record `resolution_claim_id` as the resolution of `subject` and settle
-    /// what it settles. `filed` is the pending challenge the caller filed for
-    /// it. `epigraph_resolution_record` decides everything again.
+    /// what it settles. `filed` is the pending challenges the caller filed for
+    /// it: one on each of the plan's `challenges`, in that order, then one on
+    /// the losing claim when the plan names no decided challenge.
+    /// `epigraph_resolution_record` decides everything again.
     ///
     /// # Errors
-    /// As [`Self::begin`], and `DbError::Refused` `RSV05` for a claim or a
-    /// challenge that is not what the resolution calls for.
+    /// As [`Self::begin`], and `DbError::Refused` for `RSV01` (the words name
+    /// a claim their readers may not be able to read), `RSV02` (it would
+    /// change the answer about a claim the session does not write) and `RSV05`
+    /// (the claim or a challenge is not what the resolution calls for).
     pub async fn record(
         conn: &mut PgConnection,
         resolution_claim_id: Uuid,
         subject: ResolutionSubject,
         verdict: &str,
-        filed: Option<Uuid>,
+        filed: &[Uuid],
         details: Option<&serde_json::Value>,
     ) -> Result<(), DbError> {
         let (challenge, a, b, winner) = subject.binds();
@@ -159,7 +173,7 @@ impl ResolutionRepository {
         Self::views(
             conn,
             viewer,
-            "AND (r.decided_challenge_id = ANY ($1) OR r.auto_challenge_id = ANY ($1))",
+            "AND (r.decided_challenge_id = ANY ($1) OR r.taken_over_ids && $1 OR r.filed_ids && $1)",
             challenges,
         )
         .await
@@ -193,15 +207,23 @@ impl ResolutionRepository {
                 "SELECT r.resolution_claim_id, rc.agent_id AS resolved_by, r.created_at, \
             r.subject_kind AS subject, r.verdict, r.settled_claim_id, r.winner_id, \
             r.decided_challenge_id AS challenge_id, s.o_in_force AS in_force, \
-            s.o_disputed AS disputed, ec.id AS challenges_resolution_id, \
-            CASE WHEN ec.id IS NOT NULL THEN r.auto_challenge_id END AS filed_challenge_id \
+            s.o_disputed AS disputed, s.o_settled_own_dispute AS settled_own_dispute, \
+            d.on_ids AS challenges_resolution_ids, d.filed_ids AS filed_challenge_ids \
        FROM claim_resolutions r \
        JOIN claims rc ON rc.id = r.resolution_claim_id /* {{VISIBILITY:rc}} */ \
        JOIN claims lo ON lo.id = r.claim_lo /* {{VISIBILITY:lo}} */ \
        LEFT JOIN claims hi ON hi.id = r.claim_hi /* {{VISIBILITY:hi}} */ \
-       LEFT JOIN claims ec ON ec.id = r.earlier_resolution_id /* {{VISIBILITY:ec}} */ \
-       CROSS JOIN LATERAL public.epigraph_resolution_status(r.resolution_claim_id) s \
-      WHERE (r.claim_hi IS NULL OR hi.id IS NOT NULL) /* {{VISIBILITY:r}} */ \
+       LEFT JOIN claims wi ON wi.id = r.winner_id /* {{VISIBILITY:wi}} */ \
+      CROSS JOIN LATERAL ( \
+            SELECT COALESCE(array_agg(p.on_id ORDER BY p.n), '{{}}') AS on_ids, \
+                   COALESCE(array_agg(p.filed_id ORDER BY p.n), '{{}}') AS filed_ids \
+              FROM unnest(r.challenged_ids, r.filed_ids) WITH ORDINALITY p(on_id, filed_id, n) \
+              JOIN claims ec ON ec.id = p.on_id /* {{VISIBILITY:ec}} */) d \
+       JOIN public.epigraph_resolution_statuses(ARRAY( \
+            SELECT r.resolution_claim_id FROM claim_resolutions r \
+             WHERE true /* {{VISIBILITY:r}} */ {filter})) s ON s.o_resolution = r.resolution_claim_id \
+      WHERE (r.claim_hi IS NULL OR hi.id IS NOT NULL) \
+        AND (r.winner_id IS NULL OR wi.id IS NOT NULL) /* {{VISIBILITY:r}} */ \
              {filter} ORDER BY r.created_at, r.resolution_claim_id"
             ),
             2,

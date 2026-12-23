@@ -99,7 +99,7 @@ pub struct ChallengeResponse {
     pub via_parent: Option<Uuid>,
     /// The resolution claims about this challenge that the caller can read,
     /// oldest first: each one that settled it (`challenge_id` is this
-    /// challenge), and the one that filed it (`filed_challenge_id` is).
+    /// challenge), and the one that filed it (`filed_challenge_ids` has it).
     /// Absent when there is none.
     #[cfg(feature = "db")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -507,7 +507,7 @@ pub async fn list_challenges(
         let response = |r: epigraph_db::ChallengeRow, via_parent: Option<Uuid>| ChallengeResponse {
             resolutions: resolutions
                 .iter()
-                .filter(|v| v.challenge_id == r.id || v.filed_challenge_id == Some(r.id))
+                .filter(|v| v.challenge_id == r.id || v.filed_challenge_ids.contains(&r.id))
                 .cloned()
                 .collect(),
             id: r.id,
@@ -602,14 +602,15 @@ pub struct ChallengeResolutionResponse {
     /// decision, and for a withdrawal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_claim_id: Option<Uuid>,
-    /// The earlier resolution claim it challenges. Present only when the
-    /// challenge was already resolved: that answer then stands, and `state`
-    /// still shows it, until the challenge on it is settled.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub challenges_resolution_id: Option<Uuid>,
-    /// The challenge filed on that earlier claim.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filed_challenge_id: Option<Uuid>,
+    /// The earlier resolution claims it challenges: the one in force first,
+    /// then every undecided one. Present only when the challenge was already
+    /// resolved: that answer then stands, and `state` still shows it, until the
+    /// challenge on it is settled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub challenges_resolution_ids: Vec<Uuid>,
+    /// The challenge filed on each of them, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filed_challenge_ids: Vec<Uuid>,
 }
 
 /// The SQLSTATE of a database error.
@@ -762,9 +763,12 @@ pub async fn resolve_challenge(
         resolved_by: row.resolved_by,
         resolved_at: row.resolved_at,
         resolution_details: row.resolution_details,
-        resolution_claim_id: resolved.map(|r| r.resolution_claim_id),
-        challenges_resolution_id: resolved.and_then(|r| r.challenges_resolution_id),
-        filed_challenge_id: resolved.and_then(|r| r.filed_challenge_id),
+        resolution_claim_id: resolved.as_ref().map(|r| r.resolution_claim_id),
+        challenges_resolution_ids: resolved
+            .as_ref()
+            .map(|r| r.challenges_resolution_ids.clone())
+            .unwrap_or_default(),
+        filed_challenge_ids: resolved.map(|r| r.filed_challenge_ids).unwrap_or_default(),
     }))
 }
 
@@ -863,6 +867,8 @@ pub async fn withdraw_challenge(
             )
             .await
             .map_err(|e| match sqlstate(&e).as_deref() {
+                // RSV09: a conflict's challenge, in its own words.
+                _ if matches!(e, epigraph_db::DbError::Refused { .. }) => ApiError::from(e),
                 // 170's guard (CR07): the session principal is not the
                 // challenger, or the row is no longer unresolved.
                 Some("42501") => forbidden(WITHDRAW_NOT_CHALLENGER),
@@ -899,8 +905,8 @@ pub async fn withdraw_challenge(
         resolved_at: row.resolved_at,
         resolution_details: row.resolution_details,
         resolution_claim_id: None,
-        challenges_resolution_id: None,
-        filed_challenge_id: None,
+        challenges_resolution_ids: Vec::new(),
+        filed_challenge_ids: Vec::new(),
     }))
 }
 

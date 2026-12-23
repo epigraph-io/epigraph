@@ -2,10 +2,10 @@
 //!
 //! [`resolve`] is the one act behind `POST /api/v1/challenges/:id/resolve`,
 //! `POST /api/v1/conflicts/:a/:b/resolve` and the MCP `resolve_challenge`
-//! tool. On the caller's stamped transaction it writes one resolution claim
-//! and, when a resolution of the same subject is already in force, one pending
-//! challenge on that resolution's claim. It writes nothing in answer to
-//! either, so it does not recurse. Migration 453 decides who may resolve, where
+//! tool. On the caller's stamped transaction it writes one resolution claim and
+//! one pending challenge on each earlier resolution of the same subject that is
+//! in force or still undecided. It writes nothing in answer to either, so it
+//! does not recurse. Migration 453 decides who may resolve, where
 //! the claim belongs and what is in force; see
 //! `docs/architecture/resolutions-are-claims.md`.
 
@@ -26,6 +26,12 @@ use uuid::Uuid;
 
 /// The label that says a claim is a resolution.
 pub const RESOLUTION_LABEL: &str = "resolution";
+/// What a claim that lost a conflict is told, on its challenge and wherever the
+/// other claim may be unknown to the reader.
+const NOT_UPHELD: &str = "This claim was not upheld when it was reviewed.";
+/// What each earlier resolution is told by the challenge filed on it.
+const COMPETES: &str = "A later resolution of the same subject disagrees with, or restates, this \
+     one. Filed automatically; the later resolution claim is its ground.";
 /// The label that keeps it out of embeddings, semantic recall and the novelty
 /// gate, as every operational claim.
 const OPERATIONAL_LABEL: &str = "telemetry";
@@ -40,24 +46,24 @@ pub struct Decision<'a> {
     pub verdict: &'a str,
     /// The decision and its reasons, in words.
     pub reasoning: Option<&'a str>,
-    /// What the resolver relied on. Absent: the challenge's own explanation,
-    /// or the words of the decision.
+    /// What the resolver relied on. Absent: the challenge, by its id, or the
+    /// words of the decision.
     pub evidence: Option<&'a str>,
     /// The request's free JSON, kept on the record and the challenge row.
     pub details: Option<&'a serde_json::Value>,
 }
 
 /// What a resolution wrote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub resolution_claim_id: Uuid,
     /// The challenge whose state shows the answer.
     pub decided_challenge_id: Uuid,
-    /// The resolution that was in force, which this one challenges. `None`
-    /// when this one is in force at once.
-    pub challenges_resolution_id: Option<Uuid>,
-    /// The challenge filed on it.
-    pub filed_challenge_id: Option<Uuid>,
+    /// The earlier resolutions this one challenges: the one in force first,
+    /// then every undecided one. Empty when this one is in force at once.
+    pub challenges_resolution_ids: Vec<Uuid>,
+    /// The challenge filed on each, in the same order.
+    pub filed_challenge_ids: Vec<Uuid>,
 }
 
 /// Resolve `subject` as `resolver`, on `conn`: a transaction stamped with
@@ -92,6 +98,10 @@ pub async fn resolve(
                 .replace('_', " "),
             decision.verdict
         ),
+        // Its readers may not be able to read the other claim, or know of it.
+        ResolutionSubject::Conflict { .. } if plan.own_home => {
+            format!("Resolution: {NOT_UPHELD}")
+        }
         ResolutionSubject::Conflict { .. } => {
             "Resolution: of two claims in conflict, one was upheld over the other.".to_string()
         }
@@ -101,10 +111,12 @@ pub async fn resolve(
         .map(str::trim)
         .filter(|e| !e.is_empty())
         .map(str::to_string)
+        // Its id, not its words: they are the challenger's, and stay where the
+        // challenger's row is.
         .or_else(|| {
             challenged
                 .as_ref()
-                .map(|c| format!("The challenge weighed: {}", c.explanation))
+                .map(|c| format!("The challenge weighed: {}.", c.id))
         })
         .unwrap_or_else(|| words.clone());
     // The act id makes two resolutions in the same words two claims: the
@@ -124,25 +136,17 @@ pub async fn resolve(
     )
     .await?;
 
-    // One challenge at most: on the resolution in force, or, for the first
-    // resolution of a conflict, the one on the losing claim that shows the
-    // answer. Neither repeats the resolver's words, which only a reader of
-    // every claim the resolution names may read.
-    let filed = match (plan.earlier_resolution_id, plan.decided_challenge_id) {
-        (Some(earlier), _) => Some((
-            earlier,
-            "A later resolution of the same subject disagrees with, or restates, this one. Filed \
-             automatically; the later resolution claim is its ground.",
-        )),
-        (None, None) => Some((
-            plan.settled_claim_id,
-            "A conflict between this claim and another was decided against this claim. The \
-             resolution claim gives the reasons.",
-        )),
-        (None, Some(_)) => None,
-    };
-    let filed_id = match filed {
-        Some((on, why)) => Some(
+    // One challenge on each resolution it competes with, then, for a side of a
+    // conflict that loses for the first time, the one that shows the answer.
+    // Neither repeats the resolver's words, which only a reader of every claim
+    // the resolution names may read.
+    let losing = plan
+        .decided_challenge_id
+        .is_none()
+        .then_some((plan.settled_claim_id, NOT_UPHELD));
+    let mut filed = Vec::with_capacity(plan.challenges.len() + 1);
+    for (on, why) in plan.challenges.iter().map(|r| (*r, COMPETES)).chain(losing) {
+        filed.push(
             ChallengeRepository::create(
                 &mut *conn,
                 on,
@@ -151,30 +155,30 @@ pub async fn resolve(
                 why,
             )
             .await?,
-        ),
-        None => None,
-    };
+        );
+    }
     ResolutionRepository::record(
         &mut *conn,
         claim,
         subject,
         decision.verdict,
-        filed_id,
+        &filed,
         decision.details,
     )
     .await?;
 
-    let decided = plan.decided_challenge_id.or(filed_id).ok_or_else(|| {
-        // Unreachable: a plan with neither files a challenge above.
-        DbError::InvalidData {
+    let decided = match plan.decided_challenge_id {
+        Some(id) => id,
+        // The last one filed, above.
+        None => filed.pop().ok_or_else(|| DbError::InvalidData {
             reason: "the resolution settled no challenge".to_string(),
-        }
-    })?;
+        })?,
+    };
     Ok(Resolved {
         resolution_claim_id: claim,
         decided_challenge_id: decided,
-        challenges_resolution_id: plan.earlier_resolution_id,
-        filed_challenge_id: plan.earlier_resolution_id.and(filed_id),
+        challenges_resolution_ids: plan.challenges,
+        filed_challenge_ids: filed,
     })
 }
 

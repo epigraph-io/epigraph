@@ -243,7 +243,11 @@ async fn the_claims_owner_resolves_an_outsiders_challenge_on_both_transports(poo
             .await
             .unwrap_or_else(|e| panic!("{arm}: the owner re-resolves (R-14): {e:?}"));
         let again = ok_json(&r);
-        assert_eq!(again["challenges_resolution_id"], first, "{arm}: {again}");
+        assert_eq!(
+            again["challenges_resolution_ids"],
+            serde_json::json!([first]),
+            "{arm}: {again}"
+        );
         assert_eq!(
             resolution(&pool, id).await.0,
             "accepted",
@@ -291,7 +295,7 @@ async fn the_claims_owner_resolves_an_outsiders_challenge_on_both_transports(poo
         assert_eq!(shown[0]["in_force"], true, "{arm}");
         assert_eq!(shown[0]["disputed"], true, "{arm}");
 
-        let filed: Uuid = again["filed_challenge_id"]
+        let filed: Uuid = again["filed_challenge_ids"][0]
             .as_str()
             .and_then(|s| s.parse().ok())
             .expect("the automatic challenge");

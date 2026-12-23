@@ -8,24 +8,28 @@
 -- another accepted challenge. Neither answer had its own provenance.
 --
 -- Now: every accept or reject writes a RESOLUTION CLAIM (by the application,
--- on the caller's stamped transaction) and one append-only row here that says
--- what it settled. A later resolution of the same subject also files an
--- ordinary pending challenge on the resolution in force.
+-- on the caller's stamped transaction) and one row here that says what it
+-- settled. A later resolution of the same subject also files an ordinary
+-- pending challenge on every resolution it competes with.
 --
 -- WHAT THIS FILE ADDS
 --   1. `claim_resolutions`, the record. No DML for the application role.
 --   2. `epigraph_resolution_home`: who owns and sees a resolution.
---   3. `epigraph_resolution_in_force`: THE rule for which resolution stands.
---      A working reading ("the earlier one stands, disputed, until the
---      challenge on it is settled"); change it by replacing this function.
+--   3. `epigraph_resolution_subject`: THE rule for which resolution stands
+--      and which are undecided. A working reading ("the earlier one stands,
+--      disputed, until the challenge on it is settled"); change it by
+--      replacing this function.
 --   4. `epigraph_resolution_begin` / `_record`: the checks and the write.
---   5. Two triggers on `claims`: a resolution follows the claims it names when
---      they narrow or move, and is never made wider than they are.
+--   5. Triggers on `claims`: a resolution follows the claims it names and is
+--      never wider than they are. One on `challenges`: a
+--      withdrawal keeps the record and the rows in step.
+--
+-- WHAT IT CHANGES
+--   * `epigraph_resolve_challenge` (168, path 190) also refuses (RSV04) a
+--     challenge that a resolution claim answers. Otherwise as it was: a binary
+--     older than 453 keeps settling through it.
 --
 -- WHAT IT LEAVES ALONE
---   * `epigraph_resolve_challenge` (168) and 170's guard: unchanged. It stays
---     the only writer of the resolution columns; `_record` calls it. A binary
---     older than 453 keeps calling it directly and keeps working.
 --   * Existing settled challenges: no row and no claim is written for them.
 --   * Belief: nothing here reads or writes a truth value, a mass function, a
 --     factor or an edge.
@@ -35,13 +39,16 @@
 -- database below 453 it refuses to resolve and writes nothing.
 -- UNDO: docs/runbooks/453-undo.sql.
 --
--- LOCKS: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on `claims`, briefly.
+-- LOCKS: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on `claims` and `challenges`,
+-- briefly.
 
 SET LOCAL lock_timeout = '3s';
 
 -- ===================================================================
 -- 1. THE RECORD
 -- ===================================================================
+-- Challenge ids carry no foreign key: sealing a claim deletes its insiders'
+-- challenges, and the record of what was decided must outlive them.
 CREATE TABLE public.claim_resolutions (
     resolution_claim_id   uuid PRIMARY KEY REFERENCES public.claims(id) ON DELETE CASCADE,
     subject_kind          text NOT NULL
@@ -53,22 +60,35 @@ CREATE TABLE public.claim_resolutions (
     claim_hi              uuid REFERENCES public.claims(id) ON DELETE CASCADE,
     -- The claim decided about; for a conflict decided by its winner, the loser.
     settled_claim_id      uuid NOT NULL REFERENCES public.claims(id) ON DELETE CASCADE,
+    -- The claim it was decided for. On a 'challenge' subject: the other claim
+    -- of a conflict whose standing answer the resolver could not read.
     winner_id             uuid REFERENCES public.claims(id) ON DELETE CASCADE,
     -- The verdict on a challenge of `settled_claim_id`.
     verdict               text NOT NULL
         CONSTRAINT claim_resolutions_verdict CHECK (verdict IN ('accepted', 'rejected')),
-    -- The challenge row whose state shows the subject's answer. The same for
-    -- every resolution of one subject.
-    decided_challenge_id  uuid NOT NULL REFERENCES public.challenges(id) ON DELETE CASCADE,
+    -- The challenge row on `settled_claim_id` whose state shows the answer.
+    decided_challenge_id  uuid NOT NULL,
+    -- Challenges settled for the same conflict before 453, taken over here.
+    taken_over_ids        uuid[] NOT NULL DEFAULT '{}',
     seq                   integer NOT NULL CONSTRAINT claim_resolutions_seq CHECK (seq >= 1),
-    -- The resolution in force when this one was made, and the challenge this
-    -- one filed on it. Both NULL when none was in force.
-    earlier_resolution_id uuid REFERENCES public.claims(id) ON DELETE SET NULL,
-    auto_challenge_id     uuid REFERENCES public.challenges(id) ON DELETE SET NULL,
-    -- True when no resolution was in force, so this one was at once.
+    -- The resolutions this one competes with, and the challenge it filed on
+    -- each, in step.
+    challenged_ids        uuid[] NOT NULL DEFAULT '{}',
+    filed_ids             uuid[] NOT NULL DEFAULT '{}',
+    -- True when no resolution stood in its way, so this one was in force at
+    -- once.
     opens                 boolean NOT NULL,
+    -- 1 for a resolution about ordinary claims, 1 more than the resolution it
+    -- is about otherwise.
+    level                 integer NOT NULL CONSTRAINT claim_resolutions_level CHECK (level >= 1),
+    -- Kept in the settled claim's own group, in words that name no other
+    -- claim, because the other claim's readers and writers are others.
+    own_home              boolean NOT NULL DEFAULT false,
+    -- True while a public resolution is private only because a claim it names
+    -- is; it is public again when they all are.
+    narrowed              boolean NOT NULL DEFAULT false,
     details               jsonb,
-    -- What the challenge row said when it was settled before any resolution
+    -- What each challenge row said when it was settled before any resolution
     -- claim existed for it.
     prior_decision        jsonb,
     created_at            timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -80,20 +100,23 @@ CREATE TABLE public.claim_resolutions (
         visibility <> 'group' OR owner_group_id NOT IN (
             '00000000-0000-0000-0000-000000000000'::uuid,
             '00000000-0000-0000-0000-00000000dead'::uuid)),
+    CONSTRAINT claim_resolutions_filed_in_step CHECK (
+        cardinality(challenged_ids) = cardinality(filed_ids)),
     CONSTRAINT claim_resolutions_shape CHECK (
+        winner_id IS DISTINCT FROM settled_claim_id AND
         CASE subject_kind
-            WHEN 'challenge' THEN claim_hi IS NULL AND winner_id IS NULL
-                                  AND settled_claim_id = claim_lo
+            WHEN 'challenge' THEN claim_hi IS NULL AND settled_claim_id = claim_lo
+                                  AND (winner_id IS NULL OR own_home)
             ELSE claim_hi IS NOT NULL AND claim_lo < claim_hi
                  AND settled_claim_id IN (claim_lo, claim_hi)
                  AND (winner_id IS NOT NULL) = (verdict = 'accepted')
-                 AND winner_id IS DISTINCT FROM settled_claim_id
         END),
     -- One first resolution of a subject, whatever raced.
     CONSTRAINT claim_resolutions_one_per_seq UNIQUE (subject_key, seq)
 );
-CREATE UNIQUE INDEX claim_resolutions_auto_challenge
-    ON public.claim_resolutions (auto_challenge_id) WHERE auto_challenge_id IS NOT NULL;
+CREATE INDEX claim_resolutions_filed ON public.claim_resolutions USING gin (filed_ids);
+CREATE INDEX claim_resolutions_challenged ON public.claim_resolutions USING gin (challenged_ids);
+CREATE INDEX claim_resolutions_taken_over ON public.claim_resolutions USING gin (taken_over_ids);
 CREATE INDEX claim_resolutions_decided ON public.claim_resolutions (decided_challenge_id);
 CREATE INDEX claim_resolutions_lo ON public.claim_resolutions (claim_lo);
 CREATE INDEX claim_resolutions_hi ON public.claim_resolutions (claim_hi)
@@ -101,14 +124,13 @@ CREATE INDEX claim_resolutions_hi ON public.claim_resolutions (claim_hi)
 CREATE INDEX claim_resolutions_settled ON public.claim_resolutions (settled_claim_id);
 CREATE INDEX claim_resolutions_winner ON public.claim_resolutions (winner_id)
     WHERE winner_id IS NOT NULL;
-CREATE INDEX claim_resolutions_earlier ON public.claim_resolutions (earlier_resolution_id)
-    WHERE earlier_resolution_id IS NOT NULL;
 CREATE INDEX claim_resolutions_group_owner_idx
     ON public.claim_resolutions (owner_group_id) WHERE visibility = 'group';
 
 COMMENT ON TABLE public.claim_resolutions IS
-    'Migration 453: one row per resolution claim, saying what it settled. Append-only; written '
-    'only by epigraph_resolution_record. Readable only with the resolution claim and every '
+    'Migration 453: one row per resolution claim, saying what it settled. Written only by '
+    'epigraph_resolution_record; afterwards only its tenancy follows its claims and only a '
+    'seal removes its words. Readable only with the resolution claim and every '
     'claim it names. See docs/architecture/resolutions-are-claims.md.';
 
 ALTER TABLE public.claim_resolutions ENABLE ROW LEVEL SECURITY;
@@ -132,13 +154,15 @@ CREATE POLICY claim_resolutions_claims_readable ON public.claim_resolutions
         OR (EXISTS (SELECT 1 FROM public.claims c WHERE c.id = resolution_claim_id)
             AND EXISTS (SELECT 1 FROM public.claims c WHERE c.id = claim_lo)
             AND (claim_hi IS NULL
-                 OR EXISTS (SELECT 1 FROM public.claims c WHERE c.id = claim_hi))));
+                 OR EXISTS (SELECT 1 FROM public.claims c WHERE c.id = claim_hi))
+            AND (winner_id IS NULL
+                 OR EXISTS (SELECT 1 FROM public.claims c WHERE c.id = winner_id))));
 
 REVOKE ALL ON public.claim_resolutions FROM PUBLIC;
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
         EXECUTE 'GRANT SELECT, INSERT ON public.claim_resolutions TO epigraph_maintenance';
-        EXECUTE 'GRANT UPDATE (owner_group_id, visibility) '
+        EXECUTE 'GRANT UPDATE (owner_group_id, visibility, narrowed, details, prior_decision) '
                 'ON public.claim_resolutions TO epigraph_maintenance';
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN
@@ -172,7 +196,7 @@ CREATE TRIGGER claim_resolutions_owner_immutable
 -- All named claims public: public, owned by the group that owns the claim
 -- decided about. Private in ONE group: that group. Private in two: no row, for
 -- no single owner group means "can read both".
-CREATE FUNCTION public.epigraph_resolution_home(p_lo uuid, p_hi uuid, p_settled uuid)
+CREATE FUNCTION public.epigraph_resolution_home(p_named uuid[], p_settled uuid)
 RETURNS TABLE (o_owner uuid, o_visibility character varying(16))
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -180,7 +204,7 @@ DECLARE v_private uuid[];
 BEGIN
     SELECT array_agg(DISTINCT c.owner_group_id) INTO v_private
       FROM public.claims c
-     WHERE c.id IN (p_lo, p_hi) AND c.visibility IS DISTINCT FROM 'public';
+     WHERE c.id = ANY (p_named) AND c.visibility IS DISTINCT FROM 'public';
     IF v_private IS NULL THEN
         RETURN QUERY SELECT c.owner_group_id, 'public'::character varying(16)
                        FROM public.claims c WHERE c.id = p_settled;
@@ -188,128 +212,288 @@ BEGIN
         RETURN QUERY SELECT v_private[1], 'group'::character varying(16);
     END IF;
 END $$;
-REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_home(uuid, uuid, uuid) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_home(uuid[], uuid) FROM PUBLIC;
+
+-- Whether this session can read a claim: row security's own rule, asked by
+-- definers that see past it.
+CREATE FUNCTION public.epigraph_resolution_readable(p_claim uuid)
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+    SELECT EXISTS (SELECT 1 FROM public.claims c
+                    WHERE c.id = p_claim
+                      AND (public.epigraph_bypass()
+                           OR c.visibility = 'public'
+                           OR c.owner_group_id = ANY (public.epigraph_session_groups())))
+$$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_readable(uuid) FROM PUBLIC;
 
 -- ===================================================================
 -- 3. WHICH RESOLUTION IS IN FORCE
 -- ===================================================================
--- Mutually recursive with `epigraph_resolution_challenge_state`: whether a
--- resolution stands depends on the challenges on it, whose answers are
--- resolutions too. Each step goes to a LATER resolution, so it ends.
-CREATE FUNCTION public.epigraph_resolution_in_force(p_subject_key text)
-RETURNS uuid
+-- `_subject` and `_answer` call each other: whether a resolution stands
+-- depends on the challenges on it, whose answers are resolutions too, one
+-- level up. RSV03 bounds the levels.
+--
+-- p_key's resolution in force (NULL: none), and the undecided ones: those that
+-- may still replace it without anybody taking back an answer. From the latest
+-- one that met nothing in its way, a challenge that is accepted leads to the
+-- resolution it was filed for (or, in a conflict between the two, was decided
+-- for); the first of those that itself stands is in force. A challenge that
+-- is still open leads to an undecided one, unless the same resolution has
+-- already lost to the one in force.
+CREATE FUNCTION public.epigraph_resolution_subject(p_key text)
+RETURNS TABLE (o_in_force uuid, o_undecided uuid[])
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_cur uuid; v_seq integer; v_ch uuid; v_next uuid; v_next_seq integer;
+DECLARE v_root uuid; v_cur uuid; v_to uuid; a record; v_out boolean; v_won uuid[];
+        v_todo uuid[]; v_seen uuid[] := '{}'; v_stands uuid[] := '{}'; v_next jsonb := '{}';
 BEGIN
-    SELECT r.resolution_claim_id, r.seq INTO v_cur, v_seq
+    o_undecided := '{}';
+    SELECT r.resolution_claim_id INTO v_root
       FROM public.claim_resolutions r
-     WHERE r.subject_key = p_subject_key AND r.opens
+     WHERE r.subject_key = p_key AND r.opens
      ORDER BY r.seq DESC LIMIT 1;
-    WHILE v_cur IS NOT NULL LOOP
-        -- The first challenge on it that was accepted, and still is.
-        SELECT ch.id INTO v_ch
-          FROM public.challenges ch
-         WHERE ch.claim_id = v_cur
-           AND public.epigraph_resolution_challenge_state(ch.id) = 'accepted'
-         ORDER BY COALESCE((SELECT min(d.created_at) FROM public.claim_resolutions d
-                             WHERE d.decided_challenge_id = ch.id),
-                           ch.resolved_at, ch.created_at), ch.id
-         LIMIT 1;
-        IF NOT FOUND THEN
-            RETURN v_cur;
-        END IF;
-        -- Its ground, when that is a later resolution of the same subject:
-        -- the one that filed it, or the winner of a conflict between the two.
-        SELECT r.resolution_claim_id, r.seq INTO v_next, v_next_seq
-          FROM public.claim_resolutions r
-         WHERE r.subject_key = p_subject_key AND r.seq > v_seq
-           AND (r.auto_challenge_id = v_ch
-                OR EXISTS (SELECT 1 FROM public.claim_resolutions k
-                            WHERE k.decided_challenge_id = v_ch
-                              AND k.subject_kind = 'conflict'
-                              AND k.winner_id = r.resolution_claim_id))
-         ORDER BY r.seq LIMIT 1;
-        IF NOT FOUND THEN
-            RETURN NULL;
-        END IF;
-        v_cur := v_next;
-        v_seq := v_next_seq;
+    IF NOT FOUND THEN
+        RETURN NEXT;
+        RETURN;
+    END IF;
+    v_todo := ARRAY[v_root];
+    WHILE cardinality(v_todo) > 0 LOOP
+        v_cur := v_todo[1];
+        v_todo := v_todo[2:];
+        CONTINUE WHEN v_cur = ANY (v_seen);
+        v_seen := v_seen || v_cur;
+        v_out := false;
+        v_won := '{}';
+        -- Every challenge on it, also one whose row a seal has deleted.
+        FOR a IN SELECT x.o_state, x.o_winner, f.resolution_claim_id AS filer
+                   FROM (SELECT ch.id FROM public.challenges ch WHERE ch.claim_id = v_cur
+                         UNION SELECT r.decided_challenge_id FROM public.claim_resolutions r
+                                WHERE r.settled_claim_id = v_cur
+                         UNION SELECT r.filed_ids[array_position(r.challenged_ids, v_cur)]
+                                 FROM public.claim_resolutions r
+                                WHERE r.challenged_ids @> ARRAY[v_cur]) ch
+                  CROSS JOIN LATERAL public.epigraph_resolution_answer(ch.id) x
+                   LEFT JOIN public.claim_resolutions f
+                          ON f.filed_ids @> ARRAY[ch.id] AND f.subject_key = p_key
+                  WHERE x.o_state IN ('accepted', 'pending', 'under_review')
+                  ORDER BY x.o_at NULLS LAST, ch.id LOOP
+            v_to := COALESCE(a.filer, (SELECT r.resolution_claim_id
+                                         FROM public.claim_resolutions r
+                                        WHERE r.resolution_claim_id = a.o_winner
+                                          AND r.subject_key = p_key));
+            IF a.o_state = 'accepted' THEN
+                v_out := true;
+                IF v_to IS NOT NULL THEN v_won := v_won || v_to; END IF;
+            END IF;
+            IF v_to IS NOT NULL THEN v_todo := v_todo || v_to; END IF;
+        END LOOP;
+        v_next := v_next || jsonb_build_object(v_cur::text, to_jsonb(v_won));
+        IF NOT v_out THEN v_stands := v_stands || v_cur; END IF;
     END LOOP;
-    RETURN NULL;
-END $$;
-REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_in_force(text) FROM PUBLIC;
 
--- The state of a challenge as its resolutions give it; the row's own state
--- when it has none.
-CREATE FUNCTION public.epigraph_resolution_challenge_state(p_challenge uuid)
-RETURNS text
+    v_todo := ARRAY[v_root];
+    v_seen := '{}';
+    WHILE cardinality(v_todo) > 0 LOOP
+        v_cur := v_todo[1];
+        v_todo := v_todo[2:];
+        CONTINUE WHEN v_cur = ANY (v_seen);
+        v_seen := v_seen || v_cur;
+        IF v_cur = ANY (v_stands) THEN
+            o_in_force := v_cur;
+            EXIT;
+        END IF;
+        v_todo := ARRAY(SELECT e.v::uuid
+                          FROM jsonb_array_elements_text(v_next -> v_cur::text)
+                               WITH ORDINALITY e(v, n) ORDER BY e.n) || v_todo;
+    END LOOP;
+    SELECT COALESCE(array_agg(r.resolution_claim_id ORDER BY r.seq), '{}') INTO o_undecided
+      FROM public.claim_resolutions r
+     WHERE r.resolution_claim_id = ANY (v_stands)
+       AND r.resolution_claim_id IS DISTINCT FROM o_in_force
+       AND NOT EXISTS (
+           SELECT 1 FROM public.epigraph_resolution_answer(
+                             r.filed_ids[array_position(r.challenged_ids, o_in_force)]) x
+            WHERE x.o_state = 'rejected');
+    RETURN NEXT;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_subject(text) FROM PUBLIC;
+
+-- The state of a challenge as its resolutions give it (the row's own state
+-- when it has none), the resolution that gives it and since when, and, in a
+-- conflict, the claim it was decided for.
+--
+-- A challenge with a subject of its own is answered there. Otherwise it may be
+-- one side of a conflict: accepted when the resolution in force decided
+-- against its claim, open again while an undecided one does, else rejected.
+CREATE FUNCTION public.epigraph_resolution_answer(p_challenge uuid)
+RETURNS TABLE (o_state text, o_at timestamptz, o_resolution uuid, o_winner uuid)
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_state text; v_claim uuid; v_key text; v_settled uuid; v_verdict text;
+DECLARE v_side uuid; v_key text; v_kind text; s record; f record;
 BEGIN
-    SELECT ch.state, ch.claim_id INTO v_state, v_claim
+    SELECT ch.state, COALESCE(ch.resolved_at, ch.created_at), ch.claim_id
+      INTO o_state, o_at, v_side
       FROM public.challenges ch WHERE ch.id = p_challenge;
-    SELECT r.subject_key INTO v_key
-      FROM public.claim_resolutions r WHERE r.decided_challenge_id = p_challenge LIMIT 1;
-    IF v_key IS NULL OR v_state = 'withdrawn' THEN
-        RETURN v_state;
-    END IF;
-    SELECT r.settled_claim_id, r.verdict INTO v_settled, v_verdict
+    o_state := COALESCE(o_state, 'pending');
+    SELECT r.subject_key, r.subject_kind, COALESCE(v_side, r.settled_claim_id)
+      INTO v_key, v_kind, v_side
       FROM public.claim_resolutions r
-     WHERE r.resolution_claim_id = public.epigraph_resolution_in_force(v_key);
-    IF NOT FOUND THEN
-        RETURN 'under_review';
+     WHERE r.subject_key = 'challenge:' || p_challenge::text
+        OR r.decided_challenge_id = p_challenge
+        OR r.taken_over_ids @> ARRAY[p_challenge]
+     ORDER BY r.subject_kind, r.seq LIMIT 1;
+    IF NOT FOUND OR o_state = 'withdrawn' THEN
+        RETURN NEXT;
+        RETURN;
     END IF;
-    RETURN CASE WHEN v_settled = v_claim THEN v_verdict ELSE 'rejected' END;
+    SELECT * INTO s FROM public.epigraph_resolution_subject(v_key);
+    IF s.o_in_force IS NULL THEN
+        o_state := 'under_review';
+        o_at := NULL;
+        RETURN NEXT;
+        RETURN;
+    END IF;
+    SELECT r.* INTO f FROM public.claim_resolutions r WHERE r.resolution_claim_id = s.o_in_force;
+    IF v_kind = 'challenge' OR f.settled_claim_id = v_side THEN
+        o_state := f.verdict;
+    ELSIF EXISTS (SELECT 1 FROM public.claim_resolutions r
+                   WHERE r.resolution_claim_id = ANY (s.o_undecided)
+                     AND r.settled_claim_id = v_side AND r.verdict = 'accepted') THEN
+        o_state := 'pending';
+    ELSE
+        o_state := 'rejected';
+    END IF;
+    IF o_state = 'pending' THEN
+        o_at := NULL;
+    ELSE
+        o_at := f.created_at;
+        o_resolution := f.resolution_claim_id;
+        IF v_kind = 'conflict' AND o_state = 'accepted' THEN o_winner := f.winner_id; END IF;
+    END IF;
+    RETURN NEXT;
 END $$;
-REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_challenge_state(uuid) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_answer(uuid) FROM PUBLIC;
 
--- What a reader is told about one resolution claim. No row for a claim the
--- session cannot read, as for one that is no resolution.
-CREATE FUNCTION public.epigraph_resolution_status(p_resolution uuid)
-RETURNS TABLE (o_in_force boolean, o_disputed boolean)
+-- What a reader is told about resolution claims: whether each is in force,
+-- whether a challenge on it is open, and whether its own author settled a
+-- dispute it was a party to. Each subject is worked out once. No row for a
+-- claim the session cannot read, as for one that is no resolution.
+CREATE FUNCTION public.epigraph_resolution_statuses(p_resolutions uuid[])
+RETURNS TABLE (o_resolution uuid, o_in_force boolean, o_disputed boolean,
+               o_settled_own_dispute boolean)
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-    SELECT public.epigraph_resolution_in_force(r.subject_key)
-               IS NOT DISTINCT FROM r.resolution_claim_id,
-           EXISTS (SELECT 1 FROM public.challenges ch
-                    WHERE ch.claim_id = r.resolution_claim_id
-                      AND public.epigraph_resolution_challenge_state(ch.id)
-                          IN ('pending', 'under_review'))
-      FROM public.claim_resolutions r
-      JOIN public.claims c ON c.id = r.resolution_claim_id
-     WHERE r.resolution_claim_id = p_resolution
-       AND (public.epigraph_bypass()
-            OR c.visibility = 'public'
-            OR c.owner_group_id = ANY (public.epigraph_session_groups()))
+    WITH mine AS MATERIALIZED (
+        SELECT r.resolution_claim_id AS id, r.subject_key, r.filed_ids, c.agent_id
+          FROM public.claim_resolutions r
+          JOIN public.claims c ON c.id = r.resolution_claim_id
+         WHERE r.resolution_claim_id = ANY (p_resolutions)
+           AND public.epigraph_resolution_readable(r.resolution_claim_id)),
+    subjects AS MATERIALIZED (
+        SELECT k.subject_key, s.o_in_force
+          FROM (SELECT DISTINCT m.subject_key FROM mine m) k
+         CROSS JOIN LATERAL public.epigraph_resolution_subject(k.subject_key) s),
+    party AS MATERIALIZED (
+        SELECT m.id, m.agent_id, ch.id AS challenge_id, ch.claim_id = m.id AS on_it
+          FROM mine m
+          JOIN public.challenges ch ON ch.claim_id = m.id OR ch.id = ANY (m.filed_ids)),
+    answers AS MATERIALIZED (
+        SELECT p.challenge_id, a.o_state, d.agent_id
+          FROM (SELECT DISTINCT challenge_id FROM party) p
+         CROSS JOIN LATERAL public.epigraph_resolution_answer(p.challenge_id) a
+          LEFT JOIN public.claims d ON d.id = a.o_resolution)
+    SELECT m.id, s.o_in_force IS NOT DISTINCT FROM m.id,
+           EXISTS (SELECT 1 FROM party p JOIN answers a USING (challenge_id)
+                    WHERE p.id = m.id AND p.on_it AND a.o_state IN ('pending', 'under_review')),
+           EXISTS (SELECT 1 FROM party p JOIN answers a USING (challenge_id)
+                    WHERE p.id = m.id AND a.agent_id = m.agent_id)
+      FROM mine m JOIN subjects s USING (subject_key)
 $$;
-REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_status(uuid) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_statuses(uuid[]) FROM PUBLIC;
+
+-- p_claims, the claims they are about when they are resolutions, and so on
+-- down: each with its subject (NULL: an ordinary claim) and level.
+CREATE FUNCTION public.epigraph_resolution_lineage(p_claims uuid[])
+RETURNS TABLE (o_claim uuid, o_key text, o_level integer)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+    WITH RECURSIVE down(id) AS (
+        SELECT n FROM unnest(p_claims) n WHERE n IS NOT NULL
+        UNION
+        SELECT x.id FROM down
+          JOIN public.claim_resolutions r ON r.resolution_claim_id = down.id
+         CROSS JOIN LATERAL (VALUES (r.claim_lo), (r.claim_hi)) x(id)
+         WHERE x.id IS NOT NULL)
+    SELECT d.id, r.subject_key, COALESCE(r.level, 0)
+      FROM down d LEFT JOIN public.claim_resolutions r ON r.resolution_claim_id = d.id
+$$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_lineage(uuid[]) FROM PUBLIC;
+
+-- One lock per ordinary claim at the bottom, in id order, held to the end of
+-- the transaction. Two acts that can change one answer share a claim there, so
+-- they take turns; acts about different claims do not meet. No row is locked
+-- while one of these is waited for.
+CREATE FUNCTION public.epigraph_resolution_lock(p_claims uuid[])
+RETURNS void
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_root uuid;
+BEGIN
+    FOR v_root IN SELECT l.o_claim FROM public.epigraph_resolution_lineage(p_claims) l
+                   WHERE l.o_key IS NULL ORDER BY l.o_claim LOOP
+        PERFORM pg_advisory_xact_lock(hashtextextended('claim_resolutions:' || v_root::text, 453));
+    END LOOP;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_lock(uuid[]) FROM PUBLIC;
+
+-- The same for the claim a challenge is on, before the challenger withdraws
+-- it. Nothing is locked, or told, for a challenge the session cannot read.
+CREATE FUNCTION public.epigraph_resolution_lock_challenge(p_challenge uuid)
+RETURNS void
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_claim uuid;
+BEGIN
+    SELECT ch.claim_id INTO v_claim FROM public.challenges ch WHERE ch.id = p_challenge;
+    IF FOUND AND public.epigraph_resolution_readable(v_claim) THEN
+        PERFORM public.epigraph_resolution_lock(ARRAY[v_claim]);
+    END IF;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_lock_challenge(uuid) FROM PUBLIC;
 
 -- ===================================================================
 -- 4. BEGIN: WHO MAY RESOLVE, AND WHAT THIS RESOLUTION WILL BE
 -- ===================================================================
 -- Either p_challenge, or p_claim_a, p_claim_b and p_winner. Refuses exactly
 -- what `epigraph_resolve_challenge` refuses, with its codes, and:
---   RSV01 (42501) the subject is a conflict, or has a resolution, that this
---        session cannot read;
---   RSV02 (42501) the two claims are private in two different groups;
---   RSV03 (42501) the resolution would belong to a group the session cannot
---        write;
---   RSV04 (55000) `under_review` on a subject that has a resolution claim: it
---        would put aside a recorded answer without a claim saying so.
+--   RSV03 (55000) too many levels of resolutions about resolutions, or too
+--        many undecided ones at once;
+--   RSV04 (55000) `under_review` on a challenge that has a resolution claim:
+--        it would put aside a recorded answer without a claim saying so.
 --
--- One lock for every resolution, taken first and held to the end of the
--- transaction: resolutions are rare acts of people, and a single lock leaves
--- no order in which two of them can wait for each other.
+-- WHICH SUBJECT, when a challenge shows a conflict's answer:
+--   * once it has a subject of its own (`challenge:<id>`), that one, always,
+--     and that one decides the challenge's state;
+--   * else the conflict, for a session that can read both claims and the
+--     answer in force;
+--   * else its own subject, opened now.
+-- So a writer of a claim's group can always answer a challenge on that claim.
+-- The same holds for a conflict named by its two claims: when its answer in
+-- force is one the session cannot read, the losing claim's side gets a
+-- challenge and a subject of its own. The caller is told no more than it could
+-- already see, and the unreadable answer is neither changed nor challenged.
 CREATE FUNCTION public.epigraph_resolution_begin(
     p_challenge uuid, p_claim_a uuid, p_claim_b uuid, p_winner uuid, p_verdict text)
 RETURNS TABLE (o_kind text, o_key text, o_lo uuid, o_hi uuid, o_settled uuid, o_winner uuid,
-               o_verdict text, o_decided uuid, o_seq integer, o_earlier uuid,
+               o_verdict text, o_decided uuid, o_seq integer, o_in_force uuid, o_opens boolean,
+               o_challenges uuid[], o_level integer, o_own_home boolean,
                o_owner uuid, o_visibility character varying(16))
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_state text; v_settled_owner uuid; v_named uuid[]; v_n integer;
+DECLARE v_state text; v_settled_owner uuid; v_named uuid[]; v_n integer; s record;
+        v_other uuid; v_answered boolean := false;
 BEGIN
     IF public.epigraph_principal_id() IS NULL THEN
         RAISE EXCEPTION 'CR01: a resolution needs a session principal to name as the resolver; '
@@ -319,24 +503,16 @@ BEGIN
         RAISE EXCEPTION 'CR05: an elevated session writes no challenge; nothing was written'
             USING ERRCODE = '42501';
     END IF;
-    PERFORM pg_advisory_xact_lock(hashtextextended('epigraph.claim_resolutions', 453));
 
     IF p_challenge IS NOT NULL THEN
         SELECT ch.claim_id INTO o_settled FROM public.challenges ch WHERE ch.id = p_challenge;
-        o_decided := p_challenge;
-        SELECT r.subject_key, r.claim_lo, r.claim_hi INTO o_key, o_lo, o_hi
-          FROM public.claim_resolutions r
-         WHERE r.decided_challenge_id = p_challenge AND r.subject_kind = 'conflict' LIMIT 1;
-        IF FOUND THEN
-            o_kind := 'conflict';
-            o_winner := CASE WHEN p_verdict = 'accepted' THEN
-                            CASE WHEN o_settled = o_lo THEN o_hi ELSE o_lo END END;
-        ELSE
-            o_kind := 'challenge';
-            o_key := 'challenge:' || p_challenge::text;
-            o_lo := o_settled;
-        END IF;
         v_named := ARRAY[o_settled];
+        SELECT CASE WHEN r.claim_lo = o_settled THEN r.claim_hi ELSE r.claim_lo END INTO v_other
+          FROM public.claim_resolutions r
+         WHERE r.subject_kind = 'conflict'
+           AND (r.decided_challenge_id = p_challenge OR r.taken_over_ids @> ARRAY[p_challenge])
+         LIMIT 1;
+        v_answered := FOUND;
     ELSE
         IF p_claim_a IS NULL OR p_claim_b IS NULL OR p_claim_a = p_claim_b
            OR p_winner IS NULL OR p_winner NOT IN (p_claim_a, p_claim_b)
@@ -344,45 +520,32 @@ BEGIN
             RAISE EXCEPTION 'CR04: a conflict is settled by naming one of two different claims '
                 'as the winner; nothing was written' USING ERRCODE = '22023';
         END IF;
-        o_kind := 'conflict';
-        o_lo := LEAST(p_claim_a, p_claim_b);
-        o_hi := GREATEST(p_claim_a, p_claim_b);
-        o_key := 'conflict:' || o_lo::text || ':' || o_hi::text;
-        o_winner := p_winner;
-        o_settled := CASE WHEN p_winner = o_lo THEN o_hi ELSE o_lo END;
-        SELECT r.decided_challenge_id INTO o_decided
-          FROM public.claim_resolutions r WHERE r.subject_key = o_key LIMIT 1;
-        v_named := ARRAY[o_lo, o_hi];
+        v_named := ARRAY[p_claim_a, p_claim_b];
+        v_other := p_winner;
+        o_settled := CASE WHEN p_winner = p_claim_a THEN p_claim_b ELSE p_claim_a END;
     END IF;
 
     -- Readable before anything is locked, so a caller never waits on, or
     -- learns of, a row it cannot read. Missing and unreadable are one answer.
-    SELECT count(*) INTO v_n FROM public.claims c
-     WHERE c.id = ANY (v_named)
-       AND (c.visibility = 'public' OR c.owner_group_id = ANY (public.epigraph_session_groups()));
-    IF v_n <> cardinality(v_named) THEN
-        RAISE EXCEPTION 'CR02: challenge not found' USING ERRCODE = 'P0002';
-    END IF;
-    -- The named claims, and the claims those settle when they are resolutions
-    -- themselves: oldest first, the order in which section 6 re-tenants them.
-    -- Their tenancy then holds still until this transaction ends.
-    PERFORM 1 FROM public.claims c
-     WHERE c.id IN (WITH RECURSIVE up(id) AS (
-                        SELECT n FROM unnest(ARRAY[o_lo, o_hi]) n WHERE n IS NOT NULL
-                        UNION
-                        SELECT x.id FROM up
-                          JOIN public.claim_resolutions r ON r.resolution_claim_id = up.id
-                          CROSS JOIN LATERAL (VALUES (r.claim_lo), (r.claim_hi)) x(id)
-                         WHERE x.id IS NOT NULL)
-                    SELECT id FROM up)
-     ORDER BY c.created_at, c.id
-       FOR SHARE OF c;
-    SELECT count(*) INTO v_n FROM public.claims c
-     WHERE c.id = ANY (v_named)
-       AND (c.visibility = 'public' OR c.owner_group_id = ANY (public.epigraph_session_groups()));
-    IF v_n <> cardinality(v_named) THEN
-        RAISE EXCEPTION 'CR02: challenge not found' USING ERRCODE = 'P0002';
-    END IF;
+    FOR v_n IN 1..2 LOOP
+        IF NOT (SELECT bool_and(public.epigraph_resolution_readable(n)) FROM unnest(v_named) n) THEN
+            RAISE EXCEPTION 'CR02: challenge not found' USING ERRCODE = 'P0002';
+        END IF;
+        IF v_other IS NOT NULL AND NOT public.epigraph_resolution_readable(v_other) THEN
+            v_other := NULL;
+        END IF;
+        IF v_n = 1 THEN
+            -- The ordinary claims at the bottom then keep their tenancy, and
+            -- with them every resolution that follows them (section 6), until
+            -- this transaction ends. Rows by id, after the locks.
+            PERFORM public.epigraph_resolution_lock(v_named || v_other);
+            PERFORM 1 FROM public.claims c
+             WHERE c.id IN (SELECT l.o_claim
+                              FROM public.epigraph_resolution_lineage(v_named || v_other) l
+                             WHERE l.o_key IS NULL)
+             ORDER BY c.id FOR SHARE OF c;
+        END IF;
+    END LOOP;
 
     SELECT c.owner_group_id INTO v_settled_owner FROM public.claims c WHERE c.id = o_settled;
     IF NOT (v_settled_owner = ANY (public.epigraph_writable_groups())) THEN
@@ -404,30 +567,102 @@ BEGIN
             'rejected); nothing was written', COALESCE(p_verdict, 'NULL')
             USING ERRCODE = '22023';
     END IF;
+
+    -- The subject.
+    o_own_home := false;
+    o_key := 'challenge:' || p_challenge::text;
+    IF v_other IS NOT NULL AND NOT EXISTS (
+           SELECT 1 FROM public.claim_resolutions r WHERE r.subject_key = o_key) THEN
+        o_kind := 'conflict';
+        o_lo := LEAST(o_settled, v_other);
+        o_hi := GREATEST(o_settled, v_other);
+        o_key := 'conflict:' || o_lo::text || ':' || o_hi::text;
+        SELECT * INTO s FROM public.epigraph_resolution_subject(o_key);
+        IF s.o_in_force IS NOT NULL
+           AND NOT public.epigraph_resolution_readable(s.o_in_force) THEN
+            o_kind := NULL;
+        END IF;
+    END IF;
+    IF o_kind IS NULL THEN
+        o_kind := 'challenge';
+        o_lo := o_settled;
+        o_hi := NULL;
+        o_decided := p_challenge;
+        IF p_challenge IS NULL THEN
+            o_own_home := true;
+            o_winner := p_winner;
+            SELECT r.decided_challenge_id INTO o_decided
+              FROM public.claim_resolutions r JOIN public.challenges ch
+                ON ch.id = r.decided_challenge_id AND ch.state <> 'withdrawn'
+             WHERE r.subject_kind = 'challenge' AND r.settled_claim_id = o_settled
+               AND r.winner_id = p_winner
+             ORDER BY r.created_at DESC LIMIT 1;
+        END IF;
+        o_key := 'challenge:' || o_decided::text;
+        SELECT * INTO s FROM public.epigraph_resolution_subject(o_key);
+    ELSE
+        o_decided := p_challenge;
+        o_winner := CASE WHEN p_verdict = 'accepted' THEN v_other END;
+        IF p_challenge IS NULL THEN
+            -- The losing side's challenge: the conflict's own, or one that was
+            -- accepted for this winner before 453. Never one that is answered
+            -- on its own, or that is gone.
+            SELECT ch.id INTO o_decided FROM public.challenges ch
+             WHERE ch.claim_id = o_settled AND ch.state <> 'withdrawn'
+               AND NOT EXISTS (SELECT 1 FROM public.claim_resolutions r
+                                WHERE r.subject_key = 'challenge:' || ch.id::text)
+               AND (EXISTS (SELECT 1 FROM public.claim_resolutions r
+                             WHERE r.subject_key = o_key
+                               AND (r.decided_challenge_id = ch.id
+                                    OR r.taken_over_ids @> ARRAY[ch.id]))
+                    OR (ch.state = 'accepted'
+                        AND ch.resolution_details ->> 'winner_id' = v_other::text
+                        AND NOT EXISTS (SELECT 1 FROM public.claim_resolutions r
+                                         WHERE r.decided_challenge_id = ch.id
+                                            OR r.taken_over_ids @> ARRAY[ch.id])))
+             ORDER BY ch.created_at, ch.id LIMIT 1;
+        END IF;
+    END IF;
     IF p_verdict = 'under_review'
-       AND EXISTS (SELECT 1 FROM public.claim_resolutions r WHERE r.subject_key = o_key) THEN
+       AND (v_answered OR EXISTS (SELECT 1 FROM public.claim_resolutions r
+                                   WHERE r.subject_key = o_key)) THEN
         RAISE EXCEPTION 'RSV04: this challenge has a resolution claim; challenge that claim to '
             'reopen it; nothing was written' USING ERRCODE = '55000';
     END IF;
 
-    SELECT h.o_owner, h.o_visibility INTO o_owner, o_visibility
-      FROM public.epigraph_resolution_home(o_lo, o_hi, o_settled) h;
-    o_earlier := public.epigraph_resolution_in_force(o_key);
-    IF EXISTS (SELECT 1 FROM public.claims c
-                WHERE c.id IN (o_lo, o_hi, o_earlier)
-                  AND c.visibility IS DISTINCT FROM 'public'
-                  AND NOT (c.owner_group_id = ANY (public.epigraph_session_groups()))) THEN
-        RAISE EXCEPTION 'RSV01: this was settled by a decision this session cannot read, so it '
-            'cannot be settled again here; nothing was written' USING ERRCODE = '42501';
+    -- What it competes with: the resolution in force and every undecided one.
+    -- One in force that the session cannot read is set aside, not challenged:
+    -- it was made about this same claim, and this session's group owns the
+    -- claim now.
+    o_opens := s.o_in_force IS NULL OR NOT public.epigraph_resolution_readable(s.o_in_force);
+    o_in_force := CASE WHEN NOT o_opens THEN s.o_in_force END;
+    SELECT COALESCE(array_agg(u.id ORDER BY u.n), '{}') INTO o_challenges
+      FROM unnest(o_in_force || s.o_undecided) WITH ORDINALITY u(id, n)
+     WHERE u.id IS NOT NULL AND public.epigraph_resolution_readable(u.id);
+    SELECT 1 + max(l.o_level) INTO o_level
+      FROM public.epigraph_resolution_lineage(ARRAY[o_lo, o_hi]) l;
+    IF p_verdict <> 'under_review' AND o_level > 12 THEN
+        RAISE EXCEPTION 'RSV03: this would be a resolution about a resolution % levels deep; '
+            'resolve the first challenge or conflict again instead, which starts afresh; '
+            'nothing was written', o_level USING ERRCODE = '55000';
     END IF;
-    IF o_owner IS NULL THEN
-        RAISE EXCEPTION 'RSV02: the two claims are private in different groups, and a resolution '
-            'would show one group''s claim to the other; nothing was written'
-            USING ERRCODE = '42501';
+    IF p_verdict <> 'under_review' AND cardinality(o_challenges) > 32 THEN
+        RAISE EXCEPTION 'RSV03: % resolutions of this are still undecided; settle some of the '
+            'challenges between them first; nothing was written', cardinality(o_challenges)
+            USING ERRCODE = '55000';
     END IF;
-    IF NOT (o_owner = ANY (public.epigraph_writable_groups())) THEN
-        RAISE EXCEPTION 'RSV03: the resolution would belong to the private claim''s group, which '
-            'this session cannot write; nothing was written' USING ERRCODE = '42501';
+
+    -- Where it lives. A home the session cannot write, or none, leaves the
+    -- settled claim's own group, which it can.
+    IF NOT o_own_home THEN
+        SELECT h.o_owner, h.o_visibility INTO o_owner, o_visibility
+          FROM public.epigraph_resolution_home(ARRAY[o_lo, o_hi], o_settled) h;
+        o_own_home := o_owner IS NULL
+            OR NOT (o_owner = ANY (public.epigraph_writable_groups()));
+    END IF;
+    IF o_own_home THEN
+        o_owner := v_settled_owner;
+        o_visibility := 'group';
     END IF;
     SELECT COALESCE(max(r.seq), 0) + 1 INTO o_seq
       FROM public.claim_resolutions r WHERE r.subject_key = o_key;
@@ -440,53 +675,74 @@ REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_begin(uuid, uuid, uuid, uu
 -- ===================================================================
 -- 5. RECORD
 -- ===================================================================
--- The state of the challenge a resolution claim answers follows what is now in
--- force, and so on upward. Writes no claim and no challenge. A challenge whose
--- claim's group the session cannot write keeps its row; readers ask
--- `epigraph_resolution_challenge_state`.
-CREATE FUNCTION public.epigraph_resolution_project(p_resolution uuid)
+-- Write each challenge row p_keys answer as `epigraph_resolution_answer` gives
+-- it, with the resolver, time and details of the resolution in force, so a
+-- reader of `challenges` alone is never told an answer that no longer stands.
+-- A conflict's challenge is read by people who may not read the other claim,
+-- so it carries no details.
+CREATE FUNCTION public.epigraph_resolution_project(p_keys text[])
 RETURNS void
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_claim uuid := p_resolution; v_challenge uuid; v_key text; v_kind text;
-        v_want text; v_have text; v_owner uuid; v_details jsonb;
+DECLARE ch record; a record; v_by uuid; v_details jsonb; v_kind text;
 BEGIN
-    LOOP
-        SELECT r.decided_challenge_id, r.subject_key, r.subject_kind
-          INTO v_challenge, v_key, v_kind
-          FROM public.claim_resolutions r WHERE r.resolution_claim_id = v_claim;
-        EXIT WHEN NOT FOUND;
-        v_want := public.epigraph_resolution_challenge_state(v_challenge);
-        SELECT ch.state, ch.claim_id, c.owner_group_id INTO v_have, v_claim, v_owner
-          FROM public.challenges ch JOIN public.claims c ON c.id = ch.claim_id
-         WHERE ch.id = v_challenge;
-        IF v_want IS DISTINCT FROM v_have AND v_have <> 'withdrawn'
-           AND v_owner = ANY (public.epigraph_writable_groups()) THEN
-            -- A conflict's challenge is read by people who may not read the
-            -- other claim, so it carries no details.
-            SELECT r.details INTO v_details FROM public.claim_resolutions r
-             WHERE v_kind = 'challenge'
-               AND r.resolution_claim_id = public.epigraph_resolution_in_force(v_key);
-            PERFORM public.epigraph_resolve_challenge(v_challenge, v_want, v_details);
-        END IF;
+    FOR ch IN
+        SELECT x.* FROM public.challenges x
+         WHERE x.state <> 'withdrawn'
+           AND x.id IN (SELECT r.decided_challenge_id FROM public.claim_resolutions r
+                         WHERE r.subject_key = ANY (p_keys)
+                        UNION ALL
+                        SELECT unnest(r.taken_over_ids) FROM public.claim_resolutions r
+                         WHERE r.subject_key = ANY (p_keys))
+         ORDER BY x.id FOR UPDATE LOOP
+        SELECT * INTO a FROM public.epigraph_resolution_answer(ch.id);
+        SELECT c.agent_id, r.details, r.subject_kind INTO v_by, v_details, v_kind
+          FROM public.claim_resolutions r JOIN public.claims c ON c.id = r.resolution_claim_id
+         WHERE r.resolution_claim_id = a.o_resolution;
+        IF v_kind IS DISTINCT FROM 'challenge' THEN v_details := NULL; END IF;
+        CONTINUE WHEN (ch.state, ch.resolved_by, ch.resolved_at, ch.resolution_details)
+                      IS NOT DISTINCT FROM (a.o_state, v_by, a.o_at, v_details);
+        UPDATE public.challenges x
+           SET state = a.o_state, resolved_by = v_by, resolved_at = a.o_at,
+               resolution_details = v_details
+         WHERE x.id = ch.id;
+        INSERT INTO public.security_events (event_type, agent_id, success, details)
+        VALUES ('challenges.claim_owner_resolution', public.epigraph_principal_id(), true,
+                jsonb_build_object(
+                    'challenge_id',             ch.id,
+                    'claim_id',                 ch.claim_id,
+                    'challenge_owner_group_id', ch.owner_group_id,
+                    'writer_owned',             ch.writer_owned,
+                    'state_before',             ch.state,
+                    'state_after',              a.o_state,
+                    'resolver_agent_id',        v_by,
+                    'resolution_claim_id',      a.o_resolution,
+                    'migration',                453));
     END LOOP;
 END $$;
-REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_project(uuid) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_project(text[]) FROM PUBLIC;
 
--- p_resolution: the claim the caller just wrote. p_filed: the pending challenge
--- the caller just filed, on the resolution in force (a later resolution) or on
--- the losing claim (the first resolution of a conflict); else NULL.
+-- p_resolution: the claim the caller just wrote. p_filed: the pending
+-- challenges the caller just filed, one on each of `begin`'s o_challenges in
+-- that order, then one on the losing claim when `begin` gave no o_decided.
 -- Everything else is decided again here, so nothing `begin` answered is
--- trusted. RSV05 (42501): the claim or the challenge is not what this
--- resolution calls for.
+-- trusted. Refuses, writing nothing:
+--   RSV01 (42501) the words are for readers who may not be able to read the
+--        other claim of the conflict, and give its id;
+--   RSV02 (42501) it would change which resolution of ANOTHER subject stands,
+--        and the session does not write the group of the claim that one is
+--        about: a dispute decides no more than its judge could;
+--   RSV05 (42501) the claim or a challenge is not what this resolution calls
+--        for.
 CREATE FUNCTION public.epigraph_resolution_record(
     p_resolution uuid, p_challenge uuid, p_claim_a uuid, p_claim_b uuid, p_winner uuid,
-    p_verdict text, p_filed uuid, p_details jsonb)
+    p_verdict text, p_filed uuid[], p_details jsonb)
 RETURNS void
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 DECLARE v_me uuid := public.epigraph_principal_id();
-        b record; v_file_on uuid; v_prior jsonb; v_decided uuid;
+        b record; k record; v_on uuid[]; v_prior jsonb; v_decided uuid; v_key text;
+        v_taken uuid[] := '{}'; v_hidden uuid; v_before jsonb := '{}'; v_keys text[]; v_now uuid;
 BEGIN
     IF p_verdict IS NULL OR p_verdict NOT IN ('accepted', 'rejected') THEN
         RAISE EXCEPTION 'CR04: % is not a decision (accepted, rejected); nothing was written',
@@ -504,66 +760,239 @@ BEGIN
             'group this resolution belongs to; nothing was written', p_resolution
             USING ERRCODE = '42501';
     END IF;
-    v_file_on := COALESCE(b.o_earlier, CASE WHEN b.o_decided IS NULL THEN b.o_settled END);
-    IF (v_file_on IS NULL) <> (p_filed IS NULL)
-       OR (p_filed IS NOT NULL AND NOT EXISTS (
-               SELECT 1 FROM public.challenges ch
-                WHERE ch.id = p_filed AND ch.claim_id = v_file_on
-                  AND ch.challenger_id = v_me AND ch.state = 'pending'
-                  AND NOT EXISTS (SELECT 1 FROM public.claim_resolutions r
-                                   WHERE r.auto_challenge_id = ch.id
-                                      OR r.decided_challenge_id = ch.id))) THEN
-        RAISE EXCEPTION 'RSV05: this resolution files one new challenge of its own, on the '
-            'resolution in force or the losing claim, and nothing else; nothing was written'
-            USING ERRCODE = '42501';
+    v_on := b.o_challenges || CASE WHEN b.o_decided IS NULL THEN b.o_settled END;
+    v_on := array_remove(v_on, NULL);
+    IF cardinality(v_on) <> cardinality(COALESCE(p_filed, '{}'))
+       OR (SELECT count(DISTINCT ch.id)
+             FROM unnest(v_on, p_filed) f(claim, filed)
+             JOIN public.challenges ch ON ch.id = f.filed AND ch.claim_id = f.claim
+            WHERE ch.challenger_id = v_me AND ch.state = 'pending'
+              AND NOT EXISTS (SELECT 1 FROM public.claim_resolutions r
+                               WHERE r.filed_ids @> ARRAY[ch.id]
+                                  OR r.decided_challenge_id = ch.id)) <> cardinality(v_on) THEN
+        RAISE EXCEPTION 'RSV05: this resolution files one new challenge of its own on each '
+            'resolution it competes with, and on the losing claim when that has none, and '
+            'nothing else; nothing was written' USING ERRCODE = '42501';
     END IF;
-    v_decided := COALESCE(b.o_decided, p_filed);
-    IF b.o_seq = 1 AND b.o_decided IS NOT NULL THEN
-        SELECT jsonb_build_object('state', ch.state, 'resolved_by', ch.resolved_by,
-                                  'resolved_at', ch.resolved_at,
-                                  'resolution_details', ch.resolution_details)
-          INTO v_prior
-          FROM public.challenges ch
-         WHERE ch.id = v_decided AND ch.state IN ('accepted', 'rejected');
+    IF b.o_own_home THEN
+        v_hidden := COALESCE(b.o_winner, CASE WHEN b.o_settled = b.o_lo THEN b.o_hi
+                                              ELSE b.o_lo END);
+        IF EXISTS (SELECT 1 FROM (
+                       SELECT to_jsonb(c)::text FROM public.claims c WHERE c.id = p_resolution
+                       UNION ALL SELECT to_jsonb(e)::text FROM public.evidence e
+                                  WHERE e.claim_id = p_resolution
+                       UNION ALL SELECT to_jsonb(t)::text FROM public.reasoning_traces t
+                                  WHERE t.claim_id = p_resolution
+                       UNION ALL SELECT to_jsonb(ch)::text FROM public.challenges ch
+                                  WHERE ch.id = ANY (p_filed)
+                       UNION ALL SELECT p_details::text) w(t)
+                    WHERE strpos(replace(lower(w.t), '-', ''),
+                                 replace(v_hidden::text, '-', '')) > 0) THEN
+            RAISE EXCEPTION 'RSV01: this resolution is kept where people who cannot read the '
+                'other claim may read it; give the reasons without that claim''s id; nothing '
+                'was written' USING ERRCODE = '42501';
+        END IF;
     END IF;
+    v_decided := COALESCE(b.o_decided, p_filed[cardinality(p_filed)]);
+    v_key := COALESCE(b.o_key, 'challenge:' || v_decided::text);
+
+    -- Answers from before 453 that this one now stands beside: the row itself,
+    -- and for a conflict every challenge accepted on either side for the
+    -- other. Kept as they were in prior_decision; no claim is written for
+    -- them.
+    SELECT array_agg(ch.id ORDER BY ch.created_at, ch.id),
+           jsonb_agg(jsonb_build_object('challenge_id', ch.id, 'state', ch.state,
+                                        'resolved_by', ch.resolved_by,
+                                        'resolved_at', ch.resolved_at,
+                                        'resolution_details', ch.resolution_details)
+                     ORDER BY ch.created_at, ch.id)
+      INTO v_taken, v_prior
+      FROM public.challenges ch
+     WHERE ch.state IN ('accepted', 'rejected')
+       AND NOT EXISTS (SELECT 1 FROM public.claim_resolutions r
+                        WHERE r.decided_challenge_id = ch.id
+                           OR r.taken_over_ids @> ARRAY[ch.id])
+       AND (ch.id = v_decided
+            OR (b.o_kind = 'conflict' AND ch.state = 'accepted'
+                AND ch.claim_id IN (b.o_lo, b.o_hi)
+                AND ch.resolution_details ->> 'winner_id' =
+                    CASE WHEN ch.claim_id = b.o_lo THEN b.o_hi ELSE b.o_lo END::text));
+
+    -- What stands now in every subject this one could reach.
+    SELECT array_agg(DISTINCT l.o_key) INTO v_keys
+      FROM public.epigraph_resolution_lineage(ARRAY[b.o_lo, b.o_hi]) l WHERE l.o_key IS NOT NULL;
+    SELECT COALESCE(jsonb_object_agg(u.key, s.o_in_force), '{}') INTO v_before
+      FROM unnest(v_keys) u(key) CROSS JOIN LATERAL public.epigraph_resolution_subject(u.key) s;
+
     INSERT INTO public.claim_resolutions (
         resolution_claim_id, subject_kind, subject_key, claim_lo, claim_hi, settled_claim_id,
-        winner_id, verdict, decided_challenge_id, seq, earlier_resolution_id, auto_challenge_id,
-        opens, details, prior_decision, owner_group_id, visibility)
-    VALUES (p_resolution, b.o_kind, b.o_key, b.o_lo, b.o_hi, b.o_settled, b.o_winner, p_verdict,
-            v_decided, b.o_seq, b.o_earlier,
-            CASE WHEN b.o_earlier IS NOT NULL THEN p_filed END,
-            b.o_earlier IS NULL, p_details, v_prior, b.o_owner, b.o_visibility);
-    -- The first resolution stamps its resolver even when it repeats the state
-    -- an older binary left on the row.
-    IF b.o_seq = 1 THEN
-        PERFORM public.epigraph_resolve_challenge(
-            v_decided, p_verdict, CASE WHEN b.o_kind = 'challenge' THEN p_details END);
-    END IF;
-    PERFORM public.epigraph_resolution_project(p_resolution);
+        winner_id, verdict, decided_challenge_id, taken_over_ids, seq, challenged_ids, filed_ids,
+        opens, level, own_home, details, prior_decision, owner_group_id, visibility)
+    VALUES (p_resolution, b.o_kind, v_key, b.o_lo, b.o_hi, b.o_settled, b.o_winner, p_verdict,
+            v_decided,
+            CASE WHEN b.o_kind = 'conflict' THEN COALESCE(v_taken, '{}') ELSE '{}' END,
+            b.o_seq, b.o_challenges,
+            COALESCE(p_filed[:cardinality(b.o_challenges)], '{}'),
+            b.o_opens, b.o_level, b.o_own_home, p_details, v_prior, b.o_owner, b.o_visibility);
+
+    FOR k IN SELECT u.key, (v_before ->> u.key)::uuid AS was FROM unnest(v_keys) u(key) LOOP
+        SELECT s.o_in_force INTO v_now FROM public.epigraph_resolution_subject(k.key) s;
+        IF v_now IS DISTINCT FROM k.was AND NOT EXISTS (
+               SELECT 1 FROM public.claim_resolutions r
+                 JOIN public.claims c ON c.id = r.settled_claim_id
+                WHERE r.resolution_claim_id = COALESCE(k.was, v_now)
+                  AND c.owner_group_id = ANY (public.epigraph_writable_groups())) THEN
+            RAISE EXCEPTION 'RSV02: this would change the standing answer about a claim whose '
+                'group this session does not write; a writer of that group settles this dispute; '
+                'nothing was written' USING ERRCODE = '42501';
+        END IF;
+    END LOOP;
+    PERFORM public.epigraph_resolution_project(v_key || v_keys);
     INSERT INTO public.security_events (event_type, agent_id, success, details)
     VALUES ('challenges.resolution_claim', v_me, true,
             jsonb_build_object(
-                'resolution_claim_id',   p_resolution,
-                'subject_kind',          b.o_kind,
-                'decided_challenge_id',  v_decided,
-                'settled_claim_id',      b.o_settled,
-                'verdict',               p_verdict,
-                'seq',                   b.o_seq,
-                'earlier_resolution_id', b.o_earlier,
-                'auto_challenge_id',     CASE WHEN b.o_earlier IS NOT NULL THEN p_filed END,
-                'owner_group_id',        b.o_owner,
-                'resolver_agent_id',     v_me,
-                'migration',             453));
+                'resolution_claim_id',  p_resolution,
+                'subject_kind',         b.o_kind,
+                'decided_challenge_id', v_decided,
+                'settled_claim_id',     b.o_settled,
+                'verdict',              p_verdict,
+                'seq',                  b.o_seq,
+                'challenged_ids',       b.o_challenges,
+                'filed_ids',            COALESCE(p_filed, '{}'),
+                'owner_group_id',       b.o_owner,
+                'resolver_agent_id',    v_me,
+                'migration',            453));
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_record(
-    uuid, uuid, uuid, uuid, uuid, text, uuid, jsonb) FROM PUBLIC;
+    uuid, uuid, uuid, uuid, uuid, text, uuid[], jsonb) FROM PUBLIC;
+
+-- 168's body on 190's path, and one check more: a challenge a resolution claim
+-- answers is answered again only by another one. A binary older than 453 would
+-- otherwise overwrite the row and leave the record saying something else.
+CREATE OR REPLACE FUNCTION public.epigraph_resolve_challenge(
+    p_challenge uuid, p_state text, p_details jsonb)
+RETURNS void
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE v_principal uuid := public.epigraph_principal_id();
+        v_claim uuid; v_claim_owner uuid; v_claim_vis character varying(16);
+        v_row_owner uuid; v_writer_owned boolean; v_before character varying(20);
+BEGIN
+    IF v_principal IS NULL THEN
+        RAISE EXCEPTION 'CR01: setting a challenge''s resolution status needs a session '
+            'principal (epigraph.principal_id) to name as the resolver; nothing was written'
+            USING ERRCODE = '42501';
+    END IF;
+    IF public.epigraph_is_elevated() THEN
+        RAISE EXCEPTION 'CR05: an elevated session writes no challenge; nothing was written'
+            USING ERRCODE = '42501';
+    END IF;
+    -- The CLAIM first, and only if this session can read it: the readability
+    -- predicate is in the WHERE, so a caller that cannot read the claim locks
+    -- nothing and never waits on a hidden row (a wait would tell a hidden id
+    -- from a random one). FOR SHARE holds the claim's tenancy (owner,
+    -- visibility) still until the write commits, so the CR03 check and the
+    -- UPDATE see the same claim; claim before challenge is the order arm (d)'s
+    -- propagation takes (the claims row, then its challenges).
+    SELECT c.id, c.owner_group_id, c.visibility
+      INTO v_claim, v_claim_owner, v_claim_vis
+      FROM public.claims c
+     WHERE c.id = (SELECT ch.claim_id FROM public.challenges ch WHERE ch.id = p_challenge)
+       AND (c.visibility = 'public' OR c.owner_group_id = ANY (public.epigraph_session_groups()))
+       FOR SHARE OF c;
+    IF FOUND THEN
+        SELECT ch.owner_group_id, ch.writer_owned, ch.state
+          INTO v_row_owner, v_writer_owned, v_before
+          FROM public.challenges ch
+         WHERE ch.id = p_challenge AND ch.claim_id = v_claim
+           FOR UPDATE OF ch;
+    END IF;
+    -- Not found and not readable give the SAME answer: no existence oracle.
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'CR02: challenge not found' USING ERRCODE = 'P0002';
+    END IF;
+    IF NOT (v_claim_owner = ANY (public.epigraph_writable_groups())) THEN
+        RAISE EXCEPTION 'new row violates row-level security policy for table "challenges"'
+            USING ERRCODE = '42501',
+                  DETAIL = 'CR03: only a writer of the challenged claim''s owning group sets '
+                           'a challenge''s resolution status';
+    END IF;
+    -- After CR02/CR03, so a non-reader learns nothing of a hidden row's state.
+    IF v_before = 'withdrawn' THEN
+        RAISE EXCEPTION 'CR06: the challenger withdrew this challenge; a withdrawn challenge '
+            'takes no resolution status; nothing was written'
+            USING ERRCODE = '55000';
+    END IF;
+    IF p_state IS NULL OR p_state NOT IN ('under_review', 'accepted', 'rejected') THEN
+        RAISE EXCEPTION 'CR04: % is not a resolution status (under_review, accepted, '
+            'rejected); nothing was written', COALESCE(p_state, 'NULL')
+            USING ERRCODE = '22023';
+    END IF;
+    -- 453: answered by a resolution claim, so answered again only by another.
+    IF EXISTS (SELECT 1 FROM public.claim_resolutions r
+                WHERE r.decided_challenge_id = p_challenge
+                   OR r.taken_over_ids @> ARRAY[p_challenge]) THEN
+        RAISE EXCEPTION 'RSV04: this challenge has a resolution claim; a new resolution answers '
+            'it again; nothing was written' USING ERRCODE = '55000';
+    END IF;
+    UPDATE public.challenges
+       SET state = p_state,
+           resolved_by = v_principal,
+           resolution_details = p_details,
+           resolved_at = CASE WHEN p_state IN ('accepted', 'rejected') THEN now()
+                              ELSE resolved_at END
+     WHERE id = p_challenge;
+    INSERT INTO public.security_events (event_type, agent_id, success, details)
+    VALUES ('challenges.claim_owner_resolution', v_principal, true,
+            jsonb_build_object(
+                'challenge_id',             p_challenge,
+                'claim_id',                 v_claim,
+                'claim_owner_group_id',     v_claim_owner,
+                'challenge_owner_group_id', v_row_owner,
+                'writer_owned',             v_writer_owned,
+                'state_before',             v_before,
+                'state_after',              p_state,
+                'resolver_agent_id',        v_principal,
+                'migration',                168));
+END $$;
+
+-- The challenger's own withdrawal is a plain UPDATE of the row (170), so the
+-- record hears of it here. Refuses RSV09 (55000): the challenge shows a
+-- conflict's answer, which its filer does not take back alone.
+CREATE FUNCTION public.epigraph_resolution_challenge_withdrawn() RETURNS trigger
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_keys text[];
+BEGIN
+    IF EXISTS (SELECT 1 FROM public.claim_resolutions r
+                WHERE r.subject_kind = 'conflict'
+                  AND (r.decided_challenge_id = NEW.id OR r.taken_over_ids @> ARRAY[NEW.id])) THEN
+        RAISE EXCEPTION 'RSV09: this challenge shows how a conflict between two claims was '
+            'decided; resolve the conflict again, or challenge the resolution claim; nothing '
+            'was written' USING ERRCODE = '55000';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.claim_resolutions r WHERE r.filed_ids @> ARRAY[NEW.id]) THEN
+        PERFORM public.epigraph_resolution_lock(ARRAY[NEW.claim_id]);
+        SELECT array_agg(DISTINCT l.o_key) INTO v_keys
+          FROM public.epigraph_resolution_lineage(ARRAY[NEW.claim_id]) l
+         WHERE l.o_key IS NOT NULL;
+        PERFORM public.epigraph_resolution_project(v_keys);
+    END IF;
+    RETURN NULL;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_challenge_withdrawn() FROM PUBLIC;
+CREATE TRIGGER challenges_resolution_withdrawn
+    AFTER UPDATE OF state ON public.challenges
+    FOR EACH ROW
+    WHEN (NEW.state = 'withdrawn' AND OLD.state IS DISTINCT FROM 'withdrawn')
+    EXECUTE FUNCTION public.epigraph_resolution_challenge_withdrawn();
 
 -- ===================================================================
--- 6. A RESOLUTION IS NEVER WIDER THAN THE CLAIMS IT NAMES
+-- 6. A RESOLUTION FOLLOWS ITS CLAIMS
 -- ===================================================================
--- Where a resolution must be when its claims are private in different groups:
--- its author's own group, whose member wrote the words.
+-- Where a resolution must be: section 2's home of the claims its words are
+-- about, or, when those are private in different groups, its author's own
+-- group, whose member wrote the words.
 CREATE FUNCTION public.epigraph_resolution_tenancy(p_resolution uuid)
 RETURNS TABLE (o_owner uuid, o_visibility character varying(16))
 LANGUAGE plpgsql STABLE SECURITY DEFINER
@@ -573,7 +1002,8 @@ BEGIN
         SELECT h.o_owner, h.o_visibility
           FROM public.claim_resolutions r
           CROSS JOIN LATERAL public.epigraph_resolution_home(
-              r.claim_lo, r.claim_hi, r.settled_claim_id) h
+              CASE WHEN r.own_home THEN ARRAY[r.settled_claim_id]
+                   ELSE ARRAY[r.claim_lo, r.claim_hi] END, r.settled_claim_id) h
          WHERE r.resolution_claim_id = p_resolution;
     IF NOT FOUND THEN
         RETURN QUERY
@@ -586,35 +1016,46 @@ BEGIN
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_tenancy(uuid) FROM PUBLIC;
 
+-- * Its claims private: it goes where they are.
+-- * Its claims public and it is public: it goes to the settled claim's owner,
+--   with the authority to settle a challenge on it.
+-- * Its claims public again and it was public until one of them narrowed: it
+--   is public again. The words were public under exactly these claims before.
+-- * Its claims public and it was written, or put, private: it stays.
 CREATE FUNCTION public.epigraph_claim_resolutions_follow() RETURNS trigger
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE r record; t record;
+DECLARE r record; t record; v_narrowed boolean;
 BEGIN
-    -- The record of NEW itself, when NEW is a resolution claim.
+    -- The record of NEW itself, when NEW is a resolution claim. Whoever moves
+    -- it by hand decides for good, so `narrowed` goes; the loop below puts it
+    -- back for its own moves.
     UPDATE public.claim_resolutions x
-       SET owner_group_id = NEW.owner_group_id, visibility = NEW.visibility
+       SET owner_group_id = NEW.owner_group_id, visibility = NEW.visibility, narrowed = false
      WHERE x.resolution_claim_id = NEW.id
-       AND (x.owner_group_id, x.visibility)
-           IS DISTINCT FROM (NEW.owner_group_id, NEW.visibility);
+       AND (x.owner_group_id, x.visibility, x.narrowed)
+           IS DISTINCT FROM (NEW.owner_group_id, NEW.visibility, false);
     -- Every resolution that names NEW. Its own update fires this again, for
     -- the resolutions that name IT.
-    FOR r IN SELECT x.resolution_claim_id AS id FROM public.claim_resolutions x
+    FOR r IN SELECT x.resolution_claim_id AS id, x.narrowed, x.visibility
+               FROM public.claim_resolutions x
               WHERE x.claim_lo = NEW.id OR x.claim_hi = NEW.id
-              ORDER BY x.created_at LOOP
+              ORDER BY x.resolution_claim_id LOOP
         SELECT h.o_owner, h.o_visibility INTO t FROM public.epigraph_resolution_tenancy(r.id) h;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'RSV07: resolution claim % names claims private in different groups '
                 'and its author has no group of its own to hold it; nothing was changed', r.id
                 USING ERRCODE = '42501';
         END IF;
-        -- Only ever narrower: a claim made public leaves its resolutions.
-        IF t.o_visibility IS DISTINCT FROM 'public' THEN
-            UPDATE public.claims c
-               SET owner_group_id = t.o_owner, visibility = t.o_visibility
-             WHERE c.id = r.id
-               AND (c.owner_group_id, c.visibility)
-                   IS DISTINCT FROM (t.o_owner, t.o_visibility);
+        CONTINUE WHEN t.o_visibility = 'public' AND r.visibility <> 'public' AND NOT r.narrowed;
+        v_narrowed := t.o_visibility <> 'public' AND (r.narrowed OR r.visibility = 'public');
+        UPDATE public.claims c
+           SET owner_group_id = t.o_owner, visibility = t.o_visibility
+         WHERE c.id = r.id
+           AND (c.owner_group_id, c.visibility) IS DISTINCT FROM (t.o_owner, t.o_visibility);
+        IF FOUND THEN
+            UPDATE public.claim_resolutions x SET narrowed = v_narrowed
+             WHERE x.resolution_claim_id = r.id AND x.narrowed <> v_narrowed;
         END IF;
     END LOOP;
     RETURN NULL;
@@ -627,18 +1068,25 @@ CREATE TRIGGER claims_resolutions_follow
           IS DISTINCT FROM (NEW.owner_group_id, NEW.visibility))
     EXECUTE FUNCTION public.epigraph_claim_resolutions_follow();
 
+-- Private claims: exactly where they are. Public claims: public only with the
+-- settled claim's owner, and never when its words are kept to one side;
+-- private anywhere, for that shows it to fewer.
 CREATE FUNCTION public.epigraph_claim_resolution_width_guard() RETURNS trigger
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE t record;
+DECLARE t record; v_own_home boolean;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.claim_resolutions r
-                    WHERE r.resolution_claim_id = NEW.id) THEN
+    SELECT r.own_home INTO v_own_home FROM public.claim_resolutions r
+     WHERE r.resolution_claim_id = NEW.id;
+    IF NOT FOUND THEN
         RETURN NULL;
     END IF;
     SELECT h.o_owner, h.o_visibility INTO t FROM public.epigraph_resolution_tenancy(NEW.id) h;
-    IF FOUND AND (t.o_visibility = 'public'
-                  OR (NEW.visibility = 'group' AND NEW.owner_group_id = t.o_owner)) THEN
+    IF FOUND AND (CASE
+           WHEN t.o_visibility <> 'public' OR NEW.visibility = 'public'
+               THEN (NEW.owner_group_id, NEW.visibility) = (t.o_owner, t.o_visibility)
+                    AND NOT (v_own_home AND NEW.visibility = 'public')
+           ELSE true END) THEN
         RETURN NULL;
     END IF;
     RAISE EXCEPTION 'RSV06: claim % is a resolution and stays where the claims it settles can be '
@@ -656,20 +1104,25 @@ CREATE TRIGGER claims_resolution_width_guard
     EXECUTE FUNCTION public.epigraph_claim_resolution_width_guard();
 
 -- ===================================================================
--- 7. OWNERSHIP AND GRANTS
+-- 8. OWNERSHIP AND GRANTS
 -- ===================================================================
 DO $$
 DECLARE f text;
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
         FOREACH f IN ARRAY ARRAY[
-            'epigraph_resolution_home(uuid, uuid, uuid)',
-            'epigraph_resolution_in_force(text)',
-            'epigraph_resolution_challenge_state(uuid)',
-            'epigraph_resolution_status(uuid)',
+            'epigraph_resolution_home(uuid[], uuid)',
+            'epigraph_resolution_readable(uuid)',
+            'epigraph_resolution_subject(text)',
+            'epigraph_resolution_answer(uuid)',
+            'epigraph_resolution_statuses(uuid[])',
+            'epigraph_resolution_lineage(uuid[])',
+            'epigraph_resolution_lock(uuid[])',
+            'epigraph_resolution_lock_challenge(uuid)',
             'epigraph_resolution_begin(uuid, uuid, uuid, uuid, text)',
-            'epigraph_resolution_project(uuid)',
-            'epigraph_resolution_record(uuid, uuid, uuid, uuid, uuid, text, uuid, jsonb)',
+            'epigraph_resolution_project(text[])',
+            'epigraph_resolution_record(uuid, uuid, uuid, uuid, uuid, text, uuid[], jsonb)',
+            'epigraph_resolution_challenge_withdrawn()',
             'epigraph_resolution_tenancy(uuid)',
             'epigraph_claim_resolutions_follow()',
             'epigraph_claim_resolution_width_guard()'] LOOP
@@ -681,9 +1134,10 @@ BEGIN
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN
         FOREACH f IN ARRAY ARRAY[
-            'epigraph_resolution_status(uuid)',
+            'epigraph_resolution_statuses(uuid[])',
+            'epigraph_resolution_lock_challenge(uuid)',
             'epigraph_resolution_begin(uuid, uuid, uuid, uuid, text)',
-            'epigraph_resolution_record(uuid, uuid, uuid, uuid, uuid, text, uuid, jsonb)'] LOOP
+            'epigraph_resolution_record(uuid, uuid, uuid, uuid, uuid, text, uuid[], jsonb)'] LOOP
             EXECUTE 'GRANT EXECUTE ON FUNCTION public.' || f || ' TO epigraph_app';
         END LOOP;
     END IF;

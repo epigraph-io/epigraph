@@ -1475,11 +1475,14 @@ const MIGRATION_426_MARKERS: &[&str] = &[
     "epigraph_experiment_results_follow",
 ];
 
-/// The tenancy triggers **migration 453** (backlog 915dc064) adds to `claims`:
-/// the follow that narrows or moves a resolution claim with the claims it
-/// names, and the guard that refuses to make it wider than they are. Dropping
-/// either is silent: the words of a decision about a narrowed claim stay
-/// readable to its old readers, and nothing errors.
+/// The triggers **migration 453** (backlog 915dc064) adds: the follow that
+/// narrows or moves a resolution claim with the claims it names, the guard that
+/// refuses to make it wider than they are, the one that takes its words when a
+/// claim it names is sealed, and the two that keep the record true when a
+/// resolution would be retired or a challenge is withdrawn. Dropping any is
+/// silent: the words of a decision about a narrowed or sealed claim stay
+/// readable, or a settled challenge shows an answer nobody stands by, and
+/// nothing errors.
 ///
 /// Required **only when one of [`MIGRATION_453_MARKERS`] exists**, for the
 /// reasons [`TENANCY_TRIGGERS_210`] gives.
@@ -1487,14 +1490,16 @@ const MIGRATION_426_MARKERS: &[&str] = &[
 const TENANCY_TRIGGERS_453: &[(&str, &str)] = &[
     ("claims", "claims_resolutions_follow"),
     ("claims", "claims_resolution_width_guard"),
+    ("challenges", "challenges_resolution_withdrawn"),
 ];
 
-/// The markers that migration 453 has run: the functions of its two triggers.
-/// Its documented undo (`docs/runbooks/453-undo.sql`) drops both.
+/// The markers that migration 453 has run: the functions of its triggers. Its
+/// documented undo (`docs/runbooks/453-undo.sql`) drops them all.
 #[cfg(feature = "db")]
 const MIGRATION_453_MARKERS: &[&str] = &[
     "epigraph_claim_resolutions_follow",
     "epigraph_claim_resolution_width_guard",
+    "epigraph_resolution_challenge_withdrawn",
 ];
 
 impl AppState {
@@ -2377,8 +2382,8 @@ impl AppState {
     ///     [`MIGRATION_426_MARKERS`] — 426's experiment stamps and follow
     ///     functions — is present.
     ///   * [`TENANCY_TRIGGERS_453`] is required only once any of
-    ///     [`MIGRATION_453_MARKERS`] — 453's resolution follow and width
-    ///     guard — is present.
+    ///     [`MIGRATION_453_MARKERS`] — 453's resolution triggers — is
+    ///     present.
     ///
     /// A trigger whose *table* does not exist is not required — 070 and 074
     /// both guard their `CREATE TRIGGER` with `IF EXISTS (… relkind = 'r')`, so
@@ -2402,7 +2407,8 @@ impl AppState {
                                      'claims_block_widening', 'claims_atlas_map_stale', \
                                      'edges_atlas_map_stale', 'evidence_atlas_map_stale', \
                                      'claims_resolutions_follow', \
-                                     'claims_resolution_width_guard')) \
+                                     'claims_resolution_width_guard', \
+                                     'challenges_resolution_withdrawn')) \
               ORDER BY c.relname, t.tgname",
         )
         .fetch_all(pool)
