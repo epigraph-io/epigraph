@@ -7736,6 +7736,7 @@ the commit that closes it. No block is open.
   hold). **Deploy order:** migrate, then the kernel binaries, then a host that sends `parts`; hosts
   and APIs from before 459 keep working on it. **Validated on a throwaway
   database when written.**
+
 - **468**: `group_role_roster_set_based` (backlog 2fd92c55). `epigraph_group_role_roster(uuid,
   timestamptz)` (165) derives a group's members as one set instead of calling
   `epigraph_role_derived_memberships` once per candidate, which took seconds for a group with a
