@@ -83,7 +83,13 @@ SELECT EXISTS (
 )
 """
 
-Q_INDEX_PRESENT = "SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = %s)"
+# A failed CREATE INDEX CONCURRENTLY leaves the index behind with
+# indisvalid = false, and that index does not hold the rule for existing rows.
+Q_INDEX_VALID = """
+SELECT i.indisvalid
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+WHERE i.indrelid = 'claims'::regclass AND c.relname = %s
+"""
 
 Q_MIGRATION_013 = """
 SELECT version, description, success
@@ -156,7 +162,7 @@ def scalar_row(cur, sql, params=None):
 def collect(cur) -> dict:
     db = scalar_row(cur, "SELECT current_database()")[0]
     has_constraint = scalar_row(cur, Q_CONSTRAINT_PRESENT, (CONSTRAINT,))[0]
-    has_partial = scalar_row(cur, Q_INDEX_PRESENT, (PARTIAL_INDEX,))[0]
+    partial = scalar_row(cur, Q_INDEX_VALID, (PARTIAL_INDEX,))  # None: no such index
 
     try:
         mig = scalar_row(cur, Q_MIGRATION_013)
@@ -181,7 +187,8 @@ def collect(cur) -> dict:
     return {
         "database": db,
         "constraint_present": has_constraint,
-        "partial_index_present": has_partial,
+        "partial_index_present": partial is not None and partial[0],
+        "partial_index_invalid": partial is not None and not partial[0],
         "migration_013": (
             None
             if mig is None
@@ -210,7 +217,9 @@ def render(r: dict) -> str:
     else:
         add(f"  migration 013 recorded applied: success={mig['success']}")
     add(f"  {CONSTRAINT} present: {r['constraint_present']}")
-    add(f"  {PARTIAL_INDEX} present: {r['partial_index_present']}")
+    add(f"  {PARTIAL_INDEX} present: {r['partial_index_present']}"
+        + (" (INVALID: a build of it failed or is still running)"
+           if r["partial_index_invalid"] else ""))
 
     if mig is not None and mig["success"] and not r["constraint_present"]:
         add("")
@@ -290,6 +299,14 @@ def apply_constraint(conn, shape: str, report: dict) -> int:
         )
     else:
         blockers = report["option_b_partial"]["excess_rows"]
+        if report["partial_index_invalid"]:
+            print(
+                f"REFUSING: {PARTIAL_INDEX} exists but is INVALID: an earlier build of it "
+                "failed, or one is still running. It does not enforce the rule. If no build "
+                f"is running, drop it (DROP INDEX CONCURRENTLY {PARTIAL_INDEX}) and rerun.",
+                file=sys.stderr,
+            )
+            return 1
         if report["partial_index_present"]:
             print(f"{PARTIAL_INDEX} already present; nothing to do.")
             return 0

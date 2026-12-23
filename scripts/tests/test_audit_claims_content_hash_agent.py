@@ -4,7 +4,8 @@ It used to crash on every clean table: the report's reads left a transaction
 open, and psycopg2 refuses to turn autocommit on inside one. The connection
 here keeps that one rule of psycopg2's; no database is involved, so the DDL
 itself is not executed. That a session seeing a subset is refused before the
-safety check counts anything is tests/test_maintenance_session.py.
+safety check counts anything is test_maintenance_session.py; an INVALID index is
+test_audit_claims_content_hash_agent_db.py.
 """
 from __future__ import annotations
 
@@ -56,7 +57,7 @@ class _Conn:
         self.rows = {
             "SELECT current_database()": [("scratch",)],
             audit.Q_CONSTRAINT_PRESENT: [(False,)],
-            audit.Q_INDEX_PRESENT: [(False,)],
+            audit.Q_INDEX_VALID: [],
             audit.Q_MIGRATION_013: [(13, "unique", True)],
             audit.Q_TOTALS: [(5, 5)],
             audit.Q_FULL_BLOCKERS: [(self.excess, self.excess)],
@@ -72,7 +73,7 @@ class _Conn:
                 self.ddl.append((sql, self.in_transaction))
 
     def fetchone(self):
-        return self.rows[0]
+        return self.rows[0] if self.rows else None
 
     def fetchall(self):
         return self.rows
