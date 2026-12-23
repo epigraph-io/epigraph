@@ -22,8 +22,12 @@
 //! tool can put it back). `security_events` is compared on its own: an applied
 //! run and an applied reversal each add exactly one row there.
 
+mod follower_fixture;
 mod viewer_fixture;
 
+use follower_fixture::{
+    assert_every_follower_carries_its_parent, attach_to_every_parent, Follower,
+};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -2754,4 +2758,109 @@ async fn patch_row(pool: &PgPool, like: Uuid, kind: &str, record: Uuid) -> Uuid 
     .fetch_one(pool)
     .await
     .expect("a patch row")
+}
+
+/// A figure's vector in a space (migration 449) carries its evidence row's
+/// pair, so a batch that narrows the evidence narrows the vector with it, the
+/// batch's own accounting admits that write, and the reversal restores it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evidence_vector_follows_restrict_and_reverse(pool: PgPool) {
+    let fx = seed(&pool).await;
+    sqlx::query(
+        "INSERT INTO evidence_embeddings (evidence_id, space_id, vector) \
+         VALUES ($1, '7275ad55-8832-471a-a56d-3ffe62e04846', $2::vector)",
+    )
+    .bind(fx.ev_a)
+    .bind(format!("[{}]", vec!["0.5"; 1024].join(",")))
+    .execute(&pool)
+    .await
+    .expect("seed the vector");
+    let vector_pair = || async {
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT owner_group_id, visibility::text FROM evidence_embeddings \
+              WHERE evidence_id = $1",
+        )
+        .bind(fx.ev_a)
+        .fetch_one(&pool)
+        .await
+        .expect("the vector's pair")
+    };
+    let before = row(&pool, "evidence", fx.ev_a).await;
+    assert_eq!(before.1, "public", "PREMISE: the evidence starts public");
+    assert_eq!(vector_pair().await, before, "PREMISE");
+
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(row(&pool, "evidence", fx.ev_a).await, grp(fx.target));
+    assert_eq!(vector_pair().await, grp(fx.target));
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(row(&pool, "evidence", fx.ev_a).await, before);
+    assert_eq!(vector_pair().await, before);
+}
+
+/// The reversal of a restrict widens the claim and its evidence together, then
+/// puts the stranger's writer-owned evidence back on the stranger: that row, and
+/// every follower of it, moves twice in one batch.
+async fn followers_survive_restrict_and_reverse(pool: PgPool, kind: Follower) {
+    let fx = seed(&pool).await;
+    attach_to_every_parent(&pool, kind).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let before = snapshot(&pool, true).await;
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let moved = snapshot(&pool, true).await;
+    assert_ne!(moved["evidence"], before["evidence"], "nothing moved");
+    assert_every_follower_carries_its_parent(&pool, "after the restrict").await;
+
+    let dry = reverse(&pool, &[&mf], &[], false).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert_same(&moved, &snapshot(&pool, true).await, "dry reverse");
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_same(
+        &before,
+        &snapshot(&pool, true).await,
+        "restrict then reverse",
+    );
+    assert_every_follower_carries_its_parent(&pool, "after the reversal").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn restrict_and_its_reversal_account_for_every_evidence_vector(pool: PgPool) {
+    followers_survive_restrict_and_reverse(pool, Follower::Vector).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn restrict_and_its_reversal_account_for_every_provenance_row(pool: PgPool) {
+    followers_survive_restrict_and_reverse(pool, Follower::Provenance).await;
 }

@@ -196,7 +196,10 @@ DECLARE t text;
           'admin_borrow_acts',
           -- ---- the experiment entity registry (442) ----------------------
           -- FORCEd by 442, maintenance-only, same precedent and reason.
-          'experiment_entities'];
+          'experiment_entities',
+          -- ---- per-space evidence vectors (449) --------------------------
+          -- FORCEd by 449 at creation, same precedent and reason.
+          'evidence_embeddings'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

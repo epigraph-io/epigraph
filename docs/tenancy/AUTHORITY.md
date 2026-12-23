@@ -7,7 +7,7 @@ migrated from empty, pinned by
 `crates/epigraph-db/tests/authority_snapshot.rs`); section headings name the
 snapshot rows each summarises by their first field. History and reasoning are
 in `docs/tenancy.md`. Written against the snapshot at `4ea9de5ea`
-(migrations through 389; the definer counts re-measured through 404).
+(migrations through 389; the table and definer counts through 449).
 
 ## 1. Database roles (`role |`, `member |`)
 
@@ -165,9 +165,9 @@ path is `epigraph_create_elevation_ticket`,
 passkey ceremony; it opens the session) and `epigraph_redeem_elevation_ticket`
 (the token exchange); `epigraph_end_elevation` and the
 `epigraph_end_elevations_on_*` triggers end it. Elevation is READ
-only: it opens a PERMISSIVE `<table>_elevated_read` for `epigraph_app` on 26
+only: it opens a PERMISSIVE `<table>_elevated_read` for `epigraph_app` on 27
 tables (`claims_elevated_read`, ...), and RESTRICTIVE `_no_insert`,
-`_no_update` and `_no_delete` arms refuse an elevated write on 41 tables
+`_no_update` and `_no_delete` arms refuse an elevated write on 42 tables
 (`claims_elevated_no_insert`, ...). The 2 tables with the read arm and no
 write arms, `privatization_audit` and `security_events`, need none:
 `epigraph_app` holds only INSERT and SELECT there, and their append policies

@@ -1471,7 +1471,7 @@ async fn run_batch(
     let counters_before = xact_counters(conn).await?;
     // Migration 240: the recorded runs of a flat workflow claim this batch
     // re-tenants follow it, and the census accounts for them.
-    let runs = tables::RunsFollow::before(conn, &claim_ids).await?;
+    let mut runs = tables::RunsFollow::before(conn, &claim_ids).await?;
     // The readable-set epochs (migration 452), as they stand before the first write.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
 
@@ -1486,6 +1486,7 @@ async fn run_batch(
     .await
     .context("UPDATE claims")?
     .rows_affected();
+    tables::RunsFollow::step(&mut runs, conn).await?;
 
     // Every edge: the EXACT meet of its endpoints now. The trigger re-met the
     // claim-endpoint edges, but with a node endpoint (a workflow, a frame...)
@@ -2884,7 +2885,7 @@ async fn reverse_batch(
     let counters_before = xact_counters(conn).await?;
     // Migration 240: the recorded runs of a flat workflow claim this batch
     // re-tenants follow it, and the census accounts for them.
-    let runs = tables::RunsFollow::before(conn, &claim_ids).await?;
+    let mut runs = tables::RunsFollow::before(conn, &claim_ids).await?;
     // The readable-set epochs (migration 452), as they stand before the first write.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
     let claims_prior = fetch_claims(conn, &claim_ids, false).await?;
@@ -2907,6 +2908,7 @@ async fn reverse_batch(
     .await
     .context("UPDATE claims (restore)")?
     .rows_affected();
+    tables::RunsFollow::step(&mut runs, conn).await?;
 
     let s1 = states_of(conn, specs, &claim_ids, &keys).await?;
     let mut trigger_changed: BTreeMap<String, i64> = BTreeMap::new();
@@ -2933,6 +2935,7 @@ async fn reverse_batch(
     for (t, rows) in &to_write {
         let n = write_rows(conn, spec_of(specs, t), &claim_ids, rows).await?;
         restored.insert(t.clone(), i64::try_from(n).unwrap_or(i64::MAX));
+        tables::RunsFollow::step(&mut runs, conn).await?;
     }
 
     // ---- recorded edges: their recorded tuple once every endpoint this

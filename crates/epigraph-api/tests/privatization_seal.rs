@@ -723,6 +723,113 @@ async fn the_evidence_url_is_sealed_with_its_row_and_restored_on_unseal(pool: Pg
     );
 }
 
+/// The seal deletes the per-space vectors of the evidence it seals (migration
+/// 449, backlog 770e32e0): a vector computed from the plaintext does not
+/// outlive it. Without the delete, 449's commit-time check aborts the seal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_seal_deletes_its_evidences_per_space_vectors(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "a confidential figure").await;
+    let bystander = seed_subject(&pool, &world, "a figure outside the plan").await;
+    for id in [claim, bystander] {
+        let rows = sqlx::query(
+            "INSERT INTO evidence_embeddings (evidence_id, space_id, vector) \
+             SELECT e.id, '7275ad55-8832-471a-a56d-3ffe62e04846', $2::vector \
+               FROM evidence e WHERE e.claim_id = $1",
+        )
+        .bind(id)
+        .bind(format!("[{}]", vec!["0.5"; 1024].join(",")))
+        .execute(&pool)
+        .await
+        .expect("give the evidence a vector");
+        assert_eq!(rows.rows_affected(), 1);
+    }
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    seal_through_routes(&pool, &world, plan, 1).await;
+
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT e.claim_id FROM evidence_embeddings v JOIN evidence e ON e.id = v.evidence_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the vectors left");
+    assert_eq!(
+        left,
+        vec![bystander],
+        "only the sealed evidence loses its vector"
+    );
+}
+
+/// The seal waits for a vector writer that has not committed, and still leaves
+/// no vector. The DELETE has to come AFTER the UPDATE that blanks the evidence
+/// row: that UPDATE is what waits, and a DELETE run before it would not see the
+/// writer's row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_beside_an_uncommitted_vector_leaves_none(pool: PgPool) {
+    const VECTOR: &str = "INSERT INTO evidence_embeddings (evidence_id, space_id, vector) \
+         SELECT e.id, s.id, array_fill(0.5::real, ARRAY[s.dimension])::vector \
+           FROM evidence e \
+           JOIN embedding_spaces s ON s.id = '7275ad55-8832-471a-a56d-3ffe62e04846' \
+          WHERE e.claim_id = $1";
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "a racing figure").await;
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    let manifest = fetch_seal_manifest(&pool, &world, plan)
+        .await
+        .expect("seal manifest");
+    let body = seal_body(&manifest).await;
+
+    let mut writer = pool.begin().await.expect("begin the vector writer");
+    let wrote = sqlx::query(VECTOR)
+        .bind(claim)
+        .execute(&mut *writer)
+        .await
+        .expect("a vector, uncommitted");
+    assert_eq!(wrote.rows_affected(), 1);
+
+    let seal = post_seal_commit(&pool, &world, plan, body);
+    tokio::pin!(seal);
+    let mut waited = false;
+    for _ in 0..500 {
+        // Polls the seal and the lock table in turn.
+        if let Ok(done) =
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut seal).await
+        {
+            panic!(
+                "the seal did not wait for the vector writer: {:?}",
+                done.map(|r| r.committed)
+            );
+        }
+        waited = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waited {
+            break;
+        }
+    }
+    assert!(waited, "the seal never reached a lock");
+    writer.commit().await.expect("the vector commits first");
+    let sealed = seal.await.expect("the seal then succeeds");
+    assert_eq!(sealed.committed, 1);
+
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM evidence_embeddings")
+        .fetch_one(&pool)
+        .await
+        .expect("count vectors");
+    assert_eq!(left, 0, "sealed evidence kept its vector");
+    let late = sqlx::query(VECTOR).bind(claim).execute(&pool).await;
+    assert!(
+        format!("{late:?}").contains("SEALED"),
+        "a later vector is refused: {late:?}"
+    );
+}
+
 /// A sealed evidence row's `content_hash` is no longer a digest of its body,
 /// and unseal puts the original digest back (backlog 12b68201). Scoped to the
 /// column: a signature made over the pre-seal digest is a separate residual.
@@ -2447,15 +2554,6 @@ fn the_drain_registers_a_handler_for_the_job_the_unseal_enqueues() {
     );
 }
 
-/// The preview's list and the mutation's list are the SAME set.
-///
-/// `routes::SEAL_DESTROYS` is what the operator is told a seal destroys;
-/// `epigraph_db::repos::privatization::SEAL_DELETE_TABLES` is what it actually
-/// deletes. They are deliberately two constants — one is a consent surface and
-/// the other is a statement — and this is what keeps them honest. A table added
-/// to the mutation without being added to the preview is a seal that destroys
-/// something the admin was not warned about; the reverse is a warning about a
-/// loss that does not happen.
 /// The preview's KEPT list and the mutation's KEPT list are the SAME set
 /// (ruling R-5), and every kept table is also one the preview names as
 /// destroyed (its non-writer-owned rows are).
@@ -2486,23 +2584,67 @@ fn the_preview_names_exactly_the_tables_whose_writer_owned_rows_the_seal_keeps()
     );
 }
 
-#[test]
-fn the_preview_names_exactly_the_tables_the_seal_deletes() {
-    let told: std::collections::BTreeSet<&str> = routes::SEAL_DESTROYS.iter().copied().collect();
-    let done: std::collections::BTreeSet<&str> =
-        epigraph_db::repos::privatization::SEAL_DELETE_TABLES
-            .iter()
-            .copied()
+/// Tables the seal deletes from that the preview does not name, with why. A row
+/// here is a decision, not a default.
+const SEAL_DELETES_OUTSIDE_THE_PREVIEW: &[(&str, &str)] = &[(
+    "cluster_centroids",
+    "an aggregate over member claims, recomputed by the next clustering run; not a row derived \
+     from one claim's text",
+)];
+
+/// The preview names every table a REAL seal deletes from, and no other.
+///
+/// `routes::SEAL_DESTROYS` is what the operator is told a seal destroys. It is
+/// compared with the DELETE statements the seal route actually runs, recorded
+/// by a statement trigger on every table (it fires on a DELETE that matches no
+/// row, so the fixture needs no row in each table). Comparing it with the repo
+/// layer's constants would not see a DELETE written outside them. A table
+/// deleted and not named is a loss the admin was not warned about; the reverse
+/// is a warning about a loss that does not happen.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_preview_names_exactly_the_tables_the_seal_deletes(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "what a seal deletes").await;
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    sqlx::raw_sql(
+        "CREATE TABLE public.seal_delete_log (rel text PRIMARY KEY); \
+         CREATE FUNCTION public.log_seal_delete() RETURNS trigger LANGUAGE plpgsql \
+         SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ \
+         BEGIN \
+             INSERT INTO public.seal_delete_log VALUES (TG_TABLE_NAME) ON CONFLICT DO NOTHING; \
+             RETURN NULL; \
+         END $$; \
+         DO $$ DECLARE t text; BEGIN \
+             FOR t IN SELECT c.relname FROM pg_class c \
+                       WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') \
+                         AND NOT c.relispartition AND c.relname <> 'seal_delete_log' LOOP \
+                 EXECUTE format('CREATE TRIGGER log_seal_delete AFTER DELETE ON public.%I \
+                                 FOR EACH STATEMENT EXECUTE FUNCTION public.log_seal_delete()', t); \
+             END LOOP; \
+         END $$;",
+    )
+    .execute(&pool)
+    .await
+    .expect("record every DELETE");
+    seal_through_routes(&pool, &world, plan, 1).await;
+
+    let deleted: std::collections::BTreeSet<String> =
+        sqlx::query_scalar("SELECT rel FROM public.seal_delete_log")
+            .fetch_all(&pool)
+            .await
+            .expect("read the recorded DELETEs")
+            .into_iter()
             .collect();
+    let accounted: std::collections::BTreeSet<String> = routes::SEAL_DESTROYS
+        .iter()
+        .copied()
+        .chain(SEAL_DELETES_OUTSIDE_THE_PREVIEW.iter().map(|(t, _)| *t))
+        .map(str::to_string)
+        .collect();
     assert_eq!(
-        told, done,
-        "the seal preview's destroyed-table list and the seal mutation's DELETE list disagree"
-    );
-    assert!(
-        told.len() >= 6,
-        "the list shrank to {}; a seal that stopped deleting a derived extraction would pass a \
-         set-equality check while leaving plaintext behind",
-        told.len()
+        accounted, deleted,
+        "left: what the preview (or a stated exception) names; right: what the seal deleted from"
     );
 }
 

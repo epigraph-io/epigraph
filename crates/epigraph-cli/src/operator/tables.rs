@@ -895,8 +895,14 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 ///
 /// A batch takes [`RunsFollow::before`] with its `counters_before` (before its
 /// first write), naming every parent it may re-tenant (a superset is fine: the
-/// count is a before/after difference, not a prediction), and adds
-/// [`RunsFollow::expect_into`] to its expected counts. That also CHECKS the
+/// count is a before/after difference, not a prediction), calls
+/// [`RunsFollow::step`] after each statement that may move one of them, and
+/// adds [`RunsFollow::expect_into`] to its expected counts. The steps matter
+/// because a batch may move one row twice: the claims UPDATE carries a claim's
+/// evidence along, and a keep-writer restore or a reversal then puts some of it
+/// back. The follow trigger fires both times, so one before/after difference
+/// over the whole batch counts such a follower once, or not at all when it ends
+/// where it began, and the batch rolls back. The last call also CHECKS the
 /// follow: each of those runs and reports must now carry its parent's pair,
 /// so a row left behind (a follow trigger lost or disabled) fails the batch
 /// rather than staying readable to its parent's old readers. A no-op on a
@@ -924,6 +930,11 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// results, when the parent's pair changes. The snapshot names the experiments
 /// of the parents and their results, and each must afterwards carry its
 /// parent's pair. The experiment halves are a no-op before 426.
+///
+/// Since migration 449 (backlog 770e32e0) an `evidence_embeddings` row carries
+/// its EVIDENCE row's pair, and 449's follow trigger on `evidence` re-stamps
+/// it when that pair changes. The snapshot names the rows of the parents'
+/// evidence. That half is a no-op before 449.
 #[derive(Debug, Default)]
 pub struct RunsFollow {
     /// Run id -> `(owner_group_id, visibility)` before the batch's first write.
@@ -943,6 +954,15 @@ pub struct RunsFollow {
     /// Experiment result id -> `(owner_group_id, visibility)` before the
     /// batch's first write; empty before migration 426.
     experiment_results_before: BTreeMap<Uuid, (Uuid, String)>,
+    /// `(evidence id, space id)` -> `(owner_group_id, visibility)` of each
+    /// evidence vector before the batch's first write; empty before migration
+    /// 449.
+    evidence_embeddings_before: BTreeMap<(Uuid, Uuid), (Uuid, String)>,
+    /// The parents the snapshot was taken for.
+    parents: Vec<Uuid>,
+    /// Table -> rows re-stamped in the steps already taken. The `*_before`
+    /// maps then hold the pairs as the last of those steps left them.
+    stepped: BTreeMap<&'static str, i64>,
 }
 
 /// A `provenance_log` row's `(owner_group_id, visibility, co_owner_group_id)`.
@@ -1145,6 +1165,22 @@ impl RunsFollow {
             } else {
                 (Vec::new(), Vec::new())
             };
+        // 449: an evidence row's vectors follow the evidence row.
+        let evidence_embeddings: Vec<(Uuid, Uuid, Uuid, String)> =
+            if has_column(conn, "evidence_embeddings", "owner_group_id").await? {
+                sqlx::query_as(
+                    "SELECT v.evidence_id, v.space_id, v.owner_group_id, v.visibility::text \
+                       FROM evidence_embeddings v \
+                       JOIN evidence e ON e.id = v.evidence_id \
+                      WHERE e.claim_id = ANY($1)",
+                )
+                .bind(parents)
+                .fetch_all(&mut *conn)
+                .await
+                .context("reading the evidence vectors of the batch's parents")?
+            } else {
+                Vec::new()
+            };
         Ok(Some(Self {
             before: rows.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
             reports_before: reports.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
@@ -1161,12 +1197,74 @@ impl RunsFollow {
                 .into_iter()
                 .map(|(id, g, v)| (id, (g, v)))
                 .collect(),
+            evidence_embeddings_before: evidence_embeddings
+                .into_iter()
+                .map(|(e, s, g, v)| ((e, s), (g, v)))
+                .collect(),
+            parents: parents.to_vec(),
+            stepped: BTreeMap::new(),
         }))
     }
 
-    /// Add the runs, reports, provenance rows, experiments and experiment
-    /// results whose pair changed to `expected[<table>]` (one UPDATE each), and
-    /// return one violation per row that does not now carry its parent's pair.
+    /// Close one write step: count every follower whose pair changed since the
+    /// previous step (one UPDATE each), and measure the next step from here.
+    /// Call it after each statement that may move a parent, an evidence row, a
+    /// trace or an edge. Missing one can only fail the batch, never pass it: a
+    /// follower that moved twice is then counted at most once. A no-op on
+    /// `None` (before migration 240).
+    ///
+    /// # Errors
+    /// A query fails.
+    pub async fn step(follow: &mut Option<Self>, conn: &mut PgConnection) -> anyhow::Result<()> {
+        let Some(f) = follow else {
+            return Ok(());
+        };
+        let Some(now) = Self::before(conn, &f.parents).await? else {
+            return Ok(());
+        };
+        let mut add = |table: &'static str, n: i64| {
+            if n > 0 {
+                *f.stepped.entry(table).or_default() += n;
+            }
+        };
+        add("behavioral_executions", moved(&f.before, &now.before));
+        add(
+            "workflow_outcome_reports",
+            moved(&f.reports_before, &now.reports_before),
+        );
+        add(
+            "provenance_log",
+            moved(&f.provenance_before, &now.provenance_before),
+        );
+        add(
+            "experiments",
+            moved(&f.experiments_before, &now.experiments_before),
+        );
+        add(
+            "experiment_results",
+            moved(&f.experiment_results_before, &now.experiment_results_before),
+        );
+        add(
+            "evidence_embeddings",
+            moved(
+                &f.evidence_embeddings_before,
+                &now.evidence_embeddings_before,
+            ),
+        );
+        f.before = now.before;
+        f.reports_before = now.reports_before;
+        f.provenance_before = now.provenance_before;
+        f.experiments_before = now.experiments_before;
+        f.experiment_results_before = now.experiment_results_before;
+        f.evidence_embeddings_before = now.evidence_embeddings_before;
+        Ok(())
+    }
+
+    /// Add the runs, reports, provenance rows, experiments, experiment
+    /// results and evidence vectors whose pair changed to `expected[<table>]`
+    /// (one UPDATE each per step, the closed steps plus whatever moved since
+    /// the last), and return one violation per row that does not now carry its
+    /// parent's pair.
     ///
     /// # Errors
     /// A query fails.
@@ -1176,6 +1274,9 @@ impl RunsFollow {
         expected: &mut BTreeMap<String, (i64, i64, i64)>,
     ) -> anyhow::Result<Vec<String>> {
         let mut v = Vec::new();
+        for (table, n) in &self.stepped {
+            expected.entry((*table).to_string()).or_default().1 += n;
+        }
         if !self.before.is_empty() {
             let ids: Vec<Uuid> = self.before.keys().copied().collect();
             let rows: Vec<RowAndParentPair> = sqlx::query_as(
@@ -1311,8 +1412,55 @@ impl RunsFollow {
                 &mut v,
             );
         }
+        if !self.evidence_embeddings_before.is_empty() {
+            let ids: Vec<Uuid> = self
+                .evidence_embeddings_before
+                .keys()
+                .map(|(e, _)| *e)
+                .collect();
+            let rows: Vec<(Uuid, Uuid, Uuid, String, Uuid, String)> = sqlx::query_as(
+                "SELECT v.evidence_id, v.space_id, v.owner_group_id, v.visibility::text, \
+                        e.owner_group_id, e.visibility::text \
+                   FROM evidence_embeddings v \
+                   JOIN evidence e ON e.id = v.evidence_id \
+                  WHERE v.evidence_id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await
+            .context("re-reading the evidence vectors of the batch's parents")?;
+            let mut changed = 0_i64;
+            for (e, s, g, vis, eg, ev) in rows {
+                if (eg, ev.as_str()) != (g, vis.as_str()) {
+                    v.push(format!(
+                        "evidence_embeddings ({e}, {s}): the vector carries ({vis}, {g}) but \
+                         its evidence row is ({ev}, {eg}); migration 449's follow trigger did \
+                         not re-stamp it"
+                    ));
+                }
+                if self.evidence_embeddings_before.get(&(e, s)) != Some(&(g, vis)) {
+                    changed += 1;
+                }
+            }
+            if changed > 0 {
+                expected
+                    .entry("evidence_embeddings".to_string())
+                    .or_default()
+                    .1 += changed;
+            }
+        }
         Ok(v)
     }
+}
+
+/// How many rows of `before` stand elsewhere in `now`. A row in only one of
+/// the two is not a move.
+fn moved<K: Ord, P: PartialEq>(before: &BTreeMap<K, P>, now: &BTreeMap<K, P>) -> i64 {
+    let n = before
+        .iter()
+        .filter(|(k, was)| now.get(k).is_some_and(|is| is != *was))
+        .count();
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 /// One half of [`RunsFollow::expect_into`]: count the rows of `table` whose

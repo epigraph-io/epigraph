@@ -1169,6 +1169,14 @@ pub const SEAL_DELETE_TABLES: &[&str] = &[
     "experiment_triples",
 ];
 
+/// Tables keyed on an EVIDENCE row whose rows a seal deletes, for the evidence
+/// rows it encrypts.
+///
+/// `evidence_embeddings` (migration 449) holds vectors computed from evidence
+/// plaintext. Another group's evidence on the claim is not sealed
+/// ([`SEAL_EVIDENCE_OWNER_PREDICATE`]) and keeps its vectors.
+pub const SEAL_DELETE_EVIDENCE_TABLES: &[&str] = &["evidence_embeddings"];
+
 /// The [`SEAL_DELETE_TABLES`] whose WRITER-OWNED rows a seal KEEPS.
 ///
 /// Operator ruling R-5 (2026-10-25): an OUTSIDER's challenge (migration 168,
@@ -3969,6 +3977,8 @@ impl PrivatizationRepository {
     ///    this table omits and the applied schema requires. Only the rows the
     ///    claim's owner holds ([`SEAL_EVIDENCE_OWNER_PREDICATE`], ruling R-78),
     ///    selected by one read first, whatever evidence the commit names.
+    ///    Then the rows of [`SEAL_DELETE_EVIDENCE_TABLES`] for the same
+    ///    evidence, which the blanking UPDATE does not reach.
     /// 7. The derived-extraction DELETEs, over
     ///    [`SEAL_DELETE_TABLES`], keeping the writer-owned rows of
     ///    [`SEAL_KEEPS_WRITER_OWNED`] (an outsider's challenge, ruling R-5).
@@ -4492,6 +4502,22 @@ impl PrivatizationRepository {
             .execute(&mut *conn)
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
+
+            // The per-space vectors of the same rows (migration 449), which
+            // the blanking above does not reach. AFTER it, on purpose: a
+            // vector writer holds the evidence row's lock until it commits,
+            // so the UPDATE waits for it and this statement's snapshot then
+            // sees its row. The other way round the row would be missed and
+            // 449's commit-time check would abort the seal.
+            for table in SEAL_DELETE_EVIDENCE_TABLES {
+                sqlx::query(&format!(
+                    "DELETE FROM public.{table} WHERE evidence_id = ANY($1)"
+                ))
+                .bind(&evidence_ids)
+                .execute(&mut *conn)
+                .await
+                .map_err(|source| DbError::QueryFailed { source })?;
+            }
         }
 
         // 7. The derived extractions. Deleted, not encrypted. EXCEPT an

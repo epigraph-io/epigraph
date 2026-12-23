@@ -588,6 +588,9 @@ const PROTECTED: &[&str] = &[
     // Migration 442 (backlog 15fc940e): maintenance-only, one bypass-only policy
     // for every command.
     "experiment_entities",
+    // Migration 449 (backlog 770e32e0): a vector carries its evidence row's
+    // tenancy.
+    "evidence_embeddings",
 ];
 
 // ===========================================================================

@@ -905,6 +905,10 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // names.
     "experiments",
     "experiment_results",
+    // The per-space evidence vector store (449, backlog 770e32e0): created
+    // with its evidence row's tenancy columns and FORCEd by that migration, on
+    // the same precedent. Apply 449 before a binary carrying this name.
+    "evidence_embeddings",
     // Declared agent scopes (356, backlog d7ee64a6), FORCEd by the migration
     // that creates them, on the same precedent; privileged policies only. Inert
     // on a database below 356 (the count is over relations that exist).
@@ -1516,6 +1520,30 @@ const MIGRATION_426_MARKERS: &[&str] = &[
     "epigraph_experiment_result_inherit_tenancy",
     "epigraph_claim_experiments_follow",
     "epigraph_experiment_results_follow",
+];
+
+/// The tenancy triggers **migration 449** (backlog 770e32e0) adds, as
+/// `(relation, trigger)`: the stamp that gives an `evidence_embeddings` row
+/// its evidence row's pair at INSERT, and the follow that re-stamps it when
+/// the evidence row changes its pair. A dropped stamp leaves the pair its
+/// writer declared; a dropped follow is the silent case: the vectors of
+/// narrowed evidence stay readable to its old readers, and nothing errors.
+///
+/// Required **only when one of [`MIGRATION_449_MARKERS`] exists**, for the
+/// reasons [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_449: &[(&str, &str)] = &[
+    ("evidence_embeddings", "evidence_embeddings_inherit_tenancy"),
+    ("evidence", "evidence_evidence_embeddings_inherit_tenancy"),
+];
+
+/// The markers that migration 449 has run: the two functions its tenancy
+/// triggers use. Any one present means 449 ran; its documented undo
+/// (`docs/runbooks/449-undo.sql`) drops both.
+#[cfg(feature = "db")]
+const MIGRATION_449_MARKERS: &[&str] = &[
+    "epigraph_evidence_embedding_inherit_tenancy",
+    "epigraph_evidence_embeddings_follow",
 ];
 
 /// The triggers **migration 452** (backlog f5b980b5, the readable-set epochs)
@@ -2436,6 +2464,9 @@ impl AppState {
     ///   * [`TENANCY_TRIGGERS_426`] is required only once any of
     ///     [`MIGRATION_426_MARKERS`] — 426's experiment stamps and follow
     ///     functions — is present.
+    ///   * [`TENANCY_TRIGGERS_449`] is required only once any of
+    ///     [`MIGRATION_449_MARKERS`] — 449's evidence-vector stamp and follow
+    ///     functions — is present.
     ///   * [`TENANCY_TRIGGERS_452`] is required only once any of
     ///     [`MIGRATION_452_MARKERS`] — 452's epoch functions — is present.
     ///   * [`TENANCY_TRIGGERS_457`] is required only once
@@ -2499,6 +2530,7 @@ impl AppState {
                 .chain(TENANCY_TRIGGERS_420.iter())
                 .chain(TENANCY_TRIGGERS_421.iter())
                 .chain(TENANCY_TRIGGERS_426.iter())
+                .chain(TENANCY_TRIGGERS_449.iter())
                 .chain(TENANCY_TRIGGERS_452.iter())
                 .chain(TENANCY_TRIGGERS_457.iter())
                 .map(|(rel, _)| (*rel).to_string())
@@ -2516,7 +2548,7 @@ impl AppState {
         // the trigger actually lives in, and a hand-edited migrations table
         // would otherwise decide a safety check.
         // One read for every marker-gated tier (210's, 240's, 363's, 368's,
-        // 420's, 421's, 426's, 452's and 457's), so the boot check keeps a
+        // 420's, 421's, 426's, 449's, 452's and 457's), so the boot check keeps a
         // single catalog probe.
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT p.proname::text FROM pg_proc p \
@@ -2533,6 +2565,7 @@ impl AppState {
                 .chain(MIGRATION_420_MARKERS.iter().copied())
                 .chain(MIGRATION_421_MARKERS.iter().copied())
                 .chain(MIGRATION_426_MARKERS.iter().copied())
+                .chain(MIGRATION_449_MARKERS.iter().copied())
                 .chain(MIGRATION_452_MARKERS.iter().copied())
                 .chain(MIGRATION_457_MARKERS.iter().copied())
                 .map(str::to_string)
@@ -2561,6 +2594,9 @@ impl AppState {
         let migration_426_applied = markers
             .iter()
             .any(|m| MIGRATION_426_MARKERS.contains(&m.as_str()));
+        let migration_449_applied = markers
+            .iter()
+            .any(|m| MIGRATION_449_MARKERS.contains(&m.as_str()));
         let migration_452_applied = markers
             .iter()
             .any(|m| MIGRATION_452_MARKERS.contains(&m.as_str()));
@@ -2597,6 +2633,18 @@ impl AppState {
         }
         if migration_426_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_426);
+        }
+        if migration_449_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_449);
+        } else if !existing.contains("evidence_embeddings") {
+            // Behind, not broken, so it serves; but this binary's seal deletes
+            // from the table, and the route hides the database's 42P01.
+            tracing::warn!(
+                table = "evidence_embeddings",
+                migration = 449,
+                "table missing: migration 449 has not run here, and every privatization seal \
+                 will fail until it has. Run epigraph-migrate."
+            );
         }
         if migration_452_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_452);

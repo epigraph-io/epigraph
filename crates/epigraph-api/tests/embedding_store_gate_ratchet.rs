@@ -134,7 +134,7 @@ const STORES: &[Store] = &[
     },
 ];
 
-/// The four store calls the register covers, matched as written (each is a
+/// The five store calls the register covers, matched as written (each is a
 /// distinct token: `store_embedding_if_unsealed(` does not match its
 /// `_and_missing(` sibling).
 const STORE_CALLS: &[&str] = &[
@@ -142,6 +142,9 @@ const STORE_CALLS: &[&str] = &[
     "store_embedding_if_unsealed(",
     "store_embedding_if_unsealed_and_missing(",
     "EvidenceRepository::store_embedding_as(",
+    // Migration 449's per-space store: no call yet, so the first one has to
+    // be registered with its gate.
+    "EvidenceRepository::store_embedding_in_space_as(",
 ];
 
 fn src_dir() -> PathBuf {

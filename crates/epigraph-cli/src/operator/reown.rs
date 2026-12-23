@@ -886,7 +886,7 @@ pub async fn run_batch(
     let counters_before = xact_counters(conn).await?;
     // Migration 240: the recorded runs of a flat workflow claim this batch
     // re-tenants follow it, and the census accounts for them.
-    let runs = tables::RunsFollow::before(conn, &claim_ids).await?;
+    let mut runs = tables::RunsFollow::before(conn, &claim_ids).await?;
     // The readable-set epochs (migration 452), as they stand before the first write.
     // A public-to-public re-own changes no signature, so it expects none.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
@@ -901,6 +901,7 @@ pub async fn run_batch(
     .await
     .context("UPDATE claims")?
     .rows_affected();
+    tables::RunsFollow::step(&mut runs, conn).await?;
 
     let s1 = refetch_tenancy(conn, ctx.specs, &claim_ids, &keys).await?;
     let mut trigger_changed: BTreeMap<String, i64> = BTreeMap::new();
@@ -925,6 +926,7 @@ pub async fn run_batch(
     for (t, rows) in &to_restore {
         let n = write_tenancy(conn, spec_of(ctx.specs, t), &claim_ids, rows).await?;
         restored.insert(t.clone(), i64::try_from(n).unwrap_or(i64::MAX));
+        tables::RunsFollow::step(&mut runs, conn).await?;
     }
 
     let s2 = refetch_tenancy(conn, ctx.specs, &claim_ids, &keys).await?;

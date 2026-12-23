@@ -46,8 +46,12 @@
 //! it and no tool can put it back). `security_events` is compared on its own:
 //! an applied run and an applied reversal each add exactly one row there.
 
+mod follower_fixture;
 mod viewer_fixture;
 
+use follower_fixture::{
+    assert_every_follower_carries_its_parent, attach_to_every_parent, Follower,
+};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -5333,4 +5337,37 @@ async fn an_outcome_report_the_follow_trigger_missed_rolls_the_batch_back(pool: 
     );
     assert_eq!(tenancy(&pool, "workflows", fx.w_a0).await.1, "public");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The followers of every row a workflow re-own and its reversal move.
+async fn followers_survive_a_workflow_reown_and_reverse(pool: PgPool, kind: Follower) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    attach_to_every_parent(&pool, kind).await;
+    let dir = scratch_dir();
+    let manifest = dir.join("m.jsonl");
+    let before = snapshot_sans_epoch(&pool).await;
+    let r = apply_to(&pool, &fx, &dir, &manifest, fx.target, Some("group")).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_ne!(
+        snapshot_sans_epoch(&pool).await,
+        before,
+        "the apply narrowed nothing"
+    );
+    assert_every_follower_carries_its_parent(&pool, "after the re-own").await;
+
+    let rev = reverse(&pool, &manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(snapshot_sans_epoch(&pool).await, before, "{}", rev.show());
+    assert_every_follower_carries_its_parent(&pool, "after the reversal").await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_reown_and_its_reversal_account_for_every_evidence_vector(pool: PgPool) {
+    followers_survive_a_workflow_reown_and_reverse(pool, Follower::Vector).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_reown_and_its_reversal_account_for_every_provenance_row(pool: PgPool) {
+    followers_survive_a_workflow_reown_and_reverse(pool, Follower::Provenance).await;
 }
