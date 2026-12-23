@@ -31,7 +31,7 @@ fn or_na(n: Option<i64>) -> String {
 }
 
 fn sealed(a: &EmbeddingSpaceAudit) -> bool {
-    a.sealed_with_embedding > 0 || a.sealed_evidence_with_embedding.unwrap_or(0) > 0
+    a.sealed_with_embedding > 0 || a.sealed_evidence_with_embedding > 0
 }
 
 #[tokio::main]
@@ -67,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
                 or_na(a.live_missing),
                 a.stale_present,
                 a.sealed_with_embedding,
-                or_na(a.sealed_evidence_with_embedding),
+                a.sealed_evidence_with_embedding,
             );
         }
     }

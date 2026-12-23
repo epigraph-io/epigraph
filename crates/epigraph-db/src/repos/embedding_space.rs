@@ -12,8 +12,10 @@
 //! * [`OFFLINE_EMBEDDING_SPACE`] is `claims.embedding_3072`, which no online
 //!   reader may search.
 //!
-//! Every other space lives in `claim_embeddings`, and a reader reaches it
-//! through a [`StoredSpace`], which only the registry can produce.
+//! Every other space of claims lives in `claim_embeddings`, and a reader
+//! reaches it through a [`StoredSpace`], which only the registry can produce. A
+//! space that holds evidence (migration 449) lives in `evidence_embeddings` and
+//! has no `StoredSpace`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,6 +39,9 @@ pub struct EmbeddingSpaceRow {
     /// Set for a local model's space, and only for one.
     pub weights_hash: Option<String>,
     pub retired: bool,
+    /// What the vectors are computed from: `claims` or `evidence` (migration
+    /// 449).
+    pub holds: String,
 }
 
 impl EmbeddingSpaceRow {
@@ -49,9 +54,16 @@ impl EmbeddingSpaceRow {
             _ => None,
         }
     }
+
+    /// Whether the space's vectors are computed from claims. Anything else is
+    /// not a claim space, including a kind this build does not know.
+    #[must_use]
+    pub fn holds_claims(&self) -> bool {
+        self.holds == "claims"
+    }
 }
 
-/// A live space whose vectors are rows of `claim_embeddings`.
+/// A live space of claims whose vectors are rows of `claim_embeddings`.
 ///
 /// Its fields are private and [`Self::from_row`] is the only constructor, so
 /// the SQL it renders carries a uuid and an integer read from the registry,
@@ -68,10 +80,11 @@ pub struct StoredSpace {
 }
 
 impl StoredSpace {
-    /// `None` for a retired space and for the two column spaces.
+    /// `None` for a retired space, for the two column spaces, and for a space
+    /// that does not hold claims.
     #[must_use]
     pub fn from_row(row: &EmbeddingSpaceRow) -> Option<Self> {
-        if row.retired || row.column().is_some() {
+        if row.retired || row.column().is_some() || !row.holds_claims() {
             return None;
         }
         Some(Self {
@@ -160,10 +173,11 @@ pub struct EmbeddingSpaceAudit {
     pub space: String,
     pub dimension: i32,
     /// Where the space's vectors live: `claims.embedding`,
-    /// `claims.embedding_3072` or `claim_embeddings`.
+    /// `claims.embedding_3072`, `claim_embeddings` or `evidence_embeddings`.
     pub store: String,
     /// Current, embeddable claims with no vector in the space. `None` for a
-    /// retired space, which accepts no vector and so is owed none.
+    /// retired space, which accepts no vector and so is owed none, and for a
+    /// space that holds evidence.
     pub live_missing: Option<i64>,
     /// Non-current claims that still carry a vector in the space.
     pub stale_present: i64,
@@ -171,9 +185,8 @@ pub struct EmbeddingSpaceAudit {
     pub sealed_with_embedding: i64,
     /// Evidence rows whose own content is sealed and that still carry a vector
     /// in the space. Must be zero. Read from the evidence column of a column
-    /// space and from `evidence_embeddings` for any other; `None` for the
-    /// latter on a schema without that table.
-    pub sealed_evidence_with_embedding: Option<i64>,
+    /// space and from `evidence_embeddings` for any other.
+    pub sealed_evidence_with_embedding: i64,
 }
 
 /// An unseal's restoration is in flight for the claim: CLAUDE.md, "Auditing
@@ -199,7 +212,7 @@ impl EmbeddingSpaceRepository {
     ) -> Result<Vec<EmbeddingSpaceRow>, DbError> {
         Ok(sqlx::query_as(
             "SELECT id, name, model, dimension, weights_hash, \
-                    retired_at IS NOT NULL AS retired \
+                    retired_at IS NOT NULL AS retired, holds \
                FROM embedding_spaces ORDER BY name",
         )
         .fetch_all(executor)
@@ -275,9 +288,9 @@ impl EmbeddingSpaceRepository {
     /// of that space read the column.
     ///
     /// `live_missing` for a space other than the default counts EVERY
-    /// embeddable claim: which groups are configured for which space, and
-    /// whether a space holds claims or evidence, is not recorded anywhere yet.
-    /// It is overstated for a space of evidence vectors.
+    /// embeddable claim: which groups are configured for which space is not
+    /// recorded anywhere yet. A space that holds evidence is owed no claim
+    /// vector; it is still reported, because a sealed vector in it must be.
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] if a query fails.
@@ -290,12 +303,6 @@ impl EmbeddingSpaceRepository {
             "the embedding audits are corpus-wide; a Scoped viewer would report other \
              tenants' gaps and sealed vectors as zero"
         );
-        // The per-space evidence store is a later migration than this audit, and
-        // a sealed vector in it must not go unreported once it is there.
-        let evidence_store: bool =
-            sqlx::query_scalar("SELECT to_regclass('public.evidence_embeddings') IS NOT NULL")
-                .fetch_one(&mut *conn)
-                .await?;
         let mut audits = Vec::new();
         for space in Self::list(&mut *conn).await? {
             let row = format!(
@@ -310,7 +317,11 @@ impl EmbeddingSpaceRepository {
                     format!("({column} IS NOT NULL OR {row})"),
                 ),
                 None => (
-                    "claim_embeddings".to_string(),
+                    if space.holds_claims() {
+                        "claim_embeddings".to_string()
+                    } else {
+                        "evidence_embeddings".to_string()
+                    },
                     format!("NOT {row}"),
                     row.clone(),
                 ),
@@ -341,8 +352,7 @@ impl EmbeddingSpaceRepository {
             // Keyed on the row's own ciphertext, not its claim's: a sealed claim
             // can keep another group's plaintext evidence.
             let sealed_evidence_with_embedding = match space.column() {
-                None if !evidence_store => None,
-                None => Some(
+                None => {
                     sqlx::query_scalar(
                         "SELECT COUNT(*) FROM evidence_embeddings v \
                           WHERE v.space_id = $1 \
@@ -351,9 +361,9 @@ impl EmbeddingSpaceRepository {
                     )
                     .bind(space.id)
                     .fetch_one(&mut *conn)
-                    .await?,
-                ),
-                Some(column) => Some(
+                    .await?
+                }
+                Some(column) => {
                     sqlx::query_scalar(&format!(
                         "SELECT COUNT(*) FROM evidence e \
                           WHERE e.{column} IS NOT NULL \
@@ -361,14 +371,15 @@ impl EmbeddingSpaceRepository {
                                          WHERE ee.evidence_id = e.id)"
                     ))
                     .fetch_one(&mut *conn)
-                    .await?,
-                ),
+                    .await?
+                }
             };
+            let owed = !space.retired && space.holds_claims();
             audits.push(EmbeddingSpaceAudit {
                 space: space.name,
                 dimension: space.dimension,
                 store,
-                live_missing: (!space.retired).then_some(live_missing),
+                live_missing: owed.then_some(live_missing),
                 stale_present,
                 sealed_with_embedding,
                 sealed_evidence_with_embedding,
@@ -390,6 +401,7 @@ mod tests {
             dimension: 8,
             weights_hash: Some("sha256:00".into()),
             retired,
+            holds: "claims".into(),
         }
     }
 
@@ -408,6 +420,16 @@ mod tests {
             StoredSpace::from_row(&row(OFFLINE_EMBEDDING_SPACE, false)),
             None
         );
+    }
+
+    /// An evidence space's vectors are not in `claim_embeddings`: a claim read
+    /// of one would answer from an empty store.
+    #[test]
+    fn an_evidence_space_is_not_a_stored_claim_space() {
+        let mut image = row("image-8", false);
+        assert!(StoredSpace::from_row(&image).is_some());
+        image.holds = "evidence".into();
+        assert_eq!(StoredSpace::from_row(&image), None);
     }
 
     /// The fragments a space's partial HNSW index needs, on the planner: with

@@ -593,6 +593,7 @@ async fn a_space_that_cannot_be_searched_is_refused(pool: PgPool) {
     for (name, says) in [
         ("no-such-space", "unknown embedding space"),
         ("old-8", "retired"),
+        ("jina-v4-1024", "holds evidence vectors"),
         ("openai-3-large-3072", "offline-only"),
     ] {
         let q = json!({"query": QUERY, "space": name});

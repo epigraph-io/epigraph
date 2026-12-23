@@ -363,10 +363,6 @@ fn sealed_evidence(report: &Value, space: &str) -> Value {
 
 /// A sealed evidence row with a vector in the per-space evidence store fails
 /// the run, and is counted in the space that holds it.
-///
-/// No migration on this branch creates `evidence_embeddings`, so the test
-/// creates the columns the audit reads when the schema has none. With the real
-/// table, `IF NOT EXISTS` leaves it alone and the same rows go in.
 #[sqlx::test(migrations = "../../migrations")]
 async fn sealed_evidence_in_a_stored_space_fails_the_run(pool: PgPool) {
     let agent = seed_agent(&pool).await;
@@ -374,8 +370,10 @@ async fn sealed_evidence_in_a_stored_space_fails_the_run(pool: PgPool) {
     let mut spaces = Vec::new();
     for name in ["image-8", "other-8"] {
         let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash) \
-             VALUES (gen_random_uuid(), $1, 'local', 'test-model', 8, 'sha256:00') RETURNING id",
+            "INSERT INTO embedding_spaces \
+                 (id, name, provider, model, dimension, weights_hash, holds) \
+             VALUES (gen_random_uuid(), $1, 'local', 'test-model', 8, 'sha256:00', 'evidence') \
+             RETURNING id",
         )
         .bind(name)
         .fetch_one(&pool)
@@ -399,28 +397,10 @@ async fn sealed_evidence_in_a_stored_space_fails_the_run(pool: PgPool) {
     past_the_guards(&pool, SEAL_EVIDENCE, evidence[0]).await;
     cancel_outbox(&pool).await;
 
-    let existed: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.evidence_embeddings') IS NOT NULL")
-            .fetch_one(&pool)
-            .await
-            .expect("look for the store");
     let (code, report, stderr) = audit(&pool).await;
-    let none_yet = if existed { Value::from(0) } else { Value::Null };
-    assert_eq!(sealed_evidence(&report, "image-8"), none_yet, "{report}");
+    assert_eq!(sealed_evidence(&report, "image-8"), 0, "{report}");
     assert_eq!(code, Some(0), "{stderr}");
 
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS evidence_embeddings ( \
-             evidence_id uuid NOT NULL REFERENCES evidence(id) ON DELETE CASCADE, \
-             space_id uuid NOT NULL REFERENCES embedding_spaces(id), \
-             vector vector NOT NULL, \
-             owner_group_id uuid NOT NULL, \
-             visibility varchar(16) NOT NULL, \
-             PRIMARY KEY (evidence_id, space_id))",
-    )
-    .execute(&pool)
-    .await
-    .expect("the evidence store");
     // Both rows in image-8, the plain one alone in other-8.
     for (id, space) in [
         (evidence[0], spaces[0]),
@@ -450,4 +430,32 @@ async fn sealed_evidence_in_a_stored_space_fails_the_run(pool: PgPool) {
         assert_eq!(sealed_evidence(&report, space), sealed, "{space}: {report}");
     }
     assert_eq!(code, Some(3), "{stderr}");
+}
+
+/// A space that holds evidence (migration 449's `jina-v4-1024`) is owed no
+/// vector for any claim, while each claim space still reports the claim it
+/// misses.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evidence_space_is_owed_no_claim_vector(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    seed_claim(&pool, agent, "a claim with no vector anywhere").await;
+    cancel_outbox(&pool).await;
+
+    let (code, report, stderr) = audit(&pool).await;
+    assert_eq!(numbers(&report, "jina-v4-1024"), (None, 0, 0), "{report}");
+    let image = report
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|r| r["space"] == "jina-v4-1024")
+        .expect("the image space");
+    assert_eq!(image["store"], "evidence_embeddings", "{report}");
+    for space in ["openai-3-small-1536", "openai-3-large-3072"] {
+        assert_eq!(
+            numbers(&report, space),
+            (Some(1), 0, 0),
+            "{space}: {report}"
+        );
+    }
+    assert_eq!(code, Some(0), "{stderr}");
 }

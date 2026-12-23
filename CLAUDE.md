@@ -677,7 +677,9 @@ registered embedding space are rows of `claim_embeddings`
 (`docs/architecture/embedding-spaces.md`), which they cannot see. `embedding_audit`
 (`epigraph-cli`, on the maintenance login; `--json`) reports `live_missing`,
 `stale_present`, `sealed_with_embedding` and the evidence count for each space
-on its own, and exits 3 when any sealed row carries a vector. Its
+on its own, and exits 3 when any sealed row carries a vector. A space that
+holds evidence (`embedding_spaces.holds`) is owed no claim vector, so its
+`live_missing` is n/a. The
 `live_missing` for `openai-3-small-1536` is the number above.
 
 `live_missing` and `stale_present` should trend toward zero. `live_missing`

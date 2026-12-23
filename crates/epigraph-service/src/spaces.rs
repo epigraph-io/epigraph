@@ -51,6 +51,11 @@ pub async fn resolve_space(
         None => Err(ServiceError::InvalidParams(format!(
             "unknown embedding space {name:?}; omit space to search {DEFAULT_EMBEDDING_SPACE}"
         ))),
+        Some(row) if !row.holds_claims() => Err(ServiceError::InvalidParams(format!(
+            "embedding space {name:?} holds {} vectors, not claim vectors; omit space to search \
+             {DEFAULT_EMBEDDING_SPACE}",
+            row.holds
+        ))),
         Some(row) => StoredSpace::from_row(row).map(Some).ok_or_else(|| {
             ServiceError::InvalidParams(format!(
                 "embedding space {name:?} is retired and cannot be searched"
@@ -131,6 +136,7 @@ mod tests {
             dimension: 8,
             weights_hash: None,
             retired: false,
+            holds: "claims".into(),
         })
         .expect("a stored space");
         for (named, resolved, agrees) in [
