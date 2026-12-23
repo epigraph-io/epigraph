@@ -3292,6 +3292,13 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // The two maintenance definers meet the table's grants and the audit.
     ("epigraph_register_team_authority_reader", 431),
     ("epigraph_revoke_team_authority_reader", 431),
+    // 446, the audit of a reopened retired claim. Its
+    // `claim.reopen.transitional` INSERT is admitted by 446's restrictive
+    // policy through `epigraph_definer_bypass()` (the owner). Under a
+    // non-member owner it is refused on every session but a maintenance one,
+    // so each reopen of a retired claim that carries a record (the workflow
+    // revival, for one) fails CLOSED (loud, 42501).
+    ("epigraph_claims_reopen_audit", 446),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -7073,6 +7080,8 @@ mod definer_register_tests {
         "epigraph_team_authority_readers_guard_update",
         "epigraph_team_authority_readers_refuse_delete",
         "epigraph_team_authority_readers_audit",
+        // 446: the audit of a reopened retired claim.
+        "epigraph_claims_reopen_audit",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

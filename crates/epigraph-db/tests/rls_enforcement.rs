@@ -1932,6 +1932,16 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              beside it (`epigraph_bypass()` / `epigraph_definer_bypass()`, each with \
              `created_at = now()`), i.e. the maintenance session or one of the acts' definers.",
         ),
+        (
+            "security_events_claim_reopen_privileged",
+            "claim.reopen.transitional",
+            "446's RESTRICTIVE insert policy: its row-only arm (the event type is not \
+             `claim.reopen.transitional`) says WHICH rows the restriction applies to, and grants \
+             nothing. A restrictive policy is AND-ed with the permissive `security_events_append`, \
+             so every other row still needs 077's attribution arms; a reopen's audit row needs one \
+             of the two session arms beside it (`epigraph_bypass()` / `epigraph_definer_bypass()`, \
+             each with `created_at = now()`), i.e. the maintenance session or 446's audit trigger.",
+        ),
     ];
 
     let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
