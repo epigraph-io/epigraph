@@ -1579,7 +1579,8 @@ enum Command {
     /// A row is taken only when its old signature proves its signer, and a bare
     /// `Page <n>` body only from a --bare-signer.
     /// Pause ingest and licence work first: a batch stops the run (exit 2)
-    /// while another session has an open write on papers or edges.
+    /// while another session has an open write on papers or edges, or when
+    /// what its rows rest on changed before its commit.
     /// NOT REVERSIBLE: ingesting the source again does not restore a stripped
     /// passage on a claim that already exists, only on claims it creates.
     /// Claims and figure rows are never touched.

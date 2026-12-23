@@ -121,8 +121,14 @@
 //! lock would deadlock with the acts that take evidence rows before papers and
 //! edges, as a batch does. So a batch that has its row locks looks for another
 //! session with an open write on `papers` or `edges` and, on finding one,
-//! rolls back and stops the run (exit 2). A write that begins later is
-//! ordered after the batch.
+//! rolls back and stops the run (exit 2). It looks again when its rows are
+//! written, just before its manifest lines and its COMMIT, and then reads the
+//! papers, edges and keys and judges its rows a second time: a paper or an
+//! edge committed since stops the run the same way (`recheck`).
+//!
+//! What stays open is the time between that reading and the end of the COMMIT:
+//! one manifest `fsync` and the commit itself. A licensed paper or `asserts`
+//! edge committed in it does not save the passage. Only the pause closes that.
 //!
 //! The manifest holds ids, hashes and signatures only, never a title or a
 //! passage.
@@ -475,7 +481,7 @@ async fn read_papers(conn: &mut PgConnection) -> anyhow::Result<Papers> {
     Ok(out)
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 struct EvidenceRow {
     id: Uuid,
     claim_id: Uuid,
@@ -1719,6 +1725,7 @@ async fn batch_from(
     .bind(&ids)
     .fetch_all(&mut *tx)
     .await?;
+    let held = locked.clone();
     let (todo, changed) = strips(judge(&mut tx, &papers, &o.bare_signers, locked).await?)
         .into_iter()
         .partition::<Vec<_>, _>(|s| s.is_confirmed(confirmed));
@@ -1782,10 +1789,45 @@ async fn batch_from(
         .execute(&mut *tx)
         .await?;
     }
+    let written: HashSet<Uuid> = ids.into_iter().collect();
+    let held = held
+        .into_iter()
+        .filter(|r| written.contains(&r.id))
+        .collect();
+    recheck(&mut tx, o, confirmed, held).await?;
     manifest.append(&lines)?;
     tx.commit().await?;
     done.stripped = n;
     Ok(Some(done))
+}
+
+/// Judge the rows a batch has written again, as it read them, against what is
+/// committed now, and refuse unless every verdict still rests on the same. The
+/// evidence rows and the paper rows read for them are locked; a paper row or an
+/// `asserts` edge that did not exist then is what this looks for.
+async fn recheck(
+    conn: &mut PgConnection,
+    o: &Options,
+    confirmed: &Confirmed,
+    rows: Vec<EvidenceRow>,
+) -> anyhow::Result<()> {
+    // First, so that what is no longer open is visible to the reads after it.
+    refuse_open_writers(conn).await?;
+    let papers = read_papers(conn).await?;
+    let n = rows.len();
+    let still = strips(judge(conn, &papers, &o.bare_signers, rows).await?)
+        .iter()
+        .filter(|s| s.is_confirmed(confirmed))
+        .count();
+    if still != n {
+        bail!(
+            "what {} row(s) of this batch rest on changed while it ran (a paper, a licence, an \
+             `asserts` edge or a signer's key); pause ingest and licence work, then start again \
+             from a dry run",
+            n - still
+        );
+    }
+    Ok(())
 }
 
 /// Refuse while another session has an open write on the tables a licence is

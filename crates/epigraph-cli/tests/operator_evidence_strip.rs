@@ -1815,6 +1815,95 @@ async fn a_text_the_dry_run_did_not_show_is_kept(pool: PgPool) {
     );
 }
 
+/// Hold an applied run at its audit insert, after its rows are locked, judged
+/// and written, while `meanwhile` runs. It must then stop, all rows as before.
+async fn stopped_before_the_commit(
+    pool: &PgPool,
+    args: &[&str],
+    ids: &[Uuid],
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> Run {
+    let args = [args, &["--lock-timeout", "60s"]].concat();
+    let args = confirm(pool, &args).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut before = Vec::new();
+    for id in ids {
+        before.push(whole(pool, *id).await);
+    }
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE security_events IN SHARE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let run = run_op_blocked_by(pool, &args, holder, meanwhile).await;
+    assert_eq!(run.code, 2, "{}", run.show());
+    assert!(run.stdout.contains("APPLIED: 0 row(s)"), "{}", run.show());
+    for (id, before) in ids.iter().zip(before) {
+        assert_eq!(whole(pool, *id).await, before);
+    }
+    run
+}
+
+/// A licence that arrives after a batch has read the licences and written its
+/// rows still keeps them: on a paper under the DOI in either spelling, on one
+/// asserting the claim, or in a write not yet committed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_licence_that_arrives_before_the_commit_is_honoured(pool: PgPool) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(&pool, &dir, 90).await;
+    let (cli, cli_key, _) = signer(&pool, &dir, 91).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-late").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: late").await;
+    paper(&pool, CLOSED, "Closed", None, None).await;
+    paper(&pool, OPEN, "Open", Some("CC0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let mut ids = Vec::new();
+    for doi in [GONE, CLOSED] {
+        let body = marker("W", doi);
+        ids.push(old_row(&pool, claim, (cli, &cli_key), doi, "level_3", &body).await);
+    }
+    guard(&pool, "ENABLE").await;
+    let server = server.to_string();
+    let changed = |n: u8| format!("what {n} row(s) of this batch rest on changed while it ran");
+
+    let drop_late = "DELETE FROM papers WHERE title = 'Late'";
+    let respelt = format!("https://doi.org/{CLOSED}");
+    for (n, doi) in [(0, GONE), (1, &respelt)] {
+        let manifest = dir.join(format!("paper-{n}.jsonl"));
+        let mut args = vec!["strip-evidence-passages", "--apply", "--expect-count", "2"];
+        args.extend(["--manifest-out", s(&manifest), "--reason", "test"]);
+        args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+        let late = paper(&pool, doi, "Late", Some("CC-BY-4.0"), None);
+        let run = stopped_before_the_commit(&pool, &args, &ids, late).await;
+        assert!(run.stdout.contains(&changed(1)), "{doi}: {}", run.show());
+        let lines = std::fs::read_to_string(&manifest).unwrap();
+        assert_eq!(lines.lines().count(), 1, "the header only: {lines}");
+        sqlx::query(drop_late).execute(&pool).await.unwrap();
+    }
+
+    let manifest = dir.join("open.jsonl");
+    let mut args = vec!["strip-evidence-passages", "--apply", "--expect-count", "2"];
+    args.extend(["--manifest-out", s(&manifest), "--reason", "test"]);
+    args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+    let mut ingest = pool.begin().await.unwrap();
+    let late = asserts(&mut *ingest, claim, OPEN);
+    let run = stopped_before_the_commit(&pool, &args, &ids, late).await;
+    assert!(
+        run.stdout.contains("1 other session(s) have an open write"),
+        "{}",
+        run.show()
+    );
+    ingest.rollback().await.unwrap();
+
+    let manifest = dir.join("edge.jsonl");
+    let mut args = vec!["strip-evidence-passages", "--apply", "--expect-count", "2"];
+    args.extend(["--manifest-out", s(&manifest), "--reason", "test"]);
+    args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+    let late = asserts(&pool, claim, OPEN);
+    let run = stopped_before_the_commit(&pool, &args, &ids, late).await;
+    assert!(run.stdout.contains(&changed(2)), "{}", run.show());
+}
+
 /// An ingest that has written a licensed paper asserting the claim, and not
 /// committed, is invisible to the licence check: the batch must not go on.
 #[sqlx::test(migrations = "../../migrations")]
