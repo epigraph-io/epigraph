@@ -2344,3 +2344,414 @@ async fn a_claims_provenance_rows_follow_restrict_and_reverse(pool: PgPool) {
         assert_eq!(prov, edge, "edge {e}'s row follows the reversal");
     }
 }
+
+/// Migration 457 (backlog 4e88eb1c): the reversal of a restrict WIDENS the
+/// claim and its edges, and a payload row is not widened with its record. The
+/// batch's follow check must accept the rows where they stood (it would
+/// otherwise roll every such reversal back), while the claim's row without a
+/// payload is restored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_leaves_the_patch_rows_with_the_group(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let before = row(&pool, "claims", fx.a).await;
+    assert_eq!(before.1, "public", "PREMISE: the claim starts public");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+
+    // Both written while the claim is the group's.
+    let create = provenance_row(&pool, "claim", fx.a).await;
+    let mut patches = vec![patch_row(&pool, create, "claim", fx.a).await];
+    let edge_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM edges WHERE source_id = $1 OR target_id = $1")
+            .bind(fx.a)
+            .fetch_all(&pool)
+            .await
+            .expect("A's edges");
+    for e in &edge_ids {
+        patches.push(patch_row(&pool, create, "edge", *e).await);
+    }
+    let mut stood = Vec::new();
+    for p in &patches {
+        stood.push(row(&pool, "provenance_log", *p).await);
+    }
+    assert_eq!(row(&pool, "provenance_log", create).await, grp(fx.target));
+    assert_eq!(stood[0], grp(fx.target));
+    assert!(
+        stood[1..].contains(&grp(fx.target)),
+        "PREMISE: at least one edge narrowed into the group"
+    );
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(row(&pool, "claims", fx.a).await, before);
+    assert_eq!(
+        row(&pool, "edges", fx.e_ab_writer).await.1,
+        "public",
+        "PREMISE: an edge published with the claim"
+    );
+    assert_eq!(
+        row(&pool, "edges", fx.e_ad).await,
+        grp(fx.k_group),
+        "PREMISE: a co-owned edge that is now one co-owner's alone"
+    );
+    assert_eq!(
+        row(&pool, "provenance_log", create).await,
+        before,
+        "the row without a payload is widened with its claim"
+    );
+    for (p, at) in patches.iter().zip(&stood) {
+        assert_eq!(
+            &row(&pool, "provenance_log", *p).await,
+            at,
+            "a patch row stays with the group that wrote it"
+        );
+    }
+}
+
+/// The ids among `ids` an `epigraph_app` session whose read set is exactly
+/// `groups` reads from `provenance_log`.
+async fn provenance_read_by(pool: &PgPool, groups: &[Uuid], ids: &[Uuid]) -> Vec<Uuid> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL SESSION AUTHORIZATION epigraph_app")
+        .execute(&mut *tx)
+        .await
+        .expect("become epigraph_app");
+    let csv: Vec<String> = groups.iter().map(Uuid::to_string).collect();
+    sqlx::query(
+        "SELECT set_config('epigraph.group_ids', $1, true), \
+                set_config('epigraph.writable_group_ids', '', true), \
+                set_config('epigraph.principal_id', '', true)",
+    )
+    .bind(csv.join(","))
+    .execute(&mut *tx)
+    .await
+    .expect("stamp");
+    let read: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM provenance_log WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("read as epigraph_app");
+    tx.rollback().await.expect("rollback");
+    ids.iter().copied().filter(|i| read.contains(i)).collect()
+}
+
+/// Restrict public claim A and reverse it, with patches written BEFORE the
+/// restrict: one on A (public), one on its edge to group K's claim D (K's
+/// alone; co-owned by K and the target in between). After the reversal every
+/// row is read by whom it was read by before.
+async fn restrict_and_reverse_returns_the_patches(pool: &PgPool) {
+    let fx = seed(pool).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let create = provenance_row(pool, "edge", fx.e_ad).await;
+    let on_edge = patch_row(pool, create, "edge", fx.e_ad).await;
+    let on_claim = patch_row(pool, create, "claim", fx.a).await;
+    let rows = [create, on_edge, on_claim];
+    let calibrate = |k: Vec<Uuid>, none: Vec<Uuid>, when: &str| {
+        assert_eq!(
+            k, rows,
+            "{when}: K reads its edge's rows and the public patch"
+        );
+        assert_eq!(
+            none,
+            [on_claim],
+            "{when}: anyone reads the public patch only"
+        );
+    };
+    calibrate(
+        provenance_read_by(pool, &[fx.k_group], &rows).await,
+        provenance_read_by(pool, &[], &rows).await,
+        "before",
+    );
+
+    let r = restrict(
+        pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert!(
+        provenance_read_by(pool, &[fx.k_group], &rows)
+            .await
+            .is_empty(),
+        "PREMISE: restricted, the claim is the target's and the edge is co-owned"
+    );
+    assert_eq!(
+        provenance_read_by(pool, &[fx.k_group, fx.target], &rows).await,
+        rows
+    );
+
+    let rv = reverse(pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    calibrate(
+        provenance_read_by(pool, &[fx.k_group], &rows).await,
+        provenance_read_by(pool, &[], &rows).await,
+        "after the reversal",
+    );
+}
+
+/// Migration 457: a reversal gives the patches written before the restrict back
+/// to the readers they were written for, and the follow check requires it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_returns_the_patches_written_before_the_restrict(pool: PgPool) {
+    restrict_and_reverse_returns_the_patches(&pool).await;
+}
+
+/// The CLI is installed before migration 457: on a database without it (no
+/// recorded pairs, 421's follow body) the same run works.
+#[sqlx::test(migrations = false)]
+async fn a_restrict_and_its_reversal_work_on_a_database_without_457(pool: PgPool) {
+    let all = sqlx::migrate!("../../migrations");
+    let below = sqlx::migrate::Migrator {
+        migrations: all.iter().filter(|m| m.version < 457).cloned().collect(),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    };
+    let mut conn = pool.acquire().await.expect("acquire");
+    below.run(&mut *conn).await.expect("migrate below 457");
+    sqlx::query("RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("RESET ALL");
+    drop(conn);
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('public.provenance_log_written_tenancy')::text")
+            .fetch_one(&pool)
+            .await
+            .expect("to_regclass");
+    assert_eq!(table, None, "PREMISE: 457 has not run");
+    restrict_and_reverse_returns_the_patches(&pool).await;
+}
+
+/// A maintenance login that may not read the recorded pairs fails loudly; it
+/// must not take the database for one without migration 457, where a payload
+/// row left behind is always excused. Calibrated: with the migration's own
+/// grant the same login passes the check.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_login_that_cannot_read_the_written_pairs_is_an_error(pool: PgPool) {
+    use epigraph_cli::operator::tables::RunsFollow;
+    use sqlx::Connection;
+    let fx = seed(&pool).await;
+    let create = provenance_row(&pool, "claim", fx.a).await;
+    patch_row(&pool, create, "claim", fx.a).await;
+
+    let role = format!("restrict_maint_{}", Uuid::new_v4().simple());
+    exec(
+        &pool,
+        &format!(
+            "CREATE ROLE {role} LOGIN PASSWORD 'probe-only' NOSUPERUSER \
+             IN ROLE epigraph_maintenance"
+        ),
+    )
+    .await;
+    let url = fixture::database_url_for(&pool).await;
+    let (scheme, rest) = url.split_once("://").expect("scheme");
+    let (_, host) = rest.split_once('@').expect("credentials");
+    let mut conn = sqlx::PgConnection::connect(&format!("{scheme}://{role}:probe-only@{host}"))
+        .await
+        .expect("connect as the maintenance login");
+
+    let runs = RunsFollow::before(&mut conn, &[fx.a])
+        .await
+        .expect("snapshot")
+        .expect("the claim has provenance rows");
+    let violations = runs
+        .expect_into(&mut conn, &mut BTreeMap::new())
+        .await
+        .expect("457 grants the maintenance role SELECT");
+    assert!(violations.is_empty(), "nothing moved: {violations:?}");
+
+    exec(
+        &pool,
+        "REVOKE ALL ON public.provenance_log_written_tenancy FROM epigraph_maintenance",
+    )
+    .await;
+    let err = runs
+        .expect_into(&mut conn, &mut BTreeMap::new())
+        .await
+        .expect_err("a login without SELECT must not pass for a database without 457");
+    let said = format!("{err:#}");
+    assert!(
+        said.contains("permission denied for table provenance_log_written_tenancy"),
+        "{said}"
+    );
+    conn.close().await.expect("close");
+    exec(&pool, &format!("DROP ROLE {role}")).await;
+}
+
+/// The follow check, not only the trigger: with the return taken out of the
+/// trigger's reach (its recorded pair is hidden from the follow function by a
+/// body without that arm), a reversal that leaves a returning row behind is
+/// refused and rolled back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_that_strands_a_returning_patch_is_refused(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let create = provenance_row(&pool, "edge", fx.e_ad).await;
+    let patch = patch_row(&pool, create, "edge", fx.e_ad).await;
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let restricted = row(&pool, "claims", fx.a).await;
+    let replaced: bool = sqlx::query_scalar(
+        "SELECT prosrc LIKE '%w.provenance_id = p.id%' FROM pg_proc \
+          WHERE oid = 'public.epigraph_provenance_log_follow()'::regprocedure",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the follow body");
+    assert!(replaced, "PREMISE: the body has the return arm");
+    sqlx::raw_sql(
+        "DO $x$ BEGIN EXECUTE replace(pg_get_functiondef(\
+           'public.epigraph_provenance_log_follow()'::regprocedure), \
+           'w.provenance_id = p.id', 'false'); END $x$",
+    )
+    .execute(&pool)
+    .await
+    .expect("a follow body that returns nothing");
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_ne!(rv.code, 0, "{}", rv.show());
+    let said = format!("{}{}", rv.stdout, rv.stderr);
+    assert!(
+        said.contains(&format!("provenance_log {patch}")),
+        "{}",
+        rv.show()
+    );
+    assert_eq!(
+        row(&pool, "claims", fx.a).await,
+        restricted,
+        "the refused batch is rolled back"
+    );
+}
+
+/// Migration 457, a later move: a claim and its edge restricted into one group,
+/// published by the reversal and restricted into ANOTHER group. The patch rows
+/// already stand apart from their records; the follow check must accept them
+/// there, and the second group gets none of them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_later_restrict_does_not_hand_over_the_kept_patch_rows(pool: PgPool) {
+    let fx = seed(&pool).await;
+    // A restrict moves claims only into a group the operator administers.
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'admin')",
+    )
+    .bind(fx.other_group)
+    .bind(fx.operator)
+    .execute(&pool)
+    .await
+    .expect("make the operator an admin of the other group");
+    // Not fixture claim A: its group-declared edge would (rightly) hold it.
+    let c = fixture::seed_public_claim(&pool, fx.operator, "moves twice").await;
+    let e = fixture::seed_edge(&pool, c, fx.b).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[c]);
+    let (mf, mf2) = (dir.join("m.jsonl"), dir.join("m2.jsonl"));
+
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let create = provenance_row(&pool, "claim", c).await;
+    let patches = [
+        patch_row(&pool, create, "claim", c).await,
+        patch_row(&pool, create, "edge", e).await,
+    ];
+    for p in patches {
+        assert_eq!(row(&pool, "provenance_log", p).await, grp(fx.target));
+    }
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(row(&pool, "claims", c).await.1, "public", "PREMISE");
+    assert_eq!(row(&pool, "edges", e).await.1, "public", "PREMISE");
+
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.other_group,
+            operator: fx.operator,
+            manifest: &mf2,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    for (table, id) in [("claims", c), ("edges", e), ("provenance_log", create)] {
+        assert_eq!(row(&pool, table, id).await, grp(fx.other_group), "{table}");
+    }
+    for p in patches {
+        assert_eq!(
+            row(&pool, "provenance_log", p).await,
+            grp(fx.target),
+            "a group the claim is restricted into later does not get the earlier patches"
+        );
+    }
+}
+
+/// A copy of the row `like` about `(kind, record)`, as a patch with a payload.
+async fn patch_row(pool: &PgPool, like: Uuid, kind: &str, record: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO provenance_log \
+           (record_type, record_id, action, submitted_by, principal_id, authorization_chain, \
+            authorization_type, content_hash, provenance_sig, token_jti, scopes_used, \
+            patch_payload) \
+         SELECT $2, $3, 'patch', submitted_by, principal_id, authorization_chain, \
+                authorization_type, content_hash, provenance_sig, gen_random_uuid(), \
+                scopes_used, '[{\"before\": \"private\"}]'::jsonb \
+           FROM provenance_log WHERE id = $1 RETURNING id",
+    )
+    .bind(like)
+    .bind(kind)
+    .bind(record)
+    .fetch_one(pool)
+    .await
+    .expect("a patch row")
+}

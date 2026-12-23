@@ -387,6 +387,39 @@ nothing is changed and the classification is returned as it stands. The repo wra
 (`ClaimRepository::publicize_conn`) answers `not_found` as a missing claim and any refusal as a
 designed refusal, so a caller never sees a partial act.
 
+**The provenance history turns public only in part** (migration 457). The `provenance_log` rows
+about the claim, and about each edge that turns public with it, that carry no payload (create,
+update) become public. A row that carries a `patch_payload` written while the record was a group's
+(a patch's before and after values, a `mark_duplicate` reason) keeps its tenancy: that group still
+reads it, and nobody else does. On an edge two groups co-owned, it stays with members of both. A
+patch made after the publish is public. So a reader outside the group cannot tell from the ledger
+that earlier patches exist, and must not read it as complete.
+
+A row that stayed behind stays with the group that wrote it, also when the record is narrowed into a
+different group. It returns when its record is back at **exactly the tenancy the row was written
+under** (owner, visibility and, for an edge, co-owner), which 457 records per payload row in
+`provenance_log_written_tenancy`:
+
+- a claim shared and taken back, or restricted and restored, has its patches back with the readers
+  they were written for;
+- a patch made while the record was public is hidden when the record is narrowed, and public again
+  when it is published under the same owner. Patches written under the group are not;
+- a payload row from before 457 has no recorded tenancy. It stays with its group while the record is
+  public, and does not return.
+
+The recorded tenancy names the record's former group, so no application session can read it.
+
+**Moves between groups that are not a publish** take the record's rows along, payloads included. For
+an edge between two claims, how the ends move matters:
+
+- both ends in ONE act: the edge moves from group to group, and the new group reads its earlier
+  patches;
+- one end at a time: in between, the edge is co-owned and only members of both groups read it. When
+  the second end follows, the edge is the new group's alone. Its earlier patches stay with members
+  of both groups;
+- taken back, in either way, the edge is the first group's again, and so are the patches that group
+  wrote. A patch made while the edge was co-owned stays with members of both.
+
 ### 4.3 `epigraph_share_claims_with_team(p_claim_ids uuid[], p_group_id uuid, p_reason text)`
 
 This handles `private → team`. Each claim must be `('group', H)`, where `H` is the caller's home

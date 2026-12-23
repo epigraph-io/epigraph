@@ -2410,6 +2410,13 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          read through epigraph_agent_identity_links_of only",
     ),
     (
+        "provenance_log_written_tenancy",
+        "migration 457 (backlog 4e88eb1c): the pair each provenance_log row with a payload was \
+         written under, which names a record's former group; REVOKE ALL from epigraph_app, \
+         written by the provenance_log AFTER INSERT definer and read by its follow definer and \
+         the epigraph-operator follow check only",
+    ),
+    (
         "team_authority_readers",
         "migration 431 (backlog 2e2c3ec3): which service clients' agents may read a team's \
          authority answer; REVOKE ALL from epigraph_app, so it cannot register itself, \

@@ -934,6 +934,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 426 undo applies at head");
+    // 457's INSERT trigger on `provenance_log` reads a column 421's undo drops,
+    // so 457's undo runs before it.
+    let undo_457 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/457-undo.sql"),
+    )
+    .expect("457-undo.sql");
+    sqlx::raw_sql(&undo_457)
+        .execute(&pool)
+        .await
+        .expect("the 457 undo applies at head");
     // 421's follow arm on `agents` names 405's `scope_group_id`, which 405's
     // undo drops, so 421's undo runs first.
     let undo_421 = std::fs::read_to_string(

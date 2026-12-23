@@ -7553,6 +7553,37 @@ the commit that closes it. No block is open.
   then any definer on `pg_catalog, pg_temp` that writes an edge fails with 42883, including ones
   447 did not move. No binary depends on it; no deploy order.
   **Validated on a throwaway database when written.**
+- **457**: `provenance_patch_rows_keep_tenancy` (backlog 4e88eb1c, the open question of 95c3f4fc).
+  421 re-stamps a `provenance_log` row whenever its record's pair changes, in both directions, so
+  publishing a group claim also published its earlier patches (and its edges'), whose
+  `patch_payload` holds the values the patch replaced. Two parts. (A) A new table,
+  `provenance_log_written_tenancy`, holds the pair each payload row had at INSERT, copied by an
+  AFTER INSERT trigger (`epigraph_provenance_log_record_written_tenancy()`, maintenance-owned
+  definer) from the row 421 stamped, so a writer cannot declare it. Maintenance only (SELECT and
+  INSERT; the application role holds nothing), and a table rather than columns because it names a
+  record's former group and every reader of a ledger row reads all its columns. Rows from before
+  457 have no entry. (B) Re-states 421's `epigraph_provenance_log_follow()` (md5 precondition on
+  421's body, 55000 otherwise; owner and ACL unchanged): a group-visible row that carries a payload
+  stays where it is when its record is public, when a co-owned record became one co-owner's alone,
+  or when it had already stayed behind (so a group the record moves to later does not get it),
+  UNLESS the record is exactly at the pair the row was written under; then the row returns.
+  Payload-free rows still follow both ways, a patch made after the publish is public, narrowing
+  still hides every public row, and a move between groups without a publish takes every row along
+  (the two ends of an edge moved in two statements pass through co-ownership, and the edge's
+  payload rows stay with members of both). Keyed on the payload, not on the kind or
+  `action = 'patch'` (a claim's `mark_duplicate` row carries a free-text reason). Pinned by
+  `epigraph-db/tests/provenance_log_tenancy.rs` and, for the operator CLI's follow check, by
+  `epigraph-cli/tests/operator_restrict.rs` and `operator_regroup.rs`. **Predeploy check** (not
+  retroactive: a payload row already public stays public): `SELECT count(*) FROM provenance_log
+  WHERE visibility = 'public' AND patch_payload IS NOT NULL`, and count again after applying (a
+  publish in flight may have run 421's body). `CREATE TRIGGER` locks `provenance_log` against
+  writes until the commit (`lock_timeout` 3 s; re-run on 55P03). Undo:
+  `docs/runbooks/457-undo.sql` (publishes nothing by itself, keeps the recorded pairs), BEFORE
+  `docs/runbooks/421-undo.sql`, which refuses over a live 457. **Deploy order:** the operator CLI
+  built with this change FIRST (it works without 457; an older one refuses, and rolls back, a
+  reversal that widens a record with a payload row), then the migration; any order for the servers.
+  **Validated on a throwaway
+  database when written.**
 
 ## `-- no-transaction` migrations
 

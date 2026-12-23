@@ -904,7 +904,11 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// parents or their evidence (a superset of what a batch re-tenants), and
 /// each must afterwards carry its record's pair (with an edge's co-owner).
 /// An orphan row (`tenancy_basis = 'orphan'`) has no record and no follow
-/// moves it. The provenance half is a no-op before 421.
+/// moves it. The provenance half is a no-op before 421. Since migration 457
+/// (backlog 4e88eb1c) a group-visible row that carries a `patch_payload` is
+/// not widened with its record, and once left behind does not follow it: such
+/// a row may stand where it stood before the batch ([`stayed_behind`]), unless
+/// its record ends at the pair the row was written under: then it returns.
 ///
 /// Since migration 426 (backlog 75d6dd3c) an `experiments` row carries its
 /// hypothesis claim's pair and an `experiment_results` row its experiment's;
@@ -922,6 +926,9 @@ pub struct RunsFollow {
     /// Provenance row id -> `(owner_group_id, visibility, co_owner_group_id)`
     /// before the batch's first write; empty before migration 421.
     provenance_before: BTreeMap<Uuid, ProvenancePair>,
+    /// The payload rows of `provenance_before` that already stood apart from
+    /// their record before the batch's first write (migration 457).
+    provenance_apart: BTreeSet<Uuid>,
     /// Experiment id -> `(owner_group_id, visibility)` before the batch's
     /// first write; empty before migration 426.
     experiments_before: BTreeMap<Uuid, (Uuid, String)>,
@@ -952,13 +959,15 @@ const PROVENANCE_OF_PARENTS_SQL: &str = "\
          OR (p.record_type = 'edge' AND p.record_id IN (SELECT id FROM ed)))";
 
 /// `provenance_log` rows by id with their record's CURRENT pair, or NULLs
-/// when the record no longer exists (or is of a kind a batch never moves).
+/// when the record no longer exists (or is of a kind a batch never moves), and
+/// whether the row carries a payload (migration 457).
 const PROVENANCE_AND_RECORD_SQL: &str = "\
     SELECT p.id, p.owner_group_id, p.visibility::text, p.co_owner_group_id, \
            COALESCE(c.owner_group_id, e.owner_group_id, t.owner_group_id, g.owner_group_id), \
            COALESCE(c.visibility::text, e.visibility::text, t.visibility::text, \
                     g.visibility::text), \
-           g.co_owner_group_id \
+           g.co_owner_group_id, \
+           p.patch_payload IS NOT NULL \
       FROM provenance_log p \
       LEFT JOIN claims c ON p.record_type = 'claim' AND c.id = p.record_id \
       LEFT JOIN evidence e ON p.record_type = 'evidence' AND e.id = p.record_id \
@@ -975,7 +984,69 @@ type ProvenanceAndRecord = (
     Option<Uuid>,
     Option<String>,
     Option<Uuid>,
+    bool,
 );
+
+/// The pair each payload row was written under (migration 457). A row written
+/// before 457 has none.
+const PROVENANCE_WRITTEN_SQL: &str = "\
+    SELECT provenance_id, written_owner_group_id, written_visibility::text, \
+           written_co_owner_group_id \
+      FROM provenance_log_written_tenancy WHERE provenance_id = ANY($1)";
+
+/// The written pairs of `ids`; empty on a database without migration 457, where
+/// every row follows its record and none is read as kept because of it.
+///
+/// `to_regclass`, not `information_schema`, which hides a table from a login
+/// without privileges on it: such a login must fail here, not pass for a
+/// database without 457.
+///
+/// # Errors
+/// The table exists and this login may not read it, or a query fails.
+async fn written_pairs(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+) -> anyhow::Result<BTreeMap<Uuid, ProvenancePair>> {
+    let present: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.provenance_log_written_tenancy') IS NOT NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !present {
+        return Ok(BTreeMap::new());
+    }
+    let rows: Vec<(Uuid, Uuid, String, Option<Uuid>)> = sqlx::query_as(PROVENANCE_WRITTEN_SQL)
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await
+        .context("reading the pairs the batch's provenance rows were written under")?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, g, v, co)| (id, (g, v, co)))
+        .collect())
+}
+
+/// Whether migration 457 leaves a group-visible payload row at `row` when its
+/// record ends at `record`: the record is public, or was co-owned by two groups
+/// and is now one of them's alone, or the row stood `apart` from it already.
+/// Never when `record` is the pair the row was `written` under: it returns.
+fn stayed_behind(
+    row: &ProvenancePair,
+    record: &ProvenancePair,
+    apart: bool,
+    written: Option<&ProvenancePair>,
+) -> bool {
+    if written == Some(record) {
+        return false;
+    }
+    let (owner, visibility, co_owner) = row;
+    let (now_owner, now_visibility, now_co_owner) = record;
+    visibility == "group"
+        && (apart
+            || now_visibility == "public"
+            || (now_co_owner.is_none()
+                && co_owner.is_some_and(|co| *now_owner == co || now_owner == owner)))
+}
 
 impl RunsFollow {
     /// The current pair of every run of `parents` (claim or workflow ids)
@@ -1024,6 +1095,23 @@ impl RunsFollow {
             } else {
                 Vec::new()
             };
+        // 457: a payload row already apart from its record stays there.
+        let provenance_ids: Vec<Uuid> = provenance.iter().map(|(id, ..)| *id).collect();
+        let provenance_apart: BTreeSet<Uuid> = if provenance_ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            let rows: Vec<ProvenanceAndRecord> = sqlx::query_as(PROVENANCE_AND_RECORD_SQL)
+                .bind(&provenance_ids)
+                .fetch_all(&mut *conn)
+                .await
+                .context("reading the records of the batch's provenance rows")?;
+            rows.into_iter()
+                .filter(|(_, g, vis, co, rg, rv, rco, payload)| {
+                    *payload && (Some(*g), Some(vis), *co) != (*rg, rv.as_ref(), *rco)
+                })
+                .map(|(id, ..)| id)
+                .collect()
+        };
         // 426: a claim's experiments and their results follow the claim.
         let (experiments, experiment_results): (Vec<(Uuid, Uuid, String)>, Vec<_>) =
             if has_column(conn, "experiments", "owner_group_id").await? {
@@ -1056,6 +1144,7 @@ impl RunsFollow {
                 .into_iter()
                 .map(|(id, g, v, co)| (id, (g, v, co)))
                 .collect(),
+            provenance_apart,
             experiments_before: experiments
                 .into_iter()
                 .map(|(id, g, v)| (id, (g, v)))
@@ -1134,21 +1223,34 @@ impl RunsFollow {
                 .fetch_all(&mut *conn)
                 .await
                 .context("re-reading the provenance rows of the batch's parents")?;
+            let written = written_pairs(conn, &ids).await?;
             let mut changed = 0_i64;
-            for (id, g, vis, co, rg, rv, rco) in rows {
+            for (id, g, vis, co, rg, rv, rco, payload) in rows {
                 let now = (g, vis, co);
-                if self.provenance_before.get(&id) != Some(&now) {
+                let moved = self.provenance_before.get(&id) != Some(&now);
+                if moved {
                     changed += 1;
                 }
-                if let (Some(rg), Some(rv)) = (rg, rv) {
-                    let (g, vis, co) = now;
-                    if (rg, rv.as_str(), rco) != (g, vis.as_str(), co) {
-                        v.push(format!(
-                            "provenance_log {id}: the row carries ({vis}, {g}, co-owner {co:?}) \
-                             but its record is ({rv}, {rg}, co-owner {rco:?}); migration 421's \
-                             follow trigger did not re-stamp it"
-                        ));
-                    }
+                let (Some(rg), Some(rv)) = (rg, rv) else {
+                    continue;
+                };
+                let record = (rg, rv, rco);
+                let kept = payload
+                    && !moved
+                    && stayed_behind(
+                        &now,
+                        &record,
+                        self.provenance_apart.contains(&id),
+                        written.get(&id),
+                    );
+                if now != record && !kept {
+                    let ((g, vis, co), (rg, rv, rco)) = (now, record);
+                    v.push(format!(
+                        "provenance_log {id}: the row carries ({vis}, {g}, co-owner {co:?}) \
+                         but its record is ({rv}, {rg}, co-owner {rco:?}); the row neither \
+                         followed its record nor may stay behind it (the follow function of \
+                         migrations 421 and 457)"
+                    ));
                 }
             }
             if changed > 0 {
