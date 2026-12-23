@@ -7751,6 +7751,29 @@ the commit that closes it. No block is open.
   idempotent), BEFORE `459-undo.sql` and `447-undo.sql`. **Deploy order:** after 459; no binary
   depends on it. **Validated on a throwaway database when written.**
 
+- **466**: `operator_team_public_attach_inherits` (backlog bc68d4f8; completes 392). What an operated
+  agent attaches to a PUBLIC claim of a team its live human operator writes is that team's row, as it
+  already is on the team's group-visible claims. Re-states 114's `epigraph_attach_writer_owner()`
+  (md5 precondition on 114's body, 55000 otherwise; SECURITY INVOKER, owner, ACL and path unchanged)
+  with one arm: an `evidence` or `mass_functions` row on a public claim owned by a team in
+  `epigraph_session_operator_teams(<class>)` inherits the claim's owner when it is a row 392's
+  INSERT policies admit (a BBA filed by the acting agent, or 392's exact `truth_value_seed` and
+  `edge_factor` shapes). Every other row keeps 114's answer, `reasoning_traces` and `challenges`
+  included. A row the arm admits takes its owner and visibility from the locked claim row. The Rust
+  half, `foreign_attach.rs::FOREIGN_PUBLIC_CLAIM`, stops counting such a claim as another party's, so
+  `update_with_evidence` moves its truth and merges labels. Pinned by
+  `epigraph-db/tests/operated_agent_team_writer_grant.rs` and
+  `epigraph-mcp/tests/operated_agent_team_writes_app_role.rs`. Rows stored before 466 are not
+  re-owned. For an evidence row this arm makes the team's,
+  `EvidenceRepository::same_tenancy_duplicate` recognises the same body on the same claim in the
+  team's public rows and in the session's own public `writer_owned` rows.
+  An inherited BBA follows the rules of a team's row since 392: the agent corrects its own
+  by filing again at the same key, a writer of the team or a `claims:admin` holder retracts it, the
+  factor of an edge the agent deletes goes with the maintenance replay, and an agent does not update
+  a seed or factor stored under a claim author's id. Undo: `docs/runbooks/466-undo.sql`, BEFORE `392-undo.sql`.
+  **Deploy order:** any (an attach lands with either half alone); migration first is usual.
+  **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

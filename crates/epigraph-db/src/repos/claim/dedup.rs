@@ -1650,6 +1650,20 @@ async fn repair_marked_duplicate(
         .map(|s| (*s).to_string())
         .collect();
 
+    // An execution record stays on the duplicate, the claim that was executed
+    // (backlog 4cca5b35, as in `migrate_superseded_edges`): an edge to a run,
+    // span or measured result, and, when the duplicate is a workflow step, an
+    // edge to an `actual` / `observation` claim or a `deviates_from`. The
+    // collision guards skip the claim-to-claim records too: an edge that never
+    // moves cannot collide, and retracting it would drop the record. Read
+    // before the re-points, which can move the step's `executes` edge.
+    let steps = retired_steps(&mut *conn, &[dup_uuid], &[canon_uuid]).await?;
+    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
+    let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
     // The act's identity edge, which keys this repair's revert record (a
     // mark made before identity edges existed has none).
     let identity_edge: Option<Uuid> = sqlx::query_scalar(
@@ -1689,6 +1703,8 @@ async fn repair_marked_duplicate(
          AND NOT COALESCE(e.properties->>$5 = ANY($4), false)
          AND e.source_type = 'claim' AND e.source_id != $1
          AND e.valid_to IS NULL
+         AND NOT (e.relationship = ANY($7))
+         AND NOT EXISTS (SELECT 1 FROM claims r WHERE r.id = e.source_id AND r.labels && $6)
          AND EXISTS (
          SELECT 1 FROM edges e2
          WHERE e2.source_id = e.source_id
@@ -1705,6 +1721,8 @@ async fn repair_marked_duplicate(
     .bind(&frozen)
     .bind(&act_tools)
     .bind(SUPERSEDE_ACT_PROPERTY)
+    .bind(&record_labels)
+    .bind(&record_relationships)
     .fetch_all(&mut *conn)
     .await?;
 
@@ -1721,6 +1739,8 @@ async fn repair_marked_duplicate(
              AND NOT (e.relationship = 'same_as' AND e.properties ? 'dedup')
              AND e.target_type = 'claim' AND e.target_id != $1
              AND e.valid_to IS NULL
+             AND NOT (e.relationship = ANY($5))
+             AND NOT EXISTS (SELECT 1 FROM claims r WHERE r.id = e.target_id AND r.labels && $4)
              AND EXISTS (
              SELECT 1 FROM edges e2
              WHERE e2.source_id = $1
@@ -1735,6 +1755,8 @@ async fn repair_marked_duplicate(
         .bind(canon_uuid)
         .bind(dup_uuid)
         .bind(&frozen)
+        .bind(&record_labels)
+        .bind(&record_relationships)
         .fetch_all(&mut *conn)
         .await?,
     );
@@ -1766,7 +1788,8 @@ async fn repair_marked_duplicate(
     // the self-loop guards in the migration UPDATEs below. An INCOMING
     // (`T→dup`) edge carrying the act marker is left alone: the incoming
     // re-point keeps it on the duplicate, so it cannot collide (as in the
-    // incoming guard above).
+    // incoming guard above). So is an edge to a step's record claim, in either
+    // direction (no pair-unique relationship is itself an execution record).
     let pair_unique: Vec<String> = crate::repos::edge::PAIR_UNIQUE_RELATIONSHIPS
         .iter()
         .map(|s| (*s).to_string())
@@ -1781,6 +1804,9 @@ async fn repair_marked_duplicate(
              AND (e.source_id = $2 OR e.target_id = $2)
              AND e.source_id != $1 AND e.target_id != $1
              AND NOT (e.target_id = $2 AND COALESCE(e.properties->>$4 = ANY($3), false))
+             AND NOT EXISTS (SELECT 1 FROM claims r
+             WHERE r.id = CASE WHEN e.source_id = $2 THEN e.target_id ELSE e.source_id END
+             AND r.labels && $6)
              AND EXISTS (
              SELECT 1 FROM edges e2
              WHERE e2.relationship = e.relationship
@@ -1799,6 +1825,7 @@ async fn repair_marked_duplicate(
         .bind(&act_tools)
         .bind(SUPERSEDE_ACT_PROPERTY)
         .bind(&pair_unique)
+        .bind(&record_labels)
         .fetch_all(&mut *conn)
         .await?,
     );
@@ -1872,6 +1899,12 @@ async fn repair_marked_duplicate(
            -- The document ingest's own edges stay on the row its ingest
            -- created or found (`INGEST_WRITTEN_FROZEN`).
            AND NOT (properties ? $7 OR labels @> ARRAY[$8]::text[]) \
+           -- Execution records stay on the claim that was executed.
+           AND NOT (source_type = ANY($9)) \
+           AND NOT (relationship = ANY($11)) \
+           AND NOT (source_type = 'claim' \
+                    AND EXISTS (SELECT 1 FROM claims r \
+                                 WHERE r.id = edges.source_id AND r.labels && $10)) \
          RETURNING id",
     )
     .bind(canon_uuid)
@@ -1882,6 +1915,9 @@ async fn repair_marked_duplicate(
     .bind(SUPERSEDE_ACT_PROPERTY)
     .bind(INGEST_WRITTEN_FROZEN)
     .bind(INGEST_WRITTEN_FROZEN_LABEL)
+    .bind(&execution_records)
+    .bind(&record_labels)
+    .bind(&record_relationships)
     .fetch_all(&mut *conn)
     .await?;
 
@@ -2253,14 +2289,24 @@ async fn repair_marked_duplicate(
            AND NOT (target_type = 'claim' AND target_id = $1) \
            AND NOT (relationship = ANY($3)) \
            AND NOT (relationship = 'same_as' AND properties ? 'dedup') \
+           -- Execution records stay on the claim that was executed.
+           AND NOT (target_type = ANY($4)) \
+           AND NOT (relationship = ANY($6)) \
+           AND NOT (target_type = 'claim' \
+                    AND EXISTS (SELECT 1 FROM claims r \
+                                 WHERE r.id = edges.target_id AND r.labels && $5)) \
          RETURNING id, target_id, relationship, target_type",
     )
     .bind(canon_uuid)
     .bind(dup_uuid)
     .bind(&frozen)
+    .bind(&execution_records)
+    .bind(&record_labels)
+    .bind(&record_relationships)
     .fetch_all(&mut *conn)
     .await?;
     let resourced_rows_ids: Vec<Uuid> = resourced_rows.iter().map(|r| r.0).collect();
+    record_moved_steps(&mut *conn, &steps, canon_uuid).await?;
 
     // The BP factor graph (backlog ddb231b7). The act's retirement of the
     // duplicate deleted every factor naming it (`claims_deactivate_factors`),

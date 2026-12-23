@@ -745,6 +745,13 @@ impl EvidenceRepository {
     /// duplicates (the long-lived database holds them) stay valid; a third copy
     /// is simply refused.
     ///
+    /// # A public row in a group the session does not write
+    ///
+    /// Such a row (an operated agent's on a public claim of its operator's team,
+    /// migration 466) is compared with two sets: the rows of its own tenancy,
+    /// and the public `writer_owned` rows of the session's writer group (114).
+    /// The caller could write a row in either, so the paragraph above holds.
+    ///
     /// A row the session cannot read back (no such row, or RLS) is not
     /// de-duplicated: there is no tenancy to key the lock on.
     async fn same_tenancy_duplicate(
@@ -753,34 +760,53 @@ impl EvidenceRepository {
         content_hash: &[u8],
         claim_id: Uuid,
     ) -> Result<bool, DbError> {
-        let tenancy: Option<(Uuid, String)> =
-            sqlx::query_as("SELECT owner_group_id, visibility::text FROM evidence WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&mut *conn)
-                .await?;
-        let Some((owner, visibility)) = tenancy else {
+        let tenancy: Option<(Uuid, String, bool)> = sqlx::query_as(
+            "SELECT owner_group_id, visibility::text, \
+                    visibility = 'public' AND NOT writer_owned \
+                    AND NOT epigraph_session_is_privileged_writer() \
+                    AND owner_group_id <> ALL (epigraph_writable_groups()) \
+               FROM evidence WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((owner, visibility, unwritable_public)) = tenancy else {
             return Ok(false);
         };
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtext('epigraph.evidence_dedup'), \
-                    hashtext(encode($1, 'hex') || $2::text || $3::text))",
-        )
-        .bind(content_hash)
-        .bind(claim_id)
-        .bind(owner)
-        .execute(&mut *conn)
-        .await?;
+        // The group this session's non-owner attaches are owned by. A separate
+        // statement: only the roles that attach may EXECUTE the function, and
+        // only a session of one of them gets such a row.
+        let attacher: Option<Uuid> = if unwritable_public {
+            sqlx::query_scalar("SELECT epigraph_writer_group()")
+                .fetch_one(&mut *conn)
+                .await?
+        } else {
+            None
+        };
+        for group in std::iter::once(owner).chain(attacher) {
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtext('epigraph.evidence_dedup'), \
+                        hashtext(encode($1, 'hex') || $2::text || $3::text))",
+            )
+            .bind(content_hash)
+            .bind(claim_id)
+            .bind(group)
+            .execute(&mut *conn)
+            .await?;
+        }
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM evidence \
-                             WHERE content_hash = $1 AND claim_id = $2 \
-                               AND owner_group_id = $3 AND visibility::text = $4 \
-                               AND id <> $5)",
+                             WHERE content_hash = $1 AND claim_id = $2 AND id <> $5 \
+                               AND ((owner_group_id = $3 AND visibility::text = $4) \
+                                    OR (owner_group_id = $6 AND writer_owned \
+                                        AND visibility = 'public')))",
         )
         .bind(content_hash)
         .bind(claim_id)
         .bind(owner)
         .bind(&visibility)
         .bind(id)
+        .bind(attacher)
         .fetch_one(&mut *conn)
         .await?)
     }

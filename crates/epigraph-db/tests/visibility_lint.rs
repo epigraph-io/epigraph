@@ -1367,6 +1367,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          same stamped transaction on which the claim is read through the caller's viewer.",
     ),
     (
+        "foreign_attach.rs",
+        "is_operator_team_public_claim",
+        "ROUTING QUESTION, as `is_foreign_public_claim` above (migrations 392 and 466): one \
+         boolean, whether this PUBLIC claim is owned by a team the stamped session's live human \
+         operator writes, on the session's own RLS-filtered read. Its caller, the novelty gate's \
+         `corroborate`, read the claim through the caller's viewer on the same transaction.",
+    ),
+    (
         "claim.rs",
         "supersede_conn",
         "WRITE. The body of `supersede`, moved onto a caller-owned connection so the HTTP route \
@@ -3097,6 +3105,22 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "migrate_superseded_edges_conn",
         "WRITE, privileged only (refuses otherwise). Re-points the retired claim's edges onto the \
          replacement on the maintenance connection; its read verifies the committed act.",
+    ),
+    (
+        "claim.rs",
+        "retired_steps",
+        "WRITE path, on the privileged maintenance connection: which of the claims an edge \
+         migration is retiring are workflow steps. `migrate_superseded_edges`, \
+         `repair_marked_duplicate` and `migrate_consolidated_edges` ask it before they re-point; \
+         the ids choose which edges stay and are returned to no caller. It also reads the \
+         agent-less `cascade.moved_step` rows an earlier run of the same replacement wrote.",
+    ),
+    (
+        "claim.rs",
+        "record_moved_steps",
+        "WRITE, on the privileged maintenance connection only (117 refuses a `cascade.*` row \
+         from any other session): the agent-less `cascade.moved_step` row that lets a replay \
+         classify a retired step as the first run did. Returns nothing.",
     ),
     (
         "claim.rs",

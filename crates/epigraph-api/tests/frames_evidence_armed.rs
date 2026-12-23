@@ -623,6 +623,55 @@ async fn a_caller_cannot_submit_as_another_agent(pool: PgPool) {
     assert_eq!(bba_count(&w, &t).await, 2);
 }
 
+/// A caller row security refuses (its own earlier BBA is owned by a group it
+/// now only reads, or the claim is) gets a 403 naming no group, never a server
+/// error, and nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_bba_write_is_forbidden_not_a_server_error(pool: PgPool) {
+    let w = armed_world(pool).await;
+    let (public, private) = (target(&w, "public").await, target(&w, "group").await);
+    let (writer, _) = seed_agent_with_group(&w.pool, "fb9-demoted").await;
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(w.hg)
+    .bind(writer)
+    .execute(&w.pool)
+    .await
+    .expect("a writer membership in HG");
+    let body = |t: &Target, first: f64| {
+        serde_json::json!({
+            "claim_id": t.claim, "agent_id": writer, "reliability": 1.0,
+            "masses": {"0": first, "0,1": 1.0 - first},
+        })
+    };
+    submit_body(&w, public.frame, writer, body(&public, 0.75))
+        .await
+        .expect("filed while a writer of HG");
+    sqlx::query(
+        "UPDATE group_memberships SET role = 'reader' WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(w.hg)
+    .bind(writer)
+    .execute(&w.pool)
+    .await
+    .expect("demote the writer");
+    for (what, t) in [("public", &public), ("private", &private)] {
+        let before = (bba_of(&w, t, writer).await, bba_count(&w, t).await);
+        let refused = submit_body(&w, t.frame, writer, body(t, 0.25)).await;
+        let Err(ApiError::Forbidden { reason }) = &refused else {
+            panic!("{what}: expected a 403, got {refused:?}");
+        };
+        assert!(!reason.contains(&w.hg.to_string()), "{what}: {reason}");
+        assert_eq!(
+            (bba_of(&w, t, writer).await, bba_count(&w, t).await),
+            before,
+            "{what}: nothing written"
+        );
+    }
+}
+
 /// Every BBA has an author (operator ruling 2026-10-22: "Evidence shouldn't
 /// be able to have no agent_id"). An omitted `agent_id` is the caller's own,
 /// so it lands in the caller's slot. Before, every agent-less submission on
