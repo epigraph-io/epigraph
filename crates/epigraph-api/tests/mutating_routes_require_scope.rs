@@ -5,7 +5,7 @@
 //! These handlers took `State` and a body and nothing else, or a
 //! `ViewerExtractor` and no scope. Bearer authentication alone admitted them,
 //! so a `claims:read` token could create frames, spans, counterfactuals,
-//! events, activities, contexts and
+//! events, activities and
 //! perspectives, fold evidence into a frame, assess a claim, store a gap
 //! analysis, open challenges from gaps, create or promote a hypothesis, share a
 //! workflow, or submit a whole epistemic packet. Each route's MCP twin, where
@@ -155,7 +155,6 @@ fn claims_write_routes() -> Vec<(Method, String)> {
         (Method::POST, "/api/v1/events".into()),
         (Method::POST, "/api/v1/activities".into()),
         (Method::PUT, format!("/api/v1/activities/{a}/complete")),
-        (Method::POST, "/api/v1/contexts".into()),
         (Method::POST, "/api/v1/perspectives".into()),
         (
             Method::PUT,
@@ -203,6 +202,18 @@ async fn every_gated_route_refuses_a_token_without_its_scope(pool: PgPool) {
             .await;
     }
     w.assert_admitted(Method::POST, uri, ADMIN, &empty).await;
+
+    // `POST /api/v1/contexts` stores an instance-wide modifier applied to every
+    // matching caller's evidence before its mass is stored, so creating one is
+    // an administrative act, not a `claims:write` one: a plain writer is
+    // refused and only `claims:admin` is admitted (review of main, the
+    // instance-wide-context finding; `routes/context.rs`).
+    let uri = "/api/v1/contexts";
+    w.assert_refused(Method::POST, uri, READ_ONLY, "claims:admin", &empty)
+        .await;
+    w.assert_refused(Method::POST, uri, READ_WRITE, "claims:admin", &empty)
+        .await;
+    w.assert_admitted(Method::POST, uri, ADMIN, &empty).await;
 }
 
 /// One route of the backlog item's evidence: a valid `body`, the row it
@@ -227,6 +238,37 @@ async fn assert_write_needs_scope(w: &World, uri: &str, body: Value, count_sql: 
     );
 }
 
+/// Like [`assert_write_needs_scope`] but for a route gated on `claims:admin`:
+/// a `claims:write` token is refused naming the missing `claims:admin` and
+/// writes nothing, and the same body with `claims:admin` writes its row. The
+/// contexts route is instance-wide, so creating one is an admin act (review of
+/// main, the instance-wide-context finding; `routes/context.rs`).
+async fn assert_admin_write_needs_scope(
+    w: &World,
+    uri: &str,
+    body: Value,
+    count_sql: &str,
+    key: &str,
+) {
+    w.assert_refused(Method::POST, uri, READ_WRITE, "claims:admin", &body)
+        .await;
+    assert_eq!(
+        w.count(count_sql, key).await,
+        0,
+        "POST {uri}: a refused request writes no row"
+    );
+    let (status, out) = w.call(Method::POST, uri, ADMIN, &body).await;
+    assert!(
+        status.is_success(),
+        "POST {uri}: the same body with claims:admin is written (calibration), got {status} {out}"
+    );
+    assert_eq!(
+        w.count(count_sql, key).await,
+        1,
+        "POST {uri}: the admitted request writes its row"
+    );
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_refused_frame_context_or_perspective_writes_nothing(pool: PgPool) {
     let w = world(pool, "scope-frames").await;
@@ -240,11 +282,14 @@ async fn a_refused_frame_context_or_perspective_writes_nothing(pool: PgPool) {
     )
     .await;
 
+    // `modifier_type: "discount"` is the simplest valid context: a `filter`
+    // (the server default) now requires a non-empty `keep_indices`, since an
+    // empty one would blank every matching submission's mass (`routes/context.rs`).
     let name = format!("scope context {}", Uuid::new_v4());
-    assert_write_needs_scope(
+    assert_admin_write_needs_scope(
         &w,
         "/api/v1/contexts",
-        json!({ "name": name, "context_type": "domain" }),
+        json!({ "name": name, "context_type": "domain", "modifier_type": "discount" }),
         "SELECT count(*) FROM contexts WHERE name = $1",
         &name,
     )
