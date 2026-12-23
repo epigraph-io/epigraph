@@ -628,8 +628,107 @@ async fn a_row_stays_while_a_claim_of_its_plan_is_private(pool: PgPool) {
     );
 }
 
-/// A claim that was private before the plan does not hold the row: the row was
-/// public over it, and a revert puts that back.
+/// Two claims hold the row, and a later revert returns only one of them. The
+/// other had been found private by that later plan, so only the plan that moved
+/// the row knows it was public before.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_held_by_two_claims_waits_for_both(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+    let (workflow, moved_twice, covered, first) =
+        moved_as_a_unit(&pool, &world, &scoped, "wf-two").await;
+    fx::publicize(&pool, &world, moved_twice).await;
+    let second = apply(&pool, &world, &scoped, &[moved_twice, covered]).await;
+
+    let output = fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 2, "{output}");
+    assert_eq!(row(&pool, workflow).await, here, "CALIBRATION");
+
+    fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(
+        fx::tenancy(&pool, moved_twice).await.0,
+        "public",
+        "CALIBRATION"
+    );
+    assert_eq!(fx::tenancy(&pool, covered).await, here, "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await, here, "one claim still holds it");
+
+    fx::publicize(&pool, &world, covered).await;
+    let third = apply(&pool, &world, &scoped, &[covered]).await;
+    fx::run_plan(&pool, &world, &scoped, third, "reverting").await;
+    assert_eq!(
+        row(&pool, workflow).await,
+        ("public".to_string(), Uuid::nil())
+    );
+}
+
+/// A claim no item of the row's own plan names holds the row too: a step added
+/// after the apply, and one an earlier plan had moved. The row returns when the
+/// plan over that claim is reverted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_of_another_plan_holds_the_row(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+    let before = ("public".to_string(), Uuid::nil());
+
+    let (workflow, _, _, first) = moved_as_a_unit(&pool, &world, &scoped, "wf-added").await;
+    let added = structural_claim(&pool, &world, "a later step", 2).await;
+    executes(&pool, workflow, added, 2).await;
+    let second = apply(&pool, &world, &scoped, &[added]).await;
+    fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, added).await, here, "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await, here);
+    fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(row(&pool, workflow).await, before);
+
+    let early = structural_claim(&pool, &world, "an earlier plan's step", 2).await;
+    let late = structural_claim(&pool, &world, "the last public step", 2).await;
+    let workflow = workflow_row(&pool, "wf-earlier", "public", Uuid::nil()).await;
+    executes(&pool, workflow, early, 2).await;
+    executes(&pool, workflow, late, 2).await;
+    let earlier = apply(&pool, &world, &scoped, &[early]).await;
+    assert_eq!(row(&pool, workflow).await, before, "CALIBRATION");
+    let mover = apply(&pool, &world, &scoped, &[late]).await;
+    assert_eq!(row(&pool, workflow).await, here, "CALIBRATION");
+    fx::run_plan(&pool, &world, &scoped, mover, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, late).await.0, "public", "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await, here);
+    fx::run_plan(&pool, &world, &scoped, earlier, "reverting").await;
+    assert_eq!(row(&pool, workflow).await, before);
+}
+
+/// A later revert that returns one claim leaves the row while a claim only that
+/// later plan names is still private.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_only_the_later_plan_names_holds_the_row(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+    let (workflow, moved_twice, _, first) =
+        moved_as_a_unit(&pool, &world, &scoped, "wf-only-later").await;
+    fx::publicize(&pool, &world, moved_twice).await;
+    let added = structural_claim(&pool, &world, "a later step", 2).await;
+    executes(&pool, workflow, added, 2).await;
+    let second = apply(&pool, &world, &scoped, &[moved_twice, added]).await;
+    fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    let third = apply(&pool, &world, &scoped, &[added]).await;
+
+    let output = fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(
+        fx::tenancy(&pool, moved_twice).await.0,
+        "public",
+        "CALIBRATION"
+    );
+    assert_eq!(row(&pool, workflow).await, here);
+    assert_eq!(fx::plan_state(&pool, third).await, "applied", "CALIBRATION");
+}
+
+/// A claim that the plan which moved the row recorded as private at its preview
+/// does not hold the row: the row was public over it, and a revert puts that
+/// back. One the plan does not name holds it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_claim_private_before_the_plan_does_not_hold_the_row(pool: PgPool) {
     let world = fx::World::seed(&pool).await;
@@ -650,6 +749,12 @@ async fn a_claim_private_before_the_plan_does_not_hold_the_row(pool: PgPool) {
         row(&pool, workflow).await,
         ("public".to_string(), Uuid::nil())
     );
+
+    let unnamed = apply(&pool, &world, &scoped, &[public]).await;
+    assert_eq!(row(&pool, workflow).await.0, "group", "CALIBRATION");
+    fx::run_plan(&pool, &world, &scoped, unnamed, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, public).await.0, "public", "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await.0, "group");
 }
 
 /// A revert's last step, where every claim is back and only the row is left,

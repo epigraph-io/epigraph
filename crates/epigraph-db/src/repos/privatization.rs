@@ -3613,10 +3613,12 @@ impl PrivatizationRepository {
     /// that still carries this plan's stamp, `('group', target_group_id)`, is
     /// restored; a row some later decision re-tenanted is left alone.
     ///
-    /// A row also stays while a claim it executes (levels 0..2) that was public
-    /// when the plan was previewed is private NOW, whoever keeps it so: the
-    /// row would name a private step to every reader. It gets an `item.skip`
-    /// audit row instead.
+    /// A row also stays while ANY claim it executes (levels 0..2) is private
+    /// NOW, whoever keeps it so and whether or not a plan has it as an item:
+    /// the row would name a private step to every reader. It gets an
+    /// `item.skip` audit row instead. The one exception is a claim the plan
+    /// that MOVED the row recorded as private at its preview: the row was
+    /// public over it before that plan.
     ///
     /// # A row an EARLIER revert left is restored here too
     ///
@@ -3686,15 +3688,16 @@ impl PrivatizationRepository {
                            SELECT 1
                              FROM public.edges e
                              JOIN public.claims c ON c.id = e.target_id
-                             JOIN public.privatization_plan_items i
-                               ON i.plan_id IN ($1, r.plan_id) AND i.kind = 'claim'
-                              AND i.entity_id = c.id
                             WHERE e.source_id = w.id
                               AND e.source_type = 'workflow' AND e.target_type = 'claim'
                               AND e.relationship = 'executes'
                               AND btrim(c.properties->>'level') ~ '^[+]?0*[0-2]$'
                               AND c.visibility <> 'public'
-                              AND i.before_visibility = 'public') AS held
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM public.privatization_plan_items i
+                                   WHERE i.plan_id = r.plan_id AND i.kind = 'claim'
+                                     AND i.entity_id = c.id
+                                     AND i.before_visibility <> 'public')) AS held
                   FROM public.workflows w
                   JOIN recorded r ON r.entity_id = w.id
                  WHERE w.visibility = 'group' AND w.owner_group_id = $2
