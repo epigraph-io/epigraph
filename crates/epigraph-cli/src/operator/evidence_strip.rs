@@ -62,8 +62,11 @@
 //! A row left alone while no licence is shown to permit its text is listed
 //! apart, with sample ids, and `verify-evidence-strip` exits 4 while there is
 //! one: the run is done, the passages are not all gone. A row that is to keep
-//! its text (a client's own note) is accepted by naming it with a reason in a
-//! file (`--accept-held`, [`parse_accepted`]); 0 needs every one accounted for.
+//! its text (a client's own note) is accepted by naming it, the hash of the
+//! text that was read and a reason in a file (`--accept-held`,
+//! [`parse_accepted`]). Another text under that id is not accepted. The
+//! verification prints each such row with its hash, and 0 needs every one
+//! accounted for.
 //!
 //! A paper with NO recorded licence reads as closed, as the database's guard
 //! reads it, when its key is a DOI. A key that is not one (a minted `urn:`, a
@@ -692,8 +695,8 @@ enum Verdict {
     /// Left alone, under this census label: licensed, or holding no text.
     Leave(&'static str),
     /// Left alone, under this census label, and still holding text no licence
-    /// is shown to permit.
-    Held(&'static str, Uuid),
+    /// is shown to permit: the row and the BLAKE3 of that text.
+    Held(&'static str, Uuid, [u8; 32]),
     Withheld,
 }
 
@@ -830,6 +833,8 @@ fn judge_row(
     if body.trim().is_empty() {
         return Verdict::Leave("an empty body");
     }
+    let text_hash = ContentHasher::hash(body.as_bytes());
+    let held = |label| Verdict::Held(label, r.id, text_hash);
     let doi = r.doi.as_deref().unwrap_or("");
     let target = r.target.as_deref().unwrap_or("");
     let shape = classify(body, doi, target);
@@ -844,13 +849,13 @@ fn judge_row(
         return Verdict::Leave(LEAVE_ASSERTER);
     }
     if r.sealed {
-        return Verdict::Held("its claim or itself is sealed, yet its body is text", r.id);
+        return held("its claim or itself is sealed, yet its body is text");
     }
     if doi.trim().is_empty() {
-        return Verdict::Held("no DOI", r.id);
+        return held("no DOI");
     }
     if r.evidence_type != "reference" {
-        return Verdict::Held("not a reference row", r.id);
+        return held("not a reference row");
     }
     // What the row's own readers may read of the paper that answered: under a
     // placeholder DOI an asserting one, and only if they may read that it
@@ -873,11 +878,11 @@ fn judge_row(
             passage,
             cli_locator(target).unwrap_or_else(|| target.to_string()),
         ),
-        Shape::Other(label) => return Verdict::Held(label, r.id),
+        Shape::Other(label) => return held(label),
         Shape::Withheld => return Verdict::Withheld,
     };
-    if ContentHasher::hash(body.as_bytes()).as_slice() != r.content_hash.as_slice() {
-        return Verdict::Held("content_hash is not its body's BLAKE3", r.id);
+    if text_hash.as_slice() != r.content_hash.as_slice() {
+        return held("content_hash is not its body's BLAKE3");
     }
     let passage_hash = ContentHasher::to_hex(&ContentHasher::hash(passage.as_bytes()));
     let licence = readable().find_map(|p| p.refusal());
@@ -890,10 +895,7 @@ fn judge_row(
         licence,
     );
     if !is_withheld(&new_body) {
-        return Verdict::Held(
-            "its DOI or licence cannot be written in the withheld shape",
-            r.id,
-        );
+        return held("its DOI or licence cannot be written in the withheld shape");
     }
     let answering: Vec<&Paper> = if placeholder {
         asserting.iter().map(|a| &a.paper).collect()
@@ -1013,8 +1015,9 @@ pub struct Census {
     /// Left alone while holding text no licence is shown to permit: what this
     /// verb does not take and someone still has to settle.
     pub held: BTreeMap<&'static str, Tally>,
-    /// Every row of [`Self::held`].
-    held_ids: BTreeSet<Uuid>,
+    /// Every row of [`Self::held`]: the hash of the text it holds, and its
+    /// label.
+    held_rows: BTreeMap<Uuid, (String, &'static str)>,
     /// Every unlicensed BARE row by signer.
     pub bare: BTreeMap<String, Bare>,
     /// Figure rows holding an image or caption (never touched).
@@ -1221,9 +1224,9 @@ impl Census {
         self.held.values().map(|t| t.n).sum()
     }
 
-    fn hold(&mut self, label: &'static str, id: Uuid) {
+    fn hold(&mut self, label: &'static str, id: Uuid, text_hash: &[u8]) {
         self.held.entry(label).or_default().add(id);
-        self.held_ids.insert(id);
+        self.held_rows.insert(id, (hex::encode(text_hash), label));
     }
 
     /// Over every row to strip, in id order: its id and everything its verdict
@@ -1303,9 +1306,9 @@ pub async fn census(
             match v {
                 Verdict::Withheld => c.withheld += 1,
                 Verdict::Leave(label) => *c.left.entry(label).or_default() += 1,
-                Verdict::Held(label, id) => c.hold(label, id),
+                Verdict::Held(label, id, text) => c.hold(label, id, &text),
                 Verdict::Kept(label, s) => {
-                    c.hold(label, s.id);
+                    c.hold(label, s.id, &s.old_content_hash);
                     c.read_licences(&s);
                     if s.kind == "bare" {
                         let named = s.old_signer.is_some_and(|a| bare_signers.contains(&a));
@@ -1879,14 +1882,16 @@ pub struct VerifyReport {
     pub unaccounted: Tally,
 }
 
-/// The rows an operator accepts as they are, each with the reason.
-pub type Accepted = BTreeMap<Uuid, String>;
+/// The rows an operator accepts as they are: the BLAKE3 (hex) of the text
+/// accepted, and the reason.
+pub type Accepted = BTreeMap<Uuid, (String, String)>;
 
-/// Parse an `--accept-held` file: `<evidence id><TAB><reason>` lines. Blank
-/// lines and `#` comments are skipped.
+/// Parse an `--accept-held` file: `<evidence id><TAB><hash><TAB><reason>`
+/// lines, the hash being the one [`verify`] prints for the row. Blank lines and
+/// `#` comments are skipped.
 ///
 /// # Errors
-/// A line without an evidence id or a reason, or a row named twice.
+/// A line without an evidence id, a hash or a reason, or a row named twice.
 pub fn parse_accepted(text: &str) -> anyhow::Result<Accepted> {
     let mut out = Accepted::new();
     for (n, line) in text.lines().enumerate() {
@@ -1894,16 +1899,23 @@ pub fn parse_accepted(text: &str) -> anyhow::Result<Accepted> {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
-        let (id, reason) = line.split_once('\t').unwrap_or((line, ""));
+        let mut fields = line.splitn(3, '\t').map(str::trim);
+        let mut next = || fields.next().unwrap_or_default();
+        let (id, hash, reason) = (next(), next(), next());
         let id: Uuid = id
-            .trim()
             .parse()
             .with_context(|| format!("accepted line {n}: the first field is not a row id"))?;
-        let reason = reason.trim();
-        if reason.is_empty() {
-            bail!("accepted line {n}: no reason after a tab");
+        let hash = hash.to_ascii_lowercase();
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!(
+                "accepted line {n}: the second field is not the hash verify-evidence-strip \
+                 prints for the row"
+            );
         }
-        if out.insert(id, reason.to_string()).is_some() {
+        if reason.is_empty() {
+            bail!("accepted line {n}: no reason after a second tab");
+        }
+        if out.insert(id, (hash, reason.to_string())).is_some() {
             bail!("accepted line {n}: row {id} is named twice");
         }
     }
@@ -2025,7 +2037,13 @@ pub async fn verify(
     }
     let now = census(&mut conn, &bare_signers, statement_timeout).await?;
     r.remaining = now.to_strip;
-    for id in now.held_ids.iter().filter(|id| !accepted.contains_key(id)) {
+    let is_accepted = |id: &Uuid| {
+        now.held_rows
+            .get(id)
+            .zip(accepted.get(id))
+            .is_some_and(|((held, _), (accepted, _))| held == accepted)
+    };
+    for id in now.held_rows.keys().filter(|id| !is_accepted(id)) {
         r.unaccounted.add(*id);
     }
     writeln!(
@@ -2044,16 +2062,25 @@ pub async fn verify(
         writeln!(out, "{line}")?;
     }
     if !accepted.is_empty() {
-        let stale = accepted.keys().filter(|id| !now.held_ids.contains(id));
+        let stale = accepted.keys().filter(|id| !is_accepted(id));
         writeln!(
             out,
-            "accepted as they are: {} of those row(s); {} accepted row(s) are not among them",
+            "accepted as they are: {} of those row(s); {} accepted row(s) are not among them \
+             or hold another text now",
             now.still_holding() - r.unaccounted.n,
             stale.count()
         )?;
     }
     if r.unaccounted.n > 0 {
-        writeln!(out, "NOT accounted for: {}", r.unaccounted.show())?;
+        writeln!(
+            out,
+            "NOT accounted for: {}. Each with the BLAKE3 of its text, for --accept-held once \
+             that text has been read:",
+            r.unaccounted.show()
+        )?;
+        for (id, (hash, label)) in now.held_rows.iter().filter(|(id, _)| !is_accepted(id)) {
+            writeln!(out, "  {id}  {hash}  {label}")?;
+        }
     }
     Ok(r)
 }
@@ -2113,19 +2140,28 @@ mod tests {
     }
 
     #[test]
-    fn an_accepted_row_needs_an_id_and_a_reason() {
+    fn an_accepted_row_needs_an_id_a_hash_and_a_reason() {
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let ok = parse_accepted(&format!("# notes\n\n{a}\ta note\n {b} \t its own words \n"));
+        let (h, g) = ("ab".repeat(32), "0".repeat(64));
+        let ok = parse_accepted(&format!(
+            "# notes\n\n{a}\t{h}\ta note\n {b} \t {g} \t its own\twords \n"
+        ));
         assert_eq!(
             ok.unwrap(),
-            Accepted::from([(a, "a note".to_string()), (b, "its own words".to_string())])
+            Accepted::from([
+                (a, (h.clone(), "a note".to_string())),
+                (b, (g, "its own\twords".to_string()))
+            ])
         );
         for bad in [
             format!("{a}\n"),
-            format!("{a}\t \n"),
-            format!("{a} a note\n"),
-            "x\ta note\n".to_string(),
-            format!("{a}\tone\n{a}\ttwo\n"),
+            format!("{a}\ta note\n"),
+            format!("{a}\t{h}\n"),
+            format!("{a}\t{h}\t \n"),
+            format!("{a}\t{}\ta note\n", &h[1..]),
+            format!("{a}  {h}  a note\n"),
+            format!("x\t{h}\ta note\n"),
+            format!("{a}\t{h}\tone\n{a}\t{h}\ttwo\n"),
         ] {
             assert!(parse_accepted(&bad).is_err(), "{bad:?}");
         }

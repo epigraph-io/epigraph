@@ -859,30 +859,60 @@ async fn a_bare_body_is_stripped_only_from_a_signer_the_operator_names(pool: PgP
     assert!(
         verify
             .stdout
-            .contains(&format!("NOT accounted for: 1 (e.g. {note})\n")),
+            .contains(&format!("NOT accounted for: 1 (e.g. {note}). ")),
         "{}",
         verify.show()
     );
-    // Accepting another row accounts for nothing; naming the note does.
+    let hash = |body: &str| blake3::hash(body.as_bytes()).to_hex().to_string();
+    let read = hash("my own reading of figure 2");
+    let printed = format!("\n  {note}  {read}  a bare Page/Full document body");
+    assert!(verify.stdout.contains(&printed), "{}", verify.show());
+    // Accepting another row or another text accounts for nothing; naming the
+    // note as it is does.
     let accept = dir.join("accepted.tsv");
     let mut verify = vec!["verify-evidence-strip", "--manifest", s(&manifest)];
     verify.extend(["--accept-held", s(&accept)]);
-    for (id, code, line) in [
-        (ours, 4, "0 of those row(s); 1 accepted row(s) are not"),
-        (note, 0, "1 of those row(s); 0 accepted row(s) are not"),
+    for (id, text, code, line) in [
+        (
+            ours,
+            &read,
+            4,
+            "0 of those row(s); 1 accepted row(s) are not",
+        ),
+        (note, &hash(PASSAGE), 4, "0 of those row(s); 1 accepted row"),
+        (
+            note,
+            &read,
+            0,
+            "1 of those row(s); 0 accepted row(s) are not",
+        ),
     ] {
-        std::fs::write(&accept, format!("{id}\tthe client's own note\n")).unwrap();
+        std::fs::write(&accept, format!("{id}\t{text}\tthe client's own note\n")).unwrap();
         let v = run_op(&pool, &verify).await;
         assert_eq!(v.code, code, "{}", v.show());
         assert!(v.stdout.contains(line), "{line:?}: {}", v.show());
     }
+    // The text accepted, replaced by the source's own, is accepted no more.
+    guard(&pool, "DISABLE").await;
+    rewrite(&pool, note, &client_key, PASSAGE).await;
+    let v = run_op(&pool, &verify).await;
+    assert_eq!(v.code, 4, "{}", v.show());
+    let printed = format!("\n  {note}  {}  ", hash(PASSAGE));
+    assert!(v.stdout.contains(&printed), "{}", v.show());
+    rewrite(&pool, note, &client_key, "my own reading of figure 2").await;
+    guard(&pool, "ENABLE").await;
+    assert_eq!(run_op(&pool, &verify).await.code, 0);
     // A row that does not verify is never accepted away.
     sqlx::query("UPDATE evidence SET signature = decode(repeat('00', 64), 'hex') WHERE id = $1")
         .bind(ours)
         .execute(&pool)
         .await
         .unwrap();
-    std::fs::write(&accept, format!("{ours}\tfine\n{note}\tits own note\n")).unwrap();
+    std::fs::write(
+        &accept,
+        format!("{ours}\t{read}\tfine\n{note}\t{read}\tits own note\n"),
+    )
+    .unwrap();
     let v = run_op(&pool, &verify).await;
     assert_eq!(v.code, 3, "{}", v.show());
 }

@@ -1633,14 +1633,16 @@ enum Command {
     /// every recorded row's body, content hash and signature under the
     /// recorded signer, then the census. Exits 3 unless every row verifies and
     /// none is left to strip; else 4 while a row the strip leaves alone still
-    /// holds text no licence is shown to permit (listed with sample ids) and
-    /// --accept-held does not name it; else 0.
+    /// holds text no licence is shown to permit and --accept-held does not name
+    /// that row and that text (each is printed with its text's hash); else 0.
     VerifyEvidenceStrip {
         /// The run's manifest.
         #[arg(long)]
         manifest: PathBuf,
-        /// Held rows accepted as they are: a file of `<evidence id><TAB><reason>`
-        /// lines (`#` comments and blank lines skipped).
+        /// Held rows accepted as they are: a file of
+        /// `<evidence id><TAB><hash><TAB><reason>` lines, the hash being the
+        /// one this verb prints for the row (`#` comments and blank lines
+        /// skipped).
         #[arg(long)]
         accept_held: Option<PathBuf>,
         /// `statement_timeout` for the read-only census.
