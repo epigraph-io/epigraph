@@ -864,7 +864,7 @@ pub async fn withdraw_challenge(
         ChallengeWithdrawal::AlreadyWithdrawn => {}
         ChallengeWithdrawal::Withdraw => {
             let withdrawn = epigraph_db::ChallengeRepository::withdraw_as_challenger(
-                &mut *tx,
+                &mut tx,
                 &viewer,
                 challenge_id,
             )

@@ -531,7 +531,7 @@ async fn a_withdrawn_automatic_challenge_leaves_the_first_undisputed(pool: PgPoo
     let v = w.viewer(w.bob).await;
     let mut tx = w.app.begin_as(&v).await.expect("begin");
     assert!(
-        ChallengeRepository::withdraw_as_challenger(&mut *tx, &v, dispute(&second))
+        ChallengeRepository::withdraw_as_challenger(&mut tx, &v, dispute(&second))
             .await
             .expect("withdraw")
     );
@@ -1251,7 +1251,7 @@ async fn the_recorder_admits_only_what_this_resolution_calls_for(pool: PgPool) {
     // One challenge serves one resolution.
     let r = make(w.bob, w.team, label).await;
     let mine2 = w.challenge(w.bob, good).await;
-    let e = record(r, vec![mine, mine2]).await.err().expect("refused");
+    let e = record(r, vec![mine, mine2]).await.expect_err("refused");
     assert!(e.contains("RSV05"), "{e}");
 }
 

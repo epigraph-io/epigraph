@@ -604,7 +604,7 @@ pub async fn withdraw_challenge(
         ChallengeWithdrawal::AlreadyWithdrawn => {}
         ChallengeWithdrawal::Withdraw => {
             let withdrawn =
-                ChallengeRepository::withdraw_as_challenger(&mut *tx, viewer, challenge_id)
+                ChallengeRepository::withdraw_as_challenger(&mut tx, viewer, challenge_id)
                     .await
                     .map_err(|e| {
                         if e.is_deadlock() {
