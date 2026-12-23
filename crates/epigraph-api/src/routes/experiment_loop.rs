@@ -36,6 +36,8 @@ use crate::middleware::bearer::ViewerExtractor;
 use crate::state::AppState;
 #[cfg(feature = "db")]
 use epigraph_engine::hypothesis_loop::{self, LoopError, Step};
+#[cfg(feature = "db")]
+use epigraph_engine::EvidenceDirection;
 
 #[cfg(feature = "db")]
 #[derive(Debug, Deserialize)]
@@ -67,7 +69,9 @@ pub struct AnalyzeRequest {
     /// The analysis's and the BBA's author. Omitted, it is the caller; named,
     /// it must BE the caller ([`caller_author`], backlog d817613e).
     pub agent_id: Option<Uuid>,
-    pub direction: String,
+    /// `supports` or `refutes`; any other value is `422` and nothing is read
+    /// or written.
+    pub direction: EvidenceDirection,
     pub scope_limitations: Vec<serde_json::Value>,
     /// Expected value under hypothesis — effect_size = |measured - expected|.
     /// If omitted, raw measurement value is used (assumes expected = 0).
@@ -568,7 +572,7 @@ pub async fn analyze_result(
             experiment_id,
             result_id,
             author,
-            supports: req.direction == "supports",
+            direction: req.direction,
             scope_limitations: &req.scope_limitations,
             expected_value: req.expected_value,
         },

@@ -623,6 +623,37 @@ async fn analyzing_requires_the_claims_write_scope() {
     );
 }
 
+/// An analysis is filed for `supports` or `refutes` only. Any other spelling is
+/// refused before anything is written, never filed as one of the two.
+#[tokio::test(flavor = "multi_thread")]
+async fn analyzing_refuses_a_direction_it_does_not_know() {
+    let w = world("direction").await;
+    ensure_hypothesis_frame(&w.pool).await;
+    let (experiment, result) = seed_experiment(&w.pool, w.hypothesis, w.owner, "collecting").await;
+    let send = |direction: serde_json::Value| {
+        post(
+            w.addr,
+            w.owner,
+            RW,
+            format!("/api/v1/experiments/{experiment}/results/{result}/analyze"),
+            serde_json::json!({ "direction": direction, "scope_limitations": [] }),
+        )
+    };
+
+    let before = analyze_footprint(&w, experiment).await;
+    for direction in ["Supports", "support", "against", ""] {
+        let (status, body) = send(serde_json::json!(direction)).await;
+        assert_eq!(status, 422, "{direction:?} is refused: {body}");
+        assert_eq!(
+            analyze_footprint(&w, experiment).await,
+            before,
+            "{direction:?} writes nothing"
+        );
+    }
+    let (status, body) = send(serde_json::json!("refutes")).await;
+    assert_eq!(status, 200, "calibration: `refutes` is analyzed: {body}");
+}
+
 // ── Who may write: the writable-group rule, and nothing else ──────────────
 //
 // Every other arm's admitted caller (`owner`) is the hypothesis's author AND

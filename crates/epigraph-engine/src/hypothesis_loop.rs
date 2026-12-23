@@ -614,7 +614,7 @@ pub struct AnalysisRequest<'a> {
     /// The author of the evidence row, the analysis and its BBA.
     pub author: Uuid,
     /// Whether the result supports the hypothesis or refutes it.
-    pub supports: bool,
+    pub direction: EvidenceDirection,
     /// Stated limits of the analysis, each `{"type": .., "weight"?: ..}`.
     pub scope_limitations: &'a [serde_json::Value],
     /// The value the hypothesis predicts; the effect size is each
@@ -658,9 +658,10 @@ pub async fn analyze(
         experiment_id,
         result_id,
         author,
-        supports,
+        direction,
         ..
     } = *request;
+    let supports = direction == EvidenceDirection::Supports;
     let result = result_row(&mut *conn, result_id).await?;
     let no_measurements = Vec::new();
     let measurements = result
@@ -680,11 +681,7 @@ pub async fn analyze(
             .filter_map(scope_limitation)
             .collect(),
         effect_size,
-        direction: if supports {
-            EvidenceDirection::Supports
-        } else {
-            EvidenceDirection::Refutes
-        },
+        direction,
     })
     .map_err(LoopError::MassFunction)?;
 
@@ -768,7 +765,7 @@ pub async fn analyze(
         "claim",
         "concludes",
         Some(serde_json::json!({
-            "direction": if supports { "supports" } else { "refutes" },
+            "direction": direction.as_str(),
             "precision_ratio": mass.precision_ratio,
             "evidence_strength": mass.evidence_strength,
             "m_evidence": mass.m_evidence,

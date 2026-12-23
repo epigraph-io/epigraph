@@ -1,5 +1,5 @@
 //! What the `experiment` command answers: `search-methods` reports the outcome
-//! of the `method_search` it runs.
+//! of the `method_search` it runs, and `analyze` takes one of two directions.
 //!
 //! The real binaries run against the `#[sqlx::test]` database, with both DSN
 //! variables set explicitly. No test here reaches a model: the credentials are
@@ -37,6 +37,19 @@ fn built_bins() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_method_search"))
         .parent()
         .expect("the binary is in a directory")
+}
+
+async fn seed_experiment(pool: &PgPool, agent: Uuid, claim: Uuid, status: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, status) \
+         VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(claim)
+    .bind(agent)
+    .bind(status)
+    .fetch_one(pool)
+    .await
+    .expect("seed experiment")
 }
 
 /// `search-methods` runs the real `method_search`: a hypothesis without a gap
@@ -96,4 +109,78 @@ async fn search_methods_tells_a_gap_from_a_failure(pool: PgPool) {
         );
     }
     std::fs::remove_dir_all(&dir).expect("remove the stub");
+}
+
+/// `analyze` files evidence for `supports` and `refutes` only; any other
+/// spelling is refused and nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn analyze_refuses_a_direction_it_does_not_know(pool: PgPool) {
+    let (agent, _group) = fixture::seed_agent_with_group(&pool, "direction").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "a hypothesis with a direction").await;
+    sqlx::query(
+        "INSERT INTO frames (name, hypotheses) \
+         VALUES ('hypothesis_assessment', ARRAY['true','false']::text[]) ON CONFLICT DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed frame");
+    let run = seed_experiment(&pool, agent, claim, "collecting").await;
+    let result: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source, raw_measurements, measurement_count) \
+         VALUES ($1, 'instrument', $2, 1) RETURNING id",
+    )
+    .bind(run)
+    .bind(serde_json::json!([{"value": 1.2, "random_error": 0.05, "systematic_error": 0.02}]))
+    .fetch_one(&pool)
+    .await
+    .expect("seed result");
+    let url = fixture::database_url_for(&pool).await;
+    let analyze = |direction: &str| {
+        experiment(
+            &url,
+            built_bins(),
+            &[
+                "analyze",
+                &result.to_string(),
+                "--direction",
+                direction,
+                "--agent-id",
+                &agent.to_string(),
+            ],
+        )
+    };
+    let written = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM analyses WHERE agent_id = $1) \
+                  + (SELECT count(*) FROM evidence WHERE claim_id = $2) \
+                  + (SELECT count(*) FROM mass_functions WHERE claim_id = $2)",
+        )
+        .bind(agent)
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("count what an analyze writes")
+    };
+
+    for direction in ["Supports", "support", "SUPPORTS", "for", ""] {
+        let out = analyze(direction);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{direction:?} is a usage error: {}",
+            stderr(&out)
+        );
+        assert_eq!(written().await, 0, "{direction:?} writes nothing");
+    }
+    let out = analyze("supports");
+    assert!(
+        out.status.success(),
+        "calibration: `supports` is analyzed: {}",
+        stderr(&out)
+    );
+    assert_eq!(
+        written().await,
+        3,
+        "one analysis, one evidence row, one BBA"
+    );
 }

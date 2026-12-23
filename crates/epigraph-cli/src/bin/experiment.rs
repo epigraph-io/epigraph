@@ -14,7 +14,7 @@
 //! edge key.
 
 use clap::{Parser, Subcommand};
-use epigraph_engine::hypothesis_loop;
+use epigraph_engine::{hypothesis_loop, EvidenceDirection};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -83,9 +83,9 @@ enum Command {
     Analyze {
         /// Experiment result UUID
         result_id: Uuid,
-        /// Evidence direction
+        /// Evidence direction: `supports` or `refutes`
         #[arg(long)]
-        direction: String,
+        direction: EvidenceDirection,
         /// Agent UUID
         #[arg(long, env = "EPIGRAPH_AGENT_ID", hide_env_values = true)]
         agent_id: Uuid,
@@ -227,7 +227,7 @@ async fn run(
                 &pool,
                 viewer,
                 result_id,
-                &direction,
+                direction,
                 agent_id,
                 &scope,
                 expected_value,
@@ -345,7 +345,7 @@ async fn analyze(
     pool: &sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,
     result_id: Uuid,
-    direction: &str,
+    direction: EvidenceDirection,
     agent_id: Uuid,
     scope_strs: &[String],
     expected_value: Option<f64>,
@@ -371,7 +371,7 @@ async fn analyze(
             experiment_id: experiment.id,
             result_id,
             author: agent_id,
-            supports: direction == "supports",
+            direction,
             scope_limitations: &scope_limitations,
             expected_value,
         },
@@ -381,7 +381,7 @@ async fn analyze(
 
     println!("Analysis created: {analysis_id}");
     println!("Hypothesis: {}", experiment.hypothesis_id);
-    println!("Direction: {direction}");
+    println!("Direction: {}", direction.as_str());
     println!("Evidence strength: {:.4}", mass.evidence_strength);
     println!("Precision ratio: {:.4}", mass.precision_ratio);
 
