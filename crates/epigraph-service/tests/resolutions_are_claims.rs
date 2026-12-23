@@ -1544,6 +1544,19 @@ async fn a_conflict_across_groups_is_kept_with_the_settled_claim_and_names_no_ot
         "carol reads the claim that lost, not the one it lost to"
     );
     assert!(w.views(w.alice, r.resolution_claim_id).await.is_some());
+    // Nor in the table itself, whose row names both: carol's group owns it.
+    for (reader, rows) in [(w.alice, 1_i64), (carol, 0)] {
+        let v = w.viewer(reader).await;
+        let mut tx = w.app.begin_as(&v).await.expect("begin");
+        let seen: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM claim_resolutions WHERE resolution_claim_id = $1",
+        )
+        .bind(r.resolution_claim_id)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("a direct read");
+        assert_eq!(seen, rows, "the row names a claim carol cannot read");
+    }
 
     // Its words may not name it either, wherever they are.
     let id = ours.to_string();
