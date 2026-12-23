@@ -2698,6 +2698,10 @@ Before you revert a plan over claims that an operator re-owned in bulk since the
 apply, compare where those claims stand now with the plan's items, and settle
 any difference first.
 
+**A job belongs to one dispatch.** When a plan was aborted and dispatched again,
+a job of the earlier dispatch is refused, or stops at its next batch, and the
+plan's state stays with the newer one.
+
 After an apply, a rescan looks for claims that restate the applied rows and are
 not in the plan. If it finds some, the plan lands in `applied_with_drift` and a
 follow-up plan is previewed. If the rescan **cannot complete**, the plan is still

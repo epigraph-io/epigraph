@@ -6067,6 +6067,38 @@ impl PrivatizationRepository {
         Ok(out)
     }
 
+    /// Has the plan been dispatched again since the dispatch `correlation_id`
+    /// names? True only for a correlation id this plan's own trail holds with a
+    /// newer `plan.dispatch` row after it; an id the trail does not know is
+    /// `false`, and is the handler's to refuse.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn dispatch_superseded_conn(
+        conn: &mut PgConnection,
+        plan_id: Uuid,
+        correlation_id: &str,
+    ) -> Result<bool, DbError> {
+        sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                  FROM public.privatization_audit mine
+                  JOIN public.privatization_audit newer
+                    ON newer.plan_id = mine.plan_id AND newer.action = 'plan.dispatch'
+                   AND newer.id > mine.id
+                 WHERE mine.plan_id = $1 AND mine.action = 'plan.dispatch'
+                   AND mine.correlation_id = $2)
+            "#,
+        )
+        .bind(plan_id)
+        .bind(correlation_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
     /// Append one PLAN-level row to `privatization_audit`.
     ///
     /// The table is append-only by three independent controls (082's

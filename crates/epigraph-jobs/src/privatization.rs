@@ -260,6 +260,11 @@ const REFUSABLE_PLAN_STATES: [&str; 6] = [
 /// into a job row, which is not a `FORCE`-protected table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
+    /// The plan was dispatched again after the dispatch this job carries. The
+    /// one refusal that leaves the plan as it is: its state belongs to the
+    /// newer dispatch.
+    #[error("the plan was dispatched again after this job's dispatch; the newer job runs it")]
+    DispatchSuperseded,
     /// Condition 1.
     #[error("the plan is not in the state a dispatched job must find")]
     WrongState,
@@ -646,7 +651,8 @@ const fn reason(direction: Direction) -> SystemReason {
 ///
 /// Returns `Ok(Ok(plan))` when the run may proceed and `Ok(Err(refusal))` when
 /// it may not — the refusal having already been audited and the plan already
-/// moved to `failed`, in the same transaction as the re-read. The outer `Err`
+/// moved to `failed`, in the same transaction as the re-read
+/// ([`Refusal::DispatchSuperseded`] alone does neither). The outer `Err`
 /// is a database fault, which is a different thing from a refusal and must not
 /// be recorded as one.
 async fn validate(
@@ -681,6 +687,18 @@ async fn validate(
             message: "privatization: no such plan".to_string(),
         });
     };
+
+    if PrivatizationRepository::dispatch_superseded_conn(&mut tx, plan.id, correlation_id)
+        .await
+        .map_err(processing_failed)?
+    {
+        tracing::warn!(
+            target: "tenancy.privatization",
+            plan_id = %plan.id,
+            "a privatization job from an earlier dispatch was refused; the plan is unchanged"
+        );
+        return Ok(Err(Refusal::DispatchSuperseded));
+    }
 
     let refusal = check(&mut tx, direction, &plan, dispatched_by, correlation_id).await?;
 
@@ -971,7 +989,12 @@ async fn run_batch(
     let still_running = PrivatizationRepository::load_plan_for_update_conn(&mut tx, plan.id)
         .await?
         .is_some_and(|p| p.state == direction.running_state());
-    if !still_running {
+    // An abort and a second dispatch can both land between two batches. The
+    // plan is running again then, and the run it belongs to is the newer one.
+    if !still_running
+        || PrivatizationRepository::dispatch_superseded_conn(&mut tx, plan.id, correlation_id)
+            .await?
+    {
         tx.commit()
             .await
             .map_err(|source| epigraph_db::DbError::QueryFailed { source })?;

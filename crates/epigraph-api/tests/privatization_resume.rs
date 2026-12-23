@@ -29,6 +29,7 @@ use epigraph_db::repos::privatization::{
     ConflictPolicy, ItemAuditBatch, ItemAuditDirection, PlanTransition, PrivatizationRepository,
 };
 use epigraph_db::visibility::SystemReason;
+use epigraph_jobs::privatization::{dispatch_conn, DispatchKind};
 use fx::viewer_fixture;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -486,4 +487,103 @@ async fn a_run_is_refused_when_the_dispatcher_is_no_longer_a_custodian(pool: PgP
     );
     assert_eq!(fx::plan_state(&pool, plan).await, "failed");
     assert_eq!(fx::tenancy(&pool, claim).await.0, "public");
+}
+
+/// Dispatch a revert the way the route and the operator CLI do, with the
+/// `plan.dispatch` audit row.
+async fn dispatch_revert(pool: &PgPool, plan: Uuid, actor: Uuid) -> String {
+    let mut tx = pool.begin().await.expect("begin");
+    let row = PrivatizationRepository::load_plan_for_update_conn(&mut tx, plan)
+        .await
+        .expect("load")
+        .expect("the plan");
+    let from = ["applied", "applied_with_drift", "failed"].map(String::from);
+    let dispatched = dispatch_conn(
+        &mut tx,
+        &row,
+        actor,
+        DispatchKind::Revert,
+        "reverting",
+        &from,
+    )
+    .await
+    .expect("dispatch")
+    .expect("CALIBRATION: the flip must move the plan");
+    tx.commit().await.expect("commit");
+    dispatched.correlation_id
+}
+
+/// A job belongs to one dispatch. When the plan was aborted and dispatched
+/// again, the older job is refused and the plan stays with the newer one: both
+/// when the older job arrives late, and when it was still running.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_job_of_an_earlier_dispatch_leaves_the_plan_to_the_newer_one(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let one = viewer_fixture::seed_public_claim(&pool, world.actor, "one").await;
+    let two = viewer_fixture::seed_public_claim(&pool, world.actor, "two").await;
+    let (plan, _) = fx::create_plan(&pool, &world, &[one, two]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    let second = fx::add_admin(&pool, world.target_group, "second").await;
+    viewer_fixture::make_custodian(&pool, second).await;
+    let abort = || async {
+        sqlx::query("UPDATE privatization_plans SET state = 'failed' WHERE id = $1")
+            .bind(plan)
+            .execute(&pool)
+            .await
+            .expect("abort");
+    };
+
+    // Late: the plan is already with the second admin.
+    let late = dispatch_revert(&pool, plan, world.actor).await;
+    abort().await;
+    let current = dispatch_revert(&pool, plan, second).await;
+    match fx::run_revert(&scoped, &fx::revert_job(plan, world.actor, &late), 1).await {
+        Err(epigraph_jobs::JobError::PermanentFailure { message }) => {
+            assert!(message.contains("dispatched again"), "{message}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(fx::plan_state(&pool, plan).await, "reverting");
+    assert!(!fx::audit_actions(&pool, plan)
+        .await
+        .contains(&"plan.abort".to_string()));
+
+    // Running: a newer dispatch lands with the first batch. A trigger writes
+    // its audit row, which is what tells the two runs apart.
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.test_again() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           INSERT INTO public.privatization_audit \
+                  (plan_id, actor_agent_id, action, correlation_id) \
+           VALUES ('{plan}', '{second}', 'plan.dispatch', 'newer'); \
+           RETURN NULL; END $$; \
+         CREATE TRIGGER test_again AFTER UPDATE ON public.claims \
+           FOR EACH STATEMENT EXECUTE FUNCTION public.test_again();"
+    ))
+    .execute(&pool)
+    .await
+    .expect("arm the newer dispatch");
+    let output = fx::run_revert(&scoped, &fx::revert_job(plan, second, &current), 1)
+        .await
+        .expect("the older run stops")
+        .output;
+    assert_eq!(output["aborted"], true, "{output}");
+    assert_eq!(fx::plan_state(&pool, plan).await, "reverting");
+    let mut private = 0;
+    for claim in [one, two] {
+        private += usize::from(fx::tenancy(&pool, claim).await.0 == "group");
+    }
+    assert_eq!(private, 1, "one batch, then it stopped");
+    sqlx::raw_sql("DROP TRIGGER test_again ON public.claims")
+        .execute(&pool)
+        .await
+        .expect("disarm");
+
+    // The plan is still the newest dispatch's to finish.
+    abort().await;
+    let current = dispatch_revert(&pool, plan, second).await;
+    fx::run_revert(&scoped, &fx::revert_job(plan, second, &current), 50)
+        .await
+        .expect("the newest job runs");
+    assert_eq!(fx::plan_state(&pool, plan).await, "reverted");
 }

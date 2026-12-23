@@ -1753,6 +1753,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "dispatch_superseded_conn",
+        "READ of one plan's `plan.dispatch` audit rows, for the job handler's maintenance \
+         transaction: was the plan dispatched again after the dispatch this job carries. Returns \
+         one boolean and no ids. A viewer predicate would hide the newer dispatch and let the \
+         older job decide the plan's state.",
+    ),
+    (
+        "privatization.rs",
         "revertible_plan_items_conn",
         "Row LOCK and a sort of the plan's own done items, for the revert's maintenance \
          transaction. It decides which claims `restore_claims_conn` may write back, from the \
