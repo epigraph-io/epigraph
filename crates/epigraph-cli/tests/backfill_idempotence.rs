@@ -2092,6 +2092,64 @@ async fn a_full_run_skips_and_counts_a_world_edge_with_a_missing_endpoint(pool: 
     );
 }
 
+/// A full `run --dry-run` reports the edges its settle would re-stamp and the
+/// ones it would skip, writes neither, and the run that follows re-stamps
+/// exactly that many. A single-entity dry run has no settle and says nothing
+/// of it.
+///
+/// Verified to fail with the count removed from the dry run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_full_dry_run_counts_the_edges_the_settle_would_re_stamp(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "settle-dry").await;
+    let public = seed_public_claim_owned_by(&pool, agent, group, "public in a dry run").await;
+    let private = seed_group_private_claim(&pool, agent, group, "private in a dry run").await;
+    let e1 = seed_typed_edge(&pool, (public, "claim"), (private, "claim")).await;
+    let e2 = seed_typed_edge(&pool, (private, "claim"), (public, "claim")).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    force_world_owned(&mut conn, &[e1, e2]).await;
+    seed_dangling_world_edge(&pool, (private, "claim")).await;
+
+    let (code, stdout, stderr) =
+        run_backfill_out(&pool, &["run", "--legacy-owner", "operator", "--dry-run"]).await;
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert!(
+        stdout.contains("would re-stamp 2 world-owned edge(s)")
+            && stdout.contains("1 skipped with a missing endpoint"),
+        "stdout:\n{stdout}"
+    );
+    for e in [e1, e2] {
+        assert_eq!(
+            edge_tuple(&pool, e).await,
+            ("public".to_string(), WORLD, None),
+            "the dry run writes nothing"
+        );
+    }
+
+    let (code, stdout, stderr) = run_backfill_out(
+        &pool,
+        &[
+            "run",
+            "--legacy-owner",
+            "operator",
+            "--entity",
+            "claims",
+            "--dry-run",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert!(
+        !stdout.contains("world-owned edge(s)"),
+        "a single-entity run settles no edge; stdout:\n{stdout}"
+    );
+
+    let (_, stdout, stderr) = run_backfill_out(&pool, &["run", "--legacy-owner", "operator"]).await;
+    assert!(
+        stdout.contains("re-stamped 2 world-owned edge(s)"),
+        "the run writes what the dry run counted; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
 /// `verify` names the offending rows of `claim_embeddings`, which has no `id`
 /// column (its key is the claim and the vector space), once per claim, and
 /// goes on to its remaining checks.

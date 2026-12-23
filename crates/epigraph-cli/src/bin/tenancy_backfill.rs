@@ -653,6 +653,20 @@ async fn run(
         if wants(Entity::RegistryEdges) {
             remeet_registry_edges(pool, true, entity.is_some()).await?;
         }
+        // Only a full run settles (`settle_remaining`).
+        if entity.is_none() {
+            let arms = OracleArms::of(pool).await?;
+            let WorldEdgeTotals {
+                restamped,
+                dangling,
+            } = settle_world_edges_with_private_endpoints(pool, arms, false).await?;
+            println!(
+                "dry-run: edges: would re-stamp {restamped} world-owned edge(s) onto a \
+                 non-public endpoint to their endpoints' meet; {dangling} skipped with a \
+                 missing endpoint. (Counted on the rows as they are: the claims and \
+                 registry-edges steps, which run first, can re-stamp some of them.)"
+            );
+        }
         return Ok(RunEnd::Complete);
     }
 
@@ -1206,8 +1220,8 @@ async fn backfill_agent_keyed(
 /// unsettled (as [`REGISTRY_EDGE_DANGLING`]).
 ///
 /// `apply` writes; otherwise the same rows are only counted, which is what
-/// `verify` fails on: the check and the repair cannot read different endpoint
-/// types.
+/// `verify` fails on and what a full dry run reports: the check and the repair
+/// cannot read different endpoint types.
 ///
 /// `arms` is which of the oracle's later arms are applied ([`OracleArms`]):
 /// below 258 the oracle still meets a frame, context, perspective or

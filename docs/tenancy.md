@@ -352,7 +352,8 @@ non-public endpoint, of any type that carries tenancy, to its endpoints' meet
 the platform corpus never moves). An edge that also names an endpoint which no
 longer exists cannot be updated, so the run skips it and prints how many it
 skipped, and `verify` fails on it until an operator deletes it or restores the
-endpoint. `verify` fails on the same edges the run re-stamps. `verify` takes the same flag: without it the check is strict (no
+endpoint. `verify` fails on the same edges the run re-stamps, and `run
+--dry-run` prints both counts. `verify` takes the same flag: without it the check is strict (no
 world-owned residue at all); under `platform` it fails only on rows that should
 have moved and REPORTS the platform corpus.
 A claim's author here is the author of its supersede chain's root, not a
