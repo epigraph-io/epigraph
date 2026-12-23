@@ -103,9 +103,11 @@
 --          AND x.g IS DISTINCT FROM e.declared_co_owner_group_id
 --          AND NOT (s.v = 'group' AND x.g IS NOT DISTINCT FROM s.g)
 --          AND NOT (t.v = 'group' AND x.g IS NOT DISTINCT FROM t.g);
---     For each row: a narrowing that must stay is recorded
+--     Settle each row, one way or the other: record a narrowing that must stay
 --     (`UPDATE edges SET declared_co_owner_group_id = <extra_group>`; the column
---     is NULL on such a row). A group an endpoint had and has left needs nothing.
+--     is NULL on such a row), or clear the group from the tuple (one an endpoint
+--     had and has left, for example). A row left as it is makes an un-mark or a
+--     `reown-reverse` of that edge refuse.
 --   * Under REPEATABLE READ or SERIALIZABLE the guard reads the endpoints from
 --     the transaction's snapshot, so an endpoint change committed after it is
 --     not seen, and a held edge the guard leaves as it was raises no
