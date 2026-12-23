@@ -220,7 +220,8 @@ installs.
 The theme part changes `claim_themes`, which is kernel data that other readers
 use. It is in `atlas_nightly` because the maps need fresh themes first:
 `build.rs::run_night` settles, assigns and splits before it reads a map. That
-order has to survive the split into two jobs (step 1).
+order has to survive the split into two jobs (step 1). The plugin reads over REST when
+the upkeep last finished (K2); it does not use the kernel's lock.
 
 ### 3.4 Crates and shared code
 
@@ -325,10 +326,11 @@ epigraph_readable_set_epochs(p_groups uuid[])
 
 - It reads only; it is `STABLE`, a SECURITY DEFINER with a pinned search path,
   and not executable by PUBLIC, like the kernel's other definers.
-- It answers for the world group and for groups in the session's own set. For
-  any other group it returns **no row**, so it does not reveal whether the group
+- It answers for the world group and for groups in the session's own set. For any
+  other group it returns **no row**, so it does not reveal whether the group
   exists. Like every kernel policy, it trusts the group list the login has set, so
-  the plugin's logins are trusted to set it only from the kernel's answer (K1).
+  the plugin's logins are trusted to set it only from the kernel's answer (K1); the
+  nightly's clean-up is the one exception (below).
 - It answers only for the kinds of group whose counters the kernel keeps: world,
   team and community (`epigraph_readable_set_bump` in migration 452). For any
   other kind it returns **no row**. The plugin also refuses to build a map for
@@ -352,7 +354,8 @@ ends with the status `deprovisioned`, and its row stays.
 | `deprovisioned`, or deleted | no row | withheld at once, no new build, removed by the next nightly run |
 
 Remaining members of a deprovisioned group can still read its rows one by one
-(`epigraph_live_memberships` does not look at the status). Only the maps end.
+(`epigraph_live_memberships` does not look at the status). Only the maps end. This
+is new: today the status plays no part in serving a map.
 
 The function is not offered over REST. The counters would tell a caller how often
 a group's data changes.
@@ -361,8 +364,17 @@ a group's data changes.
 
 | Today | In the plugin |
 |---|---|
-| Deleting a group deletes its maps | The function returns no row for the group, so its maps are withheld at once; the next nightly run deletes them. The same holds for a deprovisioned group |
+| Deleting a group deletes its maps | The function returns no row for the group, so its maps are withheld at once and the nightly deletes them (clean-up, below). The same holds for a deprovisioned group |
 | Deleting a theme deletes its levels and its place in the layout | The theme list and the layout keep only themes in which the reader can read a claim (K3), so a deleted theme disappears from them. A level opened by its id stays until the next build. That is outdated, not a leak: hiding a theme's claims raises the counters. A rebuild of the kernel's themes gives new ids (07e0ec9a), so the nightly checks whether the stored theme ids still exist and, after a rebuild, builds the layout and every map again |
+
+**The nightly's clean-up.** "No row" has several causes, so the clean-up asks a
+precise question. It takes the groups from the team maps it has **stored**, not
+from K1, puts each one in the session's set and calls the function. Only a
+successful call that returns no row for that group deletes the group's maps. A
+failed call deletes nothing. A team that has removed the builder's account still
+gets a row: its map stays, guarded by the counters, and is no longer refreshed. The
+public map is never cleaned up this way; a missing world row is a fault, which
+withholds every map and is reported.
 
 **Row security in the plugin.** The run and level tables keep forced row
 security: a reader's session sees public maps and its own groups' maps. The kernel's
@@ -423,11 +435,13 @@ Four conditions carry this argument, and each gets a test:
 - *The reads are scoped to the map.* An account may be in several teams (C3). A
   row moved from team A to team B stays readable to the account, so an unscoped
   read would keep it in A's map. The scope covers names as well as rows. A map
-  stores the ids of agents, not their names; the name is looked up for each reader
-  when a leaf is served (K4). Where an export does return names, they are those the
+  stores the ids of agents, not their names; the stored label is a fixed
+  placeholder, because the document format does not allow an empty one. The name is
+  looked up for each reader when a leaf is served (K4), and cut to the format's label
+  length. Where an export does return names, they are those the
   *requested set's* audience may see, never those the builder's account may see (K2).
 - *Nothing is taken from an earlier run unless this build confirms it.* A nightly
-  build reuses parts of the previous run (`atlas_nightly/build.rs::carry_theme`).
+  build may reuse parts of the previous run.
   The argument above speaks only of what this build reads, so a reused node, edge
   or label is allowed only if a read made after step 1 returned the same node, the
   same edge and the **same text**. Otherwise the part is built again or left out.
@@ -447,7 +461,8 @@ Four conditions carry this argument, and each gets a test:
    which name agents are shown to this reader (K4). Fill in the names and drop the
    nodes the reader cannot read, as `LevelDocument::for_viewer` does today. "Can
    read" means the text, not only the row: a sealed claim is not readable to a
-   reader who would get no plain text for it.
+   reader who would get no plain text for it. For a leaf of a team's map, ask for the
+   co-owned edges as well (K5).
 4. Compare the counters once more, directly before answering. Step 3 is a network
    call, so more time passes than today.
 
@@ -457,10 +472,12 @@ same window within one request; here it is longer by the calls of step 3. The
 plugin keeps it short by asking for the groups in every request and by never
 caching them.
 
-An error at any step, a timeout, a kernel that does not answer, or a function that
-is missing leads to a refusal, never to an unchecked map. Neither the counters nor
-the result of a comparison is cached. The Explorer may keep answering 304 for an
-unchanged document only after the plugin has answered 200 for this request, as now.
+Only the co-owned overlay (K5) may fail without a refusal: the leaf is then served
+without those edges, as today. Any other error, a timeout, a kernel that does not
+answer, or a function that is missing leads to a refusal, never to an unchecked
+map. Neither the counters nor the result of a comparison is cached. The Explorer
+may keep answering 304 for an unchanged document only after the plugin has answered
+200 for this request, as now.
 
 **What the counters must cover.** The kernel cannot clean up the plugin's tables, so
 everything that must withhold a map has to go through a counter.
@@ -468,19 +485,20 @@ everything that must withhold a map has to go through a counter.
 | Change | What must hold |
 |---|---|
 | A claim, edge or evidence row leaves a readable set | `left_n` of that set rises in the same transaction, and `narrowed_n` as well when the row was public |
-| The text of a claim is **sealed** | the same: `left_n` of the claim's set rises in the sealing transaction, because a map can hold the text and names made from it. Step 2 makes this part of the contract, with a test. It is a neutral rule for any reader of the counters |
+| The text of a claim is **sealed** | the same: `left_n` of the claim's set rises in the sealing transaction, because a map can hold the text and names made from it. This is part of the contract and has a test in step 2; it holds for any reader of the counters |
+| A row's text is replaced without a seal | not a change of readers. The next build takes the new text; an operator who removes text on purpose builds the maps afterwards |
 | A row is **deleted** | not a change of readers. A map may count the row until the next build, and the next build leaves it out |
 | Only a belief mass, a frame or a claim's frame changes | no counter. These give the weight of a line inside a leaf, never text; the next build takes the change up |
-| A person withdraws a displayed name | no counter. The name must not be stored in the map; it is looked up when a leaf is served (K4) |
+| An agent's displayed name | not a row of the set. A map holds the agent's id only; the name is looked up when a leaf is served (K4) |
 
 ## 7. Reads the kernel's REST API cannot do yet
 
 | # | Read | Why today's routes do not cover it | Without it |
 |---|---|---|---|
 | K1 | **Who am I:** the groups the token can read, and their names | Mostly covered. For a signed-in person or a service client, `/groups/mine` (scope `groups:read`) returns the set the kernel itself reads with: both use `epigraph_live_memberships`. `/agents/me` gives the principal. The bearer check refuses operated agents, except with a delegated run token (`middleware/bearer.rs::extract_viewer`); only for those is there no single answer | a delegated run token gets fewer team maps, never more |
-| K2 | **Bulk export of one readable set** (`public`, or one group's rows): claims with text, theme and embedding; edges; evidence; agents; masses, frames and claim frames, each filtered by its own audience; theme labels. Paged by a stable cursor. The id of the latest cluster run is wanted too, for information only | `/graph/edges` returns at most 5,000 edges and has no cursor; `/evidence` pages by offset; `/claims/batch-get` needs the ids first; no route returns vectors or takes a set | no team or public map can be built by a plugin |
+| K2 | **Bulk export of one readable set** (`public`, or one group's rows): claims with text, theme and embedding; edges; evidence; agents; masses, frames and claim frames, each filtered by its own audience; theme labels. Paged by a stable cursor. The id of the latest cluster run is wanted too, for information only, and the time and result of the kernel's last theme upkeep, for the order of the nightly jobs (step 1) | `/graph/edges` returns at most 5,000 edges and has no cursor; `/evidence` pages by offset; `/claims/batch-get` needs the ids first; no route returns vectors or takes a set | no team or public map can be built by a plugin |
 | K3 | **All themes this reader can read**, with claim count, label and creation time; ids are an optional filter. It starts from the kernel's themes, not from the plugin's list, because a theme the layout does not know must appear as well | `/graph/themes/overview` has id, label and count, in pages of at most 200, but no creation time | the layout route reads all pages of the overview for each request, and cannot compute `stale` |
-| K4 | **Which of these ids can I read**, for up to 100 mixed claims, agents and evidence; with an agent's name and a claim's current theme | `/claims/batch-get` takes claims only and returns whole claims | two or three calls per leaf, and evidence one id at a time |
+| K4 | **Which of these ids can I read**, for up to 100 mixed claims, agents and evidence; with an agent's name and a claim's current theme | `/claims/batch-get` takes claims only and returns whole claims | agents' names cannot be shown, except with one call per agent (`/agents/:id`), and evidence is read one id at a time; so K4 is needed for every leaf |
 | K5 | **Edges among these ids, with masses, frames and claim frames**, including edges co-owned by two teams. The caller names a readable set; the belief rows must be visible to that set **and** to the caller | no route takes a list of ids | leaves lose the co-owned edges, which are an optional overlay today |
 
 Rules for these routes:
@@ -499,7 +517,8 @@ Rules for these routes:
 - K5 is useful to any client that draws a small graph of known claims.
 - K2 decides agent names for the **requested set's** audience, as
   `agent_disclosure.rs::names_for_audience` does, and never for the caller. A
-  sealed claim is exported without text and marked as sealed.
+  sealed claim, and evidence sealed with it, is exported without text and marked as
+  sealed.
 - K4 answers for the caller: whether the *text* of a claim or evidence row is
   readable, and an agent's name as this caller may see it now.
 - Names, documentation and tests do not mention Atlas.
@@ -572,8 +591,8 @@ Rules that hold in every phase:
   is still running then refuses to serve.
 - **E and F wait for the plugin; nothing else does.** This is the exception ruled in
   f5b980b5 (section 2). A kernel change that is not one of these two is never held
-  back for the plugin. With option (ii) of C6, the layout tables stay out of
-  phase F until the per-viewer view exists.
+  back for the plugin. With option (ii) of C6, the layout's tables, route and
+  builder stay out of phases E and F until the per-viewer view exists.
 - **Release before drop.** Phase F runs only when no installed program names the
   tables. The drop checks for unexpected dependent objects and does not use
   CASCADE beyond the six tables.
@@ -591,7 +610,7 @@ Rules that hold in every phase:
 | R2 | A build reads more than its map may show | The kernel applies the set (K2); a test with an account in two teams |
 | R3 | After a restore, a counter is behind the maps, and an outdated map matches again | One database, restored as a whole. After any partial restore, delete all runs and rebuild; the plugin's runbook says so |
 | R4 | Private text is copied: level documents contain claim labels and group names | True today as well. The tables stay in the same database and backups, under forced row security. The nightly also deletes runs that can no longer be served |
-| R5 | Pages get slower: one or two more HTTP calls for each leaf | Not measured. The existing latency tests (`crates/epigraph-api/tests/atlas_latency_gate.rs`, `services/explorer/tests/atlas_latency.rs`) are run against the plugin before the switch, with unchanged limits |
+| R5 | Pages get slower: up to three HTTP calls for each leaf (K1, K4, K5) | Not measured. The existing latency tests (`crates/epigraph-api/tests/atlas_latency_gate.rs`, `services/explorer/tests/atlas_latency.rs`) are run against the plugin before the switch, with unchanged limits |
 | R6 | The plugin's copy of the relationship weights drifts from the engine's | A file of test vectors, exported from the engine and checked on both sides; a difference is reported, and no kernel change waits for it |
 | R7 | A build over REST takes too long or loads the kernel | Pages with a size limit; the kernel's rate limit applies to the account. A full trial build on realistic data is a condition of phase C |
 | R8 | Many tenancy changes at night, so no build finishes | The build retries once, then keeps the old run, which is withheld if outdated. The nightly reports it and alerts |
@@ -615,13 +634,13 @@ own right and do not depend on the plugin being finished.
 | # | Pull request | Tests that must pass |
 |---|---|---|
 | 0 | This document | link check |
-| 1 | **Kernel: theme upkeep leaves `atlas_nightly`.** A job of its own (details below); `unthemed_embedded_count` and `themes_over_member_cap` move to `ClaimThemeRepository` | the existing nightly theme tests against the new job; `atlas_nightly` no longer writes `claim_themes`; both jobs respect one lock; a map build that starts before the night's theme upkeep has finished waits or stops; emptied themes are still settled after a seal |
+| 1 | **Kernel: theme upkeep leaves `atlas_nightly`.** A job of its own (details below); `unthemed_embedded_count` and `themes_over_member_cap` move to `ClaimThemeRepository` | the existing nightly theme tests against the new job; `atlas_nightly` no longer writes `claim_themes`; both jobs respect one lock; a map build that starts before the night's theme upkeep has finished waits or stops, unless started by hand with the option to skip the check; a failed split is stored as finished with that result; emptied themes are still settled after a seal |
 | 2 | **Kernel: contract function and role** (one migration, undo script, authority snapshot, contract page) | own group, foreign group, deleted and deprovisioned group, a group of a kind without counters (no row), never-changed group, NULL counter; sealing a claim raises `left_n` of its set in the same transaction; PUBLIC cannot execute; undo restores the catalogue |
-| 3 | **Kernel: read routes K2 to K5** (K1 exists; K6 if C6 asks for it), one pull request each, and theme sets on `/graph/links` | a non-member gets nothing; a two-team member gets one set only; co-owned rows are not in a group's set; a two-team member gets names as the requested set may see them; a sealed claim comes without text; belief rows outside the requested set are left out; K3 lists a theme that the caller did not name; a cursor walk returns each row once; vectors need the new scope; a revoked token is refused |
+| 3 | **Kernel: read routes K2 to K5** (K1 exists; K6 if C6 asks for it), one pull request each, and theme sets on `/graph/links` | a non-member gets nothing; a two-team member gets one set only; co-owned rows are not in a group's set; a two-team member gets names as the requested set may see them; a sealed claim and its evidence come without text; belief rows outside the requested set are left out; K3 lists a theme that the caller did not name; a cursor walk returns each row once; vectors need the new scope; a revoked token is refused |
 | 4 | **Plugin: workspace, ledger, contract check, `migrate`, `verify`** | no kernel crate in the dependency tree; plugin-integration.md covers a plugin in this repository (C1); no start when an entry of the contract is missing; the kernel's migrator still runs on the shared database |
 | 5 | **Plugin: tables and undo script** | row security with two teams; the serving login cannot read `claims`; up, down and up again gives the same catalogue |
-| 6 | **Plugin: contract crate, computation and builders on REST** | the existing builder tests, moved; the same input gives the same document as the kernel's builder, except that agents carry no name; the four conditions of section 6, each with a version that breaks it (for the fourth: a carried theme with a row that left, and one with a changed label); no map for a group of a kind without counters |
-| 7 | **Plugin: routes, and the cross-process privacy test** (below) | the existing route tests, moved; the four properties of section 3.2; latency limits |
+| 6 | **Plugin: contract crate, computation and builders on REST** | the existing builder tests, moved; the same input gives the same document as the kernel's builder, except that agents carry the placeholder label; the four conditions of section 6, each with a version that breaks it (for the fourth: a carried theme with a row that left, and one with a changed label); no map for a group of a kind without counters; the clean-up deletes the maps of an ended group, and nothing after a failed call or when a team removed the builder's account |
+| 7 | **Plugin: routes, and the cross-process privacy test** (below) | the existing route tests, moved; the four properties of section 3.2; a leaf is served without the overlay when K5 fails and refused when K4 fails; latency limits |
 | 8 | **Explorer: `EPIGRAPH_ATLAS_URL`** | unset means no change; set, every Atlas page works with a plugin; plugin down gives a clear message; parity of both sources on one data set, the per-reader placement included unless C6 drops it |
 | | *Switch (phase D), then the overlap of C9* | |
 | 9 | **Kernel: remove routes, builders, crates, hooks** (sections 3.2 to 3.5), and the `layout` block | a search for `atlas` in `crates/` finds only migration history; `readable_set_epochs` tests unchanged |
@@ -631,7 +650,10 @@ own right and do not depend on the plugin being finished.
 
 - *Order, not only a lock.* One lock keeps the two jobs apart but does not say which
   goes first. The map build checks that this night's theme upkeep is complete.
-  Otherwise a theme that was just split keeps its old grouping for a night.
+  Otherwise a theme that was just split keeps its old grouping for a night. Step 1
+  therefore stores when the upkeep last finished and with what result. A failed split
+  counts as finished and is reported, as today. A build started by hand can skip the
+  check with an explicit option.
 - *One path for assignment.* `bin/assign_unthemed_themes.rs` already assigns claims
   to themes, without a lock. The job takes over its code and the lock, and the
   separate program is retired or becomes a call of the job.
