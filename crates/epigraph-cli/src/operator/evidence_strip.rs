@@ -20,8 +20,11 @@
 //! claim, not a proof. So a row of either is HELD unless its old signature
 //! verifies under a key of its signer that the claim and edge verifiers admit
 //! for the row's date ([`admitted_signature_keys`]): not a revoked or pending
-//! key, nor one outside its window. A key that is any agent's `seed-derived`
-//! or placeholder key proves nothing, whatever row carries it.
+//! key, nor one outside its window. The key must also be one only its holder
+//! can have: one that is any agent's `seed-derived` or placeholder key proves
+//! nothing, whatever row carries it, and neither does one an agent's recorded
+//! name, ORCID or model and prompt hash gives, or a former built-in default,
+//! whatever its `key_kind` says (`Holder::gives`).
 //!
 //! Both only when no paper row under the row's DOI (every stored spelling,
 //! every scope) has a licence that permits retention
@@ -147,12 +150,16 @@ use super::licence_text::{self, Reading};
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
 use epigraph_crypto::{
-    AgentSigner, ContentHasher, SignatureScheme, SignatureVerifier, SignedEntity,
+    keypair_from_llm_agent_prehashed, AgentSigner, ContentHasher, SignatureScheme,
+    SignatureVerifier, SignedEntity,
 };
+use epigraph_db::repos::agent::KEY_KIND_SEED_DERIVED;
 use epigraph_db::repos::agent_key::{admitted_signature_keys, KeyAdmissionEnd, KeyLifecycle};
+use epigraph_db::repos::agent_lookup::derived_key_evidence;
 use epigraph_db::repos::paper::{
     canonical_document_key, document_identity_key, is_bare_doi, is_placeholder_document_key,
 };
+use epigraph_db::repos::system_agent::SystemAgentRole;
 use epigraph_db::AgentKeyRepository;
 use epigraph_ingest::common::licence::withheld_passage_body;
 use epigraph_ingest::document::builder::NOT_SOURCE_VERIFIABLE;
@@ -165,6 +172,10 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use uuid::Uuid;
+
+/// The name the default signer of `ingest-document` was derived from before
+/// backlog bfc2eff8 removed it (`keypair_from_name`).
+pub const LEGACY_DEFAULT_SIGNER_NAME: &str = "document-ingest-cli";
 
 /// The manifest's `manifest` key.
 pub const OPERATION: &str = "strip-evidence-passages";
@@ -1058,6 +1069,8 @@ pub struct Bare {
 struct AgentKeys {
     /// `agents.public_key`, when it is a signature verifier.
     bare: Option<Vec<u8>>,
+    /// `agents.public_key`, when it is `seed-derived`: it verifies nothing.
+    seed: Option<Vec<u8>>,
     /// (key, type, status, valid from, valid until) of each `agent_keys` row.
     rows: Vec<KeyRow>,
 }
@@ -1078,20 +1091,58 @@ struct SignerKeys {
     /// whatever row carries them: anyone can compute the private half of the
     /// first, and the second has none.
     no_proof: HashSet<Vec<u8>>,
+    /// Those of them that [`Holder::gives`].
+    derived: HashSet<Vec<u8>>,
+}
+
+/// An agent holding a key, and what its row records that a key may be derived
+/// from.
+#[derive(Debug, sqlx::FromRow)]
+struct Holder {
+    id: Uuid,
+    public_key: Vec<u8>,
+    key_kind: String,
+    display_name: Option<String>,
+    orcid: Option<String>,
+    llm_model: Option<String>,
+    llm_prompt_hash: Option<String>,
+}
+
+impl Holder {
+    /// Whether `key` is the one this agent's recorded name (as an author's or
+    /// an organisation's), ORCID or model and prompt hash gives. `key_kind`
+    /// does not say so of every such key: rows older than it read `ed25519`.
+    /// A name or prompt changed since is not recognised.
+    fn gives(&self, key: &[u8]) -> bool {
+        let org = self
+            .display_name
+            .as_deref()
+            .map(|name| format!("org:{}", name.trim()));
+        let (by_name, by_orcid) =
+            derived_key_evidence(key, self.display_name.as_deref(), self.orcid.as_deref());
+        by_name
+            || by_orcid
+            || derived_key_evidence(key, org.as_deref(), None).0
+            || matches!(
+                (&self.llm_model, &self.llm_prompt_hash),
+                (Some(model), Some(prompt))
+                    if keypair_from_llm_agent_prehashed(model, prompt).public_key().as_slice() == key
+            )
+    }
+}
+
+/// Whether `key` is a built-in default: the document ingest's, or a system
+/// agent's from before it had one of its own.
+fn is_builtin_key(key: &[u8]) -> bool {
+    derived_key_evidence(key, Some(LEGACY_DEFAULT_SIGNER_NAME), None).0
+        || SystemAgentRole::REGISTRABLE
+            .iter()
+            .any(|role| role.legacy_public_key().as_slice() == key)
 }
 
 async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::Result<SignerKeys> {
     let agents: Vec<Uuid> = agents.iter().copied().collect();
     let mut out = SignerKeys::default();
-    let bare: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, public_key FROM public.agents WHERE id = ANY($1) AND key_kind = 'ed25519'",
-    )
-    .bind(&agents)
-    .fetch_all(&mut *conn)
-    .await?;
-    for (agent, key) in bare {
-        out.of.entry(agent).or_default().bare = Some(key);
-    }
     type Row = (
         Uuid,
         Vec<u8>,
@@ -1099,13 +1150,10 @@ async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::
         String,
         DateTime<Utc>,
         Option<DateTime<Utc>>,
-        bool,
     );
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT k.agent_id, k.public_key, lower(btrim(k.key_type)), lower(btrim(k.status)), \
-                k.valid_from, k.valid_until, \
-                EXISTS (SELECT 1 FROM public.agents a \
-                         WHERE a.public_key = k.public_key AND a.key_kind <> 'ed25519') \
+                k.valid_from, k.valid_until \
            FROM public.agent_keys k \
           WHERE k.agent_id = ANY($1) \
             AND lower(btrim(k.key_type)) IN ('signing', 'identity-legacy') \
@@ -1114,12 +1162,39 @@ async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::
     .bind(&agents)
     .fetch_all(&mut *conn)
     .await?;
-    for (agent, key, key_type, status, from, until, no_proof) in rows {
-        if no_proof {
-            out.no_proof.insert(key.clone());
-        }
+    let enrolled: Vec<&[u8]> = rows.iter().map(|row| row.1.as_slice()).collect();
+    // The agents themselves, and those whose own key one of them enrolled.
+    let holders: Vec<Holder> = sqlx::query_as(
+        "SELECT id, public_key, key_kind, display_name, orcid, \
+                properties->>'llm_model' AS llm_model, \
+                properties->>'llm_prompt_hash' AS llm_prompt_hash \
+           FROM public.agents WHERE id = ANY($1) OR public_key = ANY($2)",
+    )
+    .bind(&agents)
+    .bind(&enrolled)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (agent, key, key_type, status, from, until) in rows {
         let keys = out.of.entry(agent).or_default();
         keys.rows.push((key, key_type, status, from, until));
+    }
+    for holder in &holders {
+        if holder.key_kind != "ed25519" {
+            out.no_proof.insert(holder.public_key.clone());
+            if holder.key_kind == KEY_KIND_SEED_DERIVED && agents.contains(&holder.id) {
+                out.of.entry(holder.id).or_default().seed = Some(holder.public_key.clone());
+            }
+        } else if agents.contains(&holder.id) {
+            out.of.entry(holder.id).or_default().bare = Some(holder.public_key.clone());
+        }
+    }
+    for (agent, own) in &out.of {
+        for key in own.bare.iter().chain(own.rows.iter().map(|row| &row.0)) {
+            let gives = |h: &Holder| (h.id == *agent || h.public_key == *key) && h.gives(key);
+            if is_builtin_key(key) || holders.iter().any(gives) {
+                out.derived.insert(key.clone());
+            }
+        }
     }
     Ok(out)
 }
@@ -1133,6 +1208,8 @@ enum Proof {
     NoKey,
     /// Under a key anyone can compute.
     Computable,
+    /// Under a key derived from what is recorded of an agent.
+    Derived,
     /// Under a key of that agent the signature verifiers do not admit for the
     /// row's date.
     NotAdmitted,
@@ -1171,6 +1248,7 @@ impl Proof {
         let Some(key) = own
             .bare
             .iter()
+            .chain(&own.seed)
             .chain(own.rows.iter().map(|row| &row.0))
             .find(|key| signed_by(key))
         else {
@@ -1178,6 +1256,9 @@ impl Proof {
         };
         if keys.no_proof.contains(key) {
             return Self::Computable;
+        }
+        if keys.derived.contains(key) {
+            return Self::Derived;
         }
         let rows: Vec<KeyLifecycle<'_>> = own
             .rows
@@ -1209,6 +1290,10 @@ impl Proof {
             Self::Computable => {
                 Some("not provably its signer's: signed under a key anyone can compute")
             }
+            Self::Derived => Some(
+                "not provably its signer's: signed under a key derived from a recorded name, \
+                 ORCID or model, or a former default",
+            ),
             Self::NotAdmitted => Some(
                 "not provably its signer's: signed under a key of that agent that is revoked, \
                  pending, or outside its window at the row's date",
@@ -2176,11 +2261,11 @@ mod tests {
         let key = AgentSigner::from_bytes(&[9; 32]).unwrap();
         let own = AgentKeys {
             bare: Some(key.public_key().to_vec()),
-            rows: Vec::new(),
+            ..AgentKeys::default()
         };
         let keys = SignerKeys {
             of: HashMap::from([(signer, own)]),
-            no_proof: HashSet::new(),
+            ..SignerKeys::default()
         };
         let hash = ContentHasher::hash(b"a passage");
         let paper = |title: &str, licence: Option<&str>, visibility: &str, owner| {

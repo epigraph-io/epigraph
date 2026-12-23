@@ -1591,10 +1591,11 @@ async fn a_body_signed_under_a_seed_derived_key_is_held(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("seed-derived");
-    let dry = run_op(&pool, &args).await;
-    assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
-
     let held = |id| format!("signed under a key anyone can compute: 1 (e.g. {id})\n");
+    let dry = run_op(&pool, &args).await;
+    for line in ["to_strip: 0\n", &held(id)] {
+        assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+    }
     for key_type in ["identity-legacy", "signing"] {
         let row = format!("'{key_type}', 'active', now() - interval '1 day', NULL, NULL");
         only_key(&pool, cli, &cli_key, &row).await;
@@ -1604,7 +1605,12 @@ async fn a_body_signed_under_a_seed_derived_key_is_held(pool: PgPool) {
         }
     }
 
-    // Nor when another agent enrolled it.
+    // Nor when another agent enrolled it, with no row left that names its own.
+    sqlx::query("DELETE FROM evidence WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("the first row");
     guard(&pool, "DISABLE").await;
     let id = old_row(&pool, claim, (other, &cli_key), CLOSED, "Page 2", PASSAGE).await;
     guard(&pool, "ENABLE").await;
@@ -1615,6 +1621,109 @@ async fn a_body_signed_under_a_seed_derived_key_is_held(pool: PgPool) {
     let dry = run_op(&pool, &args).await;
     for line in ["to_strip: 0\n", &held(id)] {
         assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+    }
+}
+
+/// A key proves its signer only when nobody but its holder can have it. One
+/// that a recorded name, ORCID or model and prompt gives, or that was a
+/// built-in default, holds its row under a reason of its own, on an agent
+/// whose `key_kind` says nothing of it and on another that enrolled it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_signer_is_proven_only_by_a_key_of_its_own(pool: PgPool) {
+    use epigraph_crypto::did_key::{keypair_from_name, keypair_from_orcid};
+    use epigraph_crypto::keypair_from_llm_agent_prehashed;
+    let dir = scratch();
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-own-key").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: own key").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    let prompt = blake3::hash(b"prompt").to_hex().to_string();
+    let orcid = "0000-0002-1825-0097";
+    let own = AgentSigner::from_bytes(&[94; 32]).unwrap();
+    let model = keypair_from_llm_agent_prehashed("m", &prompt);
+    // (key, name, ORCID, model recorded), whether it proves
+    let cases = [
+        (
+            keypair_from_name("Wren Halloway"),
+            "Wren Halloway",
+            None,
+            false,
+            false,
+        ),
+        (
+            keypair_from_name("org:Halloway Lab"),
+            "Halloway Lab",
+            None,
+            false,
+            false,
+        ),
+        (
+            keypair_from_orcid(orcid),
+            "W. H.",
+            Some(orcid),
+            false,
+            false,
+        ),
+        (
+            keypair_from_name("document-ingest-cli"),
+            "Loader",
+            None,
+            false,
+            false,
+        ),
+        (
+            keypair_from_name("workflow-ingest-system"),
+            "Flows",
+            None,
+            false,
+            false,
+        ),
+        (model, "model", None, true, false),
+        (own, "Wren H", Some("0000-0001-5109-3700"), true, true),
+    ];
+    let mut signers = Vec::new();
+    for (key, name, orcid, llm, _) in &cases {
+        let properties = match llm {
+            true => json!({"llm_model": "m", "llm_prompt_hash": prompt}),
+            false => json!({}),
+        };
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO agents (public_key, agent_type, key_kind, display_name, orcid, \
+                                 properties) \
+             VALUES ($1, 'system', 'ed25519', $2, $3, $4) RETURNING id",
+        )
+        .bind(key.public_key().to_vec())
+        .bind(name)
+        .bind(orcid)
+        .bind(properties)
+        .fetch_one(&pool)
+        .await
+        .expect("signer agent");
+        signers.push(id);
+    }
+    let body = marker("T", CLOSED);
+    let label = "signed under a key derived from a recorded name, ORCID or model, or a former \
+                 default: 1 (e.g. ";
+    let (other, _, _) = signer(&pool, &dir, 95).await;
+    for ((key, name, _, _, proves), id) in cases.iter().zip(signers) {
+        for by in [id, other] {
+            if by == other {
+                let row = "'signing', 'active', now() - interval '1 day', NULL, NULL";
+                only_key(&pool, other, key, row).await;
+            }
+            guard(&pool, "DISABLE").await;
+            let row = old_row(&pool, claim, (by, key), CLOSED, "level_1", &body).await;
+            guard(&pool, "ENABLE").await;
+            let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+            let strips = format!("to_strip: {}\n", u8::from(*proves));
+            assert!(dry.stdout.contains(&strips), "{name}: {}", dry.show());
+            let held = dry.stdout.contains(&format!("{label}{row})"));
+            assert_eq!(held, !proves, "{name}: {}", dry.show());
+            sqlx::query("DELETE FROM evidence WHERE id = $1")
+                .bind(row)
+                .execute(&pool)
+                .await
+                .expect("the next case");
+        }
     }
 }
 

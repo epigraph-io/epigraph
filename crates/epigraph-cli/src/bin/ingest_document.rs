@@ -26,6 +26,7 @@ use std::path::PathBuf;
 
 use anyhow::{anyhow, Context};
 use clap::Parser;
+use epigraph_cli::operator::evidence_strip::LEGACY_DEFAULT_SIGNER_NAME;
 use epigraph_crypto::AgentSigner;
 use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_mcp::embed::McpEmbedder;
@@ -239,10 +240,6 @@ fn agent_key_text(
         (None, None) => Ok(None),
     }
 }
-
-/// The name the pre-bfc2eff8 default signer was derived from. Its key is
-/// `BLAKE3("author:document-ingest-cli")`, so anyone can compute it.
-const LEGACY_DEFAULT_SIGNER_NAME: &str = "document-ingest-cli";
 
 /// The signer for `agent_key` (the key text, from whichever source).
 ///
