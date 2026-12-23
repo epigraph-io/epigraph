@@ -1744,9 +1744,10 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "privatization.rs",
         "restore_plan_workflows_conn",
-        "WRITE of `workflows` tenancy back to the pre-image the plan's own `item.apply` audit \
-         rows recorded, plus an `item.revert` audit row each. Only rows still carrying the \
-         plan's stamp are restored, the rule `restore_claims_conn` follows; a viewer predicate \
+        "WRITE of `workflows` tenancy back to the pre-image an `item.apply` audit row recorded: \
+         this plan's own, or an earlier plan's whose revert had to leave the row private over a \
+         claim this run put back. Plus an `item.revert` audit row each. Only rows still carrying \
+         the target group's stamp are restored, the rule `restore_claims_conn` follows; a viewer predicate \
          would narrow a revert to what somebody can already see. Runs in the revert handler's \
          maintenance transaction once every claim is back.",
     ),

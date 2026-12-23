@@ -1003,7 +1003,9 @@ async fn run_batch(
         // The plan's `workflows` rows go back LAST, in the transaction that
         // finds every claim restored (ruling R-98 Q8(a)): an interrupted or
         // aborted revert leaves a moved row private, never public over private
-        // claims. A no-op on apply, and on a re-run of this drain.
+        // claims. Rows an earlier plan's revert had to leave go back here too,
+        // if this one brought their last claim back. A no-op on apply, and on a
+        // re-run of this drain.
         if direction == Direction::Revert {
             PrivatizationRepository::restore_plan_workflows_conn(
                 &mut tx,

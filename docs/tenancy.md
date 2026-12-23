@@ -2685,8 +2685,14 @@ moved it then puts it back. If the older plan was reverted first, it is done and
 has left the claim private. Publish such a claim with the publish act
 (`publicize_claims`); no revert brings it back.
 
-A `workflows` row stays private while one of its claims was left private this
-way; an `item.skip` audit row records it.
+**A `workflows` row** stays private while a claim it executes at levels 0 to 2 is
+private at the end of the revert, whoever keeps it private. A claim that was
+already private when the plan was previewed does not count. An `item.skip` audit
+row under the plan records that the row stayed. It goes back to where it was when
+a later revert into the same group puts one of its claims back and no other
+claim holds it. Publishing the claims one by one does not move the row: to bring
+it back then, preview a plan over one of its claims in the same group, apply it
+and revert it.
 
 Before you revert a plan over claims that an operator re-owned in bulk since the
 apply, compare where those claims stand now with the plan's items, and settle

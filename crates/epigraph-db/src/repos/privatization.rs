@@ -3613,10 +3613,22 @@ impl PrivatizationRepository {
     /// that still carries this plan's stamp, `('group', target_group_id)`, is
     /// restored; a row some later decision re-tenanted is left alone.
     ///
-    /// A row also stays while a claim of its plan (levels 0..2) that this plan
-    /// moved was left private by the revert
-    /// ([`Self::revertible_plan_items_conn`]): the row would name a private
-    /// step to every reader. It gets an `item.skip` audit row instead.
+    /// A row also stays while a claim it executes (levels 0..2) that was public
+    /// when the plan was previewed is private NOW, whoever keeps it so: the
+    /// row would name a private step to every reader. It gets an `item.skip`
+    /// audit row instead.
+    ///
+    /// # A row an EARLIER revert left is restored here too
+    ///
+    /// Such a row has no revert of its own left to run: its plan is done. So
+    /// this also takes the rows whose newest record under another plan is that
+    /// `item.skip`, if they execute a claim this plan has just put back, and
+    /// asks the same question of them. The pre-image is the other plan's, and
+    /// so is the `item.revert` row, under this run's actor and correlation id.
+    /// Both plans moved rows into the one `target_group_id` this run's
+    /// dispatcher administers, and the other plan's revert was itself
+    /// dispatched by an admin of it, so this carries out a decision already
+    /// made and takes no new one.
     ///
     /// The revert handler calls this once its claims are all back (the batch
     /// that finds no `applied` item left), so an interrupted or aborted revert
@@ -3634,29 +3646,55 @@ impl PrivatizationRepository {
     ) -> Result<u64, DbError> {
         let restored: Vec<Uuid> = sqlx::query_scalar(
             r#"
-            WITH recorded AS (
+            WITH own AS (
                 SELECT DISTINCT ON (a.entity_id)
-                       a.entity_id, a.before_visibility, a.before_owner_group_id
+                       a.plan_id, a.entity_id, a.before_visibility, a.before_owner_group_id
                   FROM public.privatization_audit a
                  WHERE a.plan_id = $1 AND a.kind = 'workflow' AND a.action = 'item.apply'
                    AND a.entity_id IS NOT NULL
                    AND a.before_visibility IS NOT NULL
                    AND a.before_owner_group_id IS NOT NULL
                  ORDER BY a.entity_id, a.id
+            ), left_before AS (
+                SELECT DISTINCT ON (a.entity_id)
+                       a.plan_id, a.entity_id, a.before_visibility, a.before_owner_group_id
+                  FROM public.privatization_audit a
+                 WHERE a.plan_id <> $1 AND a.kind = 'workflow' AND a.action = 'item.apply'
+                   AND a.before_visibility IS NOT NULL
+                   AND a.before_owner_group_id IS NOT NULL
+                   AND a.entity_id IN (
+                       SELECT e.source_id
+                         FROM public.edges e
+                         JOIN public.privatization_plan_items i
+                           ON i.plan_id = $1 AND i.kind = 'claim' AND i.entity_id = e.target_id
+                          AND i.state = 'reverted'
+                        WHERE e.source_type = 'workflow' AND e.target_type = 'claim'
+                          AND e.relationship = 'executes')
+                   AND a.entity_id NOT IN (SELECT o.entity_id FROM own o)
+                   AND 'item.skip' = (
+                       SELECT l.action FROM public.privatization_audit l
+                        WHERE l.entity_id = a.entity_id AND l.kind = 'workflow'
+                          AND l.plan_id = a.plan_id
+                        ORDER BY l.id DESC
+                        LIMIT 1)
+                 ORDER BY a.entity_id, a.id DESC
+            ), recorded AS (
+                SELECT * FROM own UNION ALL SELECT * FROM left_before
             ), stamped AS (
-                SELECT w.id, r.before_visibility, r.before_owner_group_id,
+                SELECT w.id, r.plan_id, r.before_visibility, r.before_owner_group_id,
                        EXISTS (
                            SELECT 1
                              FROM public.edges e
                              JOIN public.claims c ON c.id = e.target_id
                              JOIN public.privatization_plan_items i
-                               ON i.plan_id = $1 AND i.kind = 'claim' AND i.entity_id = c.id
+                               ON i.plan_id IN ($1, r.plan_id) AND i.kind = 'claim'
+                              AND i.entity_id = c.id
                             WHERE e.source_id = w.id
                               AND e.source_type = 'workflow' AND e.target_type = 'claim'
                               AND e.relationship = 'executes'
                               AND btrim(c.properties->>'level') ~ '^[+]?0*[0-2]$'
                               AND c.visibility <> 'public'
-                              AND i.error = ANY($5)) AS held
+                              AND i.before_visibility = 'public') AS held
                   FROM public.workflows w
                   JOIN recorded r ON r.entity_id = w.id
                  WHERE w.visibility = 'group' AND w.owner_group_id = $2
@@ -3669,20 +3707,20 @@ impl PrivatizationRepository {
                         after_visibility, after_owner_group_id, correlation_id)
                 SELECT $1, $3, 'item.skip', 'workflow', k.id, 'group', $2, 'group', $2, $4
                   FROM stamped k
-                 WHERE k.held
+                 WHERE k.held AND k.plan_id = $1
             ), restored AS (
                 UPDATE public.workflows w
                    SET visibility = k.before_visibility,
                        owner_group_id = k.before_owner_group_id
                   FROM stamped k
                  WHERE w.id = k.id AND NOT k.held
-                RETURNING w.id, k.before_visibility, k.before_owner_group_id
+                RETURNING w.id, k.plan_id, k.before_visibility, k.before_owner_group_id
             )
             INSERT INTO public.privatization_audit
                    (plan_id, actor_agent_id, action, kind, entity_id,
                     before_visibility, before_owner_group_id,
                     after_visibility, after_owner_group_id, correlation_id)
-            SELECT $1, $3, 'item.revert', 'workflow', r.id, 'group', $2,
+            SELECT r.plan_id, $3, 'item.revert', 'workflow', r.id, 'group', $2,
                    r.before_visibility, r.before_owner_group_id, $4
               FROM restored r
             RETURNING entity_id
@@ -3692,10 +3730,6 @@ impl PrivatizationRepository {
         .bind(target_group_id)
         .bind(actor_agent_id)
         .bind(correlation_id)
-        .bind(vec![
-            SkipReason::DecidedLater.text(),
-            SkipReason::LeftTarget.text(),
-        ])
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
