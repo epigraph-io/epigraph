@@ -1230,6 +1230,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "Connection::begin",
             "PrivatizationRepository::create_previewed_plan",
+            "PrivatizationRepository::plan_conflicts_conn",
+            "PrivatizationRepository::public_items_of_other_groups_conn",
             "PrivatizationRepository::select",
             "authors_losing_own_claims",
             "boundary_edge_counts",
@@ -1257,6 +1259,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "get_plan",
         &[
             "PrivatizationRepository::item_state_counts_conn",
+            "PrivatizationRepository::skipped_item_counts_conn",
             "lifecycle_served",
             "require_plan_authority",
         ],
@@ -1278,6 +1281,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PrivatizationRepository::list_plans_conn",
             "lifecycle_served",
         ],
+    ),
+    // lifecycle: called by `apply_plan` after its authority check. The verdict is
+    // read on the maintenance connection; the refusal lists only the conflicting
+    // claims the actor's own viewer reads, and counts the rest.
+    (
+        "privatization.rs",
+        "refuse_unresolved_conflicts",
+        &["maintenance"],
     ),
     (
         "privatization.rs",

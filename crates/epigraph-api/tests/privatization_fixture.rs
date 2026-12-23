@@ -530,3 +530,58 @@ pub async fn plan_shape(pool: &PgPool, plan_id: Uuid) -> (String, String, i32, i
     .await
     .expect("read the plan shape")
 }
+
+/// Run one of migration 206's visibility acts as the actor, on a session
+/// stamped as the route stamps it, and return its outcome for `claim`.
+///
+/// `statement` takes the claim array as `$1` and returns the outcome.
+pub async fn visibility_act(pool: &PgPool, world: &World, statement: &str, claim: Uuid) -> String {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(
+        "SELECT set_config('epigraph.principal_id', $1, true), \
+                set_config('epigraph.group_ids', $2, true), \
+                set_config('epigraph.writable_group_ids', $2, true)",
+    )
+    .bind(world.actor.to_string())
+    .bind(world.target_group.to_string())
+    .execute(&mut *tx)
+    .await
+    .expect("stamp the session");
+    let outcome: String = sqlx::query_scalar(statement)
+        .bind(vec![claim])
+        .fetch_one(&mut *tx)
+        .await
+        .expect("the visibility act");
+    tx.commit().await.expect("commit");
+    outcome
+}
+
+/// Publish `claim` with the shipped `epigraph_publicize_claims`.
+pub async fn publicize(pool: &PgPool, world: &World, claim: Uuid) {
+    let outcome = visibility_act(
+        pool,
+        world,
+        "SELECT outcome FROM public.epigraph_publicize_claims($1::uuid[], 'test')",
+        claim,
+    )
+    .await;
+    assert_eq!(outcome, "publicized", "CALIBRATION");
+    assert_eq!(tenancy(pool, claim).await.0, "public", "CALIBRATION");
+}
+
+/// Dispatch and run `plan` in `to_state`'s direction; the job's output.
+pub async fn run_plan(
+    pool: &PgPool,
+    world: &World,
+    scoped: &Arc<ScopedPool>,
+    plan: Uuid,
+    to_state: &str,
+) -> serde_json::Value {
+    let correlation = dispatch(pool, world, plan, to_state).await;
+    let result = if to_state == "applying" {
+        run_apply(scoped, &apply_job(plan, world.actor, &correlation), 50).await
+    } else {
+        run_revert(scoped, &revert_job(plan, world.actor, &correlation), 50).await
+    };
+    result.expect("the job must run to its end").output
+}
