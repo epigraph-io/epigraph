@@ -974,7 +974,10 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// `assign_claim_to_frame` (`routes/crud.rs` 10 -> 4) and `create_perspective`
 /// (`routes/perspective.rs` 1 -> 0, key DELETED: `HIGH_WATER_FILES` falls by
 /// one with it) each write on one `AppState::write_as` transaction.
-const HIGH_WATER: usize = 45;
+/// 45 -> 44 (backlog 02962931): `revoke_claim_signature` runs on the caller's
+/// `AppState::write_as` transaction (`routes/revoke_signature.rs` 1 -> 0, key
+/// DELETED: `HIGH_WATER_FILES` falls by one with it).
+const HIGH_WATER: usize = 44;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1060,7 +1063,8 @@ const HIGH_WATER: usize = 45;
 /// 23 -> 22 when `routes/conflicts.rs` reached zero (backlog 30c84267).
 /// 22 -> 21 when `routes/activities.rs` reached zero (backlog 30c84267).
 /// 21 -> 20 when `routes/perspective.rs` reached zero.
-const HIGH_WATER_FILES: usize = 20;
+/// 20 -> 19 when `routes/revoke_signature.rs` reached zero (backlog 02962931).
+const HIGH_WATER_FILES: usize = 19;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1364,7 +1368,9 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `EdgeRepository::claim_edges_for_reasoning` ({EDGE_VISIBILITY:e}), and the
     // handler took a `ViewerExtractor`. Pinned by
     // `epigraph-api/tests/reasoning_analyze_scoped_read.rs`.
-    ("routes/revoke_signature.rs", 1),
+    // `routes/revoke_signature.rs` was 1 and is GONE, not zeroed (backlog
+    // 02962931): the revocation runs on `AppState::write_as` through migration
+    // 443's `epigraph_revoke_claim_signature`.
     // `routes/search.rs` was 6 and is GONE, not zeroed: PR-29, conversion shard
     // 3. Two of the six were inline `sqlx::query*` statements in the handler
     // rather than repo calls; both kept their SQL where it was and changed only
@@ -1588,6 +1594,8 @@ fn the_scan_root_resolves_and_is_not_empty() {
     // (backlog a9ef44ac); conversions lowered it further (backlog 30c84267).
     // The exact-match test below still checks every key.
     let measured = measure();
+    // The floor follows the burn-down (40 files left when it went 40 -> 30);
+    // it only tells a broken scanner from a shrinking register.
     assert!(
         measured.len() > 20,
         "expected >20 files to carry at least one {NEEDLE} site; found {}. \

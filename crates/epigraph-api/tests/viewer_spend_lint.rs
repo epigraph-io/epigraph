@@ -1458,6 +1458,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "recall_with_context",
         &["recall_with_context_query_embedding"],
     ),
+    // write: migration 443's SECURITY DEFINER on a transaction stamped from
+    // this viewer. It takes the revoker from the stamp, re-checks the grant on
+    // the token's client record and applies the read rule to both claim ids.
+    (
+        "revoke_signature.rs",
+        "revoke_claim_signature",
+        &["ClaimSignatureRevocationRepository::revoke_conn"],
+    ),
     // The Rulings Docket write path (backlog f717ae8c) left this directory
     // for `epigraph-service`'s `rulings_docket::record` (backlog 3ed8be55),
     // whose doc carries the reasons its gate's and write's unviewed calls had
