@@ -380,3 +380,42 @@ async fn a_revoked_canonical_client_is_reported_and_not_rewritten(pool: PgPool) 
     .unwrap();
     assert_eq!(rows, vec![(revoked, vec!["claims:read".to_string()])]);
 }
+
+/// The three clients are provisioned together or not at all: when a later
+/// client cannot be written, no earlier one is left behind without the caller
+/// ever having been given its secret. The re-run then creates all three.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failure_on_a_later_client_leaves_no_client_behind(pool: PgPool) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.refuse_wo() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'injected failure'; END $$; \
+         CREATE TRIGGER refuse_wo BEFORE INSERT ON public.oauth_clients FOR EACH ROW \
+         WHEN (NEW.client_name = 'epigraph-wo') EXECUTE FUNCTION public.refuse_wo()",
+    )
+    .execute(&pool)
+    .await
+    .expect("inject");
+    let err = bootstrap_canonical_clients(&pool, LEGAL_NAME, LEGAL_EMAIL, None)
+        .await
+        .expect_err("the third client cannot be written");
+    assert!(format!("{err:#}").contains("injected failure"), "{err:#}");
+    assert_eq!(
+        clients_snapshot(&pool).await,
+        Vec::<String>::new(),
+        "a client whose secret was never returned is not stored"
+    );
+
+    sqlx::raw_sql("DROP TRIGGER refuse_wo ON public.oauth_clients")
+        .execute(&pool)
+        .await
+        .expect("clear");
+    let outcomes = bootstrap_canonical_clients(&pool, LEGAL_NAME, LEGAL_EMAIL, None)
+        .await
+        .expect("re-run");
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| matches!(o, ClientOutcome::Created { .. })),
+        "{outcomes:?}"
+    );
+}

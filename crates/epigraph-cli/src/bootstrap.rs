@@ -100,22 +100,32 @@ fn canonical_row<'a>(name: &str, rows: &'a [OAuthClientRow]) -> Result<Option<&'
 /// those routes with nothing in the release able to fix it. Re-running this
 /// binary is that fix, so it has to converge.
 ///
+/// All three in ONE transaction: a secret exists only in the returned outcome,
+/// so a client is stored only when this returns it. A failure on any of them
+/// stores none, and the re-run creates them all.
+///
 /// Returns one `ClientOutcome` per canonical name in declaration order.
 ///
 /// # Errors
 /// A canonical name is held by more than one unrevoked client, or by one that
 /// is not an approved service client (nothing is written then); or a statement
-/// failed.
+/// failed (nothing is written then either).
 pub async fn bootstrap_canonical_clients(
     pool: &PgPool,
     legal_entity_name: &str,
     legal_contact_email: &str,
     owner_client_id: Option<uuid::Uuid>,
 ) -> Result<Vec<ClientOutcome>> {
-    let mut conn = pool.acquire().await.context("acquire a connection")?;
+    let mut tx = pool.begin().await.context("open a transaction")?;
+    // `client_name` carries no unique constraint, so two runs on an empty
+    // instance would each find the names free. One at a time.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('epigraph.bootstrap_clients'))")
+        .execute(&mut *tx)
+        .await
+        .context("take the bootstrap lock")?;
     let mut existing = Vec::with_capacity(CANONICAL_CLIENT_NAMES.len());
     for name in CANONICAL_CLIENT_NAMES {
-        let rows = OAuthClientRepository::lock_by_client_name_conn(&mut conn, name)
+        let rows = OAuthClientRepository::lock_by_client_name_conn(&mut tx, name)
             .await
             .with_context(|| format!("query existing clients named {name}"))?;
         existing.push(canonical_row(name, &rows)?.cloned());
@@ -127,7 +137,7 @@ pub async fn bootstrap_canonical_clients(
 
         if let Some(row) = existing {
             let scopes_reconciled = row.status != "revoked"
-                && OAuthClientRepository::reconcile_scopes_by_id_conn(&mut conn, row.id, &scopes)
+                && OAuthClientRepository::reconcile_scopes_by_id_conn(&mut tx, row.id, &scopes)
                     .await
                     .with_context(|| format!("reconcile scopes for {name}"))?;
             outcomes.push(ClientOutcome::Existing {
@@ -145,8 +155,8 @@ pub async fn bootstrap_canonical_clients(
         let cs = hex::encode(secret_bytes);
         let hash: Hash = blake3::hash(&secret_bytes);
 
-        OAuthClientRepository::create(
-            pool,
+        OAuthClientRepository::create_conn(
+            &mut tx,
             &cid,
             Some(hash.as_bytes() as &[u8]),
             name,
@@ -170,5 +180,6 @@ pub async fn bootstrap_canonical_clients(
         });
     }
 
+    tx.commit().await.context("commit the canonical clients")?;
     Ok(outcomes)
 }

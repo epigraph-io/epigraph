@@ -74,6 +74,50 @@ impl OAuthClientRepository {
         legal_contact_email: Option<&str>,
         redirect_uris: Option<&[String]>,
     ) -> Result<Uuid, DbError> {
+        let mut conn = pool
+            .acquire()
+            .await
+            .map_err(|e| DbError::QueryFailed { source: e })?;
+        Self::create_conn(
+            &mut conn,
+            client_id,
+            client_secret_hash,
+            client_name,
+            client_type,
+            allowed_scopes,
+            granted_scopes,
+            status,
+            agent_id,
+            owner_id,
+            legal_entity_name,
+            legal_contact_email,
+            redirect_uris,
+        )
+        .await
+    }
+
+    /// [`Self::create`] on a connection the caller owns, so the row can be
+    /// written in the caller's transaction.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the insert fails.
+    #[instrument(skip(conn, client_secret_hash))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_conn(
+        conn: &mut sqlx::PgConnection,
+        client_id: &str,
+        client_secret_hash: Option<&[u8]>,
+        client_name: &str,
+        client_type: &str,
+        allowed_scopes: &[String],
+        granted_scopes: &[String],
+        status: &str,
+        agent_id: Option<Uuid>,
+        owner_id: Option<Uuid>,
+        legal_entity_name: Option<&str>,
+        legal_contact_email: Option<&str>,
+        redirect_uris: Option<&[String]>,
+    ) -> Result<Uuid, DbError> {
         let row: (Uuid,) = sqlx::query_as(
             r#"INSERT INTO oauth_clients
                 (client_id, client_secret_hash, client_name, client_type,
@@ -94,7 +138,7 @@ impl OAuthClientRepository {
         .bind(legal_entity_name)
         .bind(legal_contact_email)
         .bind(redirect_uris)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|e| DbError::QueryFailed { source: e })?;
         Ok(row.0)

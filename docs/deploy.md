@@ -1961,6 +1961,9 @@ revoke-client`, then re-run. A canonical client an operator suspended is
 reconciled and stays suspended (`status=suspended`); one an operator revoked
 is reported (`status=revoked`) and neither rewritten nor replaced.
 
+The three clients are written in one transaction. When the run fails, none was
+created and no secret was lost: fix the cause and re-run.
+
 The three names are reserved: `POST /oauth/register` answers 400 for them (any
 case, surrounding spaces ignored), `POST /api/v1/agents` refuses one as the
 display name of an agent with a login, and an external sign-in whose display
