@@ -2524,12 +2524,10 @@ async fn themes_a_seal_emptied_are_retired_or_reseeded_by_maintenance(pool: PgPo
                     .fetch_one(&mut *conn)
                     .await
                     .expect("count the themes with no centroid");
-            // A viewer that may not write the leftover member: rolled back, so
-            // the settle below starts from the same state.
-            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            // A viewer that may not write the leftover member: it re-seeds,
+            // which leaves only the retirement to the settle after it.
             let ungranted =
-                ClaimThemeRepository::settle_seal_emptied_themes(&mut tx, public, 1).await;
-            tx.rollback().await.expect("rollback");
+                ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, public, 1).await;
             let settled =
                 ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, viewer, 1).await;
             let again =
@@ -2540,14 +2538,17 @@ async fn themes_a_seal_emptied_are_retired_or_reseeded_by_maintenance(pool: PgPo
     assert_eq!(listed.expect("list"), want);
     assert_eq!(untouched, 3, "the listing writes nothing");
     assert_eq!(
-        ungranted.expect("settle without write authority").retired,
-        Vec::<Uuid>::new(),
+        ungranted.expect("settle without write authority"),
+        SettledThemes {
+            reseeded: vec![reseeded],
+            unrecorded: vec![fresh],
+            ..SettledThemes::default()
+        },
         "a theme keeps its row while it holds a member the viewer may not write"
     );
     assert_eq!(
         settled.expect("settle"),
         SettledThemes {
-            reseeded: vec![reseeded],
             retired: vec![retired],
             unthemed_claims: vec![left_behind],
             unrecorded: vec![fresh],
@@ -2610,6 +2611,11 @@ async fn settle_beside(
     let settle = tokio::spawn(async move {
         let (_scoped, viewer) = viewer_fixture::bypass(&settle_pool).await;
         let mut conn = settle_pool.acquire().await.expect("a connection");
+        // The settle pins its own isolation level.
+        sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+            .execute(&mut *conn)
+            .await
+            .expect("set the session's default");
         let me: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *conn)
             .await

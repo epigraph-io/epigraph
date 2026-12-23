@@ -1632,7 +1632,8 @@ impl ClaimThemeRepository {
     /// a member it may not write keeps that member and its row. The nightly
     /// passes its maintenance viewer, which may write every claim.
     ///
-    /// The transaction opens with [`PrivatizationRepository::begin_batch_conn`],
+    /// The transaction is its own (`conn` must not be in one), at READ
+    /// COMMITTED, and opens with [`PrivatizationRepository::begin_batch_conn`],
     /// as every privatization batch does: its lock timeout and statement
     /// timeout, then the one global batch lock, before the themes are listed.
     /// So a settle and a privatization batch never run at the same time, and
@@ -1655,7 +1656,12 @@ impl ClaimThemeRepository {
         viewer: &crate::visibility::Viewer,
         max_retired: usize,
     ) -> Result<SettledThemes, DbError> {
-        let mut tx = conn.begin().await.map_err(DbError::from)?;
+        // READ COMMITTED, whatever the login's default: above it the snapshot
+        // of the statement that waits for the lock would serve the listing too.
+        let mut tx = conn
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+            .map_err(DbError::from)?;
         // First: the listing below must be read under the batch lock.
         PrivatizationRepository::begin_batch_conn(&mut tx).await?;
         let found = Self::seal_emptied_themes(&mut tx).await?;
