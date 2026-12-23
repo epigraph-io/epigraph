@@ -10936,9 +10936,12 @@ impl ClaimRepository {
     /// - claims whose `supersedes` is already set have been merged or
     ///   deduplicated once; re-processing them would rewrite settled lineage.
     ///
-    /// Ordered by `created_at, id` so `offset` paging is stable across calls —
-    /// the sweep is resumable by design, since the corpus is far larger than
-    /// one invocation should touch.
+    /// Ordered by `created_at, id`, OLDEST first. The sweep is resumable by
+    /// design, since the corpus is far larger than one invocation should touch:
+    /// pass the last row of a page as `after` and the next page starts strictly
+    /// past it, whatever left the listing in between. `offset` counts rows of
+    /// the listing as it is now, so it is stable only while nothing leaves it;
+    /// a sweep that collapses claims shifts every later row down.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the query fails.
@@ -10948,6 +10951,7 @@ impl ClaimRepository {
         viewer: &crate::visibility::Viewer,
         agent_scope: Option<&[Uuid]>,
         labels_scope: Option<&[String]>,
+        after: Option<KeysetPosition>,
         offset: i64,
         limit: i64,
     ) -> Result<Vec<SweepCandidate>, DbError> {
@@ -10964,6 +10968,7 @@ impl ClaimRepository {
               AND ($1::uuid[] IS NULL OR agent_id = ANY($1))
               AND ($2::text[] IS NULL OR labels @> $2)
               AND ($5::bool OR visibility = 'public' OR owner_group_id = ANY($6::uuid[]))
+              AND ($7::timestamptz IS NULL OR (created_at, id) > ($7, $8::uuid))
             ORDER BY created_at, id
             LIMIT $3 OFFSET $4
             "#,
@@ -10973,6 +10978,8 @@ impl ClaimRepository {
             offset.max(0),
             viewer.bypass_bind(),
             viewer.group_bind().unwrap_or(&[]),
+            after.map(|p| p.created_at),
+            after.map(|p| p.id),
         )
         .fetch_all(executor)
         .await?;

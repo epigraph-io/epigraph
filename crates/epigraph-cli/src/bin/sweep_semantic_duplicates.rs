@@ -46,6 +46,7 @@
 
 use anyhow::{anyhow, bail, Context};
 use clap::Parser;
+use epigraph_db::repos::claim::KeysetPosition;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -76,7 +77,14 @@ struct Cli {
     #[arg(long)]
     limit: Option<i64>,
 
-    /// Page offset; pass the previous run's `next_offset` to continue.
+    /// Continue past a previous page: its `next_cursor`. Repeat until
+    /// `next_cursor` is null. The only way to page an --apply sweep without
+    /// skipping claims.
+    #[arg(long, value_name = "CURSOR", value_parser = parse_cursor, conflicts_with = "offset")]
+    after: Option<KeysetPosition>,
+
+    /// Page offset, for paging a dry run; pass the previous run's
+    /// `next_offset` to continue.
     #[arg(long)]
     offset: Option<i64>,
 
@@ -87,6 +95,11 @@ struct Cli {
     /// Restrict to claims carrying these labels (repeatable).
     #[arg(long = "label", value_name = "LABEL")]
     labels: Vec<String>,
+}
+
+fn parse_cursor(token: &str) -> Result<KeysetPosition, String> {
+    KeysetPosition::decode(token)
+        .ok_or_else(|| "not a cursor; pass a previous page's `next_cursor`".to_string())
 }
 
 #[tokio::main]
@@ -151,6 +164,7 @@ async fn main() -> anyhow::Result<()> {
         labels_scope: (!cli.labels.is_empty()).then(|| cli.labels.clone()),
         dry_run: Some(!cli.apply),
         limit: cli.limit,
+        after: cli.after,
         offset: cli.offset,
     };
     let report = epigraph_service::dedup_sweep::sweep(&mut session, &input, cli.acting_agent)

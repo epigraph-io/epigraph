@@ -19,8 +19,12 @@
 //!
 //! The sweep mutates lineage across agents, so `dry_run` defaults to `true`
 //! and must be turned off explicitly. Sweeping ~450k claims is many bounded
-//! calls by design, driven by cron with an advancing `offset`, which keeps
-//! each call's blast radius reviewable.
+//! calls by design, each resuming where the last one stopped, which keeps
+//! each call's blast radius reviewable: pass [`SweepResponse::next_cursor`]
+//! back as [`SweepInput::after`] until it is absent. A sweep that collapses
+//! claims takes them out of the listing it pages through, so a row offset
+//! would skip as many unswept claims as it collapsed; the cursor names the
+//! last claim scanned and skips none.
 //!
 //! # Where it runs (operator decision D9, batch W12a)
 //!
@@ -97,6 +101,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use epigraph_core::ClaimId;
+use epigraph_db::repos::claim::KeysetPosition;
 use epigraph_db::repos::maintenance_lock;
 use epigraph_db::{ClaimRepository, DuplicateProvenance};
 use epigraph_engine::admin_cascade::{
@@ -119,7 +124,12 @@ pub struct SweepInput {
     pub dry_run: Option<bool>,
     /// Page size. Default 500, clamped to `[1, 2000]`.
     pub limit: Option<i64>,
-    /// Page offset. Default 0; a negative offset is 0.
+    /// Resume strictly past this claim: a previous page's
+    /// [`SweepResponse::next_cursor`], decoded. Default: from the start.
+    pub after: Option<KeysetPosition>,
+    /// Page offset. Default 0; a negative offset is 0. Positional, so it can
+    /// page a dry run only (see the module doc); not to be combined with
+    /// `after`.
     pub offset: Option<i64>,
 }
 
@@ -557,8 +567,13 @@ pub struct SweepResponse {
     ///   committed, but the downstream belief re-derivation hit a non-fatal
     ///   error for one claim.
     pub failures: Vec<String>,
-    /// Offset to pass on the next call to continue the sweep.
-    pub next_offset: i64,
+    /// The cursor to pass as `after` on the next call to continue the sweep.
+    /// `None` when the page was not full: the listing ends here.
+    pub next_cursor: Option<String>,
+    /// Offset to pass on the next call to continue a dry run that pages by
+    /// `offset`. `None` when the run collapsed claims (the offset would skip
+    /// some) or resumed from a cursor.
+    pub next_offset: Option<i64>,
 }
 
 /// One page of the sweep, on `session`'s connection: find clusters, and when
@@ -573,8 +588,9 @@ pub struct SweepResponse {
 /// `tests/maintenance_tools_spend_only_the_session.rs` holds that).
 ///
 /// # Errors
-/// A read failure (enumeration, neighbours, hashes). Per-pair write failures
-/// are reported in [`SweepResponse::failures`], never as an `Err`.
+/// `DbError::InvalidData` when both `after` and a positive `offset` are given;
+/// otherwise a read failure (enumeration, neighbours, hashes). Per-pair write
+/// failures are reported in [`SweepResponse::failures`], never as an `Err`.
 pub async fn sweep(
     session: &mut epigraph_db::MaintenanceSession<'_>,
     input: &SweepInput,
@@ -585,16 +601,32 @@ pub async fn sweep(
     let limit = input.limit.unwrap_or(500).clamp(1, 2000);
     let offset = input.offset.unwrap_or(0).max(0);
     let dry_run = input.dry_run.unwrap_or(true);
+    if input.after.is_some() && offset > 0 {
+        return Err(epigraph_db::DbError::InvalidData {
+            reason: "pass either a cursor (`after`) or an `offset`, not both".to_string(),
+        });
+    }
 
     let candidates = ClaimRepository::enumerate_current_embedded(
         &mut *conn,
         viewer,
         input.agent_scope.as_deref(),
         input.labels_scope.as_deref(),
+        input.after,
         offset,
         limit,
     )
     .await?;
+    let next_cursor = candidates
+        .last()
+        .filter(|_| candidates.len() as i64 >= limit)
+        .map(|c| {
+            KeysetPosition {
+                created_at: c.created_at,
+                id: c.id,
+            }
+            .encode()
+        });
 
     // Pair discovery: per-claim ANN top-5, keeping pairs under the threshold.
     let mut meta: HashMap<Uuid, (f64, chrono::DateTime<chrono::Utc>)> = HashMap::new();
@@ -750,6 +782,7 @@ pub async fn sweep(
         audit_event_ids,
         left_to_replay,
         failures,
-        next_offset: offset + candidates.len() as i64,
+        next_cursor,
+        next_offset: (dry_run && input.after.is_none()).then(|| offset + candidates.len() as i64),
     })
 }

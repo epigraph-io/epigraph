@@ -718,7 +718,15 @@ pub struct SweepSemanticDuplicatesParams {
     #[serde(default)]
     pub limit: Option<i64>,
 
-    #[schemars(description = "Resume offset for paging through the corpus (default 0).")]
+    #[schemars(
+        description = "Continue past a previous page: pass its next_cursor, and repeat until \
+                       next_cursor is null. The only way to page a dry_run=false sweep without \
+                       skipping claims."
+    )]
+    #[serde(default)]
+    pub after: Option<String>,
+
+    #[schemars(description = "Resume offset for paging a dry run (default 0). Not with after.")]
     #[serde(default)]
     pub offset: Option<i64>,
 }
