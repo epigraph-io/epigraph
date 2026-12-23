@@ -15,7 +15,7 @@ use crate::matching::blocker::{
 use crate::matching::calibration::MatcherConfig;
 use crate::matching::policy::{ActOutcome, Policy, PolicyAction};
 use crate::matching::scorer::{score_pair, MatchFeatures};
-use crate::matching::verifier::{map_relationship, MatchVerdict, VerifierClient};
+use crate::matching::verifier::{map_relationship, MatchVerdict, VerifierClient, VerifyReport};
 use epigraph_db::repos::match_candidate::MatchCandidateRepo;
 use epigraph_db::MaintenanceSession;
 use epigraph_embeddings::EmbeddingService;
@@ -81,6 +81,10 @@ pub struct RunReport {
     /// alarmed at the seam that *can* tell them apart — see
     /// `epigraph_cli::matching_client::is_total_verifier_outage`.
     pub skipped_no_verdict: usize,
+    /// The pairs among those that WERE sent to the model and got no usable
+    /// answer ([`VerifyReport::unanswered`]). The sweep does not stamp their
+    /// seeds, so the next one asks again.
+    pub unanswered_pairs: Vec<(Uuid, Uuid)>,
     /// Whether the stance-probe stage ran (an embedder was supplied).
     pub stance_probe_enabled: bool,
     /// Seeds, probe texts and skipped seeds of the stance-probe stage.
@@ -204,8 +208,13 @@ pub async fn run_pipeline(
     already_decided += keys.len() - mid_pairs.len();
 
     // Second pass: verifier batch + policy dispatch for mid-band.
+    let mut unanswered_pairs = Vec::new();
     if !mid_pairs.is_empty() {
-        let verdicts = inputs.verifier.verify(&mid_pairs).await?;
+        let VerifyReport {
+            slots: verdicts,
+            unanswered,
+        } = inputs.verifier.verify_reporting(&mid_pairs).await?;
+        unanswered_pairs = unanswered;
         if verdicts.len() != mid_pairs.len() {
             anyhow::bail!(
                 "verifier returned {} verdict slots for {} pairs — alignment violated",
@@ -265,6 +274,7 @@ pub async fn run_pipeline(
         already_decided,
         verdict_writes_suppressed: policy.verdict_writes_suppressed(),
         skipped_no_verdict,
+        unanswered_pairs,
         stance_probe_enabled,
         stance_probe,
         probe_retrieved_pairs: block_stats.probe_retrieved,

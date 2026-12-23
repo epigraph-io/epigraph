@@ -232,6 +232,20 @@ pub fn map_relationship(rel: &str, _strength: f32) -> MatchVerdict {
     }
 }
 
+/// What [`VerifierClient::verify_reporting`] returns.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyReport {
+    /// One slot per input pair, in order, exactly as [`VerifierClient::verify`]
+    /// returns them.
+    pub slots: Vec<Option<Verdict>>,
+    /// The pairs that were SENT to the model and came back without a usable
+    /// answer (the batch's call failed, the model omitted the pair, or its
+    /// answer could not be read), in either orientation. A `None` slot whose
+    /// pair is absent here was never asked, for a lasting reason such as an
+    /// edge that already joins the two; asking again soon would not help.
+    pub unanswered: Vec<(Uuid, Uuid)>,
+}
+
 /// Pluggable LLM verifier. The production impl wraps
 /// `epigraph_cli::rerank::rerank_candidates_table` (created in T18 binary
 /// wiring); tests inject a fake.
@@ -259,6 +273,17 @@ pub trait VerifierClient: Send + Sync {
     /// [`map_relationship`] sent it to [`MatchVerdict::Distinct`] → Reject →
     /// `patch_verdict('distinct')`, destroying 123 real verdicts in prod.
     async fn verify(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Option<Verdict>>>;
+
+    /// [`Self::verify`], also naming the pairs the model was asked about and
+    /// did not answer. The pipeline calls this one, and the sweep leaves the
+    /// seeds of those pairs due. The default is for an implementation that
+    /// cannot tell a pair it asked about from one it did not: it reports none.
+    async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
+        Ok(VerifyReport {
+            slots: self.verify(pairs).await?,
+            unanswered: Vec::new(),
+        })
+    }
 }
 
 #[cfg(test)]

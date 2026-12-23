@@ -273,6 +273,10 @@ async fn main() -> anyhow::Result<()> {
             // run exits nonzero and never reaches the `last_match_scan_at`
             // stamp above.
             "skipped_no_verdict": report.skipped_no_verdict,
+            // Of those, the pairs the model was asked about and did not
+            // answer. Their seeds are left unstamped, so the next sweep asks
+            // again.
+            "unanswered": report.unanswered_pairs.len(),
             "apply":         auto_promote,
             "count_only":    args.count_only,
             "recent":        args.recent,
