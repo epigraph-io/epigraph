@@ -11,9 +11,12 @@ before any other statement. Three layers:
   statement but the probe's. A dry run warns that it sees a subset and goes
   on to its ordinary reads (so a read-only login still works);
 * a ratchet: a script holding a SQL write either calls the probe or is listed
-  below with the reason it does not. It cannot see a write done by a database
-  function the SQL merely SELECTs, nor whether the probe's call is reached and
-  comes first: that is what the runs are for, so it also requires a run.
+  below with the reason it does not. It matches SQL text, so it misses SQL
+  assembled with `+=`, `join` or `sql.SQL(...) + ...`, a comment inside a
+  statement, CALL, DDL, SELECT INTO, SQL read from a file, and a write done by
+  a database function the SQL merely SELECTs. Nor does it see whether the
+  probe's call is reached and comes first: that is what the runs are for, so
+  it also requires a run.
 
 The probe against a real database, on the application role and on the
 maintenance login, is tests/theme/test_theme_cap_split.py
@@ -292,7 +295,7 @@ def _writes(tree):
     'cur.copy_expert("COPY claims (id, content) FROM STDIN", f)',
     'cur.copy_from(f, "claims")',
 ])
-def test_the_ratchet_sees_each_way_to_write(source):
+def test_the_ratchet_sees_these_writes(source):
     assert _writes(ast.parse(source)), source
 
 
