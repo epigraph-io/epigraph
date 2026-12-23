@@ -433,8 +433,8 @@ it never answers `shared` or writes the audit row for a claim it did not move. V
 `group`, so this is not a widening and the GUC is not armed. Propagation re-owns the derived
 rows. Pinned evidence keeps its pin owner. Edges take the meet as usual, since narrowing and
 group-to-group moves are not blocked. One `security_events` row, `claim.shared_with_team`, is
-written. There is no `team → private` and no `team → other team`. Those are privatization's
-job (another session), not this one.
+written. `narrow_claims` (396) is the way back, and since 455 it asks for what the act asks: a
+registered person, signed in as themselves. There is no `team → other team`.
 
 ### 4.4 Surfaces
 
