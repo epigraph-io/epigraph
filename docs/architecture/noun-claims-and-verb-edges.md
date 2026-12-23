@@ -149,7 +149,7 @@ What ties an execution to a step today, and what the cascade does to it:
 | an outcome report's per-step row | `behavioral_executions.step_claim_id` | never: the cascade rewrites `edges` only, and no code path updates the column |
 | an outcome report | `workflow_outcome_reports` | never: it names the workflow, not a step |
 | a run or traced span that used or generated the step, a measured result | edge to or from an `activity`, `span` or `experiment_result` node | kept (this rule) |
-| an `actual` or observation stored as a CLAIM, a `deviates_from` edge | claim → step edge | moved: a claim-typed execution record carries no row marker the cascade can read; observations and `deviates_from` are not built yet |
+| an actual or observation stored as a CLAIM (label `actual` or `observation`), a `deviates_from` edge | edge between that claim and the step | kept when the retired claim is a workflow step (`claim.rs::EXECUTION_RECORD_CLAIM_LABELS`: it has a `step_lineage_id`, or a workflow `executes` it); moved for any other claim, so an observation's support follows a restated hypothesis |
 | `task`, `event`, `experiment`, `analysis` nodes | edges to the step | moved: plans, announcements or interpretations, not a record of one execution; awaiting a decision |
 
 The dedup (`mark_duplicate`) and merge (`consolidate_claims`) cascades do not apply this rule.

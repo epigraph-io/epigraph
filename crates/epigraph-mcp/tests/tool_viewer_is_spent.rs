@@ -1262,7 +1262,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "auto_wire_ds_update_filed_on",
         &[
             "FrameRepository::assign_claim",
-            "FrameRepository::assign_claim",
             "MassFunctionRepository::store_for_evidence",
             "MassFunctionRepository::store_with_perspective",
             "MassFunctionRepository::update_claim_belief",
@@ -1277,6 +1276,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "epigraph-service/src/ds_auto.rs",
         "ensure_axis_frame",
         &["FrameRepository::create"],
+    ),
+    // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_for_evidence`.
+    (
+        "epigraph-service/src/ds_auto.rs",
+        "wire_evidence_on_status_frame",
+        &[
+            "FrameRepository::assign_claim",
+            "MassFunctionRepository::store_for_evidence",
+        ],
     ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`.
     (

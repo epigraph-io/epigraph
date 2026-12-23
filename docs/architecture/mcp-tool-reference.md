@@ -2132,6 +2132,14 @@ invalid params before anything is read.
 | `relationships` | refused (invalid params): the bundle walks a fixed set | optional filter over the set above; the direction per relationship is fixed |
 | `max_nodes`, `max_content_chars`, `max_output_chars` | applied | ignored; the chain walk has its own 500-node cap and returns full claim content |
 
+**Record ids in the bundle.** The bundle is JSON-LD with an inline `@context`,
+so nothing has to be fetched to read it. `claim:<uuid>`, `evidence:<uuid>` and
+`trace:<uuid>` expand to `<EPIGRAPH_PUBLIC_BASE_URL>/r/<kind>/<uuid>`; on a
+server with no public base URL they expand to `urn:uuid:<uuid>`. The HTTP API
+answers `GET /r/<kind>/<uuid>` (authenticated) with a redirect to the record's
+read route for `claim`, `agent` and `evidence`. An `edge` or `trace` address
+is an identifier only: no route reads one by id, so it is 404.
+
 The chain shape is the derivation walk the `get_provenance_chain` tool served,
 with the same output. Cycles are reported in `cycles`, not raised as errors,
 and superseded ancestors are included with `is_current: false`.

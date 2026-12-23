@@ -2444,6 +2444,27 @@ impl MassFunctionRepository {
         Self::resolve_cache_owner_frame(executor, viewer, claim_id, true).await
     }
 
+    /// The frame a claim's cached belief records (`claims.belief_frame_id`):
+    /// `None` for a claim with no recorded frame, and for one `viewer` may not
+    /// read. The recorded frame, not the owner a recompute would elect
+    /// ([`Self::cache_owner_frame_for_claim`]).
+    #[instrument(skip(executor, viewer))]
+    pub async fn recorded_cache_frame<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT c.belief_frame_id FROM claims c WHERE c.id = $1 /* {VISIBILITY:c} */",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Option<Uuid>>(&sql).bind(claim_id);
+        if let Some(groups) = viewer.group_bind() {
+            q = q.bind(groups);
+        }
+        Ok(q.fetch_optional(executor).await?.flatten())
+    }
+
     /// The one owner query behind [`Self::cache_owner_frame_for_claim`] and
     /// [`Self::cache_owner_frame_keeping_recorded`]. `keep_recorded` puts the
     /// recorded owner (`claims.belief_frame_id`) ahead of every other key;
