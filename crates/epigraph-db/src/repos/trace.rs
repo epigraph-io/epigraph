@@ -135,6 +135,26 @@ impl ReasoningTraceRepository {
         "observational",
     ];
 
+    /// The stored reasoning types `term` names: those whose own name, or the
+    /// [`Methodology::description`] they decode to, contains it, ignoring
+    /// case. Empty when it names none, or is blank.
+    #[must_use]
+    pub fn reasoning_types_matching(term: &str) -> Vec<&'static str> {
+        let term = term.trim().to_lowercase();
+        if term.is_empty() {
+            return Vec::new();
+        }
+        Self::REASONING_TYPES
+            .iter()
+            .copied()
+            .filter(|stored| {
+                stored.contains(&term)
+                    || Self::db_string_to_methodology(stored)
+                        .is_ok_and(|m| m.description().to_lowercase().contains(&term))
+            })
+            .collect()
+    }
+
     /// `Ok` iff `reasoning_type` is in [`Self::REASONING_TYPES`].
     fn check_reasoning_type(reasoning_type: &str) -> Result<(), DbError> {
         if Self::REASONING_TYPES.contains(&reasoning_type) {

@@ -2293,7 +2293,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Find claims backed by a specific type of evidence (observation, computation, reference, testimony, document)."
+        description = "Find claims backed by a specific type of evidence (observation, computation, reference, testimony, document, figure, conversational, dataset). Searches every claim you can read, newest first."
     )]
     async fn query_claims_by_evidence(
         &self,
@@ -2306,7 +2306,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Find claims derived from a specific reasoning methodology (statistical, deductive, inductive, abductive, analogical)."
+        description = "Find claims derived from a specific reasoning methodology (statistical, deductive, inductive, abductive, analogical, observational). Searches every claim you can read, newest first."
     )]
     async fn query_claims_by_methodology(
         &self,
