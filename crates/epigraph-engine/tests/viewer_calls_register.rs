@@ -336,11 +336,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // untenanted: agent names through migration 309's disclosure definer, on
-    // the caller's stamped connection (MCP `server.read_as`).
+    // the caller's stamped connection (MCP `server.read_as`). no SQL on a
+    // table: `EdgeRepository::db_now` (`SELECT now()`, the clock the in-force
+    // test of the edge rows compares against).
     (
         "export/prov.rs",
         "export_provenance_prov_o",
-        &["AgentDisclosureRepository::names"],
+        &["AgentDisclosureRepository::names", "EdgeRepository::db_now"],
     ),
     // write, on the caller's transaction (a route's is stamped with this
     // viewer, a command's is the maintenance connection; backlog 2e64b8a2):
