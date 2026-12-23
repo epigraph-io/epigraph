@@ -686,17 +686,20 @@ CREATE FUNCTION public.epigraph_resolution_project(p_keys text[])
 RETURNS void
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE ch record; a record; v_by uuid; v_details jsonb; v_kind text;
+DECLARE ch record; a record; v_by uuid; v_details jsonb; v_kind text; v_ids uuid[];
 BEGIN
-    FOR ch IN
-        SELECT x.* FROM public.challenges x
-         WHERE x.state <> 'withdrawn'
-           AND x.id IN (SELECT r.decided_challenge_id FROM public.claim_resolutions r
-                         WHERE r.subject_key = ANY (p_keys)
-                        UNION ALL
-                        SELECT unnest(r.taken_over_ids) FROM public.claim_resolutions r
-                         WHERE r.subject_key = ANY (p_keys))
-         ORDER BY x.id FOR UPDATE LOOP
+    SELECT array_agg(i.id) INTO v_ids
+      FROM (SELECT r.decided_challenge_id FROM public.claim_resolutions r
+             WHERE r.subject_key = ANY (p_keys)
+            UNION
+            SELECT unnest(r.taken_over_ids) FROM public.claim_resolutions r
+             WHERE r.subject_key = ANY (p_keys)) i(id);
+    -- Lock every row, then read them in a statement of its own. A row that
+    -- another act changed while this one waited can drop out of the query that
+    -- waited for it, and would keep that act's answer.
+    PERFORM 1 FROM public.challenges x WHERE x.id = ANY (v_ids) ORDER BY x.id FOR UPDATE;
+    FOR ch IN SELECT x.* FROM public.challenges x
+               WHERE x.id = ANY (v_ids) AND x.state <> 'withdrawn' ORDER BY x.id LOOP
         SELECT * INTO a FROM public.epigraph_resolution_answer(ch.id);
         SELECT c.agent_id, r.details, r.subject_kind INTO v_by, v_details, v_kind
           FROM public.claim_resolutions r JOIN public.claims c ON c.id = r.resolution_claim_id
