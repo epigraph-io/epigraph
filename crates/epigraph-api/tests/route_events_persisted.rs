@@ -324,7 +324,7 @@ async fn contradiction_predicted_follows_the_direction_of_the_mass(pool: PgPool)
         let viewer = Viewer::resolve(&pool, caller)
             .await
             .expect("resolve caller");
-        submit_evidence(
+        let _ = submit_evidence(
             RequireScopeWrite(auth(caller, "claims:write")),
             ViewerExtractor(viewer),
             State(state.clone()),
