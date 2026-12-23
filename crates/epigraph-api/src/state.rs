@@ -356,14 +356,14 @@ pub struct AppState {
     /// `bin/server.rs` sets it from [`BP_MAX_CONCURRENT_ENV`] at boot.
     #[cfg(feature = "db")]
     pub bp_runs: Arc<tokio::sync::Semaphore>,
-    /// The permits that bound the document walks the write twins run at once
+    /// The document walks the write twins have in flight
     /// (`routes::mcp_write_twins`, backlog fff61b9e), waited for and queued
-    /// alike. A walk holds one request-pool connection from its first write to
-    /// its commit; past the limit a walk is refused (503 with `Retry-After`)
-    /// rather than queued. [`ingest_walk_limit`] of the pool in every
-    /// constructor.
+    /// alike: at most [`ingest_walk_limit`] of the pool in all, and one per
+    /// author. A walk holds one request-pool connection from its first write to
+    /// its commit; past either limit a walk is refused (503 with `Retry-After`)
+    /// rather than queued.
     #[cfg(feature = "db")]
-    pub ingest_walks: Arc<tokio::sync::Semaphore>,
+    pub ingest_walks: crate::ingest_walks::IngestWalks,
     /// What a textless BBA write aimed at a compound does
     /// (`EPIGRAPH_COMPOUND_WRITE_GUARD`, `epigraph_engine::compound_write_guard`;
     /// read by `POST /api/v1/frames/:id/evidence` and
@@ -608,12 +608,10 @@ pub fn ingest_walk_limit(pool_size: u32) -> usize {
     (pool_size / 4).max(1) as usize
 }
 
-/// The semaphore behind [`AppState::ingest_walks`] for `pool`.
+/// [`AppState::ingest_walks`] for `pool`.
 #[cfg(feature = "db")]
-fn ingest_walks_semaphore(pool: &PgPool) -> Arc<tokio::sync::Semaphore> {
-    Arc::new(tokio::sync::Semaphore::new(ingest_walk_limit(
-        pool.options().get_max_connections(),
-    )))
+fn ingest_walks_for(pool: &PgPool) -> crate::ingest_walks::IngestWalks {
+    crate::ingest_walks::IngestWalks::new(ingest_walk_limit(pool.options().get_max_connections()))
 }
 
 /// The environment variable that switches the guest reads on:
@@ -1550,7 +1548,7 @@ impl AppState {
     pub fn with_db(db_pool: PgPool, config: ApiConfig) -> Self {
         Self {
             #[cfg(feature = "db")]
-            ingest_walks: ingest_walks_semaphore(&db_pool),
+            ingest_walks: ingest_walks_for(&db_pool),
             db_pool,
             scoped: None,
             #[cfg(feature = "db")]
@@ -2197,7 +2195,7 @@ impl AppState {
     ) -> Self {
         Self {
             #[cfg(feature = "db")]
-            ingest_walks: ingest_walks_semaphore(&db_pool),
+            ingest_walks: ingest_walks_for(&db_pool),
             db_pool,
             scoped: None,
             #[cfg(feature = "db")]

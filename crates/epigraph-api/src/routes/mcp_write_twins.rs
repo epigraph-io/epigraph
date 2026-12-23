@@ -30,9 +30,11 @@
 //! As for the tool, the walk runs in the request unless `wait` is `false`:
 //! then the answer is a 202 with the tool's `queued` body. A waited walk runs in
 //! a task of its own, so a request dropped while it runs does not cut it short.
-//! Both kinds count against [`AppState::ingest_walks`]; a walk past that limit is
-//! a 503 with `Retry-After`. The embeddings a walk leaves behind do not: they
-//! take a connection only to store each vector.
+//! Both kinds count against [`AppState::ingest_walks`], which allows a fixed
+//! number at once and one per author; a walk past either limit is a 503 with
+//! `Retry-After`. The embeddings a walk leaves behind do not count: they take a
+//! connection only to store each vector.
+//!
 //! The API does not
 //! drain detached tasks at shutdown, so a queued walk still running when the
 //! process stops is lost WHOLE (it is one transaction) and must be sent again.
@@ -45,11 +47,11 @@
 //! neither gets one.
 
 use axum::{extract::State, http::StatusCode, Json};
-use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument;
+use uuid::Uuid;
 
 use crate::errors::ApiError;
+use crate::ingest_walks::{IngestWalks, WalkPermit, WalkRefused};
 use crate::mcp_write_host::McpWriteHost;
 use crate::middleware::bearer::{RequireScopeWrite, ViewerExtractor};
 use crate::state::AppState;
@@ -120,22 +122,38 @@ fn with_note(e: ApiError, note: &str) -> ApiError {
     }
 }
 
-/// The text of the 503 a walk past [`AppState::ingest_walks`] gets.
+/// The text of the 503 a walk gets when as many run as may.
 pub const TOO_MANY_WALKS: &str =
     "document ingest (as many documents are being ingested as this API runs at once; nothing was \
      written, send the request again later)";
 
-/// The `Retry-After` of that 503, in seconds. A walk's length depends on its
+/// The text of the 503 a walk gets while another of the same author's runs.
+pub const AUTHOR_WALK_RUNNING: &str =
+    "document ingest (a document you sent is still being ingested, even if its request was \
+     dropped, and this API runs one at a time for each author; nothing was written, send the \
+     request again later)";
+
+/// The `Retry-After` of both 503s, in seconds. A walk's length depends on its
 /// document, so this is a polling interval, not an estimate.
 pub const WALK_RETRY_AFTER_SECS: u32 = 15;
 
-/// A permit for one walk from [`AppState::ingest_walks`], or a 503 at once: a walk that waited for its turn
-/// would keep its caller, and its document in memory, waiting too.
-fn walk_permit(walks: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
-    walks.clone().try_acquire_owned().map_err(|_| {
-        tracing::warn!("document ingest refused: every walk permit is in use");
+/// `author`'s permit for one walk from [`AppState::ingest_walks`], or a 503 at
+/// once: a walk that waited for its turn would keep its caller, and its
+/// document in memory, waiting too.
+///
+/// `author` is the token's agent, which is who the walk writes as. The viewer
+/// extractor has already refused a token that names none.
+fn walk_permit(walks: &IngestWalks, author: Option<Uuid>) -> Result<WalkPermit, ApiError> {
+    let author = author.ok_or_else(|| ApiError::Unauthorized {
+        reason: "the token names no agent to author the document".to_string(),
+    })?;
+    walks.try_start(author).map_err(|refused| {
+        tracing::warn!(%author, ?refused, "document ingest refused");
         ApiError::Busy {
-            service: TOO_MANY_WALKS,
+            service: match refused {
+                WalkRefused::AuthorBusy => AUTHOR_WALK_RUNNING,
+                WalkRefused::Full => TOO_MANY_WALKS,
+            },
             retry_after_secs: WALK_RETRY_AFTER_SECS,
         }
     })
@@ -153,7 +171,7 @@ fn walk_permit(walks: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError>
 /// The task keeps `permit`, so a walk whose request is gone still counts
 /// against the limit while it runs.
 async fn to_completion<T: Send + 'static>(
-    permit: OwnedSemaphorePermit,
+    permit: WalkPermit,
     walk: impl std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
     let task = async move {
@@ -188,7 +206,7 @@ pub async fn ingest_document_inline(
     .await
     .map_err(from_service)?;
     // After every refusal the preflight makes, so a 503 never hides one.
-    let permit = walk_permit(&state.ingest_walks)?;
+    let permit = walk_permit(&state.ingest_walks, auth.agent_id)?;
     if !prepared.waits() {
         return Ok((
             StatusCode::ACCEPTED,
@@ -217,7 +235,7 @@ pub async fn ingest_document_spine(
 ) -> Result<Json<IngestDocumentSpineResponse>, ApiError> {
     let host = McpWriteHost::from_state(&state)?;
     // Its preflight is part of the walk, so a 503 can come before a 400 here.
-    let permit = walk_permit(&state.ingest_walks)?;
+    let permit = walk_permit(&state.ingest_walks, auth.agent_id)?;
     to_completion(permit, async move {
         epigraph_service::ingest::ingest_document_spine_request(&host, &viewer, params, Some(&auth))
             .await

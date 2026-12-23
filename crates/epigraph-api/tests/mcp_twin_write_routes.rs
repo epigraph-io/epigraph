@@ -26,6 +26,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use epigraph_api::edge_signer::{self, ApiEdgeSigner};
+use epigraph_api::ingest_walks::IngestWalks;
+use epigraph_api::routes::mcp_write_twins::{AUTHOR_WALK_RUNNING, TOO_MANY_WALKS};
 use epigraph_api::{create_router, ApiConfig, AppState};
 use epigraph_auth::AuthContext;
 use epigraph_crypto::AgentSigner;
@@ -694,15 +696,23 @@ async fn walks_past_the_limit_are_refused_and_reads_still_answer(pool: PgPool) {
         limit,
         epigraph_api::state::ingest_walk_limit(s.state.db_pool.options().get_max_connections())
     );
-    let (caller, _) = fixture::seed_agent_with_group(&pool, "wt-limit").await;
+    // One author per walk: an author's second is refused for another reason.
+    let mut authors = Vec::new();
+    for i in 0..=limit {
+        authors.push(
+            fixture::seed_agent_with_group(&pool, &format!("wt-limit-{i}"))
+                .await
+                .0,
+        );
+    }
+    let token = writer(authors[limit]);
     let (reader, _) = fixture::seed_agent_with_group(&pool, "wt-limit-reader").await;
-    let token = writer(caller);
     let private = |wait: bool| json!({ "visibility": "private", "wait": wait });
 
     let lock = hold_writes(&pool, "papers").await;
-    for i in 0..limit {
+    for (i, author) in authors[..limit].iter().enumerate() {
         let args = body(INLINE, &format!("10.9999/wt-limit-{i}"), private(false));
-        let (status, answer) = post(&s.router, INLINE, Some(&token), &args).await;
+        let (status, answer) = post(&s.router, INLINE, Some(&writer(*author)), &args).await;
         assert_eq!(status, StatusCode::ACCEPTED, "walk {i}: {answer}");
     }
     eventually("every queued walk is running", || async {
@@ -730,6 +740,9 @@ async fn walks_past_the_limit_are_refused_and_reads_still_answer(pool: PgPool) {
             after.to_str().unwrap().parse::<u32>().unwrap() > 0,
             "{path}: {after:?}"
         );
+        let answer = resp.into_body().collect().await.unwrap().to_bytes();
+        let answer: Value = serde_json::from_slice(&answer).expect("a JSON body");
+        assert_eq!(answer["details"]["service"], TOO_MANY_WALKS, "{answer}");
         assert_nothing_written(&pool, doi, path).await;
     }
     let malformed = body(
@@ -761,5 +774,72 @@ async fn walks_past_the_limit_are_refused_and_reads_still_answer(pool: PgPool) {
     }
     let after = body(SPINE, "10.9999/wt-limit-after", private(true));
     let (status, answer) = post(&s.router, SPINE, Some(&token), &after).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+/// One author cannot hold a second permit while a walk of its own runs, not
+/// even by dropping the request and sending the document again, and another
+/// author still gets the free one. The refused author gets in again when its
+/// walk ends.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_author_runs_one_walk_and_another_author_still_gets_in(pool: PgPool) {
+    let mut s = surfaces(&pool).await;
+    // The harness pool is small enough to allow one walk, so two are set here:
+    // with one, the total would refuse everything below.
+    s.state.ingest_walks = IngestWalks::new(2);
+    let router = create_router(s.state.clone());
+    let (greedy, _) = fixture::seed_agent_with_group(&pool, "wt-fair-greedy").await;
+    let (other, _) = fixture::seed_agent_with_group(&pool, "wt-fair-other").await;
+    let private = |wait: bool| json!({ "visibility": "private", "wait": wait });
+    let (first, second) = ("10.9999/wt-fair-first", "10.9999/wt-fair-second");
+
+    let lock = hold_writes(&pool, "papers").await;
+    let request = {
+        let (router, token) = (router.clone(), writer(greedy));
+        let args = body(INLINE, first, private(true));
+        tokio::spawn(async move { post(&router, INLINE, Some(&token), &args).await })
+    };
+    eventually("the first walk is running", || async {
+        waiting_on(&pool, "papers").await == 1
+    })
+    .await;
+    request.abort();
+    assert!(request.await.expect_err("aborted").is_cancelled());
+
+    for (path, doi, wait) in [
+        (INLINE, first, true),
+        (INLINE, second, false),
+        (INLINE, second, true),
+        (SPINE, second, true),
+    ] {
+        let args = body(path, doi, private(wait));
+        // Bounded: a walk let in here would wait on the held table for good.
+        let (status, answer) = tokio::time::timeout(
+            Duration::from_secs(20),
+            post(&router, path, Some(&writer(greedy)), &args),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{path} {doi} wait={wait}: a second walk was let in"));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {answer}");
+        assert_eq!(answer["details"]["service"], AUTHOR_WALK_RUNNING);
+        assert_eq!(s.state.ingest_walks.available_permits(), 1, "{path} {doi}");
+        assert_nothing_written(&pool, doi, path).await;
+    }
+
+    let theirs = body(INLINE, "10.9999/wt-fair-other", private(false));
+    let (status, answer) = post(&router, INLINE, Some(&writer(other)), &theirs).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(s.state.ingest_walks.available_permits(), 0);
+
+    lock.rollback().await.expect("release");
+    eventually("both walks end", || async {
+        s.state.ingest_walks.available_permits() == 2
+    })
+    .await;
+    for doi in [first, "10.9999/wt-fair-other"] {
+        assert_eq!(papers_of(&pool, doi).await, 1, "{doi}");
+    }
+    let again = body(SPINE, second, private(true));
+    let (status, answer) = post(&router, SPINE, Some(&writer(greedy)), &again).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
 }
