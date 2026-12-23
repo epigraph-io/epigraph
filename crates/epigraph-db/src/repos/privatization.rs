@@ -750,6 +750,11 @@ pub enum PlanTransition<'a> {
         /// makes that true rather than this type.
         approver: Uuid,
     },
+    /// The operator applying a `seal` plan accepts that authors lose access to
+    /// their own claims. Written before the dispatch, in its transaction, so
+    /// the job reads the acknowledgement off the plan and a dispatch that
+    /// fails records none.
+    AcknowledgeAuthorLoss,
     /// The HTTP layer flips the plan into a running state and hands it to the
     /// queue. The cursor is cleared, because a re-dispatch restarts the walk
     /// from the item states rather than from a stale position.
@@ -2647,6 +2652,18 @@ impl PrivatizationRepository {
                 )
                 .bind(plan_id)
                 .bind(approver)
+                .execute(&mut *conn)
+                .await
+            }
+            PlanTransition::AcknowledgeAuthorLoss => {
+                sqlx::query(
+                    r#"
+                    UPDATE public.privatization_plans
+                       SET acknowledge_author_loss = true, updated_at = now()
+                     WHERE id = $1 AND state IN ('previewed', 'approved')
+                    "#,
+                )
+                .bind(plan_id)
                 .execute(&mut *conn)
                 .await
             }

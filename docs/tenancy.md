@@ -2637,6 +2637,10 @@ captured pre-image is the state a revert restores. The rest stay as they are:
 
 The job's output counts the skipped rows by reason.
 
+A `seal` plan that costs an author access to their own claims needs
+`acknowledge_author_loss: true` in the apply request. It is recorded on the plan
+with the dispatch.
+
 ### `seal` is for data whose confidentiality must survive the operator
 
 `seal` is `restrict` **plus** client-side encryption: regulatory holds, NDA

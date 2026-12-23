@@ -3103,3 +3103,93 @@ async fn every_lifecycle_response_field_names_only_what_the_reader_can_read(pool
         }
     }
 }
+
+/// The author-loss acknowledgement given in an apply request is recorded on the
+/// plan, so the job it dispatches finds it there and runs.
+///
+/// Walked through the routes from create to the finished job, because the two
+/// halves live in different processes: the route is what receives the
+/// acknowledgement and the job's fifth condition is what reads it off the row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_acknowledged_author_loss_is_recorded_and_the_apply_runs(pool: PgPool) {
+    use axum::extract::{Path, State};
+    use axum::{Extension, Json};
+    use epigraph_api::middleware::bearer::ViewerExtractor;
+    use epigraph_db::visibility::Viewer;
+
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let co_admin = fx::add_admin(&pool, world.target_group, "author-loss-approver").await;
+    viewer_fixture::make_custodian(&pool, co_admin).await;
+    let (outsider, _) = viewer_fixture::seed_agent_with_group(&pool, "losing-author").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, outsider, "somebody else's text").await;
+
+    let preview = seal_preview(&pool, &world, &[claim]).await;
+    let plan = preview.plan_id;
+    assert_eq!(
+        preview.counts.authors_losing_own_claims, 1,
+        "CALIBRATION: the seal must cost the outside author access to their claim"
+    );
+    let state = fx::split_state(&pool).await;
+    let viewer = |agent: Uuid| {
+        let pool = pool.clone();
+        async move { ViewerExtractor(Viewer::resolve(&pool, agent).await.expect("viewer")) }
+    };
+    let _ = routes::approve_plan(
+        viewer(co_admin).await,
+        State(state.clone()),
+        Some(Extension(fx::auth_for(co_admin))),
+        Path(plan),
+    )
+    .await
+    .expect("a co-admin approves");
+    let recorded = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT acknowledge_author_loss FROM privatization_plans WHERE id = $1",
+        )
+        .bind(plan)
+        .fetch_one(&pool)
+        .await
+        .expect("read the acknowledgement")
+    };
+
+    let mut dispatched = None;
+    for (acknowledge_author_loss, accepted) in
+        [(None, false), (Some(false), false), (Some(true), true)]
+    {
+        let outcome = routes::apply_plan(
+            viewer(world.actor).await,
+            State(state.clone()),
+            Some(Extension(fx::auth_for(world.actor))),
+            Path(plan),
+            Json(routes::ApplyRequest {
+                plan_digest: preview.plan_digest.clone(),
+                acknowledge_author_loss,
+            }),
+        )
+        .await;
+        assert_eq!(
+            recorded().await,
+            accepted,
+            "only an accepted acknowledgement is recorded ({acknowledge_author_loss:?})"
+        );
+        match outcome {
+            Ok((_, Json(applied))) => dispatched = Some(applied),
+            Err(ApiError::PreconditionRequired { reason }) => {
+                assert!(!accepted, "{reason}");
+                assert!(reason.contains("acknowledge_author_loss"), "{reason}");
+            }
+            Err(other) => panic!("{acknowledge_author_loss:?}: {other:?}"),
+        }
+    }
+
+    let applied = dispatched.expect("the acknowledged apply is dispatched");
+    fx::run_apply(
+        &fx::scoped(&pool).await,
+        &fx::apply_job(plan, world.actor, &applied.correlation_id),
+        50,
+    )
+    .await
+    .expect("the job finds the acknowledgement on the row");
+    assert_eq!(fx::plan_state(&pool, plan).await, "applied");
+}

@@ -1761,13 +1761,13 @@ pub async fn apply_plan(
             Some(_) => {}
         }
     }
-    // Unreachable while `create_plan` returns 501 for `mode='seal'`; written
-    // because the acknowledgement is a property of the PLAN and the check
-    // belongs with the other thresholds rather than arriving with PR-21.
-    if plan.mode == "seal"
-        && plan.authors_losing_count > 0
-        && !(plan.acknowledge_author_loss || body.acknowledge_author_loss.unwrap_or(false))
-    {
+    // The acknowledgement is a property of the PLAN: the job re-reads it from
+    // the row (`epigraph_jobs::privatization`, condition 5), so one given in
+    // this request is written there by the dispatch below.
+    let needs_acknowledgement =
+        plan.mode == "seal" && plan.authors_losing_count > 0 && !plan.acknowledge_author_loss;
+    let acknowledged = needs_acknowledgement && body.acknowledge_author_loss == Some(true);
+    if needs_acknowledgement && !acknowledged {
         return Err(ApiError::PreconditionRequired {
             reason: "this seal plan would cost authors access to their own claims; re-send with \
                      acknowledge_author_loss=true"
@@ -1784,6 +1784,7 @@ pub async fn apply_plan(
         "applying",
         &["previewed".to_string(), "approved".to_string()],
         DispatchKind::Apply,
+        acknowledged,
     )
     .await
 }
@@ -1964,6 +1965,7 @@ pub async fn revert_plan(
             "failed".to_string(),
         ],
         DispatchKind::Revert,
+        false,
     )
     .await
 }
@@ -3457,6 +3459,7 @@ async fn dispatch(
     to_state: &str,
     from_states: &[String],
     kind: DispatchKind,
+    acknowledge_author_loss: bool,
 ) -> Result<(axum::http::StatusCode, Json<DispatchResponse>), ApiError> {
     let actor = authority.agent_id;
 
@@ -3465,6 +3468,19 @@ async fn dispatch(
     let mut tx = sqlx::Connection::begin(&mut *maint)
         .await
         .map_err(|source| plan_write_error(epigraph_db::DbError::QueryFailed { source }))?;
+
+    if acknowledge_author_loss {
+        // A zero row count needs no arm of its own: the plan left the two
+        // states this names, so the flip below moves nothing either and the
+        // whole transaction is dropped.
+        epigraph_db::repos::privatization::PrivatizationRepository::transition_plan_conn(
+            &mut tx,
+            plan.id,
+            epigraph_db::repos::privatization::PlanTransition::AcknowledgeAuthorLoss,
+        )
+        .await
+        .map_err(plan_write_error)?;
+    }
 
     // The event, the conditional flip, the audit row and the job, shared with
     // `epigraph-operator privatization revert` (backlog bb682f72) and written
@@ -3499,7 +3515,8 @@ async fn dispatch(
         "privatization.plan_transition",
         plan.id,
         serde_json::json!({"transition": "dispatch", "to_state": to_state,
-                           "correlation_id": dispatched.correlation_id}),
+                           "correlation_id": dispatched.correlation_id,
+                           "acknowledged_author_loss": acknowledge_author_loss}),
     )
     .await?;
 
