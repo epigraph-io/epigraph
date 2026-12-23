@@ -54,7 +54,7 @@ use std::path::{Path, PathBuf};
 
 /// Production inline-SQL statements per file, as
 /// `(path relative to epigraph-jobs/src, count)`, sorted by path.
-const REGISTER: &[(&str, usize)] = &[("cluster_graph/neighborhood.rs", 9), ("coordination.rs", 2)];
+const REGISTER: &[(&str, usize)] = &[("cluster_graph/neighborhood.rs", 2)];
 
 /// Total of [`REGISTER`]. Never raise this.
 ///
@@ -63,8 +63,16 @@ const REGISTER: &[(&str, usize)] = &[("cluster_graph/neighborhood.rs", 9), ("coo
 /// `epigraph_db::repos::job::JobRepository` (`postgres_queue.rs` 19 -> 0, row
 /// removed). Lowered to 11 when `cluster_graph/runner.rs`'s statements moved
 /// into `ClusterRunRepository`'s Louvain-run functions
-/// (`cluster_graph/runner.rs` 15 -> 0, row removed).
-const HIGH_WATER: usize = 11;
+/// (`cluster_graph/runner.rs` 15 -> 0, row removed). Lowered to 2 when
+/// `coordination.rs` took `epigraph_db::repos::maintenance_lock`'s advisory-lock
+/// functions (`coordination.rs` 2 -> 0, row removed) and the neighbourhood
+/// pass's theme list and writes moved into
+/// `epigraph_db::repos::cluster_neighborhood::ClusterNeighborhoodRepository`
+/// (`cluster_graph/neighborhood.rs` 9 -> 2). The two left read `claims` and
+/// `edges` corpus-wide: a repo read of those takes a `Viewer`
+/// (`epigraph-db/tests/pool_read_lint.rs`), which the job cannot mint from its
+/// bare pool.
+const HIGH_WATER: usize = 2;
 
 /// The token that marks an inline query. Same needle as
 /// `epigraph-api/tests/no_inline_sql_in_routes.rs::QUERY_TOKEN`.

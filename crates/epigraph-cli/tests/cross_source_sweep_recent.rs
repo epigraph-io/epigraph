@@ -22,7 +22,9 @@
 //!   the status claims and the unembedded claim stay out;
 //! * neither seed selection (`--recent` nor the default sweep's) takes a
 //!   structural claim (`properties.level` 0, 1 or 2), whatever the label
-//!   gate says (backlog 642a3c93).
+//!   gate says (backlog 642a3c93);
+//! * the default sweep neither takes nor stamps a claim with no `embedding`,
+//!   and takes it once it is embedded.
 
 #![cfg(feature = "db")]
 
@@ -470,4 +472,79 @@ async fn seed_selection_skips_structural_claims(pool: PgPool) {
         "the default sweep keeps the unlevelled claim and the atom, newest first, and \
          drops structural {structural:?}"
     );
+}
+
+/// A claim whose embedding has not arrived is not due. Selected, it would be
+/// paired with arbitrary claims (its nearest-neighbour read has no vector to
+/// rank by) and stamped, which hides it for 7 days after it is embedded.
+/// `embedding_3072` alone does not make it due: the matcher reads `embedding`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_default_sweep_waits_for_a_claims_embedding(pool: PgPool) {
+    let a = insert_agent(&pool).await;
+    let embedded = insert_claim(&pool, Claim::fresh(a)).await;
+    let mut late = Vec::new();
+    for stale_stamp in [false, true] {
+        let id = insert_claim(
+            &pool,
+            Claim {
+                embedding: None,
+                ..Claim::fresh(a)
+            },
+        )
+        .await;
+        sqlx::query(
+            "UPDATE claims
+             SET embedding_3072 = $2::vector,
+                 last_match_scan_at = CASE WHEN $3 THEN now() - INTERVAL '8 days' END
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(format!("[{}]", vec!["0.5"; 3072].join(",")))
+        .bind(stale_stamp)
+        .execute(&pool)
+        .await
+        .expect("3072-d vector and stamp");
+        late.push(id);
+    }
+
+    let due = select_due_seeds(&pool, 200).await.expect("select due");
+    assert_eq!(due, vec![embedded], "unembedded {late:?} must wait");
+
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
+    sweep_seeds(
+        &pool,
+        &mut session,
+        &due,
+        SweepInputs {
+            cfg: served_config(),
+            verifier: Box::new(AlwaysContradictsVerifier),
+            auto_promote: false,
+            probe_embedder: None,
+            stamp: true,
+        },
+    )
+    .await
+    .expect("sweep");
+    let just_stamped: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM claims WHERE last_match_scan_at > now() - INTERVAL '1 hour'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("stamps");
+    assert_eq!(just_stamped, vec![embedded], "only the seed is stamped");
+
+    sqlx::query("UPDATE claims SET embedding = $2::vector WHERE id = ANY($1)")
+        .bind(&late)
+        .bind(format!("[{}]", vec!["0.5"; 1536].join(",")))
+        .execute(&pool)
+        .await
+        .expect("embed");
+    let mut due = select_due_seeds(&pool, 200).await.expect("select due");
+    due.sort_unstable();
+    late.sort_unstable();
+    assert_eq!(due, late, "due as soon as they are embedded");
 }

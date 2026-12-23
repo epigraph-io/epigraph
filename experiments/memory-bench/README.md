@@ -271,7 +271,8 @@ are skipped.
   `no_answer_phase_writes` check as the adapter's `run`;
 - `score.json`, which holds the pins, the overall and per-category F1, the
   grade counts, a judge score (correct 1, partially 0.5, wrong 0), and
-  whether every audit was clean.
+  whether every audit was clean. Its `model` and `judge_model` come from the
+  answer and judge rows; `score` refuses a file whose rows name more than one.
 
 The outputs carry the dataset's text, so keep them out of the repository.
 

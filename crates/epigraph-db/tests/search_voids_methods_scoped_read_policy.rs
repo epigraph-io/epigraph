@@ -1,10 +1,11 @@
-//! The POLICY half of PR-29: on a genuinely filtered session, each of the nine
-//! RLS-relevant reads the converted `search.rs` / `voids.rs` / `methods.rs`
-//! handlers run returns the viewer's own rows through a viewer-stamped
-//! connection and NOTHING through an unstamped one.
+//! The POLICY half of PR-29: on a genuinely filtered session, each of the eight
+//! RLS-relevant reads the converted `search.rs` / `methods.rs` handlers run
+//! returns the viewer's own rows through a viewer-stamped connection and
+//! NOTHING through an unstamped one.
 //!
-//! Five are PR-29's own (below). Four more came with the `theme_id` /
-//! `rank_by=theme_core` pin on `search.rs`: the pinned flat statement under
+//! Four are PR-29's own (below); the fifth, the density aggregate behind
+//! `GET /api/v1/voids/density`, was deleted with that route (backlog a9ef44ac).
+//! Four more came with the `theme_id` / `rank_by=theme_core` pin on `search.rs`: the pinned flat statement under
 //! both rankings, the theme-pin resolution `ClaimThemeRepository::get_summary`,
 //! and the pinned diverse candidate pull
 //! `ClaimThemeRepository::claims_in_theme_exact_at_dim`.
@@ -119,13 +120,8 @@ struct Observation {
 /// Fut` cannot thread without an HRTB fight, and the five differ in arity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Read {
-    /// `search.rs`'s flat path and BOTH `voids.rs` handlers' nearest-claim
-    /// lookup. Three of the eleven sites call this one function.
+    /// `search.rs`'s flat path.
     SemanticFlat,
-    /// `voids.rs::embedding_density`'s cardinality read, whose differential is
-    /// NUMERIC — `1` against `0` — rather than an empty vec. That is the
-    /// sharpest available form of "rows vanish from their own owner with a 200".
-    DensityStats,
     /// `search.rs`'s diverse path: the graph-neighbour join, which reads the FAR
     /// side of an edge. The neighbour was never in the caller's id list, so the
     /// `claims` predicate is the only thing filtering it.
@@ -236,8 +232,8 @@ async fn seed_corpus(pool: &PgPool, label: &str) -> Corpus {
 impl Read {
     /// The number of rows this read reports for `viewer` on `conn`.
     ///
-    /// Cardinality rather than ids because `DensityStats` and `MethodEvidence`
-    /// have no ids to give, and the fixture seeds exactly one matching row on a
+    /// Cardinality rather than ids because `MethodEvidence` has
+    /// no ids to give, and the fixture seeds exactly one matching row on a
     /// `#[sqlx::test]` database no migration puts a claim into — so `1` and `0`
     /// are exact, not thresholds.
     async fn run(
@@ -252,9 +248,8 @@ impl Read {
                 &mut *conn,
                 viewer,
                 FlatRanking::Query(&vec),
-                // The floor `voids.rs` passes: cosine similarity is bounded
-                // below by -1, so it excludes nothing and the read is the
-                // unbounded nearest-neighbour lookup both handlers want.
+                // Cosine similarity is bounded below by -1, so this floor
+                // excludes nothing.
                 -1.0,
                 None,
                 None,
@@ -321,15 +316,6 @@ impl Read {
             )
             .await?
             .len(),
-            Read::DensityStats => {
-                let (count, _avg) =
-                    ClaimRepository::embedding_density_stats(&mut *conn, viewer, &vec, 0.60)
-                        .await?;
-                // Both seeded claims sit at the probe point, so the reader's
-                // count is 2 when the policy admits them and 0 when it does not.
-                // Halved so every arm shares one expected value.
-                count as usize / 2
-            }
             Read::GraphNeighbors => ClaimRepository::semantic_graph_neighbors(
                 &mut *conn,
                 viewer,
@@ -470,7 +456,7 @@ async fn coherence_case_for(pool: PgPool, mode: SessionGucMode, read: Read) {
     );
 }
 
-// ── `ClaimRepository::semantic_search_flat` — three of the eleven sites ──
+// ── `ClaimRepository::semantic_search_flat` ──
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_stamped_semantic_flat_serves_the_viewers_own_rows_and_the_unstamped_one_does_not_in_session_mode(
@@ -484,26 +470,6 @@ async fn the_stamped_semantic_flat_serves_the_viewers_own_rows_and_the_unstamped
     pool: PgPool,
 ) {
     coherence_case_for(pool, SessionGucMode::Transaction, Read::SemanticFlat).await;
-}
-
-// ── `ClaimRepository::embedding_density_stats` ──
-
-/// The cardinality oracle's own differential. It is a bare aggregate with no
-/// row projection, so `semantic_search_flat` being correct does not cover it:
-/// an aggregate over a filtered relation still returns a row, just a smaller
-/// number, which is exactly the shape that hides.
-#[sqlx::test(migrations = "../../migrations")]
-async fn the_stamped_density_stats_serves_the_viewers_own_rows_and_the_unstamped_one_does_not_in_session_mode(
-    pool: PgPool,
-) {
-    coherence_case_for(pool, SessionGucMode::Session, Read::DensityStats).await;
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn the_stamped_density_stats_serves_the_viewers_own_rows_and_the_unstamped_one_does_not_in_transaction_mode(
-    pool: PgPool,
-) {
-    coherence_case_for(pool, SessionGucMode::Transaction, Read::DensityStats).await;
 }
 
 // ── `ClaimRepository::semantic_graph_neighbors` ──

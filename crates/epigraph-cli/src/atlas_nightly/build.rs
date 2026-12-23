@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context};
+use epigraph_atlas::atlas_flow::weigh_leaf_edges;
 use epigraph_atlas_contract::{Hierarchy, LevelDocument, SCHEMA_VERSION};
 use epigraph_db::repos::atlas_leaf::{
     assemble_leaf, AtlasLeafRepository, LeafNodeKind, LeafOutcome,
@@ -14,7 +15,6 @@ use epigraph_db::{
     AtlasFlowRepository, AtlasMapRepository, AtlasMeaningRepository, AtlasNamingRepository,
     ClaimThemeRepository, Viewer,
 };
-use epigraph_engine::atlas_flow::weigh_leaf_edges;
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;

@@ -39,11 +39,12 @@ use crate::upstream::truncate_chars;
 ///   response cache (`upstream::groups`, backlog 757d5cdb). A token
 ///   without it still works; it just bypasses that cache.
 pub const SCOPE: &str = "claims:read groups:read";
-/// The scope a step-up asks for (`GET /auth/step-up`, the Rulings Docket
-/// ruling form, operator ruling 2026-12-07): `claims:write` ALONE. The
-/// ruling route checks only `claims:write`; the viewer it reads the item as
-/// is resolved from the token's principal whatever its read scopes. Upstream
-/// grants it only when the signing-in person's own grant holds it.
+/// The scope a step-up asks for (`GET /auth/step-up`: the ruling form,
+/// operator ruling 2026-12-07, and the three claim actions, operator answer
+/// 2026-12-22): `claims:write` ALONE. The routes those pages call check only
+/// `claims:write`; the viewer they read as is resolved from the token's
+/// principal whatever its read scopes. Upstream grants it only when the
+/// signing-in person's own grant holds it.
 pub const STEP_UP_SCOPE: &str = "claims:write";
 /// The one scope a step-up must come back with.
 pub const WRITE_SCOPE: &str = "claims:write";

@@ -228,9 +228,23 @@ def _mean(xs):
     return sum(xs) / len(xs) if xs else None
 
 
+def model_of(rows, name, configured):
+    """The one model that wrote `rows`. The rows say it, not the config: a score
+    can run long after the answers, under a config that has since changed. With
+    no rows, the configured model."""
+    models = {r.get("model") for r in rows}
+    if len(models) > 1:
+        ea.refuse(f"{name} mixes rows from models {sorted(map(str, models))}; "
+                  "score one model per --out-dir")
+    return models.pop() if models else configured
+
+
 def phase_score(cfg, out_dir) -> dict:
     answers = read_jsonl(out_dir / "answers.jsonl")
-    grades = {r["qid"]: r["grade"] for r in read_jsonl(out_dir / "judge.jsonl")}
+    graded_rows = read_jsonl(out_dir / "judge.jsonl")
+    model = model_of(answers, "answers.jsonl", cfg["llm"]["model"])
+    judge_model = model_of(graded_rows, "judge.jsonl", cfg["judge"]["model"])
+    grades = {r["qid"]: r["grade"] for r in graded_rows}
     rows = []
     for a in answers:
         rows.append({"qid": a["qid"], "category": a["category"],
@@ -260,7 +274,7 @@ def phase_score(cfg, out_dir) -> dict:
                  "conversation_offset": s["conversation_offset"],
                  "questions_per_category": s["questions_per_category"], "seed": cfg["seed"],
                  "k": cfg["recall"]["k"], "overfetch": cfg["recall"]["overfetch"],
-                 "model": cfg["llm"]["model"], "judge_model": cfg["judge"]["model"],
+                 "model": model, "judge_model": judge_model,
                  "judge_rubric": lj.RUBRIC_VERSION},
         "questions": len(rows),
         "f1": _mean([r["f1"] for r in rows]),

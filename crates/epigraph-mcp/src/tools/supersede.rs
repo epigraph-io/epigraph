@@ -30,10 +30,11 @@ pub async fn supersede_claim(
 
     // The gate read, the authority decision and the stamped transaction the
     // act runs on (batch OA1): see [`begin_claim_act`]. `actor` is the
-    // principal that transaction is stamped as, which the cascade's audit row
-    // names; `caller` is the agent that called (the same agent unless a
+    // principal that transaction is stamped as; `caller` is the agent that
+    // called, which the cascade's audit row names (the same agent unless a
     // `claims:admin` caller borrowed this server's stamp, in which case the
-    // operator binding is still checked on the caller: migration 389).
+    // operator binding is still checked on the caller, whom the borrow's
+    // record names: migrations 439 and 440).
     // The act's edges are attested at INSERT with the server's key (backlog
     // `dae795f8`), resolved before the act's transaction opens.
     let edge_key = server.edge_signing_key().await?;
@@ -91,7 +92,7 @@ pub async fn supersede_claim(
 
     let trigger = CascadeTrigger::new(
         CascadeCause::Supersede,
-        Some(actor),
+        Some(caller),
         auth.map(OauthPrincipal::from),
         old_id,
         Some(new_id),
@@ -356,6 +357,28 @@ fn caller_denial(message: String) -> McpError {
     crate::errors::denied(message)
 }
 
+/// The denial a borrow gets when the caller's client stopped granting
+/// `claims:admin` after the borrow's own re-check.
+const ADMIN_GRANT_GONE: &str =
+    "the token's client record no longer grants claims:admin, so this caller may not act under \
+     this server's own agent's stamp (ADM02); nothing was written";
+
+/// The answer to a refused `claims:admin` borrow record (migration 439's
+/// `epigraph_record_admin_borrow`), nothing written:
+/// * `ADM02`: the caller's client stopped granting `claims:admin` between the
+///   borrow's own re-check and the record. The caller's denial, in the
+///   words the borrow's re-check uses.
+/// * `ABR02`: this server's agent is not the registered 'mcp-server' system
+///   agent. A deployment fault (the operator registration step), not the
+///   caller's: an internal error, logged with the database's text.
+/// * anything else: an internal error.
+fn admin_borrow_record_error(e: epigraph_db::DbError) -> McpError {
+    match epigraph_db::refusal_codes::route_code(&e) {
+        Some(epigraph_db::refusal_codes::ADM02) => caller_denial(ADMIN_GRANT_GONE.to_string()),
+        _ => internal_error(e),
+    }
+}
+
 /// [`admin_session_or_deferral`] for `supersede_claim`: the deferral's own
 /// refusal is answered by [`supersede_deferral_refusal`] for the trigger's
 /// subject (the retired claim): CX03 as the caller's denial, anything else as
@@ -410,6 +433,11 @@ pub(crate) async fn admin_session_or_deferral<'s>(
 #[derive(Clone, Copy, Debug)]
 pub struct BorrowedStamp {
     owner_group: uuid::Uuid,
+    /// The caller's token's client record, whose `claims:admin` grant admits
+    /// the borrow and is re-checked wherever the borrow is recorded.
+    client_id: uuid::Uuid,
+    /// This server's agent, which lends the stamp.
+    server_agent: uuid::Uuid,
 }
 
 /// The gate read, the authority decision and the stamped transaction a claim
@@ -460,12 +488,22 @@ pub struct BorrowedStamp {
 ///    refused and nothing commits. On the borrow, `supersede_claim` answers
 ///    that refusal with [`BORROW_SERVER_CANNOT_WRITE_GROUP`]
 ///    ([`borrowed_supersede_refusal`]). The borrow lends the server agent's
-///    ROW-LEVEL reach only: the borrowed transaction names the caller
-///    ([`epigraph_db::stamp_borrow_actor`]), and once the operator binding is
-///    armed the claims trigger binds THAT agent in place of the stamp
-///    (migration 389, backlog 199f9c76): a caller bound to no human is refused
-///    `OPL01`, and one whose human does not write the owning group `OPL02`,
-///    however the server agent is bound.
+///    ROW-LEVEL reach only: the borrow is RECORDED on the borrowed transaction
+///    ([`epigraph_db::SecurityEventRepository::record_admin_borrow`],
+///    migration 439: the server agent must be the registered 'mcp-server'
+///    system agent, the grant is re-checked, the borrow is audited), and that
+///    record is the ONLY thing that names the caller to the database
+///    (migration 440): the claims trigger takes it as the writer of a
+///    successor of the claim, held to the caller's binding (`OPL01`) but not
+///    to its own writer scope, so the audited borrow credits the calling admin
+///    across humans; it is the claim's `retired_by`; and the supersede act edge
+///    is admitted from it. No session setting does any of that, so a caller the
+///    database did not record is nobody: the act is then the server agent's
+///    own. The record is for `claim` alone: a batch that borrows
+///    for further claims on this transaction records each
+///    ([`mark_duplicates_onto`]). What the act writes about itself (a mark's
+///    `marked_by`, the cascade's trigger) names the CALLER, never the lending
+///    agent, which the borrow's audit row names.
 ///
 /// The caller's stamp is its WRITE IDENTITY (batch H-b, D1):
 /// `EpiGraphMcpFull::write_identity(auth, viewer)`: the caller's own agent
@@ -563,22 +601,33 @@ async fn begin_claim_act<'p>(
         .await?;
     drop(caller_tx);
     let mut tx = crate::claim_helper::begin_author_stamped_tx(server, server_agent, tool).await?;
-    // The borrow lends the server agent's row-level reach, not its operator
-    // binding (migration 389, backlog 199f9c76): name the CALLER on the
-    // borrowed transaction, so the claims trigger binds the caller (bound, a
-    // writer of the owner group through its own human) in place of the
-    // server agent. Transaction-local: it ends with this transaction.
-    // `mark_duplicate`'s borrow sets it too: the dedup act's retiring UPDATE
-    // returns before the trigger's writer checks, and any write that does
-    // reach them is bound on the caller, as the supersede is.
-    epigraph_db::stamp_borrow_actor(&mut tx, caller.agent_id())
-        .await
-        .map_err(internal_error)?;
+    // RECORD the borrow on this transaction, BEFORE any act (migration 439,
+    // ownership P5): the maintenance-owned definer re-checks that this
+    // transaction's stamp is the registered MCP server agent and that the
+    // caller's client still grants `claims:admin` (ADM02, on THIS
+    // transaction's clock), and writes the audit row and the record. The
+    // record is all that names the caller to the database (migration 440): the
+    // claims trigger, `retired_by` and the act edge's guard read it when the
+    // act's statements run, for `claim` on this transaction only, so an act
+    // written before it, or on a claim it does not name, is the server
+    // agent's.
+    epigraph_db::SecurityEventRepository::record_admin_borrow(
+        &mut tx,
+        caller.agent_id(),
+        token.client_id,
+        claim,
+    )
+    .await
+    .map_err(admin_borrow_record_error)?;
     Ok((
         tx,
         server_agent.agent_id(),
         caller.agent_id(),
-        Some(BorrowedStamp { owner_group }),
+        Some(BorrowedStamp {
+            owner_group,
+            client_id: token.client_id,
+            server_agent: server_agent.agent_id(),
+        }),
     ))
 }
 
@@ -657,7 +706,7 @@ pub async fn retract_claim(
     let edge_key = server.edge_signing_key().await?;
     // A retraction RETIRES the claim: it needs an ADMIN of the owning group
     // (or `claims:admin`), not a writer (ownership P1).
-    let (mut tx, actor, _, _) = begin_claim_act(
+    let (mut tx, _, caller, _) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -684,7 +733,7 @@ pub async fn retract_claim(
 
     let trigger = CascadeTrigger::new(
         CascadeCause::Retraction,
-        Some(actor),
+        Some(caller),
         auth.map(OauthPrincipal::from),
         claim,
         Some(retracted_by),
@@ -755,8 +804,9 @@ fn retract_refusal(claim: uuid::Uuid, e: epigraph_db::DbError) -> McpError {
 /// and nothing else: the caller's authority over both claims, read through
 /// the caller ([`begin_claim_act`]). The transaction it opens is rolled back.
 /// Returns the principal the act would be stamped as (the caller, or this
-/// server's agent on a `claims:admin` borrow). [`mark_duplicates_onto`] asks
-/// it for every duplicate before it opens its one transaction.
+/// server's agent on a `claims:admin` borrow) and, on that borrow only, the
+/// [`BorrowedStamp`]. [`mark_duplicates_onto`] asks it for every duplicate
+/// before it opens its one transaction.
 async fn mark_duplicate_preflight(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -764,8 +814,8 @@ async fn mark_duplicate_preflight(
     dup: uuid::Uuid,
     canon: uuid::Uuid,
     tool: &'static str,
-) -> Result<uuid::Uuid, McpError> {
-    let (tx, actor, _, _) = begin_claim_act(
+) -> Result<(uuid::Uuid, Option<BorrowedStamp>), McpError> {
+    let (tx, actor, _, borrowed) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -777,7 +827,7 @@ async fn mark_duplicate_preflight(
     )
     .await?;
     drop(tx);
-    Ok(actor)
+    Ok((actor, borrowed))
 }
 
 /// Several dedup acts onto ONE canonical, all or nothing
@@ -824,10 +874,14 @@ pub(crate) async fn mark_duplicates_onto(
         return Ok(Vec::new());
     };
 
-    // 1. Every gate, before anything is written; each names its stamp.
+    // 1. Every gate, before anything is written; each names its stamp, and
+    // whether that stamp is the `claims:admin` borrow.
     let mut stamp: Option<uuid::Uuid> = None;
+    let mut borrows: Vec<(uuid::Uuid, BorrowedStamp)> = Vec::new();
     for dup in dups {
-        let actor = mark_duplicate_preflight(server, viewer, auth, *dup, canon, tool).await?;
+        let (actor, borrowed) =
+            mark_duplicate_preflight(server, viewer, auth, *dup, canon, tool).await?;
+        borrows.extend(borrowed.map(|borrow| (*dup, borrow)));
         match stamp {
             None => stamp = Some(actor),
             Some(s) if s == actor => {}
@@ -846,7 +900,7 @@ pub(crate) async fn mark_duplicates_onto(
     // 2. The one transaction. The identity edges are attested at INSERT with
     // the server's key (backlog `dae795f8`), resolved before it opens.
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, _, _) = begin_claim_act(
+    let (mut tx, actor, caller, first_borrow) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -863,6 +917,23 @@ pub(crate) async fn mark_duplicates_onto(
              membership change); nothing was written. Retry."
         )));
     }
+    // `begin_claim_act` recorded the borrow of the duplicate it was asked for.
+    // The transaction borrows for every other one its gate borrowed for, so
+    // each gets its own audit row and record here, before any act: they commit
+    // or roll back with the batch.
+    for (dup, borrow) in borrows
+        .iter()
+        .filter(|(dup, _)| *dup != first || first_borrow.is_none())
+    {
+        epigraph_db::SecurityEventRepository::record_admin_borrow(
+            &mut tx,
+            caller,
+            borrow.client_id,
+            *dup,
+        )
+        .await
+        .map_err(admin_borrow_record_error)?;
+    }
     let n = dups.len();
     let rolled_back = |e: epigraph_db::DbError| dedup_rollback_error(n, e);
 
@@ -871,7 +942,7 @@ pub(crate) async fn mark_duplicates_onto(
         .await
         .map_err(rolled_back)?;
     let provenance = DuplicateProvenance::new(tool, DuplicateProvenance::RULE_CALLER_ASSERTED)
-        .marked_by(Some(actor))
+        .marked_by(Some(caller))
         .reason(reason);
     for dup in dups {
         ClaimRepository::mark_duplicate_act_attributed_conn(
@@ -892,7 +963,7 @@ pub(crate) async fn mark_duplicates_onto(
         .map(|dup| {
             CascadeTrigger::new(
                 CascadeCause::Dedup,
-                Some(actor),
+                Some(caller),
                 auth.map(OauthPrincipal::from),
                 *dup,
                 Some(canon),
@@ -975,7 +1046,7 @@ pub(crate) async fn mark_duplicate_pair(
     // The identity edge is attested at INSERT with the server's key (backlog
     // `dae795f8`), resolved before the act's transaction opens.
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, _, _) = begin_claim_act(
+    let (mut tx, _, caller, _) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -988,7 +1059,7 @@ pub(crate) async fn mark_duplicate_pair(
     .await?;
 
     let provenance = DuplicateProvenance::new(tool, DuplicateProvenance::RULE_CALLER_ASSERTED)
-        .marked_by(Some(actor))
+        .marked_by(Some(caller))
         .reason(reason);
     ClaimRepository::mark_duplicate_act_attributed_conn(
         &mut tx,
@@ -1002,7 +1073,7 @@ pub(crate) async fn mark_duplicate_pair(
 
     let trigger = CascadeTrigger::new(
         CascadeCause::Dedup,
-        Some(actor),
+        Some(caller),
         auth.map(OauthPrincipal::from),
         dup,
         Some(canon),
@@ -1068,7 +1139,7 @@ pub(crate) struct UnmarkExpectation {
 }
 
 /// What [`unmark_gate`] proved: the claim's canonical, its author and text,
-/// and the principal the un-mark acts as.
+/// and who the un-mark is attributed to.
 pub(crate) struct UnmarkGate {
     pub canonical: uuid::Uuid,
     /// The canonical, then each claim that replaced it since, ending with the
@@ -1082,7 +1153,13 @@ pub(crate) struct UnmarkGate {
     pub chain: Result<Vec<uuid::Uuid>, String>,
     author: uuid::Uuid,
     content: String,
-    actor: uuid::Uuid,
+    /// The agent that called. The un-mark is attributed to it on the
+    /// `claims:admin` borrow as off it.
+    caller: uuid::Uuid,
+    /// The borrow this gate's authority rests on, when it is one. The gate's
+    /// own record of it rolled back with the gate, so the act that commits
+    /// audits it again ([`BorrowedUnmarkAudit`]).
+    borrowed: Option<BorrowedStamp>,
 }
 
 /// Every check `unmark_duplicate` makes before it writes, and nothing else:
@@ -1146,7 +1223,7 @@ pub(crate) async fn unmark_gate(
              written"
         )));
     }
-    let (mut tx, actor, _, _) = begin_claim_act(
+    let (mut tx, _, caller, borrowed) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -1205,7 +1282,8 @@ pub(crate) async fn unmark_gate(
         chain,
         author,
         content,
-        actor,
+        caller,
+        borrowed,
     })
 }
 
@@ -1227,6 +1305,48 @@ pub(crate) fn unmark_refusal(e: admin_cascade::UnmarkRefusal) -> McpError {
     }
 }
 
+/// The audit row of an un-mark admitted by the `claims:admin` borrow, written
+/// on the transaction the un-mark commits on.
+///
+/// The gate ([`unmark_gate`]) borrows, and records the borrow through
+/// migration 439's recorder like every other act, so an unregistered server
+/// agent (`ABR02`) or a caller without the grant (`ADM02`) is refused there.
+/// But the gate rolls back, and the act and its reversal commit on the
+/// maintenance connection, which carries no session principal: the recorder
+/// refuses it, and nothing here stamps one. That connection holds the
+/// authority 439's audit policy leaves to a privileged session, so it writes
+/// the audit row itself, after re-checking the registration and the grant on
+/// its own transaction. It writes no `admin_borrow_acts` record: a record
+/// lends authority to a stamped transaction, and this one borrows none.
+struct BorrowedUnmarkAudit {
+    caller: uuid::Uuid,
+    borrow: BorrowedStamp,
+    claim: uuid::Uuid,
+}
+
+#[async_trait::async_trait]
+impl admin_cascade::UnmarkPrecondition for BorrowedUnmarkAudit {
+    async fn check(&self, tx: &mut sqlx::PgConnection) -> Result<(), admin_cascade::UnmarkRefusal> {
+        let written = epigraph_db::SecurityEventRepository::audit_admin_borrowed_unmark(
+            tx,
+            self.caller,
+            self.borrow.client_id,
+            self.claim,
+            self.borrow.server_agent,
+        )
+        .await
+        .map_err(|e| admin_cascade::UnmarkRefusal::Failed(e.to_string()))?;
+        if written {
+            Ok(())
+        } else {
+            Err(admin_cascade::UnmarkRefusal::Act {
+                kind: epigraph_db::RefusalKind::Authority,
+                message: ADMIN_GRANT_GONE.to_string(),
+            })
+        }
+    }
+}
+
 /// [`unmark_duplicate`]'s body, for a caller that knows which dedup it means
 /// to undo (`revert_label_dedup`, see [`UnmarkExpectation`]). Returns the
 /// tool's response object.
@@ -1242,7 +1362,8 @@ pub(crate) async fn unmark_duplicate_expecting(
         chain,
         author,
         content,
-        actor,
+        caller,
+        borrowed,
     } = unmark_gate(server, viewer, auth, dup, expected).await?;
     let chain =
         chain.map_err(|why| invalid_params(format!("claim {dup} {why}; nothing was written")))?;
@@ -1256,11 +1377,16 @@ pub(crate) async fn unmark_duplicate_expecting(
 
     let trigger = CascadeTrigger::new(
         CascadeCause::Undedup,
-        Some(actor),
+        Some(caller),
         auth.map(OauthPrincipal::from),
         dup,
         Some(canonical),
     );
+    let audit = borrowed.map(|borrow| BorrowedUnmarkAudit {
+        caller,
+        borrow,
+        claim: dup,
+    });
     let (conn, admin_viewer) = session.split();
     let (outcome, belief_cascade) = admin_cascade::apply_unmark_checked(
         conn,
@@ -1270,7 +1396,9 @@ pub(crate) async fn unmark_duplicate_expecting(
         dup,
         canonical,
         Some(&chain),
-        None,
+        audit
+            .as_ref()
+            .map(|a| a as &dyn admin_cascade::UnmarkPrecondition),
     )
     .await
     .map_err(unmark_refusal)?;
@@ -1580,7 +1708,11 @@ mod tests {
         fn a_borrowed_act_refused_for_the_group_is_the_coded_borrow_denial() {
             let c = uuid::Uuid::new_v4();
             let g = uuid::Uuid::new_v4();
-            let borrow = BorrowedStamp { owner_group: g };
+            let borrow = BorrowedStamp {
+                owner_group: g,
+                client_id: uuid::Uuid::nil(),
+                server_agent: uuid::Uuid::nil(),
+            };
             for (row, message) in [
                 ("row security", RLS),
                 ("cx03", "CX03: not recorded as one this session made"),

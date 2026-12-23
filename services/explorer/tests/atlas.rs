@@ -457,6 +457,7 @@ async fn atlas_page_signed_in_is_a_shell_without_inline_script_or_style() {
     assert!(body.contains(r#"data-themes-url="/explorer/bff/themes""#));
     assert!(body.contains(r#"data-sources-url="/explorer/bff/atlas/sources""#));
     assert!(body.contains(r#"data-timeline-url="/explorer/bff/atlas/timeline""#));
+    assert!(body.contains(r#"data-timeline-sources-url="/explorer/bff/atlas/timeline/sources""#));
     // The view rules load before atlas.js reads them, content-hashed.
     let views = body
         .find("src=\"/explorer/static/atlas_views.js?v=")
@@ -584,6 +585,7 @@ async fn every_atlas_route_is_built_at_both_mounts() {
             format!("/bff/atlas/resolve/c-{}", simple(C1)),
             format!("/bff/atlas/sources?theme_id={T}"),
             format!("/bff/atlas/timeline?theme_id={T}"),
+            format!("/bff/atlas/timeline/sources?ids={C1}"),
         ] {
             let uri = format!("{base}{route}");
             let res = app.get_as(&uri, &sid).await;
@@ -619,6 +621,7 @@ async fn atlas_bff_routes_require_sign_in() {
         format!("/explorer/bff/atlas/resolve/c-{}", simple(C1)),
         format!("/explorer/bff/atlas/sources?theme_id={T}"),
         format!("/explorer/bff/atlas/timeline?theme_id={T}"),
+        format!("/explorer/bff/atlas/timeline/sources?ids={C1}"),
     ] {
         let res = app.get(&uri).await;
         assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{uri}");
@@ -3213,33 +3216,56 @@ fn atlas_js_theme_panel_offers_sources_and_timeline() {
     // The two panels are the only readers of their routes.
     assert_eq!(js.matches("VIEWS.sourcesUrl(").count(), 1);
     assert_eq!(js.matches("VIEWS.timelineUrl(").count(), 1);
-    assert_eq!(
-        js.matches("showSourcesPanel(theme)").count(),
-        3,
-        "its definition, the button and the retry"
-    );
-    assert_eq!(
-        js.matches("showTimelinePanel(theme)").count(),
-        3,
-        "its definition, the button and the retry"
-    );
     let sources = body("function showSourcesPanel(");
     assert!(sources.contains("VIEWS.sourcesUrl(cfg.sources, theme.id, after)"));
     assert!(sources.contains("VIEWS.sourceGroups(all)"));
     assert!(
-        sources.contains("doiHref(it.href)"),
+        body("function sourceName(").contains("doiHref(it.href)"),
         "a paper links out only through doiHref"
     );
     let timeline = body("function showTimelinePanel(");
-    assert!(timeline.contains("VIEWS.timelineUrl(cfg.timeline, theme.id, after)"));
-    assert!(timeline.contains("VIEWS.mergePages(page, body)"));
+    assert!(timeline.contains("VIEWS.timelineUrl(cfg.timeline, theme.id, next, from)"));
+    assert!(timeline.contains("VIEWS.mergePages(tl.page, body)"));
     let draw = body("function drawTimeline(");
     assert!(draw.contains("VIEWS.timelineLayout("));
     assert!(
         draw.contains("followClaim(d.id)"),
-        "a dot opens its claim on the map"
+        "a listed claim opens on the map"
     );
     assert!(body("function svgEl(").contains("document.createElementNS(SVG_NS, tag)"));
+}
+
+/// The lanes per source are asked for only when the viewer picks them, and
+/// the claim panel and the `#tc-` / `#xc-` links open the two views only
+/// where they are offered: never under a map list.
+#[test]
+fn atlas_js_view_links_and_lanes_keep_the_map_list_gate() {
+    let js = include_str!("../static/atlas.js");
+    let body = |name: &str| -> &str {
+        let start = js.find(name).unwrap_or_else(|| panic!("{name}"));
+        &js[start..start + js[start..].find("\n  }\n").expect("its end")]
+    };
+    assert!(js.contains("['laneSources', 'data-timeline-sources-url'],"));
+    let timeline = body("function showTimelinePanel(");
+    assert_eq!(js.matches("VIEWS.laneSourcesUrl(").count(), 1);
+    assert!(timeline.contains("VIEWS.laneSourcesUrl(cfg.laneSources, ids)"));
+    assert!(timeline.contains("if (tl.lanes === 'source') askSources();"));
+
+    let from_claim = body("function claimViewButtons(");
+    let gate = from_claim
+        .find("if (NS.on || !VIEWS || !id || !theme) return;")
+        .expect("the map-list gate");
+    assert!(gate < from_claim.find("showTimelinePanel(theme, id)").unwrap());
+    assert!(gate < from_claim.find("showSourcesPanel(theme, id)").unwrap());
+
+    let link = body("async function goToView(");
+    let gate = link
+        .find("const offered = !NS.on && cfg[view];")
+        .expect("the map-list gate");
+    let fallback = link.find("await goToResolved(res);").expect("the fallback");
+    let open = link.find("showTimelinePanel(theme, claimId)").unwrap();
+    assert!(gate < fallback && fallback < open);
+    assert!(body("async function followHash(").contains("VIEWS.parseViewHash(hash)"));
 }
 
 /// The leaf legend is un-hidden only once the page has a map list, and in
@@ -3408,14 +3434,16 @@ async fn vendored_d3_is_pinned_and_licensed() {
 #[test]
 fn anon_shell_signin_link_round_trips_a_hash() {
     let links = Links::new("https://explorer.example.com", "/explorer");
-    let back = format!("/explorer/atlas#c-{}", simple(C1));
-    assert_eq!(
-        validate_return_to(&links, &back).as_deref(),
-        Some(back.as_str())
-    );
+    for prefix in ["c", "tc", "xc"] {
+        let back = format!("/explorer/atlas#{prefix}-{}", simple(C1));
+        assert_eq!(
+            validate_return_to(&links, &back).as_deref(),
+            Some(back.as_str())
+        );
+    }
     let js = include_str!("../static/atlas.js");
     assert!(
-        js.contains("/^#[ct]-[0-9a-f-]{8,36}$/"),
+        js.contains("/^#(?:c|t|tc|xc)-[0-9a-f-]{8,36}$/"),
         "the rewrite is guarded"
     );
     assert!(js.contains("searchParams.set('return_to'"));

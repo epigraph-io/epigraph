@@ -24,7 +24,7 @@
 //! | `no_leak_s3_lexical_when_embedder_down`  | `search_lexical_scoped` (degrade path) |
 //! | `no_leak_s4_workflows`                   | `WorkflowRepository::search_by_goal_embedding` |
 //! | `no_leak_s5_context_flat_ann`            | `search_by_embedding` (level=2 flat ANN) |
-//! | `no_leak_s6_diverse_themes`              | `claims_in_themes_at_dim` via `run_diverse_pipeline` |
+//! | `no_leak_s6_diverse_themes`              | `claims_in_themes_at_dim` via `run_diverse_pipeline_conn` |
 //! | `no_leak_s7_graph_expansion`             | `apply_graph_expansion` / `graph_expand_seeds` |
 //!
 //! Each asserts the disjunction the criterion allows: EITHER every top-level

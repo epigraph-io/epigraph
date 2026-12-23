@@ -4,6 +4,9 @@ use epigraph_engine::matching::blocker::{shared_triple::SharedTripleBlocker, Blo
 use sqlx::PgPool;
 use uuid::Uuid;
 
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
+
 async fn insert_agent(pool: &PgPool) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query(
@@ -64,6 +67,11 @@ async fn insert_triple(pool: &PgPool, claim_id: Uuid, subject_id: Uuid, predicat
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn returns_shared_triple_candidates(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let agent = insert_agent(&pool).await;
     let seed = insert_claim(&pool, agent).await;
     let other = insert_claim(&pool, agent).await;
@@ -74,7 +82,10 @@ async fn returns_shared_triple_candidates(pool: PgPool) {
     insert_triple(&pool, other, subject, predicate).await;
 
     let b = SharedTripleBlocker::new(50);
-    let pairs = b.candidates(&pool, &[seed]).await.expect("candidates");
+    let pairs = b
+        .candidates(&mut session, &[seed])
+        .await
+        .expect("candidates");
 
     let expected = if seed < other {
         (seed, other)
@@ -152,6 +163,11 @@ fn touching(pairs: &[(Uuid, Uuid)], claim: Uuid) -> Vec<(Uuid, Uuid)> {
 /// it, so only the over-cap seed's COUNT is comparable.
 #[sqlx::test(migrations = "../../migrations")]
 async fn one_statement_for_every_seed_matches_the_per_seed_path(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let cap = 3usize;
     let agent = insert_agent(&pool).await;
     let s1 = insert_claim(&pool, agent).await;
@@ -184,7 +200,10 @@ async fn one_statement_for_every_seed_matches_the_per_seed_path(pool: PgPool) {
 
     let b = SharedTripleBlocker::new(cap);
     let under_cap = [s1, s2, s3, empty, s1];
-    let batched = b.candidates(&pool, &under_cap).await.expect("batched");
+    let batched = b
+        .candidates(&mut session, &under_cap)
+        .await
+        .expect("batched");
     let reference = per_seed_reference(&pool, &under_cap, cap).await;
     assert_eq!(batched, reference, "batched answer differs from per-seed");
     let mut expected = vec![
@@ -199,7 +218,10 @@ async fn one_statement_for_every_seed_matches_the_per_seed_path(pool: PgPool) {
     // The over-cap seed alongside the others: its own pairs are capped at
     // `cap`, and every other seed's pairs are unchanged.
     let with_hub = [s1, hub, s2, s3, empty, s1];
-    let batched = b.candidates(&pool, &with_hub).await.expect("batched");
+    let batched = b
+        .candidates(&mut session, &with_hub)
+        .await
+        .expect("batched");
     assert_eq!(
         touching(&batched, hub).len(),
         cap,
@@ -222,7 +244,10 @@ async fn one_statement_for_every_seed_matches_the_per_seed_path(pool: PgPool) {
     );
 
     assert!(
-        b.candidates(&pool, &[]).await.expect("no seeds").is_empty(),
+        b.candidates(&mut session, &[])
+            .await
+            .expect("no seeds")
+            .is_empty(),
         "no seeds, no pairs"
     );
 }
@@ -253,6 +278,11 @@ async fn insert_claim_with_id(pool: &PgPool, agent: Uuid, id: Uuid) {
 /// comes back with no pair at all.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_seed_never_spends_its_cap_on_its_own_claim(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let cap = 1usize;
     let agent = insert_agent(&pool).await;
     let mut seeds = Vec::new();
@@ -271,7 +301,7 @@ async fn a_seed_never_spends_its_cap_on_its_own_claim(pool: PgPool) {
     expected.sort_unstable();
 
     let b = SharedTripleBlocker::new(cap);
-    let batched = b.candidates(&pool, &seeds).await.expect("batched");
+    let batched = b.candidates(&mut session, &seeds).await.expect("batched");
     assert_eq!(
         batched, expected,
         "every seed must yield its one neighbour, not spend the cap on itself"

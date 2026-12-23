@@ -281,7 +281,7 @@ def llm_label_subcluster(samples):
     tool and no credential (lib.claude_cli.claude_cli_text)."""
     try:
         return parse_subcluster_label(claude_cli_text(
-            build_subcluster_label_prompt(samples), model="claude-haiku-4-5-20251001"))
+            build_subcluster_label_prompt(samples), model="claude-haiku-5-5"))
     except (RuntimeError, ValueError, OSError) as e:
         print(f"  sub-cluster label failed: {e}", file=sys.stderr)
         return ""

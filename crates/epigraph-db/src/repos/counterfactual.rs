@@ -4,8 +4,8 @@
 //! resolution to identify discriminating tests between competing claims.
 
 use crate::errors::DbError;
+use crate::visibility::Viewer;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 /// Counterfactual scenario row.
@@ -26,8 +26,8 @@ pub struct CounterfactualRepository;
 impl CounterfactualRepository {
     /// Store a counterfactual scenario for a pair of conflicting claims.
     #[allow(clippy::too_many_arguments)]
-    pub async fn store(
-        pool: &PgPool,
+    pub async fn store<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         conflict_event_id: Option<Uuid>,
         claim_a_id: Uuid,
         claim_b_id: Uuid,
@@ -48,29 +48,44 @@ impl CounterfactualRepository {
         .bind(scenario_a)
         .bind(scenario_b)
         .bind(discriminating_tests)
-        .execute(pool)
+        .execute(executor)
         .await?;
         Ok(id)
     }
 
     /// Get counterfactual scenarios for a claim pair (order-independent).
+    ///
+    /// Only when `viewer` can read BOTH claims: `scenario_a` / `scenario_b` are
+    /// reasoning derived from the two claims, and the table has no tenancy
+    /// columns or row security of its own, so this predicate is the only
+    /// control on the read. A pair the viewer cannot read answers exactly as a
+    /// pair with no scenarios.
     #[allow(clippy::similar_names)]
-    pub async fn get_for_claims(
-        pool: &PgPool,
+    pub async fn get_for_claims<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
         claim_a_id: Uuid,
         claim_b_id: Uuid,
     ) -> Result<Vec<CounterfactualRow>, DbError> {
-        sqlx::query_as::<_, CounterfactualRow>(
+        let sql = viewer.splice(
             "SELECT id, conflict_event_id, claim_a_id, claim_b_id, scenario_a, scenario_b, \
                     discriminating_tests, created_at \
-             FROM counterfactual_scenarios \
-             WHERE (claim_a_id = $1 AND claim_b_id = $2) OR (claim_a_id = $2 AND claim_b_id = $1) \
-             ORDER BY created_at DESC",
-        )
-        .bind(claim_a_id)
-        .bind(claim_b_id)
-        .fetch_all(pool)
-        .await
-        .map_err(DbError::from)
+             FROM counterfactual_scenarios cs \
+             WHERE ((cs.claim_a_id = $1 AND cs.claim_b_id = $2) \
+                 OR (cs.claim_a_id = $2 AND cs.claim_b_id = $1)) \
+               AND EXISTS (SELECT 1 FROM claims a WHERE a.id = cs.claim_a_id \
+                           /* {VISIBILITY:a} */) \
+               AND EXISTS (SELECT 1 FROM claims b WHERE b.id = cs.claim_b_id \
+                           /* {VISIBILITY:b} */) \
+             ORDER BY cs.created_at DESC",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, CounterfactualRow>(&sql)
+            .bind(claim_a_id)
+            .bind(claim_b_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        q.fetch_all(executor).await.map_err(DbError::from)
     }
 }

@@ -9,8 +9,8 @@
 //!
 //! An activity is attributed to the caller, or to an agent the caller speaks
 //! for ([`epigraph_db::AgentRepository::speaks_for`]), and only they may
-//! complete it. Both writes run on a connection stamped with the caller's
-//! viewer.
+//! complete it. Each handler runs on a connection stamped with the
+//! caller's viewer.
 
 use crate::errors::ApiError;
 use crate::state::AppState;
@@ -150,12 +150,13 @@ pub async fn create_activity(
 /// `GET /api/v1/activities/:id`
 #[cfg(feature = "db")]
 pub async fn get_activity(
+    crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActivityResponse>, ApiError> {
-    let pool = &state.db_pool;
+    let mut read = super::agents::scoped_read(&state, &viewer, "get_activity").await?;
 
-    let row = epigraph_db::ActivityRepository::get_by_id(pool, id)
+    let row = epigraph_db::ActivityRepository::get_by_id(&mut *read, id)
         .await?
         .ok_or(ApiError::NotFound {
             entity: "activity".to_string(),

@@ -8,6 +8,7 @@ use crate::auth::flow::FlowState;
 use crate::auth::{RequestAuth, SessionStore};
 use crate::config::Config;
 use crate::links::Links;
+use crate::pages::claim_write::PendingWrites;
 use crate::security;
 use crate::ttl::ResponseCache;
 use crate::upstream::{Api, Upstream};
@@ -22,6 +23,8 @@ pub struct AppState {
     pub sessions: SessionStore,
     /// Pending logins and embed handoff codes (auth area).
     pub auth_flow: FlowState,
+    /// Claim actions previewed and waiting for their confirmation.
+    pub claim_writes: PendingWrites,
     /// Per-viewer response cache (e.g. the 60 s `/bff/themes` cache). Key
     /// with [`crate::auth::SignedIn::cache_scope`], and bypass it when that
     /// is `None`.
@@ -40,6 +43,7 @@ impl AppState {
             upstream: Arc::new(upstream),
             sessions: SessionStore::new(),
             auth_flow: FlowState::new(),
+            claim_writes: PendingWrites::new(),
             cache: ResponseCache::new(),
             csp,
         })

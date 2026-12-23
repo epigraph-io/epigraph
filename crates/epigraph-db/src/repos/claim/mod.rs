@@ -1499,12 +1499,15 @@ pub const RETIRED_KIND_WITHDRAWAL: &str = "withdrawal";
 /// whose WHERE does not require `is_current` never overwrites the record of
 /// an earlier retirement (a retraction, a revision) on a row it touches again.
 ///
-/// Who and when: on an application session migration 398's guard re-stamps
-/// `retired_by` (the session principal, or the caller on a `claims:admin`
-/// borrow) and `retired_at` (`now()`) whatever this supplies. A privileged
-/// session skips the guard, so the statement itself supplies them: the
-/// caller-named actor when there is one (the operator, the custodian, the
-/// marking agent), else the borrow's caller, else the session principal.
+/// Who and when: on an application session migration 398's guard (440's body)
+/// re-stamps `retired_by` (the RECORDED caller of a `claims:admin` borrow of
+/// this claim, else the session principal) and `retired_at` (`now()`) whatever
+/// this supplies. A privileged session skips the guard, so the statement itself
+/// supplies them: the caller-named actor when there is one (the operator, the
+/// custodian, the marking agent), else that recorded caller
+/// (`epigraph_admin_borrow_caller`, migration 440), else the session
+/// principal. No other session setting is read. The statement must update
+/// `claims` unaliased: the fragment names `claims.id`.
 #[must_use]
 pub fn retirement_record_set_sql(kind: &str, into: &str, actor: &str) -> String {
     format!(
@@ -1512,7 +1515,7 @@ pub fn retirement_record_set_sql(kind: &str, into: &str, actor: &str) -> String 
          retired_into = CASE WHEN is_current THEN {into} ELSE retired_into END, \
          retired_at = CASE WHEN is_current THEN now() ELSE retired_at END, \
          retired_by = CASE WHEN is_current THEN COALESCE({actor}::uuid, \
-             NULLIF(current_setting('epigraph.borrow_actor_id', true), '')::uuid, \
+             public.epigraph_admin_borrow_caller(claims.id), \
              public.epigraph_principal_id()) ELSE retired_by END"
     )
 }
@@ -1732,9 +1735,9 @@ pub(crate) const STEP_LINEAGE_FROZEN_RELATIONSHIPS: &[&str] =
 ///
 /// It covers EVERY claim, not only workflow steps: a plain supersede carries
 /// no marker that would tell a step apart, and a record names the version
-/// that existed when it ran whatever that claim is. The production writer of
-/// these shapes today is `close_span` (`PUT /api/v1/spans/:id/close`:
-/// `span -generated->` and `span -uses_evidence->` any claim): after a
+/// that existed when it ran whatever that claim is. For example a stored
+/// `span -generated->` or `span -uses_evidence->` edge (the span routes that
+/// wrote them were deleted, backlog a9ef44ac; stored edges remain): after a
 /// supersession those edges stay on the retired version, so an edge read
 /// of the head no longer lists that span; the head reaches it by
 /// following `supersedes` to the version the span ran against.
@@ -3295,8 +3298,8 @@ impl ClaimRepository {
     ///
     /// AS MEASURED AT PR-07: `semantic_search` destructured a `ViewerExtractor`
     /// and then spent it on exactly one of its four statements — the theme
-    /// candidate pull, then reached through the engine wrapper
-    /// `candidates_in_themes_at_dim` and since PR-29 called directly as
+    /// candidate pull, then reached through an engine wrapper
+    /// (deleted since) and since PR-29 called directly as
     /// `ClaimThemeRepository::claims_in_themes_at_dim_since`. (That handler now
     /// runs six statements, all viewer-stamped; the count and the callee name
     /// are both restated here rather than left to read as current.) This
@@ -3765,41 +3768,6 @@ impl ClaimRepository {
         Ok(q.fetch_optional(executor).await?)
     }
 
-    /// Corpus-wide embedding-neighbourhood cardinality and mean similarity.
-    ///
-    /// Backs `GET /api/v1/voids/density`, which ran this aggregate inline and
-    /// unfiltered over the whole corpus against a caller-supplied probe vector.
-    /// A bare `COUNT(*)` there is a cardinality oracle in the sense
-    /// [`MassFunctionRepository::count_for_claim`] documents: it reports how
-    /// much of the corpus sits near an arbitrary point in embedding space
-    /// without disclosing any of it. Filtered, the count is the reader's count.
-    ///
-    /// # Errors
-    /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer, embedding))]
-    pub async fn embedding_density_stats<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        viewer: &crate::visibility::Viewer,
-        embedding: &str,
-        radius: f64,
-    ) -> Result<(i64, Option<f64>), DbError> {
-        let sql = viewer.splice(
-            "SELECT COUNT(*), AVG(1 - (c.embedding <=> $1::vector)) \
-             FROM claims c \
-             WHERE c.embedding IS NOT NULL \
-               AND 1 - (c.embedding <=> $1::vector) >= $2 \
-               /* {VISIBILITY:c} */",
-            3,
-        );
-        let mut q = sqlx::query_as::<_, (i64, Option<f64>)>(&sql)
-            .bind(embedding)
-            .bind(radius);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        Ok(q.fetch_one(executor).await?)
-    }
-
     /// Raw `claims.embedding` vectors for a probe neighbourhood, viewer-filtered.
     ///
     /// Backs the optional clustering branch of `POST /api/v1/experiments/hypothesize`.
@@ -3848,13 +3816,12 @@ impl ClaimRepository {
     ///
     /// Backs MCP `embedding_neighborhood_density` (PR-09). That tool ran this
     /// aggregate inline in `epigraph-mcp/src/tools/embeddings.rs` with no
-    /// `Viewer` parameter at all. It is the same cardinality-oracle shape as
-    /// [`Self::embedding_density_stats`] — which already exists for the HTTP
-    /// twin `GET /api/v1/voids/density` — but not the same query: this one
-    /// gates on cosine *distance* `<= radius` rather than similarity
-    /// `>= min_similarity`, and adds the median. Keeping them separate is
-    /// deliberate: collapsing them would silently change one caller's
-    /// threshold semantics.
+    /// `Viewer` parameter at all. A bare `COUNT(*)` here is a cardinality
+    /// oracle in the sense [`MassFunctionRepository::count_for_claim`]
+    /// documents: it reports how much of the corpus sits near an arbitrary
+    /// point in embedding space without disclosing any of it. Filtered, the
+    /// count is the reader's count. It gates on cosine *distance*
+    /// `<= radius`, not on similarity.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.

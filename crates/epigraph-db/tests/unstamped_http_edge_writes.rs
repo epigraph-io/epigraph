@@ -43,8 +43,6 @@
 //! | claims.rs | create_claim | claim -> trace HAS_TRACE | no | structural |
 //! | claims.rs | create_claim | claim -> evidence DERIVED_FROM | yes | holds a `Viewer`; a post-commit best-effort statement; conversion deferred (no direct test harness for the signed create path yet) |
 //! | community.rs | add_member | perspective -> community MEMBER_OF | no | structural |
-//! | spans.rs | close_span | span -> claim generated | no |
-//! | spans.rs | close_span | span -> claim uses_evidence | no |
 //!
 //! `experiment_loop.rs` once had four rows here (its raw `INSERT INTO edges`
 //! statements, moved onto `EdgeRepository::create_signed` under ruling R-50 on
@@ -153,9 +151,7 @@ const UNSTAMPED: &[(&str, usize)] = &[
     // `experiment_loop.rs` (4) left with the D1127c-03 conversion: `create_experiment`,
     // `submit_results` and `analyze_result` write their edges on the caller's
     // viewer-stamped transaction, so the file has no raw-pool edge write to count.
-    // 3 -> 2 (backlog 1dea9589): `create_span`'s attributed_to edge is written
-    // on the caller's stamped transaction. `close_span`'s two remain.
-    ("spans.rs", 2),
+    // `spans.rs` (2) is gone: the span routes were deleted (backlog a9ef44ac).
 ];
 
 /// The total the register may never exceed. 28 before U012 (`cross_source.rs`
@@ -184,7 +180,11 @@ const UNSTAMPED: &[(&str, usize)] = &[
 /// 20 -> 17 (backlog 1c822492): `learn_convention` writes its convention claim
 /// and its three structural edges on the caller's stamped transaction, and
 /// the `conventions.rs` row (3) was deleted.
-const HIGH_WATER: usize = 17;
+/// 17 -> 15 (backlog a9ef44ac): the span routes were deleted, and the
+/// `spans.rs` row (2) with them.
+/// 15 -> 14: `create_perspective` writes its `PERSPECTIVE_OF` edge on the
+/// caller's stamped transaction, and the `perspective.rs` row (1) was deleted.
+const HIGH_WATER: usize = 14;
 
 /// Route-layer raw `INSERT INTO edges` statements, per file (see the module
 /// doc's second register). Lower a row when a statement moves to the repo

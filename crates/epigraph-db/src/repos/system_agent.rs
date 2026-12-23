@@ -49,6 +49,13 @@ pub enum SystemAgentRole {
     /// ingest. It writes and signs nothing: it is only ever a marker's `by`.
     /// Created with a random public key whose secret never existed.
     LegacyIngest,
+    /// The HTTP MCP server's own agent: the agent its `claims:admin` borrow
+    /// stamps (migration 439). Only that agent's transaction may record a
+    /// borrow (`epigraph_record_admin_borrow`, `ABR02`), so the registry,
+    /// not the key, names it. Registered by an operator (`epigraph-operator
+    /// register-system-agent --role mcp-server --key-not-legacy-ok`); no
+    /// request resolves it as an author, so it is not in [`Self::ALL`].
+    McpServer,
 }
 
 impl SystemAgentRole {
@@ -58,13 +65,15 @@ impl SystemAgentRole {
 
     /// Every role `system_agents` may hold (migration 148's CHECK, widened by
     /// 208), in the order the CLI lists them: [`Self::ALL`] plus the roles no
-    /// request writes as ([`Self::LegacyIngest`], a marker principal only).
+    /// request writes as ([`Self::LegacyIngest`], a marker principal only;
+    /// [`Self::McpServer`], migration 439's borrow recorder's principal).
     pub const REGISTRABLE: &'static [SystemAgentRole] = &[
         SystemAgentRole::WorkflowIngest,
         SystemAgentRole::LegacyIngest,
+        SystemAgentRole::McpServer,
     ];
 
-    /// The `system_agents.role` value. Migrations 148/208's CHECK holds
+    /// The `system_agents.role` value. Migrations 148/208/439's CHECK holds
     /// exactly [`Self::REGISTRABLE`], so a test that registers through this
     /// constant fails on any drift between the two vocabularies.
     #[must_use]
@@ -72,6 +81,7 @@ impl SystemAgentRole {
         match self {
             Self::WorkflowIngest => "workflow-ingest",
             Self::LegacyIngest => "legacy-ingest",
+            Self::McpServer => "mcp-server",
         }
     }
 
@@ -89,6 +99,10 @@ impl SystemAgentRole {
         match self {
             Self::WorkflowIngest => "workflow-ingest-system",
             Self::LegacyIngest => "legacy-ingest-system",
+            // No database ever derived an agent from it: a name the reserved
+            // check does not read (the role is not in `ALL`), so the CLI's
+            // legacy-key guard sees every real server key as not legacy.
+            Self::McpServer => "mcp-server-system",
         }
     }
 
@@ -99,9 +113,11 @@ impl SystemAgentRole {
     pub fn legacy_public_key(self) -> [u8; 32] {
         static WORKFLOW_INGEST: OnceLock<[u8; 32]> = OnceLock::new();
         static LEGACY_INGEST: OnceLock<[u8; 32]> = OnceLock::new();
+        static MCP_SERVER: OnceLock<[u8; 32]> = OnceLock::new();
         let cell = match self {
             Self::WorkflowIngest => &WORKFLOW_INGEST,
             Self::LegacyIngest => &LEGACY_INGEST,
+            Self::McpServer => &MCP_SERVER,
         };
         *cell.get_or_init(|| {
             epigraph_crypto::did_key::did_key_for_author(None, self.legacy_seed_name()).1

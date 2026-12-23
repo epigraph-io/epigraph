@@ -574,8 +574,8 @@ class ChildEnvTests(unittest.TestCase):
 
 def _resolve_ingest_git():
     """Locate the built `ingest_git` binary across the tree's possible target
-    dirs. The global ~/.cargo/config.toml sets build.target-dir to
-    /home/jeremy/.cargo-target, so the binary is OUTSIDE both REPO/.cargo-target
+    dirs. A global ~/.cargo/config.toml can set build.target-dir to a shared
+    directory, so the binary may be OUTSIDE both REPO/.cargo-target
     and an unset $CARGO_TARGET_DIR. `cargo metadata`'s target_directory honors
     both the global config and $CARGO_TARGET_DIR, so it is the one authoritative
     source; the remaining candidates are belt-and-suspenders for CI variants."""

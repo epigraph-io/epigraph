@@ -304,7 +304,7 @@ In `~/tenancy-pending-decisions.md`, filed as EpiGraph backlog claims labelled
 - **the privacy-budget mechanism** — resolves three findings at once
 - **the unauthenticated-listener posture**
 - **`methods.source_claim_ids`** exposure
-- **`F-PR18b-A1`** — response assembly, out of band
+- **`F-PR18b-A1`** — response assembly. **Closed 2026-12-19** by ruling 83365d62
 - **`F-089-A` / `F-089-C`** — *one question from two sides*; answer the first and the second
   follows. **Decided 2026-09-22: most restrictive wins.** Migration 218 applies it to
   every choice among a fragment's citing claims (the provenance stamp, the backfill and
