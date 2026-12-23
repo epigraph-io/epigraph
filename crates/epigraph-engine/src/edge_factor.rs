@@ -18,6 +18,7 @@ use sqlx::Acquire;
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
+use epigraph_db::repos::claim::EdgeSourceInterval;
 use epigraph_db::{EdgeRepository, FrameRepository, MassFunctionRepository, MassFunctionRow};
 use epigraph_ds::{combination, measures, FocalElement, FrameOfDiscernment, MassFunction};
 
@@ -99,6 +100,7 @@ pub async fn auto_wire_ds_for_edge(
         target_id,
         relationship,
         TargetRefold::Immediate,
+        None,
     )
     .await
     .map(|wire| wire.outcome)
@@ -145,6 +147,11 @@ impl EdgeWire {
 
 /// [`auto_wire_ds_for_edge`] with the refold policy named: see
 /// [`TargetRefold`].
+///
+/// `source_interval` is what the source gives the edge when that is not its
+/// cache: the dedup cascade re-derives the edges of a merged COMPOUND from the
+/// fold of the compound's own BBAs, which it does not write to the compound's
+/// cache (backlog 34ce3bac). `None`, every other caller, reads the cache.
 #[allow(clippy::too_many_arguments)]
 pub async fn auto_wire_ds_for_edge_with(
     conn: &mut sqlx::PgConnection,
@@ -155,6 +162,7 @@ pub async fn auto_wire_ds_for_edge_with(
     target_id: Uuid,
     relationship: &str,
     refold: TargetRefold,
+    source_interval: Option<EdgeSourceInterval>,
 ) -> Result<EdgeWire, String> {
     let restriction =
         restriction_kind_with_profile(relationship, &RestrictionProfile::scientific());
@@ -183,10 +191,12 @@ pub async fn auto_wire_ds_for_edge_with(
         return Ok(EdgeWire::done(EdgeFactorOutcome::NotInForce));
     }
 
-    let source_row =
-        epigraph_db::ClaimRepository::edge_source_interval(&mut *conn, viewer, source_id)
+    let source_row = match source_interval {
+        Some(given) => Some(given),
+        None => epigraph_db::ClaimRepository::edge_source_interval(&mut *conn, viewer, source_id)
             .await
-            .map_err(|e| format!("fetch source interval: {e}"))?;
+            .map_err(|e| format!("fetch source interval: {e}"))?,
+    };
     let Some((Some(bel), Some(pl), ow_opt)) = source_row else {
         return Ok(EdgeWire::done(EdgeFactorOutcome::SourceFactorless));
     };
@@ -795,6 +805,7 @@ pub async fn auto_wire_edge_if_epistemic(
         relationship,
         agent_id,
         TargetRefold::Immediate,
+        None,
     )
     .await
     .map(|wire| wire.outcome)
@@ -803,7 +814,8 @@ pub async fn auto_wire_edge_if_epistemic(
 /// [`auto_wire_edge_if_epistemic`] with the refold policy named (see
 /// [`TargetRefold`]): the same gates, savepoint and best-effort contract.
 /// Under [`TargetRefold::Deferred`] a `Some` whose `refold_due` is `true`
-/// hands the target's refold to the caller.
+/// hands the target's refold to the caller. `source_interval`: see
+/// [`auto_wire_ds_for_edge_with`].
 #[allow(clippy::too_many_arguments)]
 pub async fn auto_wire_edge_if_epistemic_with(
     conn: &mut sqlx::PgConnection,
@@ -817,6 +829,7 @@ pub async fn auto_wire_edge_if_epistemic_with(
     relationship: &str,
     agent_id: Uuid,
     refold: TargetRefold,
+    source_interval: Option<EdgeSourceInterval>,
 ) -> Option<EdgeWire> {
     if source_type != "claim" || target_type != "claim" {
         return None;
@@ -894,6 +907,7 @@ pub async fn auto_wire_edge_if_epistemic_with(
         target_id,
         relationship,
         refold,
+        source_interval,
     )
     .await
     {

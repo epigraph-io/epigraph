@@ -474,10 +474,28 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "refold_repair_target",
         &["is_compound_target"],
     ),
+    // keyed: the same check of the claim whose edges the dedup re-derives.
+    (
+        "retraction_cascade.rs",
+        "refresh_edge_source",
+        &["is_compound_target"],
+    ),
     (
         "retraction_cascade.rs",
         "repair_one",
         &["claim_holds_belief_cache"],
+    ),
+    // keyed: whether a kept claim holds a cache, for the report.
+    (
+        "retraction_cascade.rs",
+        "report_kept",
+        &["claim_holds_belief_cache"],
+    ),
+    // keyed: the compound check of an un-marked duplicate.
+    (
+        "retraction_cascade.rs",
+        "restore_unmarked_compound",
+        &["is_compound_target"],
     ),
     // narrows
     (

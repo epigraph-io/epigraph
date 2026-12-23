@@ -2,11 +2,11 @@
 //! 34ce3bac).
 //!
 //! A compound (a claim with an in-force `decomposes_to` out-edge) takes its
-//! belief from its leaves; its cache is no fold of the BBAs stored on it and
-//! has no cache-owner frame. The edge wire and the BBA retraction already leave
-//! it alone. The cascade that follows a supersede, a retraction, a dedup or an
-//! edge withdrawal did not: it refolded the compound from the direct evidence
-//! that remained, or vacated it when none did.
+//! belief from its leaves, and its cache has no cache-owner frame
+//! (`update_with_evidence` alone folds the compound's own BBAs into it). The
+//! edge wire, the BBA retraction and the cascade that follows a supersede, a
+//! retraction, a dedup or an edge withdrawal leave it as it is, whether or not
+//! direct evidence remains.
 //!
 //! Each case drives the real act plus the real cascade over a compound and an
 //! ATOM TWIN holding the same evidence: the compound's cache must be exactly
@@ -19,7 +19,12 @@ mod fixture;
 use epigraph_core::{ClaimId, TruthValue};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ClaimRepository, MassFunctionRepository, PgPool, SupersedeActor, SupersedeTool};
-use epigraph_engine::edge_factor::{auto_wire_ds_for_edge, ensure_binary_frame, EdgeFactorOutcome};
+use epigraph_engine::admin_cascade::{
+    apply_after_dedup, apply_unmark, CascadeCause, CascadeTrigger,
+};
+use epigraph_engine::edge_factor::{
+    auto_wire_ds_for_edge, ensure_binary_frame, recompute_claim_belief_on_frame, EdgeFactorOutcome,
+};
 use epigraph_engine::retraction_cascade::{
     cascade_after_edge_withdrawal, cascade_after_retraction, cascade_after_supersede,
     mark_duplicate_with_cascade, sweep_retired_source_bbas, CascadeReport,
@@ -138,7 +143,7 @@ async fn world(pool: &PgPool, rel: &str, second: bool) -> World {
         wire(pool, &public, agent, other, compound, "supports").await;
         wire(pool, &public, agent, other, twin, "supports").await;
     }
-    // The compound's cache is its leaves', not a fold of the rows above.
+    // A value planted on the compound, unlike any fold of the rows above.
     let frame = ensure_binary_frame(&mut pool.acquire().await.expect("acquire"), &public)
         .await
         .expect("binary frame");
@@ -365,4 +370,208 @@ async fn the_delta_predicts_a_compound_kept_and_the_sweep_keeps_it(pool: PgPool)
             "the twin's written {written:?} is not the predicted {predicted:?}"
         );
     }
+}
+
+/// Which end of a mark is a compound, and what its cache holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Merge {
+    /// The duplicate, its cache its leaves' value.
+    DuplicateCached,
+    /// The duplicate, its cache a fold made before it was decomposed.
+    DuplicateFolded,
+    /// The duplicate, sharing its atoms with the canonical: the mark RETRACTS
+    /// its `decomposes_to` edges instead of re-sourcing them.
+    BothSharingAtoms,
+    /// The canonical, with no cache.
+    CanonicalUncached,
+    CanonicalCached,
+    /// The duplicate, folded, with a BBA of the agent's own beside the edge's.
+    /// A compound takes no such BBA from its duplicate, so T is supported by
+    /// less while the mark stands.
+    DuplicateOwnEvidence,
+    /// The duplicate, folded, its cache set to full ignorance under the mark.
+    DuplicateVacated,
+    /// Neither.
+    None,
+}
+
+impl Merge {
+    fn duplicate(self) -> bool {
+        matches!(
+            self,
+            Self::DuplicateCached
+                | Self::DuplicateFolded
+                | Self::BothSharingAtoms
+                | Self::DuplicateOwnEvidence
+                | Self::DuplicateVacated
+        )
+    }
+    fn canonical(self) -> bool {
+        matches!(
+            self,
+            Self::BothSharingAtoms | Self::CanonicalUncached | Self::CanonicalCached
+        )
+    }
+}
+
+async fn plant_leaf_cache(pool: &PgPool, id: Uuid) {
+    sqlx::query(
+        "UPDATE claims SET belief = 0.16, plausibility = 0.64, pignistic_prob = 0.4 WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("plant a compound's cache");
+}
+
+/// Marking a duplicate and un-marking it, with a compound at either end: an
+/// ordinary claim T the duplicate supports keeps its one BBA and its belief
+/// throughout, and a compound's cache is what it was throughout.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_mark_and_its_unmark_keep_what_the_merged_claim_supports(pool: PgPool) {
+    let (_scoped, bypass) = fixture::bypass(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "compound-merge").await;
+    let frame = ensure_binary_frame(&mut pool.acquire().await.expect("acquire"), &public)
+        .await
+        .expect("binary frame");
+    let mut wrong: Vec<String> = Vec::new();
+    for case in [
+        Merge::DuplicateCached,
+        Merge::DuplicateFolded,
+        Merge::BothSharingAtoms,
+        Merge::CanonicalUncached,
+        Merge::CanonicalCached,
+        Merge::DuplicateOwnEvidence,
+        Merge::DuplicateVacated,
+        Merge::None,
+    ] {
+        let dup = fixture::seed_public_claim(&pool, agent, "merge duplicate").await;
+        let canonical = fixture::seed_public_claim(&pool, agent, "merge canonical").await;
+        let source = believed(&pool, agent, "merge source", 0.9, 0.95).await;
+        wire(&pool, &public, agent, source, dup, "supports").await;
+        if case == Merge::DuplicateOwnEvidence {
+            MassFunctionRepository::store(
+                &pool,
+                dup,
+                frame,
+                Some(agent),
+                &serde_json::json!({"0": 0.5, "0,1": 0.5}),
+                None,
+                Some("discount"),
+                None,
+                "unknown",
+                None,
+            )
+            .await
+            .expect("the duplicate's own BBA");
+        }
+        assert!(
+            recompute_claim_belief_on_frame(
+                &mut pool.acquire().await.expect("acquire"),
+                &public,
+                dup,
+                frame
+            )
+            .await
+            .expect("fold the duplicate"),
+            "PREMISE: the duplicate is believed"
+        );
+        let target = fixture::seed_public_claim(&pool, agent, "merge target").await;
+        wire(&pool, &public, agent, dup, target, "supports").await;
+        for n in 0..2 {
+            let atom = believed(&pool, agent, &format!("merge atom {n}"), 0.4, 0.8).await;
+            if case.duplicate() {
+                edge(&pool, dup, atom, "decomposes_to").await;
+            }
+            if case.canonical() {
+                edge(&pool, canonical, atom, "decomposes_to").await;
+            }
+        }
+        if case == Merge::DuplicateCached {
+            plant_leaf_cache(&pool, dup).await;
+        }
+        if case == Merge::CanonicalCached {
+            plant_leaf_cache(&pool, canonical).await;
+        }
+
+        let state = || async {
+            (
+                (cache(&pool, target).await, live_bbas(&pool, target).await),
+                case.duplicate().then_some(cache(&pool, dup).await),
+                case.canonical().then_some(cache(&pool, canonical).await),
+            )
+        };
+        let before = state().await;
+        assert!(
+            before.0 .0 .0.is_some_and(|b| b > 0.2) && before.0 .1 == 1,
+            "PREMISE: the duplicate supports T: {before:?}"
+        );
+
+        let mut conn = pool.acquire().await.expect("acquire");
+        ClaimRepository::mark_duplicate_act_conn(
+            &mut conn,
+            ClaimId::from_uuid(dup),
+            ClaimId::from_uuid(canonical),
+        )
+        .await
+        .expect("mark");
+        let mark =
+            CascadeTrigger::new(CascadeCause::Dedup, Some(agent), None, dup, Some(canonical));
+        let (_, marked) =
+            apply_after_dedup(&mut conn, &bypass, &bypass, &mark, dup, canonical).await;
+        let mut after_mark = state().await;
+        if case == Merge::DuplicateOwnEvidence {
+            let (bel, held) = (after_mark.0 .0 .0, after_mark.0 .1);
+            assert!(
+                bel.is_some_and(|b| b > 0.2) && held == 1,
+                "{case:?}: T keeps a supporter: {after_mark:?}"
+            );
+            after_mark.0 = before.0;
+        }
+        if case == Merge::DuplicateVacated {
+            sqlx::query(
+                "UPDATE claims SET belief = 0, plausibility = 1, pignistic_prob = 0.5 \
+                  WHERE id = $1",
+            )
+            .bind(dup)
+            .execute(&pool)
+            .await
+            .expect("vacate the duplicate's cache");
+        }
+        let unmark = CascadeTrigger::new(
+            CascadeCause::Undedup,
+            Some(agent),
+            None,
+            dup,
+            Some(canonical),
+        );
+        let (_, unmarked) = apply_unmark(&mut conn, &bypass, &bypass, &unmark, dup, canonical)
+            .await
+            .expect("un-mark");
+        let after_unmark = state().await;
+
+        for (when, now, report) in [
+            ("marked", after_mark, &marked),
+            ("un-marked", after_unmark, &unmarked),
+        ] {
+            if now != before {
+                wrong.push(format!("{case:?} {when}: {now:?}, was {before:?}"));
+            }
+            for (is_compound, id) in [(case.duplicate(), dup), (case.canonical(), canonical)] {
+                let restored = case == Merge::DuplicateVacated
+                    && when == "un-marked"
+                    && report.recomputed.contains(&id);
+                if is_compound && !report.unchanged.contains(&id) && !restored {
+                    let cached =
+                        cache(&pool, id).await.0.is_some() || live_bbas(&pool, id).await > 0;
+                    if cached {
+                        wrong.push(format!("{case:?} {when}: compound not in `unchanged`"));
+                    }
+                }
+            }
+            assert!(report.errors.is_empty(), "{case:?} {when}: {report:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
