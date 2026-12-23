@@ -1784,6 +1784,40 @@ async fn an_unread_licence_under_another_letter_case_holds_the_row(pool: PgPool)
     assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
 }
 
+/// A key is judged at the row's date, not today's: one rotated since proves a
+/// row written while it was valid, and one valid today does not prove a row
+/// from before it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_key_is_judged_at_the_date_of_the_row(pool: PgPool) {
+    let dir = scratch();
+    let (cli, _, _) = signer(&pool, &dir, 98).await;
+    let old = AgentSigner::from_bytes(&[99; 32]).unwrap();
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-dated").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: dated").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    let id = old_row(&pool, claim, (cli, &old), CLOSED, "level_1", &body).await;
+    sqlx::query("UPDATE evidence SET created_at = now() - interval '7 days' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("an old row");
+    guard(&pool, "ENABLE").await;
+    let (nine, five) = ("now() - interval '9 days'", "now() - interval '5 days'");
+    for (row, n) in [
+        (format!("'signing', 'rotated', {nine}, {five}, NULL"), 1),
+        (format!("'signing', 'active', {five}, NULL, NULL"), 0),
+    ] {
+        only_key(&pool, cli, &old, &row).await;
+        let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+        let strips = format!("to_strip: {n}\n");
+        assert!(dry.stdout.contains(&strips), "{row}: {}", dry.show());
+        let held = format!("outside its window at the row's date: 1 (e.g. {id})\n");
+        assert_eq!(dry.stdout.contains(&held), n == 0, "{row}: {}", dry.show());
+    }
+}
+
 /// The confirmation is of the rows the dry run showed, not of how many: one
 /// licensed and another no longer licensed since leaves the count as it was.
 #[sqlx::test(migrations = "../../migrations")]
