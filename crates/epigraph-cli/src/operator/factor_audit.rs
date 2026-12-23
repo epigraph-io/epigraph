@@ -1750,4 +1750,47 @@ mod tests {
         })
         .is_ok());
     }
+
+    /// A selected D2 row the re-key plan leaves out (its key names no edge)
+    /// is refused: without its re-key it would be deleted like any other row.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_d2_row_with_no_rekey_plan_is_refused(pool: sqlx::PgPool) {
+        let mut conn = pool.acquire().await.unwrap();
+        // The rows only have to satisfy the reads, not the triggers and keys.
+        for sql in [
+            "SET session_replication_role = replica",
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                relationship, owner_group_id, visibility) \
+             SELECT md5('live')::uuid, md5('a')::uuid, 'claim', md5('b')::uuid, 'claim', \
+                    'corroborates', md5('group')::uuid, 'public'",
+            "INSERT INTO factors (id, factor_type, variable_ids, potential, properties) \
+             SELECT md5('factor')::uuid, 'evidential_support', \
+                    ARRAY[md5('a')::uuid, md5('b')::uuid], '{}', \
+                    jsonb_build_object('source_edge_id', 'no uuid')",
+            "SET session_replication_role = DEFAULT",
+        ] {
+            sqlx::query(sql)
+                .execute(&mut *conn)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let (id, live): (Uuid, Uuid) =
+            sqlx::query_as("SELECT md5('factor')::uuid, md5('live')::uuid")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        let row = Classified {
+            id,
+            class: "D2_edge_retracted_pair_live".into(),
+            kit_class: "D_edge_retracted".into(),
+            source_edge_id: None,
+            writer_shape: "other".into(),
+            framed: false,
+            rekey_to: Some(live),
+        };
+        let Err(e) = fetch_selected(&mut conn, &[row]).await else {
+            panic!("a D2 row with no re-key plan is refused");
+        };
+        assert!(e.to_string().contains("has no re-key plan"), "{e:#}");
+    }
 }

@@ -1337,6 +1337,31 @@ async fn factor_audit_refuses_an_edge_stranded_since_the_review(pool: PgPool) {
         manifest_header(&after)["uncoupled_edge_ids"],
         serde_json::json!([late.to_string()])
     );
+
+    // Nor is an edge that is no longer in force: this one is counted until
+    // it is retracted.
+    let d = fixture::seed_public_claim(&pool, author, "a third slot claim").await;
+    let gone = edge(&pool, k[0], d, "corroborates", "{}").await;
+    let minted = factor_of(&pool, gone).await.0;
+    exec(&pool, "DELETE FROM factors WHERE id = $1", minted).await;
+    let r = audit(&dsn, operator, ALL, &dir.join("in-force.jsonl"), None);
+    assert!(
+        r.code == 0 && r.stdout.contains("UNCOUPLED-EDGES\t2\t"),
+        "{}",
+        r.show()
+    );
+    retract(&pool, gone).await;
+    let after = dir.join("retracted.jsonl");
+    let r = audit(&dsn, operator, ALL, &after, None);
+    assert!(
+        r.code == 0 && r.stdout.contains("UNCOUPLED-EDGES\t1\t"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        manifest_header(&after)["uncoupled_edge_ids"],
+        serde_json::json!([late.to_string()])
+    );
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &role).await;
 }
@@ -1610,6 +1635,21 @@ async fn factor_audit_reverse_is_bounded_and_names_the_edges_it_uncouples(pool: 
     let r = reverse_with(&fx.dsn, fx.operator, &out, true, &bound);
     assert!(
         r.code == 1 && r.stderr.contains("locking the factors the run minted"),
+        "{}",
+        r.show()
+    );
+    holder.rollback().await.unwrap();
+
+    // A writer of one of that factor's claims is waited for as well.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(source)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let r = reverse_with(&fx.dsn, fx.operator, &out, true, &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking the factors' claims"),
         "{}",
         r.show()
     );
