@@ -399,15 +399,20 @@ enum Change {
     Retire,
     Telemetry,
     OptOut,
+    /// Retires the space; the id is the space's.
+    RetireSpace,
 }
 
 /// A provider that records every text it is sent and, before it answers for
-/// a text, makes the `changes` listed under it.
+/// a text, makes the `changes` listed under it. A text starting with `slow`
+/// gets no answer.
 struct ChangesClaims {
     pool: PgPool,
     group: Uuid,
     changes: Vec<(&'static str, Change, Uuid)>,
     sent: std::sync::Mutex<Vec<String>>,
+    /// The probe gets no answer either.
+    hung: bool,
 }
 
 impl ChangesClaims {
@@ -417,6 +422,7 @@ impl ChangesClaims {
             group,
             changes,
             sent: std::sync::Mutex::default(),
+            hung: false,
         }
     }
 
@@ -437,7 +443,17 @@ impl EmbeddingService for ChangesClaims {
                     set(&self.pool, *claim, "labels = ARRAY['telemetry']").await;
                 }
                 Change::OptOut => opt_out(&self.pool, *claim).await,
+                Change::RetireSpace => {
+                    sqlx::query("UPDATE embedding_spaces SET retired_at = now() WHERE id = $1")
+                        .bind(claim)
+                        .execute(&self.pool)
+                        .await
+                        .expect("retire the space");
+                }
             }
+        }
+        if text.starts_with("slow") {
+            return Err(EmbeddingError::NetworkError("timed out".to_string()));
         }
         Ok(vec![0.6, 0.8, 0.0, 0.0])
     }
@@ -457,6 +473,9 @@ impl EmbeddingService for ChangesClaims {
     fn reset_token_usage(&self) {}
 
     async fn health_check(&self) -> Result<(), EmbeddingError> {
+        if self.hung {
+            return Err(EmbeddingError::NetworkError("timed out".to_string()));
+        }
         Ok(())
     }
 }
@@ -531,6 +550,46 @@ async fn a_claim_that_leaves_the_population_during_its_request_is_not_stored(poo
     let stored: Vec<Uuid> = world.stored().await.into_iter().map(|r| r.0).collect();
     assert_eq!(stored, [first]);
     assert_eq!((done.written, done.skipped, done.failed), (1, 4, 0));
+}
+
+/// Retiring the space ends the run before the next text is sent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_ends_when_the_space_is_retired(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-retired").await;
+    for text in ["one", "two", "three", "four"] {
+        viewer_fixture::seed_group_claim(&pool, agent, group, text).await;
+    }
+    let changes = vec![("two", Change::RetireSpace, world.space)];
+    let provider = ChangesClaims::new(&pool, group, changes);
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let done = backfill_space(&pool, &viewer, &provider, world.space, 100)
+        .await
+        .expect("run");
+    assert_eq!(provider.sent(), ["one", "two"]);
+    assert_eq!((done.written, done.failed, done.stopped), (1, 1, true));
+}
+
+/// A server that hangs costs a timeout per request, so the run probes it after
+/// three, not after a whole page. If the probe is answered the texts are at
+/// fault, and the run goes on to the claims behind them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn three_unanswered_requests_end_the_run_only_if_the_probe_fails(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-hung").await;
+    for text in ["slow 1", "slow 2", "slow 3", "slow 4", "slow 5", "good"] {
+        viewer_fixture::seed_group_claim(&pool, agent, group, text).await;
+    }
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    for (hung, sent, counts) in [(true, 3, (0, 3, true)), (false, 6, (1, 5, false))] {
+        let mut provider = ChangesClaims::new(&pool, group, Vec::new());
+        provider.hung = hung;
+        let done = backfill_space(&pool, &viewer, &provider, world.space, 100)
+            .await
+            .expect("run");
+        assert_eq!(provider.sent().len(), sent, "hung: {hung}");
+        assert_eq!((done.written, done.failed, done.stopped), counts);
+    }
 }
 
 /// A refusal that is not about the claim's state is a failure, not a skip.

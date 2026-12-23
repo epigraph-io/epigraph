@@ -4099,6 +4099,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_embedding.rs",
+        "is_live",
+        "READ of `embedding_spaces`, as `by_name`: whether one space is registered and not \
+         retired. The registry has no tenancy columns and holds no tenant data.",
+    ),
+    (
+        "claim_embedding.rs",
         "store_if_missing",
         "WRITE of one `claim_embeddings` row, returning only whether it was stored. It locks the \
          claim first and stores nothing for one it can see is not to be embedded. Its authority \

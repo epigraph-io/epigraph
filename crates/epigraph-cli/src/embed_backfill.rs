@@ -17,8 +17,12 @@ use uuid::Uuid;
 
 use anyhow::{bail, Context};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{ClaimVectorRepository, RegisteredSpace, WorkflowRepository};
-use epigraph_embeddings::{EmbeddingService, LocalSpace, LoopbackProvider, LoopbackSettings};
+use epigraph_db::{
+    ClaimVectorRepository, EmbeddingSpaceRepository, RegisteredSpace, WorkflowRepository,
+};
+use epigraph_embeddings::{
+    EmbeddingError, EmbeddingService, LocalSpace, LoopbackProvider, LoopbackSettings,
+};
 
 /// Outcome of one run of the workflows leg.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -127,18 +131,26 @@ pub struct SpaceBackfillSummary {
     pub skipped: usize,
     /// Each one is named on stderr.
     pub failed: usize,
+    /// The run ended early, for a reason given on stderr.
+    pub stopped: bool,
 }
+
+/// Requests in a row that got no answer before the run asks whether the
+/// provider is still there. Each can take the provider's whole timeout.
+const UNANSWERED_BEFORE_PROBE: usize = 3;
 
 /// Embed the claims owed a vector in `space` with `provider`, oldest first,
 /// until `limit` are stored or none is left.
 ///
 /// A claim that fails or is skipped does not count towards `limit`: the run goes
 /// on to the claims after it, so a claim that fails every time cannot hold up
-/// the ones behind it. When a whole page fails, the run asks whether the
-/// provider still answers and stops if it does not.
+/// the ones behind it. When a whole page fails, or
+/// [`UNANSWERED_BEFORE_PROBE`] requests in a row get no answer, the run asks
+/// whether the provider still answers and stops if it does not. It also stops
+/// when the space is retired.
 ///
 /// # Errors
-/// When a page of claims cannot be read.
+/// When the space or a page of claims cannot be read.
 pub async fn backfill_space(
     pool: &PgPool,
     viewer: &Viewer,
@@ -149,7 +161,8 @@ pub async fn backfill_space(
     let mut summary = SpaceBackfillSummary::default();
     let wanted = usize::try_from(limit).context("--limit must not be negative")?;
     let mut after = None;
-    while summary.written < wanted {
+    let mut unanswered = 0;
+    'run: while summary.written < wanted {
         let page = ClaimVectorRepository::find_claims_missing(pool, viewer, space, after, limit)
             .await
             .context("find claims missing from the space")?;
@@ -161,17 +174,48 @@ pub async fn backfill_space(
             if summary.written == wanted {
                 break;
             }
-            embed_and_store(pool, viewer, provider, space, claim.id, &mut summary).await;
-        }
-        if summary.written == before.written && summary.failed > before.failed {
-            if let Err(e) = provider.health_check().await {
-                eprintln!("stopped: the embedding provider no longer answers: {e}");
-                break;
+            if !EmbeddingSpaceRepository::is_live(pool, space)
+                .await
+                .context("read the embedding space")?
+            {
+                eprintln!("stopped: the embedding space is retired");
+                summary.stopped = true;
+                break 'run;
             }
+            if embed_and_store(pool, viewer, provider, space, claim.id, &mut summary).await {
+                unanswered = 0;
+                continue;
+            }
+            unanswered += 1;
+            if unanswered == UNANSWERED_BEFORE_PROBE {
+                unanswered = 0;
+                if !still_answers(provider).await {
+                    summary.stopped = true;
+                    break 'run;
+                }
+            }
+        }
+        if summary.written == before.written
+            && summary.failed > before.failed
+            && !still_answers(provider).await
+        {
+            summary.stopped = true;
+            break;
         }
         after = page.last().copied();
     }
     Ok(summary)
+}
+
+/// Whether `provider` embeds a probe text; if not, says so on stderr.
+async fn still_answers(provider: &dyn EmbeddingService) -> bool {
+    match provider.health_check().await {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("stopped: the embedding provider no longer answers: {e}");
+            false
+        }
+    }
 }
 
 /// Embed `claim`, store its vector in `space` and count the outcome in
@@ -181,24 +225,26 @@ pub async fn backfill_space(
 /// sealed, opted out or marked as telemetry before its turn is not sent. One
 /// that leaves the population during its own request has been sent; its vector
 /// is not stored.
-pub async fn embed_and_store(
+///
+/// `false` when the provider gave no answer (a timeout or a lost connection).
+async fn embed_and_store(
     pool: &PgPool,
     viewer: &Viewer,
     provider: &dyn EmbeddingService,
     space: Uuid,
     claim: Uuid,
     summary: &mut SpaceBackfillSummary,
-) {
+) -> bool {
     let text = match ClaimVectorRepository::text_if_missing(pool, viewer, claim, space).await {
         Ok(Some(text)) => text,
         Ok(None) => {
             summary.skipped += 1;
-            return;
+            return true;
         }
         Err(e) => {
             summary.failed += 1;
             eprintln!("{claim}: read failed: {e}");
-            return;
+            return true;
         }
     };
     let vector = match provider.generate(&text).await {
@@ -206,7 +252,7 @@ pub async fn embed_and_store(
         Err(e) => {
             summary.failed += 1;
             eprintln!("{claim}: embedding failed: {e}");
-            return;
+            return !matches!(e, EmbeddingError::NetworkError(_));
         }
     };
     match ClaimVectorRepository::store_if_missing(pool, claim, space, &vector).await {
@@ -217,4 +263,5 @@ pub async fn embed_and_store(
             eprintln!("{claim}: store failed: {e}");
         }
     }
+    true
 }

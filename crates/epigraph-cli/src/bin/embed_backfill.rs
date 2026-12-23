@@ -226,7 +226,7 @@ async fn run_space(
         "embed_backfill: {} claims embedded in space {name}, {} skipped, {} failed",
         done.written, done.skipped, done.failed
     );
-    if done.failed > 0 {
+    if done.failed > 0 || done.stopped {
         std::process::exit(2);
     }
     Ok(())

@@ -45,6 +45,23 @@ impl EmbeddingSpaceRepository {
         .fetch_optional(executor)
         .await?)
     }
+
+    /// Whether the space `id` is registered and not retired.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor))]
+    pub async fn is_live<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM embedding_spaces WHERE id = $1 AND retired_at IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(executor)
+        .await?)
+    }
 }
 
 /// The leading CTE of every statement that retires claims: it deletes their

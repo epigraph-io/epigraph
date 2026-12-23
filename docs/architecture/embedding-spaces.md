@@ -207,7 +207,9 @@ runtime (ONNX Runtime, candle) would have added native or large dependencies; th
    been sent to the local server. The store checks the same conditions, so its vector is not kept.
    Both cases count as skipped, not failed. `--limit` counts stored
    vectors: a claim that fails is named on stderr and the run goes on to the claims after it, so it
-   is tried again by every run but holds up none. A run in which the server stops answering ends.
+   is tried again by every run but holds up none. A run ends early, with exit code 2, when the
+   space is retired or the server stops answering (three requests in a row with no answer, or a
+   whole failed page, and then a failed probe).
 
 Retiring or sealing a claim deletes its vectors. A claim made current again (`unmark_duplicate`, an
 unseal, a revived workflow step) has none until the next `--space` run.
