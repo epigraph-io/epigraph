@@ -121,7 +121,10 @@ SQLX_OFFLINE=true cargo build --release --locked \
 
 Add `--features epigraph-api/tls` to that command if the API terminates TLS
 itself (step 8). The build needs Rust 1.88 or newer, `pkg-config` and the
-OpenSSL headers; see the quickstart's prerequisites. Build every binary you
+OpenSSL headers; see the quickstart's prerequisites. `rust-toolchain.toml`
+makes rustup use the stable toolchain here. Check that `rustc --version`, run in
+the checkout, prints no `-nightly`: a nightly build compiles code affected by
+RUSTSEC-2026-0620 (`docs/audits/curve25519-dalek-5.md`). Build every binary you
 deploy from the same commit. Several deploy orders below depend on it.
 
 **Check:** the newest file in `migrations/` is embedded in the build. See
