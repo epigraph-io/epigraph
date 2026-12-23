@@ -1399,16 +1399,22 @@ as a pooler and names `EPIGRAPH_SESSION_GUC_MODE=transaction`, that a
 carried-over stamp is diagnosed as a dead scrub, and that an all-empty
 observation is reported as the former, not the latter.
 
-### The release scrub costs one round trip on every connection
+### The release hook costs two round trips on every connection
 
 `after_release` runs the scrub statement on every release from a
 `ScopedPool`, unconditionally. On a loopback cluster (3000 sequential
 statements through `psql`) `SELECT 1` took 0.15–0.19 s and the scrub
 0.19–0.20 s: **about 55 µs per release**, of which the statement itself is
 about 13 µs and the rest is the round trip. Over a real network hop the round
-trip dominates, so budget one extra p50 RTT per released connection. It is
-not conditional: a scrub that only runs when someone remembered to set a flag
+trip dominates, so budget one extra p50 RTT per released connection for it. It
+is not conditional: a scrub that only runs when someone remembered to set a flag
 is not a security control.
+
+Before the scrub, the hook sends `BEGIN; ROLLBACK`, so a connection never
+returns to the pool with a transaction open. That is a second round trip: one
+checkout, `SELECT 1` and release through a `ScopedPool` on a loopback cluster
+went from about 0.29 ms to 0.36 ms (debug build, 5000 per round), **about 65 µs
+per release**. If either statement fails the connection is closed, not reused.
 
 After the tenancy backfill on an upgraded database, run
 `REINDEX INDEX CONCURRENTLY idx_claims_world_owned;`. That index is

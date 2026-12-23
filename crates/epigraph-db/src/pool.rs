@@ -994,6 +994,9 @@ pub struct ScopedPool {
 impl ScopedPool {
     /// Build the pool, installing the release scrub.
     ///
+    /// The same hook ends any transaction still open, so every checkout starts
+    /// outside one.
+    ///
     /// The scrub is the single mechanism standing between a recycled connection
     /// and a cross-tenant read, and `PgPoolOptions::after_release` can only be
     /// installed at build time — hence this constructor rather than a wrapper
@@ -1328,6 +1331,24 @@ impl ScopedPool {
             })
             .after_release(|conn, _meta| {
                 Box::pin(async move {
+                    // A connection returns to the pool with no transaction
+                    // open, whatever its last user left. sqlx rolls back only
+                    // a transaction whose `BEGIN` it saw acknowledged, which a
+                    // cancelled caller may not have waited for. This comes
+                    // first because the scrub below must not run inside a
+                    // transaction: a later rollback would undo it.
+                    //
+                    // The pair works whether or not a transaction is open,
+                    // where a bare `ROLLBACK` would log a server warning on
+                    // almost every release. In a FAILED transaction the server
+                    // refuses the `BEGIN`, and the connection is closed.
+                    if let Err(e) = sqlx::Executor::execute(&mut *conn, "BEGIN; ROLLBACK").await {
+                        warn!(
+                            error = %e,
+                            "failed to end the open transaction on release; closing the connection"
+                        );
+                        return Ok(false);
+                    }
                     // The identical statement, five empty strings, session
                     // scope: the elevation pair is scrubbed with the rest.
                     // `Ok(false)` makes sqlx CLOSE the connection instead of

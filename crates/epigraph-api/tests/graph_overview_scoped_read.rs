@@ -21,12 +21,15 @@ use epigraph_api::routes::graph::{
 };
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_jobs::cluster_graph::runner::{run_clustering, RunConfig};
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::time::Duration;
 use uuid::Uuid;
 use viewer_fixture::{
-    downgraded_pool, scoped_pool, seed_agent_with_group, seed_group_claim, seed_public_claim,
+    all_released, downgraded_pool, in_transaction, one_connection_pool, scoped_pool,
+    seed_agent_with_group, seed_group_claim, seed_public_claim, DroppedAfter,
 };
 
 /// `scoped` is stamped-but-superuser and the raw `db_pool` is
@@ -440,7 +443,6 @@ async fn waiting(pool: &PgPool) -> i64 {
 /// slow aggregation: `statement_timeout` covers both.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_overview_past_its_timeout_stops_its_query(pool: PgPool) {
-    use std::time::Duration;
     let (agent, _) = seed_agent_with_group(&pool, "gos-timeout").await;
     let claim = seed_public_claim(&pool, agent, "gos timed").await;
     let run = seed_run(&pool, false).await;
@@ -503,7 +505,6 @@ async fn an_overview_past_its_timeout_stops_its_query(pool: PgPool) {
 /// 8 s is still cancelled at the 300 ms every connection was given.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_long_timeout_does_not_raise_the_databases_own(pool: PgPool) {
-    use std::time::Duration;
     let (agent, _) = seed_agent_with_group(&pool, "gos-limit").await;
     let claim = seed_public_claim(&pool, agent, "gos limited").await;
     let run = seed_run(&pool, false).await;
@@ -543,4 +544,117 @@ async fn a_long_timeout_does_not_raise_the_databases_own(pool: PgPool) {
     .expect_err("claims are locked");
     assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE, "{refused:?}");
     locker.rollback().await.expect("release claims");
+}
+
+/// [`split_state`] with one downgraded scoped connection, limited to 4 s.
+async fn one_connection_state(pool: &PgPool, mode: SessionGucMode) -> (AppState, ScopedPool) {
+    let scoped = one_connection_pool(pool, mode, Some(Duration::from_secs(4))).await;
+    let mut state = split_state(pool).await;
+    state.scoped = Some(scoped.clone());
+    (state, scoped)
+}
+
+/// Two agents, and a run with one cluster the first can read.
+async fn two_agents_and_a_run(pool: &PgPool) -> (Uuid, Uuid) {
+    let (a, group) = seed_agent_with_group(pool, "first").await;
+    let (b, _) = seed_agent_with_group(pool, "second").await;
+    let claim = seed_group_claim(pool, a, group, "a private member").await;
+    let run = seed_run(pool, false).await;
+    seed_cluster(pool, run, &[(claim, 0.5)]).await;
+    (a, b)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_overview_dropped_at_any_poll_returns_a_clean_connection(pool: PgPool) {
+    let (a, _) = two_agents_and_a_run(&pool).await;
+    let mut left_open = vec![];
+    for mode in [SessionGucMode::Session, SessionGucMode::Transaction] {
+        let (state, scoped) = one_connection_state(&pool, mode).await;
+        for timeout_ms in [Some(1_500), None] {
+            let what = format!("{mode:?}, timeout {timeout_ms:?}");
+            let mut finished = false;
+            for polls in 1..80 {
+                let viewer = Caller(&pool, a).resolve().await;
+                all_released(&scoped).await;
+                let request = overview(
+                    ViewerExtractor(viewer),
+                    State(state.clone()),
+                    Query(OverviewParams {
+                        limit: Some(5),
+                        timeout_ms,
+                        ..NO_BOUND
+                    }),
+                );
+                let outcome = DroppedAfter::new(polls, request).await;
+                finished = outcome.is_some();
+                if let Some(served) = outcome {
+                    drop(served.expect("overview"));
+                }
+
+                let mut next = scoped.inner().acquire().await.expect("next checkout");
+                let (limit, principal): (String, String) = sqlx::query_as(
+                    "SELECT current_setting('statement_timeout'), \
+                            coalesce(current_setting('epigraph.principal_id', true), '')",
+                )
+                .fetch_one(&mut *next)
+                .await
+                .expect("settings");
+                assert_eq!(limit, "4s", "{what}: time limit after poll {polls}");
+                assert_eq!(principal, "", "{what}: stamp after poll {polls}");
+                if in_transaction(&mut next).await {
+                    left_open.push(format!("{what}, poll {polls}"));
+                }
+                if finished {
+                    assert!(polls > 5, "CALIBRATION: {what}: only {polls} polls");
+                    break;
+                }
+            }
+            assert!(finished, "CALIBRATION: {what}: never ran to the end");
+        }
+    }
+    assert!(left_open.is_empty(), "open after {left_open:#?}");
+}
+
+/// The statement after a dropped request commits on its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_write_after_a_dropped_overview_is_kept(pool: PgPool) {
+    let (a, b) = two_agents_and_a_run(&pool).await;
+    sqlx::raw_sql("CREATE TABLE kept (n int); GRANT ALL ON kept TO epigraph_app")
+        .execute(&pool)
+        .await
+        .expect("table");
+    let mut lost = vec![];
+    for mode in [SessionGucMode::Session, SessionGucMode::Transaction] {
+        let (state, scoped) = one_connection_state(&pool, mode).await;
+        for polls in 1..12_u32 {
+            let viewer = Caller(&pool, a).resolve().await;
+            all_released(&scoped).await;
+            let request = overview(
+                ViewerExtractor(viewer),
+                State(state.clone()),
+                Query(NO_BOUND),
+            );
+            let _ = DroppedAfter::new(polls, request).await;
+            sqlx::query("INSERT INTO kept VALUES ($1)")
+                .bind(polls as i32)
+                .execute(scoped.inner())
+                .await
+                .expect("write");
+            get_overview(&state, Caller(&pool, b), NO_BOUND).await;
+            all_released(&scoped).await;
+            let kept: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM kept WHERE n = $1)")
+                .bind(polls as i32)
+                .fetch_one(&pool)
+                .await
+                .expect("read");
+            if !kept {
+                lost.push((mode, polls));
+            }
+        }
+        sqlx::query("TRUNCATE kept")
+            .execute(&pool)
+            .await
+            .expect("truncate");
+    }
+    assert!(lost.is_empty(), "lost after {lost:?}");
 }
