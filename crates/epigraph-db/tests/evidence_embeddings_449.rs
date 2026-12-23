@@ -6,8 +6,8 @@
 //!
 //! * the image space is registered, and `EmbeddingSpace::JINA_V4_1536` is it;
 //! * the row guard: dimension, retired space, sealed evidence, a fixed key;
-//! * a seal that leaves rows behind is refused at COMMIT, and a seal waits for
-//!   an in-flight vector writer;
+//! * a seal that leaves rows behind is refused at COMMIT, and a seal, or a
+//!   space's retirement, waits for an in-flight vector writer;
 //! * a row carries its EVIDENCE row's tenancy, which can differ from the
 //!   claim's, and follows every change of it;
 //! * a writer outside the evidence's owning group gets one refusal whatever
@@ -363,6 +363,72 @@ async fn a_ciphertext_row_alone_still_waits_for_an_in_flight_vector(pool: PgPool
     assert_eq!(both, 0);
 }
 
+/// A space cannot retire under a vector that is about to land in it: the guard
+/// holds the space row until the writer commits.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_space_waits_for_an_in_flight_vector_before_it_retires(pool: PgPool) {
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "evemb-ret").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "evemb ret").await;
+    let ev = evidence(&pool, claim, "figure").await;
+    let retire = "UPDATE embedding_spaces SET retired_at = now() WHERE id = $1";
+
+    let mut writer = pool.begin().await.expect("begin writer");
+    embed(&mut *writer, ev, SPACE.id, &vec_angle(0.0))
+        .await
+        .expect("insert, uncommitted");
+    let mut keeper = pool.begin().await.expect("begin retirement");
+    sqlx::query("SET LOCAL lock_timeout = '300ms'")
+        .execute(&mut *keeper)
+        .await
+        .expect("lock_timeout");
+    let r = sqlx::query(retire)
+        .bind(SPACE.id)
+        .execute(&mut *keeper)
+        .await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("55P03"), "{r:?}");
+    keeper.rollback().await.expect("rollback");
+    writer.commit().await.expect("writer commits");
+    // CALIBRATION: with no writer open the same statement lands.
+    sqlx::query(retire)
+        .bind(SPACE.id)
+        .execute(&pool)
+        .await
+        .expect("retire");
+}
+
+/// The follow trigger has no column list, so it also fires when a BEFORE
+/// trigger, not the statement, changes the evidence row's pair. A column list
+/// would miss that change silently.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_rewritten_by_a_before_trigger_is_followed(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "evemb-bef").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "evemb bef").await;
+    let ev = evidence(&pool, claim, "figure").await;
+    embed(&pool, ev, SPACE.id, &vec_angle(0.0))
+        .await
+        .expect("embed");
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.probe_narrow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             NEW.owner_group_id := '{group}'; NEW.visibility := 'group'; RETURN NEW; END $$; \
+         CREATE TRIGGER probe_narrow BEFORE UPDATE OF source_url ON public.evidence \
+             FOR EACH ROW EXECUTE FUNCTION public.probe_narrow();"
+    ))
+    .execute(&pool)
+    .await
+    .expect("a trigger that rewrites the pair");
+    sqlx::query("UPDATE evidence SET source_url = 'https://example.org/x' WHERE id = $1")
+        .bind(ev)
+        .execute(&pool)
+        .await
+        .expect("an update that names neither column");
+    let private = (group, "group".to_string());
+    assert_eq!(pair(&pool, "evidence", "id", ev).await, private, "PREMISE");
+    assert_eq!(
+        pair(&pool, "evidence_embeddings", "evidence_id", ev).await,
+        private
+    );
+}
+
 /// Private evidence on a public claim, then the reverse: the row is stamped
 /// from the evidence row, over whatever the writer declares, and follows it.
 #[sqlx::test(migrations = "../../migrations")]
@@ -571,6 +637,65 @@ async fn an_outsider_places_no_vector_and_learns_no_state(pool: PgPool) {
         "one refusal for every state: {seen:?}"
     );
     assert_eq!(rows_for(&pool, plain).await, 0);
+}
+
+/// The owner is judged twice. A re-own that commits while a member's INSERT
+/// waits for the evidence row is seen by the second look, under the lock, and
+/// refused in the guard's own words (the table's policy would refuse it later,
+/// after every other check had answered).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reown_committed_during_the_wait_is_seen_under_the_lock(pool: PgPool) {
+    let (member, h) = viewer_fixture::seed_agent_with_group(&pool, "evemb-recheck-h").await;
+    let (_, g) = viewer_fixture::seed_agent_with_group(&pool, "evemb-recheck-g").await;
+    let claim = viewer_fixture::seed_group_claim(&pool, member, h, "evemb recheck").await;
+    let ev = evidence(&pool, claim, "figure").await;
+
+    let mut reown = pool.begin().await.expect("begin re-own");
+    sqlx::query("UPDATE evidence SET owner_group_id = $2 WHERE id = $1")
+        .bind(ev)
+        .bind(g)
+        .execute(&mut *reown)
+        .await
+        .expect("re-own, uncommitted");
+    let writer = tokio::spawn({
+        let pool = pool.clone();
+        async move { app_embed(&pool, member, h, ev).await }
+    });
+    let waited = lock_waiters_reach(&pool, 1).await;
+    reown.commit().await.expect("the re-own commits first");
+    let r = writer.await.expect("the writer task");
+    assert!(
+        waited,
+        "the writer never waited for the evidence row: {r:?}"
+    );
+    assert_eq!(sqlstate(&r).as_deref(), Some("42501"), "{r:?}");
+    assert!(
+        format!("{r:?}").contains("is not owned by a group this session writes"),
+        "refused by the guard, not by the policy behind it: {r:?}"
+    );
+    assert_eq!(rows_for(&pool, ev).await, 0);
+}
+
+/// A session that may not write the evidence is refused before the guard takes
+/// a lock, so it can neither block that evidence's writers nor time how long
+/// they hold the row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_outsider_is_refused_without_waiting_for_the_row(pool: PgPool) {
+    let (outsider, g) = viewer_fixture::seed_agent_with_group(&pool, "evemb-nolock-g").await;
+    let (member, h) = viewer_fixture::seed_agent_with_group(&pool, "evemb-nolock-h").await;
+    let claim = viewer_fixture::seed_group_claim(&pool, member, h, "evemb nolock").await;
+    let ev = evidence(&pool, claim, "figure").await;
+    let mut holder = pool.begin().await.expect("begin holder");
+    sqlx::query("SELECT 1 FROM evidence WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(ev)
+        .execute(&mut *holder)
+        .await
+        .expect("hold the evidence row");
+    let r = tokio::time::timeout(Duration::from_secs(10), app_embed(&pool, outsider, g, ev))
+        .await
+        .expect("the outsider waited for a row it may not write");
+    assert_eq!(sqlstate(&r).as_deref(), Some("42501"), "{r:?}");
+    holder.rollback().await.expect("rollback");
 }
 
 async fn store(pool: &PgPool, viewer: &Viewer, ev: Uuid, vector: &str) -> bool {
@@ -818,6 +943,39 @@ async fn the_search_withholds_a_hidden_claim_or_figure(pool: PgPool) {
     assert_eq!(search(&pool, &stranger, 10).await, vec![]);
 }
 
+/// The vector row's own tenancy withholds it too. The follow trigger keeps it
+/// equal to the evidence row's, so only a row narrowed by itself can show it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_search_withholds_a_vector_narrowed_by_itself(pool: PgPool) {
+    let (owner, group) = viewer_fixture::seed_agent_with_group(&pool, "evemb-own-o").await;
+    let (stranger, _) = viewer_fixture::seed_agent_with_group(&pool, "evemb-own-s").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, owner, "evemb own").await;
+    let ev = evidence(&pool, claim, "figure").await;
+    sqlx::query("UPDATE evidence SET owner_group_id = $2, visibility = 'public' WHERE id = $1")
+        .bind(ev)
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("a public figure the owner's group owns");
+    embed(&pool, ev, SPACE.id, &vec_angle(0.0))
+        .await
+        .expect("embed");
+    let owner = Viewer::resolve(&pool, owner).await.expect("resolve");
+    let stranger = Viewer::resolve(&pool, stranger).await.expect("resolve");
+    assert_eq!(
+        search(&pool, &stranger, 5).await,
+        vec![(claim, ev)],
+        "CALIBRATION: public to begin with"
+    );
+    sqlx::query("UPDATE evidence_embeddings SET visibility = 'group' WHERE evidence_id = $1")
+        .bind(ev)
+        .execute(&pool)
+        .await
+        .expect("narrow the vector row");
+    assert_eq!(search(&pool, &owner, 5).await, vec![(claim, ev)]);
+    assert_eq!(search(&pool, &stranger, 5).await, vec![]);
+}
+
 /// The statement is served by the space's partial index (the cast and the
 /// literal `space_id` match its definition), and a figure behind more than one
 /// `ef_search` window of non-figure rows is still found.
@@ -872,6 +1030,74 @@ async fn the_search_uses_the_spaces_index_past_the_ef_search_window(pool: PgPool
         vec![figure]
     );
     assert!(after > before, "the space's HNSW index was not used");
+}
+
+/// A figure behind more rows than the iterative scan may visit is still found:
+/// the short page is retried as an exact scan.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_search_retries_a_short_page_exactly(pool: PgPool) {
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "evemb-exact").await;
+    let crowd = viewer_fixture::seed_public_claim(&pool, agent, "a nearer crowd").await;
+    for i in 0..200 {
+        let ev = evidence(&pool, crowd, "observation").await;
+        embed(&pool, ev, SPACE.id, &vec_angle(0.1 * f64::from(i)))
+            .await
+            .expect("embed");
+    }
+    let figured = viewer_fixture::seed_public_claim(&pool, agent, "a figure claim").await;
+    let figure = evidence(&pool, figured, "figure").await;
+    embed(&pool, figure, SPACE.id, &vec_angle(45.0))
+        .await
+        .expect("embed");
+    let viewer = viewer_fixture::public_viewer(&pool).await;
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    for s in [
+        "SET enable_seqscan = off",
+        "SET enable_bitmapscan = off",
+        "SET enable_sort = off",
+        "SET hnsw.max_scan_tuples = 50",
+    ] {
+        sqlx::query(s).execute(&mut *conn).await.expect(s);
+    }
+    // CALIBRATION: one iterative scan under this bound stops inside the crowd.
+    let mut tx = conn.begin().await.expect("BEGIN");
+    sqlx::query("SET LOCAL hnsw.iterative_scan = strict_order")
+        .execute(&mut *tx)
+        .await
+        .expect("iterative scan");
+    let dim = SPACE.dimension;
+    let first_pass: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT v.evidence_id FROM evidence_embeddings v \
+           JOIN evidence e ON e.id = v.evidence_id \
+          WHERE v.space_id = '{}'::uuid AND e.evidence_type = 'figure' \
+          ORDER BY v.vector::vector({dim}) <=> $1::vector({dim}) LIMIT 4",
+        SPACE.id
+    ))
+    .bind(vec_angle(0.0))
+    .fetch_all(&mut *tx)
+    .await
+    .expect("one iterative scan");
+    tx.rollback().await.expect("ROLLBACK");
+    assert_eq!(
+        first_pass,
+        Vec::<Uuid>::new(),
+        "CALIBRATION: the bound cuts the scan"
+    );
+
+    let hits = EvidenceRepository::search_figure_claims_in_space(
+        &mut conn,
+        &viewer,
+        SPACE,
+        &vec_angle(0.0),
+        1,
+    )
+    .await
+    .expect("figure search");
+    assert_eq!(
+        hits.iter().map(|h| h.evidence_id).collect::<Vec<_>>(),
+        vec![figure]
+    );
 }
 
 /// A retired space answers nothing, though its vectors are still stored.
