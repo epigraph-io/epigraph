@@ -23,7 +23,10 @@
 //!    same end, other endpoint, relationship, ingest principal and tenancy:
 //!    [`PARALLEL_SQL`]; the usual case when one ingester wrote the document
 //!    under both keys) is re-pointed CLOSED (`valid_to = now()`), so no fact
-//!    is held twice in force on the canonical row; the dry run counts these;
+//!    is held twice in force on the canonical row; the dry run counts these.
+//!    An edge that records an operator's author replacement
+//!    (`replaces_author`) also states WHOM it replaced: it is closed only
+//!    beside one naming the same author, written no earlier;
 //! 2. each `paper_ingest_records` row of the duplicate is COPIED onto the
 //!    canonical row for a principal the canonical row has no record of (`ON
 //!    CONFLICT DO NOTHING`: the canonical row's own record wins);
@@ -89,7 +92,9 @@
 use anyhow::{anyhow, bail, Context};
 use chrono::Utc;
 use epigraph_db::repos::paper::{canonical_document_key, document_identity_key};
-use epigraph_db::{ingest_written_by_sql, INGESTED_BY_PROPERTY, INGEST_WRITTEN_SETTING};
+use epigraph_db::{
+    ingest_written_by_sql, AUTHORED_REPLACES_KEY, INGESTED_BY_PROPERTY, INGEST_WRITTEN_SETTING,
+};
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, Row};
 use std::collections::BTreeMap;
@@ -225,6 +230,14 @@ pub struct PaperEdge {
 /// of a fact PER PRINCIPAL, so two principals' rows are not parallel), and
 /// the same tenancy (visibility, owner and co-owner group: closing an edge
 /// that another reader set relies on would hide the fact from it).
+///
+/// An `e` carrying `{replaces}` (`AUTHORED_REPLACES_KEY`: an operator's author
+/// replacement, on an `authored` or an `author_replacement` edge) is also the
+/// record of WHOM its agent replaced, so only a `c` naming the same replaced
+/// author states its fact. `c` must also be no older than `e`: the readers
+/// count a replacement only when it was written at or after the replaced
+/// author's last retraction, and the merge brings the duplicate's retraction
+/// along, so an older `c` could stop counting while `e` is closed.
 const PARALLEL_SQL: &str = "EXISTS (SELECT 1 FROM public.edges c \
      WHERE c.id <> e.id AND c.relationship = e.relationship \
        AND (c.valid_to IS NULL OR c.valid_to > now()) \
@@ -236,6 +249,9 @@ const PARALLEL_SQL: &str = "EXISTS (SELECT 1 FROM public.edges c \
        AND ({by_c}) IS NOT DISTINCT FROM ({by_e}) \
        AND (c.properties ->> '{ingested_by}') IS NOT DISTINCT FROM \
            (e.properties ->> '{ingested_by}') \
+       AND (e.properties ->> '{replaces}' IS NULL \
+            OR (c.properties ->> '{replaces}' = e.properties ->> '{replaces}' \
+                AND c.created_at >= e.created_at)) \
        AND c.visibility = e.visibility \
        AND c.owner_group_id IS NOT DISTINCT FROM e.owner_group_id \
        AND c.co_owner_group_id IS NOT DISTINCT FROM e.co_owner_group_id)";
@@ -317,7 +333,8 @@ async fn read_plan(conn: &mut PgConnection, o: &Options, lock: bool) -> anyhow::
     let parallel = PARALLEL_SQL
         .replace("{by_c}", &ingest_written_by_sql("c"))
         .replace("{by_e}", &ingest_written_by_sql("e"))
-        .replace("{ingested_by}", INGESTED_BY_PROPERTY);
+        .replace("{ingested_by}", INGESTED_BY_PROPERTY)
+        .replace("{replaces}", AUTHORED_REPLACES_KEY);
     let edges: Vec<PaperEdge> = sqlx::query(&format!(
         "SELECT e.id, \
                 CASE WHEN e.source_type = 'paper' AND e.source_id = $1 THEN 'source' \
