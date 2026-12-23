@@ -253,7 +253,6 @@ const PUBLIC_PATH_REGISTER: &[&str] = &[
     "public.epigraph_require_operator_scope(uuid, uuid)",
     "public.epigraph_require_role_holder(uuid)",
     "public.epigraph_require_writer_scope(uuid, uuid)",
-    "public.epigraph_resolve_challenge(uuid, text, jsonb)",
     "public.epigraph_retract_mass_function(uuid, text, uuid, uuid)",
     "public.epigraph_revoke_author_binding_client(uuid, text)",
     "public.epigraph_revoke_human_operator(uuid, text)",
@@ -303,7 +302,8 @@ const PUBLIC_PATH_REGISTER: &[&str] = &[
 // 172's form.
 // 180 -> 179: 354 drops `epigraph_inherit_fragment_tenancy_stmt` with the
 // harvester tables.
-const HIGH_WATER: usize = 179;
+// 179 -> 178: 461 re-states `epigraph_resolve_challenge` on 172's form.
+const HIGH_WATER: usize = 178;
 
 /// The family 190 re-states on 172's form, plus 172's own rotate definer.
 /// `(signature, the application role executes it)`.

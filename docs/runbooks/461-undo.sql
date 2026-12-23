@@ -13,7 +13,8 @@
 -- Its `prior_decision` column is also the only copy of what a challenge row
 -- said before a resolution claim answered it.
 --
--- WHAT IT PUTS BACK: `epigraph_resolve_challenge` with 168's body, and on each
+-- WHAT IT PUTS BACK: `epigraph_resolve_challenge` with 168's body (its search
+-- path stays `pg_catalog, pg_temp`), and on each
 -- losing side's challenge of a conflict the winner's id, which an older binary
 -- reads there. Only where every reader of the challenge can read the winner;
 -- elsewhere the older binary shows the conflict as settled without a winner.
@@ -50,7 +51,7 @@ CREATE OR REPLACE FUNCTION public.epigraph_resolve_challenge(
     p_challenge uuid, p_state text, p_details jsonb)
 RETURNS void
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path = pg_catalog, public, pg_temp AS $$
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE v_principal uuid := public.epigraph_principal_id();
         v_claim uuid; v_claim_owner uuid; v_claim_vis character varying(16);
         v_row_owner uuid; v_writer_owned boolean; v_before character varying(20);

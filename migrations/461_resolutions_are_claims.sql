@@ -868,14 +868,15 @@ END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_record(
     uuid, uuid, uuid, uuid, uuid, text, uuid[], jsonb) FROM PUBLIC;
 
--- 168's body on 190's path, and one check more: a challenge a resolution claim
--- answers is answered again only by another one. A binary older than 461 would
--- otherwise overwrite the row and leave the record saying something else.
+-- 168's body on the path `pg_catalog, pg_temp` (every name in it is qualified),
+-- and one check more: a challenge a resolution claim answers is answered again
+-- only by another one. A binary older than 461 would otherwise overwrite the
+-- row and leave the record saying something else.
 CREATE OR REPLACE FUNCTION public.epigraph_resolve_challenge(
     p_challenge uuid, p_state text, p_details jsonb)
 RETURNS void
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path = pg_catalog, public, pg_temp AS $$
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE v_principal uuid := public.epigraph_principal_id();
         v_claim uuid; v_claim_owner uuid; v_claim_vis character varying(16);
         v_row_owner uuid; v_writer_owned boolean; v_before character varying(20);
