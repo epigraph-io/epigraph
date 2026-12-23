@@ -1846,6 +1846,105 @@ async fn another_basis_that_arrives_before_the_commit_stops_the_run(pool: PgPool
     assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
 }
 
+/// For each reason a row is held the dry run says how many rows, which signers
+/// they name and how many of each signer's keys are computable.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_dry_run_says_who_signed_what_it_holds(pool: PgPool) {
+    use epigraph_crypto::did_key::keypair_from_name;
+    let dir = scratch();
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-signers").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: signers").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    let (own, own_key, _) = signer(&pool, &dir, 102).await;
+    let (mixed, mixed_key, _) = signer(&pool, &dir, 103).await;
+    let (declared, declared_key, _) = signer(&pool, &dir, 104).await;
+    let (none, none_key, _) = signer(&pool, &dir, 105).await;
+    for (id, kind) in [(declared, "seed-derived"), (none, "derived")] {
+        sqlx::query("UPDATE agents SET key_kind = $2 WHERE id = $1")
+            .bind(id)
+            .bind(kind)
+            .execute(&pool)
+            .await
+            .expect("key kind");
+    }
+    let loader = keypair_from_name("document-ingest-cli");
+    let row = "'signing', 'revoked', now() - interval '1 day', NULL, 'replaced'";
+    only_key(&pool, mixed, &loader, row).await;
+    // Its own key a second time is not a second key.
+    let row = "'signing', 'active', now() - interval '1 day', NULL, NULL";
+    only_key(&pool, own, &own_key, row).await;
+
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    for (by, key, n) in [
+        (own, &loader, 3),
+        (mixed, &own_key, 2),
+        (declared, &declared_key, 1),
+        (none, &none_key, 1),
+        (mixed, &loader, 1),
+    ] {
+        for _ in 0..n {
+            old_row(&pool, claim, (by, key), CLOSED, "level_1", &body).await;
+        }
+    }
+    old_row(&pool, claim, (mixed, &mixed_key), CLOSED, "Page 1", PASSAGE).await;
+    for _ in 0..2 {
+        let id = old_row(&pool, claim, (own, &own_key), CLOSED, "level_1", &body).await;
+        sqlx::query("UPDATE evidence SET signature = NULL, signer_id = NULL WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("unsigned");
+    }
+    guard(&pool, "ENABLE").await;
+
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
+    // What is printed under the reason, without the rows' own ids.
+    let under = |reason: &str| -> Vec<String> {
+        let mut lines = dry.stdout.lines();
+        lines.find(|l| l.contains(reason)).expect(reason);
+        let own = lines.take_while(|l| l.starts_with("    "));
+        own.map(|l| l.trim().to_string()).collect()
+    };
+    let mixed_keys = "1 of 2 keys computable";
+    let no_key = under("signed under no key of that agent: 6 (e.g. ");
+    assert_eq!(no_key[0], "signers named: 3", "{}", dry.show());
+    assert_eq!(
+        no_key[1..3],
+        [
+            format!("{own}: 3 row(s), key not known to be computable"),
+            format!("{mixed}: 2 row(s), {mixed_keys}"),
+        ],
+        "most rows first: {}",
+        dry.show()
+    );
+    let keyless = [format!("{none}: 1 row(s), no signing key")];
+    assert_eq!(no_key[3..], keyless, "{}", dry.show());
+    let unnamed = "whose signer --bare-signer does not name: 1 (e.g. ";
+    for (reason, who, keys) in [
+        (
+            "a key anyone can compute: 1 (e.g. ",
+            declared,
+            "key computable",
+        ),
+        ("or a former default: 1 (e.g. ", mixed, mixed_keys),
+        (unnamed, mixed, mixed_keys),
+    ] {
+        let want = vec![
+            "signers named: 1".to_string(),
+            format!("{who}: 1 row(s), {keys}"),
+        ];
+        assert_eq!(under(reason), want, "{reason}: {}", dry.show());
+    }
+    assert_eq!(
+        under("its signer's: unsigned: 2 (e.g. "),
+        ["signers named: 0", "no signer: 2 row(s)"],
+        "{}",
+        dry.show()
+    );
+}
+
 /// The confirmation is of the rows the dry run showed, not of how many: one
 /// licensed and another no longer licensed since leaves the count as it was.
 #[sqlx::test(migrations = "../../migrations")]

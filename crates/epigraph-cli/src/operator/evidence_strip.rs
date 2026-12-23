@@ -55,6 +55,11 @@
 //! row until somebody normalises it. The census prints every distinct text,
 //! how it was read and for how many rows.
 //!
+//! For each reason a row is held the census prints the rows, the distinct
+//! signers they name and how many of each signer's keys are computable, that
+//! is, not its holder's alone ([`Keys`]). It only counts: no option takes a
+//! row held for want of a proof.
+//!
 //! The strip cannot be undone from the graph, so the match is exact and
 //! everything else is counted and left alone: a sealed row, a row whose
 //! `content_hash` is not the BLAKE3 of its body, a marker row that does not
@@ -711,7 +716,7 @@ enum Verdict {
     Leave(&'static str),
     /// Left alone, under this census label, and still holding text no licence
     /// is shown to permit: the row and the BLAKE3 of that text.
-    Held(&'static str, Uuid, [u8; 32]),
+    Held(&'static str, Uuid, [u8; 32], Option<Uuid>),
     Withheld,
 }
 
@@ -849,7 +854,7 @@ fn judge_row(
         return Verdict::Leave("an empty body");
     }
     let text_hash = ContentHasher::hash(body.as_bytes());
-    let held = |label| Verdict::Held(label, r.id, text_hash);
+    let held = |label| Verdict::Held(label, r.id, text_hash, r.signer_id);
     let doi = r.doi.as_deref().unwrap_or("");
     let target = r.target.as_deref().unwrap_or("");
     let shape = classify(body, doi, target);
@@ -1029,7 +1034,9 @@ pub struct Census {
     pub left: BTreeMap<&'static str, u64>,
     /// Left alone while holding text no licence is shown to permit: what this
     /// verb does not take and someone still has to settle.
-    pub held: BTreeMap<&'static str, Tally>,
+    pub held: BTreeMap<&'static str, Held>,
+    /// The keys of the signers of [`Self::held`].
+    pub keys: BTreeMap<Uuid, Keys>,
     /// Every row of [`Self::held`]: the hash of the text it holds, and its
     /// label.
     held_rows: BTreeMap<Uuid, (String, &'static str)>,
@@ -1037,6 +1044,35 @@ pub struct Census {
     pub bare: BTreeMap<String, Bare>,
     /// Figure rows holding an image or caption (never touched).
     pub figures: i64,
+}
+
+/// The rows held for one reason.
+#[derive(Debug, Default, Clone)]
+pub struct Held {
+    pub rows: Tally,
+    /// Rows by the signer they name, if any: a claim, not a proof.
+    pub signers: BTreeMap<Option<Uuid>, u64>,
+}
+
+/// How many signing keys an agent has or had, whatever their status, and how
+/// many of them are declared `seed-derived` or recognised as derived
+/// (`Holder::gives`). A derivation from something no longer recorded is not
+/// recognised, so `computable` may be too low.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Keys {
+    pub all: usize,
+    pub computable: usize,
+}
+
+impl std::fmt::Display for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.computable, self.all) {
+            (_, 0) => f.write_str("no signing key"),
+            (0, _) => f.write_str("key not known to be computable"),
+            (c, all) if c == all => f.write_str("key computable"),
+            (c, all) => write!(f, "{c} of {all} keys computable"),
+        }
+    }
 }
 
 /// The rows of one [`Basis`].
@@ -1097,6 +1133,27 @@ struct SignerKeys {
     no_proof: HashSet<Vec<u8>>,
     /// Those of them that [`Holder::gives`].
     derived: HashSet<Vec<u8>>,
+}
+
+impl SignerKeys {
+    fn count(&self, agent: Uuid) -> Keys {
+        let keys: HashSet<&Vec<u8>> = self
+            .of
+            .get(&agent)
+            .into_iter()
+            .flat_map(|own| {
+                let own_key = own.bare.iter().chain(&own.seed);
+                own_key.chain(own.rows.iter().map(|row| &row.0))
+            })
+            .collect();
+        let computable = |key: &&&Vec<u8>| {
+            self.no_proof.contains(key.as_slice()) || self.derived.contains(key.as_slice())
+        };
+        Keys {
+            all: keys.len(),
+            computable: keys.iter().filter(computable).count(),
+        }
+    }
 }
 
 /// An agent holding a key, and what its row records that a key may be derived
@@ -1310,11 +1367,13 @@ impl Census {
     /// Rows left alone that still hold text no licence is shown to permit.
     #[must_use]
     pub fn still_holding(&self) -> u64 {
-        self.held.values().map(|t| t.n).sum()
+        self.held.values().map(|h| h.rows.n).sum()
     }
 
-    fn hold(&mut self, label: &'static str, id: Uuid, text_hash: &[u8]) {
-        self.held.entry(label).or_default().add(id);
+    fn hold(&mut self, label: &'static str, id: Uuid, text_hash: &[u8], signer: Option<Uuid>) {
+        let held = self.held.entry(label).or_default();
+        held.rows.add(id);
+        *held.signers.entry(signer).or_default() += 1;
         self.held_rows.insert(id, (hex::encode(text_hash), label));
     }
 
@@ -1395,9 +1454,9 @@ pub async fn census(
             match v {
                 Verdict::Withheld => c.withheld += 1,
                 Verdict::Leave(label) => *c.left.entry(label).or_default() += 1,
-                Verdict::Held(label, id, text) => c.hold(label, id, &text),
+                Verdict::Held(label, id, text, signer) => c.hold(label, id, &text, signer),
                 Verdict::Kept(label, s) => {
-                    c.hold(label, s.id, &s.old_content_hash);
+                    c.hold(label, s.id, &s.old_content_hash, s.old_signer);
                     c.read_licences(&s);
                     if s.kind == "bare" {
                         let named = s.old_signer.is_some_and(|a| bare_signers.contains(&a));
@@ -1423,6 +1482,10 @@ pub async fn census(
             }
         }
     }
+    let signers = c.held.values().flat_map(|h| h.signers.keys());
+    let signers: BTreeSet<Uuid> = signers.copied().flatten().collect();
+    let keys = read_keys(&mut tx, &signers).await?;
+    c.keys = signers.iter().map(|a| (*a, keys.count(*a))).collect();
     tx.rollback().await?;
     Ok(c)
 }
@@ -1518,8 +1581,21 @@ pub fn describe(c: &Census) -> Vec<String> {
         "left alone, STILL HOLDING text no licence is shown to permit: {}",
         c.still_holding()
     ));
-    for (label, t) in &c.held {
-        out.push(format!("  {label}: {}", t.show()));
+    for (label, h) in &c.held {
+        out.push(format!("  {label}: {}", h.rows.show()));
+        let distinct = h.signers.keys().flatten().count();
+        out.push(format!("    signers named: {distinct}"));
+        let mut signers: Vec<_> = h.signers.iter().collect();
+        signers.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        for (signer, n) in signers {
+            out.push(match signer {
+                Some(a) => {
+                    let keys = c.keys.get(a).copied().unwrap_or_default();
+                    format!("      {a}: {n} row(s), {keys}")
+                }
+                None => format!("      no signer: {n} row(s)"),
+            });
+        }
     }
     out.push(format!(
         "figure rows holding an image or caption (never touched here): {}",
