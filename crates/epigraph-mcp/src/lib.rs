@@ -7,7 +7,10 @@ pub mod caller_authority;
 pub use epigraph_service::background;
 pub mod claim_helper;
 pub mod elevated_access;
-pub mod embed;
+/// The embedder, moved to the service crate (backlog 30133ca8) so a front end
+/// that is not this server can build one; re-exported so
+/// `epigraph_mcp::embed` keeps its paths.
+pub use epigraph_service::embed;
 pub mod errors;
 pub mod federation;
 pub mod host_guard;

@@ -71,7 +71,7 @@ The rules a new store has to keep:
   `sealed_with_embedding` read `claims.embedding` and `claims.embedding_3072` by name.
 
 Providers in `crates/epigraph-embeddings/src/providers/`: `openai.rs`, `jina.rs`, `mock.rs` and
-`loopback.rs` (the local model). The MCP server's `McpEmbedder` (`crates/epigraph-mcp/src/embed.rs`)
+`loopback.rs` (the local model). The MCP server's `McpEmbedder` (`crates/epigraph-service/src/embed.rs`)
 generates through `OpenAiProvider` and implements `EmbeddingService` (backlog ef32cdeb), so no
 write path bypasses that trait.
 

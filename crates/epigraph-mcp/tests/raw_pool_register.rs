@@ -251,7 +251,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
         PRE_VIEWER,
     ),
     (
-        "epigraph-mcp/src/embed.rs",
+        "epigraph-service/src/embed.rs",
         "store_vector",
         4,
         "DELEGATES_THE_STAMP, two arms: StorePath::PrivilegedPool stores directly on a DECLARED \

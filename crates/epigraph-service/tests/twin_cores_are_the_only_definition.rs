@@ -86,6 +86,17 @@ const IDENTIFIERS: &[(&str, &str)] = &[
     ("resolve_id_prefix_on", "identifiers.rs"),
 ];
 
+/// As [`INGEST`], for the embedder (backlog 30133ca8): the MCP server and the
+/// `ingest-document` CLI build the one in `epigraph_service::embed`. Its
+/// declared store path is the only store it has, so a second definition would
+/// be a second place an unstamped store could come back.
+const EMBEDDER: &[(&str, &str)] = &[
+    ("model_for_dim", "embed.rs"),
+    ("key_disabled", "embed.rs"),
+    ("store_vector", "embed.rs"),
+    ("generate_at_dim", "embed.rs"),
+];
+
 /// The HTTP twins of the MCP read tools.
 const TWINS: &str = "epigraph-api/src/routes/mcp_twins.rs";
 
@@ -250,6 +261,14 @@ fn the_recall_with_context_core_lives_in_the_service_crate() {
 #[test]
 fn the_identifier_resolution_cores_live_in_the_service_crate() {
     let problems = misplaced(IDENTIFIERS);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Backlog 30133ca8: the embedder lives in `epigraph_service::embed`; the MCP
+/// crate re-exports the module under its old path.
+#[test]
+fn the_embedder_lives_in_the_service_crate() {
+    let problems = misplaced(EMBEDDER);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 

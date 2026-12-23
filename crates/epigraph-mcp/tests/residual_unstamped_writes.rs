@@ -96,7 +96,7 @@ const RESIDUAL_UNSTAMPED_WRITES: &[(&str, &str, usize, &str)] = &[
     // (`POOL_NEEDLES`, the capture arm in `scan`). Each site predates that
     // review; none is a new write.
     (
-        "embed.rs",
+        "epigraph-service/embed.rs",
         "ClaimRepository::store_embedding",
         1,
         "`McpEmbedder::store_vector`'s `StorePath::PrivilegedPool` arm: the store runs directly \
@@ -289,8 +289,8 @@ const NOT_ACTUALLY_A_POOL_WRITE: &[(&str, &str, &str)] = &[
      with backlog 371bd58a; the plain form delegates to it and touches no pool itself.)",
 ),
     (
-        "embed.rs",
-        "claim_helper::store_embedding_author_stamped",
+        "epigraph-service/embed.rs",
+        "claims::store_embedding_author_stamped",
         "`McpEmbedder::store_vector`'s `StorePath::AuthorStamped` arm, the same helper as the \
          `epigraph-service/claims.rs` entry above: `&self.pool` is its READ pool for resolving \
          the author's viewer, and the UPDATE runs on `ScopedPool::begin_as` from that author. \
@@ -369,8 +369,8 @@ const WRITE_TOKENS: &[&str] = &[
 
 /// The field accesses that name a raw pool. `server.pool` is a tool's handle on
 /// `EpiGraphMcpFull::pool`; `self.pool` is the same field inside
-/// `EpiGraphMcpFull`'s own methods (`server.rs`), `McpEmbedder`'s pool in
-/// `embed.rs`, and `Ctx`'s in the service crate's `ctx.rs`; `ctx.pool` is a
+/// `EpiGraphMcpFull`'s own methods (`server.rs`), and in the
+/// service crate `McpEmbedder`'s pool in `embed.rs` and `Ctx`'s in `ctx.rs`; `ctx.pool` is a
 /// service helper's handle on its host's `Ctx` (backlog 30133ca8 moved the
 /// field there; the tools still read it as `server.pool` through `Deref`).
 ///
