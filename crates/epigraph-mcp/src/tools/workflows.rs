@@ -1857,7 +1857,15 @@ pub async fn report_workflow_outcome(
         epigraph_db::EvidenceEdge::new(Some(server.edge_signing_key().await?), params.success),
     )
     .await
-    .map_err(internal_error)?;
+    // The same report twice is the caller's repeat, not a server fault.
+    .map_err(|e| {
+        crate::tools::claims::repeated_evidence_refusal(
+            &e,
+            workflow_id,
+            "This outcome is already recorded; to record another run, say what differed in it",
+        )
+        .unwrap_or_else(|| internal_error(e))
+    })?;
 
     let before = claim.truth_value.value();
 
