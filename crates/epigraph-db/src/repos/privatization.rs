@@ -793,6 +793,31 @@ const ROW_AS_PREVIEWED: &str =
 /// §6.5.2). A public row is not one, whoever owns it: every reader has it.
 const ROW_IS_PRIVATE: &str = "(c.visibility <> 'public')";
 
+/// SQL: is claim `c` sealed, and would moving it to group `owner` with
+/// `visibility` meet or carry evidence that is not?
+///
+/// The three arms are what migration 477's triggers refuse on such a move:
+/// evidence the new group already holds; evidence that follows its claim
+/// (`epigraph_propagate_tenancy`); and a writer's own evidence, which becomes
+/// the claim's when the claim is not public.
+fn sealed_with_plaintext_evidence(owner: &str, visibility: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = c.id)
+          AND EXISTS (
+              SELECT 1 FROM public.evidence e
+               WHERE e.claim_id = c.id
+                 AND NOT EXISTS (SELECT 1 FROM public.evidence_encryption ee
+                                  WHERE ee.evidence_id = e.id)
+                 AND ((c.owner_group_id <> {owner} AND e.owner_group_id = {owner})
+                      OR (NOT e.writer_owned
+                          AND NOT EXISTS (SELECT 1 FROM public.evidence_visibility_pins vp
+                                           WHERE vp.evidence_id = e.id)
+                          AND (e.owner_group_id, e.visibility::text)
+                              IS DISTINCT FROM ({owner}, {visibility}::text))
+                      OR (e.writer_owned AND {visibility}::text <> 'public'))))"
+    )
+}
+
 /// SQL: is claim `c` public, and owned by a group that is neither the target
 /// (`$2`) nor one of the two that stand for nobody (the world's nil id and the
 /// legacy seed group)? Not a conflict ([`ROW_IS_PRIVATE`]), so an apply moves
@@ -3299,6 +3324,68 @@ impl PrivatizationRepository {
         .bind(plan_id)
         .bind(target_group_id)
         .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// How many claims an apply of this plan would move while they are sealed
+    /// and carry evidence that is not (`sealed_with_plaintext_evidence`). The
+    /// database refuses each such move, so the plan is refused before it.
+    ///
+    /// A sealed claim is private, so only `on_conflict = 'reassign'` moves one
+    /// between groups: under any other policy the answer is zero.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn apply_meets_plaintext_count_conn(
+        conn: &mut PgConnection,
+        plan_id: Uuid,
+        target_group_id: Uuid,
+        on_conflict: &str,
+    ) -> Result<i64, DbError> {
+        if on_conflict != "reassign" {
+            return Ok(0);
+        }
+        let meets = sealed_with_plaintext_evidence("$2", "'group'");
+        sqlx::query_scalar::<_, i64>(&format!(
+            "SELECT count(*)
+               FROM public.privatization_plan_items i
+               JOIN public.claims c ON c.id = i.entity_id
+              WHERE i.plan_id = $1 AND i.kind = 'claim' AND i.state = 'pending'
+                AND NOT {ROW_IN_TARGET} AND {ROW_AS_PREVIEWED} AND {meets}"
+        ))
+        .bind(plan_id)
+        .bind(target_group_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// [`Self::apply_meets_plaintext_count_conn`] for a revert: the claims it
+    /// would give back ([`Self::restore_claims_conn`]) that are sealed and
+    /// carry evidence that is not.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn revert_meets_plaintext_count_conn(
+        conn: &mut PgConnection,
+        plan_id: Uuid,
+        target_group_id: Uuid,
+    ) -> Result<i64, DbError> {
+        let meets =
+            sealed_with_plaintext_evidence("i.before_owner_group_id", "i.before_visibility");
+        sqlx::query_scalar::<_, i64>(&format!(
+            "SELECT count(*)
+               FROM public.privatization_plan_items i
+               JOIN public.claims c ON c.id = i.entity_id
+              WHERE i.plan_id = $1 AND i.kind = 'claim' AND i.state = 'applied'
+                AND {ROW_IN_TARGET} AND NOT {ROW_AS_PREVIEWED} AND {meets}"
+        ))
+        .bind(plan_id)
+        .bind(target_group_id)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })
     }

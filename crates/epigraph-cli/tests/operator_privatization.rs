@@ -707,3 +707,33 @@ async fn the_revert_verb_refuses_a_seal_plan_with_a_sealed_item(pool: PgPool) {
     assert_eq!(jobs_naming(&pool, plan).await, 0);
     assert!(custodial_acts(&pool, plan).await.is_empty());
 }
+
+/// The verb refuses, as `revert_plan` does, to give back a sealed claim that
+/// carries evidence which is not sealed, and writes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_revert_verb_refuses_a_sealed_claim_with_plaintext_evidence(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let (plan, claim, echoed) = applied_plan(&pool, &world, "restrict").await;
+    viewer_fixture::seed_evidence(&pool, claim, "document").await;
+    fx::encrypt_claim(&pool, claim, world.target_group).await;
+
+    let dsn = maintenance_login(&pool).await;
+    let (p, actor, asg) = (
+        plan.to_string(),
+        world.actor.to_string(),
+        custodian_assignment(&pool, world.actor).await.to_string(),
+    );
+    for extra in [&[][..], &["--apply", "--plan-digest", &echoed][..]] {
+        let run = operator(&revert_args(&p, &actor, &asg, extra), &dsn);
+        assert_eq!(run.code, 1, "{}", run.show());
+        assert!(
+            run.stdout.contains("1 sealed claim(s)"),
+            "refused with the count: {}",
+            run.show()
+        );
+        assert!(!run.stdout.contains(&claim.to_string()), "{}", run.show());
+    }
+    assert_eq!(fx::plan_state(&pool, plan).await, "applied");
+    assert_eq!(jobs_naming(&pool, plan).await, 0);
+    assert!(custodial_acts(&pool, plan).await.is_empty());
+}

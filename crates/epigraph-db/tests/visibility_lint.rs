@@ -1774,6 +1774,20 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "apply_meets_plaintext_count_conn",
+        "READ of `privatization_plan_items`, `claims`, `evidence` and the two encryption tables, \
+         returning a COUNT and no ids: the sealed claims an apply would move while they carry \
+         evidence that is not sealed. Maintenance connection, because the database refuses that \
+         move whoever asks and a filtered count would let the plan start.",
+    ),
+    (
+        "privatization.rs",
+        "revert_meets_plaintext_count_conn",
+        "`apply_meets_plaintext_count_conn` for the claims a revert would give back: the same \
+         tables, a COUNT and no ids, and the same reason.",
+    ),
+    (
+        "privatization.rs",
         "public_items_of_other_groups_conn",
         "READ of `privatization_plan_items` joined to `claims`: the plan's PUBLIC items another \
          group owns, for the preview. Same connection as `plan_conflicts_conn`, in the plan's own \

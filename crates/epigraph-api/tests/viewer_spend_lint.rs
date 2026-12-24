@@ -1208,7 +1208,13 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     (
         "privatization.rs",
         "apply_plan",
-        &["dispatch", "lifecycle_served", "require_plan_authority"],
+        &[
+            "PrivatizationRepository::apply_meets_plaintext_count_conn",
+            "dispatch",
+            "lifecycle_served",
+            "maintenance",
+            "require_plan_authority",
+        ],
     ),
     (
         "privatization.rs",
@@ -1231,6 +1237,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "create_plan",
         &[
             "Connection::begin",
+            "PrivatizationRepository::apply_meets_plaintext_count_conn",
             "PrivatizationRepository::create_previewed_plan",
             "PrivatizationRepository::plan_conflicts_conn",
             "PrivatizationRepository::public_items_of_other_groups_conn",
@@ -1296,6 +1303,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "privatization.rs",
         "revert_plan",
         &[
+            "PrivatizationRepository::revert_meets_plaintext_count_conn",
             "PrivatizationRepository::sealed_item_count_conn",
             "dispatch",
             "lifecycle_served",

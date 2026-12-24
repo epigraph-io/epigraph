@@ -1266,6 +1266,14 @@ pub async fn create_plan(
             .into_iter()
             .map(|c| c.claim_id)
             .collect();
+    let meets_plaintext = PrivatizationRepository::apply_meets_plaintext_count_conn(
+        &mut tx,
+        plan_id,
+        body.target_group_id,
+        on_conflict,
+    )
+    .await?;
+    refuse_sealed_with_plaintext_evidence(meets_plaintext)?;
     let public_elsewhere = PrivatizationRepository::public_items_of_other_groups_conn(
         &mut tx,
         plan_id,
@@ -1816,8 +1824,10 @@ pub async fn approve_plan(
 ///
 /// `401` no auth context; `403` any of FINAL-PLAN §6.6's four conditions;
 /// `404` no such plan, or one the caller may not read; `409` a stale digest, a
-/// plan that is not `previewed`/`approved`, or (`privatization_conflicts`) an
-/// `on_conflict=abort` plan holding items another group privately owns; `403`
+/// plan that is not `previewed`/`approved`, (`privatization_conflicts`) an
+/// `on_conflict=abort` plan holding items another group privately owns, or
+/// (`privatization_sealed_claim_with_plaintext_evidence`) a `reassign` plan that
+/// would move a sealed claim carrying evidence that is not sealed; `403`
 /// `privatization_reassign_not_authorized` for a `reassign` plan holding items
 /// of a group the caller does not administer; `410` a plan older than the preview
 /// TTL; `428` a plan that needs a second approver or an author-loss
@@ -1831,6 +1841,8 @@ pub async fn apply_plan(
     Json(body): Json<ApplyRequest>,
 ) -> Result<(axum::http::StatusCode, Json<DispatchResponse>), ApiError> {
     lifecycle_served(&state, "apply_plan")?;
+    use epigraph_db::repos::privatization::PrivatizationRepository;
+
     let Some(axum::Extension(ref auth)) = auth_ctx else {
         return Err(ApiError::Unauthorized {
             reason: "authentication required".to_string(),
@@ -1895,6 +1907,18 @@ pub async fn apply_plan(
     }
 
     refuse_unresolved_conflicts(&state, &viewer, &plan, authority.agent_id).await?;
+    let meets_plaintext = {
+        let mut session = maintenance(&state).await?;
+        let (maint, _bypass) = session.split();
+        PrivatizationRepository::apply_meets_plaintext_count_conn(
+            &mut *maint,
+            plan.id,
+            plan.target_group_id,
+            &plan.on_conflict,
+        )
+        .await?
+    };
+    refuse_sealed_with_plaintext_evidence(meets_plaintext)?;
 
     dispatch(
         &state,
@@ -2012,7 +2036,9 @@ pub async fn abort_plan(
 ///
 /// `401` no auth context; `403` any of FINAL-PLAN §6.6's four conditions;
 /// `404` no such plan, or one the caller may not read; `409` a stale digest, a
-/// plan that has not been applied, or one with sealed items; `500` a database
+/// plan that has not been applied, one with sealed items, or
+/// (`privatization_sealed_claim_with_plaintext_evidence`) one that would give
+/// back a sealed claim carrying evidence that is not sealed; `500` a database
 /// fault.
 #[cfg(feature = "db")]
 pub async fn revert_plan(
@@ -2062,6 +2088,13 @@ pub async fn revert_plan(
     let sealed = PrivatizationRepository::sealed_item_count_conn(&mut *maint, plan_id)
         .await
         .map_err(plan_write_error)?;
+    let meets_plaintext = PrivatizationRepository::revert_meets_plaintext_count_conn(
+        &mut *maint,
+        plan_id,
+        plan.target_group_id,
+    )
+    .await
+    .map_err(plan_write_error)?;
     drop(session);
     if sealed > 0 {
         return Err(ApiError::Conflict {
@@ -2072,6 +2105,7 @@ pub async fn revert_plan(
             ),
         });
     }
+    refuse_sealed_with_plaintext_evidence(meets_plaintext)?;
 
     dispatch(
         &state,
@@ -3795,6 +3829,26 @@ async fn refuse_unresolved_conflicts(
             "not_visible_to_actor": not_visible,
             "conflicts": items,
         }),
+    ))
+}
+
+/// Refuse, with a count and no ids, a plan that would move `count` sealed claims
+/// carrying evidence that is not sealed. The database refuses each such move
+/// (migration 477), so the plan is refused whole instead of stopping at the
+/// first of them.
+#[cfg(feature = "db")]
+fn refuse_sealed_with_plaintext_evidence(count: i64) -> Result<(), ApiError> {
+    if count == 0 {
+        return Ok(());
+    }
+    Err(ApiError::refused_with(
+        crate::errors::RefusalStatus::Conflict,
+        "privatization_sealed_claim_with_plaintext_evidence",
+        format!(
+            "{count} sealed claim(s) this plan would move carry evidence that is not sealed. \
+             Unseal each claim, move it, and seal it again"
+        ),
+        serde_json::json!({ "sealed_claim_count": count }),
     ))
 }
 

@@ -2723,6 +2723,16 @@ any difference first.
 a job of the earlier dispatch is refused, or stops at its next batch, and the
 plan's state stays with the newer one.
 
+**A sealed claim that carries evidence which is not sealed is not moved.** The
+database refuses that move (migration 477), so the preview and the apply of a
+`reassign` plan that would make one answer `409`
+(`privatization_sealed_claim_with_plaintext_evidence`) with how many such claims
+there are and no ids. A revert, by route or by the operator verb, is refused the
+same way. Unseal each claim, move it, and seal it again. If the evidence arrives while
+the job runs, the batch that meets it rolls back, the job fails naming the rule
+(`EVS01` or `EVS02`), and the plan ends `failed`; what the earlier batches moved stays
+moved and can be reverted.
+
 After an apply, a rescan looks for claims that restate the applied rows and are
 not in the plan. If it finds some, the plan lands in `applied_with_drift` and a
 follow-up plan is previewed. If the rescan **cannot complete**, the plan is still
@@ -2922,8 +2932,9 @@ still `running` after `MAX_CRASH_REDELIVERIES` (3) crash re-deliveries, it fails
 the job with `REAPED_REDELIVERIES_SPENT_MESSAGE`; a handler that fails on a
 database fault (a deadlock or a lock timeout, say) also ends its job `failed`.
 Neither writes the plan: it stays in `applying` or `reverting`, with whatever
-prefix of its batches committed. A refusal is different: the handler sets the
-plan `failed` itself.
+prefix of its batches committed. A refusal is different, the handler's own or a guard
+trigger's with a guard code (`EVS02`, for one): the handler sets the plan `failed`
+itself.
 
 **How it is detected.** At the end of every run `drain_jobs` lists each plan in
 `applying` or `reverting` that no `pending` or `running` apply or revert job

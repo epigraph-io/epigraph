@@ -15,8 +15,8 @@ use axum::Json;
 use epigraph_api::errors::ApiError;
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::routes::privatization::{
-    apply_plan, create_plan, ApplyRequest, CreatePlanRequest, DispatchResponse, PlanPreview,
-    PlanSeeds, SeedIds,
+    apply_plan, create_plan, revert_plan, ApplyRequest, CreatePlanRequest, DispatchResponse,
+    PlanPreview, PlanSeeds, RevertRequest, SeedIds,
 };
 use epigraph_db::visibility::Viewer;
 use epigraph_jobs::JobError;
@@ -53,7 +53,19 @@ async fn preview(
     claims: Vec<Uuid>,
     on_conflict: Option<&str>,
 ) -> PlanPreview {
-    let (_, Json(preview)) = create_plan(
+    try_preview(pool, state, world, claims, on_conflict)
+        .await
+        .expect("the plan must be created")
+}
+
+async fn try_preview(
+    pool: &PgPool,
+    state: &epigraph_api::AppState,
+    world: &fx::World,
+    claims: Vec<Uuid>,
+    on_conflict: Option<&str>,
+) -> Result<PlanPreview, ApiError> {
+    create_plan(
         viewer(pool, world).await,
         State(state.clone()),
         Some(axum::Extension(fx::auth_for(world.actor))),
@@ -71,8 +83,7 @@ async fn preview(
         }),
     )
     .await
-    .expect("the plan must be created");
-    preview
+    .map(|(_, Json(preview))| preview)
 }
 
 async fn apply(
@@ -341,6 +352,329 @@ async fn reassign_needs_an_admin_of_both_groups_and_is_recorded(pool: PgPool) {
         fx::tenancy(&pool, conflict).await,
         ("group".to_string(), other)
     );
+}
+
+// ---------------------------------------------------------------------------
+// A sealed claim and evidence on it that is not sealed (migration 477)
+// ---------------------------------------------------------------------------
+
+/// The refusal's code on the wire.
+const SEALED_WITH_PLAINTEXT: &str = "privatization_sealed_claim_with_plaintext_evidence";
+
+async fn revert(
+    pool: &PgPool,
+    state: &epigraph_api::AppState,
+    world: &fx::World,
+    plan: &PlanPreview,
+) -> Result<DispatchResponse, ApiError> {
+    revert_plan(
+        viewer(pool, world).await,
+        State(state.clone()),
+        Some(axum::Extension(fx::auth_for(world.actor))),
+        Path(plan.plan_id),
+        Json(RevertRequest {
+            plan_digest: plan.plan_digest.clone(),
+        }),
+    )
+    .await
+    .map(|(_, Json(d))| d)
+}
+
+async fn hand_evidence_to(pool: &PgPool, evidence: Uuid, group: Uuid) {
+    sqlx::query("UPDATE evidence SET owner_group_id = $2, visibility = 'group' WHERE id = $1")
+        .bind(evidence)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("give the evidence to the group");
+}
+
+/// Evidence on `claim` that stays `holder`'s whoever owns the claim.
+async fn held_evidence(pool: &PgPool, world: &fx::World, claim: Uuid, holder: Uuid) -> Uuid {
+    let evidence = viewer_fixture::seed_evidence(pool, claim, "document").await;
+    sqlx::query(
+        "INSERT INTO evidence_visibility_pins (evidence_id, pinned_by, reason) \
+         VALUES ($1, $2, 'test')",
+    )
+    .bind(evidence)
+    .bind(world.actor)
+    .execute(pool)
+    .await
+    .expect("pin the evidence");
+    hand_evidence_to(pool, evidence, holder).await;
+    evidence
+}
+
+/// Two claims `other` privately owns, in the order a run takes them.
+async fn two_claims_in_run_order(pool: &PgPool, world: &fx::World, other: Uuid) -> [Uuid; 2] {
+    let mut ids = [
+        viewer_fixture::seed_group_claim(pool, world.actor, other, "one of theirs").await,
+        viewer_fixture::seed_group_claim(pool, world.actor, other, "another of theirs").await,
+    ];
+    ids.sort_unstable();
+    ids
+}
+
+/// When a plan item reaches `state`, hand `evidence` to `group`: what another
+/// session could commit between two batches of one run.
+async fn hand_over_when_an_item_is(pool: &PgPool, state: &str, evidence: Uuid, group: Uuid) {
+    for sql in [
+        "DROP TRIGGER IF EXISTS test_hand_over ON privatization_plan_items".to_string(),
+        format!(
+            "CREATE OR REPLACE FUNCTION test_hand_over() RETURNS trigger LANGUAGE plpgsql \
+             SECURITY DEFINER AS $$ BEGIN \
+               UPDATE evidence SET owner_group_id = '{group}' WHERE id = '{evidence}'; \
+               RETURN NULL; END $$"
+        ),
+        format!(
+            "CREATE TRIGGER test_hand_over AFTER UPDATE OF state ON privatization_plan_items \
+             FOR EACH ROW WHEN (NEW.state = '{state}') EXECUTE FUNCTION test_hand_over()"
+        ),
+    ] {
+        sqlx::query(&sql).execute(pool).await.expect("test trigger");
+    }
+}
+
+async fn no_hand_over(pool: &PgPool) {
+    sqlx::query("DROP TRIGGER test_hand_over ON privatization_plan_items")
+        .execute(pool)
+        .await
+        .expect("drop the test trigger");
+}
+
+/// The refusal says how many claims, and names none of them.
+async fn assert_refused_with_a_count(err: ApiError, count: i64, never: &[Uuid]) {
+    let (status, body) = on_the_wire(err).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], SEALED_WITH_PLAINTEXT, "{body}");
+    assert_eq!(body["details"]["sealed_claim_count"], count, "{body}");
+    for id in never {
+        assert!(!body.to_string().contains(&id.to_string()), "{body}");
+    }
+}
+
+/// A `reassign` plan that would move a sealed claim, together with evidence on
+/// it that is not sealed, is refused at the preview, with a count, and is not
+/// stored. That holds for evidence the target group already holds and for the
+/// claim's own unsealed evidence, which would move with it. `skip` moves neither
+/// claim, so it is not refused, and neither is the plan without that evidence.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_preview_refuses_to_move_a_sealed_claim_with_plaintext_evidence(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let state = fx::split_state(&pool).await;
+    let other = other_group(&pool, &world, "cf-sealed", Some("admin")).await;
+    let seed =
+        |text: &'static str| viewer_fixture::seed_group_claim(&pool, world.actor, other, text);
+    let (held, own, attached, clean, plain) = (
+        seed("the target group holds evidence on it").await,
+        seed("its own evidence is not sealed").await,
+        seed("a writer's own evidence would become the claim's").await,
+        seed("sealed, no evidence").await,
+        seed("not sealed").await,
+    );
+    held_evidence(&pool, &world, held, world.target_group).await;
+    viewer_fixture::seed_evidence(&pool, own, "document").await;
+    let third = other_group(&pool, &world, "cf-sealed-third", None).await;
+    let writers = held_evidence(&pool, &world, attached, third).await;
+    sqlx::query("UPDATE evidence SET writer_owned = true WHERE id = $1")
+        .bind(writers)
+        .execute(&pool)
+        .await
+        .expect("mark the evidence writer-owned");
+    // Evidence of a third group, and evidence on a claim that is not sealed, are
+    // in nobody's way.
+    held_evidence(&pool, &world, clean, third).await;
+    held_evidence(&pool, &world, plain, world.target_group).await;
+    for claim in [held, own, attached, clean] {
+        fx::encrypt_claim(&pool, claim, other).await;
+    }
+    let plans = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM privatization_plans")
+            .fetch_one(&pool)
+            .await
+            .expect("count the plans")
+    };
+
+    let all = vec![held, own, attached, clean, plain];
+    for (claims, count) in [
+        (all.clone(), 3),
+        (vec![held], 1),
+        (vec![own, plain], 1),
+        (vec![attached], 1),
+    ] {
+        let err = try_preview(&pool, &state, &world, claims, Some("reassign"))
+            .await
+            .expect_err("the plan could not be applied, so it is not offered");
+        assert_refused_with_a_count(err, count, &all).await;
+    }
+    assert_eq!(plans().await, 0, "a refused preview stores no plan");
+
+    preview(&pool, &state, &world, all, Some("skip")).await;
+    preview(&pool, &state, &world, vec![clean, plain], Some("reassign")).await;
+    assert_eq!(plans().await, 2);
+}
+
+/// Evidence that reaches the target group after the preview: the apply route
+/// refuses with the count, and a job dispatched past it fails the plan before
+/// its first batch. A second delivery finds it `failed` and leaves it so.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_refuses_a_sealed_claim_whose_evidence_changed_hands(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let state = fx::split_state(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let other = other_group(&pool, &world, "cf-late", Some("admin")).await;
+    let third = other_group(&pool, &world, "cf-late-third", None).await;
+    let [plain, sealed] = two_claims_in_run_order(&pool, &world, other).await;
+    let evidence = held_evidence(&pool, &world, sealed, third).await;
+    fx::encrypt_claim(&pool, sealed, other).await;
+
+    let claims = vec![sealed, plain];
+    let plan = preview(&pool, &state, &world, claims, Some("reassign")).await;
+    hand_evidence_to(&pool, evidence, world.target_group).await;
+
+    let err = apply(&pool, &state, &world, &plan)
+        .await
+        .expect_err("the apply must not be dispatched");
+    assert_refused_with_a_count(err, 1, &[sealed, plain, evidence]).await;
+    assert_eq!(fx::plan_state(&pool, plan.plan_id).await, "previewed");
+
+    let correlation = fx::dispatch(&pool, &world, plan.plan_id, "applying").await;
+    let job = fx::apply_job(plan.plan_id, world.actor, &correlation);
+    for delivery in 0..2 {
+        let err = fx::run_apply(&scoped, &job, 1)
+            .await
+            .expect_err("the handler must refuse it as well");
+        assert!(
+            matches!(&err, JobError::PermanentFailure { .. }),
+            "delivery {delivery}: {err:?}"
+        );
+        assert_eq!(fx::plan_state(&pool, plan.plan_id).await, "failed");
+        for claim in [sealed, plain] {
+            assert_eq!(fx::tenancy(&pool, claim).await.1, other);
+            assert_eq!(item_state(&pool, plan.plan_id, claim).await, "pending");
+        }
+    }
+}
+
+/// The same, reached inside the run: the first batch commits, and the evidence
+/// changes hands before the second. The database refuses that batch; the plan
+/// ends `failed` with the first batch applied, a second delivery changes
+/// nothing, and a revert gives the first claim back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_the_database_refuses_ends_the_apply_as_failed(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let state = fx::split_state(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let other = other_group(&pool, &world, "cf-race", Some("admin")).await;
+    let third = other_group(&pool, &world, "cf-race-third", None).await;
+    let [plain, sealed] = two_claims_in_run_order(&pool, &world, other).await;
+    let evidence = held_evidence(&pool, &world, sealed, third).await;
+    fx::encrypt_claim(&pool, sealed, other).await;
+
+    let claims = vec![sealed, plain];
+    let plan = preview(&pool, &state, &world, claims, Some("reassign")).await;
+    let dispatched = apply(&pool, &state, &world, &plan).await.expect("202");
+    hand_over_when_an_item_is(&pool, "applied", evidence, world.target_group).await;
+
+    let job = fx::apply_job(plan.plan_id, world.actor, &dispatched.correlation_id);
+    let err = fx::run_apply(&scoped, &job, 1)
+        .await
+        .expect_err("the second batch is refused");
+    assert!(
+        matches!(&err, JobError::PermanentFailure { message } if message.contains("EVS02")),
+        "the job says which rule stopped it: {err:?}"
+    );
+    for delivery in 0..2 {
+        assert_eq!(
+            fx::plan_state(&pool, plan.plan_id).await,
+            "failed",
+            "after delivery {delivery}"
+        );
+        assert_eq!(fx::tenancy(&pool, plain).await.1, world.target_group);
+        assert_eq!(item_state(&pool, plan.plan_id, plain).await, "applied");
+        assert_eq!(fx::tenancy(&pool, sealed).await.1, other);
+        assert_eq!(item_state(&pool, plan.plan_id, sealed).await, "pending");
+        let actions = fx::audit_actions(&pool, plan.plan_id).await;
+        assert!(actions.iter().any(|a| a == "plan.abort"), "{actions:?}");
+        if delivery == 0 {
+            fx::run_apply(&scoped, &job, 1)
+                .await
+                .expect_err("a second delivery finds a plan that is not running");
+        }
+    }
+    no_hand_over(&pool).await;
+
+    let back = revert(&pool, &state, &world, &plan).await.expect("202");
+    let job = fx::revert_job(plan.plan_id, world.actor, &back.correlation_id);
+    fx::run_revert(&scoped, &job, 1).await.expect("revert");
+    assert_eq!(fx::plan_state(&pool, plan.plan_id).await, "reverted");
+    assert_eq!(fx::tenancy(&pool, plain).await.1, other);
+}
+
+/// The revert side: a sealed claim the plan reassigned, on which its former
+/// group now holds unsealed evidence, cannot go back. The route refuses with the
+/// count, a job dispatched past it fails the plan, and so does a batch the
+/// database refuses half way. Once the evidence is out of the way the same plan
+/// reverts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_refuses_a_sealed_claim_with_plaintext_evidence(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let state = fx::split_state(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let other = other_group(&pool, &world, "cf-back", Some("admin")).await;
+    let third = other_group(&pool, &world, "cf-back-third", None).await;
+    let [plain, sealed] = two_claims_in_run_order(&pool, &world, other).await;
+    let evidence = held_evidence(&pool, &world, sealed, third).await;
+    fx::encrypt_claim(&pool, sealed, other).await;
+    let claims = vec![sealed, plain];
+    let plan = preview(&pool, &state, &world, claims, Some("reassign")).await;
+    let dispatched = apply(&pool, &state, &world, &plan).await.expect("202");
+    let job = fx::apply_job(plan.plan_id, world.actor, &dispatched.correlation_id);
+    fx::run_apply(&scoped, &job, 1).await.expect("apply");
+    assert_eq!(fx::tenancy(&pool, sealed).await.1, world.target_group);
+
+    // Refused before the dispatch, and by the handler before its first batch.
+    hand_evidence_to(&pool, evidence, other).await;
+    let err = revert(&pool, &state, &world, &plan)
+        .await
+        .expect_err("the revert must not be dispatched");
+    assert_refused_with_a_count(err, 1, &[sealed, plain, evidence]).await;
+    assert_eq!(fx::plan_state(&pool, plan.plan_id).await, "applied");
+    let correlation = fx::dispatch(&pool, &world, plan.plan_id, "reverting").await;
+    let job = fx::revert_job(plan.plan_id, world.actor, &correlation);
+    for _delivery in 0..2 {
+        let err = fx::run_revert(&scoped, &job, 1)
+            .await
+            .expect_err("the handler must refuse it as well");
+        assert!(matches!(&err, JobError::PermanentFailure { .. }), "{err:?}");
+        assert_eq!(fx::plan_state(&pool, plan.plan_id).await, "failed");
+        assert_eq!(fx::tenancy(&pool, plain).await.1, world.target_group);
+    }
+
+    // Refused by the database, one batch in.
+    hand_evidence_to(&pool, evidence, third).await;
+    hand_over_when_an_item_is(&pool, "reverted", evidence, other).await;
+    let back = revert(&pool, &state, &world, &plan).await.expect("202");
+    let job = fx::revert_job(plan.plan_id, world.actor, &back.correlation_id);
+    let err = fx::run_revert(&scoped, &job, 1)
+        .await
+        .expect_err("the second batch is refused");
+    assert!(
+        matches!(&err, JobError::PermanentFailure { message } if message.contains("EVS02")),
+        "{err:?}"
+    );
+    assert_eq!(fx::plan_state(&pool, plan.plan_id).await, "failed");
+    assert_eq!(fx::tenancy(&pool, plain).await.1, other);
+    assert_eq!(item_state(&pool, plan.plan_id, sealed).await, "applied");
+    no_hand_over(&pool).await;
+
+    // Out of the way: the rest of the plan reverts.
+    hand_evidence_to(&pool, evidence, third).await;
+    let back = revert(&pool, &state, &world, &plan).await.expect("202");
+    let job = fx::revert_job(plan.plan_id, world.actor, &back.correlation_id);
+    fx::run_revert(&scoped, &job, 1).await.expect("revert");
+    assert_eq!(fx::plan_state(&pool, plan.plan_id).await, "reverted");
+    assert_eq!(fx::tenancy(&pool, sealed).await.1, other);
 }
 
 /// A move its own plan has reverted is undone, and does not stand between an

@@ -323,6 +323,18 @@ pub async fn revert(
             "{sealed} of this plan's items are still sealed; unseal them before reverting"
         )));
     }
+    let meets_plaintext = PrivatizationRepository::revert_meets_plaintext_count_conn(
+        &mut tx,
+        plan_id,
+        plan.target_group_id,
+    )
+    .await?;
+    if meets_plaintext > 0 {
+        return Ok(Outcome::Refused(format!(
+            "{meets_plaintext} sealed claim(s) this revert would move carry evidence that is not \
+             sealed; unseal each claim, move it, and seal it again"
+        )));
+    }
     let digest = render_digest(plan.plan_digest.as_deref());
     match (apply, plan_digest) {
         (false, _) => {}
