@@ -172,6 +172,11 @@ pub(super) struct Spec {
     /// One audit row per reversal batch that restored something, else one per
     /// reversal.
     pub audit_each_batch: bool,
+    /// Each manifest line names the edge that states the retired one's fact
+    /// (`kept_edge_id`). The reversal then holds an edge whose kept edge is no
+    /// longer in force, and lists one it restores on a claim that is not
+    /// current.
+    pub names_kept_edge: bool,
 }
 
 const SPEC: Spec = Spec {
@@ -181,6 +186,7 @@ const SPEC: Spec = Spec {
     lock_name: LOCK_NAME,
     event_reverse: EVENT_REVERSE,
     audit_each_batch: false,
+    names_kept_edge: false,
 };
 
 /// A publication date at the precision the paper records it.
@@ -1272,6 +1278,8 @@ struct EdgeLine {
     target: Uuid,
     relationship: String,
     retracted_at: DateTime<Utc>,
+    /// Read under [`Spec::names_kept_edge`].
+    kept: Option<Uuid>,
     /// `(row before, row after)` of each factor re-keyed off this edge; empty
     /// in a manifest written before the re-key.
     rekeyed: Vec<(String, String)>,
@@ -1325,6 +1333,10 @@ fn read_manifest(path: &Path, spec: &Spec) -> anyhow::Result<Vec<EdgeLine>> {
             retracted_at: DateTime::parse_from_rfc3339(s("retracted_at")?)
                 .with_context(|| format!("retracted_at in {line}"))?
                 .with_timezone(&Utc),
+            kept: spec
+                .names_kept_edge
+                .then(|| id("kept_edge_id"))
+                .transpose()?,
             rekeyed: v
                 .get("rekeyed_factors")
                 .and_then(Value::as_array)
@@ -1359,6 +1371,11 @@ pub struct ReverseReport {
     /// Recorded edges whose return would duplicate an in-force row under a
     /// unique index: left retracted.
     pub held_duplicate: u64,
+    /// Recorded edges whose kept edge was withdrawn or deleted since the run:
+    /// left retracted, so the reversal does not state a withdrawn fact again.
+    pub held_kept_withdrawn: u64,
+    /// Restored edges with an end on a claim that is no longer current.
+    pub on_retired_claim: u64,
     /// Factors put back on the restored edge they were keyed on.
     pub factors_restored: u64,
     /// Factors of a restored edge deleted since the run: inserted again.
@@ -1380,6 +1397,7 @@ impl ReverseReport {
         if self.not_matched
             + self.changed_since
             + self.held_duplicate
+            + self.held_kept_withdrawn
             + self.factors_gone
             + self.factors_changed
             > 0
@@ -1445,6 +1463,49 @@ const fn is_unique_violation(e: &epigraph_db::DbError) -> bool {
     matches!(e, epigraph_db::DbError::DuplicateKey { .. })
 }
 
+/// Whether edge `id` is in force, its row locked against a retirement.
+async fn in_force_locked(conn: &mut PgConnection, id: Uuid) -> anyhow::Result<bool> {
+    let live: Option<bool> = sqlx::query_scalar(
+        "SELECT valid_to IS NULL OR valid_to > now() FROM public.edges WHERE id = $1 FOR SHARE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(live.unwrap_or(false))
+}
+
+/// The printed line for a restored `edge` with an end on a claim that is no
+/// longer current, naming where its `kept` edge is now; `None` for any other.
+async fn on_retired_claim(
+    conn: &mut PgConnection,
+    edge: Uuid,
+    kept: Uuid,
+) -> anyhow::Result<Option<String>> {
+    let retired: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT c.id FROM public.edges e JOIN public.claims c \
+             ON (e.source_type = 'claim' AND c.id = e.source_id) \
+             OR (e.target_type = 'claim' AND c.id = e.target_id) \
+          WHERE e.id = $1 AND NOT COALESCE(c.is_current, true) ORDER BY c.id",
+    )
+    .bind(edge)
+    .fetch_all(&mut *conn)
+    .await?;
+    if retired.is_empty() {
+        return Ok(None);
+    }
+    let (source, target): (Uuid, Uuid) =
+        sqlx::query_as("SELECT source_id, target_id FROM public.edges WHERE id = $1")
+            .bind(kept)
+            .fetch_one(&mut *conn)
+            .await?;
+    let ids: Vec<String> = retired.iter().map(Uuid::to_string).collect();
+    Ok(Some(format!(
+        "restored {edge} on a claim that is no longer current ({}); its kept edge {kept} is now \
+         {source} -> {target}",
+        ids.join(", ")
+    )))
+}
+
 async fn reverse_locked(
     conn: &mut PgConnection,
     spec: &Spec,
@@ -1468,21 +1529,35 @@ async fn reverse_locked(
             .await?;
         let mut restored_here = 0u64;
         for l in chunk {
-            let row: Option<(Uuid, Uuid, String, bool)> = sqlx::query_as(
+            let row: Option<(Uuid, Uuid, String, bool, bool)> = sqlx::query_as(
                 "SELECT source_id, target_id, relationship::text, \
-                        source_type = 'claim' AND target_type = 'claim' \
+                        source_type = 'claim' AND target_type = 'claim', \
+                        COALESCE(valid_to = $2, false) \
                    FROM public.edges WHERE id = $1 FOR UPDATE",
             )
             .bind(l.edge)
+            .bind(l.retracted_at)
             .fetch_optional(&mut *tx)
             .await?;
-            let Some(claims) = row.and_then(|(source, target, rel, claims)| {
+            let Some((claims, stamped)) = row.and_then(|(source, target, rel, claims, stamped)| {
                 ((source, target) == (l.source, l.target) && rel == l.relationship)
-                    .then_some(claims)
+                    .then_some((claims, stamped))
             }) else {
                 r.not_matched += 1;
                 continue;
             };
+            if let Some(kept) = l.kept.filter(|_| stamped) {
+                if !in_force_locked(&mut tx, kept).await? {
+                    writeln!(
+                        out,
+                        "HELD {}: its kept edge {kept} was withdrawn or deleted since the run; \
+                         restoring it would state that fact again",
+                        l.edge
+                    )?;
+                    r.held_kept_withdrawn += 1;
+                    continue;
+                }
+            }
             let mut sp = tx.begin().await?;
             match EdgeRepository::unretract_at_stamp_conn(&mut sp, l.edge, l.retracted_at).await {
                 Ok(true) => {
@@ -1493,6 +1568,12 @@ async fn reverse_locked(
                     r.factors_gone += back.gone;
                     r.factors_changed += back.changed;
                     restored_here += 1;
+                    if let Some(kept) = l.kept {
+                        if let Some(line) = on_retired_claim(&mut tx, l.edge, kept).await? {
+                            writeln!(out, "{line}")?;
+                            r.on_retired_claim += 1;
+                        }
+                    }
                     if claims {
                         r.touched_claims.insert(l.source);
                         r.touched_claims.insert(l.target);
@@ -1548,6 +1629,14 @@ async fn reverse_locked(
         r.held_duplicate,
         r.touched_claims.len()
     )?;
+    if spec.names_kept_edge {
+        writeln!(
+            out,
+            "held (the kept edge was withdrawn since the run): {}; restored on a claim that is \
+             no longer current: {}",
+            r.held_kept_withdrawn, r.on_retired_claim
+        )?;
+    }
     writeln!(
         out,
         "factors put back on their restored edge: {}; deleted since the run and inserted again: \

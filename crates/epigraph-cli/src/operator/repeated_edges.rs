@@ -74,7 +74,11 @@
 //!
 //! The reversal is `reverse-reciprocal-edges`'s
 //! ([`super::reciprocal_edges::reverse_with`]): exactly the manifest's edges,
-//! each only while it carries the `valid_to` the run left.
+//! each only while it carries the `valid_to` the run left. A repeat whose kept
+//! edge was withdrawn or deleted since is HELD (restoring it would state the
+//! withdrawn fact again), and one restored on a claim that is no longer current
+//! is listed with where its kept edge is now. When a later run retired the kept
+//! edge as a repeat itself, reverse that run first.
 
 use super::reciprocal_edges::{
     claims_path, rekey_factors, reverse_with, try_lock, unlock, write_claims, EdgeTenancy,
@@ -108,6 +112,7 @@ const SPEC: Spec = Spec {
     lock_name: LOCK_NAME,
     event_reverse: EVENT_REVERSE,
     audit_each_batch: true,
+    names_kept_edge: true,
 };
 
 /// When a row's properties add nothing to the kept row's (see the module doc).

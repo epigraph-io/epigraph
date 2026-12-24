@@ -620,3 +620,137 @@ async fn a_row_changed_since_the_census_is_left_alone(pool: PgPool) {
         "the gate's own retirement and the third repeat"
     );
 }
+
+/// Five `cites` pairs, their repeats retired by one applied run; the manifest.
+async fn applied(pool: &PgPool, agent: Uuid) -> (Vec<(Uuid, Uuid)>, Vec<[Uuid; 2]>, PathBuf) {
+    let (mut pairs, mut claims) = (Vec::new(), Vec::new());
+    for i in 0..5 {
+        let a = fixture::seed_public_claim(pool, agent, &format!("undo a{i}")).await;
+        let b = fixture::seed_public_claim(pool, agent, &format!("undo b{i}")).await;
+        let (s, t) = ((a, "claim"), (b, "claim"));
+        let keep = edge(pool, s, t, "cites", json!({})).await;
+        pairs.push((keep, edge(pool, s, t, "cites", json!({})).await));
+        claims.push([a, b]);
+    }
+    let (list, manifest) = (scratch("list"), scratch("manifest.jsonl"));
+    let dry = retire(pool, &["--list-out", p(&list)]).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    let run = retire(
+        pool,
+        &[
+            "--apply",
+            "--list",
+            p(&list),
+            "--confirm-count",
+            "5",
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "test",
+        ],
+    )
+    .await;
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert_eq!(
+        retired(pool).await,
+        pairs.iter().map(|r| r.1).collect::<BTreeSet<_>>()
+    );
+    (pairs, claims, manifest)
+}
+
+/// What changed between the apply and the reversal decides each repeat: one
+/// whose kept edge was withdrawn or deleted is held, one whose endpoint
+/// changed is held, one on a claim since replaced is restored and listed, and
+/// an unchanged one is restored without a word.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reversal_holds_a_withdrawn_fact_and_lists_a_replaced_claim(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "repeated-undo").await;
+    let (pairs, claims, manifest) = applied(&pool, agent).await;
+    let [withdrawn, deleted, moved, replaced, plain] = pairs[..] else {
+        panic!("five pairs")
+    };
+    let exec = |sql: &'static str, a: Uuid, b: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(sql)
+                .bind(a)
+                .bind(b)
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        }
+    };
+    exec(
+        "UPDATE edges SET valid_to = now() WHERE id = $1 AND id <> $2",
+        withdrawn.0,
+        Uuid::nil(),
+    )
+    .await;
+    exec(
+        "DELETE FROM edges WHERE id = $1 AND id <> $2",
+        deleted.0,
+        Uuid::nil(),
+    )
+    .await;
+    exec(
+        "UPDATE edges SET target_id = $2 WHERE id = $1",
+        moved.1,
+        claims[4][1],
+    )
+    .await;
+    // What a supersession's cascade leaves: the kept edge on the replacement.
+    let next = fixture::seed_public_claim(&pool, agent, "undo replacement").await;
+    exec(
+        "UPDATE claims SET is_current = false, supersedes = NULL WHERE id = $1 AND id <> $2",
+        claims[3][0],
+        next,
+    )
+    .await;
+    exec(
+        "UPDATE edges SET source_id = $2 WHERE id = $1",
+        replaced.0,
+        next,
+    )
+    .await;
+    let stamps = rows(&pool, "edges").await;
+
+    let args = [
+        "reverse-repeated-edges",
+        "--manifest",
+        p(&manifest),
+        "--apply",
+    ];
+    let r = run_op(&pool, &args).await;
+    assert_eq!(r.code, 3, "{}", r.show());
+    for (repeat, kept) in [(withdrawn.1, withdrawn.0), (deleted.1, deleted.0)] {
+        assert!(
+            r.stdout.contains(&format!(
+                "HELD {repeat}: its kept edge {kept} was withdrawn or deleted"
+            )),
+            "{}",
+            r.show()
+        );
+    }
+    let listed = format!(
+        "restored {} on a claim that is no longer current ({}); its kept edge {} is now {next} -> {}",
+        replaced.1, claims[3][0], replaced.0, claims[3][1]
+    );
+    assert!(
+        r.stdout.contains(&listed)
+            && r.stdout.matches("no longer current (").count() == 1
+            && r.stdout.contains("5 recorded edge(s); 2 restored")
+            && r.stdout.contains("1 gone or changed endpoints"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        retired(&pool).await,
+        BTreeSet::from([withdrawn.0, withdrawn.1, deleted.1, moved.1]),
+        "the plain and the replaced repeat are back"
+    );
+    let after = rows(&pool, "edges").await;
+    for (b, a) in stamps.iter().zip(&after) {
+        let back = [replaced.1, plain.1].iter().any(|id| b["id"] == json!(id));
+        assert_eq!(b != a, back, "{b}");
+    }
+}

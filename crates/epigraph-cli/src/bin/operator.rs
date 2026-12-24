@@ -2278,7 +2278,9 @@ enum Command {
     },
     /// Reverse a `retire-repeated-edges` run from its manifest: put back in
     /// force exactly the edges it retired, each only while it carries the
-    /// exact `valid_to` the run left. Dry run rolls back.
+    /// exact `valid_to` the run left. A repeat whose kept edge was withdrawn
+    /// since is held; one restored on a claim that is no longer current is
+    /// listed. Dry run rolls back.
     ReverseRepeatedEdges {
         /// The run's manifest.
         #[arg(long)]
