@@ -121,9 +121,16 @@ fn db_error(e: impl std::fmt::Display) -> ApiError {
 }
 
 /// A failed write of a `what`: 403 when the database refused it.
+///
+/// The answer names no group: a public claim's organization has no owning
+/// group, and a missing table grant has the same SQLSTATE (`42501`) as a policy
+/// refusal. The database's own text, which tells the two apart, is logged.
 fn refused_or_failed(e: epigraph_db::DbError, what: &str) -> ApiError {
     if crate::errors::db_is_insufficient_privilege(&e) {
-        crate::errors::write_refused(what)
+        tracing::warn!(what, error = %e, "the database refused a provenance write");
+        ApiError::Forbidden {
+            reason: format!("the database refused to write this {what}; nothing was written"),
+        }
     } else {
         db_error(e)
     }
@@ -484,4 +491,56 @@ async fn find_or_create_org_agent(
         .await
         .map_err(refused)?;
     Ok((created.id.into(), true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct FakeDbError(&'static str);
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("permission denied for table agents")
+        }
+    }
+    impl std::error::Error for FakeDbError {}
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            "permission denied for table agents"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.0))
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    /// Only `42501` is a 403, and its text claims no owning group and leaves
+    /// the database's text to the log.
+    #[test]
+    fn a_refused_write_is_a_403_that_names_no_group() {
+        let failed = |code| epigraph_db::DbError::QueryFailed {
+            source: sqlx::Error::Database(Box::new(FakeDbError(code))),
+        };
+        match refused_or_failed(failed("42501"), "organization") {
+            ApiError::Forbidden { reason } => assert_eq!(
+                reason,
+                "the database refused to write this organization; nothing was written"
+            ),
+            other => panic!("a refused write must be Forbidden: {other:?}"),
+        }
+        let other = refused_or_failed(failed("40P01"), "organization");
+        assert!(matches!(other, ApiError::DatabaseError { .. }), "{other:?}");
+    }
 }
