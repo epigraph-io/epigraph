@@ -653,7 +653,8 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
     // and `PUT /api/v1/evidence/:id/embedding` (`generate_claim_embedding`,
     // `generate_evidence_embedding`) were deleted.
     ("reasoning.rs", 2),
-    ("revoke_signature.rs", 1),
+    // 1 -> 0, key removed (backlog 02962931): the signature clear is migration
+    // 443's `epigraph_revoke_claim_signature`, called on the caller's stamp.
     // The `sqlx::query!` macro write is not counted — see the note above.
     // 4 -> 2 (backlog 1e2315a9): `submit_packet`'s post-commit claim and
     // figure-evidence `UPDATE ... SET embedding` moved onto a transaction
@@ -711,18 +712,6 @@ const ROUTE_LAYER_CLAIM_WRITE_CLASSES: &[(&str, &str, usize, &str)] = &[
         DOCUMENTED_EXCEPTION,
     ),
     ("reasoning.rs", "cleanup", 1, TEST_CODE),
-    // Clearing a claim's signature is an operator scope act
-    // (`claims:revoke-signature`), audited in `claim_signature_revocations`,
-    // and deliberately not a claim-control act: the revoker is not asked to
-    // write the owning group. It runs on an unstamped transaction on the
-    // application pool, so row security, not the route, decides which rows it
-    // reaches (unverified on the application role; see the module doc).
-    (
-        "revoke_signature.rs",
-        "revoke_claim_signature",
-        1,
-        DOCUMENTED_EXCEPTION,
-    ),
     // `properties` and `labels` on the claim this packet created
     // (`if was_created`). The uncounted `sqlx::query!` macro write in the same
     // function (`UPDATE claims SET trace_id`, see the note on

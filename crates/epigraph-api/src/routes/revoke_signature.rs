@@ -29,16 +29,17 @@
 //! # A scope act, not a claim-control act (ownership P1)
 //!
 //! Revoking a signature is an operator act keyed on that scope and audited in
-//! `claim_signature_revocations`; it does not ask whether the revoker writes
-//! the claim's owning group, which every claim-control route now asks
-//! (`scopes::require_owner_or_admin`). It is one of the documented exceptions
-//! in `viewer_route_table_lint.rs::ROUTE_LAYER_CLAIM_WRITE_CLASSES`. The
-//! transaction is unstamped on the application pool. A deployed application
-//! login is a non-superuser without BYPASSRLS, so row security, not this
-//! route, decides which rows the `UPDATE` reaches; on an unstamped session
-//! that can be none, and the route then answers with its `expected to null
-//! exactly 1` error rather than revoking. No test drives this route on the
-//! application role, so which rows it reaches there is unverified.
+//! `claim_signature_revocations` and `security_events`; it does not ask
+//! whether the revoker writes the claim's owning group, which every
+//! claim-control route asks (`scopes::require_owner_or_admin`). The revoker
+//! must be able to READ the claim: any other claim is a 404.
+//!
+//! The act runs on a transaction stamped with the revoker's own viewer,
+//! through migration 443's `epigraph_revoke_claim_signature`. That definer
+//! re-checks the scope on the token's client record, so a client de-scoped or
+//! suspended after its token was minted is refused, and it writes only the
+//! two signature columns. No write authority over the owning group is lent to
+//! the caller's session.
 
 use axum::{
     extract::{Path, State},
@@ -50,7 +51,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::errors::ApiError;
+#[cfg(feature = "db")]
+use crate::middleware::bearer::ViewerExtractor;
 use crate::state::AppState;
+#[cfg(feature = "db")]
+use epigraph_db::repos::{
+    ClaimSignatureRevocationRepository, RevokeSignature, SignatureRevocation,
+};
 
 /// Maximum length of the revocation reason in bytes.
 /// Mirrors versioning::MAX_REASON_LENGTH to keep audit text bounded.
@@ -74,7 +81,7 @@ pub struct RevokeSignatureRequest {
 
     /// Optional fat-finger guard: the caller asserts the first N hex chars of
     /// the current signature it expects to revoke. If set and mismatched, the
-    /// handler returns 409 Conflict without touching the row. Case-insensitive
+    /// handler returns 400 without touching the row. Case-insensitive
     /// hex; length determines how many prefix bytes to compare.
     #[serde(default)]
     pub expected_signature_prefix: Option<String>,
@@ -92,15 +99,6 @@ pub struct RevokeSignatureResponse {
     pub previous_signer_id: Option<Uuid>,
     /// When the revocation was recorded (DB NOW()).
     pub revoked_at: DateTime<Utc>,
-}
-
-/// Error body returned when a claim is already revoked (409 Conflict).
-/// Names the most recent revocation so the caller can correlate.
-#[derive(Debug, Serialize)]
-struct AlreadyRevokedDetail {
-    revocation_id: Uuid,
-    revoked_by: Uuid,
-    revoked_at: DateTime<Utc>,
 }
 
 /// Parse the optional `expected_signature_prefix` field into raw bytes.
@@ -136,9 +134,6 @@ fn parse_expected_signature_prefix(input: Option<&str>) -> Result<Option<Vec<u8>
     })?))
 }
 
-/// Row type returned by the claim signature lookup query.
-type ClaimSignatureRow = (Option<Vec<u8>>, Option<Uuid>, Option<Vec<u8>>);
-
 /// Revoke the signature on a claim.
 ///
 /// POST /api/v1/claims/:id/revoke-signature
@@ -148,22 +143,25 @@ type ClaimSignatureRow = (Option<Vec<u8>>, Option<Uuid>, Option<Vec<u8>>);
 /// 1. Verifies Bearer-token AuthContext has the `claims:revoke-signature` scope.
 /// 2. Validates request: non-empty reason (≤32 KiB), optional prefix guard,
 ///    optional superseded_by UUID (must reference an existing claim).
-/// 3. Executes a single DB transaction: SELECTs the current signature state
-///    (404 if missing, 409 if already revoked), checks the optional prefix
-///    guard (409 on mismatch), verifies the optional superseded_by target
-///    (400 if missing), INSERTs an audit row into claim_signature_revocations,
-///    then UPDATEs the claim to NULL both signature and signer_id (satisfies
-///    the migration 073 CHECK constraint).
+/// 3. On one transaction stamped with the caller's viewer, calls
+///    [`ClaimSignatureRevocationRepository::revoke_conn`], which judges the
+///    claim and, when it revokes, writes the audit row and nulls `signature`
+///    and `signer_id` together.
 ///
 /// # Errors
 ///
 /// - 401 Unauthorized: no Bearer AuthContext (legacy Ed25519 is rejected here).
-/// - 403 Forbidden: AuthContext present but missing `claims:revoke-signature` scope.
-/// - 400 Bad Request: validation failure, or superseded_by references a missing claim.
-/// - 404 Not Found: claim_id doesn't exist.
-/// - 409 Conflict: claim is already revoked, or expected_signature_prefix mismatch.
+/// - 403 Forbidden: the token lacks the `claims:revoke-signature` scope, or its
+///   client record no longer grants it.
+/// - 400 Bad Request: validation failure, the claim carries no signature
+///   (naming the prior revocation, if any), `expected_signature_prefix` does
+///   not match, or `superseded_by` names no claim the caller reads.
+/// - 404 Not Found: no claim the caller reads has this id.
+///
+/// [`ClaimSignatureRevocationRepository::revoke_conn`]: epigraph_db::repos::ClaimSignatureRevocationRepository::revoke_conn
 #[cfg(feature = "db")]
 pub async fn revoke_claim_signature(
+    ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Path(claim_id): Path<Uuid>,
@@ -208,156 +206,83 @@ pub async fn revoke_claim_signature(
     let expected_prefix_bytes: Option<Vec<u8>> =
         parse_expected_signature_prefix(request.expected_signature_prefix.as_deref())?;
 
-    // ---- DB transaction. ----
-    let mut tx = state
-        .db_pool
-        .begin()
-        .await
-        .map_err(|e| ApiError::DatabaseError {
-            message: format!("transaction begin failed: {e}"),
-        })?;
+    // ---- The act, on the caller's own stamp. ----
+    let mut tx = state.write_as(&viewer, "revoke_claim_signature").await?;
+    let outcome = ClaimSignatureRevocationRepository::revoke_conn(
+        &mut tx,
+        epigraph_db::AdminToken {
+            client_id: auth.client_id,
+            jti: auth.jti,
+        },
+        RevokeSignature {
+            claim: claim_id,
+            reason,
+            superseded_by: request.superseded_by,
+            expected_prefix: expected_prefix_bytes.as_deref(),
+        },
+    )
+    .await
+    .map_err(|e| {
+        if epigraph_db::refusal_codes::route_code(&e)
+            == Some(epigraph_db::refusal_codes::REVOKE_SIGNATURE_GRANT_REFUSED)
+        {
+            tracing::warn!(claim = %claim_id, client = %auth.client_id, error = %e,
+                "signature revocation refused: no live grant on the token's client record");
+            return ApiError::Forbidden {
+                reason: "the token's client record holds no live claims:revoke-signature \
+                         grant for this principal; nothing was written"
+                    .to_string(),
+            };
+        }
+        ApiError::from(e)
+    })?;
 
-    // Fetch current signature state.
-    let row: Option<ClaimSignatureRow> =
-        sqlx::query_as("SELECT signature, signer_id, content_hash FROM claims WHERE id = $1")
-            .bind(claim_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| ApiError::DatabaseError {
-                message: format!("claim lookup failed: {e}"),
-            })?;
-
-    let (current_signature, current_signer_id, current_content_hash) =
-        row.ok_or_else(|| ApiError::NotFound {
-            entity: "Claim".to_string(),
-            id: claim_id.to_string(),
-        })?;
-
-    // Already revoked? Surface the prior revocation for correlation.
-    let Some(current_signature) = current_signature else {
-        let prior: Option<(Uuid, Uuid, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT id, revoked_by, revoked_at FROM claim_signature_revocations \
-             WHERE claim_id = $1 ORDER BY revoked_at DESC LIMIT 1",
-        )
-        .bind(claim_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| ApiError::DatabaseError {
-            message: format!("prior revocation lookup failed: {e}"),
-        })?;
-
-        let detail = match prior {
-            Some((id, by, at)) => serde_json::to_value(AlreadyRevokedDetail {
-                revocation_id: id,
-                revoked_by: by,
-                revoked_at: at,
+    let (revocation_id, previous_signer_id, revoked_at) = match outcome {
+        SignatureRevocation::Revoked {
+            revocation_id,
+            previous_signer_id,
+            revoked_at,
+        } => (revocation_id, previous_signer_id, revoked_at),
+        SignatureRevocation::NotFound => {
+            return Err(ApiError::NotFound {
+                entity: "Claim".to_string(),
+                id: claim_id.to_string(),
             })
-            .ok()
-            .map(|v| format!(" (prior: {v})"))
-            .unwrap_or_default(),
-            None => String::new(),
-        };
-        return Err(ApiError::BadRequest {
-            message: format!(
-                "claim {claim_id} has no active signature to revoke (signature IS NULL){detail}"
-            ),
-        });
-    };
-
-    // Signature is NOT NULL, so migration 073's CHECK guarantees signer_id is
-    // NOT NULL and the byte length is 64. Content_hash is also stored. Assert
-    // defensively to surface any future schema drift loudly.
-    let current_signer_id = current_signer_id.ok_or_else(|| ApiError::IntegrityError {
-        field: "signer_id".to_string(),
-        expected: "NOT NULL when signature is NOT NULL (migration 073 CHECK)".to_string(),
-        actual: "NULL".to_string(),
-    })?;
-    let current_content_hash = current_content_hash.ok_or_else(|| ApiError::IntegrityError {
-        field: "content_hash".to_string(),
-        expected: "NOT NULL on any signed claim".to_string(),
-        actual: "NULL".to_string(),
-    })?;
-
-    // Prefix guard (optional): reject fat-finger UUID mistakes.
-    if let Some(expected) = &expected_prefix_bytes {
-        if !current_signature.starts_with(expected) {
+        }
+        SignatureRevocation::NotSigned { prior } => {
+            // Name the prior revocation, for correlation.
+            let detail = prior
+                .map(|p| {
+                    format!(
+                        " (prior: revocation {} by {} at {})",
+                        p.revocation_id, p.revoked_by, p.revoked_at
+                    )
+                })
+                .unwrap_or_default();
+            return Err(ApiError::BadRequest {
+                message: format!(
+                    "claim {claim_id} has no active signature to revoke \
+                     (signature IS NULL){detail}"
+                ),
+            });
+        }
+        SignatureRevocation::PrefixMismatch => {
             return Err(ApiError::BadRequest {
                 message: format!(
                     "expected_signature_prefix mismatch: supplied prefix does not \
                      match the current signature of claim {claim_id}"
                 ),
-            });
+            })
         }
-    }
-
-    // If superseded_by is set, verify the target claim exists.
-    if let Some(sup_by) = request.superseded_by {
-        let exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM claims WHERE id = $1")
-            .bind(sup_by)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| ApiError::DatabaseError {
-                message: format!("superseded_by lookup failed: {e}"),
-            })?;
-        if exists.is_none() {
+        SignatureRevocation::SupersededByNotFound => {
             return Err(ApiError::BadRequest {
-                message: format!("superseded_by claim {sup_by} does not exist"),
-            });
+                message: format!(
+                    "superseded_by claim {} does not exist",
+                    request.superseded_by.unwrap_or_default()
+                ),
+            })
         }
-    }
-
-    // Insert the audit row.
-    let revocation_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO claim_signature_revocations \
-            (claim_id, previous_signature, previous_signer_id, previous_content_hash, \
-             revoked_by, reason, superseded_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
-         RETURNING id",
-    )
-    .bind(claim_id)
-    .bind(&current_signature)
-    .bind(current_signer_id)
-    .bind(&current_content_hash)
-    .bind(revoker_agent_id)
-    .bind(reason)
-    .bind(request.superseded_by)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| ApiError::DatabaseError {
-        message: format!("revocation audit insert failed: {e}"),
-    })?;
-
-    // Null the signature + signer_id. The migration 073 CHECK requires both
-    // change together; doing both in one UPDATE keeps the constraint satisfied.
-    let affected = sqlx::query(
-        "UPDATE claims SET signature = NULL, signer_id = NULL, updated_at = NOW() \
-         WHERE id = $1",
-    )
-    .bind(claim_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| ApiError::DatabaseError {
-        message: format!("claim signature clear failed: {e}"),
-    })?
-    .rows_affected();
-
-    if affected != 1 {
-        return Err(ApiError::DatabaseError {
-            message: format!(
-                "expected to null exactly 1 claim signature, affected {affected} rows"
-            ),
-        });
-    }
-
-    // Fetch revoked_at from the just-inserted row so the response is authoritative.
-    let revoked_at: DateTime<Utc> =
-        sqlx::query_scalar("SELECT revoked_at FROM claim_signature_revocations WHERE id = $1")
-            .bind(revocation_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| ApiError::DatabaseError {
-                message: format!("revoked_at fetch failed: {e}"),
-            })?;
+    };
 
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("transaction commit failed: {e}"),
@@ -367,7 +292,7 @@ pub async fn revoke_claim_signature(
         claim_id = %claim_id,
         revocation_id = %revocation_id,
         revoked_by = %revoker_agent_id,
-        previous_signer_id = %current_signer_id,
+        previous_signer_id = ?previous_signer_id,
         superseded_by = ?request.superseded_by,
         reason = %reason,
         "claim signature revoked",
@@ -378,7 +303,7 @@ pub async fn revoke_claim_signature(
         Json(RevokeSignatureResponse {
             claim_id,
             revocation_id,
-            previous_signer_id: Some(current_signer_id),
+            previous_signer_id,
             revoked_at,
         }),
     ))
