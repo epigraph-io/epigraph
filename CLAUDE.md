@@ -317,12 +317,12 @@ an explicit grant, a superuser no longer counts). The grant is cluster-wide, so
 it also covers `#[sqlx::test]` databases. Never set it for a deployed login.
 
 `#[sqlx::test]` suites are unaffected (each test gets its own database, migrated
-from empty); this matters for the suites that read `DATABASE_URL` directly. The
-shared fixtures stop with that procedure instead of failing obscurely:
-`spawn_app*` in `crates/epigraph-api/tests/common/mod.rs` refuses a database
-below this tree's head, and `try_test_pool` in
-`crates/epigraph-mcp/tests/common/mod.rs` panics when its database will not
-migrate to head (it used to skip silently).
+from empty); this matters for the suites that read `DATABASE_URL` directly.
+`spawn_app*` in `crates/epigraph-api/tests/common/mod.rs` stops with that
+procedure instead of failing obscurely: it refuses a database below this tree's
+head. A new test takes its pool from `#[sqlx::test]`;
+`crates/epigraph-db/tests/shared_test_pool_ratchet.rs` fails on a new direct
+read of `DATABASE_URL` in test code.
 
 ## Workflow
 
