@@ -967,6 +967,8 @@ enum Answer {
     Same,
     /// Asked, and no usable answer came back.
     Silent,
+    /// Asked, and no answer came back at all.
+    CallFailed,
     /// The verifier itself fails.
     Error,
 }
@@ -991,15 +993,17 @@ impl VerifierClient for Scripted {
             asked.push(pairs[0]);
             asked.len() - 1
         };
-        let (slots, unanswered) = match self.script.get(call).unwrap_or(&Answer::Same) {
+        let answer = self.script.get(call).unwrap_or(&Answer::Same);
+        let (slots, unanswered) = match answer {
             Answer::Same => (AlwaysSameVerifier.verify(pairs).await?, vec![]),
-            Answer::Silent => (vec![None], pairs.to_vec()),
+            Answer::Silent | Answer::CallFailed => (vec![None], pairs.to_vec()),
             Answer::Error => anyhow::bail!("scripted error"),
         };
         Ok(VerifyReport {
             slots,
             unanswered,
             model_calls: 1,
+            call_failed: matches!(answer, Answer::CallFailed),
         })
     }
 
@@ -1129,4 +1133,21 @@ async fn silent_batches_are_an_outage_only_when_the_whole_run_is_silent(pool: Pg
     assert_eq!(report.promoted, 1, "{report:?}");
     assert_eq!(report.unanswered_pairs.len(), 2, "{report:?}");
     assert_eq!(report.skipped_no_verdict, 2, "{report:?}");
+}
+
+/// The model answered about the only pair of a run without a usable verdict:
+/// the run succeeds and reports the pair, whose seed then stays due. When the
+/// call itself failed, the run does too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_unanswered_pair_does_not_fail_the_run_unless_its_call_failed(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 1).await;
+    let (outcome, _) = run_scripted(&pool, &pairs, &[Answer::Silent], usize::MAX).await;
+    let report = outcome.expect("one pair left out is not an outage");
+    assert_eq!(report.unanswered_pairs.len(), 1, "{report:?}");
+    assert_eq!(report.skipped_no_verdict, 1, "{report:?}");
+    assert!(stored(&pool, &pairs).await.is_empty());
+
+    let (outcome, _) = run_scripted(&pool, &pairs, &[Answer::CallFailed], usize::MAX).await;
+    let err = outcome.expect_err("the call failed").to_string();
+    assert!(err.contains("verifier outage"), "{err}");
 }

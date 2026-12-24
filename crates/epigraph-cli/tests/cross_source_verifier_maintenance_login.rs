@@ -125,7 +125,7 @@ async fn verify_runs_on_a_maintenance_login_without_create_on_public(pool: PgPoo
 
     // The mock provider answers nothing, so every pair sent is unanswered.
     let report = outcome.expect("the scratch table must not need CREATE on public");
-    assert_eq!(report.model_calls, 1);
+    assert_eq!((report.model_calls, report.call_failed), (1, false));
     assert_eq!(
         report.unanswered.len(),
         2,

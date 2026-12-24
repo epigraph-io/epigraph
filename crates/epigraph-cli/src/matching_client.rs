@@ -253,6 +253,10 @@ impl VerifierClient for RerankBridgesClient {
         Ok(VerifyReport {
             unanswered: unanswered_pairs(&sent, &summary.per_pair_verdicts),
             model_calls: summary.model_calls,
+            call_failed: summary
+                .per_pair_discards
+                .iter()
+                .any(|d| d.reason.is_call_missing()),
             slots: align_verdicts(pairs, summary.per_pair_verdicts),
         })
     }

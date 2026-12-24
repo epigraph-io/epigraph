@@ -28,8 +28,8 @@ struct Recorder {
     prompts: Mutex<Vec<String>>,
     /// Claim retired while the first call is being answered.
     retire_on_first_call: Option<(PgPool, Uuid)>,
-    /// Answer the first call with a rate limit instead.
-    first_call_is_rate_limited: bool,
+    /// Answer the first this many calls with a rate limit instead.
+    rate_limited_calls: usize,
 }
 
 #[async_trait::async_trait]
@@ -44,15 +44,15 @@ impl LlmProvider for Recorder {
         true
     }
     async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
-        let first = {
+        let call = {
             let mut prompts = self.prompts.lock().unwrap();
             prompts.push(prompt.to_string());
-            prompts.len() == 1
+            prompts.len()
         };
-        if let (true, Some((pool, claim))) = (first, &self.retire_on_first_call) {
+        if let (true, Some((pool, claim))) = (call == 1, &self.retire_on_first_call) {
             retire(pool, *claim).await;
         }
-        if first && self.first_call_is_rate_limited {
+        if call <= self.rate_limited_calls {
             return Err(LlmError::RateLimited {
                 retry_after_secs: 0,
             });
@@ -66,18 +66,18 @@ impl LlmProvider for Recorder {
 
 impl Recorder {
     fn register(retire_on_first_call: Option<(PgPool, Uuid)>) -> Arc<Self> {
-        Self::register_with(retire_on_first_call, false)
+        Self::register_with(retire_on_first_call, 0)
     }
 
     fn register_with(
         retire_on_first_call: Option<(PgPool, Uuid)>,
-        first_call_is_rate_limited: bool,
+        rate_limited_calls: usize,
     ) -> Arc<Self> {
         let recorder = Arc::new(Self {
             name: format!("recorder-{}", Uuid::new_v4()),
             prompts: Mutex::default(),
             retire_on_first_call,
-            first_call_is_rate_limited,
+            rate_limited_calls,
         });
         register_llm_provider(recorder.clone());
         recorder
@@ -252,7 +252,7 @@ async fn the_verifiers_batches_are_one_call_each(pool: PgPool) {
     // The mixed pair is the more similar one, and comes last here.
     let pairs = [c.open, joined, c.mixed];
     for (batch_size, batches) in [(1, vec![vec![0], vec![2]]), (10, vec![vec![0, 2]])] {
-        let model = Recorder::register_with(None, true);
+        let model = Recorder::register_with(None, 1);
         let config = RerankConfig {
             scope: ClaimScope::Corpus,
             batch_size,
@@ -264,11 +264,27 @@ async fn the_verifiers_batches_are_one_call_each(pool: PgPool) {
         for (i, calls) in batches.iter().zip([2, 1]) {
             let batch: Vec<_> = i.iter().map(|&i| pairs[i]).collect();
             let report = verifier.verify_reporting(&batch).await.unwrap();
-            assert_eq!(report.model_calls, calls);
+            assert_eq!((report.model_calls, report.call_failed), (calls, false));
             assert_eq!(report.slots.len(), batch.len());
         }
         assert_eq!(model.prompts().len(), batches.len() + 1);
     }
+}
+
+/// The verifier tells a call that failed from an answer without a verdict.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_verifier_reports_a_failed_call(pool: PgPool) {
+    let c = corpus(&pool).await;
+    // Limited on the first try and on the one repeat.
+    let model = Recorder::register_with(None, 2);
+    let report = RerankBridgesClient::with_config(pool.clone(), model.config())
+        .verify_reporting(&[c.open])
+        .await
+        .unwrap();
+    assert_eq!((report.model_calls, report.call_failed), (2, true));
+    // The verifier names a pair smaller id first.
+    let (a, b) = c.open;
+    assert_eq!(report.unanswered, vec![(a.min(b), a.max(b))]);
 }
 
 /// The claims are read again before the call: a pair whose end was retired
@@ -359,7 +375,7 @@ async fn a_pair_retired_during_a_rate_limit_is_not_sent_again(pool: PgPool) {
     embed(&pool, first.1, 30, 0.01).await;
     table_of(&pool, &[first, c.open]).await;
 
-    let model = Recorder::register_with(Some((pool.clone(), first.1)), true);
+    let model = Recorder::register_with(Some((pool.clone(), first.1)), 1);
     let summary = rerank_candidates_table(&pool, "scope_pairs", &model.config())
         .await
         .unwrap();
@@ -380,7 +396,7 @@ async fn a_pair_retired_during_a_rate_limit_is_not_sent_again(pool: PgPool) {
 async fn a_batch_emptied_during_a_rate_limit_is_not_sent_again(pool: PgPool) {
     let c = corpus(&pool).await;
     table_of(&pool, &[c.open]).await;
-    let model = Recorder::register_with(Some((pool.clone(), c.open.1)), true);
+    let model = Recorder::register_with(Some((pool.clone(), c.open.1)), 1);
     let summary = rerank_candidates_table(&pool, "scope_pairs", &model.config())
         .await
         .unwrap();

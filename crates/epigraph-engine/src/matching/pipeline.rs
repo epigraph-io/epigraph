@@ -241,6 +241,7 @@ pub async fn run_pipeline(
     let mut unasked_pairs = Vec::new();
     let mut model_calls = 0usize;
     let mut answered = 0usize;
+    let mut call_failed = false;
     let batches = if mid_pairs.is_empty() {
         Vec::new()
     } else {
@@ -258,8 +259,10 @@ pub async fn run_pipeline(
             slots: verdicts,
             unanswered,
             model_calls: calls,
+            call_failed: failed,
         } = inputs.verifier.verify_reporting(&batch_pairs).await?;
         model_calls += calls;
+        call_failed |= failed;
         unanswered_pairs.extend(unanswered);
         if verdicts.len() != batch_pairs.len() {
             anyhow::bail!(
@@ -300,7 +303,7 @@ pub async fn run_pipeline(
             }
         }
     }
-    if is_verifier_outage(answered, unanswered_pairs.len()) {
+    if is_verifier_outage(answered, unanswered_pairs.len(), call_failed) {
         anyhow::bail!(
             "verifier outage: the reranker sent {} candidate pair(s) to the model and got \
              a usable answer for none of them. Refusing to report this as \"no matches\": \

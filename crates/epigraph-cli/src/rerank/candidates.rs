@@ -142,6 +142,12 @@ impl DiscardReason {
         }
     }
 
+    /// Whether no answer arrived for the batch, as opposed to one that could
+    /// not be used.
+    pub fn is_call_missing(self) -> bool {
+        matches!(self, Self::BatchCallFailed | Self::ScopeCheckFailed)
+    }
+
     /// Whether the reason is a statement about one identified pair (`true`) or
     /// about the whole batch (`false`).
     ///

@@ -581,6 +581,7 @@ impl VerifierClient for PartlyFailingVerifier {
             slots: self.verify(pairs).await?,
             unanswered,
             model_calls: 1,
+            call_failed: false,
         })
     }
 }

@@ -246,12 +246,18 @@ pub struct VerifyReport {
     pub unanswered: Vec<(Uuid, Uuid)>,
     /// Model calls made, a repeated one included.
     pub model_calls: usize,
+    /// Whether pairs went unanswered because no answer arrived at all, rather
+    /// than because the answer left them out or could not be used.
+    pub call_failed: bool,
 }
 
-/// Was the model asked about at least one pair in the whole run, and did it
-/// give a usable answer for **none**?
+/// Did the verifier fail this run as a whole? It did when the model was asked,
+/// gave a usable answer for **no** pair, and either a call failed or more than
+/// one pair went unanswered. A lone pair that the model answered about without
+/// a usable verdict says something about that pair, not about the model: the run
+/// succeeds, and the seeds of the pair stay due.
 ///
-/// That is an outage, not a finding: read as "no matches" it would skip every
+/// An outage is not a finding: read as "no matches" it would skip every
 /// pair, write nothing, and still let the sweep stamp every seed as scanned.
 /// `run_pipeline` returns an error instead, so the seeds stay due.
 ///
@@ -263,12 +269,12 @@ pub struct VerifyReport {
 /// explicit rejection is an answer, so "the model said no to everything" is a
 /// result.
 ///
-/// A model that only ever gives unusable answers counts as an outage too: it is
-/// malfunctioning, and loud-and-stuck is the deliberate choice over
+/// A model that gives several pairs only unusable answers counts as an outage
+/// too: it is malfunctioning, and loud-and-stuck is the deliberate choice over
 /// silent-and-advancing.
 #[must_use]
-pub fn is_verifier_outage(answered: usize, unanswered: usize) -> bool {
-    answered == 0 && unanswered > 0
+pub fn is_verifier_outage(answered: usize, unanswered: usize, call_failed: bool) -> bool {
+    answered == 0 && (unanswered > 1 || (unanswered == 1 && call_failed))
 }
 
 /// Pluggable LLM verifier. The production impl wraps
@@ -308,6 +314,7 @@ pub trait VerifierClient: Send + Sync {
             slots: self.verify(pairs).await?,
             unanswered: Vec::new(),
             model_calls: 0,
+            call_failed: false,
         })
     }
 
@@ -350,15 +357,26 @@ mod tests {
         }
     }
 
-    /// (answered, sent and unanswered) -> outage. Nothing sent is a corpus with
-    /// nothing left to ask about; a partial failure is a result plus a
-    /// shortfall.
+    /// (answered, sent and unanswered, a call failed) -> outage. Nothing sent is
+    /// a corpus with nothing left to ask about; a partial failure is a result
+    /// plus a shortfall; one pair is too few to tell unless its call failed.
     #[test]
-    fn a_run_that_asked_and_got_no_answer_is_an_outage() {
-        assert!(is_verifier_outage(0, 10));
-        assert!(!is_verifier_outage(0, 0));
-        assert!(!is_verifier_outage(1, 9));
-        assert!(!is_verifier_outage(10, 0));
+    fn a_run_without_an_answer_is_an_outage_unless_one_pair_was_left_out() {
+        for (answered, unanswered, call_failed, outage) in [
+            (0, 10, false, true),
+            (0, 2, false, true),
+            (0, 1, true, true),
+            (0, 1, false, false),
+            (0, 0, false, false),
+            (1, 9, true, false),
+            (10, 0, false, false),
+        ] {
+            assert_eq!(
+                is_verifier_outage(answered, unanswered, call_failed),
+                outage,
+                "{answered} {unanswered} {call_failed}"
+            );
+        }
     }
 
     /// The five column values the `match_candidates_verdict_valid` CHECK
