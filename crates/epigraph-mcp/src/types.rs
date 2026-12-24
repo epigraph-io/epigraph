@@ -4151,156 +4151,6 @@ pub struct SearchTriplesParams {
     pub limit: Option<i64>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Backlog 86516894: defaults fill in, the range edges are accepted, and
-    /// everything outside them (NaN and infinities included) is refused.
-    #[test]
-    fn validate_recency_fills_defaults_and_refuses_out_of_range() {
-        assert_eq!(validate_recency(None, None), Ok((0.0, 365.0)));
-        assert_eq!(validate_recency(Some(1.0), Some(0.5)), Ok((1.0, 0.5)));
-        assert_eq!(validate_recency(Some(0.0), None), Ok((0.0, 365.0)));
-        for (w, h) in [
-            (Some(-0.01), None),
-            (Some(1.01), None),
-            (Some(f64::NAN), None),
-            (Some(f64::INFINITY), None),
-            (None, Some(0.0)),
-            (None, Some(-1.0)),
-            (None, Some(f64::NAN)),
-            (None, Some(f64::INFINITY)),
-        ] {
-            assert!(validate_recency(w, h).is_err(), "{w:?} {h:?}");
-        }
-    }
-
-    /// The decay: one at age zero, `1 - w/2` at one half-life, `1 - w` in the
-    /// limit, exactly one at every age when `w = 0`, and never above one.
-    #[test]
-    fn recency_factor_decays_by_half_life_and_is_flat_at_zero_weight() {
-        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
-        assert!(close(recency_factor(1.0, 365.0, 0.0), 1.0));
-        assert!(close(recency_factor(1.0, 365.0, 365.0), 0.5));
-        assert!(close(recency_factor(0.5, 365.0, 730.0), 0.625));
-        assert!(close(recency_factor(0.4, 10.0, 1e9), 0.6));
-        for age in [0.0, 1.0, 365.0, 1e6] {
-            assert_eq!(recency_factor(0.0, 365.0, age), 1.0);
-        }
-        assert!(
-            close(recency_factor(1.0, 365.0, -30.0), 1.0),
-            "a future row is not lifted"
-        );
-    }
-
-    #[test]
-    fn memorize_tags_accepts_array() {
-        let p: MemorizeParams =
-            serde_json::from_str(r#"{"content":"x","tags":["a","b"]}"#).unwrap();
-        assert_eq!(p.tags.as_deref(), Some(["a".into(), "b".into()].as_slice()));
-    }
-
-    #[test]
-    fn memorize_tags_accepts_double_encoded_string() {
-        // Some MCP clients double-encode array params alongside string params.
-        let p: MemorizeParams =
-            serde_json::from_str(r#"{"content":"x","tags":"[\"a\",\"b\"]"}"#).unwrap();
-        assert_eq!(p.tags.as_deref(), Some(["a".into(), "b".into()].as_slice()));
-    }
-
-    #[test]
-    fn memorize_tags_accepts_null() {
-        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x","tags":null}"#).unwrap();
-        assert!(p.tags.is_none());
-    }
-
-    #[test]
-    fn memorize_tags_accepts_missing() {
-        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x"}"#).unwrap();
-        assert!(p.tags.is_none());
-    }
-
-    #[test]
-    fn memorize_tags_empty_string_is_none() {
-        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x","tags":""}"#).unwrap();
-        assert!(p.tags.is_none());
-    }
-
-    #[test]
-    fn memorize_tags_invalid_string_errors() {
-        let r: Result<MemorizeParams, _> =
-            serde_json::from_str(r#"{"content":"x","tags":"not-json"}"#);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn structure_source_params_accepts_stringified_source() {
-        // Simulate a client that double-encodes the `source` object as a JSON string.
-        let raw = serde_json::json!({
-            "text": "hello world",
-            "format": "plaintext",
-            "source": "{\"title\":\"On the Stability of DNA Origami\",\"doi\":\"10.1002/anie.201802890\",\"source_type\":\"Paper\",\"authors\":[{\"name\":\"Kielar, C.\"}],\"journal\":\"Angew. Chem.\",\"year\":2018,\"metadata\":{\"pmid\":\"29799663\"}}"
-        });
-        let params: StructureSourceParams =
-            serde_json::from_value(raw).expect("should deserialize");
-        assert_eq!(params.source.title, "On the Stability of DNA Origami");
-        assert_eq!(params.source.doi.as_deref(), Some("10.1002/anie.201802890"));
-    }
-
-    #[test]
-    fn structure_source_params_accepts_object_source() {
-        // Normal path: `source` arrives as a proper JSON object.
-        let raw = serde_json::json!({
-            "text": "hello world",
-            "format": "plaintext",
-            "source": {
-                "title": "On the Stability of DNA Origami",
-                "doi": "10.1002/anie.201802890"
-            }
-        });
-        let params: StructureSourceParams =
-            serde_json::from_value(raw).expect("should deserialize");
-        assert_eq!(params.source.title, "On the Stability of DNA Origami");
-    }
-
-    #[test]
-    fn ingest_document_inline_accepts_stringified_extraction() {
-        let inner = serde_json::json!({
-            "source": {"title": "Kielar 2018", "doi": "10.1002/anie.201802890"},
-            "sections": []
-        });
-        let raw = serde_json::json!({ "extraction": inner.to_string() });
-        let params: IngestDocumentInlineParams =
-            serde_json::from_value(raw).expect("should deserialize");
-        assert_eq!(params.extraction.source.title, "Kielar 2018");
-    }
-
-    #[test]
-    fn ingest_document_inline_accepts_object_extraction() {
-        let raw = serde_json::json!({
-            "extraction": {
-                "source": {"title": "Kielar 2018", "doi": "10.1002/anie.201802890"},
-                "sections": []
-            }
-        });
-        let params: IngestDocumentInlineParams =
-            serde_json::from_value(raw).expect("should deserialize");
-        assert_eq!(params.extraction.source.title, "Kielar 2018");
-    }
-
-    #[test]
-    fn ingest_workflow_accepts_stringified_extraction() {
-        let inner = serde_json::json!({
-            "source": {"canonical_name": "test-workflow", "goal": "do stuff"},
-            "phases": []
-        });
-        let raw = serde_json::json!({ "extraction": inner.to_string() });
-        let params: IngestWorkflowParams = serde_json::from_value(raw).expect("should deserialize");
-        assert_eq!(params.extraction.source.canonical_name, "test-workflow");
-    }
-}
-
 // ── Cross-source matching (T19) ──
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -4632,4 +4482,154 @@ pub struct DocketRecordRulingParams {
     )]
     #[serde(default)]
     pub option_label: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Backlog 86516894: defaults fill in, the range edges are accepted, and
+    /// everything outside them (NaN and infinities included) is refused.
+    #[test]
+    fn validate_recency_fills_defaults_and_refuses_out_of_range() {
+        assert_eq!(validate_recency(None, None), Ok((0.0, 365.0)));
+        assert_eq!(validate_recency(Some(1.0), Some(0.5)), Ok((1.0, 0.5)));
+        assert_eq!(validate_recency(Some(0.0), None), Ok((0.0, 365.0)));
+        for (w, h) in [
+            (Some(-0.01), None),
+            (Some(1.01), None),
+            (Some(f64::NAN), None),
+            (Some(f64::INFINITY), None),
+            (None, Some(0.0)),
+            (None, Some(-1.0)),
+            (None, Some(f64::NAN)),
+            (None, Some(f64::INFINITY)),
+        ] {
+            assert!(validate_recency(w, h).is_err(), "{w:?} {h:?}");
+        }
+    }
+
+    /// The decay: one at age zero, `1 - w/2` at one half-life, `1 - w` in the
+    /// limit, exactly one at every age when `w = 0`, and never above one.
+    #[test]
+    fn recency_factor_decays_by_half_life_and_is_flat_at_zero_weight() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(close(recency_factor(1.0, 365.0, 0.0), 1.0));
+        assert!(close(recency_factor(1.0, 365.0, 365.0), 0.5));
+        assert!(close(recency_factor(0.5, 365.0, 730.0), 0.625));
+        assert!(close(recency_factor(0.4, 10.0, 1e9), 0.6));
+        for age in [0.0, 1.0, 365.0, 1e6] {
+            assert_eq!(recency_factor(0.0, 365.0, age), 1.0);
+        }
+        assert!(
+            close(recency_factor(1.0, 365.0, -30.0), 1.0),
+            "a future row is not lifted"
+        );
+    }
+
+    #[test]
+    fn memorize_tags_accepts_array() {
+        let p: MemorizeParams =
+            serde_json::from_str(r#"{"content":"x","tags":["a","b"]}"#).unwrap();
+        assert_eq!(p.tags.as_deref(), Some(["a".into(), "b".into()].as_slice()));
+    }
+
+    #[test]
+    fn memorize_tags_accepts_double_encoded_string() {
+        // Some MCP clients double-encode array params alongside string params.
+        let p: MemorizeParams =
+            serde_json::from_str(r#"{"content":"x","tags":"[\"a\",\"b\"]"}"#).unwrap();
+        assert_eq!(p.tags.as_deref(), Some(["a".into(), "b".into()].as_slice()));
+    }
+
+    #[test]
+    fn memorize_tags_accepts_null() {
+        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x","tags":null}"#).unwrap();
+        assert!(p.tags.is_none());
+    }
+
+    #[test]
+    fn memorize_tags_accepts_missing() {
+        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x"}"#).unwrap();
+        assert!(p.tags.is_none());
+    }
+
+    #[test]
+    fn memorize_tags_empty_string_is_none() {
+        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x","tags":""}"#).unwrap();
+        assert!(p.tags.is_none());
+    }
+
+    #[test]
+    fn memorize_tags_invalid_string_errors() {
+        let r: Result<MemorizeParams, _> =
+            serde_json::from_str(r#"{"content":"x","tags":"not-json"}"#);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn structure_source_params_accepts_stringified_source() {
+        // Simulate a client that double-encodes the `source` object as a JSON string.
+        let raw = serde_json::json!({
+            "text": "hello world",
+            "format": "plaintext",
+            "source": "{\"title\":\"On the Stability of DNA Origami\",\"doi\":\"10.1002/anie.201802890\",\"source_type\":\"Paper\",\"authors\":[{\"name\":\"Kielar, C.\"}],\"journal\":\"Angew. Chem.\",\"year\":2018,\"metadata\":{\"pmid\":\"29799663\"}}"
+        });
+        let params: StructureSourceParams =
+            serde_json::from_value(raw).expect("should deserialize");
+        assert_eq!(params.source.title, "On the Stability of DNA Origami");
+        assert_eq!(params.source.doi.as_deref(), Some("10.1002/anie.201802890"));
+    }
+
+    #[test]
+    fn structure_source_params_accepts_object_source() {
+        // Normal path: `source` arrives as a proper JSON object.
+        let raw = serde_json::json!({
+            "text": "hello world",
+            "format": "plaintext",
+            "source": {
+                "title": "On the Stability of DNA Origami",
+                "doi": "10.1002/anie.201802890"
+            }
+        });
+        let params: StructureSourceParams =
+            serde_json::from_value(raw).expect("should deserialize");
+        assert_eq!(params.source.title, "On the Stability of DNA Origami");
+    }
+
+    #[test]
+    fn ingest_document_inline_accepts_stringified_extraction() {
+        let inner = serde_json::json!({
+            "source": {"title": "Kielar 2018", "doi": "10.1002/anie.201802890"},
+            "sections": []
+        });
+        let raw = serde_json::json!({ "extraction": inner.to_string() });
+        let params: IngestDocumentInlineParams =
+            serde_json::from_value(raw).expect("should deserialize");
+        assert_eq!(params.extraction.source.title, "Kielar 2018");
+    }
+
+    #[test]
+    fn ingest_document_inline_accepts_object_extraction() {
+        let raw = serde_json::json!({
+            "extraction": {
+                "source": {"title": "Kielar 2018", "doi": "10.1002/anie.201802890"},
+                "sections": []
+            }
+        });
+        let params: IngestDocumentInlineParams =
+            serde_json::from_value(raw).expect("should deserialize");
+        assert_eq!(params.extraction.source.title, "Kielar 2018");
+    }
+
+    #[test]
+    fn ingest_workflow_accepts_stringified_extraction() {
+        let inner = serde_json::json!({
+            "source": {"canonical_name": "test-workflow", "goal": "do stuff"},
+            "phases": []
+        });
+        let raw = serde_json::json!({ "extraction": inner.to_string() });
+        let params: IngestWorkflowParams = serde_json::from_value(raw).expect("should deserialize");
+        assert_eq!(params.extraction.source.canonical_name, "test-workflow");
+    }
 }
