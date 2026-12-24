@@ -289,7 +289,7 @@ pub const MCP_ONLY: &[(&str, &str, &str)] = &[
     (
         "apply_label_dedup",
         "claims:write",
-        "marks claims duplicate as mark_duplicate does and writes labels",
+        "retires duplicates as mark_duplicate does, each with its same_as edge, and writes labels",
     ),
     (
         "revert_label_dedup",
@@ -299,7 +299,7 @@ pub const MCP_ONLY: &[(&str, &str, &str)] = &[
     (
         "batch_submit_claims",
         "claims:write",
-        "creates claims with their evidence, each as submit_claim does",
+        "creates claims with their evidence, each as submit_claim does; a restatement's evidence goes to the claim it restates",
     ),
     (
         "consolidate_claims",
@@ -309,7 +309,7 @@ pub const MCP_ONLY: &[(&str, &str, &str)] = &[
     (
         "docket_file_item_with_dossier",
         "claims:write",
-        "creates claims; the dossier route asks for the same scope",
+        "creates the item and dossier claims and the edge between them; the dossier route asks for the same scope",
     ),
     (
         "improve_workflow_hierarchy",
@@ -324,7 +324,7 @@ pub const MCP_ONLY: &[(&str, &str, &str)] = &[
     (
         "memorize",
         "claims:write",
-        "creates one claim with its evidence, as submit_claim does",
+        "creates one claim with its evidence, as submit_claim does; a restatement's evidence goes to the claim it restates",
     ),
     (
         "refresh_workflow_promotion",
@@ -334,7 +334,7 @@ pub const MCP_ONLY: &[(&str, &str, &str)] = &[
     (
         "resolve_backlog_item",
         "claims:write",
-        "creates the resolution claim and labels the resolved one",
+        "creates the resolution claim with the justifies edges into it, and labels the resolved one",
     ),
     (
         "set_workflow_portability",
