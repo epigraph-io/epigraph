@@ -2998,6 +2998,140 @@ async fn a_reverted_pair_stays_apart_through_the_groups_newer_node(pool: PgPool)
     assert_eq!(outcome(&r, again.node), kept("kept_distinct", Some(x)));
 }
 
+/// The newer node answers to another key than the reverted one: it carries the
+/// ORCID of the merge, or the key of a node the reverted one had absorbed.
+async fn a_newer_node_of_another_key(pool: PgPool, orcid_known: bool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-key").await;
+    let x = public_author(&pool, "aw-key-x", Some(ORCID), "Ada X").await;
+    let d = doc(&pool, a, ga, "aw-key-1", None, "Ada Invented").await;
+    let dup = doc(&pool, a, ga, "aw-key-2", Some(ORCID), "A. Invented").await;
+    merge_named(&pool, d.node, dup.node).await.expect("merge");
+    let r = publicize(&pool, a, &[d.claim, dup.claim]).await;
+    assert_eq!(outcome(&r, d.node), ("merged".into(), None, Some(x)));
+    // `None`: the ORCID's key, but nothing records the ORCID on it yet.
+    let n = node(&pool, Some(ga), "A. Invented", ORCID).await;
+    let known = orcid_known.then_some(ORCID);
+    let again = doc_by(&pool, a, ga, "aw-key-3", n, known, "A. Invented").await;
+    // Another author of the group is not marked.
+    let other = doc(&pool, a, ga, "aw-key-4", Some(OTHER_ORCID), "Bo Invented").await;
+    if orcid_known {
+        // Known by its ORCID alone.
+        sqlx::query("UPDATE agents SET scoped_name_key = sha256('elsewhere') WHERE id = $1")
+            .bind(n)
+            .execute(&pool)
+            .await
+            .expect("another key");
+    }
+    let out = revert(&pool, live_merge(&pool, d.node).await)
+        .await
+        .expect("revert");
+    assert!(kept_distinct(&pool, again.node, x).await, "{out}");
+    assert!(kept_distinct(&pool, d.node, x).await, "{out}");
+    assert!(!kept_distinct(&pool, other.node, x).await, "{out}");
+    authored(&pool, n, again.paper, a, Some(ORCID), "A. Invented").await;
+    let r = publicize(&pool, a, &[again.claim]).await;
+    assert_eq!(outcome(&r, again.node), kept("kept_distinct", Some(x)));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_newer_node_with_the_merges_orcid_is_kept_apart(pool: PgPool) {
+    a_newer_node_of_another_key(pool, true).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_newer_node_with_an_absorbed_nodes_key_is_kept_apart(pool: PgPool) {
+    a_newer_node_of_another_key(pool, false).await;
+}
+
+/// The group's newer node was merged into the same survivor before the first
+/// merge is reverted. That merge stands, and the revert names it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_names_the_newer_node_that_stays_merged(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-still").await;
+    let x = public_author(&pool, "aw-still-x", Some(ORCID), "Ada X").await;
+    let d = doc(&pool, a, ga, "aw-still-1", Some(ORCID), "Ada Invented").await;
+    publicize(&pool, a, &[d.claim]).await;
+    let again = doc(&pool, a, ga, "aw-still-2", Some(ORCID), "Ada Invented").await;
+    publicize(&pool, a, &[again.claim]).await;
+    let (first, second) = (
+        live_merge(&pool, d.node).await,
+        live_merge(&pool, again.node).await,
+    );
+    // Written to it late: it records the ORCID, and is no node of its own.
+    let late = paper(&pool, "10.5555/aw-still-3", "group", ga).await;
+    authored(&pool, again.node, late, a, Some(ORCID), "Ada Invented").await;
+    let out = revert(&pool, first).await.expect("revert");
+    assert_eq!(out["newer_still_merged"], json!([again.node]), "{out}");
+    assert_eq!(merged_into(&pool, &[ga], again.node).await, Some(x));
+    let marked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_kept_distinct WHERE $1 IN (agent_low, agent_high)",
+    )
+    .bind(again.node)
+    .fetch_one(&pool)
+    .await
+    .expect("marks");
+    assert_eq!(marked, 0, "a merge that stands is not marked");
+    let out = revert(&pool, second).await.expect("revert");
+    assert_eq!(out.get("newer_still_merged"), None, "{out}");
+}
+
+/// A person joined a node with no ORCID to a public one that has an ORCID, and
+/// took it back. The group's own node of that ORCID is no part of the mistake:
+/// it still merges.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_wrong_merge_does_not_keep_the_real_author_apart(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-real").await;
+    let x = public_author(&pool, "aw-real-x", Some(ORCID), "Ada X").await;
+    let wrong = doc(&pool, a, ga, "aw-real-1", None, "Bo Invented").await;
+    let real = doc(&pool, a, ga, "aw-real-2", Some(ORCID), "Ada Invented").await;
+    let merge = merge_named(&pool, x, wrong.node).await.expect("merge");
+    let out = revert(&pool, merge).await.expect("revert");
+    assert!(kept_distinct(&pool, wrong.node, x).await, "{out}");
+    let r = publicize(&pool, a, &[real.claim]).await;
+    assert_eq!(outcome(&r, real.node), ("merged".into(), None, Some(x)));
+}
+
+/// What makes the merge's ORCID the reverted node's own: the merge was by it, or
+/// the node records it again. Either is enough to know the group's newer node.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_newer_node_is_known_by_the_reverted_nodes_orcid(pool: PgPool) {
+    for by_orcid in [true, false] {
+        let (a, ga) = fixture::seed_human_operator(&pool, &format!("aw-own{by_orcid}")).await;
+        let orcid = if by_orcid { ORCID } else { OTHER_ORCID };
+        let tag = |n: u8| format!("aw-own-{by_orcid}-{n}");
+        let x = public_author(&pool, &tag(0), Some(orcid), "Ada X").await;
+        let d = doc(&pool, a, ga, &tag(1), Some(orcid), "Ada Invented").await;
+        if by_orcid {
+            publicize(&pool, a, &[d.claim]).await;
+            // The authorship that recorded it is gone since.
+            sqlx::query(
+                "DELETE FROM edges WHERE source_id = $1 AND target_id = $2                     AND relationship = 'authored'",
+            )
+            .bind(x)
+            .bind(d.paper)
+            .execute(&pool)
+            .await
+            .expect("delete");
+        } else {
+            merge_named(&pool, x, d.node).await.expect("merge");
+        }
+        let newer = doc(&pool, a, ga, &tag(2), Some(orcid), "A. Invented").await;
+        sqlx::query("UPDATE agents SET scoped_name_key = sha256($2::bytea) WHERE id = $1")
+            .bind(newer.node)
+            .bind(tag(3).into_bytes())
+            .execute(&pool)
+            .await
+            .expect("another key");
+        let out = revert(&pool, live_merge(&pool, d.node).await)
+            .await
+            .expect("revert");
+        assert!(
+            kept_distinct(&pool, newer.node, x).await,
+            "{by_orcid}: {out}"
+        );
+    }
+}
+
 /// An ingest that found the node before its merge writes to it after. The next
 /// act on that work takes everything left on the node to the survivor, opens
 /// what the act opens and nothing else, and the merge still reverts exactly.

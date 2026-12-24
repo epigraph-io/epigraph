@@ -290,8 +290,10 @@ the authors, in one transaction. The authors considered are the source groups' n
   it (`identity_not_restored`). An ingest record that changed since the merge gets back only what
   the merge replaced in it, without its old signature, and is listed in `records_left`. Merges
   can be reverted in any order.
-* The reverted pair is kept distinct, and so is a newer node of the group that holds the identity:
-  no later act merges them, directly or through a third node. A re-ingest of a document that
+* The reverted pair is kept distinct, and so is every other node of the group that is the same
+  author, by the merge's ORCID or by a key of a node the reverted one had absorbed: no later act
+  merges them, directly or through a third node. One that was merged into the same survivor before
+  the revert stays merged and is listed (`newer_still_merged`). A re-ingest of a document that
   already lists an author with that ORCID keeps that author.
 * A person merges two nodes by naming both, also a kept-distinct pair:
   `epigraph-operator merge-authors --canonical <id> --duplicate <id> --reason <text>`, a dry run

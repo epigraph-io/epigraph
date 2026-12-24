@@ -1835,8 +1835,10 @@ END $$;
 -- closed, retired or rewrote is undone where it still stands as the merge left
 -- it; the link to a person goes back; and the pair is marked, with any mark the
 -- merge had ended. If the group has ingested the author again, that newer node
--- keeps the key, this one gets a fresh one, the report says so, and the newer
--- node is marked too. An edge written since at the survivor stays there.
+-- keeps the key, this one gets a fresh one, and the report says so. Every node
+-- of the group that is this author, by the ORCID or by a key, is marked too; one
+-- merged into the survivor since stays merged and is named
+-- (`newer_still_merged`). An edge written since at the survivor stays there.
 -- A document's author list becomes what it would be without this merge, the
 -- later ones kept, so the order of two reverts does not matter; it gets a
 -- signature back only with the very list that was signed. `records_left`:
@@ -1854,6 +1856,9 @@ DECLARE
     v_principal uuid := public.epigraph_principal_id();
     v_key bytea;
     v_holder uuid;
+    v_keys bytea[];        -- the scoped keys of the node and of what it absorbed
+    v_orcid text;          -- the ORCID of the merge, when this node records it
+    v_newer uuid[];
     v_same boolean;
     v_rows bigint;
     v_back bigint := 0;
@@ -2025,13 +2030,33 @@ BEGIN
         v_links := v_links + 1;
     END LOOP;
 
+    -- Who else is this author: a person's merge may have taken its ORCID from the
+    -- survivor alone, and then it says nothing about this node.
+    v_keys := ARRAY(SELECT n.old_scoped_name_key FROM public.agent_merges n
+                     WHERE n.reverted_at IS NULL AND n.merged_agent_id IN (
+                           SELECT b.agent_id
+                             FROM public.epigraph_agent_absorbed(m.merged_agent_id) b));
+    v_orcid := CASE WHEN m.basis = 'orcid' OR m.orcid = ANY (
+                        public.epigraph_author_recorded_orcids(m.merged_agent_id, NULL))
+                    THEN m.orcid END;
+    SELECT array_agg(n.merged_agent_id ORDER BY n.seq) INTO v_newer
+      FROM public.agent_merges n
+     WHERE n.merged_into = m.merged_into AND n.reverted_at IS NULL AND n.seq > m.seq
+       AND n.from_group_id = m.from_group_id
+       AND (n.orcid = v_orcid OR n.old_scoped_name_key = ANY (v_keys));
     WITH pairs AS (
         SELECT LEAST(m.merged_agent_id, m.merged_into) AS lo,
                GREATEST(m.merged_agent_id, m.merged_into) AS hi
         UNION
-        -- The group's newer node of this author is the same author.
-        SELECT LEAST(v_holder, m.merged_into), GREATEST(v_holder, m.merged_into)
-         WHERE v_holder <> m.merged_into
+        -- Every other node of the group that is this author: it records that
+        -- ORCID, or has a key of the node or of one the node absorbed.
+        SELECT LEAST(a.id, m.merged_into), GREATEST(a.id, m.merged_into)
+          FROM public.agents a
+         WHERE a.scope_group_id = m.from_group_id AND a.id <> m.merged_into
+           AND NOT EXISTS (SELECT 1 FROM public.agent_merges n
+                            WHERE n.merged_agent_id = a.id AND n.reverted_at IS NULL)
+           AND (a.scoped_name_key = ANY (v_keys)
+                OR v_orcid = ANY (public.epigraph_author_recorded_orcids(a.id, NULL)))
         UNION
         SELECT k.agent_low, k.agent_high FROM public.agent_kept_distinct k
          WHERE k.ended_by_merge = p_merge
@@ -2049,7 +2074,9 @@ BEGIN
         'links_restored', v_links,
         'kept_distinct', to_jsonb(v_marks))
         || CASE WHEN v_holder IS NULL THEN '{}'::jsonb
-                ELSE jsonb_build_object('identity_not_restored', v_holder) END;
+                ELSE jsonb_build_object('identity_not_restored', v_holder) END
+        || CASE WHEN v_newer IS NULL THEN '{}'::jsonb
+                ELSE jsonb_build_object('newer_still_merged', to_jsonb(v_newer)) END;
     UPDATE public.agent_merges am
        SET reverted_at = now(), reverted_by = session_user::text, revert_reason = p_reason,
            revert_report = v_report
