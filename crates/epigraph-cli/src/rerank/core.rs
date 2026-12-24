@@ -98,6 +98,10 @@ pub struct RerankSummary {
     /// Accepted pairs whose edge could not be checked or written. Also counted
     /// in `errors`.
     pub edge_failures: usize,
+    /// Batches whose answers do not count as complete: no answer, no usable
+    /// verdict in it, or an entry in it that names no pair of the batch.
+    /// Usable verdicts of such a batch are still acted on.
+    pub batches_lost: usize,
     /// Wall-clock duration of the rerank loop.
     pub duration_ms: u128,
     /// First accepted pair whose relationship is `contradicts`.
@@ -146,18 +150,14 @@ impl RerankSummary {
         out
     }
 
-    /// Whether the run did what it was asked: every batch got an answer that
-    /// could be read, and every accepted edge was written.
+    /// Whether the run did what it was asked: no batch was lost
+    /// ([`Self::batches_lost`]), and every accepted edge was written.
     ///
     /// The bridge programs exit 1 when it did not. Not the same as
     /// `errors == 0`, which also counts single pairs the model left out of, or
-    /// answered wrongly in, an otherwise readable answer.
+    /// answered wrongly in, an otherwise usable answer.
     pub fn is_complete(&self) -> bool {
-        self.edge_failures == 0
-            && !self
-                .per_pair_discards
-                .iter()
-                .any(|d| d.reason.is_batch_lost())
+        self.edge_failures == 0 && self.batches_lost == 0
     }
 }
 
@@ -171,6 +171,8 @@ pub struct RerankReport {
     pub llm_rejected: usize,
     pub edges_created: usize,
     pub edge_failures: usize,
+    /// [`RerankSummary::batches_lost`].
+    pub batches_lost: usize,
     /// Pairs without a verdict, plus `edge_failures`.
     pub errors: usize,
     /// Pairs without a verdict, by reason ([`RerankSummary::discard_breakdown`]).
@@ -191,6 +193,7 @@ impl From<&RerankSummary> for RerankReport {
             llm_rejected: s.llm_rejected,
             edges_created: s.edges_created,
             edge_failures: s.edge_failures,
+            batches_lost: s.batches_lost,
             errors: s.errors,
             no_verdict: s.discard_breakdown(),
             complete: s.is_complete(),
@@ -237,6 +240,8 @@ pub(crate) struct BatchInterpretation {
     /// Batch indices with no surviving entry — the model was silent about
     /// them, or their entry was discarded. Counted as errors by the caller.
     pub unanswered: Vec<usize>,
+    /// Whether the batch counts in [`RerankSummary::batches_lost`].
+    pub lost: bool,
 }
 
 /// No response ever came back for this batch: the LLM call itself failed
@@ -263,6 +268,7 @@ pub(crate) fn interpret_failed_batch(
             })
             .collect(),
         unanswered: (0..batch.len()).collect(),
+        lost: true,
     }
 }
 
@@ -353,11 +359,16 @@ pub(crate) fn interpret_batch_response(
         })
         .collect();
 
+    // An entry that names no pair of the batch leaves in doubt which pairs the
+    // other entries are about, so it counts even when every pair has a verdict.
+    let lost = results.is_empty() || batch_wide.is_some();
+
     BatchInterpretation {
         results,
         verdicts,
         discards,
         unanswered,
+        lost,
     }
 }
 
@@ -689,6 +700,7 @@ async fn rerank_inner(
                 Err(e) => {
                     eprintln!("  ERROR checking the batch's claims: {e}");
                     summary.errors += batch.len();
+                    summary.batches_lost += 1;
                     summary.per_pair_discards.extend(
                         interpret_failed_batch(batch, DiscardReason::ScopeCheckFailed).discards,
                     );
@@ -707,6 +719,7 @@ async fn rerank_inner(
             Err(e) => {
                 eprintln!("  ERROR calling LLM: {e}");
                 summary.errors += batch.len();
+                summary.batches_lost += 1;
                 // Record WHY these pairs have no verdict. Bumping `errors` and
                 // moving on used to leave every pair in the batch
                 // indistinguishable from one the model answered about and
@@ -723,7 +736,9 @@ async fn rerank_inner(
             verdicts,
             discards,
             unanswered,
+            lost,
         } = interpret_batch_response(batch, &json);
+        summary.batches_lost += usize::from(lost);
 
         // Capture per-pair verdicts before mutating `summary` further. Output
         // preserves input order across batches.
@@ -1057,32 +1072,44 @@ mod tests {
     }
 
     /// A lost batch or a lost edge makes a run incomplete; a pair the model
-    /// left out, or one bad entry in a readable answer, does not.
+    /// left out of, or answered wrongly in, a usable answer does not.
     #[test]
     fn a_run_is_complete_unless_a_batch_or_an_edge_was_lost() {
         let batch = [candidate(), candidate()];
-        let answered = |json| interpret_batch_response(&batch, &json);
-        let bad_entry = serde_json::json!([
-            {"pair_index": 0, "valid": true, "relationship": "causes",
-             "strength": 0.7, "rationale": "r"}
-        ]);
-        for (complete, interpretation) in [
-            (true, answered(serde_json::json!([]))),
-            (true, answered(bad_entry)),
-            (false, answered(serde_json::json!({"verdicts": []}))),
-            (
-                false,
-                interpret_failed_batch(&batch, DiscardReason::BatchCallFailed),
-            ),
-            (
-                false,
-                interpret_failed_batch(&batch, DiscardReason::ScopeCheckFailed),
-            ),
+        let entry = |pair_index: usize, relationship: &str| {
+            serde_json::json!({
+                "pair_index": pair_index, "valid": true, "relationship": relationship,
+                "strength": 0.7, "rationale": "r"
+            })
+        };
+        let good = |i| entry(i, "supports");
+        let bad = |i| entry(i, "causes");
+        let garbage = serde_json::json!("no entry");
+        // (complete, pairs without a verdict, the model's answer)
+        for (complete, errors, json) in [
+            (true, 0, serde_json::json!([good(0), good(1)])),
+            (true, 1, serde_json::json!([good(0)])),
+            (true, 1, serde_json::json!([good(0), bad(1)])),
+            (false, 2, serde_json::json!({"verdicts": []})),
+            (false, 2, serde_json::json!([])),
+            (false, 2, serde_json::json!([bad(0), bad(1)])),
+            (false, 2, serde_json::json!([garbage])),
+            (false, 1, serde_json::json!([good(0), garbage])),
+            (false, 1, serde_json::json!([good(0), good(2)])),
+            (false, 0, serde_json::json!([good(0), good(1), garbage])),
+            (false, 0, serde_json::json!([good(0), good(1), good(2)])),
         ] {
-            let discards = format!("{:?}", interpretation.discards);
-            let summary = summarize(vec![interpretation]);
+            let summary = summarize(vec![interpret_batch_response(&batch, &json)]);
+            assert_eq!(summary.errors, errors, "{json}");
+            assert_eq!(summary.is_complete(), complete, "{json}");
+        }
+        for reason in [
+            DiscardReason::BatchCallFailed,
+            DiscardReason::ScopeCheckFailed,
+        ] {
+            let summary = summarize(vec![interpret_failed_batch(&batch, reason)]);
             assert_eq!(summary.errors, 2);
-            assert_eq!(summary.is_complete(), complete, "{discards}");
+            assert!(!summary.is_complete(), "{reason:?}");
         }
         let edge_lost = RerankSummary {
             edge_failures: 1,
@@ -1097,6 +1124,7 @@ mod tests {
         let mut s = RerankSummary::default();
         for b in batches {
             s.errors += b.unanswered.len();
+            s.batches_lost += usize::from(b.lost);
             s.per_pair_verdicts.extend(b.verdicts);
             s.per_pair_discards.extend(b.discards);
         }

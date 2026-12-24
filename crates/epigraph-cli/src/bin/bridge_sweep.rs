@@ -53,9 +53,10 @@ OPTIONS:
 
 EXIT STATUS:
   1 when the sweep failed, or, after the report, when a component has an `error`
-  or an incomplete rerank (rerank.complete is false): a model call failed or
-  gave no readable answer, or an accepted edge could not be written. A component
-  with nothing to propose is `skipped`, which is not a failure.
+  or an incomplete rerank (rerank.complete is false): a batch was lost or an
+  accepted edge could not be written. A batch is lost when its model call failed,
+  its answer held no usable verdict, or an entry in it names no pair of the batch.
+  A component with nothing to propose is `skipped`, which is not a failure.
 "#;
 
 #[derive(Debug)]

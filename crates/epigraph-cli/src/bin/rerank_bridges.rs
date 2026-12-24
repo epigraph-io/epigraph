@@ -61,8 +61,10 @@ OPTIONS:
   -h, --help                 Show this message
 
 EXIT STATUS:
-  1 when the run failed, or, after the summary, when a model call failed or gave
-  no readable answer, or an accepted edge could not be written.
+  1 when the run failed, or, after the summary, when a batch was lost or an
+  accepted edge could not be written. A batch is lost when its model call failed,
+  its answer held no usable verdict, or an entry in it names no pair of the batch.
+  One pair left out of a usable answer is counted under Errors and exits 0.
 
 ENVIRONMENT:
   DATABASE_URL               PostgreSQL connection string (required)
@@ -352,6 +354,9 @@ fn print_summary(summary: &RerankSummary, dry_run: bool) {
     }
     if summary.edge_failures > 0 {
         println!("Edges failed:         {}", summary.edge_failures);
+    }
+    if summary.batches_lost > 0 {
+        println!("Batches lost:         {}", summary.batches_lost);
     }
     if summary.errors > 0 {
         println!("Errors:               {}", summary.errors);
