@@ -94,7 +94,7 @@ use epigraph_db::{ClaimRepository, DbError, MatchCandidateRepo, RefusalKind};
 
 use crate::retraction_cascade::{
     cascade_after_dedup, cascade_after_retraction, cascade_after_supersede, replay_widening,
-    CascadeReport, ReplayPass,
+    CascadeReport,
 };
 
 /// The reason a request path reports when it holds no maintenance connection,
