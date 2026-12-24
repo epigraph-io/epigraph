@@ -2287,14 +2287,15 @@ pub async fn recompute_claim_cached_belief(
 ///
 /// Returns whether `truth_value` should take the cached value: the cache was
 /// written (refolded or vacated), or it already was a fold of what the new
-/// audience may read. A template's own cache counts: nothing the caller reads
-/// shows that a `truth_value` was authored and is no copy of an earlier fold
-/// (an input can be deleted, retracted, or out of the caller's sight).
-/// `false` for a claim with no cache, and for a cache that is no such fold
-/// and whose write the database declined.
+/// audience may read. A template's own cache counts: the claim's row does not
+/// show that a `truth_value` was authored and is no copy of an earlier fold
+/// (an input can be deleted, retracted, or out of the caller's sight). The
+/// value the claim was created with is in its `claim.created` event, which
+/// this does not read. `false` for a claim with no cache.
 ///
 /// # Errors
-/// As [`recompute_claim_cached_belief`].
+/// As [`recompute_claim_cached_belief`], and a cache that is no such fold and
+/// whose vacate the database declined.
 pub async fn recompute_widened_claim_cached_belief(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -2308,7 +2309,7 @@ pub async fn recompute_widened_claim_cached_belief(
             .await
             .map_err(|e| format!("cache_owner_frame_keeping_recorded: {e}"))?
     else {
-        return settle_widened_unowned_cache(&mut *conn, viewer, claim_id).await;
+        return settle_unrefolded_cache(&mut *conn, viewer, claim_id).await;
     };
     let row = FrameRepository::get_by_id(&mut *conn, viewer, owner)
         .await
@@ -2326,14 +2327,17 @@ pub async fn recompute_widened_claim_cached_belief(
         VacateGate::OwnerFrame,
     )
     .await?;
-    // Not written because it already is a fold the new audience may read:
-    // `truth_value` takes it all the same.
-    Ok(written
-        || judge_widened_cache(&mut *conn, viewer, claim_id).await? == WidenedCache::Admissible)
+    if written {
+        return Ok(true);
+    }
+    settle_unrefolded_cache(&mut *conn, viewer, claim_id).await
 }
 
-/// [`recompute_widened_claim_cached_belief`] for a claim with no cache-owner
-/// frame: a non-procedural compound (whose cache `update_with_evidence` writes
+/// Settle a cache that no fold wrote: `true` when it already is a fold its
+/// readers may be served, `false` when there is none, else it is vacated.
+///
+/// In a widening act that is a claim whose owner frame's fold wrote nothing,
+/// or one with no cache-owner frame: a non-procedural compound (whose cache `update_with_evidence` writes
 /// as a fold of the compound's own BBAs, and the retraction cascade keeps when
 /// one of them goes), a claim that was one, and a claim with no input beyond
 /// ingest template rows. Nothing is refolded, so the cache is judged, and
@@ -2343,7 +2347,7 @@ pub async fn recompute_widened_claim_cached_belief(
 /// # Errors
 /// A database read or write, and a vacate the database declined: a cache
 /// that may carry a hidden input must not survive the act.
-async fn settle_widened_unowned_cache(
+pub(crate) async fn settle_unrefolded_cache(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     claim_id: Uuid,
@@ -2356,8 +2360,8 @@ async fn settle_widened_unowned_cache(
                 Ok(true)
             } else {
                 Err(format!(
-                    "the cache of claim {claim_id} may carry an input the new audience may \
-                     not read, and the database declined to vacate it"
+                    "the cache of claim {claim_id} may carry an input its readers may not \
+                     read, and the database declined to vacate it"
                 ))
             }
         }
