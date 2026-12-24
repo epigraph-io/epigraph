@@ -1495,17 +1495,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PersonTeamGroupRepository::my_invitations_conn",
         ],
     ),
-    // gated (`write_target_of`) then write. Its provenance row is on a second
-    // caller-stamped transaction since backlog 95c3f4fc (the `db_pool.begin`
-    // is gone): migration 421 gives the row the claim's pair.
+    // gated (`write_target_of`) then write. Its provenance row
+    // (`record_mark_duplicate`) is on the act's own caller-stamped
+    // transaction: migration 421 gives the row the claim's pair.
     (
         "versioning.rs",
         "mark_duplicate",
         &[
             "ClaimRepository::mark_duplicate_act_attributed_conn",
             "admin_session_or_deferral",
-            // The dedup's `provenance_log` row, on the act's own caller-stamped
-            // transaction, before its commit.
             "record_mark_duplicate",
         ],
     ),
