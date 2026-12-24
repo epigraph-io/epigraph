@@ -51,6 +51,7 @@ import sys
 
 import psycopg2
 
+from intra_source import intra_exists_sql
 from maintenance_dsn import (
     maintenance_dsn,
     require_maintenance_session,
@@ -58,25 +59,10 @@ from maintenance_dsn import (
 )
 
 
-
 # Predicate fragments. The "intra" predicate matches BBAs whose claim has at
 # least one evidence row whose DOI matches the paper asserting the claim. The
 # "any-evidence" predicate matches BBAs whose claim has any evidence row.
-INTRA_EXISTS_SQL = """
-EXISTS (
-    SELECT 1
-      FROM evidence e
-      JOIN edges ed
-        ON ed.target_id = e.claim_id
-       AND ed.relationship = 'asserts'
-       AND ed.source_type = 'paper'
-      JOIN papers p
-        ON p.id = ed.source_id
-       AND p.doi = e.properties->>'doi'
-     WHERE e.claim_id = mf.claim_id
-       AND e.properties ? 'doi'
-)
-"""
+INTRA_EXISTS_SQL = intra_exists_sql()
 
 ANY_EVIDENCE_EXISTS_SQL = """
 EXISTS (

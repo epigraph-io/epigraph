@@ -114,6 +114,7 @@ except ModuleNotFoundError:  # pragma: no cover - fallback for older interpreter
 import psycopg2
 
 from calibration_source import resolve_calibration
+from intra_source import intra_exists_sql
 from maintenance_dsn import (
     maintenance_dsn,
     require_maintenance_session,
@@ -236,19 +237,7 @@ def candidate_query(scope_tiers: tuple[float, ...]) -> str:
           FROM mass_functions mf
           JOIN frames f ON f.id = mf.frame_id
          WHERE {tier_filter}
-           AND EXISTS (
-               SELECT 1
-                 FROM evidence e
-                 JOIN edges ed
-                   ON ed.target_id = e.claim_id
-                  AND ed.relationship = 'asserts'
-                  AND ed.source_type = 'paper'
-                 JOIN papers p
-                   ON p.id = ed.source_id
-                  AND p.doi = e.properties->>'doi'
-                WHERE e.claim_id = mf.claim_id
-                  AND e.properties ? 'doi'
-           );
+           AND {intra_exists_sql("%%")};
     """
 
 
@@ -401,19 +390,7 @@ def execute_backfill(
            AND {tier_filter}
            AND mf.retracted_at IS NULL
            AND NOT {maybe_discounted_sql()}
-           AND EXISTS (
-               SELECT 1
-                 FROM evidence e
-                 JOIN edges ed
-                   ON ed.target_id = e.claim_id
-                  AND ed.relationship = 'asserts'
-                  AND ed.source_type = 'paper'
-                 JOIN papers p
-                   ON p.id = ed.source_id
-                  AND p.doi = e.properties->>'doi'
-                WHERE e.claim_id = mf.claim_id
-                  AND e.properties ? 'doi'
-           )
+           AND {intra_exists_sql("%%")}
          RETURNING mf.claim_id;
     """
     with conn.cursor() as cur:
