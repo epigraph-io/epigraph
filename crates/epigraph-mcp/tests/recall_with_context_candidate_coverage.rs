@@ -205,6 +205,29 @@ async fn a_full_pool_saturates_only_above_the_floor(pool: PgPool) {
     assert_coverage(&body, 50, 0.2, true);
 }
 
+/// A rerank pool above 50 is read, and counted, at its own depth: all 60 near
+/// rows are candidates, so the five nearest, which fail `min_truth`, are
+/// back-filled from past the 50th.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rerank_pool_above_fifty_is_read_in_full(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    for i in 0..5 {
+        let deg = 0.1 * f64::from(i);
+        seed(&pool, agent, &format!("doubted {i}"), Some(deg), 0.1).await;
+    }
+    seed_fan(&pool, agent, "near", 55, 1.0, 0.5).await;
+
+    let body = recall(&pool, json!({ "limit": 50, "rerank": true })).await;
+    assert_eq!(n_results(&body), 50, "{body}");
+    assert_eq!(body["below_confidence_floor"], json!(5), "{body}");
+    assert_coverage(&body, 60, 50.0 / 60.0, false);
+
+    // Control: without the rerank pool, 50 rows are read and none back-filled.
+    let body = recall(&pool, json!({ "limit": 50 })).await;
+    assert_eq!(n_results(&body), 45, "{body}");
+    assert_coverage(&body, 50, 0.9, true);
+}
+
 /// The count is taken inside `paper_doi_filter`, as the hits are.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_count_is_scoped_to_the_paper_filter(pool: PgPool) {
