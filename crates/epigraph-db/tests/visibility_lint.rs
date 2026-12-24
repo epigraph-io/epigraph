@@ -3121,6 +3121,19 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "find_or_create_group_organization_conn",
+        "WRITE. `create_group_author_conn`'s row for an organization (backlog 34864fb5), under \
+         the organization's own scoped key: the same INSERT, the same row security.",
+    ),
+    (
+        "agent.rs",
+        "insert_group_node_conn",
+        "WRITE. The one INSERT behind `create_group_author_conn` and \
+         `find_or_create_group_organization_conn`, decided by 405's \
+         `agents_scoped_row_writable` on the stamped connection.",
+    ),
+    (
+        "agent.rs",
         "group_author_id_conn",
         "READ of one group's author node for a name (migration 405), by scope group and scoped \
          name key. Filtered by 405's `agents_identity` on the stamped connection (a group the \
@@ -3836,6 +3849,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          row security (migration 405) hides another group's node from the walk's stamped \
          transaction. Returns an id and the stored name, which the ingest compares with the \
          document's own spelling and never outputs.",
+    ),
+    (
+        "ingest_author.rs",
+        "group_name_node_conn",
+        "UNTENANTED. `key_holder_conn` twice (backlog 34864fb5): one group's own author node by \
+         its group key, then by its name key. The stored name is compared and never returned.",
+    ),
+    (
+        "ingest_author.rs",
+        "create_group_name_node_conn",
+        "WRITE. `create_group_author_conn` under the key `group_name_node_conn` looks for \
+         (backlog 34864fb5); row security on the stamped connection decides it.",
     ),
     (
         "ingest_author.rs",
