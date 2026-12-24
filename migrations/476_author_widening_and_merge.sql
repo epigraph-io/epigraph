@@ -690,8 +690,8 @@ BEGIN
          WHERE ((e.source_type = 'agent' AND e.source_id = p_agent)
              OR (e.target_type = 'agent' AND e.target_id = p_agent))
            AND NOT p_seen ? e.id::text) THEN
-        RAISE EXCEPTION 'AGM12: author node % changed while the act ran; nothing was changed, '
-                        'retry', p_agent
+        RAISE EXCEPTION 'AGM12: an author record changed while the act ran; nothing was changed, '
+                        'retry'
             USING ERRCODE = '40001';
     END IF;
 END $$;
@@ -756,8 +756,8 @@ BEGIN
                AND public.epigraph_author_edge_ends_exist(e.id)
              ORDER BY e.id FOR UPDATE) o;
     IF NOT p_seen ?& v_ids::text[] THEN
-        RAISE EXCEPTION 'AGM12: author node % changed while the act ran; nothing was changed, '
-                        'retry', p_merged
+        RAISE EXCEPTION 'AGM12: an author record changed while the act ran; nothing was changed, '
+                        'retry'
             USING ERRCODE = '40001';
     END IF;
     v_was := public.epigraph_author_edges_was(ARRAY[p_merged]);
@@ -1046,6 +1046,7 @@ DECLARE
     v_was jsonb;
     v_out jsonb := '[]'::jsonb;
     v_opened jsonb;
+    v_constraint text;
 BEGIN
     IF p_act IS NULL OR p_act NOT IN ('publicize', 'share')
        OR (p_act = 'publicize') <> v_public THEN
@@ -1324,6 +1325,15 @@ BEGIN
                                'from_group_ids', to_jsonb(p_from), 'to_group_id', p_to_group,
                                'reason', p_reason, 'authors', v_out,
                                'migration', 476, 'session_user', session_user::text));
+EXCEPTION WHEN unique_violation OR insufficient_privilege THEN
+    -- Somebody else committed, after the step had read it, the team's own node of
+    -- the same key, or an edge's declaration (450's TEN08).
+    GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+    IF v_constraint <> 'agents_scope_group_name_key' AND SQLERRM NOT LIKE 'TEN08%' THEN
+        RAISE;
+    END IF;
+    RAISE EXCEPTION 'AGM12: an author record changed while the act ran; nothing was changed, retry'
+        USING ERRCODE = '40001', DETAIL = SQLERRM;
 END $$;
 
 -- 406's body plus its last statement.

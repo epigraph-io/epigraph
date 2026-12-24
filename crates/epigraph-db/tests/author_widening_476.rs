@@ -2351,6 +2351,99 @@ async fn a_publicize_waits_for_a_narrowing_claim(pool: PgPool) {
     assert_eq!(reads(&pool, &[ga], "edges", &[by]).await, 1);
 }
 
+/// An edge the act has read is declared private by a transaction that is still
+/// open when the act settles it: the act asks to be retried, and the retry
+/// keeps the declaration.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_declared_private_meanwhile_asks_for_a_retry(pool: PgPool) {
+    let way = Way {
+        share: false,
+        merge: false,
+    };
+    let w = paused(&pool, way).await;
+    let n = (w.d.node, "agent");
+    let by = edge(&pool, n, (w.world, "claim"), "AUTHORED", json!({})).await;
+    let (p, a, claim) = (pool.clone(), w.a, w.d.claim);
+    let running = tokio::spawn(async move { publicize(&p, a, &[claim]).await });
+    waiting(&pool).await;
+    let mut declare = pool.begin().await.expect("tx");
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $2, declared_owner_group_id = $2 \
+          WHERE id = $1",
+    )
+    .bind(by)
+    .bind(w.ga)
+    .execute(&mut *declare)
+    .await
+    .expect("declare");
+    w.gate.commit().await.expect("go on");
+    loop {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity s ON s.pid = l.pid \
+                             WHERE s.datname = current_database() AND NOT l.granted \
+                               AND l.locktype = 'transactionid')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("pg_locks");
+        if blocked {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    declare.commit().await.expect("commit");
+    let why = refusal(running).await;
+    assert!(why.contains("AGM12") && why.contains("40001"), "{why}");
+    assert_eq!(scope_of(&pool, w.d.node).await, Some(w.ga));
+    let report = publicize(&pool, w.a, &[w.d.claim]).await;
+    assert_eq!(outcome(&report, w.d.node).0, "widened");
+    assert_eq!(reads(&pool, &[], "edges", &[by]).await, 0);
+}
+
+/// The database's text when the act in `running` was refused.
+async fn refusal(running: tokio::task::JoinHandle<Value>) -> String {
+    match running.await {
+        Ok(report) => panic!("the act went on: {report}"),
+        Err(e) => e
+            .into_panic()
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
+/// The team is creating its own node of an organization while a share moves the
+/// group's: the share asks to be retried, and the retry reports the name.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_organization_the_team_is_creating_asks_for_a_retry(pool: PgPool) {
+    use epigraph_db::AgentRepository;
+    const NAME: &str = "Wexcombe Institute";
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-orgr").await;
+    let team = team_of(&pool, a).await;
+    let author = public_author(&pool, "aw-orgr-x", None, "Bo Invented").await;
+    let claim = fixture::seed_group_claim(&pool, a, ga, "ours").await;
+    let mut tx = pool.begin().await.expect("tx");
+    let (ours, _) = AgentRepository::find_or_create_group_organization_conn(&mut tx, ga, NAME)
+        .await
+        .expect("the group's");
+    tx.commit().await.expect("commit");
+    credited(&pool, author, claim, Some(ours)).await;
+
+    let mut tx = pool.begin().await.expect("tx");
+    let (theirs, _) = AgentRepository::find_or_create_group_organization_conn(&mut tx, team, NAME)
+        .await
+        .expect("the team's");
+    let p = pool.clone();
+    let running = tokio::spawn(async move { act(&p, a, &[claim], Some(team)).await });
+    waiting(&pool).await;
+    tx.commit().await.expect("commit");
+    let why = refusal(running).await;
+    assert!(why.contains("AGM12") && why.contains("40001"), "{why}");
+    assert_eq!(scope_of(&pool, ours).await, Some(ga));
+    let report = act(&pool, a, &[claim], Some(team)).await;
+    assert_eq!(outcome(&report, ours), kept("name_match", Some(theirs)));
+}
+
 // ===========================================================================
 // 6. What an act opens, and what it says
 // ===========================================================================
