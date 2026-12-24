@@ -1279,6 +1279,41 @@ impl EdgeRepository {
         Ok(rows.into_iter().collect())
     }
 
+    /// The members of `claims` from which this session cannot write a link to
+    /// another public claim: public, owned by a real group, and that group not
+    /// one the session, or its live human operator (migration 392), writes
+    /// (migration 482, `LNK01`). For a batch writer that
+    /// would otherwise pay for work the database then refuses. Empty on a
+    /// privileged session. Run it on a connection stamped for the session that
+    /// will write.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    pub async fn link_sources_not_written<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        claims: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, DbError> {
+        if claims.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        // VISIBILITY-EXEMPT: keyed on the caller's own ids and public rows
+        // only; it answers which of them the session's writable groups own.
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT c.id FROM claims c \
+              WHERE c.id = ANY($1) AND c.visibility = 'public' \
+                AND c.owner_group_id NOT IN ('00000000-0000-0000-0000-000000000000'::uuid, \
+                                             '00000000-0000-0000-0000-00000000dead'::uuid) \
+                AND (c.owner_group_id = ANY (public.epigraph_writable_groups())) IS NOT TRUE \
+                AND (c.owner_group_id = \
+                     ANY (public.epigraph_session_operator_teams(NULL::text[]))) IS NOT TRUE \
+                AND NOT public.epigraph_bypass()",
+        )
+        .bind(claims)
+        .fetch_all(executor)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// The one dedup probe + INSERT behind [`Self::create_if_not_exists_conn`]
     /// and [`Self::create_if_absent_including_retracted_conn`].
     #[allow(clippy::too_many_arguments)]
@@ -1619,7 +1654,7 @@ impl EdgeRepository {
 
     /// [`Self::create_symmetric_if_absent`] on a connection the caller owns,
     /// so a matcher promotion can write its edge on the SAME transaction as
-    /// the candidate's status flip (`MatchCandidateRepo::promote_if_pending`).
+    /// the candidate's status flip (`MatchCandidateRepo::promote_if_pending_conn`).
     /// The pool-taking function above delegates here, so there is one INSERT.
     ///
     /// Same any-state dedup as the pool form (no `EDGE_IN_FORCE` clause): a

@@ -3591,7 +3591,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "create_symmetric_if_absent_conn",
         "WRITE. `create_symmetric_if_absent` on a caller's connection, so a matcher promotion \
          writes its edge on the same transaction as the candidate's status flip \
-         (`MatchCandidateRepo::promote_if_pending`); the pool form delegates here. One \
+         (`MatchCandidateRepo::promote_if_pending_conn`); the pool form delegates here. One \
          INSERT ... WHERE NOT EXISTS (any-state dedup), authorised by edges_tenancy's WITH CHECK.",
     ),
     (
@@ -4891,6 +4891,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          returns the database clock so `get_neighborhood` and `patch_edge` judge an edge's \
          `valid_to` against the same clock `EDGE_IN_FORCE` and the BBA withdrawal compare it \
          with, on the read connection or the patch's own transaction.",
+    ),
+    (
+        "edge.rs",
+        "link_sources_not_written",
+        "READ, `claims`, of public rows only, keyed on the caller's own ids: it answers which of \
+         them belong to a group the SESSION does not write (migration 482, `LNK01`), the question \
+         the edges guard asks, so a viewer's readable groups would be the wrong set. Its caller, \
+         `decompose_claims`, passes the connection its writes are stamped on.",
     ),
     (
         "edge.rs",

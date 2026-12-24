@@ -616,6 +616,21 @@ impl DbError {
             if refusal_codes::lookup_message(message)
                 .is_some_and(|c| c.code == refusal_codes::DECOMPOSES_TO_ROOT_ATTACH_REFUSED))
     }
+
+    /// `true` for migration 482's refusal of a link between two public claims
+    /// whose source claim belongs to a group the session does not write
+    /// (`LNK01`). A batch writer that wires many edges (a document ingest,
+    /// `decompose_claims`) leaves out and reports that one edge instead of
+    /// failing the whole batch.
+    #[must_use]
+    pub fn is_source_claim_link_refusal(&self) -> bool {
+        // Not `lookup_message`: it answers only for a code any SQLSTATE may
+        // carry, and this one is registered for 42501 alone, which the
+        // conversion from the driver error has already checked.
+        matches!(self, Self::Refused { message, .. }
+            if refusal_codes::message_code(message)
+                == Some(refusal_codes::SOURCE_CLAIM_LINK_REFUSED))
+    }
 }
 
 impl From<serde_json::Error> for DbError {
@@ -841,6 +856,14 @@ mod tests {
             // Not at the start, or without ": ", it is not DCR01.
             ("42501", "x DCR01: y", "QueryFailed".to_string()),
             ("42501", "DCR01 y", "QueryFailed".to_string()),
+            // 482's LNK01, an edges trigger's refusal, likewise and only as
+            // 42501.
+            (
+                "42501",
+                "LNK01: a link from another's claim",
+                "Refused(Authority): LNK01: a link from another's claim".to_string(),
+            ),
+            ("P0001", "LNK01: x", "QueryFailed".to_string()),
         ] {
             assert_eq!(
                 shape(&DbError::from(error(code, message))),
@@ -868,5 +891,21 @@ mod tests {
             message: "a refusal of another kind".to_string(),
         }
         .is_decomposes_to_root_attach_refusal());
+    }
+
+    #[test]
+    fn only_the_source_claim_link_refusal_is_one() {
+        assert!(DbError::from(error("42501", "LNK01: x")).is_source_claim_link_refusal());
+        for (code, message) in [
+            ("42501", "DCR01: x"),
+            ("42501", "x LNK01: y"),
+            ("P0001", "LNK01: x"),
+        ] {
+            assert!(
+                !DbError::from(error(code, message)).is_source_claim_link_refusal(),
+                "{code} {message:?}"
+            );
+        }
+        assert!(!DbError::from(error("42501", "LNK01: x")).is_decomposes_to_root_attach_refusal());
     }
 }

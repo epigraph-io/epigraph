@@ -97,7 +97,7 @@ back. Migration 062 forbids that pairing outright with
 | A claim-derived row (`evidence`, `triples`, …) | inherited from the parent claim by 070 arm (c), at insert |
 | A visibility change on a claim | propagated to 17 derived tables, `harvester_fragments` and `edges` by 070 arm (d), in the same transaction |
 | A `harvester_fragments` row whose provenance row arrives later | stamped from the cited claim by **089**, when the `harvester_claim_provenance` row linking them is inserted — but only if the fragment is still unstamped. With several citing claims the most restrictive wins (**218**). See the note below the table. |
-| An edge | the **meet** of its two endpoints, 070 arm (b); since **120** (operator decision D8) an edge between two public claims (or evidence, or from a `synthesis` source) is owned by its **writer's group** and stays public, and every other public-meet edge (an agent, paper, workflow, trace ... endpoint) stays `('public', world)`. See "Edges between public claims are their writer's (120)" below. |
+| An edge | the **meet** of its two endpoints, 070 arm (b); an edge between two public claims is owned by the **group that owns its source claim** (**482**), one between public nodes with an `evidence` end (or a `synthesis` source) by its **writer's group** (**120**, operator decision D8), and both stay public; every other public-meet edge (an agent, paper, workflow, trace ... endpoint) stays `('public', world)`. See "Who owns an edge between public nodes (120, 413, 482)" below. |
 | A row with no derivable owner (`frames`, `contexts`, `perspectives`, `communities`, `recall_events`) | **must be declared by the writer.** Before 074 these landed on `('public', world)`; after 074 there is no default to land on. See the next section. `harvester_fragments` is in this set too, with one qualification — see below. |
 
 > **The harvester tables are dropped since migration 354** (backlog c7752f07,
@@ -266,7 +266,7 @@ over restating, because restating invites an accidental downgrade.
 | `claims` | `supersedes` | 074 arm 1 |
 | `claims` | `step_lineage_id` | 074 arm 2 |
 | the 17 claim-derived tables (`evidence`, `triples`, `claim_versions`, …) | `claim_id` | 074's `epigraph_derived_require_tenancy` |
-| `edges` | `source_id` / `target_id` | 120's `epigraph_edges_tenancy` (the endpoint meet, or the writer's group between two public claims) |
+| `edges` | `source_id` / `target_id` | `epigraph_edges_tenancy` (120, last re-stated by 482: the endpoint meet, or between two public claims the source claim's group) |
 
 **Inheritance is checked even when you also declare.** The parent arms run
 *before* the "fully declared" arm, so binding `supersedes` to a group-private
@@ -2273,15 +2273,40 @@ that for a non-privileged session:
   edge off the owner's endpoint) clears the edge's `signature`, `signer_id` and
   `content_hash`: the signed content named the old endpoints.
 
-### Edges between public claims are their writer's (120)
+### Who owns an edge between public nodes (120, 413, 482)
 
-Operator decision D8. `edges.writer_group_id` records the writing session's
+**Claim to claim: the group that owns the SOURCE claim (482, decision
+88a74b48).** A link stated from a claim is part of what that claim's owner says,
+so any writer of the owning group (a team's writers, or one person for a claim of
+their own) creates, patches and retires it, whoever of them wrote it. A session
+that does not write for that group is refused with a coded 42501, `LNK01` (HTTP
+403, MCP `INVALID_REQUEST`), and nothing is written; it can still link FROM a
+claim of its own TO anyone's public claim. An agent whose human operator writes
+the team links from the team's claims through migration 392's arm, as it does
+from the team's private ones; patching or retiring the link then takes a writer
+of the team. The author stays recorded
+(`writer_group_id`, the signer). A pair is never re-ordered: for a two-way
+relation the stored source decides. A source claim owned by the world has no
+team, so there the writer's group owns the link, as below. Edges written before
+482 keep the owner they have, and so does a link whose source claim later moves
+to another owner. Batch writers report the refusal instead of failing: a document
+ingest writes everything else and lists the link under `refused_source_links`,
+and a promoted match candidate that is refused stays `pending`. A plan's chain
+edges start at the plan's own claims, so the audited `claims:admin` arm, which
+414 still admits to the `executes` edge, adds a step only to a plan whose claims
+the caller writes for or the world owns; otherwise the act is refused whole.
+
+**An edge with a workflow end: its source end's group (413).**
+
+**An edge with an `evidence` end, or a `synthesis` source: its writer's group
+(120, operator decision D8).** So evidence and challenges on somebody else's
+public claim are open to everyone, and stay their writer's.
+`edges.writer_group_id` records the writing session's
 group (`epigraph_writer_group()`: the acting operator's personal group, else the
 principal's own) on every INSERT, whatever the caller bound; it is never
-recomputed and a non-privileged session cannot change it. When both endpoints
-are public AND both are epistemic nodes (`claim` or `evidence`; a `synthesis`
-source too), the edge is owned by that group and stays public: its writer
-patches, retracts and deletes it, and nobody else does. This applies to a
+recomputed and a non-privileged session cannot change it. Where the
+writer's group owns the edge it stays public, and its writer patches, retracts
+and deletes it, and nobody else does. This applies to a
 privileged session that carries a principal too; a session with no principal
 (a maintenance login, a backfill) writes a world edge. Every other public-meet
 edge stays `('public', world)`. A re-point keeps a public edge's owner (the
@@ -2289,8 +2314,8 @@ administrative cascade re-points other writers' edges, and they stay theirs);
 mixed and private endpoints keep the meet; an explicit `('group', G)`
 declaration between public endpoints is still kept. A public-to-public owner
 change of an endpoint (the operator re-own) no longer rewrites any edge; a
-narrowing takes the meet, and the privatization revert restores the writer from
-`writer_group_id`.
+narrowing takes the meet, and the privatization revert restores the owner this
+section gives: the source claim's group, or the writer from `writer_group_id`.
 
 Edges written before 120 carry no attributable author (`signer_id`, where set,
 is a bulk attestation key), so they stay world-owned: administrative. A write
@@ -2311,7 +2336,7 @@ its window first). The owner-only rule is row security: it is enforced for
 sessions on the application role, and a privileged session bypasses it.
 
 **Decomposition existence for writable parents (same class as ac646225,
-ruling 3586c394); for read-only parents an RLS-run decomposition may
+ruling 3586c394); for world-owned parents an RLS-run decomposition may
 duplicate atoms (accepted, backlog d3c48874).** `decompose_claims --as-agent`
 runs on the application login, so its "already decomposed" probe and its
 edge dedup see only the `decomposes_to` edges row security shows the acting
@@ -2321,8 +2346,10 @@ child)` tells it whether an in-force `decomposes_to` edge from that parent
 (to that child) exists, whatever the edge's visibility: one bit, never an id,
 a count or an owner (backlog 7200fafd). So the run skips such a parent
 (`skipped_decomposed_unseen`) and writes no second edge beside a hidden one.
-For a parent the agent can only READ (a world-owned public claim, or another
-group's), the definer answers NULL and nothing changes: a public parent whose
+A parent that ANOTHER group owns is not decomposed at all: the agent
+cannot write a link from it (482), so selection skips it before any model call
+(`skipped_parent_not_written`) and the maintenance path decomposes it. For a
+world-owned public parent the definer answers NULL and nothing changes: one whose
 only decomposition is private to a group the agent is not in still reads as
 undecomposed, and the run writes a second set of public atoms for it, or a
 second public edge onto a public atom the model names again. That is

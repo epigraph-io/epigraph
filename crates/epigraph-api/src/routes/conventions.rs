@@ -772,10 +772,8 @@ pub async fn share_skill(
         None,
     )
     .await?;
-    // From the copy to the original. Between two public claims the edge is its
-    // writer's today (migration 120, D8), so the sharer can retract it. That is
-    // interim: decision 88a74b48 gives such an edge to its source claim's group,
-    // here the team, and needs a migration of its own.
+    // From the copy to the original. Between two public claims the edge belongs
+    // to its source claim's group (migration 482), here the team.
     let edge_id = epigraph_db::EdgeRepository::create_signed_conn(
         &mut tx,
         state.edge_signing_key(),

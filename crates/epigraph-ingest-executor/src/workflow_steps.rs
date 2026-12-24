@@ -590,7 +590,9 @@ async fn remove_follows_pair(
 /// stamps the plan's group; a refusal there is
 /// [`StepOpError::PlanMemberRefused`]. Every other add writes it on the
 /// caller's own stamp, unchanged. The step claim and the chain edges are
-/// always the caller's own writes.
+/// always the caller's own writes, so an edge out of a public plan claim that
+/// another group owns is refused with `LNK01` (migration 482), and the add
+/// with it.
 ///
 /// # Signed at INSERT
 ///
@@ -1026,8 +1028,8 @@ pub async fn delete_step(
         });
     };
 
-    // Through the definer (364, re-bodied by 435), all or nothing: edges are
-    // writer-owned (migration 120), so on a plan the shared system agent
+    // Through the definer (364, re-bodied by 435), all or nothing: an older edge
+    // may be its writer's (migration 120), so on a plan the shared system agent
     // ingested the edge belongs to that agent's group, and an ADMIN of the
     // plan's owner group may still retire it. A session that is no admin of
     // that group is refused with 42501 (`WFO05`), and nothing is written.

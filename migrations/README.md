@@ -7894,6 +7894,22 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
+- **482**: `public_claim_links_source_owned` (backlog 63018764, ruling 88a74b48). An edge between two
+  public claims is owned by the group that owns its SOURCE claim, so any writer of that group creates,
+  patches and retires it. Until now it was its writer's (120). NEW `epigraph_edge_claim_source_owner`
+  states the rule; 413's `epigraph_edges_tenancy` and 455's `epigraph_publicize_claims`, both
+  md5-guarded, are re-stated to read it. NEW BEFORE INSERT trigger `edges_tenancy_source_claim_guard`
+  (SECURITY INVOKER): a session that does not write for the source claim's group is refused `LNK01`
+  (42501), and nothing is written; an agent whose human operator writes the team is admitted, by 392's
+  INSERT policy, but only a writer of the team patches or retires the link. Unchanged: a world-owned source claim (the writer's group, as 120),
+  every edge with an evidence, synthesis or workflow end, `epigraph_edge_source_owned`, `writer_group_id`,
+  and every visibility. **No backfill**: no row is rewritten. Pinned by
+  `epigraph-db/tests/claim_link_source_owned_482.rs`. **Deploy order:** migrate, then the binary: a 482
+  binary's privatization apply and revert call the new function (`42883` without it); an older binary on
+  a 482 database answers `LNK01` without its class and fails a whole document ingest that meets it.
+  Undo: `docs/runbooks/482-undo.sql`, after rolling the binaries back and BEFORE `455-undo.sql` and
+  `413-undo.sql`, which refuse (55000) while 482 stands. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

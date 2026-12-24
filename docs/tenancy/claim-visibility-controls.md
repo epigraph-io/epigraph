@@ -134,8 +134,9 @@ Added to:
   agent writes. The stamp grants and refuses no row. It decides two things: whether the document's
   `labels` merge onto a claim it converges onto (that claim's owner group, as for `update_labels`;
   withheld ones are counted in `converged_claims_caller_labels_withheld`), and the edges' recorded
-  writer, so an edge between two public claims belongs to the agent's home group, not the world
-  (docs/tenancy.md, "Edges between public claims are their writer's (120)"). An agent whose groups
+  writer, so an edge from a public evidence row or a world-owned claim to a public claim belongs to
+  the agent's home group, not the world
+  (docs/tenancy.md, "Who owns an edge between public nodes (120, 413, 482)"). An agent whose groups
   cannot be read is not stamped: labels are withheld and stderr says so (a `tenancy` warning, which
   the default log filter shows).
   `do_ingest_document` / `do_ingest_document_spine`, the core the tools and the CLI share, take the
@@ -304,7 +305,7 @@ No other record type has a default of its own to align:
 | Record | Owner and visibility |
 |---|---|
 | evidence, reasoning traces, embeddings and other claim-derived rows | the claim's |
-| edges | the endpoint meet; when public, the source's group for an edge with a workflow end, and the writer's group for a claim-to-claim edge |
+| edges | the endpoint meet; when public, the source's group for a claim-to-claim edge or one with a workflow end, and the writer's group for one with an evidence end |
 | papers written by a document ingest | the ingest's, resolved by section 3.2 |
 | workflow executions and their outcomes | the workflow's |
 | experiments and their results | the hypothesis's |

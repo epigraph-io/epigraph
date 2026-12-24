@@ -5,8 +5,9 @@
 //! live WRITER of that group; a retirement (`deprecate_workflow`,
 //! `delete_step`) needs a live ADMIN of it. The recorded submitter, its
 //! operator and its delegate admit nothing of their own; the audited
-//! `claims:admin` arm stays for edits (HTTP only) and is no arm of a
-//! retirement (ruling 99bf36ee).
+//! `claims:admin` arm stays for edits (HTTP only; not of a plan whose claims
+//! another team owns, migration 482) and is no arm of a retirement (ruling
+//! 99bf36ee).
 //!
 //! Each case runs on the APPLICATION ROLE (`epigraph_app`, no BYPASSRLS) and
 //! on the SUPERUSER harness, so a refusal is the gate's and never row
@@ -707,7 +708,18 @@ async fn retirements_need_an_admin_over_http(pool: PgPool, harness: Harness) {
     let (grantless, _) = common::server_admin(&server).await;
     let (granted, admin_viewer) = common::granted_server_admin(&server, &pool).await;
     let admin_agent = granted.agent_id.expect("the admin token names its agent");
-    // CALIBRATION: the grant is live. An EDIT keeps the audited arm.
+    // CALIBRATION: the grant is live. An EDIT keeps the audited arm, on a plan
+    // whose claims no other team owns (only a team's writers link from its own
+    // claims, migration 482).
+    sqlx::query(
+        "UPDATE claims SET owner_group_id = '00000000-0000-0000-0000-000000000000' \
+          WHERE id IN (SELECT target_id FROM edges \
+                        WHERE source_id = $1 AND relationship = 'executes')",
+    )
+    .bind(other)
+    .execute(&pool)
+    .await
+    .expect("the plan's claims have no team");
     admitted(
         tools::step_ops::add_step(
             &server,

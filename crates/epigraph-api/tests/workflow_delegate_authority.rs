@@ -1525,12 +1525,15 @@ async fn the_owner_group_writer_arm_is_unchanged(pool: PgPool) {
     );
 }
 
-/// The audited admin arm is unchanged: a live `claims:admin` holder with no
-/// link and no membership is admitted through it (a `workflows.admin_write`
-/// row, no caller-write row); a `claims:admin` token whose client record
-/// grants nothing is refused.
+/// The audited admin arm: a live `claims:admin` holder with no link and no
+/// membership is admitted by the workflow gate (a `workflows.admin_write` row,
+/// no caller-write row); a `claims:admin` token whose client record grants
+/// nothing is refused. A step's chain edges start at the plan's own claims, so
+/// (migration 482) the arm adds none to a plan whose claims a team owns that
+/// the admin does not write: refused whole with `LNK01`, nothing written and
+/// nothing audited. Where the plan's claims have no team it edits as before.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_admin_arm_is_unchanged(pool: PgPool) {
+async fn the_admin_arm_edits_a_plan_whose_claims_have_no_other_team(pool: PgPool) {
     let w = world(&pool).await;
     let (z, _) = fixture::seed_human_operator(&pool, "acme-admin").await;
     let ungranted = Uuid::new_v4();
@@ -1550,6 +1553,23 @@ async fn the_admin_arm_is_unchanged(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("the admin's client record");
+    for via in w.plain_vias(z, ADMIN_SCOPES, client) {
+        assert_refused(&pool, &via, PUB, "a live admin", "LNK01").await;
+    }
+    assert_eq!(
+        admin_writes(&pool, w.pub_wf).await,
+        0,
+        "a refused act is not audited as done"
+    );
+    let ownerless = sqlx::query(
+        "UPDATE claims SET owner_group_id = '00000000-0000-0000-0000-000000000000' \
+          WHERE owner_group_id = $1 AND visibility = 'public'",
+    )
+    .bind(w.t)
+    .execute(&pool)
+    .await
+    .expect("the plan's claims have no team");
+    assert!(ownerless.rows_affected() > 0, "PREMISE: t owned them");
     for via in w.plain_vias(z, ADMIN_SCOPES, client) {
         let label = via.label();
         via.add_step(PUB, &format!("acme admin step via {label}"))

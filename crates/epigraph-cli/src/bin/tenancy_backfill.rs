@@ -2414,6 +2414,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // EXECUTE-grant reason as 120's scope: the tenancy trigger and the
     // publicize definer (maintenance-owned) call it.
     ("epigraph_edge_source_owned", 413),
+    // 482, a claim-to-claim edge owned by its source claim's group: an
+    // IMMUTABLE SQL function, registered for 413's reason (the same two
+    // maintenance-owned callers, and the privatization re-meet).
+    ("epigraph_edge_claim_source_owner", 482),
     // 122, operator binding. The four reads fail OPEN in the dangerous
     // direction under a non-member owner, which is why they are registered:
     // `operator_links` is FORCEd and admits only a definer frame, so an
@@ -4017,6 +4021,12 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_edge_source_owned",
         "public.epigraph_edge_source_owned(text, text)",
+        false,
+    ),
+    // 482: the source claim's owner of a claim-to-claim edge, read as 413's is.
+    (
+        "epigraph_edge_claim_source_owner",
+        "public.epigraph_edge_claim_source_owner(text, text, uuid)",
         false,
     ),
     (
@@ -6089,9 +6099,10 @@ mod definer_register_tests {
     /// reason: a later redefinition as `SECURITY DEFINER` fails it, and the
     /// function must then be registered with its stake.
     ///
-    /// (`epigraph_edge_writer_scope`, 120, and `epigraph_edge_source_owned`,
-    /// 413, are also invoker bodies but ARE registered, for the EXECUTE-grant
-    /// reason their register entries give.)
+    /// (`epigraph_edge_writer_scope`, 120, `epigraph_edge_source_owned`, 413,
+    /// and `epigraph_edge_claim_source_owner`, 482, are also invoker bodies but
+    /// ARE registered, for the EXECUTE-grant reason their register entries
+    /// give.)
     const INVOKER_EXEMPT: &[&str] = &[
         // 114: the privileged-session predicate, read as the caller (or the
         // maintenance owner of a calling definer), which is its purpose.

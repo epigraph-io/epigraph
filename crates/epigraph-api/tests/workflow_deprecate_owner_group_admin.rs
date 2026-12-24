@@ -433,7 +433,8 @@ async fn admin_writes(pool: &PgPool) -> i64 {
 /// REST, with a live grant on its client record and without one: `delete_step`
 /// and the flat deprecate are refused at the gate in words that offer no
 /// admin path, nothing is written and nothing is audited. The same live grant
-/// still edits (`add_step`), audited.
+/// still edits (`add_step`), audited, a plan whose claims no other team owns
+/// (a team's own claims are linked from by its writers only, migration 482).
 async fn claims_admin_retires_nothing(pool: PgPool, harness: Harness) {
     const ADMIN: &[&str] = &["claims:read", "claims:write", "claims:admin"];
     let router = router(&pool, harness).await;
@@ -553,6 +554,14 @@ async fn claims_admin_retires_nothing(pool: PgPool, harness: Harness) {
     }
 
     // CALIBRATION: the grant is live, and the owner group's admin deletes.
+    sqlx::query(
+        "UPDATE claims SET owner_group_id = '00000000-0000-0000-0000-000000000000' \
+          WHERE owner_group_id = $1 AND visibility = 'public'",
+    )
+    .bind(team)
+    .execute(&pool)
+    .await
+    .expect("the plan's claims have no team");
     let (status, body) = send(
         &router,
         Method::POST,

@@ -3988,9 +3988,18 @@ impl PrivatizationRepository {
     /// world when that group is the world or the seed group. Every other
     /// both-public edge follows the rule below.
     ///
+    /// # Two public endpoints: the SOURCE claim's group for a claim -> claim edge (migration 482)
+    ///
+    /// `epigraph_edge_claim_source_owner` gives the source claim's group, the
+    /// one the INSERT stamps, or NULL when the world or the seed group owns the
+    /// source; the rule below then decides. So an edge written before 482
+    /// (its writer's) comes back from an apply and a revert as the source
+    /// claim's group's.
+    ///
     /// # Two public endpoints: the WRITER's edge again, or the world's (migration 120)
     ///
-    /// Operator decision D8 owns an edge between two public claims by its
+    /// Operator decision D8 owns an edge between a public claim and public
+    /// evidence (and a link from a public claim no team owns) by its
     /// writer's group, and migration 120's `epigraph_edges_tenancy()` stamps it
     /// so at INSERT, recording the writer in `edges.writer_group_id`. The apply
     /// direction narrows such an edge to the meet (one endpoint is now private),
@@ -4002,7 +4011,7 @@ impl PrivatizationRepository {
     /// Otherwise the owner is the world, as before: a legacy edge (no author
     /// record) and an out-of-scope edge (an agent, paper ... endpoint, which the
     /// trigger stamps world even when it records a writer) come back
-    /// `('public', world)`. So apply then revert restores every one of these
+    /// `('public', world)`. So apply then revert restores each of these
     /// tuples exactly. `writer_group_id` is read ONLY here: a re-point never
     /// recomputes an owner from it.
     ///
@@ -4075,6 +4084,10 @@ impl PrivatizationRepository {
                      CASE WHEN public.epigraph_edge_source_owned(e.source_type, e.target_type)
                           THEN NULLIF(NULLIF(s.g, '00000000-0000-0000-0000-000000000000'::uuid),
                                       '00000000-0000-0000-0000-00000000dead'::uuid)
+                          WHEN public.epigraph_edge_claim_source_owner(
+                                   e.source_type, e.target_type, s.g) IS NOT NULL
+                          THEN public.epigraph_edge_claim_source_owner(
+                                   e.source_type, e.target_type, s.g)
                           WHEN public.epigraph_edge_writer_scope(e.source_type, e.target_type)
                                AND EXISTS (SELECT 1 FROM public.groups wg
                                             WHERE wg.id = e.writer_group_id)
