@@ -909,8 +909,8 @@ async fn a_member_by_role_has_the_groups_authors_while_the_role_lasts(pool: PgPo
 }
 
 /// Ingests that are about to create one author's node take turns: a workflow
-/// and a document ingest wait for the holder of the author's lock, then agree
-/// on one node.
+/// and a document ingest wait for the holder of the author's lock, then look
+/// again and use the node it created.
 #[sqlx::test(migrations = "../../migrations")]
 async fn concurrent_ingests_of_a_new_author_agree_on_one_node(pool: PgPool) {
     let server = app_role_server(&pool).await;
@@ -954,10 +954,17 @@ async fn concurrent_ingests_of_a_new_author_agree_on_one_node(pool: PgPool) {
             .fetch_all(&mut *holder)
             .await
             .expect("nodes");
+        let created = epigraph_db::IngestAuthorRepository::create_group_name_node_conn(
+            &mut holder,
+            group,
+            name,
+        )
+        .await
+        .expect("the holder's node");
         holder.commit().await.expect("release");
-        (waiting, early)
+        (waiting, early, created)
     };
-    let (from_plan, from_doc, (waiting, early)) = tokio::join!(
+    let (from_plan, from_doc, (waiting, early, created)) = tokio::join!(
         ingest_workflow_as(
             &pool,
             &server,
@@ -970,13 +977,13 @@ async fn concurrent_ingests_of_a_new_author_agree_on_one_node(pool: PgPool) {
     );
     assert_eq!(waiting, 2, "both wait for the lock");
     assert!(early.is_empty(), "neither creates a node before it");
-    assert_eq!(only(&from_plan), from_doc);
+    assert_eq!((only(&from_plan), from_doc), (created, created));
     let all: Vec<Uuid> = sqlx::query_scalar(nodes)
         .bind(group)
         .fetch_all(&pool)
         .await
         .expect("nodes");
-    assert_eq!(all, [from_doc]);
+    assert_eq!(all, [created]);
 }
 
 /// An operation is one claim for every plan that states it, so a new private
