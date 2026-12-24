@@ -217,6 +217,7 @@ def get_surrounding_claims(claim_id: str) -> list:
         ELSE e.source_id::uuid END
     WHERE (e.source_id = %s OR e.target_id = %s)
       AND e.source_type = 'claim' AND e.target_type = 'claim'
+      AND (e.valid_to IS NULL OR e.valid_to > now())
       AND e.relationship IN ('supports', 'contradicts', 'refines', 'decomposes_to', 'continues_argument')
     LIMIT %s
     """
@@ -235,6 +236,7 @@ def get_cross_source_history(claim_id: str) -> list:
         ELSE e.source_id::uuid END
     WHERE (e.source_id = %s OR e.target_id = %s)
       AND e.source_type = 'claim' AND e.target_type = 'claim'
+      AND (e.valid_to IS NULL OR e.valid_to > now())
       AND e.relationship IN ('CORROBORATES', 'contradicts', 'CONTRADICTS')
     LIMIT %s
     """
@@ -246,11 +248,11 @@ def get_cross_source_history(claim_id: str) -> list:
 
 
 def get_ds_belief_state(claim_id: str) -> dict:
-    """Fetch the latest Dempster-Shafer mass function for a claim."""
+    """Fetch the latest live Dempster-Shafer mass function for a claim."""
     sql = """
     SELECT masses::text, conflict_k::text, combination_method
     FROM mass_functions
-    WHERE claim_id = %s::uuid
+    WHERE claim_id = %s::uuid AND retracted_at IS NULL
     ORDER BY created_at DESC
     LIMIT 1
     """
