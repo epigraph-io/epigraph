@@ -7878,7 +7878,8 @@ the commit that closes it. No block is open.
   only its rows name. Pinned by `epigraph-db/tests/author_narrowing_475.rs` and
   `epigraph-cli/tests/operator_scope_authors.rs`. **Deploy order:** none against the binaries;
   `scope-authors` needs it. On large tables build the indexes first with `CREATE INDEX CONCURRENTLY`
-  (section 0 has the definitions). Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
+  (section 0 has the definitions; it then takes no lock on those tables), or run it at a quiet moment.
+  Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations

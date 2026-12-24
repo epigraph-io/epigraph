@@ -100,9 +100,12 @@
 -- rows: the principal question takes 4 ms for a node that passes and about 2 s
 -- without them, and `scope-authors --apply` held `edges` against writers for
 -- 0.6 s for 10 nodes (2.4 s for 100), and 45 s for 10 without.
--- To keep the scans out of it, build them first, by hand and outside a
--- transaction, one at a time, with the definitions of section 0 and CREATE INDEX
--- CONCURRENTLY; this file keeps them, and refuses one that is INVALID.
+-- The locks are taken one table after another, so a transaction that writes two of
+-- the four tables meanwhile can deadlock with this file (40P01): PostgreSQL rolls
+-- one of the two back, the writer or this file. So run it at a quiet moment, or
+-- build the indexes first, by hand and outside a transaction, one at a time, with
+-- the definitions of section 0 and CREATE INDEX CONCURRENTLY. This file then
+-- takes no lock on the four tables; it refuses an index that is INVALID.
 --
 -- DEPLOY ORDER: none against the binaries.
 -- UNDO: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and 368's.
@@ -158,18 +161,35 @@ BEGIN
         END IF;
     END LOOP;
 END $$;
-CREATE INDEX IF NOT EXISTS idx_mass_functions_source_agent
-    ON public.mass_functions USING btree (source_agent_id) WHERE source_agent_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_mass_functions_retracted_by
-    ON public.mass_functions USING btree (retracted_by) WHERE retracted_by IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_claims_retired_by
-    ON public.claims USING btree (retired_by) WHERE retired_by IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_claims_candidate_decided_by
-    ON public.claims USING btree (candidate_decided_by) WHERE candidate_decided_by IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_edges_candidate_decided_by
-    ON public.edges USING btree (candidate_decided_by) WHERE candidate_decided_by IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_privatization_audit_actor
-    ON public.privatization_audit USING btree (actor_agent_id) WHERE actor_agent_id IS NOT NULL;
+-- Created only where absent: CREATE INDEX takes its table lock before it looks at
+-- IF NOT EXISTS, so a set built beforehand must not reach the statement.
+DO $$
+BEGIN
+    IF pg_catalog.to_regclass('public.idx_mass_functions_source_agent') IS NULL THEN
+        CREATE INDEX idx_mass_functions_source_agent
+            ON public.mass_functions USING btree (source_agent_id) WHERE source_agent_id IS NOT NULL;
+    END IF;
+    IF pg_catalog.to_regclass('public.idx_mass_functions_retracted_by') IS NULL THEN
+        CREATE INDEX idx_mass_functions_retracted_by
+            ON public.mass_functions USING btree (retracted_by) WHERE retracted_by IS NOT NULL;
+    END IF;
+    IF pg_catalog.to_regclass('public.idx_claims_retired_by') IS NULL THEN
+        CREATE INDEX idx_claims_retired_by
+            ON public.claims USING btree (retired_by) WHERE retired_by IS NOT NULL;
+    END IF;
+    IF pg_catalog.to_regclass('public.idx_claims_candidate_decided_by') IS NULL THEN
+        CREATE INDEX idx_claims_candidate_decided_by
+            ON public.claims USING btree (candidate_decided_by) WHERE candidate_decided_by IS NOT NULL;
+    END IF;
+    IF pg_catalog.to_regclass('public.idx_edges_candidate_decided_by') IS NULL THEN
+        CREATE INDEX idx_edges_candidate_decided_by
+            ON public.edges USING btree (candidate_decided_by) WHERE candidate_decided_by IS NOT NULL;
+    END IF;
+    IF pg_catalog.to_regclass('public.idx_privatization_audit_actor') IS NULL THEN
+        CREATE INDEX idx_privatization_audit_actor
+            ON public.privatization_audit USING btree (actor_agent_id) WHERE actor_agent_id IS NOT NULL;
+    END IF;
+END $$;
 
 -- ===================================================================
 -- 1. WHO IS A PRINCIPAL

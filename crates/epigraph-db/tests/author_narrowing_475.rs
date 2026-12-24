@@ -1393,7 +1393,19 @@ async fn the_475_undo_returns_the_catalog_and_475_re_applies(pool: PgPool) {
             .unwrap_or_else(|e| panic!("the {run} run: {e}"));
         assert_eq!(catalog(&pool).await, before, "after the {run} run");
     }
-    for _ in 0..2 {
+    // The second time its indexes stand, and it waits for no writer of their
+    // tables.
+    let mut writer = pool.begin().await.expect("begin");
+    for prebuilt in [false, true] {
+        if prebuilt {
+            sqlx::query(
+                "LOCK TABLE claims, edges, mass_functions, privatization_audit \
+                 IN ROW EXCLUSIVE MODE",
+            )
+            .execute(&mut *writer)
+            .await
+            .expect("an open writer");
+        }
         sqlx::raw_sql(&repo_file("migrations/475_author_node_narrowing.sql"))
             .execute(&pool)
             .await
