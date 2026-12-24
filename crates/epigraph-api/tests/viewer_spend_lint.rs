@@ -278,14 +278,10 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "AgentRepository::get_by_id",
         ],
     ),
-    // stamped: the admin identity-link verbs (migration 371) run on the
+    // stamped: the admin identity-unlink verb (migration 371) runs on the
     // handler's `write_as(viewer)` transaction; the definer reads the stamped
-    // principal for its admin gate and returns only the link it wrote.
-    (
-        "agents.rs",
-        "link_agent_identity",
-        &["AgentIdentityLinkRepository::link_conn"],
-    ),
+    // principal for its admin gate and returns only the link it ended.
+    // `link_conn` takes the viewer itself.
     (
         "agents.rs",
         "unlink_agent_identity",
