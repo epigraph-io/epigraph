@@ -8,8 +8,8 @@
 //! replacement while the cascade runs, and neither transaction sees the
 //! other's row: both take the replacement's link lock (the link in share
 //! mode, the cascade exclusively), so the second waits and sees the first's.
-//! Both orders are driven here on two connections, for a directional and a
-//! symmetric relationship.
+//! Both orders are driven here on two connections, for a directional
+//! relationship and for every create-or-get of a symmetric one.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -499,33 +499,124 @@ async fn finish<T>(task: tokio::task::JoinHandle<T>, what: &str) -> T {
         .unwrap()
 }
 
-/// The link tools' create-or-get, by the relationship's kind.
-async fn link(conn: &mut PgConnection, from: Uuid, to: Uuid, rel: &str) -> (Uuid, bool) {
-    let r = if rel == "corroborates" {
-        EdgeRepository::create_symmetric_if_absent_row_conn(conn, from, to, rel, None, None, None)
+/// One create-or-get of a link: the directional one, and each symmetric one.
+#[derive(Debug, Clone, Copy)]
+enum Form {
+    Directional,
+    Row,
+    Oriented,
+    Returning,
+    /// The matcher's promotion write.
+    Matcher,
+}
+
+/// `(form, the edge the retired claim holds is the matcher's)`.
+const FORMS: [(Form, bool); 6] = [
+    (Form::Directional, false),
+    (Form::Row, false),
+    (Form::Oriented, false),
+    (Form::Returning, false),
+    (Form::Matcher, false),
+    (Form::Matcher, true),
+];
+
+impl Form {
+    const fn relationship(self) -> &'static str {
+        match self {
+            Self::Directional => "qualifies",
+            _ => "corroborates",
+        }
+    }
+
+    async fn link(self, conn: &mut PgConnection, from: Uuid, to: Uuid) -> (Uuid, bool) {
+        let rel = self.relationship();
+        match self {
+            Self::Directional => {
+                let (row, created) = EdgeRepository::create_if_not_exists_conn(
+                    conn, from, "claim", to, "claim", rel, None, None, None,
+                )
+                .await
+                .expect("link");
+                (row.id, created)
+            }
+            Self::Row => {
+                let (row, created) = EdgeRepository::create_symmetric_if_absent_row_conn(
+                    conn, from, to, rel, None, None, None,
+                )
+                .await
+                .expect("link");
+                (row.id, created)
+            }
+            Self::Oriented => {
+                let r = EdgeRepository::create_symmetric_if_absent_oriented_conn(
+                    conn,
+                    from,
+                    to,
+                    rel,
+                    json!({}),
+                )
+                .await
+                .expect("link");
+                (r.edge_id, r.was_created)
+            }
+            Self::Returning => EdgeRepository::create_symmetric_if_absent_returning_conn(
+                conn,
+                from,
+                to,
+                rel,
+                json!({}),
+            )
             .await
+            .expect("link"),
+            Self::Matcher => {
+                let created = EdgeRepository::create_symmetric_if_absent_conn(
+                    conn,
+                    from,
+                    to,
+                    rel,
+                    json!({"source": "cross_source_matcher"}),
+                )
+                .await
+                .expect("link");
+                let id = sqlx::query_scalar(
+                    "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+                        AND relationship = $3",
+                )
+                .bind(from)
+                .bind(to)
+                .bind(rel)
+                .fetch_one(conn)
+                .await
+                .expect("the pair's one edge");
+                (id, created)
+            }
+        }
+    }
+}
+
+/// The edge the retired claim holds before the race.
+async fn held(pool: &PgPool, a: Uuid, b: Uuid, rel: &str, matchers: bool) -> Uuid {
+    let properties = if matchers {
+        json!({"source": "cross_source_matcher"})
     } else {
-        EdgeRepository::create_if_not_exists_conn(
-            conn, from, "claim", to, "claim", rel, None, None, None,
-        )
-        .await
+        json!({})
     };
-    let (row, created) = r.expect("link");
-    (row.id, created)
+    saying(pool, a, b, rel, properties).await
 }
 
 /// Order one: the link is written and not committed when the cascade starts.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_cascade_waits_for_a_link_in_flight_and_leaves_its_twin(pool: PgPool) {
     let (author, group) = fixture::seed_agent_with_group(&pool, "link-first").await;
-    for rel in ["qualifies", "corroborates"] {
+    for (form, matchers) in FORMS {
+        let rel = form.relationship();
         let a = claim_of(&pool, author, group, "A").await;
         let b = claim_of(&pool, author, group, "B").await;
-        let old_edge = edge(&pool, a, b, rel).await;
+        let old_edge = held(&pool, a, b, rel, matchers).await;
         let a2 = supersede_act(&pool, author, group, a).await;
 
         let mut linker = pool.begin().await.unwrap();
-        let (filed, created) = link(&mut linker, a2, b, rel).await;
+        let (filed, created) = form.link(&mut linker, a2, b).await;
         assert!(created, "PREMISE: nothing on A2 yet");
         let p = pool.clone();
         let task = tokio::spawn(async move { cascade(&p, a, a2).await });
@@ -536,7 +627,7 @@ async fn a_cascade_waits_for_a_link_in_flight_and_leaves_its_twin(pool: PgPool) 
         assert_eq!(
             ends(&pool, &[old_edge, filed]).await,
             vec![(a, b), (a2, b)],
-            "{rel}: the cascade saw the committed link and left the twin on A"
+            "{form:?}: the cascade saw the committed link and left the twin on A"
         );
     }
 }
@@ -546,11 +637,12 @@ async fn a_cascade_waits_for_a_link_in_flight_and_leaves_its_twin(pool: PgPool) 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_link_waits_for_a_cascade_in_flight_and_returns_the_moved_edge(pool: PgPool) {
     let (author, group) = fixture::seed_agent_with_group(&pool, "cascade-first").await;
-    for rel in ["qualifies", "corroborates"] {
+    for (form, matchers) in FORMS {
+        let rel = form.relationship();
         let a = claim_of(&pool, author, group, "A").await;
         let b = claim_of(&pool, author, group, "B").await;
         let c = claim_of(&pool, author, group, "C").await;
-        let old_edge = edge(&pool, a, b, rel).await;
+        let old_edge = held(&pool, a, b, rel, matchers).await;
         let a2 = supersede_act(&pool, author, group, a).await;
 
         let mut open = pool.begin().await.unwrap();
@@ -558,7 +650,7 @@ async fn a_link_waits_for_a_cascade_in_flight_and_returns_the_moved_edge(pool: P
             .await
             .expect("cascade");
         let mut elsewhere = pool.begin().await.unwrap();
-        let free = link(&mut elsewhere, b, c, rel);
+        let free = form.link(&mut elsewhere, b, c);
         assert!(
             tokio::time::timeout(DEADLINE, free)
                 .await
@@ -571,7 +663,7 @@ async fn a_link_waits_for_a_cascade_in_flight_and_returns_the_moved_edge(pool: P
         let p = pool.clone();
         let task = tokio::spawn(async move {
             let mut tx = p.begin().await.unwrap();
-            let r = link(&mut tx, a2, b, rel).await;
+            let r = form.link(&mut tx, a2, b).await;
             tx.commit().await.unwrap();
             r
         });
@@ -580,7 +672,7 @@ async fn a_link_waits_for_a_cascade_in_flight_and_returns_the_moved_edge(pool: P
         assert_eq!(
             finish(task, "the link").await,
             (old_edge, false),
-            "{rel}: the link returns the edge the cascade moved"
+            "{form:?}: the link returns the edge the cascade moved"
         );
         assert_eq!(live_count(&pool, a2, b, rel).await, 1);
     }
@@ -599,7 +691,7 @@ async fn a_replay_waiting_for_a_link_does_not_block_that_links_belief_write(pool
     let head = supersede_act(&pool, author, group, next).await;
 
     let mut linker = pool.begin().await.unwrap();
-    let (filed, _) = link(&mut linker, head, b, "qualifies").await;
+    let (filed, _) = Form::Directional.link(&mut linker, head, b).await;
     let p = pool.clone();
     let task = tokio::spawn(async move {
         let (_scoped, v) = fixture::bypass(&p).await;
