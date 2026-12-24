@@ -227,10 +227,31 @@ mod tests {
         // The challenger's withdrawal: the scope that files a challenge, and
         // the HTTP twin's (`POST /api/v1/challenges/:id/withdraw`).
         assert_eq!(required_scope("withdraw_challenge"), Some("claims:write"));
-        // Retracting one BBA (R-79): the tool tests call it directly too.
-        assert_eq!(required_scope("retract_bba"), Some("claims:write"));
-        // Un-retracting one BBA (R-103): called directly by its tests too.
-        assert_eq!(required_scope("unretract_bba"), Some("claims:write"));
+    }
+
+    /// Backlog c2dbcf27: the tools that write one edge ask for `edges:write`,
+    /// and the tools that write or withdraw belief evidence for
+    /// `evidence:write`. Asserted by name, because their tool tests call the
+    /// functions directly, past the router's scope check, and the coverage
+    /// test passes for any mapping.
+    #[test]
+    fn edge_and_evidence_writers_ask_for_their_own_scopes() {
+        for tool in [
+            "link_alternative",
+            "link_epistemic",
+            "link_hierarchical",
+            "patch_edge",
+        ] {
+            assert_eq!(required_scope(tool), Some("edges:write"), "{tool}");
+        }
+        for tool in [
+            "retract_bba",
+            "submit_ds_evidence",
+            "unretract_bba",
+            "update_with_evidence",
+        ] {
+            assert_eq!(required_scope(tool), Some("evidence:write"), "{tool}");
+        }
     }
 
     /// Plan and probe only read, so a `claims:read` bearer reaches them; apply
