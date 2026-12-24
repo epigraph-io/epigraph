@@ -375,7 +375,8 @@ impl GqlNodeTable {
 #[derive(Debug, Clone, PartialEq)]
 pub enum GqlColumn {
     TruthValue,
-    /// `(properties->>'confidence')::float8`.
+    /// `properties->>'confidence'` as a number; NULL (no match) when it is not
+    /// one, as in [`GraphViewRepository::subgraph_claims`].
     Confidence,
     /// `properties->>'<name>'`; `name` must be ASCII alphanumeric or `_`.
     Property(String),
@@ -1552,6 +1553,9 @@ impl GraphViewRepository {
     /// reviewer to notice — every caller looked filtered and none was. That is
     /// what makes it worth its own repo function rather than a fix in place.
     ///
+    /// `confidence` is `None` where the free-form `properties` hold anything
+    /// that is not a `float8`, so one such claim does not fail the whole read.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer, node_ids))]
@@ -1562,7 +1566,8 @@ impl GraphViewRepository {
     ) -> Result<Vec<SubgraphClaimRow>, DbError> {
         let sql = viewer.splice(
             "SELECT id, content, truth_value, \
-                    (properties->>'confidence')::float8 AS confidence, \
+                    CASE WHEN pg_input_is_valid(properties->>'confidence', 'float8') \
+                         THEN (properties->>'confidence')::float8 END AS confidence, \
                     properties->>'methodology' AS methodology, \
                     belief, plausibility, pignistic_prob, mass_on_missing \
              FROM claims \
@@ -1736,7 +1741,11 @@ impl GraphViewRepository {
         for c in conditions {
             let column = match &c.column {
                 GqlColumn::TruthValue => "truth_value".to_string(),
-                GqlColumn::Confidence => "(properties->>'confidence')::float8".to_string(),
+                GqlColumn::Confidence => {
+                    "CASE WHEN pg_input_is_valid(properties->>'confidence', 'float8') \
+                     THEN (properties->>'confidence')::float8 END"
+                        .to_string()
+                }
                 GqlColumn::Property(name) => {
                     if name.is_empty()
                         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')

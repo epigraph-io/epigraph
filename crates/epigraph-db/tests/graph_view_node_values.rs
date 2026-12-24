@@ -1,4 +1,5 @@
-//! What a graph projection serves for one node: the frame it names.
+//! What a graph projection serves for one node: the frame it names and the
+//! confidence it reads from a claim's free-form `properties`.
 //!
 //! `#[sqlx::test]` hands out a SUPERUSER pool, which bypasses row security, so
 //! the predicate `Viewer::splice` renders is the only control on the frame
@@ -7,7 +8,7 @@
 mod viewer_fixture;
 
 use epigraph_db::visibility::Viewer;
-use epigraph_db::GraphViewRepository;
+use epigraph_db::{GqlColumn, GqlCondition, GqlNodeTable, GqlOp, GqlValue, GraphViewRepository};
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{seed_agent_with_group, seed_public_claim};
@@ -177,4 +178,76 @@ async fn neighborhood_nodes_name_the_lowest_frame_the_viewer_can_read(pool: PgPo
     let mut expected = vec![(atom, Some(f[1])), (standalone, Some(f[1]))];
     expected.sort();
     assert_eq!(atoms, expected, "frames {f:?}");
+}
+
+// ── confidence ──
+
+/// A `properties.confidence` that is not a number reads as "no confidence": it
+/// fails neither the node projection nor a filter on confidence, and the claims
+/// beside it keep their values. A numeric string is a number, as it always was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_non_numeric_confidence_is_no_confidence_and_fails_no_read(pool: PgPool) {
+    let (me, _) = seed_agent_with_group(&pool, "gnv-conf").await;
+    let viewer = Viewer::resolve(&pool, me).await.expect("resolve");
+    let mut expected: Vec<(Uuid, Option<f64>)> = Vec::new();
+    for (i, (properties, confidence)) in [
+        (r#"{"confidence": 0.9}"#, Some(0.9)),
+        (r#"{"confidence": "0.7"}"#, Some(0.7)),
+        (r#"{"confidence": 0.2}"#, Some(0.2)),
+        (r#"{"confidence": "high"}"#, None),
+        (r#"{"confidence": ""}"#, None),
+        (r#"{"confidence": {"score": 1}}"#, None),
+        // A JSON number, but no float8 holds it.
+        (r#"{"confidence": 1e999}"#, None),
+        (r#"{"confidence": null}"#, None),
+        ("{}", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = seed_public_claim(&pool, me, &format!("gnv confidence {i}")).await;
+        sqlx::query("UPDATE claims SET properties = $2::jsonb WHERE id = $1")
+            .bind(id)
+            .bind(properties)
+            .execute(&pool)
+            .await
+            .expect("set properties");
+        expected.push((id, confidence));
+    }
+    expected.sort_by_key(|(id, _)| *id);
+
+    let ids: Vec<Uuid> = expected.iter().map(|(id, _)| *id).collect();
+    let mut served: Vec<(Uuid, Option<f64>)> =
+        GraphViewRepository::subgraph_claims(&pool, &viewer, &ids)
+            .await
+            .expect("subgraph_claims")
+            .into_iter()
+            .map(|r| (r.id, r.confidence))
+            .collect();
+    served.sort_by_key(|(id, _)| *id);
+    assert_eq!(served, expected);
+
+    for (op, wanted) in [(GqlOp::Gte, vec![0.7, 0.9]), (GqlOp::Lt, vec![0.2])] {
+        let mut matched = GraphViewRepository::graph_query_node_ids(
+            &pool,
+            &viewer,
+            GqlNodeTable::Claims,
+            &[GqlCondition {
+                column: GqlColumn::Confidence,
+                op,
+                value: GqlValue::Number(0.5),
+            }],
+            100,
+            None,
+        )
+        .await
+        .expect("graph_query_node_ids");
+        matched.sort();
+        let want: Vec<Uuid> = expected
+            .iter()
+            .filter(|(_, c)| c.is_some_and(|c| wanted.contains(&c)))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(matched, want, "{op:?}");
+    }
 }

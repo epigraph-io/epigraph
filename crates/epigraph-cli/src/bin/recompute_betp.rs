@@ -159,7 +159,7 @@ struct Cli {
     #[arg(long)]
     disk_path: Option<PathBuf>,
     /// Free space (GB) that must remain after each batch's projected writes.
-    #[arg(long, default_value_t = 20.0)]
+    #[arg(long, default_value_t = 20.0, value_parser = parse_min_free_gb)]
     min_free_gb: f64,
     /// Projected write volume per claim, in bytes: WAL and archive, plus the
     /// wave file's and sidecar's records when they are on the measured volume.
@@ -201,6 +201,15 @@ fn parse_target_fold(raw: &str) -> Result<AtomFoldMode, String> {
 fn parse_cse(raw: &str) -> Result<CompoundSourceEdges, String> {
     CompoundSourceEdges::parse_value(raw)
         .ok_or_else(|| format!("unknown setting {raw:?}; one of frozen, excluded"))
+}
+
+/// `f64` parses "nan", and a NaN floor compares as no floor at all.
+fn parse_min_free_gb(raw: &str) -> Result<f64, String> {
+    let gb: f64 = raw.parse().map_err(|e| format!("{e}"))?;
+    if gb.is_nan() {
+        return Err("the free-space floor must be a number of GB, not NaN".to_string());
+    }
+    Ok(gb)
 }
 
 fn parse_role(raw: &str) -> Result<WaveRole, String> {
@@ -823,5 +832,28 @@ async fn run_vacate_batches(
     match errors {
         0 => Ok(()),
         n => Err(RunError::ClaimErrors(n)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nan_free_space_floor_is_refused_at_the_command_line() {
+        let parse = |v: &str| {
+            let floor = format!("--min-free-gb={v}");
+            Cli::try_parse_from(["recompute_betp", "--dry-run", floor.as_str()])
+        };
+        for nan in ["nan", "NaN", "-nan"] {
+            let err = parse(nan).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains("not NaN"), "`{nan}` gave: {err}");
+        }
+        // CALIBRATION: the same line with a number parses, and is the floor.
+        assert_eq!(parse("12.5").expect("a number parses").min_free_gb, 12.5);
+        assert_eq!(
+            parse("0").expect("no floor, said explicitly").min_free_gb,
+            0.0
+        );
     }
 }

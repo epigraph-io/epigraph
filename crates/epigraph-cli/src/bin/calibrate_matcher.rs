@@ -470,13 +470,22 @@ fn load_claims(dir: &std::path::Path) -> anyhow::Result<HashMap<u64, ClaimRow>> 
             out.insert(row.id, row);
         }
     }
+    anyhow::ensure!(
+        !out.is_empty(),
+        "no SciFact claims in {}: nothing to calibrate, and no report is written",
+        dir.display()
+    );
     Ok(out)
 }
 
 // ── Pair construction ──────────────────────────────────────────────────────
 
+/// The labelled pairs. Each unordered pair of two different claims appears at
+/// most once, in the first bucket it qualifies for: positive, then hard
+/// negative, then easy negative.
 fn build_pairs(claims: &HashMap<u64, ClaimRow>, easy_neg_count: usize, seed: u64) -> Vec<Pair> {
     let mut pairs: Vec<Pair> = Vec::new();
+    let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
 
     // Index claims by (doc_id, sentence_set, label) for positive pairs.
     let mut by_evidence: HashMap<(String, Vec<usize>, String), Vec<u64>> = HashMap::new();
@@ -509,17 +518,18 @@ fn build_pairs(claims: &HashMap<u64, ClaimRow>, easy_neg_count: usize, seed: u64
         for i in 0..ids.len() {
             for j in (i + 1)..ids.len() {
                 let (a, b) = canonical(ids[i], ids[j]);
-                pairs.push(Pair {
-                    a,
-                    b,
-                    bucket: Bucket::Positive,
-                });
+                if a != b && seen.insert((a, b)) {
+                    pairs.push(Pair {
+                        a,
+                        b,
+                        bucket: Bucket::Positive,
+                    });
+                }
             }
         }
     }
 
     // Hard negatives: same doc, opposite labels on overlapping sentences.
-    let mut hard_seen: BTreeSet<(u64, u64)> = BTreeSet::new();
     for entries in by_doc_label.values() {
         for i in 0..entries.len() {
             for j in (i + 1)..entries.len() {
@@ -533,7 +543,7 @@ fn build_pairs(claims: &HashMap<u64, ClaimRow>, easy_neg_count: usize, seed: u64
                     continue;
                 }
                 let (a, b) = canonical(*id1, *id2);
-                if hard_seen.insert((a, b)) {
+                if a != b && seen.insert((a, b)) {
                     pairs.push(Pair {
                         a,
                         b,
@@ -551,10 +561,15 @@ fn build_pairs(claims: &HashMap<u64, ClaimRow>, easy_neg_count: usize, seed: u64
         v
     };
     let mut rng = SplitMix64::new(seed);
-    let mut easy_seen: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut easy = 0usize;
     let mut attempts = 0usize;
-    let max_attempts = easy_neg_count * 50;
-    while easy_seen.len() < easy_neg_count && attempts < max_attempts {
+    // No claims, nothing to draw from (the draw below is modulo their count).
+    let max_attempts = if ids.is_empty() {
+        0
+    } else {
+        easy_neg_count * 50
+    };
+    while easy < easy_neg_count && attempts < max_attempts {
         attempts += 1;
         let i = rng.next_u64() as usize % ids.len();
         let j = rng.next_u64() as usize % ids.len();
@@ -569,7 +584,8 @@ fn build_pairs(claims: &HashMap<u64, ClaimRow>, easy_neg_count: usize, seed: u64
             continue;
         }
         let (a, b) = canonical(id_a, id_b);
-        if easy_seen.insert((a, b)) {
+        if seen.insert((a, b)) {
+            easy += 1;
             pairs.push(Pair {
                 a,
                 b,
@@ -623,6 +639,22 @@ fn text_hash(text: &str) -> String {
     format!("{:016x}", h.finish())
 }
 
+/// The cache at `path`, or an empty one when there is no file. A file that does
+/// not parse is an error: the cache is rewritten after a fetch, so reading it as
+/// empty would replace embeddings that were paid for.
+fn load_cache(path: &Path) -> anyhow::Result<EmbeddingCache> {
+    if !path.exists() {
+        return Ok(EmbeddingCache::default());
+    }
+    serde_json::from_reader(BufReader::new(File::open(path)?)).map_err(|e| {
+        anyhow::anyhow!(
+            "the embedding cache {} is not readable ({e}); it was left as it is. Repair it, \
+             move it aside, or name another with --cache",
+            path.display()
+        )
+    })
+}
+
 async fn openai_embeddings(
     claims: &HashMap<u64, ClaimRow>,
     referenced: &BTreeSet<u64>,
@@ -634,15 +666,10 @@ async fn openai_embeddings(
         "OpenAI model: {model} (native dim {dim}, cache {})",
         cache_path.display()
     );
-    let mut cache: EmbeddingCache = if cache_path.exists() {
-        let file = File::open(cache_path)?;
-        serde_json::from_reader(BufReader::new(file)).unwrap_or_default()
-    } else {
-        if let Some(parent) = cache_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        EmbeddingCache::default()
-    };
+    let mut cache = load_cache(cache_path)?;
+    if let Some(parent) = cache_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
 
     // Plan the work: which texts need fresh embeddings?
     let mut id_to_text: HashMap<u64, String> = HashMap::new();
@@ -986,5 +1013,136 @@ impl SplitMix64 {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch directory, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("calibrate-matcher-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).expect("scratch dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn claims(rows: &[&str]) -> HashMap<u64, ClaimRow> {
+        rows.iter()
+            .map(|r| serde_json::from_str::<ClaimRow>(r).expect("fixture row"))
+            .map(|r| (r.id, r))
+            .collect()
+    }
+
+    fn listed(pairs: &[Pair]) -> Vec<(u64, u64, Bucket)> {
+        let mut v: Vec<_> = pairs.iter().map(|p| (p.a, p.b, p.bucket)).collect();
+        v.sort_by_key(|(a, b, _)| (*a, *b));
+        v
+    }
+
+    /// Claims 1 and 2 share two evidence sets AND disagree on a third; claim 1
+    /// repeats one of its own sets and carries both labels on one sentence;
+    /// claims 1 and 3 disagree twice.
+    #[test]
+    fn a_pair_is_counted_once_and_never_with_itself() {
+        let set = claims(&[
+            r#"{"id":1,"claim":"a","cited_doc_ids":[7],"evidence":{"7":[
+                {"sentences":[0],"label":"SUPPORT"},{"sentences":[0],"label":"SUPPORT"},
+                {"sentences":[1],"label":"SUPPORT"},{"sentences":[2],"label":"SUPPORT"},
+                {"sentences":[2],"label":"CONTRADICT"}]}}"#,
+            r#"{"id":2,"claim":"b","cited_doc_ids":[7],"evidence":{"7":[
+                {"sentences":[0],"label":"SUPPORT"},{"sentences":[1],"label":"SUPPORT"},
+                {"sentences":[2],"label":"CONTRADICT"}]}}"#,
+            r#"{"id":3,"claim":"c","cited_doc_ids":[7],"evidence":{"7":[
+                {"sentences":[0,5],"label":"CONTRADICT"},
+                {"sentences":[1,5],"label":"CONTRADICT"}]}}"#,
+        ]);
+        assert_eq!(
+            listed(&build_pairs(&set, 10, 1)),
+            vec![
+                (1, 2, Bucket::Positive),
+                (1, 3, Bucket::HardNegative),
+                (2, 3, Bucket::HardNegative),
+            ]
+        );
+    }
+
+    /// CALIBRATION for the rewritten easy loop: disjoint claims still give easy
+    /// negatives, each once, up to the requested count.
+    #[test]
+    fn easy_negatives_are_still_drawn_up_to_the_count() {
+        let set = claims(&[
+            r#"{"id":1,"claim":"a","cited_doc_ids":[1]}"#,
+            r#"{"id":2,"claim":"b","cited_doc_ids":[2]}"#,
+            r#"{"id":3,"claim":"c","cited_doc_ids":[3]}"#,
+        ]);
+        assert_eq!(
+            listed(&build_pairs(&set, 10, 1)),
+            vec![
+                (1, 2, Bucket::EasyNegative),
+                (1, 3, Bucket::EasyNegative),
+                (2, 3, Bucket::EasyNegative),
+            ]
+        );
+        assert_eq!(build_pairs(&set, 2, 1).len(), 2);
+    }
+
+    #[test]
+    fn no_claims_is_no_pairs_and_a_named_error_not_a_panic() {
+        assert!(build_pairs(&HashMap::new(), 10, 1).is_empty());
+
+        let dir = Scratch::new();
+        for name in [
+            "claims_train.jsonl",
+            "claims_dev.jsonl",
+            "claims_test.jsonl",
+        ] {
+            std::fs::write(dir.path().join(name), "").expect("empty split");
+        }
+        let err = load_claims(dir.path()).err().expect("no claims is refused");
+        assert!(err.to_string().contains("no SciFact claims"), "{err}");
+    }
+
+    /// Through the function that rewrites the cache, with no claim to embed, so
+    /// nothing is fetched.
+    #[tokio::test]
+    async fn a_corrupt_cache_is_refused_and_left_alone() {
+        let dir = Scratch::new();
+        let path = dir.path().join("cache.json");
+        let run = || async {
+            openai_embeddings(
+                &HashMap::new(),
+                &BTreeSet::new(),
+                "text-embedding-3-small",
+                &path,
+            )
+            .await
+        };
+        for corrupt in ["", r#"{"by_text_hash":{"00":[0.1,0."#] {
+            std::fs::write(&path, corrupt).expect("write");
+            let err = run().await.expect_err("a corrupt cache is refused");
+            assert!(err.to_string().contains("not readable"), "{err}");
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), corrupt);
+        }
+        // CALIBRATION: a well-formed cache, and no cache, are accepted.
+        std::fs::write(&path, r#"{"by_text_hash":{"00":[0.1]}}"#).expect("write");
+        assert!(run().await.expect("a good cache").is_empty());
+        std::fs::remove_file(&path).expect("remove");
+        assert!(run().await.expect("no cache yet").is_empty());
     }
 }
