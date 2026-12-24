@@ -1570,7 +1570,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "event.rs",
         "log_bounds",
-        "READ of positions in the event log (migration 448): the snapshot horizon, the highest \
+        "READ of positions in the event log (migration 478): the snapshot horizon, the highest \
          `events.written_xact` below it, and the transaction and `graph_version` where the page's \
          scan budget ends. The horizon moves with every write \
          transaction in the cluster. By replaying cursors, a caller can learn how many hidden \

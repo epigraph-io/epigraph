@@ -1792,7 +1792,7 @@ events naming that group's readable claims.
   if no consumer reports an error: a cursor ahead of the log is refused only
   until the transaction counter catches up with it, and from then on it skips
   events silently. After a `pg_dump` is restored into a different cluster, also
-  repair the rows as the header of `migrations/448_events_written_xact.sql`
+  repair the rows as the header of `migrations/478_events_written_xact.sql`
   says.
 
 The older `(since, after_id)` cursor is not commit-ordered: an event that
