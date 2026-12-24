@@ -2018,6 +2018,34 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_claim_tenancy_by_ids", 86),
     ("epigraph_is_instance_admin", 83),
     ("epigraph_group_roster_admits_principal", 92),
+    // 074, the two generic BEFORE INSERT stamps. Under a non-member owner the
+    // derived one reads `claims` through the row policies: a parent the owner
+    // cannot see is "not found", so the insert is refused TEN04 (loud), as a
+    // write onto a nonexistent claim would be. The root one reads no table; it
+    // is checked because it is a definer the re-own names.
+    ("epigraph_derived_require_tenancy", 74),
+    ("epigraph_root_require_tenancy", 74),
+    // 077 (re-owned by 092 too), the creator arm of the group policies. Under a
+    // non-member owner its `groups` read is policy-filtered, so a group that
+    // policy hides answers false (closed): its creator cannot seat the first
+    // member.
+    ("epigraph_is_group_creator", 77),
+    // 077 (re-owned by 105 too), the first-write provisioning of an agent's
+    // personal group. Under a non-member owner its reads and INSERTs run under
+    // the row policies, so a first write errors instead of seating the agent
+    // (loud).
+    ("epigraph_ensure_personal_group", 77),
+    // 077, the agent row of an OAuth principal. Under a non-member owner its
+    // `agents` upsert is policy-checked, so a principal's first login errors
+    // (loud).
+    ("epigraph_provision_oauth_agent", 77),
+    // 106, the community roster verbs. Both decide from `group_memberships`
+    // rows the caller cannot see. Under a non-member owner that roster is
+    // policy-filtered, so "is the owner a removed member" and "is there another
+    // admin" are answered from a partial roster (106's own ownership note):
+    // a wrong decision and not only an error, so it must not go unchecked.
+    ("epigraph_community_add_member", 106),
+    ("epigraph_community_remove_member", 106),
     // 107, operator-scoped ownership. Deferred for the same structural reason
     // as 092. All fail CLOSED under a non-member owner: the two reads
     // (`epigraph_operator_actor`, `epigraph_operator_of_author`) read no link
@@ -3989,6 +4017,93 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
 /// checked. Module scope so the tests can hold it against
 /// [`DEFERRED_DEFINER_FUNCTIONS`] (backlog a2b079a1).
 const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
+    // 118: the privileged-session predicate. The application role's own
+    // statements call it through SECURITY INVOKER trigger bodies
+    // (`match_candidates`, `agents`), so without EXECUTE those writes are 42501.
+    (
+        "epigraph_lockdown_privileged",
+        "public.epigraph_lockdown_privileged()",
+        true,
+    ),
+    // 118: the credential definers. 118 leaves the application role no direct
+    // UPDATE or DELETE on the credential tables, so the login, token, session,
+    // client-link and agent-key paths call these as the request DSN: without
+    // EXECUTE every login and token refresh fails 42501.
+    (
+        "epigraph_refresh_token_check",
+        "public.epigraph_refresh_token_check(bytea)",
+        true,
+    ),
+    (
+        "epigraph_refresh_token_rotate",
+        "public.epigraph_refresh_token_rotate(bytea, bytea, timestamptz)",
+        true,
+    ),
+    (
+        "epigraph_refresh_token_revoke",
+        "public.epigraph_refresh_token_revoke(uuid, text)",
+        true,
+    ),
+    (
+        "epigraph_refresh_token_revoke_by_hash",
+        "public.epigraph_refresh_token_revoke_by_hash(bytea)",
+        true,
+    ),
+    (
+        "epigraph_refresh_token_revoke_client",
+        "public.epigraph_refresh_token_revoke_client(uuid)",
+        true,
+    ),
+    (
+        "epigraph_oauth_code_consume",
+        "public.epigraph_oauth_code_consume(bytea)",
+        true,
+    ),
+    (
+        "epigraph_oauth_session_to_consent",
+        "public.epigraph_oauth_session_to_consent(text, text, uuid, text[])",
+        true,
+    ),
+    (
+        "epigraph_oauth_session_take",
+        "public.epigraph_oauth_session_take(text)",
+        true,
+    ),
+    (
+        "epigraph_oauth_client_lock_for_link",
+        "public.epigraph_oauth_client_lock_for_link(uuid)",
+        true,
+    ),
+    (
+        "epigraph_oauth_client_link_agent",
+        "public.epigraph_oauth_client_link_agent(uuid, uuid)",
+        true,
+    ),
+    (
+        "epigraph_agent_key_set_status",
+        "public.epigraph_agent_key_set_status(uuid, text, text, uuid)",
+        true,
+    ),
+    // 118: the reuse response, reached only from the check and rotate definers
+    // as their owner. 118 grants it to no one.
+    (
+        "epigraph_refresh_token_on_reuse",
+        "public.epigraph_refresh_token_on_reuse(bytea)",
+        false,
+    ),
+    // 118 granted the approval to the application role; 188 revoked it, and
+    // 348's owner-naming overload never had it: approving a client is a
+    // maintenance act.
+    (
+        "epigraph_oauth_client_approve",
+        "public.epigraph_oauth_client_approve(uuid, text[], uuid)",
+        false,
+    ),
+    (
+        "epigraph_oauth_client_approve",
+        "public.epigraph_oauth_client_approve(uuid, text[], uuid, uuid)",
+        false,
+    ),
     // 472: what an analysis's conclusions decide. It answers for any claim id,
     // so only the maintenance-owned definers and the operator tools call it.
     (
@@ -5365,7 +5480,7 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
 ];
 
 /// The EXECUTE grants to `epigraph_app` of the definers in
-/// [`OPERATOR_FUNCTION_GRANTS`] (migration 107's first, then every deferred
+/// [`OPERATOR_FUNCTION_GRANTS`] (migrations 107's and 118's, then every deferred
 /// definer from 161 on that is not a trigger), which the ownership check above
 /// does not see. Returns the number of failing checks.
 ///
@@ -5395,7 +5510,8 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
 ///   The FAIL lines below are worded for any entry, and point there.
 ///
 /// Each function is checked only when it exists (the same deferral as
-/// [`DEFERRED_DEFINER_FUNCTIONS`]), and the whole check only when the app role
+/// [`DEFERRED_DEFINER_FUNCTIONS`], announced by a NOTE the same way), and the
+/// whole check only when the app role
 /// exists — with no `epigraph_app` there is no grant to be wrong.
 async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize> {
     const APP_ROLE: &str = "epigraph_app";
@@ -5432,6 +5548,13 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
                     "NOTE: skipping the EXECUTE check for {signature}: public.{name} exists, but \
                      not with that signature (the migration that installs it is not applied \
                      yet, or the register drifted). That signature is UNCHECKED, not passing."
+                );
+            } else {
+                eprintln!(
+                    "NOTE: skipping the EXECUTE check for {signature}: the function does not \
+                     exist on this database (the migration that installs it is not applied \
+                     yet, or a later one dropped it). Until it exists this grant is \
+                     UNCHECKED, not passing."
                 );
             }
             continue;
@@ -6063,9 +6186,8 @@ async fn print_offenders(pool: &PgPool, table: &str) -> anyhow::Result<()> {
 /// * a register entry is re-owned by no migration (a typo or a dead entry), or
 ///   a deferred entry names a migration that does not re-own it;
 /// * an exemption is stale, overlaps the register, or no longer holds its
-///   reason (an "invoker" is now `SECURITY DEFINER`; a "pre-register" definer is
-///   re-owned again by a migration after 110, or was added to the frozen
-///   baseline; a "dropped" body is not dropped).
+///   reason (an "invoker" is now `SECURITY DEFINER`; a "dropped" body is not
+///   dropped).
 ///
 /// The static scan matches on a NORMALISED text (comments stripped, lowercased,
 /// whitespace collapsed), so `owner to`, `OWNER  TO` and a line-broken
@@ -6155,51 +6277,6 @@ mod definer_register_tests {
         "epigraph_visibility_act_block",
         "epigraph_share_readers_losing",
     ];
-
-    /// `SECURITY DEFINER` bodies re-owned ONLY by migrations at or below 110,
-    /// before every re-own was expected to be registered here. Each still needs
-    /// its own stake judgement (what a non-member owner breaks, and in which
-    /// direction) before it moves into [`DEFERRED_DEFINER_FUNCTIONS`]. FROZEN:
-    /// the list may only shrink, and `pre_register_definers_stay_frozen` fails
-    /// as soon as a migration after 110 re-owns one of them again, which forces
-    /// that judgement at the point the body changes.
-    const PRE_REGISTER_DEFINERS: &[&str] = &[
-        // Keep in step with PRE_REGISTER_BASELINE: an entry may be removed from
-        // both, never added to either.
-        "epigraph_derived_require_tenancy",
-        "epigraph_root_require_tenancy",
-        // epigraph_is_group_admin: re-stated and re-owned by 346 (moved to
-        // DEFERRED_DEFINER_FUNCTIONS with its stake).
-        // epigraph_live_memberships: re-stated and re-owned by 164 (moved to
-        // DEFINER_FUNCTIONS with its stake).
-        "epigraph_is_group_creator",
-        "epigraph_ensure_personal_group",
-        "epigraph_provision_oauth_agent",
-        "epigraph_community_add_member",
-        "epigraph_community_remove_member",
-    ];
-
-    /// [`PRE_REGISTER_DEFINERS`] as it stood when the ratchet landed (nine
-    /// names). NEVER ADD TO THIS LIST. It exists so the "may only shrink" rule
-    /// is enforced rather than documented: moving a registered definer out of
-    /// [`DEFERRED_DEFINER_FUNCTIONS`] into [`PRE_REGISTER_DEFINERS`] leaves the
-    /// union of all lists unchanged (so neither the static scan nor the catalog
-    /// test notices), and silently drops that body from `verify`'s pre-flight.
-    /// `pre_register_definers_only_shrink` fails on any name not listed here.
-    const PRE_REGISTER_BASELINE: [&str; 9] = [
-        "epigraph_derived_require_tenancy",
-        "epigraph_root_require_tenancy",
-        "epigraph_is_group_admin",
-        "epigraph_live_memberships",
-        "epigraph_is_group_creator",
-        "epigraph_ensure_personal_group",
-        "epigraph_provision_oauth_agent",
-        "epigraph_community_add_member",
-        "epigraph_community_remove_member",
-    ];
-
-    /// Last migration version whose re-owns may go unregistered.
-    const PRE_REGISTER_CEILING: i64 = 110;
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.
     const DROPPED: &[(&str, i64)] = &[
@@ -6440,7 +6517,6 @@ mod definer_register_tests {
         let register = register();
         let exempt: BTreeSet<&str> = INVOKER_EXEMPT
             .iter()
-            .chain(PRE_REGISTER_DEFINERS)
             .copied()
             .chain(DROPPED.iter().map(|(n, _)| *n))
             .collect();
@@ -6489,9 +6565,8 @@ mod definer_register_tests {
         let migs = migrations();
         let reowned = reowned(&migs);
         let register = register();
-        let lists: [(&str, Vec<&str>); 3] = [
+        let lists: [(&str, Vec<&str>); 2] = [
             ("INVOKER_EXEMPT", INVOKER_EXEMPT.to_vec()),
-            ("PRE_REGISTER_DEFINERS", PRE_REGISTER_DEFINERS.to_vec()),
             ("DROPPED", DROPPED.iter().map(|(n, _)| *n).collect()),
         ];
         let mut seen = BTreeSet::new();
@@ -6525,29 +6600,6 @@ mod definer_register_tests {
                  or ALTER ({file}: {header:?}) does not declare SECURITY INVOKER; if it is now a \
                  definer, register it in DEFERRED_DEFINER_FUNCTIONS with its stake and drop it \
                  from INVOKER_EXEMPT"
-            );
-        }
-    }
-
-    #[test]
-    fn pre_register_definers_stay_frozen() {
-        let migs = migrations();
-        let reowned = reowned(&migs);
-        for name in PRE_REGISTER_DEFINERS {
-            let later: Vec<i64> = reowned
-                .get(*name)
-                .map(|v| {
-                    v.iter()
-                        .copied()
-                        .filter(|v| *v > PRE_REGISTER_CEILING)
-                        .collect()
-                })
-                .unwrap_or_default();
-            assert!(
-                later.is_empty(),
-                "public.{name} is exempt only as a pre-register re-own (at or below \
-                 {PRE_REGISTER_CEILING}), but migration(s) {later:?} re-own it again; judge its \
-                 stake and move it into DEFERRED_DEFINER_FUNCTIONS"
             );
         }
     }
@@ -6602,7 +6654,6 @@ mod definer_register_tests {
         let listed: BTreeSet<&str> = register()
             .into_iter()
             .chain(INVOKER_EXEMPT.iter().copied())
-            .chain(PRE_REGISTER_DEFINERS.iter().copied())
             .filter(|n| !dedicated.contains(n))
             .filter(|n| !ledger_owned.contains(n))
             .collect();
@@ -6684,19 +6735,6 @@ mod definer_register_tests {
              {definer_exempt:?}; register each in DEFERRED_DEFINER_FUNCTIONS with its stake and \
              drop it from INVOKER_EXEMPT"
         );
-    }
-
-    #[test]
-    fn pre_register_definers_only_shrink() {
-        for name in PRE_REGISTER_DEFINERS {
-            assert!(
-                PRE_REGISTER_BASELINE.contains(name),
-                "public.{name} was added to PRE_REGISTER_DEFINERS, which may only shrink. A \
-                 definer re-owned after the register existed must be registered in \
-                 DEFERRED_DEFINER_FUNCTIONS with its stake; moving it into the baseline \
-                 removes it from verify's ownership pre-flight"
-            );
-        }
     }
 
     #[test]
@@ -7242,7 +7280,8 @@ mod definer_register_tests {
     /// From this migration on, every [`DEFERRED_DEFINER_FUNCTIONS`] entry has
     /// an EXECUTE expectation in [`OPERATOR_FUNCTION_GRANTS`] or is a named
     /// exemption below. 161 is where the register was last audited complete;
-    /// the earlier deferred definers predate it and are not held to it.
+    /// the earlier deferred definers predate it and are not held to it, except
+    /// 118's ([`every_118_definer_has_an_execute_expectation`]).
     const GRANT_REGISTER_COMPLETE_FROM: i64 = 161;
 
     /// Deferred definers from [`GRANT_REGISTER_COMPLETE_FROM`] on with no
@@ -7422,6 +7461,25 @@ mod definer_register_tests {
              EXECUTE it (read the migration's GRANT/REVOKE), so `verify` reports a stray \
              or a missing application-role grant; a trigger function goes in \
              GRANT_EXEMPT_TRIGGERS instead"
+        );
+    }
+
+    /// 118's credential definers are the only way the request DSN rotates,
+    /// revokes or consumes a credential, so each carries an EXECUTE
+    /// expectation although it predates [`GRANT_REGISTER_COMPLETE_FROM`].
+    #[test]
+    fn every_118_definer_has_an_execute_expectation() {
+        let granted = granted_function_names();
+        let of_118: Vec<&str> = DEFERRED_DEFINER_FUNCTIONS
+            .iter()
+            .filter(|(_, version)| *version == 118)
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(of_118.len(), 13, "118 re-owns 13 definers: {of_118:?}");
+        let missing: Vec<&&str> = of_118.iter().filter(|n| !granted.contains(*n)).collect();
+        assert!(
+            missing.is_empty(),
+            "118 definers with no EXECUTE expectation in OPERATOR_FUNCTION_GRANTS: {missing:?}"
         );
     }
 

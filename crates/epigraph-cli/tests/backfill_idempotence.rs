@@ -1388,6 +1388,101 @@ async fn verify_checks_the_operator_function_grants_to_the_app_role(pool: PgPool
     );
 }
 
+/// `verify` covers the seven definers of 074, 077 and 106, and the application
+/// role's EXECUTE on migration 118's functions, and says so when a registered
+/// function is absent.
+///
+/// CALIBRATION: at head `verify` passes and skips no EXECUTE check, so every
+/// NOTE and FAIL below is caused by the change made just before it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn verify_covers_the_early_definers_and_the_118_grants(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    seed_undeclared_claim(&pool, agent, "ordinary").await;
+    let (code, stderr) = run_backfill(&pool, &["run", "--legacy-owner", "operator"]).await;
+    assert_eq!(code, 0, "baseline run must pass; stderr:\n{stderr}");
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(
+        code, 0,
+        "CALIBRATION: verify passes at head; stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("skipping the EXECUTE check"),
+        "CALIBRATION: every registered signature exists at head; stderr:\n{stderr}"
+    );
+
+    // Each definer, owned by a role outside `epigraph_maintenance`, is named.
+    let definers = [
+        "epigraph_derived_require_tenancy()",
+        "epigraph_root_require_tenancy()",
+        "epigraph_is_group_creator(uuid)",
+        "epigraph_ensure_personal_group(uuid)",
+        "epigraph_provision_oauth_agent(bytea, text, text)",
+        "epigraph_community_add_member(uuid, uuid, uuid)",
+        "epigraph_community_remove_member(uuid, uuid, uuid)",
+    ];
+    async fn own(pool: &PgPool, signatures: &[&str], owner: &str) {
+        for sig in signatures {
+            sqlx::query(&format!("ALTER FUNCTION public.{sig} OWNER TO {owner}"))
+                .execute(pool)
+                .await
+                .unwrap_or_else(|e| panic!("re-own {sig}: {e}"));
+        }
+    }
+    own(&pool, &definers, "epigraph_app").await;
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(code, 1, "misowned definers fail verify; stderr:\n{stderr}");
+    for sig in &definers {
+        let name = &sig[..sig.find('(').expect("a signature")];
+        assert!(
+            stderr.contains(&format!("FAIL: public.{name} is owned by 'epigraph_app'")),
+            "verify must name {name}; stderr:\n{stderr}"
+        );
+    }
+    own(&pool, &definers, "epigraph_maintenance").await;
+
+    // Both directions of 118's grants: a request-path function the application
+    // role lost, and the approval that is a maintenance act.
+    for stmt in [
+        "REVOKE EXECUTE ON FUNCTION public.epigraph_refresh_token_check(bytea) FROM epigraph_app",
+        "REVOKE EXECUTE ON FUNCTION public.epigraph_lockdown_privileged() FROM epigraph_app",
+        "GRANT EXECUTE ON FUNCTION \
+         public.epigraph_oauth_client_approve(uuid, text[], uuid, uuid) TO epigraph_app",
+    ] {
+        sqlx::query(stmt).execute(&pool).await.expect(stmt);
+    }
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(code, 1, "grant drift fails verify; stderr:\n{stderr}");
+    for line in [
+        "epigraph_app cannot EXECUTE public.epigraph_refresh_token_check(bytea)",
+        "epigraph_app cannot EXECUTE public.epigraph_lockdown_privileged()",
+        "epigraph_app CAN EXECUTE public.epigraph_oauth_client_approve(uuid, text[], uuid, uuid)",
+    ] {
+        assert!(stderr.contains(line), "missing `{line}`; stderr:\n{stderr}");
+    }
+    for stmt in [
+        "GRANT EXECUTE ON FUNCTION public.epigraph_refresh_token_check(bytea) TO epigraph_app",
+        "GRANT EXECUTE ON FUNCTION public.epigraph_lockdown_privileged() TO epigraph_app",
+        "REVOKE EXECUTE ON FUNCTION \
+         public.epigraph_oauth_client_approve(uuid, text[], uuid, uuid) FROM epigraph_app",
+        // An absent function: skipped, and announced.
+        "DROP FUNCTION public.epigraph_refresh_token_revoke_by_hash(bytea)",
+    ] {
+        sqlx::query(stmt).execute(&pool).await.expect(stmt);
+    }
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(
+        code, 0,
+        "an absent function is not a failure; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "NOTE: skipping the EXECUTE check for \
+             public.epigraph_refresh_token_revoke_by_hash(bytea): the function does not exist"
+        ),
+        "verify must say the grant is unchecked; stderr:\n{stderr}"
+    );
+}
+
 // The F-089-D fragment repair (the fragment entity of `run --entity`), its strict
 // and platform `verify` counts and the provenance-key offender listing
 // (backlog d5e6575c) were pinned here until migration 354 dropped the
