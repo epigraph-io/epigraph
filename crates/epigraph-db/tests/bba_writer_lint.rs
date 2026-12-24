@@ -53,9 +53,8 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ("crates/epigraph-service/src/ds_auto.rs", "wire_evidence_on_status_frame", 1, "the file_on arm of auto_wire_ds_update_filed_on (the row above): the evidence BBA on a hypothesis's status frame; a compound guard in that caller covers it"),
     ("crates/epigraph-service/src/ds_auto.rs", "wire_single_batch_entry", 1, "SPEC §4.1 W5: ingest atom BBA; PR-W3 keys it to the atom's evidence row"),
     // --- scripts ------------------------------------------------------------
-    ("scripts/backfill_intra_source_evidence_discount.py", "execute_backfill", 1, "SPEC §4.1 W13 script: rewrites source_strength; skips retracted rows and values a run may already have discounted, and commits only after the affected-claims file is written"),
+    ("scripts/backfill_intra_source_evidence_discount.py", "execute_backfill", 1, "SPEC §4.1 W13 script: rewrites source_strength; writes only live auto_wire rows, skips values a run may already have discounted, and commits only after the affected-claims file is written"),
     ("scripts/backfill_locality_tag.py", "<module>", 2, "rewrites the locality_tag metadata column of live rows only; masses untouched"),
-    ("scripts/backfill_source_strength.py", "execute_backfill", 2, "SPEC §4.1 W13 script: rewrites source_strength (alpha) of live untyped auto_wire rows only, and refuses to run while a NULL could be deliberate"),
     ("scripts/e2e/probe-batch-h.sh", "<file>", 1, "end-to-end probe seeding one BBA in its own throwaway database"),
     ("scripts/link_mass_function_evidence.py", "<module>", 3, "SPEC §4.1 W13 script: rewrites evidence_id only (masses untouched): the exact evidence-slot link, the single-candidate link, and the undo's revert to NULL of the links one run recorded"),
     ("scripts/migrate_provenance_bba.py", "migrate", 1, "SPEC §4.1 W13 script: inserts truth_value seed BBAs; its batch selection leaves out the vacuous 0.5 pairs it never wrote"),
@@ -360,7 +359,9 @@ fn the_spec_named_writers_are_measured() {
         "crates/epigraph-service/src/ds_auto.rs",
         "scripts/migrate_provenance_bba.py",
         "scripts/link_mass_function_evidence.py",
-        "scripts/backfill_source_strength.py",
+        // SPEC §4.1 W13 also names `scripts/backfill_source_strength.py`. No
+        // NULL-strength row can be shown to need a value, so its write path was
+        // removed (backlog a4bfb534): it is a read-only report now.
         "scripts/backfill_intra_source_evidence_discount.py",
         // SPEC §4.1 W13 also names `scripts/migrate_mixed_bbas.py`. It ran
         // once (commit 2d67ad99e records its --execute) and was deleted as a
