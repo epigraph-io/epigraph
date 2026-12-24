@@ -57,13 +57,21 @@
 //! `{"locked": true}` and exits 0 without touching anything.
 //! `--report-only` prints `{"pending", "stuck", "oldest_age_s"}` from the same
 //! pending set, and `{"unwalked", "oldest_unwalked_age_s"}` for the publicize
-//! and share acts whose follow-up has not finished, in one object, in a READ
-//! ONLY transaction. It takes no lock, so the staleness check can run beside a
+//! and share acts whose follow-up has not finished, and `{"waiting",
+//! "oldest_waiting_age_s"}` for those of them that wait for an open client
+//! transaction, in one object, in a READ ONLY transaction. It takes no lock, so the staleness check can run beside a
 //! replay.
 //!
 //! The follow-up of a publicize or share repairs a bounded number of claims per
 //! run. An act that reaches more is counted under `continued`, not as a
 //! failure, and the next run goes on from where this one stopped.
+//!
+//! A client transaction that was open when a value changed can still commit a
+//! belief derived from the value before, so an act is answered only after such
+//! transactions have ended and a further walk changed nothing. Until then it is
+//! listed under `waiting` with the server processes it waits for, and holds up
+//! no other act. One that has waited an hour makes the run exit non-zero
+//! (status 2) until the transaction ends; there is nothing to retire.
 //!
 //! # `edge_retract` (migration 120) and the one-shot legacy sweep
 //!
@@ -133,10 +141,38 @@ struct Cli {
     replayed_by: String,
 
     /// Print the backlog as JSON `{"pending", "stuck", "oldest_age_s",
-    /// "unwalked", "oldest_unwalked_age_s"}` and exit, in a READ ONLY transaction: nothing is replayed, retired or
+    /// "unwalked", "oldest_unwalked_age_s", "waiting", "oldest_waiting_age_s"}`
+    /// and exit, in a READ ONLY transaction: nothing is replayed, retired or
     /// written. Takes no lock, so the staleness check can run beside a replay.
     #[arg(long, conflicts_with = "retire")]
     report_only: bool,
+}
+
+/// How long the repair of a publicize or share may wait for an open client
+/// transaction before the run reports it and exits non-zero, in seconds.
+const WAITING_REPORTED_AFTER_S: i64 = 3_600;
+
+/// What to tell the operator about the acts that have waited too long; `None`
+/// when none has.
+fn overdue_waits(waiting: &[epigraph_db::repos::admin_cascade::WaitingAct]) -> Option<String> {
+    let overdue: Vec<String> = waiting
+        .iter()
+        .filter(|w| w.waited_s >= WAITING_REPORTED_AFTER_S)
+        .map(|w| {
+            format!(
+                "act {} has waited {} s for server process(es) {:?}",
+                w.act_event_id, w.waited_s, w.pids
+            )
+        })
+        .collect();
+    (!overdue.is_empty()).then(|| {
+        format!(
+            "{}: a client transaction open that long can still commit a belief derived from an \
+             earlier value; end it (pg_stat_activity names it), and the next run finishes the \
+             repair",
+            overdue.join("; ")
+        )
+    })
 }
 
 #[tokio::main]
@@ -298,7 +334,32 @@ async fn main() -> anyhow::Result<()> {
             report.stuck.len(),
             cli.max_failures
         );
+    }
+    let overdue = overdue_waits(&report.waiting);
+    if let Some(message) = &overdue {
+        eprintln!("{message}");
+    }
+    if !report.stuck.is_empty() || overdue.is_some() {
         std::process::exit(2);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_act_is_reported_once_it_has_waited_an_hour() {
+        let act = |waited_s, pid| epigraph_db::repos::admin_cascade::WaitingAct {
+            act_event_id: uuid::Uuid::from_u128(pid as u128),
+            waited_s,
+            pids: vec![pid],
+        };
+        assert_eq!(overdue_waits(&[]), None);
+        assert_eq!(overdue_waits(&[act(3_599, 11)]), None);
+        let message = overdue_waits(&[act(3_600, 22), act(3_599, 11)]).expect("overdue");
+        assert!(message.contains("[22]"), "{message}");
+        assert!(!message.contains("[11]"), "{message}");
+    }
 }

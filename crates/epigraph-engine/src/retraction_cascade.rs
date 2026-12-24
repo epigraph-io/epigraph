@@ -121,7 +121,11 @@
 //! because one stored after the act can carry a value read before it. It does
 //! so in passes of up to [`MAX_REPLAY_DOWNSTREAM`] claims, one per run, sources
 //! before targets across the passes too; each pass commits, with the claims
-//! the next one starts from ([`left_to_walk`]), until none is left. The
+//! the next one starts from ([`left_to_walk`]), until none is left. A client
+//! transaction can hold a BBA derived from an earlier value and commit it
+//! later, so the replay is done only when a whole walk that began after every
+//! such transaction had ended changed nothing
+//! ([`crate::admin_cascade::apply_after_widening`]). The
 //! stored scoped folds of the claims concerned are deleted, and written afresh
 //! where there is something to fold.
 //!
@@ -1986,6 +1990,8 @@ pub(crate) struct ReplayPass {
     pub(crate) next: Vec<Uuid>,
     /// The claims `next` leads back to whose edges are derived anew already.
     pub(crate) walked: Vec<Uuid>,
+    /// Whether it changed the cached belief of a claim.
+    pub(crate) changed: bool,
 }
 
 /// Repeat widening act `event_id`'s walk for what it left (module doc, "After
@@ -2023,9 +2029,16 @@ pub(crate) async fn replay_widening(
     let done = cascade_after_widening(&mut *conn, viewer, &moved, &reach, WideningWalk::Replay)
         .await
         .map_err(failed)?;
-    let (next, walked) = left_to_walk(&mut *conn, viewer, &reach, &done, walked)
-        .await
-        .map_err(failed)?;
+    let mut now_other: BTreeSet<Uuid> = BTreeSet::new();
+    for claim_id in &done.settled {
+        if changed(&mut *conn, viewer, *claim_id, &done)
+            .await
+            .map_err(failed)?
+        {
+            now_other.insert(*claim_id);
+        }
+    }
+    let (next, walked) = left_to_walk(&reach, &done, &now_other, walked);
     // What else is stored from the BBAs of the claims refolded here or since
     // the act, or fed by one of those: it goes, as the act's definer does for a
     // moved claim, and a scoped fold is written again where there is something
@@ -2049,6 +2062,7 @@ pub(crate) async fn replay_widening(
         report: done.report,
         next,
         walked,
+        changed: !now_other.is_empty(),
     })
 }
 
@@ -2056,28 +2070,24 @@ pub(crate) async fn replay_widening(
 /// claims walked already that those lead back to.
 ///
 /// To start from: the starting claims the pass did not get to, the claims it
-/// changed and does not follow, and the sources of a BBA it found on a claim it
+/// changed (`now_other`) and does not follow, and the sources of a BBA it found on a claim it
 /// had not locked (an edge wired meanwhile). A claim walked before is none of
 /// the first two, so each claim starts a pass once and the repair ends; what a
 /// cycle still gives such a claim is refolded and not followed (module doc,
 /// "How it ends").
-async fn left_to_walk(
-    conn: &mut sqlx::PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
+fn left_to_walk(
     reach: &Downstream,
     done: &Widened,
+    now_other: &BTreeSet<Uuid>,
     mut walked: HashSet<Uuid>,
-) -> Result<(Vec<Uuid>, Vec<Uuid>), String> {
+) -> (Vec<Uuid>, Vec<Uuid>) {
     walked.extend(&done.drained);
     let mut next = reach.later.clone();
-    for claim_id in &done.settled {
-        if !reach.follow.contains(claim_id)
-            && !walked.contains(claim_id)
-            && changed(&mut *conn, viewer, *claim_id, done).await?
-        {
-            next.insert(*claim_id);
-        }
-    }
+    next.extend(
+        now_other
+            .iter()
+            .filter(|c| !reach.follow.contains(c) && !walked.contains(c)),
+    );
     next.extend(&done.left_outside);
     walked.retain(|c| !next.contains(c));
     // Past a walked claim nothing is followed, so the others can go.
@@ -2096,7 +2106,7 @@ async fn left_to_walk(
             }
         }
     }
-    Ok((next.into_iter().collect(), met.into_iter().collect()))
+    (next.into_iter().collect(), met.into_iter().collect())
 }
 
 /// The text of a failure downstream of a widening act. The act's caller may

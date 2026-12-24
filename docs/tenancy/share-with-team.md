@@ -769,6 +769,10 @@ The roles:
       stored scoped folds of the claims downstream. It finds the act by its audit row, however
       old, from `admin_cascade.rs::WIDENING_ACTS_FROM` (2026-12-17) on; an earlier act is
       historical and is not followed up. Until then `--report-only` counts the act in `unwalked`.
+    * The replay takes up to 2,000 claims of an act per run and goes on in the next run. It
+      answers the act once a whole walk, begun after every client transaction that could still
+      commit a BBA derived from an earlier value had ended, changed nothing. An act that waits for
+      such a transaction is counted in `waiting` too (`docs/tenancy.md`, the replay).
     * The act's answer does not mention claims downstream.
 * **Residual: raw BBA rows.** A `mass_functions` row keyed on a pinned evidence row follows the
   claim, so the team reads its masses but not the hidden evidence text. Hiding is per evidence

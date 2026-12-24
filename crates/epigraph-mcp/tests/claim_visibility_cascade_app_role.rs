@@ -3358,6 +3358,213 @@ async fn a_replay_in_passes_over_a_cycle_ends(pool: PgPool) {
     }
 }
 
+/// Write a `refutes` edge from `source` to `target` and its BBA on `tx`, which
+/// stays open.
+async fn wire_on(
+    tx: &mut sqlx::PgConnection,
+    pool: &PgPool,
+    source: Uuid,
+    agent: Uuid,
+    target: Uuid,
+) {
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'refutes') RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("refutes");
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    let wired = epigraph_engine::edge_factor::auto_wire_ds_for_edge(
+        tx, &bypass, edge, agent, source, target, "refutes",
+    )
+    .await
+    .expect("wire");
+    assert_eq!(
+        wired,
+        epigraph_engine::edge_factor::EdgeFactorOutcome::Wired,
+        "PREMISE"
+    );
+}
+
+/// `(pending, applied, continued, waiting)` of a run.
+fn tally(r: &epigraph_engine::admin_cascade::ReplayReport) -> (usize, usize, usize, usize) {
+    (r.pending, r.applied, r.continued, r.waiting.len())
+}
+
+/// A wire that read the moved claim before the act and commits after a replay:
+/// the act stays open, and is listed with the server process it waits for,
+/// until that transaction has ended and its BBA is replaced. So the target can
+/// be published next, and shows nothing of the input left behind.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_wire_that_commits_after_the_replay_is_corrected(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "late-wire-author").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "late-wire-reader").await;
+    let mut wrong = Vec::new();
+    let mut read = Vec::new();
+    for mass in [0.9, 0.1] {
+        let from = write(&pool, &s, eve, &format!("moved {mass}"), "private", None).await;
+        let to = write(&pool, &s, eve, &format!("target {mass}"), "private", None).await;
+        hide_input(&pool, &s, eve, from, mass).await;
+        let mut open = pool.begin().await.expect("begin");
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *open)
+            .await
+            .expect("pid");
+        wire_on(&mut open, &pool, from, eve, to).await;
+        publicize(&pool, &s, eve, &[from])
+            .await
+            .expect("publicized");
+
+        let first = replay(&pool).await;
+        let second = replay(&pool).await;
+        if (tally(&first), tally(&second)) != ((1, 0, 1, 1), (0, 0, 0, 1)) {
+            wrong.push(format!("{mass}, while open: {first:?}, then {second:?}"));
+        }
+        if first.waiting.iter().any(|w| w.pids != [pid]) {
+            wrong.push(format!("{mass}: waits for {:?}, not {pid}", first.waiting));
+        }
+        let summary = epigraph_db::repos::admin_cascade::pending_summary(&pool, 5)
+            .await
+            .expect("summary");
+        if (summary.unwalked, summary.waiting) != (1, 1) || summary.oldest_waiting_age_s.is_none() {
+            wrong.push(format!("{mass}, while open: {summary:?}"));
+        }
+
+        open.commit().await.expect("commit the wire");
+        let third = replay(&pool).await;
+        if tally(&third) != (1, 1, 0, 0) {
+            wrong.push(format!("{mass}, once it ended: {third:?}"));
+        }
+        publicize(&pool, &s, eve, &[to]).await.expect("publicized");
+        replay(&pool).await;
+        if replay(&pool).await.pending != 0 {
+            wrong.push(format!("{mass}: a finished act ran again"));
+        }
+        read.push(numbers(&pool, &s, carol, to, true).await);
+    }
+    if read[0] != read[1] {
+        wrong.push(format!("the target: {} against {}", read[0], read[1]));
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// The same for a claim whose value a pass of the replay changes: a wire that
+/// read it before and commits afterwards.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_wire_that_read_a_claim_before_a_pass_changed_it_is_corrected(pool: PgPool) {
+    use epigraph_engine::admin_cascade::CascadeState;
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "pass-wire-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "pass-wire-owner").await;
+    let chain: Vec<(usize, usize)> = (0..5).map(|i| (i, i + 1)).collect();
+    let mut read = Vec::new();
+    for mass in [0.9, 0.1] {
+        let ids = publicize_onto(&pool, &s, (eve, dora), mass, 5, &chain).await;
+        let onto = write(&pool, &s, dora, &format!("onto {mass}"), "public", None).await;
+        let act = publicized(&pool).await.pop().expect("the act");
+        let first = replay_pass(&pool, act, 2).await;
+        assert_eq!(first.status, CascadeState::Continued, "PREMISE: {first:?}");
+
+        let mut open = pool.begin().await.expect("begin");
+        wire_on(&mut open, &pool, ids[5], dora, onto).await;
+        for _ in 0..20 {
+            let status = replay_pass(&pool, act, 2).await;
+            assert_eq!(status.status, CascadeState::Continued, "{status:?}");
+        }
+        open.commit().await.expect("commit the wire");
+        replay_in_passes(&pool, act, 2).await;
+        read.push(numbers(&pool, &s, eve, onto, true).await);
+    }
+    assert_eq!(read[0], read[1]);
+}
+
+/// What an act waits for: the client transactions that can have written a
+/// belief and were open when it was first followed up. Not one that only
+/// reads, has done nothing, or wrote elsewhere, and not one that began later.
+/// Nor does the act's repair wait: what the first walk can do is done, also
+/// for the other acts of the run when one of them meets a claim that is held.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_open_transaction_holds_up_no_repair_it_does_not_have_to(
+    options: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    // Up to five transactions stay open beside the calls.
+    let pool = options
+        .max_connections(20)
+        .connect_with(connect)
+        .await
+        .expect("pool");
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "open-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "open-owner").await;
+    let pair = [(0, 1)];
+    let begin = |statement: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query(statement)
+                .execute(&mut *tx)
+                .await
+                .unwrap_or_else(|e| panic!("{statement}: {e}"));
+            tx
+        }
+    };
+    let on_claims = "SELECT 1 FROM claims LIMIT 1 FOR SHARE";
+
+    // None of these can have written a belief.
+    let harmless = [
+        begin("SELECT count(*) FROM claims").await,
+        begin("SELECT 1").await,
+        begin("SELECT pg_current_xact_id(), count(*) FROM claims").await,
+    ];
+    let known = publicize_onto(&pool, &s, (eve, dora), 0.5, 1, &pair).await;
+    let report = replay(&pool).await;
+    assert_eq!(tally(&report), (1, 1, 0, 0), "{report:?}");
+
+    // One that can: the repair is done, the act waits; a later one does not
+    // prolong that.
+    let writer = begin(on_claims).await;
+    let ids = publicize_onto(&pool, &s, (eve, dora), 0.9, 1, &pair).await;
+    let report = replay(&pool).await;
+    assert_eq!(tally(&report), (1, 0, 1, 1), "{report:?}");
+    assert!(differing(&pool, &s, dora, &ids, &known).await.is_empty());
+    let later = begin(on_claims).await;
+    let report = replay(&pool).await;
+    assert_eq!(tally(&report), (0, 0, 0, 1), "{report:?}");
+    writer.rollback().await.expect("end the first");
+    let report = replay(&pool).await;
+    assert_eq!(tally(&report), (1, 1, 0, 0), "{report:?}");
+    later.rollback().await.expect("end the later one");
+
+    // One that holds a claim the first of two acts has to repair.
+    let blocked = publicize_onto(&pool, &s, (eve, dora), 0.9, 1, &pair).await;
+    let free = publicize_onto(&pool, &s, (eve, dora), 0.9, 1, &pair).await;
+    let mut holder = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(blocked[1])
+        .execute(&mut *holder)
+        .await
+        .expect("hold a claim downstream");
+    let report = tokio::time::timeout(std::time::Duration::from_secs(120), replay(&pool))
+        .await
+        .expect("a held claim does not stop the run");
+    assert_eq!(tally(&report), (2, 0, 2, 2), "{report:?}");
+    assert!(differing(&pool, &s, dora, &free, &known).await.is_empty());
+    holder.rollback().await.expect("let go");
+    let report = replay(&pool).await;
+    assert_eq!(tally(&report), (2, 2, 0, 0), "{report:?}");
+    assert!(differing(&pool, &s, dora, &blocked, &known)
+        .await
+        .is_empty());
+    for tx in harmless {
+        tx.rollback().await.expect("end");
+    }
+}
+
 /// An act repairs up to its limit of claims downstream; the replay finishes the
 /// rest.
 #[sqlx::test(migrations = "../../migrations")]

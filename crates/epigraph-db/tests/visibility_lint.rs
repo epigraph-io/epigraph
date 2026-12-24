@@ -4760,6 +4760,31 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "admin_cascade.rs",
+        "waiting_widening_acts",
+        "READ of `security_events` and `pg_locks`: the publicize and share acts whose replay waits \
+         for an open client transaction, and its server processes. Maintenance connection only, \
+         like `pending_replays`; no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "open_writers",
+        "READ of `pg_locks`: the ids of the open transactions that can have written a claim or a \
+         BBA. No tenant table is read.",
+    ),
+    (
+        "admin_cascade.rs",
+        "still_open",
+        "READ of `pg_locks`: which of the given transactions have not ended. No tenant table is \
+         read.",
+    ),
+    (
+        "admin_cascade.rs",
+        "bound_lock_waits",
+        "Sets `lock_timeout` for the caller's transaction, a `set_config` call. No table is read or \
+         written, so there is no row to filter.",
+    ),
+    (
+        "admin_cascade.rs",
         "widening_act",
         "READ of `security_events`: the claim ids one publicize or share act recorded, and when, \
          for the replay of that act. Maintenance connection only, like `pending_replays`; no \

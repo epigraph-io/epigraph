@@ -185,11 +185,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "admin_cascade.rs",
         "apply_after_widening",
+        &["failed", "failed", "record_belief"],
+    ),
+    (
+        "admin_cascade.rs",
+        "walk_once",
         &[
+            "audit::bound_lock_waits",
+            "audit::open_writers",
+            "audit::open_writers",
+            "audit::still_open",
             "audit::widening_progress",
-            "failed",
-            "failed",
-            "record_belief",
+            "record_progress",
+            "record_progress",
             "record_progress",
         ],
     ),
@@ -220,6 +228,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "audit::pending_replays",
             "audit::stuck_replays",
             "audit::unwalked_widening_acts",
+            "audit::waiting_widening_acts",
+            "audit::waiting_widening_acts",
         ],
     ),
     (
