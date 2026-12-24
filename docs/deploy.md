@@ -1092,8 +1092,8 @@ work.
   `unmark_duplicate` takes the replay's lock instead. While a replay holds
   it, `unmark_duplicate` exits 1 with nothing written.
 - `replay_deferred_cascades --report-only` prints
-  `{"pending","stuck","oldest_age_s"}` in a read-only transaction and takes
-  no lock. Use it as the staleness check.
+  `{"pending","stuck","oldest_age_s","unwalked","oldest_unwalked_age_s"}`
+  in a read-only transaction and takes no lock. Use it as the staleness check.
 
 `decompose_claims` needs the maintenance DSN only on its maintenance path. A
 scheduled decomposition run in an agent container should pass

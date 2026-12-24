@@ -764,8 +764,10 @@ The roles:
       act writes. That is how a cycle ends.
     * A claim downstream that the caller cannot write or read, another member's public claim
       included, or one past the first 100, keeps its BBA and its cache as they were. The
-      maintenance replay (`replay_deferred_cascades`) finishes it. It finds the
-      act by its audit row, for up to seven days.
+      maintenance replay (`replay_deferred_cascades`) finishes it, and deletes or rewrites the
+      stored scoped folds of the claims downstream. It finds the act by its audit row, however
+      old, from `admin_cascade.rs::WIDENING_ACTS_FROM` (2026-12-17) on; an earlier act is
+      historical and is not followed up. Until then `--report-only` counts the act in `unwalked`.
     * The act's answer does not mention claims downstream.
 * **Residual: raw BBA rows.** A `mass_functions` row keyed on a pinned evidence row follows the
   claim, so the team reads its masses but not the hidden evidence text. Hiding is per evidence

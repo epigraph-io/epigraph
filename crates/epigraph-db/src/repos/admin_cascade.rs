@@ -300,10 +300,16 @@ pub struct PendingSummary {
     /// `cascade.admin_failed` row of any pending cascade, stuck ones included;
     /// `None` when nothing is pending.
     pub oldest_age_s: Option<i64>,
+    /// Widening acts no replay has followed up yet
+    /// ([`unwalked_widening_acts`]). They are not among `pending`.
+    pub unwalked: i64,
+    /// Seconds since the oldest of them; `None` when there is none.
+    pub oldest_unwalked_age_s: Option<i64>,
 }
 
 /// [`PendingSummary`] over the same pending set [`pending_replays`] and
-/// [`stuck_replays`] read (the one `PENDING_CTE`). A read: it writes nothing.
+/// [`stuck_replays`] read (the one `PENDING_CTE`), and the acts
+/// [`unwalked_widening_acts`] lists. A read: it writes nothing.
 ///
 /// # Errors
 /// `DbError::QueryFailed` on a failed query.
@@ -314,10 +320,20 @@ pub async fn pending_summary<'e, E: sqlx::PgExecutor<'e>>(
     let sql = format!(
         "{PENDING_CTE} SELECT count(*) FILTER (WHERE failures < $5), \
                               count(*) FILTER (WHERE failures >= $5), \
-                              floor(extract(epoch FROM now() - min(created_at)))::bigint \
-                         FROM counted"
+                              floor(extract(epoch FROM now() - min(created_at)))::bigint, \
+                              (SELECT count(*) {unwalked}), \
+                              (SELECT floor(extract(epoch FROM now() - min(e.created_at)))::bigint \
+                                 {unwalked}) \
+                         FROM counted",
+        unwalked = unwalked_from(),
     );
-    let (pending, stuck, oldest_age_s): (i64, i64, Option<i64>) = sqlx::query_as(&sql)
+    let (pending, stuck, oldest_age_s, unwalked, oldest_unwalked_age_s): (
+        i64,
+        i64,
+        Option<i64>,
+        i64,
+        Option<i64>,
+    ) = sqlx::query_as(&sql)
         .bind(EVENT_DEFERRED)
         .bind(EVENT_FAILED)
         .bind(EVENT_APPLIED)
@@ -329,13 +345,40 @@ pub async fn pending_summary<'e, E: sqlx::PgExecutor<'e>>(
         pending,
         stuck,
         oldest_age_s,
+        unwalked,
+        oldest_unwalked_age_s,
     })
+}
+
+/// The first widening act the replay follows up, by the time of its audit row.
+/// Fixed, not a moving window: an act from then on is followed up however long
+/// the replay was away, and counted in [`PendingSummary::unwalked`] until it
+/// is. An act before it is historical: neither followed up nor counted. The
+/// date is a week before this follow-up was written, so that the latest acts
+/// made without it are followed up too.
+pub const WIDENING_ACTS_FROM: &str = "2026-12-17T00:00:00Z";
+
+/// `FROM ... WHERE ...` over `security_events e`: the widening acts from
+/// [`WIDENING_ACTS_FROM`] on that no cascade of cause `widening` has answered
+/// or failed yet.
+fn unwalked_from() -> String {
+    format!(
+        "FROM security_events e \
+          WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
+            AND e.success \
+            AND e.created_at >= '{WIDENING_ACTS_FROM}'::timestamptz \
+            AND NOT EXISTS (SELECT 1 FROM security_events a \
+                             WHERE a.event_type IN ('{EVENT_FAILED}', '{EVENT_APPLIED}', \
+                                                    '{EVENT_RETIRED}') \
+                               AND a.details->>'cause' = 'widening' \
+                               AND a.details->'trigger'->>'subject_id' = e.id::text)"
+    )
 }
 
 /// The audit rows of the two widening acts (publicize, share with a team) that
 /// no cascade of cause `widening` has answered or failed yet, `(id, agent)`,
-/// oldest first, from the last `window_days` days. A failed one is a pending
-/// cascade like any other ([`pending_replays`]), whatever its age.
+/// oldest first, from [`WIDENING_ACTS_FROM`] on. A failed one is a pending
+/// cascade like any other ([`pending_replays`]).
 ///
 /// Only the acts' own definers and a privileged session write these rows
 /// (migration 396). Runs on the maintenance connection.
@@ -344,27 +387,13 @@ pub async fn pending_summary<'e, E: sqlx::PgExecutor<'e>>(
 /// `DbError::QueryFailed` on a failed query.
 pub async fn unwalked_widening_acts<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
-    window_days: i32,
     limit: i64,
 ) -> Result<Vec<(Uuid, Option<Uuid>)>, DbError> {
-    Ok(sqlx::query_as(
-        "SELECT e.id, e.agent_id FROM security_events e \
-          WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
-            AND e.success \
-            AND e.created_at > now() - make_interval(days => $4) \
-            AND NOT EXISTS (SELECT 1 FROM security_events a \
-                             WHERE a.event_type IN ($1, $2, $3) \
-                               AND a.details->>'cause' = 'widening' \
-                               AND a.details->'trigger'->>'subject_id' = e.id::text) \
-          ORDER BY e.created_at, e.id LIMIT $5",
-    )
-    .bind(EVENT_FAILED)
-    .bind(EVENT_APPLIED)
-    .bind(EVENT_RETIRED)
-    .bind(window_days)
-    .bind(limit)
-    .fetch_all(executor)
-    .await?)
+    let sql = format!(
+        "SELECT e.id, e.agent_id {} ORDER BY e.created_at, e.id LIMIT $1",
+        unwalked_from()
+    );
+    Ok(sqlx::query_as(&sql).bind(limit).fetch_all(executor).await?)
 }
 
 /// The claims widening act `event_id` moved, sorted, and when it ran; `None`

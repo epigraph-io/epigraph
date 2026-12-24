@@ -1814,12 +1814,19 @@ async fn publicize_vacates_a_retired_duplicates_kept_compound_cache(pool: PgPool
 
 /// An in-force `source -refutes-> claim` edge and its BBA.
 async fn wire_refutation(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid) {
+    wire(pool, source, agent, claim, "refutes").await;
+}
+
+/// Write an edge of `relationship` from `source` to `claim` and its BBA; the
+/// edge.
+async fn wire(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid, relationship: &str) -> Uuid {
     let edge: Uuid = sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
-         VALUES ($1, 'claim', $2, 'claim', 'refutes') RETURNING id",
+         VALUES ($1, 'claim', $2, 'claim', $3) RETURNING id",
     )
     .bind(source)
     .bind(claim)
+    .bind(relationship)
     .fetch_one(pool)
     .await
     .expect("refutes");
@@ -1831,7 +1838,7 @@ async fn wire_refutation(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid) 
         agent,
         source,
         claim,
-        "refutes",
+        relationship,
     )
     .await
     .expect("wire");
@@ -1840,6 +1847,7 @@ async fn wire_refutation(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid) 
         epigraph_engine::edge_factor::EdgeFactorOutcome::Wired,
         "PREMISE"
     );
+    edge
 }
 
 /// `agent` adds supporting evidence through MCP `update_with_evidence`, which
@@ -3308,6 +3316,79 @@ async fn the_replay_writes_a_downstream_claims_scoped_row_afresh(pool: PgPool) {
         served.push(numbers(&pool, &s, carol, t, true).await);
     }
     assert_eq!(served[0], served[1]);
+}
+
+/// An act is followed up however long the replay was away, and counted until
+/// it is. One from before the fixed first act is historical: neither.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_waits_for_the_replay_without_a_time_limit_and_is_counted(pool: PgPool) {
+    use epigraph_db::repos::admin_cascade::{pending_summary, WIDENING_ACTS_FROM};
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "old-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "old-owner").await;
+    let mut targets = Vec::new();
+    for seconds in [1.0, -1.0] {
+        let from = write(&pool, &s, eve, &format!("moved {seconds}"), "private", None).await;
+        hide_input(&pool, &s, eve, from, 0.9).await;
+        let to = write(
+            &pool,
+            &s,
+            dora,
+            &format!("theirs {seconds}"),
+            "public",
+            None,
+        )
+        .await;
+        wire_refutation(&pool, from, dora, to).await;
+        publicize(&pool, &s, eve, &[from])
+            .await
+            .expect("publicized");
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .expect("the audit table is append-only");
+        let aged = sqlx::query(
+            "UPDATE security_events SET created_at = $2::timestamptz + make_interval(secs => $3) \
+              WHERE event_type = 'claim.publicized' AND details->'claim_ids' ? $1",
+        )
+        .bind(from.to_string())
+        .bind(WIDENING_ACTS_FROM)
+        .bind(seconds)
+        .execute(&mut *tx)
+        .await
+        .expect("age the act")
+        .rows_affected();
+        assert_eq!(aged, 1, "PREMISE");
+        tx.commit().await.expect("commit");
+        targets.push(to);
+    }
+    let edge_bba = |claim: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM mass_functions WHERE claim_id = $1 AND slot_kind = 'edge'",
+            )
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("the edge's BBA")
+        }
+    };
+    let before = [edge_bba(targets[0]).await, edge_bba(targets[1]).await];
+    let summary = pending_summary(&pool, 5).await.expect("summary");
+    assert_eq!((summary.pending, summary.unwalked), (0, 1), "{summary:?}");
+    assert!(
+        summary.oldest_unwalked_age_s.is_some_and(|age| age > 0),
+        "{summary:?}"
+    );
+    let report = replay(&pool).await;
+    assert_eq!((report.pending, report.applied), (1, 1), "{report:?}");
+    assert_ne!(edge_bba(targets[0]).await, before[0], "derived anew");
+    assert_eq!(edge_bba(targets[1]).await, before[1], "historical");
+    let summary = pending_summary(&pool, 5).await.expect("summary");
+    assert_eq!((summary.pending, summary.unwalked), (0, 0), "{summary:?}");
+    assert_eq!(summary.oldest_unwalked_age_s, None);
 }
 
 /// Wait until `n` backends of this database wait on a lock; panic when `task`

@@ -4712,6 +4712,20 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "admin_cascade.rs",
+        "unwalked_widening_acts",
+        "READ of `security_events`: the id and principal of each publicize or share act no \
+         cascade has followed up, for the replay. Maintenance connection only, like \
+         `pending_replays`; it returns audit rows' ids, no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "widening_act",
+        "READ of `security_events`: the claim ids one publicize or share act recorded, and when, \
+         for the replay of that act. Maintenance connection only, like `pending_replays`; no \
+         tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
         "record",
         "INSERT INTO `security_events` (append-only; 077's security_events_append admits a row \
          attributed to the session principal, or any row on the maintenance connection; 117 \

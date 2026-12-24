@@ -1950,10 +1950,6 @@ pub struct StuckItem {
     pub failures: i64,
 }
 
-/// How far back [`replay_deferred`] looks for a widening act nothing has
-/// followed up ([`audit::unwalked_widening_acts`]).
-pub const WIDENING_WINDOW_DAYS: i32 = 7;
-
 /// The default of [`replay_deferred`]'s `max_failures`: a cascade whose
 /// repair has failed this many times leaves the window for an operator.
 pub const DEFAULT_MAX_FAILURES: i64 = 5;
@@ -2002,8 +1998,8 @@ pub struct ReplayReport {
 /// that refusal is permanent, so retrying it could only fail again.
 ///
 /// Within the same `limit`, after those, it follows up each publicize and
-/// share of the last [`WIDENING_WINDOW_DAYS`] days once
-/// ([`apply_after_widening`]). One that fails is pending from then on.
+/// share since [`audit::WIDENING_ACTS_FROM`] once ([`apply_after_widening`]).
+/// One that fails is pending from then on.
 ///
 /// # Errors
 /// Only the pending-row query's error; each cascade's own failure is reported
@@ -2018,7 +2014,7 @@ pub async fn replay_deferred(
     let mut rows = audit::pending_replays(&mut *admin, limit, max_failures).await?;
     let room = limit - i64::try_from(rows.len()).unwrap_or(limit);
     if room > 0 {
-        let acts = audit::unwalked_widening_acts(&mut *admin, WIDENING_WINDOW_DAYS, room).await?;
+        let acts = audit::unwalked_widening_acts(&mut *admin, room).await?;
         rows.extend(acts.into_iter().map(|(event_id, agent_id)| {
             let act = CascadeTrigger::new(CascadeCause::Widening, agent_id, None, event_id, None);
             audit::PendingReplay {
