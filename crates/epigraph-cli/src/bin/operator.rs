@@ -2367,11 +2367,14 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
-    /// Give a group the older PUBLIC author nodes that only its own papers and
-    /// workflows name (backlog 34864fb5; needs migration 475). The dry run
-    /// (default) is read-only: it lists the nodes to narrow, and the ones LEFT
-    /// public with the reason (a principal, an organization, a node that
-    /// something outside the group names, an author the group already has).
+    /// Give a group the older PUBLIC author nodes that only its own papers,
+    /// workflows and claims name (backlog 34864fb5; needs migration 475). The
+    /// dry run (default) is read-only: it lists the nodes to narrow, and the
+    /// ones LEFT public with the reason (a principal, a node that something
+    /// outside the group names, an author the group already has). ORGANIZATIONS
+    /// are left out: they stay public. RUN IT BEFORE THE GROUP'S WORKFLOWS ARE
+    /// INGESTED AGAIN: an ingest that finds no node of the group makes a new
+    /// one, and the older public node is then left as it is.
     /// `--apply` does it in one transaction, only for the plan whose count and
     /// digest are repeated, with an `author.scope` audit row and a manifest
     /// that is PRIVATE to the group. EVERY EDGE WRITE WAITS WHILE IT RUNS
@@ -2414,8 +2417,10 @@ enum Command {
     /// no other row holds that key. The edges stay as they are: one the run
     /// narrowed stays narrow, and so does the author record on it, so a later
     /// public ingest finds the node by its key and not by that record. An edge
-    /// that an ingest wrote late (see `scope-authors`) is listed, not repaired
-    /// (exit 3). A manifest that is cut off is refused. Dry run rolls back.
+    /// that an ingest wrote late (see `scope-authors`) is listed (exit 3), and
+    /// `--apply` takes the group off it only when it lies on another group's
+    /// row; one on a public row stays as it is. A manifest that is cut off is
+    /// refused. Dry run rolls back.
     ReverseScopeAuthors {
         /// The run's manifest.
         #[arg(long)]

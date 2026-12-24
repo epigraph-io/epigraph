@@ -82,3 +82,21 @@ fn the_strips_help_says_a_re_ingest_does_not_restore_a_passage() {
         "{help}"
     );
 }
+
+/// The operator must read when to run it, and what it does not take.
+#[test]
+fn scope_authors_help_says_when_to_run_it_and_what_it_leaves_out() {
+    let out = Command::new(BIN)
+        .args(["scope-authors", "--help"])
+        .env_remove("DATABASE_URL")
+        .output()
+        .expect("spawn epigraph-operator");
+    let help = String::from_utf8_lossy(&out.stdout);
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for said in [
+        "RUN IT BEFORE THE GROUP'S WORKFLOWS ARE INGESTED AGAIN",
+        "ORGANIZATIONS are left out",
+    ] {
+        assert!(words.contains(said), "{said:?}\n{help}");
+    }
+}

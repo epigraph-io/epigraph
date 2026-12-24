@@ -7893,9 +7893,9 @@ the commit that closes it. No block is open.
   header does not list as not counted);
   `AGN02`, something outside the new group names it (NEW `epigraph_agent_foreign_references`: 406's
   rule for papers, plus an edge declared to another group, a live identity link and a child agent),
-  or it is moved from one group to another without `epigraph.author_widening_act` =
-  `<transaction id>:<agent id>`. That setting does not touch AGN01 or a public node's count; making
-  a node public passes. NEW `epigraph_agent_edges_follow()`, trigger `agents_edges_follow_tenancy`,
+  or it is moved from one group to another by a role outside `epigraph_maintenance`, or without
+  `epigraph.author_widening_act` = `<transaction id>:<agent id>` (a move needs both). That setting
+  does not touch AGN01 or a public node's count; making a node public passes. NEW `epigraph_agent_edges_follow()`, trigger `agents_edges_follow_tenancy`,
   re-meets the node's edges in the same statement, after 470's `agents_declared_edges_follow`, and
   never makes one public; an edge whose other end no longer exists is left as it is, as in 470.
   `epigraph_paper_edges_follow()` (406) and
@@ -7908,7 +7908,8 @@ the commit that closes it. No block is open.
   only its rows name. Pinned by `epigraph-db/tests/author_narrowing_475.rs` and
   `epigraph-cli/tests/operator_scope_authors.rs`. **Deploy order:** none against the binaries;
   `scope-authors` needs it. On large tables build the indexes first with `CREATE INDEX CONCURRENTLY`
-  (section 0 has the definitions). Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
+  (section 0 has the definitions; it then takes no lock on those tables), or run it at a quiet moment.
+  Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations

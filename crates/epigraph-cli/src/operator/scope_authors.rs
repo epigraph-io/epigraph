@@ -8,8 +8,10 @@
 //! # Which nodes
 //!
 //! The candidates are the public, name-derived (`seed-derived`) nodes with an
-//! `authored` edge onto a paper or a workflow of the group. Each is NARROWED,
-//! or LEFT as it is with the reason printed:
+//! `authored` edge onto a paper or a workflow of the group, or that an edge in
+//! force credits ([`CREDIT_RELATIONSHIPS`]) on a claim only the group reads: a
+//! workflow ingest credits its authors on the claims and nowhere else. Each is
+//! NARROWED, or LEFT as it is with the reason printed:
 //!
 //! * it is a principal (`epigraph_agent_principal_reason`, migration 475), or
 //!   an organization;
@@ -18,8 +20,9 @@
 //!   public row, stays public. An operator decides about those one by one;
 //! * the ingest recorded it as two authors (two ORCIDs, or two names), or it
 //!   has no name;
-//! * the ingest recorded nothing (an older one), and its key is not the one its
-//!   name gives: it may be known by an ORCID, and a name must never find it;
+//! * the ingest recorded nothing (an older one, or a workflow's, which makes
+//!   every author under its name's key), and its key is not the one its name
+//!   gives: it may be known by an ORCID, and a name must never find it;
 //! * the group already has its own node for that author, or an earlier
 //!   candidate of the run is that author.
 //!
@@ -52,12 +55,15 @@
 //! is missing from that document for everybody else). After the commit, and
 //! again in the reversal (its dry run too), such edges are listed as LATE
 //! ([`late_edges`]) and the exit code is 3. An ingest that has not committed
-//! yet is not seen; no run repairs such an edge.
+//! yet is not seen. An applied reversal takes the group off a late edge on
+//! another group's row; no run changes one on a public row.
 //!
 //! It suits a group whose workflows are ingested again only once the workflow
 //! ingest looks under `scoped_name_key` too. One that looks authors up by
 //! public key alone makes a new public node for a narrowed author, and a later
-//! run leaves that one: the group has its node.
+//! run leaves that one: the group has its node. Run it BEFORE they are ingested
+//! again: an ingest that looks under `scoped_name_key` and finds nothing makes
+//! the group its own node, and the public one is then left for the same reason.
 //!
 //! The manifest is written and synced before the commit. It holds the
 //! name-derived keys the nodes had, so it is PRIVATE to the group: it is
@@ -179,10 +185,23 @@ pub fn plan_digest(group: Uuid, chosen: &[Uuid]) -> String {
     hex::encode(h.finalize())
 }
 
-/// The public author nodes on `group`'s papers and workflows, by id.
+/// The relationships that credit an author on a claim, in lower case; an edge
+/// counts in either stored direction, whatever its case. `asserts` (agent ->
+/// claim) is what the workflow and document ingests plan for each author;
+/// `AUTHORED` (agent -> claim) and `ATTRIBUTED_TO` (claim -> agent) are what
+/// `POST /api/v1/claims/:id/provenance` writes, and older literature ingests
+/// wrote `attributed_to`.
+pub const CREDIT_RELATIONSHIPS: [&str; 3] = ["asserts", "authored", "attributed_to"];
+
+/// The public author nodes `group`'s papers, workflows and claims credit, by id.
+///
+/// The claims are reached from the nodes: one node at a time (`LATERAL` and
+/// `LIMIT 1`), then each of its claims by id, in a scalar subquery, which the
+/// planner cannot turn into a scan of the group's claims for every node. A
+/// group can own most claims, and author nodes are few.
 async fn candidates(conn: &mut PgConnection, group: Uuid) -> anyhow::Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
-        "SELECT DISTINCT a.id \
+        "SELECT a.id \
            FROM (SELECT p.id, 'paper' AS kind FROM public.papers p \
                   WHERE p.visibility = 'group' AND p.owner_group_id = $1 \
                  UNION ALL \
@@ -193,9 +212,30 @@ async fn candidates(conn: &mut PgConnection, group: Uuid) -> anyhow::Result<Vec<
                               AND lower(e.relationship) = 'authored' \
            JOIN public.agents a ON a.id = e.source_id \
           WHERE a.scope_group_id IS NULL AND a.key_kind = 'seed-derived' \
-          ORDER BY a.id",
+         UNION \
+         SELECT a.id \
+           FROM public.agents a \
+          CROSS JOIN LATERAL ( \
+                SELECT 1 \
+                  FROM (SELECT e.target_id AS claim, e.relationship, e.valid_to \
+                          FROM public.edges e \
+                         WHERE e.source_id = a.id AND e.source_type = 'agent' \
+                           AND e.target_type = 'claim' \
+                        UNION ALL \
+                        SELECT e.source_id, e.relationship, e.valid_to \
+                          FROM public.edges e \
+                         WHERE e.target_id = a.id AND e.target_type = 'agent' \
+                           AND e.source_type = 'claim') e \
+                 WHERE lower(e.relationship) = ANY($2) \
+                   AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                   AND (SELECT c.visibility <> 'public' AND c.owner_group_id = $1 \
+                          FROM public.claims c WHERE c.id = e.claim) \
+                 LIMIT 1) credited \
+          WHERE a.scope_group_id IS NULL AND a.key_kind = 'seed-derived' \
+          ORDER BY 1",
     )
     .bind(group)
+    .bind(CREDIT_RELATIONSHIPS)
     .fetch_all(&mut *conn)
     .await?)
 }
@@ -323,22 +363,35 @@ impl Report {
     }
 }
 
+/// An edge that [`late_edges`] lists.
+#[derive(Debug, sqlx::FromRow)]
+struct LateEdge {
+    id: Uuid,
+    node: Uuid,
+    /// Making the node public leaves it as it is: its other end is public and
+    /// nothing was declared for it, and a follower makes no edge public.
+    stays: bool,
+}
+
 /// The edges that join one of `nodes` to a row outside `group` and yet carry
-/// the group (or a hold): written by an ingest that had found the node public.
-/// An edge to a public agent is not one: a group may keep such an edge private.
+/// the group (or a hold): an ingest that had found the node public may have
+/// written them. Not listed: an edge to a public agent, which a group may keep
+/// private, and one whose writer declared it to the group.
 async fn late_edges(
     conn: &mut PgConnection,
     group: Uuid,
     nodes: &[Uuid],
-) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+) -> anyhow::Result<Vec<LateEdge>> {
     Ok(sqlx::query_as(
-        "SELECT i.id, i.node \
+        "SELECT i.id, i.node, (o.v = 'public' AND i.dg IS NULL) AS stays \
            FROM (SELECT e.id, e.source_id AS node, e.target_id AS other, \
-                        e.target_type AS other_type, e.owner_group_id, e.co_owner_group_id \
+                        e.target_type AS other_type, e.owner_group_id, e.co_owner_group_id, \
+                        e.declared_owner_group_id AS dg, e.declared_co_owner_group_id AS dco \
                    FROM public.edges e WHERE e.source_type = 'agent' AND e.source_id = ANY($2) \
                  UNION \
                  SELECT e.id, e.target_id, e.source_id, e.source_type, e.owner_group_id, \
-                        e.co_owner_group_id \
+                        e.co_owner_group_id, e.declared_owner_group_id, \
+                        e.declared_co_owner_group_id \
                    FROM public.edges e WHERE e.target_type = 'agent' AND e.target_id = ANY($2)) i \
           CROSS JOIN LATERAL \
                 public.epigraph_node_tenancy(i.other, i.other_type::text) o \
@@ -346,6 +399,7 @@ async fn late_edges(
                  OR i.co_owner_group_id = '00000000-0000-0000-0000-00000000dead') \
             AND ((o.v = 'public' AND i.other_type <> 'agent') \
                  OR (o.v = 'group' AND o.g IS DISTINCT FROM $1)) \
+            AND (i.dg = $1 OR i.dco = $1) IS NOT TRUE \
           ORDER BY i.id",
     )
     .bind(group)
@@ -354,12 +408,18 @@ async fn late_edges(
     .await?)
 }
 
-fn describe_late(late: &[(Uuid, Uuid)], out: &mut impl Write) -> anyhow::Result<()> {
-    for (edge, node) in late {
+fn describe_late(late: &[LateEdge], out: &mut impl Write) -> anyhow::Result<()> {
+    for LateEdge { id, node, stays } in late {
         writeln!(
             out,
-            "LATE: edge {edge} joins node {node} to a row outside the group and only the group \
-             reads it: an ingest wrote it that had found the node public. No run changes it"
+            "LATE: edge {id} joins node {node} to a row outside the group, and not everybody who \
+             reads that row reads the edge: an ingest that had found the node public may have \
+             written it. {}",
+            if *stays {
+                "No run changes it"
+            } else {
+                "An applied reversal that makes the node public takes the group off it"
+            }
         )?;
     }
     Ok(())
@@ -697,7 +757,7 @@ pub struct ReverseReport {
     pub kept: u64,
     /// Edges the run narrowed; no reversal widens them.
     pub edges_left_narrow: u64,
-    /// Edges [`late_edges`] found; no reversal widens them either.
+    /// Edges [`late_edges`] found before the nodes were made public.
     pub late: u64,
 }
 
@@ -843,6 +903,12 @@ async fn reverse_inner(
         .bind(lock_timeout)
         .execute(&mut *tx)
         .await?;
+    // Before the nodes change: that re-meets a late edge on another group's row,
+    // which is then no longer one.
+    let ids: Vec<Uuid> = m.nodes.iter().map(|n| n.node).collect();
+    let late = late_edges(&mut tx, m.group, &ids).await?;
+    describe_late(&late, out)?;
+    r.late = late.len() as u64;
     let mut restored = Vec::new();
     for n in &m.nodes {
         let done = sqlx::query(
@@ -874,10 +940,6 @@ async fn reverse_inner(
             )?;
         }
     }
-    let ids: Vec<Uuid> = m.nodes.iter().map(|n| n.node).collect();
-    let late = late_edges(&mut tx, m.group, &ids).await?;
-    describe_late(&late, out)?;
-    r.late = late.len() as u64;
     if apply {
         sqlx::query(
             "INSERT INTO public.security_events (event_type, agent_id, success, details) \
@@ -889,7 +951,7 @@ async fn reverse_inner(
             "group": m.group,
             "nodes": restored,
             "kept": r.kept,
-            "late_edges": late.iter().map(|(edge, _)| edge).collect::<Vec<_>>(),
+            "late_edges": late.iter().map(|e| e.id).collect::<Vec<_>>(),
             "manifest": manifest.display().to_string(),
         }))
         .execute(&mut *tx)
@@ -934,6 +996,20 @@ mod tests {
         let out = String::from_utf8(out).expect("utf-8");
         assert!(out.starts_with("WARNING: the run is committed"), "{out}");
         std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    /// A run that could not look for late edges does not pass for a clean one.
+    #[test]
+    fn a_late_edge_or_an_unasked_question_is_exit_3() {
+        let code = |late, late_unknown| {
+            Report {
+                late,
+                late_unknown,
+                ..Report::default()
+            }
+            .exit_code()
+        };
+        assert_eq!([code(0, false), code(1, false), code(0, true)], [0, 3, 3]);
     }
 
     #[test]
