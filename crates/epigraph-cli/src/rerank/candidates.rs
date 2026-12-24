@@ -63,9 +63,9 @@ pub const VALID_RELATIONSHIPS: &[&str] = &[
 /// the emitted string has to be true for the pair it is counted against:
 ///
 /// - **Pair-scoped** ([`Self::EntrySchemaMismatch`],
-///   [`Self::RelationshipOutOfVocabulary`], [`Self::StrengthOutOfRange`]) — the
-///   discarded entry named an in-range `pair_index`, so we know whose entry it
-///   was.
+///   [`Self::RelationshipOutOfVocabulary`], [`Self::StrengthOutOfRange`],
+///   [`Self::ContradictoryEntries`]) — the discarded entry named an in-range
+///   `pair_index`, so we know whose entry it was.
 /// - **Batch-scoped** ([`Self::BatchCallFailed`], [`Self::ResponseNotArray`],
 ///   [`Self::UnattributableEntry`], [`Self::PairIndexOutOfBounds`],
 ///   [`Self::ScopeCheckFailed`]) — we know
@@ -99,6 +99,9 @@ pub enum DiscardReason {
     /// An accepted entry named a strength outside the prompt's `[0.3, 1.0]`.
     /// Pair-scoped.
     StrengthOutOfRange,
+    /// The answer held several entries for the pair, and they disagree on
+    /// whether it is valid or on its relationship. Pair-scoped.
+    ContradictoryEntries,
 }
 
 impl DiscardReason {
@@ -139,6 +142,7 @@ impl DiscardReason {
                 "this pair's relationship was outside the accepted vocabulary"
             }
             Self::StrengthOutOfRange => "this pair's strength was outside [0.3, 1.0]",
+            Self::ContradictoryEntries => "this pair's entries contradict each other",
         }
     }
 
@@ -160,6 +164,7 @@ impl DiscardReason {
             Self::EntrySchemaMismatch
                 | Self::RelationshipOutOfVocabulary
                 | Self::StrengthOutOfRange
+                | Self::ContradictoryEntries
         )
     }
 }

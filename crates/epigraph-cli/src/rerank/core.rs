@@ -341,6 +341,20 @@ pub(crate) fn interpret_batch_response(
         results.clear();
     }
 
+    // One verdict per pair: entries that agree count once, and entries that do
+    // not are no verdict.
+    let says = |r: &ValidationResult| (r.valid, r.valid.then(|| r.relationship.clone()));
+    let mut first: std::collections::HashMap<usize, _> = std::collections::HashMap::new();
+    for r in &results {
+        if *first.entry(r.pair_index).or_insert_with(|| says(r)) != says(r) {
+            attributed.insert(r.pair_index, DiscardReason::ContradictoryEntries);
+        }
+    }
+    results.retain(|r| {
+        attributed.get(&r.pair_index) != Some(&DiscardReason::ContradictoryEntries)
+            && first.remove(&r.pair_index).is_some()
+    });
+
     let verdicts: Vec<PerPairVerdict> = results
         .iter()
         .map(|result| {
@@ -1072,6 +1086,7 @@ mod tests {
             DiscardReason::EntrySchemaMismatch,
             DiscardReason::RelationshipOutOfVocabulary,
             DiscardReason::StrengthOutOfRange,
+            DiscardReason::ContradictoryEntries,
         ] {
             assert!(r.is_pair_scoped(), "{r:?} should be pair-scoped");
         }
@@ -1174,6 +1189,38 @@ mod tests {
             ..RerankSummary::default()
         };
         assert!(!edge_lost.is_complete());
+    }
+
+    /// Several entries for one pair give one verdict when they agree, and none
+    /// when they do not.
+    #[test]
+    fn a_pair_has_one_verdict_or_none() {
+        let batch = [candidate(), candidate()];
+        let entry = |pair_index: usize, valid: bool, relationship: &str| {
+            serde_json::json!({
+                "pair_index": pair_index, "valid": valid, "relationship": relationship,
+                "strength": 0.7, "rationale": "r"
+            })
+        };
+        let yes = entry(0, true, "supports");
+        let no = entry(0, false, "supports");
+        for (again, verdicts) in [(&yes, 2), (&no, 1), (&entry(0, true, "contradicts"), 1)] {
+            let json = serde_json::json!([yes, entry(1, true, "refines"), again]);
+            let got = interpret_batch_response(&batch, &json);
+            assert_eq!(got.verdicts.len(), verdicts, "{json}");
+            assert_eq!(got.results.len(), verdicts, "{json}");
+            assert_eq!(got.unanswered.len(), 2 - verdicts, "{json}");
+            assert!(!got.lost, "{json}");
+            if let [d] = &got.discards[..] {
+                assert_eq!(d.source_id, batch[0].source_id);
+                assert_eq!(d.reason, DiscardReason::ContradictoryEntries);
+            } else {
+                assert_eq!(verdicts, 2, "{json}");
+            }
+        }
+        // Agreed rejections, whatever relationship they carry.
+        let json = serde_json::json!([no, entry(0, false, "refines")]);
+        assert_eq!(interpret_batch_response(&batch, &json).verdicts.len(), 1);
     }
 
     /// Accumulate batches into a `RerankSummary` the way `rerank_inner` does,
