@@ -1864,6 +1864,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "classify_reverts_conn",
+        "The READ half of `revertible_plan_items_conn`, for that function and for \
+         `revert_meets_plaintext_count_conn`, which takes its count. Same maintenance connection \
+         and the same reason.",
+    ),
+    (
+        "privatization.rs",
         "restore_claims_conn",
         "WRITE of `claims.visibility` and `claims.owner_group_id`, restoring the values the freeze \
          captured. Same argument as `restrict_claims_conn` and one addition: it sets \

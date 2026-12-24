@@ -677,6 +677,35 @@ async fn a_revert_refuses_a_sealed_claim_with_plaintext_evidence(pool: PgPool) {
     assert_eq!(fx::tenancy(&pool, sealed).await.1, other);
 }
 
+/// The refusal counts what the revert would put back. A claim a later plan covers
+/// stays where it is, so its evidence does not stop the older plan's revert.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_is_not_refused_for_a_sealed_claim_it_leaves(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let state = fx::split_state(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let other = other_group(&pool, &world, "cf-covered", Some("admin")).await;
+    let third = other_group(&pool, &world, "cf-covered-third", None).await;
+    let [plain, sealed] = two_claims_in_run_order(&pool, &world, other).await;
+    let evidence = held_evidence(&pool, &world, sealed, third).await;
+    fx::encrypt_claim(&pool, sealed, other).await;
+    let first = preview(&pool, &state, &world, vec![sealed, plain], Some("reassign")).await;
+    fx::run_plan(&pool, &world, &scoped, first.plan_id, "applying").await;
+    let own = viewer_fixture::seed_public_claim(&pool, world.actor, "the later plan's").await;
+    let later = preview(&pool, &state, &world, vec![sealed, own], Some("reassign")).await;
+    let output = fx::run_plan(&pool, &world, &scoped, later.plan_id, "applying").await;
+    assert_eq!(output["skipped"]["already_in_target"], 1, "CALIBRATION");
+
+    hand_evidence_to(&pool, evidence, other).await;
+    let back = revert(&pool, &state, &world, &first).await.expect("202");
+    let job = fx::revert_job(first.plan_id, world.actor, &back.correlation_id);
+    let result = fx::run_revert(&scoped, &job, 50).await.expect("revert");
+    assert_eq!(result.output["skipped"]["decided_later"], 1, "{result:?}");
+    assert_eq!(fx::plan_state(&pool, first.plan_id).await, "reverted");
+    assert_eq!(fx::tenancy(&pool, plain).await.1, other);
+    assert_eq!(fx::tenancy(&pool, sealed).await.1, world.target_group);
+}
+
 /// A move its own plan has reverted is undone, and does not stand between an
 /// older plan and its revert.
 ///

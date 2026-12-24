@@ -3363,8 +3363,9 @@ impl PrivatizationRepository {
     }
 
     /// [`Self::apply_meets_plaintext_count_conn`] for a revert: the claims it
-    /// would give back ([`Self::restore_claims_conn`]) that are sealed and
-    /// carry evidence that is not.
+    /// would give back that are sealed and carry evidence that is not. A claim
+    /// the revert leaves where it stands ([`Self::revertible_plan_items_conn`])
+    /// is not counted.
     ///
     /// # Errors
     ///
@@ -3376,8 +3377,8 @@ impl PrivatizationRepository {
     ) -> Result<i64, DbError> {
         let meets =
             sealed_with_plaintext_evidence("i.before_owner_group_id", "i.before_visibility");
-        sqlx::query_scalar::<_, i64>(&format!(
-            "SELECT count(*)
+        let ids = sqlx::query_scalar::<_, Uuid>(&format!(
+            "SELECT c.id
                FROM public.privatization_plan_items i
                JOIN public.claims c ON c.id = i.entity_id
               WHERE i.plan_id = $1 AND i.kind = 'claim' AND i.state = 'applied'
@@ -3385,9 +3386,11 @@ impl PrivatizationRepository {
         ))
         .bind(plan_id)
         .bind(target_group_id)
-        .fetch_one(&mut *conn)
+        .fetch_all(&mut *conn)
         .await
-        .map_err(|source| DbError::QueryFailed { source })
+        .map_err(|source| DbError::QueryFailed { source })?;
+        let found = Self::classify_reverts_conn(conn, plan_id, &ids, target_group_id).await?;
+        Ok(i64::try_from(found.revertible.len()).unwrap_or(i64::MAX))
     }
 
     /// The plan's pending items whose claim is public and belongs to another
@@ -3880,6 +3883,20 @@ impl PrivatizationRepository {
             return Ok(PlanItemReverts::default());
         }
         Self::lock_claims_in_id_order_conn(conn, claim_ids).await?;
+        Self::classify_reverts_conn(conn, plan_id, claim_ids, target_group_id).await
+    }
+
+    /// The rule of [`Self::revertible_plan_items_conn`], without its locks: what
+    /// a revert would do with the claims as they stand.
+    async fn classify_reverts_conn(
+        conn: &mut PgConnection,
+        plan_id: Uuid,
+        claim_ids: &[Uuid],
+        target_group_id: Uuid,
+    ) -> Result<PlanItemReverts, DbError> {
+        if claim_ids.is_empty() {
+            return Ok(PlanItemReverts::default());
+        }
         let sql = format!(
             "SELECT u.id,
                     COALESCE({ROW_IN_TARGET}, false),
