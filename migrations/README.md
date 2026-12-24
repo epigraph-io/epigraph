@@ -7863,8 +7863,8 @@ the commit that closes it. No block is open.
   rules have one small function each and can be changed alone: which authors follow
   (`epigraph_author_widening_candidates`), what keeps one out of a share
   (`epigraph_author_narrower_reference`), what counts as the same name
-  (`epigraph_author_name_matches`). A merge moves every edge (ingest marker kept, signature
-  recorded in the audit row and cleared), re-meets it, closes parallels, moves the 371 links,
+  (`epigraph_author_name_matches`). A merge moves every edge (ingest marker and signature
+  kept), re-meets it, closes parallels, moves the 371 links,
   rewrites the ingest records' author lists, keeps the merged row in its group under a retired
   key, and leaves one `agent_merges` row. `epigraph_agent_merged_into(agent)` (application
   EXECUTE) resolves a merged id for a caller who may read both rows.

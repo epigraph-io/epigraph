@@ -422,6 +422,17 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
                        THEN m.tg ELSE NULL END)
 $$;
 
+-- Whether both ends of an edge exist: `edges_validate_refs` refuses every
+-- update of one whose end is gone (470's follower skips it as well). Its path
+-- names `public`, which 001's validator needs.
+CREATE FUNCTION public.epigraph_author_edge_ends_exist(p_edge uuid)
+RETURNS boolean
+LANGUAGE sql STABLE SET search_path = public, pg_temp AS $$
+    SELECT public.validate_edge_reference(e.source_id, e.source_type)
+       AND public.validate_edge_reference(e.target_id, e.target_type)
+      FROM public.edges e WHERE e.id = p_edge
+$$;
+
 -- The acts' re-meet (406, step (e)).
 CREATE FUNCTION public.epigraph_author_edges_remeet(p_edges uuid[])
 RETURNS bigint
@@ -438,7 +449,7 @@ LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
         FROM public.edges e
         CROSS JOIN LATERAL public.epigraph_node_tenancy(e.source_id, e.source_type) s
         CROSS JOIN LATERAL public.epigraph_node_tenancy(e.target_id, e.target_type) t
-       WHERE e.id = ANY (p_edges)
+       WHERE e.id = ANY (p_edges) AND public.epigraph_author_edge_ends_exist(e.id)
     ), meet AS (
       SELECT ep.id, ep.dg, ep.dco,
              (CASE WHEN ep.sv = 'public' AND ep.tv = 'public'
@@ -538,9 +549,9 @@ BEGIN
                         'prior_valid_to', cl.prior, 'valid_to', cl.valid_to)), '{}'::jsonb)
       INTO v_retired_edges FROM cl;
 
-    -- What each edge was, for the revert. A re-point by a session that is not
-    -- privileged clears a signature (117): it is kept here with the digest of
-    -- the properties it covered.
+    -- What each edge was, for the revert. A signature stays on the edge: 117
+    -- keeps it where a privileged frame records where an assertion moved. An
+    -- edge whose other end is gone refuses every update and stays where it is.
     SELECT COALESCE(jsonb_object_agg(o.id::text, o.was), '{}'::jsonb),
            COALESCE(array_agg(o.id), ARRAY[]::uuid[])
       INTO v_old, v_ids
@@ -549,15 +560,12 @@ BEGIN
                                    THEN 'source' ELSE 'target' END,
                        'relationship', e.relationship,
                        'visibility', e.visibility, 'owner', e.owner_group_id,
-                       'co_owner', e.co_owner_group_id,
-                       'signature', encode(e.signature, 'hex'), 'signer', e.signer_id,
-                       'content_hash', encode(e.content_hash, 'hex'),
-                       'signed_properties', CASE WHEN e.signature IS NOT NULL
-                                                 THEN md5(e.properties::text) END)) AS was
+                       'co_owner', e.co_owner_group_id)) AS was
               FROM public.edges e
              WHERE ((e.source_type = 'agent' AND e.source_id = p_merged)
                  OR (e.target_type = 'agent' AND e.target_id = p_merged))
                AND NOT (e.id = ANY (v_self))
+               AND public.epigraph_author_edge_ends_exist(e.id)
              ORDER BY e.id FOR UPDATE) o;
 
     -- Every edge, whatever its relationship and whether or not in force, under
@@ -591,7 +599,7 @@ BEGIN
 
     -- The ingest records of the node's documents name their authors by id. The
     -- survivor takes the node's place in each, once; a signature covers the
-    -- list, so it goes, and is kept for the revert as above.
+    -- list, so it goes, and is kept for the revert.
     PERFORM pg_catalog.set_config('epigraph.ingest_record_edge', 'on', true);
     WITH docs AS (
         SELECT DISTINCT e.target_id AS id FROM public.edges e
@@ -604,6 +612,7 @@ BEGIN
          WHERE r.source_type = 'paper' AND r.source_id IN (SELECT docs.id FROM docs)
            AND r.relationship = 'ingested_claim'
            AND r.properties -> 'ingest_authors' ? p_merged::text
+           AND public.epigraph_author_edge_ends_exist(r.id)
          ORDER BY r.id FOR UPDATE
     ), upd AS (
         UPDATE public.edges r
@@ -797,6 +806,8 @@ BEGIN
              WHERE e.source_type = 'agent' AND e.relationship = 'authored'
                AND e.target_type = 'paper'
                AND a.scope_group_id IS NOT DISTINCT FROM p_to_group
+               AND NOT EXISTS (SELECT 1 FROM public.agent_merges m
+                                WHERE m.merged_agent_id = a.id AND m.reverted_at IS NULL)
                AND e.properties -> 'ingest_written' ->> 'author_orcid' IN (
                     SELECT unnest(public.epigraph_author_recorded_orcids(i.id))
                       FROM unnest(v_ids) i(id))) h;
@@ -1494,9 +1505,12 @@ BEGIN
                    AND e.target_type = 'agent' AND e.target_id = m.merged_into;
             END IF;
             GET DIAGNOSTICS v_rows = ROW_COUNT;
-        EXCEPTION WHEN check_violation THEN
-            -- 470: the edge's declaration leaves no room for its old end now.
-            IF SQLERRM NOT LIKE 'TEN09%' THEN RAISE; END IF;
+        EXCEPTION
+            WHEN check_violation THEN
+                -- 470: the edge's declaration leaves no room for its old end now.
+                IF SQLERRM NOT LIKE 'TEN09%' THEN RAISE; END IF;
+            WHEN foreign_key_violation THEN
+                NULL;  -- its other end is gone since
         END;
         PERFORM pg_catalog.set_config('epigraph.ingest_written_edge', '', true);
         IF v_rows = 0 THEN
@@ -1513,19 +1527,14 @@ BEGIN
                    IS DISTINCT FROM (x.was ->> 'visibility', (x.was ->> 'owner')::uuid,
                                      (x.was ->> 'co_owner')::uuid);
         END IF;
-        UPDATE public.edges e
-           SET signature = decode(x.was ->> 'signature', 'hex'),
-               signer_id = (x.was ->> 'signer')::uuid,
-               content_hash = decode(x.was ->> 'content_hash', 'hex')
-         WHERE e.id = x.id AND x.was ? 'signature' AND e.signature IS NULL
-           AND md5(e.properties::text) = x.was ->> 'signed_properties';
     END LOOP;
 
     FOR x IN SELECT j.k::uuid AS id, (j.v ->> 'prior_valid_to')::timestamptz AS prior,
                     (j.v ->> 'valid_to')::timestamptz AS set_to
                FROM jsonb_each(m.closed_edges || m.retired_edges) j(k, v) ORDER BY 1
     LOOP
-        UPDATE public.edges e SET valid_to = x.prior WHERE e.id = x.id AND e.valid_to = x.set_to;
+        UPDATE public.edges e SET valid_to = x.prior WHERE e.id = x.id AND e.valid_to = x.set_to
+           AND public.epigraph_author_edge_ends_exist(e.id);
         GET DIAGNOSTICS v_rows = ROW_COUNT;
         v_reopened := v_reopened + v_rows;
     END LOOP;
@@ -1539,7 +1548,8 @@ BEGIN
                signature = decode(x.was ->> 'signature', 'hex'),
                signer_id = (x.was ->> 'signer')::uuid,
                content_hash = decode(x.was ->> 'content_hash', 'hex')
-         WHERE r.id = x.id AND r.properties -> 'ingest_authors' = x.was -> 'now';
+         WHERE r.id = x.id AND r.properties -> 'ingest_authors' = x.was -> 'now'
+           AND public.epigraph_author_edge_ends_exist(r.id);
         GET DIAGNOSTICS v_rows = ROW_COUNT;
         v_records := v_records + v_rows;
     END LOOP;
@@ -1612,6 +1622,7 @@ BEGIN
         'epigraph_agents_kept_distinct(uuid, uuid)',
         'epigraph_author_edges_on_meet(uuid)',
         'epigraph_author_edges_remeet(uuid[])',
+        'epigraph_author_edge_ends_exist(uuid)',
         'epigraph_author_set_scope(uuid, uuid, bytea)',
         'epigraph_merge_author_node(uuid, uuid, text, text, text, uuid, text)',
         'epigraph_widen_act_authors(uuid[], uuid[], uuid[], uuid, text, text)',

@@ -463,6 +463,7 @@ DROP FUNCTION IF EXISTS public.epigraph_agent_absorbed(uuid);
 DROP FUNCTION IF EXISTS public.epigraph_agents_kept_distinct(uuid, uuid);
 DROP FUNCTION IF EXISTS public.epigraph_author_edges_on_meet(uuid);
 DROP FUNCTION IF EXISTS public.epigraph_author_edges_remeet(uuid[]);
+DROP FUNCTION IF EXISTS public.epigraph_author_edge_ends_exist(uuid);
 DROP FUNCTION IF EXISTS public.epigraph_author_set_scope(uuid, uuid, bytea);
 DROP FUNCTION IF EXISTS public.epigraph_merge_author_node(uuid, uuid, text, text, text, uuid, text);
 DROP FUNCTION IF EXISTS public.epigraph_widen_act_authors(uuid[], uuid[], uuid[], uuid, text, text);

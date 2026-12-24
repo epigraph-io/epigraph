@@ -1369,9 +1369,156 @@ async fn an_organization_of_a_known_name_is_reported_and_kept(pool: PgPool) {
     assert_eq!(merges, 0);
 }
 
+/// An edge whose other end no longer exists refuses every update. It keeps
+/// its row where it is, and stops neither a move, a merge nor a revert.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_to_a_row_that_is_gone_stops_nothing(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-gone").await;
+    let lose = |claim: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.expect("tx");
+            for sql in [
+                "SET LOCAL session_replication_role = replica",
+                "DELETE FROM claims WHERE id = $1",
+            ] {
+                let q = sqlx::query(sql);
+                let q = if sql.contains("$1") { q.bind(claim) } else { q };
+                q.execute(&mut *tx).await.expect(sql);
+            }
+            tx.commit().await.expect("commit");
+        }
+    };
+    let extra = |node: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let gone = fixture::seed_group_claim(&pool, a, ga, &format!("gone {node}")).await;
+            let e = edge(
+                &pool,
+                (node, "agent"),
+                (gone, "claim"),
+                "asserts",
+                json!({}),
+            )
+            .await;
+            (gone, e)
+        }
+    };
+    let at = |e: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Uuid, String)>(
+                "SELECT source_id, visibility::text FROM edges WHERE id = $1",
+            )
+            .bind(e)
+            .fetch_one(&pool)
+            .await
+            .expect("edge")
+        }
+    };
+
+    let d = doc(&pool, a, ga, "aw-gone-1", None, "Bo Invented").await;
+    let (gone, dead) = extra(d.node).await;
+    lose(gone).await;
+    let r = publicize(&pool, a, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node).0, "widened");
+    assert_eq!(at(dead).await, (d.node, "group".to_string()));
+
+    let s = public_author(&pool, "aw-gone-pub", Some(ORCID), "Ada Invented").await;
+    let e = doc(&pool, a, ga, "aw-gone-2", Some(ORCID), "A. Invented").await;
+    let (gone, dead) = extra(e.node).await;
+    let (later, moved) = extra(e.node).await;
+    lose(gone).await;
+    let r = publicize(&pool, a, &[e.claim]).await;
+    assert_eq!(outcome(&r, e.node), ("merged".into(), None, Some(s)));
+    assert_eq!(at(dead).await, (e.node, "group".to_string()));
+    assert_eq!(at(moved).await.0, s);
+
+    lose(later).await;
+    let out = revert(&pool, live_merge(&pool, e.node).await)
+        .await
+        .expect("revert");
+    assert_eq!(out["edges_left"], json!([moved]), "{out}");
+    assert_eq!(scope_of(&pool, e.node).await, Some(ga));
+}
+
+/// A membership another transaction is giving the node is waited for, so the
+/// act sees a principal and leaves it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_membership_not_yet_committed_is_waited_for(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-member").await;
+    let team = team_of(&pool, a).await;
+    let d = doc(&pool, a, ga, "aw-member-1", Some(ORCID), "Ada Invented").await;
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'reader')",
+    )
+    .bind(team)
+    .bind(d.node)
+    .execute(&mut *tx)
+    .await
+    .expect("membership");
+    let claims = [d.claim];
+    let act = publicize(&pool, a, &claims);
+    tokio::pin!(act);
+    tokio::select! {
+        r = &mut act => panic!("the act did not wait for the membership: {r}"),
+        () = waiting(&pool) => {}
+    }
+    tx.commit().await.expect("commit");
+    assert_eq!(outcome(&act.await, d.node), kept("principal", None));
+    assert_eq!(scope_of(&pool, d.node).await, Some(ga));
+}
+
+/// One workflow may credit a public node on one claim and the group's node of
+/// the same name on another. Publishing both leaves two nodes, each on its own
+/// claim, and says so.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_and_a_group_node_of_one_name_both_stay(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-both").await;
+    let public = node(&pool, None, "Ada Invented", "").await;
+    let own = node(&pool, Some(ga), "Ada Invented", "Ada Invented").await;
+    let old = fixture::seed_group_claim(&pool, a, ga, "an old step").await;
+    let new = fixture::seed_group_claim(&pool, a, ga, "a new step").await;
+    let kept_edge = edge(
+        &pool,
+        (public, "agent"),
+        (old, "claim"),
+        "asserts",
+        json!({}),
+    )
+    .await;
+    let own_edge = edge(&pool, (own, "agent"), (new, "claim"), "asserts", json!({})).await;
+    let r = publicize(&pool, a, &[old, new]).await;
+    assert_eq!(r.as_array().expect("array").len(), 1, "{r}");
+    assert_eq!(outcome(&r, own), kept("name_match", Some(public)));
+    assert_eq!(scope_of(&pool, own).await, Some(ga));
+    assert_eq!(reads(&pool, &[], "edges", &[kept_edge]).await, 1);
+    assert_eq!(reads(&pool, &[], "edges", &[own_edge]).await, 0);
+    assert_eq!(reads(&pool, &[ga], "edges", &[own_edge]).await, 1);
+}
+
 // ===========================================================================
 // 5. At the same time
 // ===========================================================================
+
+/// Returns once a session is waiting for a row another transaction holds.
+async fn waiting(pool: &PgPool) {
+    loop {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+              WHERE NOT l.granted AND a.datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("pg_locks");
+        if n > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
 
 /// Returns once `n` sessions of this database wait for a lock, one of them for
 /// an advisory one.
