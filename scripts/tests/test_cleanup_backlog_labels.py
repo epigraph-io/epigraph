@@ -1,6 +1,10 @@
-"""Tests for scripts/cleanup_backlog_labels.py `page_claims`.
+"""Tests for scripts/cleanup_backlog_labels.py.
 
-It paged `GET /api/v1/claims/by-labels` by `offset`, so a claim written
+`main` closes an item only on a claim that states it resolves it, the same
+reading as the daily reconciler (`match_resolutions`), and it must not count
+an item it could not label.
+
+`page_claims` paged `GET /api/v1/claims/by-labels` by `offset`, so a claim written
 between two page reads shifted every later row by one and the walk returned the
 last row of the earlier page twice (backlog b444e39f). It now follows the
 route's keyset cursor: the `X-Next-Cursor` header passed back as `after`.
@@ -8,7 +12,9 @@ route's keyset cursor: the `X-Next-Cursor` header passed back as `after`.
 import contextlib
 import io
 import os
+import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -108,6 +114,81 @@ class CleanupPageClaimsTests(unittest.TestCase):
 
         self.assertIn("repeated", str(cm.exception))
         self.assertEqual(server.calls, 2)
+
+
+B1 = "11111111-aaaa-4aaa-8aaa-000000000001"
+B2 = "22222222-bbbb-4bbb-8bbb-000000000002"
+R1 = "aaaaaaaa-0000-4000-8000-0000000000a1"
+
+
+class _Resp:
+    def __init__(self, payload):
+        self._payload = payload
+        self.headers = cbl.httpx.Headers()
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._payload
+
+
+def _item(claim_id, **fields):
+    return {"id": claim_id, "content": f"text of {claim_id[:8]}", "is_current": True,
+            "supersedes": None, **fields}
+
+
+class CleanupMainTests(unittest.TestCase):
+    def setUp(self):
+        # main() writes its report under docs/superpowers/reports/ in the cwd.
+        self._old_cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+
+    def tearDown(self):
+        os.chdir(self._old_cwd)
+        self._tmp.cleanup()
+
+    def _run(self, argv, backlog, resolved):
+        """Run main(); return (exit code, ids PATCHed, report sections)."""
+        patched = []
+
+        def get(url, params=None, headers=None, timeout=None):
+            self.assertTrue(url.endswith("/claims/by-labels"), url)
+            return _Resp({"backlog": backlog, "resolved": resolved}[params["labels"]])
+
+        def patch(url, json=None, headers=None, timeout=None):
+            self.assertEqual(json, {"add": ["resolved"], "remove": []})
+            patched.append(url.rsplit("/", 2)[-2])
+            return _Resp({})
+
+        with mock.patch.object(cbl.httpx, "get", side_effect=get), \
+                mock.patch.object(cbl.httpx, "patch", side_effect=patch), \
+                mock.patch.object(sys, "argv", ["cleanup_backlog_labels.py", *argv]), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = cbl.main()
+        report, = Path("docs/superpowers/reports").glob("backlog-cleanup-*.md")
+        sections = {}
+        for part in report.read_text().split("\n## ")[1:]:
+            title, body = part.split("\n", 1)
+            sections[re.sub(r" \(\d+\)$", "", title)] = body
+        return rc, patched, sections
+
+    def test_only_a_stated_resolution_closes_an_item(self):
+        for content, closed in [
+            (f"Resolves {B1}: done", [B1]),
+            (f"Resolves {B1[:8]}: fixes the parser; the rest is filed as {B2[:8]}", [B1]),
+            (f"Does not resolve {B2[:8]}", []),
+            (f"Resolves the k-means portion of {B2[:8]}; the rest is open", []),
+        ]:
+            with self.subTest(content=content):
+                rc, patched, sections = self._run(
+                    ["--apply"], [_item(B1), _item(B2)], [_item(R1, content=content)]
+                )
+                self.assertEqual((rc, patched), (0, closed))
+                review = next(v for k, v in sections.items() if k.startswith("Needs review"))
+                self.assertEqual(f"### `{B2}`" in review, B2[:8] in content)
 
 
 if __name__ == "__main__":

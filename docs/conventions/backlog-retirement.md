@@ -116,9 +116,13 @@ backlog — not the historical "everything ever filed" view.
 
 A daily reconciler (`scripts/reconcile_backlog_labels.py`) scans for cases
 where someone filed a free-text "Resolves <UUID>" claim without using
-`resolve_backlog_item`, and back-fills the label patch. Ambiguous matches
-(multiple resolution claims referencing the same backlog UUID, or 8-char
-prefix collisions among open backlog UUIDs) are logged for human triage at
+`resolve_backlog_item`, and back-fills the label patch. It patches only an item
+that one claim plainly states it resolves: "Resolves <UUID>" (or Closes, Fixes,
+Supersedes) opens the claim or one of its sentences, and nothing in the claim
+says part of the work is left. Ambiguous matches (an item only named near such
+a word, as a follow-up or in a negated or partial resolution; multiple
+resolution claims referencing the same backlog UUID; or 8-char prefix
+collisions among open backlog UUIDs) are logged for human triage at
 `docs/superpowers/reports/reconciler-needs-review.log`.
 
 It is a dry run unless passed `--apply`. A dry run prints one

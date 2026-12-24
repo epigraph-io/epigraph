@@ -2,14 +2,15 @@
 """One-shot cleanup: retire stale backlog claims by patching ["resolved"] label.
 
 Walks every [backlog] claim, looks for a downstream resolution signal:
-  - A [resolved] claim whose content mentions the backlog UUID (full or 8-char prefix)
-    adjacent to a Resolves/Supersedes/Closes/Fixes keyword, OR
+  - A [resolved] claim that states it resolves the backlog UUID (full or 8-char
+    prefix), as reconcile_backlog_labels.match_resolutions reads it, OR
   - is_current=false on the backlog claim itself, OR
   - The backlog claim's UUID appearing as another claim's supersedes target.
 
 Auto-patches unambiguous matches; buckets ambiguous ones (multiple resolution
-claims with conflicting narratives, or prefix collisions among backlog UUIDs)
-into a "needs-review" report.
+claims with conflicting narratives, prefix collisions among backlog UUIDs, or an
+item that is only named near a resolution word: a follow-up, a negated or a
+partial resolution) into a "needs-review" report.
 
 Usage:
     python3 scripts/cleanup_backlog_labels.py            # dry-run, write report only
@@ -26,6 +27,8 @@ import sys
 from pathlib import Path
 
 import httpx
+
+from reconcile_backlog_labels import match_resolutions
 
 # PR-03: the token is MANDATORY now, not just for the PATCH.
 #
@@ -57,16 +60,6 @@ NEXT_CURSOR_HEADER = "x-next-cursor"
 
 FULL_UUID_RE = re.compile(
     r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
-    re.IGNORECASE,
-)
-# Existing resolved-claim convention uses 8-char prefixes after a resolution keyword:
-#   "Resolves 1c31a529", "Resolves k-means portion of c4e48078",
-#   "Supersedes 6949d004; agent claim was stale memory"
-# Match keyword + (optionally up to ~40 chars of intervening prose) + 8 hex chars,
-# capturing either the full UUID or the bare 8-char prefix.
-KEYWORD_RE = re.compile(
-    r"\b(?:resolves?|supersedes?|closes?|fixes?)\b[^\n]{0,40}?"
-    r"\b([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)\b",
     re.IGNORECASE,
 )
 
@@ -154,30 +147,14 @@ def main() -> int:
     open_backlog = page_claims(args.base_url, ["backlog"], ["resolved"], current_only=False)
     print(f"Found {len(open_backlog)} open backlog claims (not already labelled resolved)")
 
-    # Build a lookup of full UUID and 8-char prefix → backlog claim
-    backlog_by_full: dict[str, dict] = {bc["id"].lower(): bc for bc in open_backlog}
+    # Build a lookup of 8-char prefix → backlog claims
     backlog_by_prefix: dict[str, list[dict]] = {}
     for bc in open_backlog:
         backlog_by_prefix.setdefault(bc["id"][:8].lower(), []).append(bc)
 
     # 2. Pull all resolved claims and extract keyword-anchored UUID/prefix references.
     resolved_claims = page_claims(args.base_url, ["resolved"], [], current_only=False)
-    matches_for_backlog: dict[str, list[dict]] = {}
-    for rc in resolved_claims:
-        text = rc["content"]
-        seen_in_this_rc: set[str] = set()
-        for m in KEYWORD_RE.finditer(text):
-            token = m.group(1).lower()
-            candidates: list[dict] = []
-            if len(token) == 36 and token in backlog_by_full:
-                candidates = [backlog_by_full[token]]
-            elif len(token) == 8:
-                candidates = backlog_by_prefix.get(token, [])
-            for bc in candidates:
-                if bc["id"] in seen_in_this_rc:
-                    continue
-                seen_in_this_rc.add(bc["id"])
-                matches_for_backlog.setdefault(bc["id"], []).append(rc)
+    matches_for_backlog, unclear = match_resolutions(open_backlog, resolved_claims)
     print(f"Scanned {len(resolved_claims)} resolved claims; "
           f"matched references to {len(matches_for_backlog)} backlog UUIDs")
 
@@ -203,7 +180,7 @@ def main() -> int:
         prefix_ambiguous = len(prefix_peers) > 1
         if not matches:
             still_open.append(bc)
-        elif len(matches) == 1 and not prefix_ambiguous:
+        elif len(matches) == 1 and not prefix_ambiguous and bc["id"] not in unclear:
             auto_patch.append((bc, matches[0]))
         else:
             needs_review.append((bc, matches))
@@ -239,7 +216,7 @@ def main() -> int:
         f.write(f"\n## Supersedes-retired auto-patched ({len(superseded)})\n\n")
         for bc in superseded:
             f.write(f"- `{bc['id']}` (is_current={bc['is_current']}, supersedes={bc.get('supersedes')})\n")
-        f.write(f"\n## Needs review — multiple resolutions ({len(needs_review)})\n\n")
+        f.write(f"\n## Needs review — no single clear resolution ({len(needs_review)})\n\n")
         for bc, matches in needs_review:
             f.write(f"### `{bc['id']}`\n")
             f.write(f"- backlog: {bc['content'][:200].strip()}\n")

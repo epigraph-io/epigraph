@@ -7,6 +7,13 @@ RECON_WINDOW_DAYS that mention the backlog UUID. PATCHes unambiguous matches.
 Ambiguous matches are appended to docs/superpowers/reports/reconciler-needs-review.log
 for human triage.
 
+A match is unambiguous when exactly one [resolved] claim names the item, that
+claim STATES that it resolves it (`match_resolutions`: "Resolves <id>" opening
+the claim or a sentence, and nothing in the claim says part of the work is
+left), and no other open item shares the 8-character prefix it used. An item
+that is only named near a resolution word (a follow-up, a negated or partial
+resolution) goes to review and is never patched.
+
 Output, last line: `Reconciler: patched=N needs_review=M apply=<bool>`.
 
 - Dry run (default): N is the number of unambiguous matches an `--apply`
@@ -62,13 +69,76 @@ AUTH_HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 # claim was written between two page reads (backlog b444e39f).
 NEXT_CURSOR_HEADER = "x-next-cursor"
 
-# Shared with cleanup_backlog_labels.py — same convention.
+# A MENTION: an id within ~40 characters after a resolution word. It says the
+# claim is about the item, not that the item is done: "Does not resolve <id>"
+# and "fixes the parser; the rest is filed as <id>" match too. So a mention
+# alone only sends the item to review. Shared with cleanup_backlog_labels.py.
 KEYWORD_RE = re.compile(
     r"\b(?:resolves?|supersedes?|closes?|fixes?)\b[^\n]{0,40}?"
     r"\b([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)\b",
     re.IGNORECASE,
 )
+# A STATEMENT that the item is resolved: the resolution word opens the claim, or
+# opens a sentence with a capital ("... parser. Closes <id>"), and the id is its
+# direct object, with at most markup or words like "backlog item" between. A
+# line break does not open a sentence: wrapped prose breaks lines anywhere.
+STATEMENT_RE = re.compile(
+    r"(?:\A[\s*_#]*(?i:resolves|supersedes|closes|fixes)"
+    r"|(?<=[.!])\s+[*_]*(?:Resolves|Supersedes|Closes|Fixes))"
+    r"[\s:*_`#(\[]+(?:(?i:the|open|backlog|item|claim|issue|bug)[\s:*_`#(\[]+){0,4}"
+    r"(?P<id>(?i:[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?))\b"
+    # "Resolves <id> once the migration runs", "Resolves <id>, except ..."
+    r"(?![\s,(*_`)\]]*(?:if|once|when|unless|until|pending|except|only|but|not)\b)"
+)
+# Words saying that part of the work is left, anywhere in the claim.
+UNFINISHED_RE = re.compile(
+    r"\bpartial(?:ly)?\b|\bpartly\b|(?<!as )\bparts?\b|\bportions?\b"
+    r"|\bremain(?:s|ing|der)?\b|\bunresolved\b|\bincomplete\b"
+    r"|\bnot\s+(?:yet|fully|completely|entirely)\b"
+    r"|\b(?:is|are|still|stays?|left|leav(?:es?|ing)|keep(?:s|ing)?|kept)\s+(?:\w+\s+){0,2}open\b",
+    re.IGNORECASE,
+)
 RECON_WINDOW_DAYS = int(os.environ.get("RECON_WINDOW_DAYS", "7"))
+
+
+def match_resolutions(
+    open_backlog: list[dict], resolved: list[dict]
+) -> tuple[dict[str, list[dict]], set[str]]:
+    """Which [resolved] claims name which open backlog items, and how.
+
+    Returns `(matches, unclear)`: the resolved claims naming each backlog id,
+    and the backlog ids with at least one mention that is not a statement that
+    the item is resolved. An `unclear` item must not be closed automatically,
+    even when another mention of it is a plain statement. Shared with
+    cleanup_backlog_labels.py.
+    """
+    by_full = {bc["id"].lower(): bc for bc in open_backlog}
+    by_prefix: dict[str, list[dict]] = {}
+    for bc in open_backlog:
+        by_prefix.setdefault(bc["id"][:8].lower(), []).append(bc)
+
+    matches: dict[str, list[dict]] = {}
+    unclear: set[str] = set()
+    for rc in resolved:
+        text = rc["content"]
+        # Two passes keyed by the id's position: a mention can start before a
+        # statement and swallow it ("Fixes the parser. Closes <id>").
+        found = {m.start(1): m.group(1).lower() for m in KEYWORD_RE.finditer(text)}
+        stated = {m.start("id"): m.group("id").lower() for m in STATEMENT_RE.finditer(text)}
+        found.update(stated)
+        unfinished = bool(UNFINISHED_RE.search(text))
+        for pos, token in found.items():
+            if len(token) == 36:
+                named = [by_full[token]] if token in by_full else []
+            else:
+                named = by_prefix.get(token, [])
+            for bc in named:
+                claims = matches.setdefault(bc["id"], [])
+                if not any(c is rc for c in claims):
+                    claims.append(rc)
+                if unfinished or pos not in stated:
+                    unclear.add(bc["id"])
+    return matches, unclear
 
 
 def page_claims(base_url: str, labels: list[str], exclude: list[str]) -> list[dict]:
@@ -148,7 +218,6 @@ def main() -> int:
 
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=RECON_WINDOW_DAYS)
     open_backlog = page_claims(args.base_url, ["backlog"], ["resolved"])
-    backlog_by_full = {bc["id"].lower(): bc for bc in open_backlog}
     backlog_by_prefix: dict[str, list[dict]] = {}
     for bc in open_backlog:
         backlog_by_prefix.setdefault(bc["id"][:8].lower(), []).append(bc)
@@ -160,21 +229,7 @@ def main() -> int:
         if datetime.datetime.fromisoformat(rc["created_at"].replace("Z", "+00:00")) >= cutoff
     ]
 
-    matches_for_backlog: dict[str, list[dict]] = {}
-    for rc in resolved_recent:
-        seen_in_this_rc: set[str] = set()
-        for m in KEYWORD_RE.finditer(rc["content"]):
-            token = m.group(1).lower()
-            candidates: list[dict] = []
-            if len(token) == 36 and token in backlog_by_full:
-                candidates = [backlog_by_full[token]]
-            elif len(token) == 8:
-                candidates = backlog_by_prefix.get(token, [])
-            for bc in candidates:
-                if bc["id"] in seen_in_this_rc:
-                    continue
-                seen_in_this_rc.add(bc["id"])
-                matches_for_backlog.setdefault(bc["id"], []).append(rc)
+    matches_for_backlog, unclear = match_resolutions(open_backlog, resolved_recent)
 
     log_path = Path("docs/superpowers/reports/reconciler-needs-review.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,7 +244,7 @@ def main() -> int:
         prefix_ambiguous = len(prefix_peers) > 1
         if not matches:
             continue
-        if len(matches) == 1 and not prefix_ambiguous:
+        if len(matches) == 1 and not prefix_ambiguous and bc["id"] not in unclear:
             if args.apply:
                 try:
                     patch_labels(args.base_url, bc["id"], ["resolved"])
@@ -204,7 +259,8 @@ def main() -> int:
             with log_path.open("a") as f:
                 f.write(
                     f"{datetime.datetime.utcnow().isoformat()} AMBIGUOUS {bc['id']} "
-                    f"matches={[m['id'] for m in matches]} prefix_peers={len(prefix_peers)}\n"
+                    f"matches={[m['id'] for m in matches]} prefix_peers={len(prefix_peers)} "
+                    f"states_resolution={bc['id'] not in unclear}\n"
                 )
             review += 1
 

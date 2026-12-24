@@ -47,6 +47,41 @@ B4 = "44444444-eeee-4eee-8eee-000000000005"
 R4A = "dddddddd-0000-4000-8000-0000000000d4"
 R4B = "eeeeeeee-0000-4000-8000-0000000000e4"
 
+_P1, _P2 = B1[:8], B2[:8]
+# (content of the [resolved] claim, ids it closes)
+STATED = [
+    (f"Resolves {B1}: done", [B1]),
+    (f"**Resolves** `{_P1}`: done", [B1]),
+    (f"RESOLVES backlog item {_P1.upper()}", [B1]),
+    (f"Supersedes {_P1}; agent claim was stale memory", [B1]),
+    (f"The parser is fixed as part of the rewrite. Closes {_P1}.", [B1]),
+    # A mention starting at "Fixes" runs over the statement; both ids close.
+    (f"Fixes {_P1}. Closes {_P2}.", [B1, B2]),
+    (f"Fixes the parser. Closes {_P2}.", [B2]),
+]
+# (content, ids it closes, items sent to review)
+ONLY_NAMED = [
+    # Named as a follow-up: the first item closes, the second stays open.
+    (f"Resolves {_P1}: fixes the parser; the rest is filed as {_P2}", [B1], 1),
+    # Negated.
+    (f"Does not resolve {_P2}", [], 1),
+    (f"This change doesn't fix the cause, nor closes {_P2}", [], 1),
+    (f"The change to the parser does not\nresolves {_P2}", [], 1),
+    # Partial.
+    (f"Resolves the k-means portion of {_P2}; the rest is open", [], 1),
+    (f"Resolves {_P2} in part", [], 1),
+    (f"Partially resolves {_P2}", [], 1),
+    (f"Resolves {_P2} (partial; keep open)", [], 1),
+    (f"Resolves {_P2}: the parser. The scheduler half stays open.", [], 1),
+    (f"Resolves {_P2}: step one. REMAINING: the scheduler.", [], 1),
+    # Conditional, planned, or said of something else.
+    (f"Resolves {_P2} once the migration runs", [], 1),
+    (f"Resolve {_P2} next", [], 1),
+    (f"A later change closes {_P2}", [], 1),
+    # Stated and then taken back by the same claim.
+    (f"Resolves {_P2}. On review it does not resolve {_P2}", [], 1),
+]
+
 
 def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -293,6 +328,56 @@ class ReconcilerMainTests(unittest.TestCase):
             self._summary(out), "Reconciler: patched=1 needs_review=0 apply=True"
         )
 
+    def _one_claim(self, content, *argv):
+        """Run over B1 and B2 open and one [resolved] claim; return the ids
+        patched (or that would be) and the review count."""
+        now = _now_iso()
+        backlog = [{"id": b, "content": "x", "created_at": now} for b in (B1, B2)]
+        resolved = [{"id": R1, "content": content, "created_at": now}]
+        rc, out, err, patch = self._run(
+            list(argv), backlog, resolved, lambda *a, **k: _Resp({})
+        )
+        self.assertEqual((rc, err), (0, ""))
+        if argv:
+            closed = [c.args[0].rsplit("/", 2)[-2] for c in patch.call_args_list]
+        else:
+            patch.assert_not_called()
+            closed = [ln.split()[1] for ln in out.splitlines() if ln.startswith("WOULD-PATCH ")]
+        review = int(self._summary(out).split("needs_review=")[1].split()[0])
+        return closed, review
+
+    def test_only_a_stated_resolution_closes_an_item(self):
+        for content, closed in STATED:
+            for argv in ((), ("--apply",)):
+                with self.subTest(content=content, argv=argv):
+                    self.assertEqual(self._one_claim(content, *argv), (closed, 0))
+
+    def test_an_item_that_is_only_named_goes_to_review_and_stays_open(self):
+        for content, closed, review in ONLY_NAMED:
+            for argv in ((), ("--apply",)):
+                with self.subTest(content=content, argv=argv):
+                    self.assertEqual(self._one_claim(content, *argv), (closed, review))
+
+    def test_a_named_item_is_logged_with_the_reason(self):
+        self._one_claim(f"Does not resolve {B2[:8]}")
+        log = Path("docs/superpowers/reports/reconciler-needs-review.log").read_text()
+        self.assertIn(f"AMBIGUOUS {B2} ", log)
+        self.assertIn(R1, log)
+        self.assertIn("states_resolution=False", log)
+
+    def test_one_statement_and_one_other_mention_go_to_review(self):
+        now = _now_iso()
+        backlog = [{"id": B1, "content": "x", "created_at": now}]
+        resolved = [
+            {"id": R1, "content": f"Resolves {B1}: done", "created_at": now},
+            {"id": R2, "content": f"This does not resolve {B1[:8]}", "created_at": now},
+        ]
+        rc, out, _err, patch = self._run(["--apply"], backlog, resolved, _refused)
+        self.assertEqual(rc, 0)
+        patch.assert_not_called()
+        self.assertEqual(
+            self._summary(out), "Reconciler: patched=0 needs_review=1 apply=True"
+        )
 
 
 def _page(server):
