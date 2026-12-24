@@ -26,6 +26,7 @@ same shape as tests/theme/conftest.py. It writes and deletes its own rows only.
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
 import re
@@ -426,3 +427,30 @@ def test_an_already_superseded_duplicate_keeps_its_lineage(db, seeded, tmp_path)
             "lineage the earlier retraction recorded"
         )
     assert "duplicates_skipped_already_superseded: 1" in stdout
+
+
+def _unit_vector(degrees: float) -> str:
+    """A unit vector in the plane of two axes no other fixture here uses; two of
+    them have cosine similarity cos(difference)."""
+    v = [0.0] * 1536
+    v[700], v[701] = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+    return "[" + ",".join(f"{x:.6f}" for x in v) + "]"
+
+
+def test_a_chain_is_not_marked_onto_its_far_end(db, seeded, tmp_path):
+    """Neighbours 15 degrees apart are within 0.95 (0.966) and the two ends of
+    the chain, 30 apart, are not (0.866): only the near member is a duplicate."""
+    canonical, near, _already, far = seeded
+    with db.cursor() as cur:
+        for cid, degrees in ((canonical, 0), (near, 15), (far, 30)):
+            cur.execute(
+                "UPDATE claims SET embedding = %s::vector WHERE id = %s::uuid",
+                (_unit_vector(degrees), cid),
+            )
+    db.commit()
+
+    group = {"rep": canonical, "members": [canonical, near, far]}
+    stdout = run_script(tmp_path, [group], execute=False)
+
+    assert re.search(r"^duplicates_would_mark:\s+1$", stdout, re.M), stdout
+    assert re.search(r"^duplicates_skipped_not_similar:\s+1$", stdout, re.M), stdout

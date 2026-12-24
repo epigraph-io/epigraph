@@ -9,7 +9,7 @@ un-marked and were invisible to `label_dedup_index_view`. It must mark through
 
 These tests drive `main()` against a REAL local HTTP server (the standard
 library's `http.server` on 127.0.0.1, recording every request it receives) and
-a recording database cursor that answers the script's two reads and records
+a recording database cursor that answers the script's reads and records
 every statement. No request library is patched.
 """
 import contextlib
@@ -91,10 +91,13 @@ class _Recorder(http.server.BaseHTTPRequestHandler):
 
 
 class _Cursor:
-    """Answers the script's two reads from `claims` and records every statement."""
+    """Answers the script's three reads from `claims` and records every
+    statement. `distances` holds the cosine distance of a pair (None: one has no
+    embedding); a pair not in it is identical."""
 
-    def __init__(self, claims: dict, log: list):
+    def __init__(self, claims: dict, log: list, distances: dict):
         self.claims = claims
+        self.distances = distances
         self.log = log
         self._one = None
         self._all = []
@@ -118,6 +121,8 @@ class _Cursor:
                 for i in ids
                 if i in self.claims
             ]
+        elif "<=>" in sql:
+            self._one = (self.distances.get(frozenset(params), 0.0),)
         elif "supersedes" in sql and sql.lstrip().upper().startswith("SELECT"):
             c = self.claims.get(params[0])
             # (is_deduped, supersedes, is_current)
@@ -182,7 +187,8 @@ class FuzzyDedupThroughTheEndpointTests(unittest.TestCase):
             DUP_SUPERSEDED: {"is_current": False, "supersedes": ELSEWHERE},
         }
         self.sql = []
-        self.conn = _Conn(_Cursor(self.claims, self.sql))
+        self.distances = {}
+        self.conn = _Conn(_Cursor(self.claims, self.sql, self.distances))
 
     def tearDown(self):
         self.server.shutdown()
@@ -312,6 +318,60 @@ class FuzzyDedupThroughTheEndpointTests(unittest.TestCase):
                 self.assertEqual(self._posts(), [], out)
                 self.assertRegex(out, r"duplicates_skipped_already_superseded:\s+1\b")
                 self.assertEqual(rc, 0, out)
+
+    def _snapshot(self, members, **fields):
+        with open(self.input, "w") as fh:
+            json.dump({"groups": [{"rep": members[0], "members": members}], **fields}, fh)
+
+    def test_a_member_linked_only_through_others_is_not_marked(self):
+        # A chain: CANON ~ DUP_A ~ DUP_B, CANON unlike DUP_B. The group holds
+        # all three; only DUP_A is a duplicate of CANON.
+        self._snapshot([CANON, DUP_A, DUP_B], threshold=0.95)
+        self.distances[frozenset((CANON, DUP_A))] = 0.04
+        self.distances[frozenset((DUP_A, DUP_B))] = 0.04
+        self.distances[frozenset((CANON, DUP_B))] = 0.12
+        env = {"EPIGRAPH_TOKEN": "tok-123", "EPIGRAPH_API_BASE": self.base}
+
+        rc, out = self._run([], env)
+        self.assertRegex(out, r"duplicates_would_mark:\s+1\b")
+        self.assertRegex(out, r"duplicates_skipped_not_similar:\s+1\b")
+        self.assertEqual(rc, 0, out)
+
+        rc, out = self._run(["--execute"], env)
+        self.assertEqual(
+            [p["path"] for p in self._posts()], [f"/api/v1/claims/{DUP_A}/dedup"], out
+        )
+        self.assertRegex(out, r"duplicates_marked:\s+1\b")
+        self.assertRegex(out, r"duplicates_skipped_not_similar:\s+1\b")
+        self.assertEqual(rc, 0, out)
+
+    def test_the_pair_is_compared_with_the_canonical_actually_used(self):
+        # The snapshot's rep is retired, so DUP_A is the canonical. DUP_B is
+        # close to the rep and far from DUP_A.
+        self._snapshot([CANON, DUP_A, DUP_B], threshold=0.95)
+        self.claims[CANON] = {"is_current": False, "supersedes": ELSEWHERE}
+        self.distances[frozenset((DUP_A, DUP_B))] = 0.12
+        rc, out = self._run(
+            ["--execute"], {"EPIGRAPH_TOKEN": "tok-123", "EPIGRAPH_API_BASE": self.base}
+        )
+        self.assertEqual(self._posts(), [], out)
+        self.assertRegex(out, r"duplicates_skipped_not_similar:\s+1\b")
+        self.assertEqual(rc, 0, out)
+
+    def test_the_snapshots_threshold_decides(self):
+        self.distances[frozenset((CANON, DUP_A))] = 0.07
+        for fields, marked in (({"threshold": 0.9}, 1), ({"threshold": 0.95}, 0), ({}, 0)):
+            with self.subTest(fields=fields):
+                self._snapshot([CANON, DUP_A], **fields)
+                _rc, out = self._run([], {})
+                self.assertRegex(out, rf"duplicates_would_mark:\s+{marked}\b")
+
+    def test_a_pair_that_cannot_be_compared_is_not_marked(self):
+        self._snapshot([CANON, DUP_A], threshold=0.95)
+        self.distances[frozenset((CANON, DUP_A))] = None
+        _rc, out = self._run([], {})
+        self.assertRegex(out, r"duplicates_would_mark:\s+0\b")
+        self.assertRegex(out, r"duplicates_skipped_not_similar:\s+1\b")
 
     def test_an_unmarked_legacy_claim_is_live_again(self):
         # A pre-2026-10 mark by this script left the `deduped` label; once the
