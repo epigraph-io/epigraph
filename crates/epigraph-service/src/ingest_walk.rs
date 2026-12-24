@@ -1878,13 +1878,15 @@ async fn walk_document(
             // the check after the loop reads its author and scope.
             if planned.level == 3 && known_author.is_none_or(|a| a == agent_id) {
                 converged_atoms.push(ConvergedAtom {
-                    entry: BatchDsEntry {
-                        claim_id: persisted_id,
+                    // The entry a new atom gets below, so the repaired BBA is
+                    // the one the first ingest would have stored.
+                    entry: BatchDsEntry::ingest_atom(
+                        persisted_id,
                         confidence,
                         weight,
-                        evidence_type: planned.evidence_type.clone(),
-                        axis: planned.axis.clone(),
-                    },
+                        planned.evidence_type.clone(),
+                        planned.axis.clone(),
+                    ),
                     author_verified: known_author.is_some(),
                 });
             }
