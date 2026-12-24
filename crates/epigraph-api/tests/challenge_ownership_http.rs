@@ -444,17 +444,28 @@ async fn an_exact_duplicate_of_an_open_challenge_is_409(
         assert_eq!(status, 201, "{what}: {text}");
     }
 
-    // Under review it is still open; withdrawn it is not.
-    let first: Uuid = landed["id"].as_str().expect("id").parse().expect("uuid");
-    for (state, expected) in [("under_review", 409), ("withdrawn", 201)] {
+    // Under review it is still open; settled or withdrawn it is not, and the
+    // same words land again. Each refile is then the open one, so it is the
+    // next to be moved.
+    let mut open: Uuid = landed["id"].as_str().expect("id").parse().expect("uuid");
+    for (state, expected) in [
+        ("under_review", 409),
+        ("accepted", 201),
+        ("rejected", 201),
+        ("withdrawn", 201),
+    ] {
         sqlx::query("UPDATE challenges SET state = $2 WHERE id = $1")
-            .bind(first)
+            .bind(open)
             .bind(state)
             .execute(&w.pool)
             .await
             .expect("set the state");
         let (status, text) = post(w.stranger, body_as(w.stranger)).await;
-        assert_eq!(status, expected, "the first is {state}: {text}");
+        assert_eq!(status, expected, "the open one is {state}: {text}");
+        if status == 201 {
+            let refiled: Value = serde_json::from_str(&text).expect("json");
+            open = refiled["id"].as_str().expect("id").parse().expect("uuid");
+        }
     }
 }
 
