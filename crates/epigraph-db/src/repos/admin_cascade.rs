@@ -332,6 +332,66 @@ pub async fn pending_summary<'e, E: sqlx::PgExecutor<'e>>(
     })
 }
 
+/// The audit rows of the two widening acts (publicize, share with a team) that
+/// no cascade of cause `widening` has answered or failed yet, `(id, agent)`,
+/// oldest first, from the last `window_days` days. A failed one is a pending
+/// cascade like any other ([`pending_replays`]), whatever its age.
+///
+/// Only the acts' own definers and a privileged session write these rows
+/// (migration 396). Runs on the maintenance connection.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn unwalked_widening_acts<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    window_days: i32,
+    limit: i64,
+) -> Result<Vec<(Uuid, Option<Uuid>)>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT e.id, e.agent_id FROM security_events e \
+          WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
+            AND e.success \
+            AND e.created_at > now() - make_interval(days => $4) \
+            AND NOT EXISTS (SELECT 1 FROM security_events a \
+                             WHERE a.event_type IN ($1, $2, $3) \
+                               AND a.details->>'cause' = 'widening' \
+                               AND a.details->'trigger'->>'subject_id' = e.id::text) \
+          ORDER BY e.created_at, e.id LIMIT $5",
+    )
+    .bind(EVENT_FAILED)
+    .bind(EVENT_APPLIED)
+    .bind(EVENT_RETIRED)
+    .bind(window_days)
+    .bind(limit)
+    .fetch_all(executor)
+    .await?)
+}
+
+/// The claims widening act `event_id` moved, sorted, and when it ran; `None`
+/// when no such row exists. Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn widening_act<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    event_id: Uuid,
+) -> Result<Option<(Vec<Uuid>, chrono::DateTime<chrono::Utc>)>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT ARRAY(SELECT DISTINCT c.id::uuid \
+                        FROM jsonb_array_elements_text( \
+                             CASE WHEN jsonb_typeof(e.details->'claim_ids') = 'array' \
+                                  THEN e.details->'claim_ids' ELSE '[]'::jsonb END) AS c(id) \
+                       ORDER BY 1), \
+                e.created_at \
+           FROM security_events e \
+          WHERE e.id = $1 AND e.success \
+            AND e.event_type IN ('claim.publicized', 'claim.shared_with_team')",
+    )
+    .bind(event_id)
+    .fetch_optional(executor)
+    .await?)
+}
+
 /// The claims every OPEN `edge_retract` row of `edge` recorded as its
 /// `sources` (the `open` set of [`PENDING_CTE`]: the rows the next applied row
 /// for the edge closes), distinct and sorted.

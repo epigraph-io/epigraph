@@ -179,6 +179,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_belief",
         ],
     ),
+    // maintenance: the widening replay's failure and belief audit rows. The
+    // walk itself (`replay_widening`) is handed the viewer, and the act's
+    // caller is told nothing of it.
+    (
+        "admin_cascade.rs",
+        "apply_after_widening",
+        &["failed", "record_belief"],
+    ),
     // maintenance: the un-mark's revert record and open
     // cascades, and the caller's precondition (`UnmarkPrecondition::check`,
     // the re-checked audit row of a `claims:admin` borrow), on the maintenance
@@ -196,7 +204,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // maintenance: the deferred-cascade replay (operator CLI
-    // `replay_deferred_cascades`) and the withdrawn-edge sweep.
+    // `replay_deferred_cascades`), with the widening acts it has not followed
+    // up, and the withdrawn-edge sweep.
     (
         "admin_cascade.rs",
         "replay_deferred",
@@ -204,6 +213,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "apply_after_consolidate",
             "audit::pending_replays",
             "audit::stuck_replays",
+            "audit::unwalked_widening_acts",
         ],
     ),
     (
@@ -448,6 +458,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "delete_exact_edge_rows",
         ],
     ),
+    // keyed: locks an edge whose BBA the fn just read through its viewer. The
+    // answer (in force or not) is not used.
+    (
+        "retraction_cascade.rs",
+        "lock_downstream",
+        &["EdgeRepository::lock_in_force"],
+    ),
     (
         "retraction_cascade.rs",
         "mark_duplicate_with_cascade",
@@ -460,6 +477,25 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "retraction_cascade.rs",
         "mark_unbacked_if_evidence_free",
         &["claim_holds_belief_cache", "is_compound_target"],
+    ),
+    // keyed: the compound check of a source and of a holder of the edge BBAs
+    // a widening replaces.
+    (
+        "retraction_cascade.rs",
+        "rederive_edges_of",
+        &["is_compound_target"],
+    ),
+    (
+        "retraction_cascade.rs",
+        "settle_target",
+        &["is_compound_target"],
+    ),
+    // maintenance: the act's own audit row (which claims it moved, and when),
+    // read by the replay on the maintenance connection.
+    (
+        "retraction_cascade.rs",
+        "replay_widening",
+        &["admin_cascade::widening_act"],
     ),
     // keyed: the write guard's whole-graph compound check (migration 193).
     (

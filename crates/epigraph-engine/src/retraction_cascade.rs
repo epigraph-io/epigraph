@@ -84,19 +84,49 @@
 //! One exception: an un-marked compound whose cache is full ignorance is
 //! refolded from the BBAs it holds again.
 //!
-//! **Lock order.** The edge's row where the edge is re-wired
-//! ([`EdgeRepository::lock_in_force`]), then its holders' `claims` rows in id
-//! order ([`MassFunctionRepository::lock_claim_for_refold`]), then their
-//! `claim_frames` and `mass_functions` rows. Each target is locked before it is
-//! refolded or vacated. It is the order the edge wire, the evidence writers, a
-//! BBA retraction and a seal take them.
+//! **Lock order.** The holders' `claims` rows in id order
+//! ([`MassFunctionRepository::lock_claim_for_refold`]), then the edge's row
+//! where the edge is re-wired ([`EdgeRepository::lock_in_force`]), then the
+//! holders' `claim_frames` and `mass_functions` rows. Every holder of a walk is
+//! locked before its first edge. It is the order the edge wire, the evidence
+//! writers, a BBA retraction, a seal and the visibility acts take them.
+//!
+//! # After a widening act
+//!
+//! A publicize or a share rewrites the moved claims' caches, and the BBAs
+//! their outgoing edges hold on other claims were derived from the values
+//! before. [`cascade_after_widening`] replaces them, with the same two walks:
+//!
+//! 1. every live BBA a moved claim's edges give is deleted
+//!    ([`invalidate_only`]) and its holder refolded without it; when that
+//!    changes the holder's cache, the BBAs the holder's own edges give go too,
+//!    and so on down the chain;
+//! 2. then each claim, sources before targets, is refolded once and its edges
+//!    are re-derived from the new value ([`invalidate_and_rewire`]).
+//!
+//! **How it ends.** Each edge is emptied at most once and re-derived at most
+//! once, over a set of claims fixed and locked beforehand
+//! ([`lock_downstream`]). Inside a cycle one claim goes first; the claim that
+//! closes the cycle is refolded once more at the end and not followed again,
+//! so there a BBA can be one step behind, but it was derived after every BBA
+//! of the old values had gone. A compound's cache is kept here as everywhere
+//! in this cascade, so the walk stops at a compound that did not move itself.
+//!
+//! **What the act's caller cannot repair.** A target it cannot write (or an
+//! edge it cannot re-derive) keeps its BBA and its cache together, and one it
+//! cannot read, or beyond [`MAX_ACT_DOWNSTREAM`] claims, is not visited. The
+//! caller is told nothing about either. The maintenance replay then repeats
+//! the walk for the act ([`replay_widening`], cause `widening` of
+//! [`crate::admin_cascade`]) on what the act left: the BBAs older than the act
+//! that a moved claim, or a claim whose cache changed since, still gives.
 //!
 //! # Structural discipline
 //!
 //! Mirrors the in-repo precedent
 //! `epigraph-api/src/routes/edges.rs::propagate_to_dependents`:
 //!
-//! * **1 hop**, with an explicit `visited` set — deeper propagation on a
+//! * **1 hop**, with an explicit `visited` set (a widening act excepted, see
+//!   above: it follows a fixed set and visits each edge once) — deeper propagation on a
 //!   support graph does not terminate (each pass re-derives BBAs from freshly
 //!   written intervals; DS combination being a contraction is not a
 //!   termination argument for a graph walk).
@@ -153,14 +183,18 @@
 //!   admin cascade (`admin_cascade::apply_after_supersede`, backlog 8d3b4527);
 //!   with `revises` nothing is retired.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use sqlx::Acquire;
 
 use uuid::Uuid;
 
 use epigraph_db::repos::claim::EdgeSourceInterval;
-use epigraph_db::{ClaimRepository, DedupRepair, EdgeRepository, MassFunctionRepository};
+use epigraph_db::{
+    ClaimRepository, DedupRepair, EdgeRepository, MassFunctionRepository, ScopedBeliefRepository,
+    SourcedEdgeBba,
+};
 
 use crate::edge_factor::{
     auto_wire_edge_if_epistemic_with, ensure_binary_frame, recompute_claim_belief_on_frame,
@@ -295,6 +329,7 @@ pub async fn cascade_after_supersede(
         frame_id,
         new_claim_id,
         None,
+        EdgeRows::Stale,
         &edges,
         &mut visited,
         &mut report,
@@ -513,6 +548,7 @@ pub async fn cascade_after_dedup(
         frame_id,
         canonical_id,
         source_interval,
+        EdgeRows::Stale,
         &repair.resourced_edges,
         &mut visited,
         &mut report,
@@ -669,6 +705,17 @@ async fn restore_unmarked_compound(
     }
 }
 
+/// What [`invalidate_and_rewire`] finds on the edges it is handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeRows {
+    /// The BBAs frozen from the old source, which it deletes. An edge with
+    /// none is not wired.
+    Stale,
+    /// Nothing: the caller has deleted them ([`cascade_after_widening`]), so
+    /// every edge is wired.
+    Emptied,
+}
+
 /// For each `(edge_id, target_id, relationship)`: delete the BBA frozen from
 /// the retracted source, then attempt a re-wire from whatever now sources the
 /// edge, and queue the target for recomputation. `source_interval` is the
@@ -700,6 +747,7 @@ async fn invalidate_and_rewire(
     frame_id: Uuid,
     source_id: Uuid,
     source_interval: Option<EdgeSourceInterval>,
+    rows: EdgeRows,
     edges: &[(Uuid, Uuid, String)],
     visited: &mut HashSet<Uuid>,
     report: &mut CascadeReport,
@@ -776,7 +824,11 @@ async fn invalidate_and_rewire(
             let _ = sp.rollback().await;
             continue;
         }
-        let deleted = match MassFunctionRepository::delete_for_edge(&mut *sp, *edge_id).await {
+        let removed = match rows {
+            EdgeRows::Stale => MassFunctionRepository::delete_for_edge(&mut *sp, *edge_id).await,
+            EdgeRows::Emptied => Ok(0),
+        };
+        let deleted = match removed {
             Ok(n) => n,
             Err(e) => {
                 report.note_error(&format!("invalidate BBA for edge {edge_id}"), e);
@@ -796,7 +848,7 @@ async fn invalidate_and_rewire(
                 continue;
             }
         };
-        if deleted == 0 {
+        if deleted == 0 && rows == EdgeRows::Stale {
             let _ = sp.rollback().await;
             report.retracted_key_kept += kept;
             continue;
@@ -865,7 +917,7 @@ async fn invalidate_and_rewire(
                 // on the edge: the gate counts any row as "wired". With none
                 // left this is `false`, as before.
                 /* was_created */
-                kept > 0,
+                kept > 0 || rows == EdgeRows::Emptied,
                 *edge_id,
                 source_id,
                 "claim",
@@ -995,7 +1047,7 @@ async fn invalidate_only(
         }
         let mut images = Vec::new();
         let removed = match &delete {
-            InertDelete::EdgePerspective => {
+            InertDelete::EdgePerspective | InertDelete::Widening(_) => {
                 MassFunctionRepository::delete_for_edge(&mut *sp, *edge_id)
                     .await
                     .map_err(|e| e.to_string())
@@ -1040,7 +1092,16 @@ async fn invalidate_only(
             continue;
         }
         for holder in holders {
-            if let Err(e) = repair_one(&mut sp, viewer, frame_id, *holder).await {
+            let repairable = match &delete {
+                InertDelete::Widening(rows) => {
+                    let row = rows
+                        .iter()
+                        .find(|r| r.edge_id == *edge_id && r.holder_id == *holder);
+                    probe_rederive(&mut sp, viewer, frame_id, *holder, row).await
+                }
+                _ => repair_one(&mut sp, viewer, frame_id, *holder).await,
+            };
+            if let Err(e) = repairable {
                 let _ = sp.rollback().await;
                 report.note_error(
                     &format!("repair claim {holder} after invalidating stayed edge {edge_id}"),
@@ -1082,6 +1143,10 @@ enum InertDelete<'a> {
     /// measurement did not select (a live row on the same edge held by a
     /// RETIRED claim is not selected, so it stays).
     ExactRows(&'a mut Vec<DeletedEdgeBba>),
+    /// Every live row keyed on the edge, before the edge is re-derived
+    /// ([`cascade_after_widening`]): only where [`probe_rederive`] shows this
+    /// session can finish the repair. The rows are the ones handed in.
+    Widening(&'a [SourcedEdgeBba]),
 }
 
 /// The retroactive sweep's delete: the LIVE rows among `ids` keyed on
@@ -1568,6 +1633,662 @@ enum UnbackedOutcome {
     /// The check or the vacate errored; already recorded in
     /// [`CascadeReport::errors`].
     Failed,
+}
+
+/// The most claims downstream of the moved ones a widening act repairs itself;
+/// the maintenance replay repairs the rest. Small, because the caller waits and
+/// the claims stay locked: one took about 0.1 s in a debug build.
+pub const MAX_ACT_DOWNSTREAM: usize = 100;
+
+/// The most claims beyond the first step one replay of a widening act follows.
+/// The first step is never cut. A replay that leaves an old BBA past the limit
+/// keeps what it repaired and stays pending
+/// ([`crate::admin_cascade::apply_after_widening`]).
+pub const MAX_REPLAY_DOWNSTREAM: usize = 2_000;
+
+/// Which run of [`cascade_after_widening`] this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WideningWalk {
+    /// Inside the act, as its caller: every BBA the moved claims' edges give
+    /// is replaced, and the moved claims are refolded for their new audience.
+    Act,
+    /// Afterwards, on the maintenance connection: the BBAs older than the act.
+    Replay {
+        /// When the act ran.
+        acted_at: chrono::DateTime<chrono::Utc>,
+        /// [`MAX_REPLAY_DOWNSTREAM`].
+        limit: usize,
+    },
+}
+
+/// The claims one [`cascade_after_widening`] may touch, all locked.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Downstream {
+    /// The moved claims, then (a replay only) the claims whose cache changed
+    /// since the act, reached from a moved one: where the walk starts.
+    roots: Vec<Uuid>,
+    /// Every claim of the walk, `roots` included.
+    claims: BTreeSet<Uuid>,
+    /// Whether the limit left out a claim whose cache changed since the act.
+    capped: bool,
+}
+
+/// Find the claims a widening of `moved` can reach over live edge BBAs, and
+/// lock them, in id order, then those edges, in id order. An act calls it
+/// before its definer, which updates the moved claims' edges.
+pub(crate) async fn lock_downstream(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    moved: &[Uuid],
+    walk: WideningWalk,
+) -> Result<Downstream, epigraph_db::DbError> {
+    let mut found = Downstream::default();
+    for id in moved {
+        if found.claims.insert(*id) {
+            found.roots.push(*id);
+        }
+    }
+    let limit = match walk {
+        WideningWalk::Act => found.claims.len() + MAX_ACT_DOWNSTREAM,
+        WideningWalk::Replay { acted_at, limit } => {
+            // An act that reached a claim changed its cache, and may have left
+            // no BBA behind to show the way (a source with nothing to give).
+            let mut frontier = found.roots.clone();
+            while !frontier.is_empty() {
+                let reached =
+                    EdgeRepository::targets_refolded_since(&mut *conn, viewer, &frontier, acted_at)
+                        .await?;
+                frontier.clear();
+                for (target, relationship) in reached {
+                    if !carries_belief(&relationship) || found.claims.contains(&target) {
+                        continue;
+                    }
+                    if found.claims.len() >= moved.len() + limit {
+                        found.capped = true;
+                        continue;
+                    }
+                    found.claims.insert(target);
+                    found.roots.push(target);
+                    frontier.push(target);
+                }
+            }
+            found.claims.len() + limit
+        }
+    };
+    let mut edges: BTreeSet<Uuid> = BTreeSet::new();
+    let mut frontier = found.roots.clone();
+    let mut first_step = true;
+    while !frontier.is_empty() {
+        let rows = EdgeRepository::live_edge_bbas_sourced_by(&mut *conn, viewer, &frontier).await?;
+        frontier.clear();
+        for row in rows {
+            if !found.claims.contains(&row.holder_id) {
+                let whole_step = first_step && walk != WideningWalk::Act;
+                if found.claims.len() >= limit && !whole_step {
+                    // The walk notices when it leaves a BBA for it.
+                    continue;
+                }
+                found.claims.insert(row.holder_id);
+                frontier.push(row.holder_id);
+            }
+            edges.insert(row.edge_id);
+        }
+        first_step = false;
+    }
+    let claims: Vec<Uuid> = found.claims.iter().copied().collect();
+    lock_holders(&mut *conn, viewer, &claims).await?;
+    for edge_id in edges {
+        EdgeRepository::lock_in_force(&mut *conn, edge_id).await?;
+    }
+    Ok(found)
+}
+
+/// Whether an edge of this relationship gives its target a BBA.
+fn carries_belief(relationship: &str) -> bool {
+    !matches!(
+        crate::sheaf::restriction_kind_with_profile(
+            relationship,
+            &crate::sheaf::RestrictionProfile::scientific()
+        ),
+        crate::sheaf::RestrictionKind::Neutral
+    )
+}
+
+/// What [`cascade_after_widening`] did.
+#[derive(Debug, Default)]
+pub(crate) struct Widened {
+    /// The repair, as every cascade reports one.
+    pub(crate) report: CascadeReport,
+    /// For each moved claim an act refolded: whether `truth_value` takes the
+    /// cached value
+    /// ([`crate::edge_factor::recompute_widened_claim_cached_belief`]).
+    pub(crate) refolded: HashMap<Uuid, bool>,
+    /// The claims refolded.
+    settled: BTreeSet<Uuid>,
+    /// Each claim's interval before this walk changed it.
+    before: HashMap<Uuid, Option<EdgeSourceInterval>>,
+    /// Deleted BBAs whose edge is not re-derived yet, by source then edge and
+    /// holder.
+    emptied: BTreeMap<(Uuid, Uuid, Uuid), SourcedEdgeBba>,
+    /// Edges this session cannot repair: left as they are.
+    refused: HashSet<Uuid>,
+    /// Whether an old BBA was left on a claim outside [`Downstream`].
+    left_outside: bool,
+}
+
+/// Replace the BBAs derived from the values `moved` had before a widening act
+/// and refold the claims that held them, down the chain (module doc, "After a
+/// widening act"). `reach` is what [`lock_downstream`] locked. An act's moved
+/// claims are refolded here for their new audience, each once its own sources
+/// are.
+///
+/// # Errors
+/// Unlike the other cascades: the text of a failure that would leave a claim
+/// without a BBA it should hold, or on an old value. The caller must roll
+/// back. It names no claim but a moved one. In an act, an edge the caller
+/// cannot repair is no error: it is left whole, for the replay.
+pub(crate) async fn cascade_after_widening(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    moved: &[Uuid],
+    reach: &Downstream,
+    walk: WideningWalk,
+) -> Result<Widened, String> {
+    let mut done = Widened::default();
+    let acting: HashSet<Uuid> = match walk {
+        WideningWalk::Act => moved.iter().copied().collect(),
+        WideningWalk::Replay { .. } => HashSet::new(),
+    };
+    let mut claims = reach.claims.clone();
+    claims.extend(acting.iter().copied());
+    let sources: Vec<Uuid> = claims.iter().copied().collect();
+    let graph = EdgeRepository::live_edge_bbas_sourced_by(&mut *conn, viewer, &sources)
+        .await
+        .map_err(|e| downstream_failed("read the edge BBAs", &e.to_string()))?;
+    if graph.is_empty() {
+        for id in moved.iter().filter(|id| acting.contains(id)) {
+            refold_moved_claim(&mut *conn, viewer, *id, &mut done).await?;
+        }
+        return Ok(done);
+    }
+    let frame_id = ensure_binary_frame(&mut *conn, viewer).await?;
+
+    // 1. Every BBA of an old value goes, before anything is derived anew.
+    let mut frontier = match walk {
+        WideningWalk::Act => moved.to_vec(),
+        WideningWalk::Replay { .. } => reach.roots.clone(),
+    };
+    let mut drained: HashSet<Uuid> = frontier.iter().copied().collect();
+    let mut older_than = match walk {
+        WideningWalk::Act => None,
+        WideningWalk::Replay { acted_at, .. } => Some(acted_at),
+    };
+    while !frontier.is_empty() {
+        let holders = empty_edges_of(
+            &mut *conn, viewer, frame_id, &frontier, older_than, reach, &mut done,
+        )
+        .await?;
+        older_than = None;
+        frontier.clear();
+        for holder in holders {
+            // An act's moved claims are refolded in step 2, for the new
+            // audience, and their edges are emptied already.
+            if acting.contains(&holder) {
+                continue;
+            }
+            settle(&mut *conn, viewer, frame_id, holder, &mut done).await?;
+            if changed(&mut *conn, viewer, holder, &done).await? && drained.insert(holder) {
+                frontier.push(holder);
+            }
+        }
+    }
+
+    // 2. Sources before targets: refold a claim, then derive its edges anew.
+    let mut due: BTreeSet<Uuid> = BTreeSet::new();
+    for claim_id in sources_first(&claims, &acting, &graph) {
+        let refold = if acting.contains(&claim_id) {
+            due.remove(&claim_id);
+            refold_moved_claim(&mut *conn, viewer, claim_id, &mut done).await?;
+            true
+        } else if due.remove(&claim_id) {
+            settle(&mut *conn, viewer, frame_id, claim_id, &mut done).await?;
+            true
+        } else {
+            false
+        };
+        if refold && changed(&mut *conn, viewer, claim_id, &done).await? {
+            due.extend(
+                empty_edges_of(
+                    &mut *conn,
+                    viewer,
+                    frame_id,
+                    &[claim_id],
+                    None,
+                    reach,
+                    &mut done,
+                )
+                .await?,
+            );
+        }
+        due.extend(rederive_edges_of(&mut *conn, viewer, frame_id, claim_id, &mut done).await?);
+    }
+    // A claim that closes a cycle received its BBA after its turn.
+    for claim_id in due {
+        if acting.contains(&claim_id) {
+            refold_moved_claim(&mut *conn, viewer, claim_id, &mut done).await?;
+        } else {
+            settle(&mut *conn, viewer, frame_id, claim_id, &mut done).await?;
+        }
+    }
+
+    match walk {
+        // What is left whole here is the replay's. A deadlock is the act's.
+        WideningWalk::Act => {
+            if let Some(e) = done.report.errors.iter().find(|e| is_deadlock(e)) {
+                return Err(downstream_failed("repair the claims downstream", e));
+            }
+        }
+        WideningWalk::Replay { .. } => {
+            if !done.report.errors.is_empty() {
+                return Err(done.report.errors.join("; "));
+            }
+        }
+    }
+    done.report.targets = done.settled.iter().copied().collect();
+    done.report.recomputed.clone_from(&done.report.targets);
+    Ok(done)
+}
+
+/// Repeat widening act `event_id`'s walk for what it left (module doc, "After
+/// a widening act"), in the caller's transaction on the maintenance
+/// connection, then bring the scoped rows of the claims it concerns up to
+/// date. Returns the report and whether `limit` ([`MAX_REPLAY_DOWNSTREAM`])
+/// left an old BBA in place.
+///
+/// # Errors
+/// [`epigraph_db::DbError`], a state refusal when no such act is recorded; the
+/// caller rolls back.
+pub(crate) async fn replay_widening(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    event_id: Uuid,
+    limit: usize,
+) -> Result<(CascadeReport, bool), epigraph_db::DbError> {
+    let failed = |reason: String| epigraph_db::DbError::InvalidData { reason };
+    let Some((moved, acted_at)) =
+        epigraph_db::repos::admin_cascade::widening_act(&mut *conn, event_id).await?
+    else {
+        return Err(epigraph_db::DbError::Refused {
+            kind: epigraph_db::RefusalKind::State,
+            message: format!("no widening act {event_id} is recorded"),
+        });
+    };
+    let walk = WideningWalk::Replay { acted_at, limit };
+    let reach = lock_downstream(&mut *conn, viewer, &moved, walk).await?;
+    let done = cascade_after_widening(&mut *conn, viewer, &moved, &reach, walk)
+        .await
+        .map_err(failed)?;
+    // The stored scoped folds of the claims whose edge BBAs were replaced, by
+    // the act or here. (A moved claim's were written by the act.)
+    let mut concerned = done.settled;
+    concerned.extend(
+        EdgeRepository::live_edge_bbas_sourced_by(&mut *conn, viewer, &reach.roots)
+            .await?
+            .into_iter()
+            .map(|r| r.holder_id),
+    );
+    concerned.extend(reach.roots.iter().copied());
+    for claim_id in concerned.into_iter().filter(|id| !moved.contains(id)) {
+        let keys: Vec<crate::scoped_belief::ScopeKey> =
+            ScopedBeliefRepository::list_for_claim(&mut *conn, viewer, claim_id)
+                .await?
+                .into_iter()
+                .map(|r| (r.frame_id, r.scope_type, r.scope_id))
+                .collect();
+        crate::scoped_belief::refresh_scoped_beliefs(&mut *conn, viewer, claim_id, &keys)
+            .await
+            .map_err(failed)?;
+    }
+    Ok((done.report, reach.capped || done.left_outside))
+}
+
+/// The text of a failure downstream of a widening act. The act's caller may
+/// not know the claim it happened on, so it names none; a deadlock keeps the
+/// words the act turns into a retry.
+fn downstream_failed(step: &str, detail: &str) -> String {
+    tracing::warn!("widening cascade: {step}: {detail}");
+    let why = if is_deadlock(detail) {
+        "deadlock detected"
+    } else {
+        "the detail is in the server log"
+    };
+    format!("{step}: {why}")
+}
+
+fn is_deadlock(message: &str) -> bool {
+    message.contains("deadlock detected")
+}
+
+/// `claims`, every source before the claims its edge BBAs sit on. In a cycle a
+/// moved claim goes first, else the lowest id.
+fn sources_first(
+    claims: &BTreeSet<Uuid>,
+    moved: &HashSet<Uuid>,
+    graph: &[SourcedEdgeBba],
+) -> Vec<Uuid> {
+    let arcs: BTreeSet<(Uuid, Uuid)> = graph
+        .iter()
+        .map(|r| (r.source_id, r.holder_id))
+        .filter(|(s, h)| s != h && claims.contains(s) && claims.contains(h))
+        .collect();
+    let mut waiting: HashMap<Uuid, usize> = HashMap::new();
+    for (_, holder) in &arcs {
+        *waiting.entry(*holder).or_default() += 1;
+    }
+    let mut left = claims.clone();
+    let mut ready: BTreeSet<Uuid> = claims
+        .iter()
+        .filter(|c| !waiting.contains_key(c))
+        .copied()
+        .collect();
+    let mut order = Vec::with_capacity(claims.len());
+    while let Some(first) = left.first().copied() {
+        let next = ready.pop_first().unwrap_or_else(|| {
+            left.iter()
+                .find(|c| moved.contains(c))
+                .copied()
+                .unwrap_or(first)
+        });
+        left.remove(&next);
+        order.push(next);
+        for (_, holder) in arcs.range((next, Uuid::nil())..=(next, Uuid::max())) {
+            if let Some(n) = waiting.get_mut(holder) {
+                *n -= 1;
+                if *n == 0 && left.contains(holder) {
+                    ready.insert(*holder);
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Delete the live BBAs the edges of `sources` give (only of edges with one
+/// older than `older_than`, when given), where this session can finish the
+/// repair. Returns the holders, in id order.
+async fn empty_edges_of(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    sources: &[Uuid],
+    older_than: Option<chrono::DateTime<chrono::Utc>>,
+    reach: &Downstream,
+    done: &mut Widened,
+) -> Result<BTreeSet<Uuid>, String> {
+    let read_failed =
+        |e: epigraph_db::DbError| downstream_failed("read the edge BBAs", &e.to_string());
+    let mut rows = EdgeRepository::live_edge_bbas_sourced_by(&mut *conn, viewer, sources)
+        .await
+        .map_err(read_failed)?;
+    // An edge's rows go together, so it is taken whole or left whole.
+    let outside: HashSet<Uuid> = rows
+        .iter()
+        .filter(|r| !reach.claims.contains(&r.holder_id))
+        .map(|r| r.edge_id)
+        .collect();
+    let old: HashSet<Uuid> = rows
+        .iter()
+        .filter(|r| older_than.is_none_or(|t| r.stored_at < t))
+        .map(|r| r.edge_id)
+        .collect();
+    done.left_outside |= old.iter().any(|edge| outside.contains(edge));
+    rows.retain(|r| {
+        old.contains(&r.edge_id)
+            && !outside.contains(&r.edge_id)
+            && !done.refused.contains(&r.edge_id)
+    });
+    let mut holders = BTreeSet::new();
+    if rows.is_empty() {
+        return Ok(holders);
+    }
+    rows.sort_by_key(|r| (r.edge_id, r.holder_id));
+    for row in &rows {
+        if let Entry::Vacant(unread) = done.before.entry(row.holder_id) {
+            unread.insert(interval_of(&mut *conn, viewer, row.holder_id).await?);
+        }
+    }
+    let keyed: Vec<crate::supersede_delta::EdgeKeyedBba> = rows
+        .iter()
+        .map(|r| crate::supersede_delta::EdgeKeyedBba {
+            mass_function_id: r.mass_function_id,
+            holder_id: r.holder_id,
+            edge_id: r.edge_id,
+            source_id: r.source_id,
+            relationship: r.relationship.clone(),
+            edge_in_force: true,
+        })
+        .collect();
+    invalidate_only(
+        &mut *conn,
+        viewer,
+        frame_id,
+        &keyed,
+        InertDelete::Widening(&rows),
+        &mut HashSet::new(),
+        &mut done.report,
+    )
+    .await;
+    let left: HashSet<Uuid> =
+        EdgeRepository::live_edge_bbas_sourced_by(&mut *conn, viewer, sources)
+            .await
+            .map_err(read_failed)?
+            .into_iter()
+            .map(|r| r.mass_function_id)
+            .collect();
+    for row in rows {
+        if left.contains(&row.mass_function_id) {
+            done.refused.insert(row.edge_id);
+        } else {
+            holders.insert(row.holder_id);
+            done.emptied
+                .insert((row.source_id, row.edge_id, row.holder_id), row);
+        }
+    }
+    Ok(holders)
+}
+
+/// Derive the emptied edges of `source_id` from its value now. A retired
+/// source gives nothing, as in every cascade here. Returns the holders.
+async fn rederive_edges_of(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    source_id: Uuid,
+    done: &mut Widened,
+) -> Result<Vec<Uuid>, String> {
+    let keys: Vec<(Uuid, Uuid, Uuid)> = done
+        .emptied
+        .range((source_id, Uuid::nil(), Uuid::nil())..=(source_id, Uuid::max(), Uuid::max()))
+        .map(|(key, _)| *key)
+        .collect();
+    let mut holders = Vec::with_capacity(keys.len());
+    let mut edges = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(row) = done.emptied.remove(&key) {
+            holders.push(row.holder_id);
+            if row.source_current {
+                edges.push((row.edge_id, row.holder_id, row.relationship));
+            }
+        }
+    }
+    if edges.is_empty() {
+        return Ok(holders);
+    }
+    // A compound with no cache of its own gives the fold of its BBAs.
+    let uncached = !matches!(
+        interval_of(&mut *conn, viewer, source_id).await?,
+        Some((Some(_), Some(_), _))
+    );
+    let interval = if uncached && is_compound_target(&mut *conn, source_id).await? {
+        compound_source_interval(&mut *conn, viewer, frame_id, source_id)
+            .await
+            .map_err(|e| downstream_failed("fold a source's BBAs", &e))?
+    } else {
+        None
+    };
+    let failures = done.report.errors.len();
+    invalidate_and_rewire(
+        &mut *conn,
+        viewer,
+        frame_id,
+        source_id,
+        interval,
+        EdgeRows::Emptied,
+        &edges,
+        &mut HashSet::new(),
+        &mut done.report,
+    )
+    .await;
+    match done.report.errors.get(failures) {
+        Some(e) => Err(downstream_failed("derive an edge's BBA anew", e)),
+        None => Ok(holders),
+    }
+}
+
+/// Refold moved claim `claim_id` for its new audience.
+async fn refold_moved_claim(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+    done: &mut Widened,
+) -> Result<(), String> {
+    let admissible =
+        crate::edge_factor::recompute_widened_claim_cached_belief(&mut *conn, viewer, claim_id)
+            .await?;
+    *done.refolded.entry(claim_id).or_default() |= admissible;
+    Ok(())
+}
+
+/// Refold downstream claim `claim_id` ([`settle_target`]).
+async fn settle(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    claim_id: Uuid,
+    done: &mut Widened,
+) -> Result<(), String> {
+    settle_target(&mut *conn, viewer, frame_id, claim_id)
+        .await
+        .map_err(|e| downstream_failed("refold a claim downstream", &e))?;
+    done.settled.insert(claim_id);
+    Ok(())
+}
+
+/// Refold `claim_id` from the BBAs it holds: on the frame its edge BBAs sit on,
+/// else on its cache's owner frame; with nothing to fold, its cache is judged,
+/// and vacated unless it is a fold its readers may be served. A compound's
+/// cache is kept.
+///
+/// # Errors
+/// A database error, and a cache the database would not let this session bring
+/// up to date.
+async fn settle_target(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    claim_id: Uuid,
+) -> Result<(), String> {
+    if is_compound_target(&mut *conn, claim_id).await?
+        || refold_on_repair_frames(&mut *conn, viewer, frame_id, claim_id).await?
+        || crate::edge_factor::recompute_claim_cached_belief(&mut *conn, viewer, claim_id).await?
+    {
+        return Ok(());
+    }
+    crate::edge_factor::settle_unrefolded_cache(&mut *conn, viewer, claim_id)
+        .await
+        .map(|_| ())
+}
+
+/// PROBE whether this session can finish what emptying an edge starts: refold
+/// `holder` without the BBA, store one on `row`'s edge again, and refold with
+/// it, in a savepoint that is always rolled back.
+async fn probe_rederive(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    holder: Uuid,
+    row: Option<&SourcedEdgeBba>,
+) -> Result<(), String> {
+    let mut probe = conn
+        .begin()
+        .await
+        .map_err(|e| format!("savepoint for the re-derive probe: {e}"))?;
+    let outcome = async {
+        settle_target(&mut probe, viewer, frame_id, holder).await?;
+        let Some(row) = row.filter(|r| r.source_current) else {
+            return Ok(());
+        };
+        let signer = ClaimRepository::get_agent_id(&mut *probe, viewer, row.source_id)
+            .await
+            .map_err(|e| format!("source agent: {e}"))?
+            .ok_or("the source has no readable agent")?;
+        // Any interval that gives a BBA: whether it can be stored is asked.
+        let certain = Some((Some(1.0), Some(1.0), Some(0.0)));
+        auto_wire_edge_if_epistemic_with(
+            &mut probe,
+            viewer,
+            /* was_created */ true,
+            row.edge_id,
+            row.source_id,
+            "claim",
+            holder,
+            "claim",
+            &row.relationship,
+            signer,
+            TargetRefold::Immediate,
+            certain,
+        )
+        .await
+        .ok_or("the edge's BBA cannot be stored again")?;
+        settle_target(&mut probe, viewer, frame_id, holder).await
+    }
+    .await;
+    probe
+        .rollback()
+        .await
+        .map_err(|e| format!("undo the re-derive probe: {e}"))?;
+    outcome
+}
+
+async fn interval_of(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+) -> Result<Option<EdgeSourceInterval>, String> {
+    ClaimRepository::edge_source_interval(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(|e| downstream_failed("read a claim's interval", &e.to_string()))
+}
+
+/// Whether `claim_id` gives its edges another interval than before this walk.
+async fn changed(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+    done: &Widened,
+) -> Result<bool, String> {
+    let Some(before) = done.before.get(&claim_id) else {
+        return Ok(false);
+    };
+    let now = interval_of(&mut *conn, viewer, claim_id).await?;
+    let same = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= 1e-9,
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    Ok(match (before, now) {
+        (Some(b), Some(n)) => !(same(b.0, n.0) && same(b.1, n.1) && same(b.2, n.2)),
+        (b, n) => b.is_some() != n.is_some(),
+    })
 }
 
 /// Convenience wrapper: run [`ClaimRepository::mark_duplicate_with_repair`]

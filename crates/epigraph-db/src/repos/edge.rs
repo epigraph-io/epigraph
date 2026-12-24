@@ -149,6 +149,29 @@ pub const EDGE_IN_FORCE: &str = "(e.valid_to IS NULL OR e.valid_to > now())";
 /// `EDGE_IN_FORCE`.
 pub const EDGE_IN_FORCE_UNALIASED: &str = "(valid_to IS NULL OR valid_to > now())";
 
+/// One live BBA an in-force `claim -> claim` edge gives, as
+/// [`EdgeRepository::live_edge_bbas_sourced_by`] reads it.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct SourcedEdgeBba {
+    /// The row.
+    pub mass_function_id: Uuid,
+    /// The claim holding it: the edge's target, except for a row left behind
+    /// on a claim the edge no longer points at.
+    pub holder_id: Uuid,
+    /// The edge it is keyed on.
+    pub edge_id: Uuid,
+    /// The edge's source, whose interval the row was derived from.
+    pub source_id: Uuid,
+    /// The edge's target now.
+    pub target_id: Uuid,
+    /// The edge's relationship, as stored.
+    pub relationship: String,
+    /// Whether the source is a current claim.
+    pub source_current: bool,
+    /// When the row was written (reset when it is rewritten).
+    pub stored_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// One edge's endpoints and stored tenancy, as
 /// [`EdgeRepository::tenancy_incident_to_claims`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -2465,6 +2488,91 @@ impl EdgeRepository {
         let rows: Vec<(Uuid, Uuid, String)> = q.fetch_all(executor).await?;
 
         Ok(rows)
+    }
+
+    /// The claims the in-force edges sourced at `sources` point at whose cached
+    /// belief changed at or after `since` (`claims.belief_folded_at`, migration
+    /// 415), each with the edge's relationship, edges without a BBA included.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, sources))]
+    pub async fn targets_refolded_since<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        sources: &[Uuid],
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<(Uuid, String)>, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            SELECT DISTINCT e.target_id, e.relationship
+            FROM edges e
+            JOIN claims t ON t.id = e.target_id
+            WHERE e.source_id = ANY($1)
+              AND e.source_type = 'claim'
+              AND e.target_type = 'claim'
+              AND e.relationship <> 'supersedes'
+              AND t.belief_folded_at >= $2
+              AND {EDGE_IN_FORCE}
+              /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:t}} */
+            ORDER BY 1, 2
+            "#
+            ),
+            3,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, String)>(&sql)
+            .bind(sources)
+            .bind(since);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
+    }
+
+    /// The live (not retracted) BBAs that the in-force edges sourced at
+    /// `sources` give other claims, holders retired or not: what holds a value
+    /// derived from those claims. Ordered by holder, edge and row.
+    ///
+    /// Read through `viewer`: a BBA on an edge or a holder it cannot read is
+    /// absent, and nothing says so.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, sources))]
+    pub async fn live_edge_bbas_sourced_by<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        sources: &[Uuid],
+    ) -> Result<Vec<SourcedEdgeBba>, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            SELECT mf.id AS mass_function_id, mf.claim_id AS holder_id, e.id AS edge_id,
+                   e.source_id, e.target_id, e.relationship,
+                   COALESCE(s.is_current, true) AS source_current, mf.created_at AS stored_at
+            FROM edges e
+            JOIN mass_functions mf
+              ON mf.slot_kind = 'edge' AND mf.slot_id = e.id AND mf.retracted_at IS NULL
+            JOIN claims s ON s.id = e.source_id
+            JOIN claims h ON h.id = mf.claim_id
+            WHERE e.source_id = ANY($1)
+              AND e.source_type = 'claim'
+              AND e.target_type = 'claim'
+              AND e.relationship <> 'supersedes'
+              AND {EDGE_IN_FORCE}
+              /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:mf}} */
+              /* {{VISIBILITY:s}} */ /* {{VISIBILITY:h}} */
+            ORDER BY mf.claim_id, e.id, mf.id
+            "#
+            ),
+            2,
+        );
+        let mut q = sqlx::query_as::<_, SourcedEdgeBba>(&sql).bind(sources);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
     }
 
     /// `agent`'s write-path classifications since `since`, counted from the

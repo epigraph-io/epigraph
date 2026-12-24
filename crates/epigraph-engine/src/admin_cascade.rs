@@ -93,7 +93,8 @@ use epigraph_db::visibility::Viewer;
 use epigraph_db::{ClaimRepository, DbError, MatchCandidateRepo, RefusalKind};
 
 use crate::retraction_cascade::{
-    cascade_after_dedup, cascade_after_retraction, cascade_after_supersede, CascadeReport,
+    cascade_after_dedup, cascade_after_retraction, cascade_after_supersede, replay_widening,
+    CascadeReport,
 };
 
 /// The reason a request path reports when it holds no maintenance connection,
@@ -137,6 +138,11 @@ pub enum CascadeCause {
     /// edges froze onto current claims are invalidated and their holders
     /// re-derived ([`apply_after_retraction`]).
     Retraction,
+    /// A publicize or a share widened claims' audience: the edge BBAs derived
+    /// from their earlier values that the act's caller could not replace are
+    /// replaced ([`apply_after_widening`]). The act's own audit row asks for
+    /// it; there is no deferral row.
+    Widening,
 }
 
 impl CascadeCause {
@@ -151,6 +157,7 @@ impl CascadeCause {
             Self::EdgeRetract => "edge_retract",
             Self::Undedup => "undedup",
             Self::Retraction => "retraction",
+            Self::Widening => "widening",
         }
     }
 
@@ -165,6 +172,7 @@ impl CascadeCause {
             "edge_retract" => Some(Self::EdgeRetract),
             "undedup" => Some(Self::Undedup),
             "retraction" => Some(Self::Retraction),
+            "widening" => Some(Self::Widening),
             _ => None,
         }
     }
@@ -217,7 +225,8 @@ pub struct CascadeTrigger {
     /// The OAuth principal behind the request, where present.
     pub oauth: Option<OauthPrincipal>,
     /// The retired claim (supersede), the duplicate (dedup), the merged claim
-    /// (consolidate), or the candidate (match retirement).
+    /// (consolidate), the candidate (match retirement), or the act's audit row
+    /// (widening).
     pub subject_id: Uuid,
     /// The replacement (supersede) or the canonical claim (dedup).
     pub object_id: Option<Uuid>,
@@ -752,6 +761,9 @@ const fn failed_consequence(cause: CascadeCause) -> &'static str {
         | CascadeCause::Retraction => {
             "the caller's act committed, the repair rolled back and is replayable"
         }
+        CascadeCause::Widening => {
+            "the caller's act committed, and what the repair left is replayable"
+        }
     }
 }
 
@@ -1130,6 +1142,57 @@ pub async fn apply_after_retraction(
     let belief = record_belief(admin, trigger, applied_id, &report).await;
     let status = applied(applied_id, &touched, Some((&report, belief)));
     (status, report_for_caller(admin, caller, &report).await)
+}
+
+/// The widening cascade: what a publicize or a share left on claims its caller
+/// could not write or read ([`replay_widening`]), for the act audit row
+/// `trigger.subject_id` names. Run by [`replay_deferred`] on the maintenance
+/// connection; the act's caller is told nothing of it.
+///
+/// The walk commits before its applied row: it takes only what is older than
+/// the act, so running it again changes nothing. A walk that `limit`
+/// ([`crate::retraction_cascade::MAX_REPLAY_DOWNSTREAM`]) stopped keeps what
+/// it repaired and is recorded as failed, so the next replay goes on from
+/// there, and one that never gets through is reported as stuck.
+pub async fn apply_after_widening(
+    admin: &mut sqlx::PgConnection,
+    admin_viewer: &Viewer,
+    trigger: &CascadeTrigger,
+    limit: usize,
+) -> CascadeStatus {
+    let walked: Result<(CascadeReport, bool), DbError> = async {
+        let mut tx = sqlx::Acquire::begin(&mut *admin).await?;
+        let walked = replay_widening(&mut tx, admin_viewer, trigger.subject_id, limit).await?;
+        tx.commit().await?;
+        Ok(walked)
+    }
+    .await;
+    let report = match walked {
+        Ok((report, false)) => report,
+        Ok((report, true)) => {
+            let done = format!(
+                "stopped at {limit} claims beyond the first step, {} refolded",
+                report.recomputed.len()
+            );
+            return failed(admin, trigger, "the widening repair past its limit", done).await;
+        }
+        Err(e) => return failed(admin, trigger, "the widening repair", e).await,
+    };
+    let recorded = repair_with_audit!(
+        admin,
+        trigger,
+        |tx| async { Ok::<_, DbError>(report) },
+        |r| serde_json::json!({
+            "bbas_invalidated": r.invalidated_bbas,
+            "claims_refolded": r.recomputed.len(),
+        })
+    );
+    let (report, applied_id, touched) = match recorded {
+        Ok(r) => r,
+        Err(e) => return failed(admin, trigger, "the widening repair's record", e).await,
+    };
+    let belief = record_belief(admin, trigger, applied_id, &report).await;
+    applied(applied_id, &touched, Some((&report, belief)))
 }
 
 /// The dedup cascade: repair the edge and derived-record layers
@@ -1887,6 +1950,10 @@ pub struct StuckItem {
     pub failures: i64,
 }
 
+/// How far back [`replay_deferred`] looks for a widening act nothing has
+/// followed up ([`audit::unwalked_widening_acts`]).
+pub const WIDENING_WINDOW_DAYS: i32 = 7;
+
 /// The default of [`replay_deferred`]'s `max_failures`: a cascade whose
 /// repair has failed this many times leaves the window for an operator.
 pub const DEFAULT_MAX_FAILURES: i64 = 5;
@@ -1934,6 +2001,10 @@ pub struct ReplayReport {
 /// sight ([`CascadeState::Obsolete`], counted in [`ReplayReport::obsolete`]):
 /// that refusal is permanent, so retrying it could only fail again.
 ///
+/// Within the same `limit`, after those, it follows up each publicize and
+/// share of the last [`WIDENING_WINDOW_DAYS`] days once
+/// ([`apply_after_widening`]). One that fails is pending from then on.
+///
 /// # Errors
 /// Only the pending-row query's error; each cascade's own failure is reported
 /// in its [`ReplayItem`].
@@ -1944,7 +2015,19 @@ pub async fn replay_deferred(
     limit: i64,
     max_failures: i64,
 ) -> Result<ReplayReport, DbError> {
-    let rows = audit::pending_replays(&mut *admin, limit, max_failures).await?;
+    let mut rows = audit::pending_replays(&mut *admin, limit, max_failures).await?;
+    let room = limit - i64::try_from(rows.len()).unwrap_or(limit);
+    if room > 0 {
+        let acts = audit::unwalked_widening_acts(&mut *admin, WIDENING_WINDOW_DAYS, room).await?;
+        rows.extend(acts.into_iter().map(|(event_id, agent_id)| {
+            let act = CascadeTrigger::new(CascadeCause::Widening, agent_id, None, event_id, None);
+            audit::PendingReplay {
+                event_id,
+                details: act.audit_details(),
+                failures: 0,
+            }
+        }));
+    }
     let mut report = ReplayReport {
         pending: rows.len(),
         ..ReplayReport::default()
@@ -2015,6 +2098,15 @@ pub async fn replay_deferred(
                 )
                 .await
                 .0
+            }
+            (CascadeCause::Widening, _) => {
+                apply_after_widening(
+                    admin,
+                    admin_viewer,
+                    &trigger,
+                    crate::retraction_cascade::MAX_REPLAY_DOWNSTREAM,
+                )
+                .await
             }
             (CascadeCause::Undedup, _)
             | (CascadeCause::Supersede | CascadeCause::Dedup | CascadeCause::Retraction, None) => {
