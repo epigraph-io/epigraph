@@ -50,6 +50,9 @@ operator decision (drain U026, OPERATOR-QUEUE).
 SAFETY POSTURE
 --------------
 * Dry-run by default. `--execute` is required to write anything.
+* Undo: `--rollback --execute --manifest PATH` deletes the rows a run listed.
+* One writing run at a time (an advisory lock). Two at once that name different
+  agents or perspectives would each seed a pair the other has not committed yet.
 * `--frame-ids` and `--perspective-id` are REQUIRED and have no defaults. A claim
   legitimately holds different beliefs in different contexts — `claim_frames` is
   keyed PRIMARY KEY (claim_id, frame_id) — so the operator names the contexts
@@ -156,6 +159,8 @@ def eligible_sql(extra: str = "", seedable_only: bool = False) -> str:
       * truth_value NOT NULL — there is no provenance number to migrate otherwise.
       * no existing BBA for THAT (claim, frame) — real evidence outranks a prior,
         per context. A claim assessed in one frame still gets provenance in another.
+        A RETRACTED BBA counts here too: a pair whose only BBA was retracted is
+        not seeded.
 
     `seedable_only` also leaves out the pairs whose seed is vacuous (truth_value
     1/2, the test `pignistic_prior_masses` makes). They write nothing, so they
@@ -244,7 +249,7 @@ def census(cur, frame_ids: list, default_idx: int) -> None:
 
     cur.execute(
         """
-        SELECT f.name, COUNT(mf.*) AS existing
+        SELECT f.name, COUNT(mf.*) AS existing, COUNT(mf.retracted_at) AS retracted
         FROM frames f LEFT JOIN mass_functions mf ON mf.frame_id = f.id
         WHERE f.id = ANY(%(frame_ids)s::uuid[])
         GROUP BY f.name ORDER BY f.name
@@ -252,7 +257,8 @@ def census(cur, frame_ids: list, default_idx: int) -> None:
         {"frame_ids": frame_ids},
     )
     for r in cur.fetchall():
-        print(f"  {r['name']}: {r['existing']} existing BBAs (those pairs are skipped)")
+        print(f"  {r['name']}: {r['existing']} existing BBAs, {r['retracted']} of them retracted "
+              "(those pairs are skipped)")
     print()
 
 
@@ -551,7 +557,11 @@ def rollback(cur, args, manifest_path: str) -> int:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    p = argparse.ArgumentParser(
+        description=__doc__.split("\n", 1)[0],
+        epilog="Do a dry run first (the default). Undo a run with --rollback --execute "
+        "--manifest PATH; without its manifest there is no undo.",
+    )
     # Corpus-wide script: it must connect on the MAINTENANCE DSN, not an ordinary
     # application connection. Once RLS is active an application role makes every
     # statement match a subset — the SELECTs see less, the INSERTs touch nothing,
@@ -610,6 +620,11 @@ def main() -> None:
     else:
         warn_unless_maintenance_session(conn)
     cur = conn.cursor(cursor_factory=RealDictCursor)
+    if args.execute:
+        # Held until this transaction ends.
+        cur.execute("SELECT pg_try_advisory_xact_lock(hashtext('migrate_provenance_bba')) AS got")
+        if not cur.fetchone()["got"]:
+            sys.exit("FATAL: another migrate_provenance_bba.py --execute is running")
 
     cur.execute("SELECT current_database() AS db")
     print(f"database: {cur.fetchone()['db']}")
