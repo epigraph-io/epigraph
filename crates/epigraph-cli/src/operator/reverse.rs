@@ -660,6 +660,9 @@ pub struct Report {
     pub never_moved: usize,
     pub already: usize,
     pub missing_rows: usize,
+    /// Restrict, regroup and reown-workflows manifests: clustering rows written
+    /// since the act that followed their claim (`tables::CLUSTERING_TABLES`).
+    pub clustering_followed: usize,
     pub batch_failures: Vec<(usize, String)>,
     /// Hide manifests: rows unpinned and put back on their prior tenancy.
     pub evidence_unhidden: usize,
@@ -1031,6 +1034,13 @@ pub async fn run(
             out,
             "  regroup manifests: {} audit row(s) written",
             report.regroup_audit_rows
+        )?;
+    }
+    if report.clustering_followed > 0 {
+        writeln!(
+            out,
+            "  {} clustering row(s) written since followed their claim",
+            report.clustering_followed
         )?;
     }
     if report.missing_rows > 0 {

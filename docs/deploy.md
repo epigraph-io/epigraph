@@ -3477,7 +3477,11 @@ epigraph-operator reown-reverse --manifest restrict-1.jsonl [--apply]
 - **Reverse** restores every recorded row and edge to its own recorded tuple,
   never to a meet recomputed from its endpoints (an edge declared group
   between public claims stays group). An edge whose other moved endpoint is
-  held keeps its narrow meet until that endpoint is reversed. The
+  held keeps its narrow meet until that endpoint is reversed. A clustering run
+  between the act and the reversal does not hold a claim: its
+  `claim_cluster_membership` and `claim_neighborhood_membership` rows follow
+  the claim while they stand on its tuple, the output counts them, and rows
+  its retention sweep deleted are not missed. The
   declassification interlock is armed transaction-locally around the one
   claims UPDATE, for claims recorded as originally public only.
 - **Nodes stay; links narrow.** The claim's own dependent rows (evidence,
@@ -3639,9 +3643,10 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
   (`privatization.cli_regroup_reverse`).
 - **Exit**: `--apply` exits 3 when any listed claim was held or the moved
   count differs from `--confirm-count`.
-- **Reverse** is a compare-and-swap per claim. A claim something moved since,
-  a row written after the act, a neighbour that moved since, a claim, claim
-  version or evidence row sealed since, a sealed edge the reversal would
+- **Reverse** is a compare-and-swap per claim. A claim something moved since, a
+  row written after the act (other than a clustering run's row on the claim's
+  own tuple, which follows the claim), a neighbour that moved since, a claim,
+  claim version or evidence row sealed since, a sealed edge the reversal would
   change (the run held every sealed edge it would have re-tupled, so such an
   edge was sealed after it), or an edge whose recorded tuple would be wider
   than the exact meet of its endpoints after the restore (an endpoint the
@@ -3757,7 +3762,8 @@ epigraph-operator reown-reverse --manifest private-move-1.jsonl [--apply]
   ONLY the source and one reading ONLY the target read among the batch's rows,
   before and after, each against the tenancy model.
 - **Reverse**: as for the public act (all of a manifest or nothing; refused
-  when the plan changed or grew since, or when a moved claim, claim version,
+  when the plan changed or grew since, which a clustering run and its
+  retention sweep do not count as, or when a moved claim, claim version,
   evidence row or edge was sealed since: ciphertext keyed to the target never
   goes back to the source).
 
