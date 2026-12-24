@@ -875,7 +875,7 @@ share back whole, pass every id in its `undo.claim_ids`.
 
 **Authors, here and in `share_claims_with_team`.** Both acts take the ingest author records of what they move along (migration 476), and both list
 them, also on a dry run, as `authors: [{agent_id, outcome, why?, other_agent_id?,
-display_name?}]`:
+display_name?, edges_opened?, identity_link_moved?}]`:
 
 - `widened`: the new audience can now read this author record, name included.
   `display_name` is that name.
@@ -886,7 +886,11 @@ display_name?}]`:
   author on the claim. The other values are listed in
   [papers-tenancy-followup.md](../tenancy/papers-tenancy-followup.md), section 8.
 
-`other_agent_id` is given only when you can read that record. Taking the act back with
+`edges_opened` lists the edges at that record which somebody can read after the act and could not
+before: authorships, and an affiliation once everything the organization's authors are credited on
+may be read there. Every other relation keeps its readers. `identity_link_moved: true`: the merge
+moved the record's link to a person along. `other_agent_id`, the edges and the link are given only
+when you can read them, and work you cannot read never changes an outcome. Taking the act back with
 `narrow_claims` does not take a widened or merged author back.
 
 ## find_agent

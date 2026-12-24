@@ -235,13 +235,23 @@ the authors, in one transaction. The authors considered are the source groups' n
 
 | Outcome | When |
 |---|---|
-| `merged` | the target scope has a node with the same recorded ORCID |
+| `merged` | the target scope has a node with the same recorded ORCID, on work the caller can read; or the node was merged before, and a later write to it now follows |
 | `widened` | it has neither that ORCID nor that name; the node itself changes scope |
-| `kept` | anything else, with `why`: `name_match`, `kept_distinct`, `narrower_reference`, `principal`, `organisation`, `conflicting_orcid`, `author_replacement`, `identity_held`, `declared_edge`, `identity_link_conflict`, `edge_conflict` |
+| `kept` | anything else, with `why`: `name_match`, `kept_distinct`, `narrower_reference`, `principal`, `organisation`, `conflicting_orcid`, `author_replacement`, `identity_held`, `declared_edge` |
 
 * **The ORCID** is the one an ingest recorded on the node's `authored` edge. The `orcid` an agent
   states about itself is not read. A document ingested before that record existed has no ORCID
-  here, so its authors can match by name only and are never merged automatically.
+  here, so its authors can match by name only and are never merged automatically; on a share the
+  team's node with the same key is then a `name_match` too, since a key does not say whether it was
+  made from an ORCID or from a name.
+* **Only what the caller can read, or the groups the claims leave, counts.** An ORCID recorded
+  only on another group's private work joins nothing, as in the ingest's look-up, so a second
+  public node of one author can appear; no act and no operator command merges two public nodes.
+  Whatever stops the other node from taking a merge is one reason, `identity_held`.
+* **Only authorships open.** An `asserts`, `authored` or `ATTRIBUTED_TO` edge (in any case) with a
+  claim or a document takes the narrower of its two ends' readers; an `AFFILIATED_WITH` edge does so
+  only when its organization passes the rule below; every other edge keeps its readers. The answer
+  lists each edge that opened (`edges_opened`).
 * **A name match changes nothing.** Both nodes stay as they are, and the published claim shows no
   author to a reader outside the group until a person merges the two.
 * **A document stays private while one of its claims is** (406). Its authors are named all the
@@ -255,7 +265,8 @@ the authors, in one transaction. The authors considered are the source groups' n
   The affiliation does not record which claim it came with, so on both acts the organization
   stays, as `narrower_reference`, until everyone affiliated with it, and every claim and document
   they are credited on, is readable in the target. An organization listed as an author itself is
-  `organisation`.
+  `organisation`. The affiliation edge waits with it, also when the organization is public
+  already; a later act on the claim it came with does not look at it again.
 * **Undoing the act** (`narrow_claims`) does not move an author or an organization back.
 
 ### Merge, redirect, revert
@@ -267,9 +278,12 @@ the authors, in one transaction. The authors considered are the source groups' n
 * `epigraph_revert_agent_merge(merge id, reason)`, maintenance only, puts every recorded row back.
   Edges written to the surviving node after the merge stay with it. If the group has ingested the
   same author again since, the newer node keeps the identity and the reverted one returns without
-  it (`identity_not_restored`).
-* The reverted pair is kept distinct: no later act merges the two, directly or through a third
-  node. A re-ingest of a document that already lists an author with that ORCID keeps that author.
+  it (`identity_not_restored`). An ingest record that changed since the merge gets back only what
+  the merge replaced in it, without its old signature, and is listed in `records_left`. Merges
+  can be reverted in any order.
+* The reverted pair is kept distinct, and so is a newer node of the group that holds the identity:
+  no later act merges them, directly or through a third node. A re-ingest of a document that
+  already lists an author with that ORCID keeps that author.
 * A person merges two nodes by naming both, also a kept-distinct pair:
   `epigraph-operator merge-authors --canonical <id> --duplicate <id> --reason <text>`, a dry run
   unless `--apply` is given. It is refused if an edge would become readable to someone new.

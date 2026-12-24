@@ -18,7 +18,10 @@
 --       - while an author merge is not reverted: its merged node would lose
 --         its redirect and its revert record. Revert each, the latest first
 --         (`SELECT epigraph_revert_agent_merge(id, '<reason>') FROM
---         agent_merges WHERE reverted_at IS NULL ORDER BY merged_at DESC`);
+--         agent_merges WHERE reverted_at IS NULL ORDER BY seq DESC`: the
+--         merges of one act share `merged_at`), and read each report's
+--         `edges_left` and `records_left`: what they need to be put right by
+--         hand is in `agent_merges`, which this undo drops;
 --       - while a pair is kept distinct: once 476 is applied again the next
 --         act could join the two. If that is accepted, end the marks first
 --         (`UPDATE agent_kept_distinct SET ended_at = now() WHERE ended_at IS
@@ -39,6 +42,10 @@ DO $$
 DECLARE v_src text; v_live bigint := 0; v_kept bigint := 0;
 BEGIN
     IF to_regclass('public.agent_merges') IS NOT NULL THEN
+        -- Before the counts: an act that is merging right now is waited for
+        -- and counted.
+        EXECUTE 'LOCK TABLE public.agent_merges, public.agent_kept_distinct '
+                'IN ACCESS EXCLUSIVE MODE';
         EXECUTE 'SELECT count(*) FROM public.agent_merges WHERE reverted_at IS NULL' INTO v_live;
         EXECUTE 'SELECT count(*) FROM public.agent_kept_distinct WHERE ended_at IS NULL'
            INTO v_kept;
@@ -453,18 +460,25 @@ BEGIN
 END $$;
 
 DROP FUNCTION IF EXISTS public.epigraph_author_widening_candidates(uuid[], uuid[], uuid[]);
-DROP FUNCTION IF EXISTS public.epigraph_author_narrower_reference(uuid, uuid);
+DROP FUNCTION IF EXISTS public.epigraph_author_edge_read(text, uuid, uuid, uuid[]);
+DROP FUNCTION IF EXISTS public.epigraph_author_narrower_reference(uuid, uuid, uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_author_name_key(text);
 DROP FUNCTION IF EXISTS public.epigraph_author_name_matches(uuid[], uuid);
-DROP FUNCTION IF EXISTS public.epigraph_author_recorded_orcids(uuid);
-DROP FUNCTION IF EXISTS public.epigraph_author_hold(uuid);
-DROP FUNCTION IF EXISTS public.epigraph_author_is_replaced(uuid);
+DROP FUNCTION IF EXISTS public.epigraph_author_recorded_orcids(uuid, uuid[]);
+DROP FUNCTION IF EXISTS public.epigraph_author_orcid_nodes(text[], uuid, uuid[]);
+DROP FUNCTION IF EXISTS public.epigraph_author_hold(uuid, uuid[]);
+DROP FUNCTION IF EXISTS public.epigraph_author_is_replaced(uuid, uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_agent_absorbed(uuid);
 DROP FUNCTION IF EXISTS public.epigraph_agents_kept_distinct(uuid, uuid);
-DROP FUNCTION IF EXISTS public.epigraph_author_edges_on_meet(uuid);
-DROP FUNCTION IF EXISTS public.epigraph_author_edges_remeet(uuid[]);
+DROP FUNCTION IF EXISTS public.epigraph_author_edges_was(uuid[]);
+DROP FUNCTION IF EXISTS public.epigraph_author_edge_opens(text, uuid, uuid, text, uuid, uuid);
+DROP FUNCTION IF EXISTS public.epigraph_author_edges_settle(jsonb, uuid, uuid[]);
+DROP FUNCTION IF EXISTS public.epigraph_author_declared_without_room(uuid, uuid);
 DROP FUNCTION IF EXISTS public.epigraph_author_edge_ends_exist(uuid);
 DROP FUNCTION IF EXISTS public.epigraph_author_set_scope(uuid, uuid, bytea);
+DROP FUNCTION IF EXISTS public.epigraph_author_move_edges(uuid, uuid, text);
+DROP FUNCTION IF EXISTS public.epigraph_author_follow_merge(uuid, text);
+DROP FUNCTION IF EXISTS public.epigraph_author_record_replay(uuid, jsonb, uuid);
 DROP FUNCTION IF EXISTS public.epigraph_merge_author_node(uuid, uuid, text, text, text, uuid, text);
 DROP FUNCTION IF EXISTS public.epigraph_widen_act_authors(uuid[], uuid[], uuid[], uuid, text, text);
 DROP FUNCTION IF EXISTS public.epigraph_agent_merged_into(uuid);

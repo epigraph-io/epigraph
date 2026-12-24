@@ -1157,7 +1157,7 @@ async fn an_identity_link_moves_with_the_merge_and_a_conflict_keeps_both(pool: P
     link(e.node, b).await;
     link(s, h).await;
     let r = publicize(&pool, b, &[e.claim]).await;
-    assert_eq!(outcome(&r, e.node), kept("identity_link_conflict", Some(s)));
+    assert_eq!(outcome(&r, e.node), kept("identity_held", Some(s)));
     assert_eq!(live().await.len(), 3);
 }
 
@@ -1221,16 +1221,17 @@ async fn a_node_the_session_cannot_read_is_not_named(pool: PgPool) {
     assert_eq!(outcome(&r, seen.node), kept("name_match", Some(held.node)));
 }
 
-/// The team's node of this ORCID from before the ingest recorded ORCIDs has
-/// the key and no record: still the same author, and no key is taken twice.
+/// A team's node that has this node's key and records no ORCID may be the same
+/// author or one of the same name: reported, not merged, and no key is taken
+/// twice.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_team_node_known_by_its_key_alone_is_the_same_author(pool: PgPool) {
+async fn a_team_node_known_by_its_key_alone_is_reported(pool: PgPool) {
     let (a, ga) = fixture::seed_human_operator(&pool, "aw-key").await;
     let team = team_of(&pool, a).await;
     let old = node(&pool, Some(team), "A. Invented", ORCID).await;
     let d = doc(&pool, a, ga, "aw-key-doc", Some(ORCID), "Ada Invented").await;
     let r = act(&pool, a, &[d.claim], Some(team)).await;
-    assert_eq!(outcome(&r, d.node), ("merged".into(), None, Some(old)));
+    assert_eq!(outcome(&r, d.node), kept("name_match", Some(old)));
 
     // Known by name only, one key means one name.
     let held = node(&pool, Some(team), "Renamed Since", "Bo Invented").await;
@@ -1699,8 +1700,982 @@ async fn publicize_waits_for_an_ingest_of_the_same_author(pool: PgPool) {
     assert_eq!(outcome(&report, d.node), ("merged".into(), None, Some(s)));
 }
 
+/// The team's node leaves the team while the share waits for its row: what the
+/// share read before the wait is read again, and nothing merges into it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_survivor_is_read_again_after_its_lock(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-left").await;
+    let team = team_of(&pool, a).await;
+    let t = doc(&pool, a, team, "aw-left-t", Some(ORCID), "Ada T").await;
+    let d = doc(&pool, a, ga, "aw-left-d", Some(ORCID), "Ada G").await;
+    let mut gate = pool.begin().await.expect("tx");
+    sqlx::query("UPDATE agents SET scope_group_id = NULL, scoped_name_key = NULL WHERE id = $1")
+        .bind(t.node)
+        .execute(&mut *gate)
+        .await
+        .expect("leave the team");
+    let claims = [d.claim];
+    let share = act(&pool, a, &claims, Some(team));
+    tokio::pin!(share);
+    tokio::select! {
+        r = &mut share => panic!("the share did not wait: {r}"),
+        () = waiting(&pool) => {}
+    }
+    gate.commit().await.expect("commit");
+    let r = share.await;
+    assert_eq!(outcome(&r, d.node), ("widened".into(), None, None));
+    assert_eq!(scope_of(&pool, d.node).await, Some(team));
+}
+
+/// A node of the ORCID that appears while the act waits for its rows is not
+/// merged into unlocked: the act asks to be retried.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_survivor_that_appears_during_the_wait_asks_for_a_retry(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-late").await;
+    let d = doc(&pool, a, ga, "aw-late-d", Some(ORCID), "Ada G").await;
+    let mut gate = pool.begin().await.expect("tx");
+    sqlx::query("SELECT 1 FROM agents WHERE id = $1 FOR UPDATE")
+        .bind(d.node)
+        .execute(&mut *gate)
+        .await
+        .expect("hold the node");
+    let (p, claim) = (pool.clone(), d.claim);
+    let act = tokio::spawn(async move { publicize(&p, a, &[claim]).await });
+    waiting(&pool).await;
+    // Written without the ingest's lock, so the act could not wait for it.
+    public_author(&pool, "aw-late-pub", Some(ORCID), "Ada X").await;
+    gate.commit().await.expect("release");
+    let panic = act.await.expect_err("the act is refused").into_panic();
+    let why = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_else(|| "no message".into());
+    assert!(why.contains("AGM12") && why.contains("40001"), "{why}");
+    assert_eq!(scope_of(&pool, d.node).await, Some(ga));
+}
+
+/// An author known by name only has a lock as well. Mutation: take the lock
+/// for ORCIDs only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_waits_for_an_ingest_of_an_author_known_by_name(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-byname").await;
+    let d = doc(&pool, a, ga, "aw-byname-1", None, "Ada Invented").await;
+    let mut gate = pool.begin().await.expect("tx");
+    epigraph_db::IngestAuthorRepository::lock_identities_conn(
+        &mut gate,
+        &["public:name:ada_invented".to_string()],
+    )
+    .await
+    .expect("the ingest's lock");
+    let claims = [d.claim];
+    let act = publicize(&pool, a, &claims);
+    tokio::pin!(act);
+    tokio::select! {
+        r = &mut act => panic!("the act did not wait for the ingest: {r}"),
+        () = queued(&pool, 1) => {}
+    }
+    gate.commit().await.expect("release");
+    assert_eq!(outcome(&act.await, d.node).0, "widened");
+}
+
+/// A revert gives the group's key back, so it waits for an ingest that is
+/// creating the group's node. Mutation: take no lock in the revert.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_waits_for_the_groups_ingest(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-rlock").await;
+    public_author(&pool, "aw-rlock-pub", Some(ORCID), "Ada X").await;
+    let d = doc(&pool, a, ga, "aw-rlock-1", Some(ORCID), "Ada Invented").await;
+    publicize(&pool, a, &[d.claim]).await;
+    let merge = live_merge(&pool, d.node).await;
+    let mut gate = pool.begin().await.expect("tx");
+    epigraph_db::IngestAuthorRepository::lock_identities_conn(
+        &mut gate,
+        &[format!("{ga}:orcid:{ORCID}")],
+    )
+    .await
+    .expect("the ingest's lock");
+    let back = revert(&pool, merge);
+    tokio::pin!(back);
+    tokio::select! {
+        r = &mut back => panic!("the revert did not wait for the ingest: {r:?}"),
+        () = queued(&pool, 1) => {}
+    }
+    gate.commit().await.expect("release");
+    back.await.expect("revert");
+}
+
 // ===========================================================================
-// 6. The undo
+// 6. What an act opens, and what it says
+// ===========================================================================
+
+/// The edges the act opened, by agent row.
+fn opened(report: &Value) -> std::collections::BTreeSet<Uuid> {
+    report
+        .as_array()
+        .expect("array")
+        .iter()
+        .flat_map(|r| r["edges_opened"].as_array().cloned().unwrap_or_default())
+        .map(|v| v.as_str().expect("id").parse().expect("uuid"))
+        .collect()
+}
+
+async fn edges_of(pool: &PgPool, node: Uuid, doc: &Doc) -> std::collections::BTreeSet<Uuid> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM edges WHERE source_id = $1 AND target_id IN ($2, $3)",
+    )
+    .bind(node)
+    .bind(doc.claim)
+    .bind(doc.paper)
+    .fetch_all(pool)
+    .await
+    .expect("edges")
+    .into_iter()
+    .collect()
+}
+
+/// One act takes a node along, in place or into the target's node. Its
+/// authorships open. An affiliation with a public organization that also
+/// stands for work that stays private, and a `reviewed` edge, open to nobody
+/// new, stay readable where they were, and the answer names what did open.
+async fn only_authorships_open(pool: &PgPool, share: bool, merge: bool) {
+    let (a, ga) = fixture::seed_human_operator(pool, "aw-open").await;
+    let team = if share {
+        Some(team_of(pool, a).await)
+    } else {
+        None
+    };
+    let into = match (merge, team) {
+        (false, _) => None,
+        (true, None) => Some(public_author(pool, "aw-open-pub", Some(ORCID), "Ada Invented").await),
+        (true, Some(t)) => Some(
+            doc(pool, a, t, "aw-open-t", Some(ORCID), "Ada Invented")
+                .await
+                .node,
+        ),
+    };
+    let d = doc(pool, a, ga, "aw-open-1", Some(ORCID), "A. Invented").await;
+    let org = organization(pool, None, "wexcombe_institute").await;
+    // The affiliation's own claim: another author's, still private.
+    let private = fixture::seed_group_claim(pool, a, ga, "stays private").await;
+    let other = public_author(pool, "aw-open-other", None, "Bo Invented").await;
+    credited(pool, other, private, Some(org)).await;
+    let link = edge(
+        pool,
+        (d.node, "agent"),
+        (org, "agent"),
+        "AFFILIATED_WITH",
+        json!({"prov": "affiliation"}),
+    )
+    .await;
+    let world = fixture::seed_public_claim(pool, a, "a public claim").await;
+    let reviewed = edge(
+        pool,
+        (d.node, "agent"),
+        (world, "claim"),
+        "reviewed",
+        json!({}),
+    )
+    .await;
+    let held = [link, reviewed];
+    assert_eq!(reads(pool, &[ga], "edges", &held).await, 2, "CALIBRATION");
+
+    let report = act(pool, a, &[d.claim], team).await;
+    let at = into.unwrap_or(d.node);
+    assert_eq!(
+        outcome(&report, d.node).0,
+        if merge { "merged" } else { "widened" }
+    );
+    let newcomers: Vec<Uuid> = team.into_iter().collect();
+    assert_eq!(
+        reads(pool, &newcomers, "edges", &held).await,
+        0,
+        "neither edge is an authorship"
+    );
+    let before: Vec<Uuid> = newcomers.iter().copied().chain([ga]).collect();
+    assert_eq!(reads(pool, &before, "edges", &held).await, 2);
+    let mine = edges_of(pool, at, &d).await;
+    assert_eq!(mine.len(), 2);
+    let ids: Vec<Uuid> = mine.iter().copied().collect();
+    assert_eq!(reads(pool, &newcomers, "edges", &ids).await, 2);
+    assert_eq!(opened(&report), mine, "{report}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_in_place_opens_only_authorships(pool: PgPool) {
+    only_authorships_open(&pool, false, false).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_by_merge_opens_only_authorships(pool: PgPool) {
+    only_authorships_open(&pool, false, true).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_in_place_opens_only_authorships(pool: PgPool) {
+    only_authorships_open(&pool, true, false).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_by_merge_opens_only_authorships(pool: PgPool) {
+    only_authorships_open(&pool, true, true).await;
+}
+
+/// The affiliation with a public organization was recorded for the author's
+/// second claim: publishing the first does not open it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_affiliation_recorded_for_another_claim_stays_private(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-aff").await;
+    let d = doc(&pool, a, ga, "aw-aff-1", Some(ORCID), "Ada Invented").await;
+    let e = doc_by(
+        &pool,
+        a,
+        ga,
+        "aw-aff-2",
+        d.node,
+        Some(ORCID),
+        "Ada Invented",
+    )
+    .await;
+    let org = organization(&pool, None, "wexcombe_institute").await;
+    let link = credited(&pool, d.node, e.claim, Some(org))
+        .await
+        .expect("edge");
+    let r = publicize(&pool, a, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node).0, "widened");
+    assert_eq!(reads(&pool, &[], "edges", &[link]).await, 0);
+    assert!(!opened(&r).contains(&link), "{r}");
+}
+
+/// Everything the organization's authors are credited on is published: the
+/// affiliation opens and is named, and a revert takes it back exactly.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_affiliation_whose_every_claim_is_public_opens_and_is_named(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-affo").await;
+    let s = public_author(&pool, "aw-affo-pub", Some(ORCID), "Ada Invented").await;
+    let d = doc(&pool, a, ga, "aw-affo-1", Some(ORCID), "A. Invented").await;
+    let org = organization(&pool, None, "wexcombe_institute").await;
+    let link = credited(&pool, d.node, d.claim, Some(org))
+        .await
+        .expect("edge");
+    let before = edges_at(&pool, &[d.node]).await;
+    let r = publicize(&pool, a, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node), ("merged".into(), None, Some(s)));
+    assert_eq!(reads(&pool, &[], "edges", &[link]).await, 1);
+    assert!(opened(&r).contains(&link), "{r}");
+    assert_eq!(opened(&r).len(), n_edges(&before), "each one, once: {r}");
+    revert(&pool, live_merge(&pool, d.node).await)
+        .await
+        .expect("revert");
+    assert_eq!(edges_at(&pool, &[d.node]).await, before);
+}
+
+/// An answer with its ids replaced by names and its rows in one order.
+fn told(rows: &Value, names: &[(Uuid, &str)]) -> Vec<String> {
+    let mut out: Vec<String> = rows
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            if let Some(n) = r["edges_opened"].as_array().map(Vec::len) {
+                r["edges_opened"] = json!(n);
+            }
+            let o = r.as_object_mut().expect("object");
+            o.remove("merge_id");
+            names
+                .iter()
+                .fold(r.to_string(), |s, (id, n)| s.replace(&id.to_string(), n))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// What another group's private row could change about an act.
+#[derive(Clone, Copy)]
+enum Unseen {
+    CreditsTheOrganizationsAuthor,
+    IsAlsoTheSharedAuthors,
+    RecordsAnotherOrcid,
+    ReplacesTheAuthor,
+}
+
+/// The same act twice, without and with another group's private work, which
+/// the acting person cannot read: answer and event are the same.
+async fn unseen_work_changes_nothing(pool: &PgPool, case: Unseen) {
+    let mut got = Vec::new();
+    for hidden in [false, true] {
+        let tag = format!("aw-unseen-{hidden}");
+        let (g, gg) = fixture::seed_human_operator(pool, &format!("{tag}-g")).await;
+        let (h, gh) = fixture::seed_human_operator(pool, &format!("{tag}-h")).await;
+        let theirs = fixture::seed_group_claim(pool, h, gh, &format!("{tag} theirs")).await;
+        let their_paper = paper(pool, &format!("10.5555/{tag}-h"), "group", gh).await;
+        let (r, names) = if matches!(case, Unseen::CreditsTheOrganizationsAuthor) {
+            let x = public_author(pool, &format!("{tag}-x"), None, &format!("Pub {hidden}")).await;
+            if hidden {
+                credited(pool, x, theirs, None).await;
+            }
+            let c = fixture::seed_group_claim(pool, g, gg, &format!("{tag} ours")).await;
+            let org = organization(pool, Some(gg), &format!("org_{hidden}")).await;
+            credited(pool, x, c, Some(org)).await;
+            (publicize(pool, g, &[c]).await, vec![(org, "org")])
+        } else {
+            let orcid = if hidden { ORCID } else { "0000-0002-0000-0001" };
+            let name = format!("Ada {hidden}");
+            let d = doc(pool, g, gg, &tag, Some(orcid), &name).await;
+            let mut team = None;
+            match case {
+                Unseen::IsAlsoTheSharedAuthors => {
+                    team = Some(team_of(pool, g).await);
+                    if hidden {
+                        let (n, c) = ((d.node, "agent"), (theirs, "claim"));
+                        edge(pool, n, c, "asserts", json!({})).await;
+                    }
+                }
+                Unseen::RecordsAnotherOrcid if hidden => {
+                    authored(pool, d.node, their_paper, h, Some(OTHER_ORCID), &name).await;
+                }
+                Unseen::ReplacesTheAuthor if hidden => {
+                    authored(pool, d.node, their_paper, h, Some(orcid), &name).await;
+                    let (n, p) = ((h, "agent"), (their_paper, "paper"));
+                    edge(pool, n, p, "authored", json!({"replaces_author": d.node})).await;
+                }
+                _ => {}
+            }
+            (act(pool, g, &[d.claim], team).await, vec![(d.node, "node")])
+        };
+        let ev = events(pool, "author.widened").await.pop().expect("event");
+        let counts: Vec<(String, Value)> = ev
+            .as_object()
+            .expect("object")
+            .iter()
+            .filter(|(_, v)| v.is_number())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        got.push((told(&r, &names), told(&ev["authors"], &names), counts));
+    }
+    assert_eq!(got[0], got[1]);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unseen_credit_does_not_change_the_organizations_answer(pool: PgPool) {
+    unseen_work_changes_nothing(&pool, Unseen::CreditsTheOrganizationsAuthor).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unseen_claim_does_not_change_the_shared_authors_answer(pool: PgPool) {
+    unseen_work_changes_nothing(&pool, Unseen::IsAlsoTheSharedAuthors).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unseen_orcid_does_not_change_the_authors_answer(pool: PgPool) {
+    unseen_work_changes_nothing(&pool, Unseen::RecordsAnotherOrcid).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unseen_replacement_does_not_change_the_authors_answer(pool: PgPool) {
+    unseen_work_changes_nothing(&pool, Unseen::ReplacesTheAuthor).await;
+}
+
+/// Two groups' public node carries its ORCID on an edge only the first can
+/// read. The second group's act matches nothing on it: its author becomes a
+/// second public node, and the answer ties no node to the ORCID.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_orcid_the_caller_cannot_read_matches_nothing(pool: PgPool) {
+    let (h, gh) = fixture::seed_human_operator(&pool, "aw-orc-h").await;
+    let (g, gg) = fixture::seed_human_operator(&pool, "aw-orc-g").await;
+    let theirs = doc(&pool, h, gh, "aw-orc-1", Some(ORCID), "Ada Hidden").await;
+    // The document keeps another private claim, so it and its edges stay.
+    let still = fixture::seed_group_claim(&pool, h, gh, "still private").await;
+    edge(
+        &pool,
+        (theirs.paper, "paper"),
+        (still, "claim"),
+        "asserts",
+        json!({}),
+    )
+    .await;
+    publicize(&pool, h, &[theirs.claim]).await;
+    assert_eq!(scope_of(&pool, theirs.node).await, None, "CALIBRATION");
+    let ours = doc(&pool, g, gg, "aw-orc-2", Some(ORCID), "Someone Else").await;
+    let r = publicize(&pool, g, &[ours.claim]).await;
+    assert_eq!(outcome(&r, ours.node), ("widened".into(), None, None));
+    assert!(!r.to_string().contains(&theirs.node.to_string()), "{r}");
+    // Its own group reads the marker, and merges on it.
+    let again = doc(&pool, h, gh, "aw-orc-3", Some(ORCID), "A. Hidden").await;
+    let r = publicize(&pool, h, &[again.claim]).await;
+    assert_eq!(
+        outcome(&r, again.node),
+        ("merged".into(), None, Some(theirs.node))
+    );
+}
+
+/// Whatever it is about the other node, the answer is the same one word.
+#[sqlx::test(migrations = "../../migrations")]
+async fn facts_of_the_other_node_answer_one_reason(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-fact").await;
+    let s = public_author(&pool, "aw-fact-pub", Some(ORCID), "Ada Invented").await;
+    fixture::seed_public_claim(&pool, s, "filed by the node").await;
+    let d = doc(&pool, a, ga, "aw-fact-1", Some(ORCID), "A. Invented").await;
+    let r = publicize(&pool, a, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node), kept("identity_held", Some(s)));
+
+    let o = "0000-0002-0000-0002";
+    let s = public_author(&pool, "aw-fact-pub2", Some(o), "Bo Invented").await;
+    sqlx::query("UPDATE agents SET labels = ARRAY['organization'] WHERE id = $1")
+        .bind(s)
+        .execute(&pool)
+        .await
+        .expect("label");
+    let d = doc(&pool, a, ga, "aw-fact-2", Some(o), "B. Invented").await;
+    let r = publicize(&pool, a, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node), kept("identity_held", Some(s)));
+}
+
+/// The team's node of that name is known by name only. The moving node has an
+/// ORCID, taken from a merge a person made, under a key made from the name:
+/// the shared key is a shared name, and merges nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_shared_name_never_merges(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-same").await;
+    let team = team_of(&pool, a).await;
+    let c = doc(&pool, a, ga, "aw-same-c", None, "Ada Invented").await;
+    let dup = doc(&pool, a, ga, "aw-same-d", Some(ORCID), "A. Invented").await;
+    merge_named(&pool, c.node, dup.node).await.expect("named");
+    let t = doc(&pool, a, team, "aw-same-t", None, "Ada Invented").await;
+    let r = act(&pool, a, &[c.claim, dup.claim], Some(team)).await;
+    assert_eq!(outcome(&r, c.node), kept("name_match", Some(t.node)));
+    assert_eq!(scope_of(&pool, c.node).await, Some(ga));
+}
+
+/// The team's node under this key records another ORCID: reported, and the key
+/// is not taken twice. Mutation: skip the look-up by key.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_team_node_of_the_same_key_and_another_orcid_is_reported(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-key2").await;
+    let team = team_of(&pool, a).await;
+    let n = node(&pool, Some(team), "Someone Else", ORCID).await;
+    doc_by(
+        &pool,
+        a,
+        team,
+        "aw-key2-t",
+        n,
+        Some(OTHER_ORCID),
+        "Someone Else",
+    )
+    .await;
+    let d = doc(&pool, a, ga, "aw-key2-d", Some(ORCID), "Ada Invented").await;
+    let r = act(&pool, a, &[d.claim], Some(team)).await;
+    assert_eq!(outcome(&r, d.node), kept("name_match", Some(n)));
+}
+
+/// An edge declared private to two groups leaves no room for the team: the
+/// node stays, and the edge stays readable to its readers.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_edge_with_no_room_keeps_the_node_in_place(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-room").await;
+    let (_o, go) = fixture::seed_agent_with_group(&pool, "aw-room-o").await;
+    let team = team_of(&pool, a).await;
+    let d = doc(&pool, a, ga, "aw-room-1", Some(ORCID), "Ada Invented").await;
+    let world = fixture::seed_public_claim(&pool, a, "a public claim").await;
+    let declared: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id, co_owner_group_id) \
+         VALUES ($1, 'agent', $2, 'claim', 'reviewed', 'group', $3, $4) RETURNING id",
+    )
+    .bind(d.node)
+    .bind(world)
+    .bind(ga)
+    .bind(go)
+    .fetch_one(&pool)
+    .await
+    .expect("declared edge");
+    assert_eq!(reads(&pool, &[ga, go], "edges", &[declared]).await, 1);
+    let r = act(&pool, a, &[d.claim], Some(team)).await;
+    assert_eq!(outcome(&r, d.node), kept("declared_edge", None));
+    assert_eq!(scope_of(&pool, d.node).await, Some(ga));
+    assert_eq!(reads(&pool, &[ga, go], "edges", &[declared]).await, 1);
+}
+
+/// An agent an operator allows to bind authors is a principal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_with_a_binding_allowance_is_kept(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-bind").await;
+    let d = doc(&pool, a, ga, "aw-bind-1", Some(ORCID), "Ada Invented").await;
+    // The allowance alone: the insert guard asks for the agent's own client,
+    // which is a reason of its own.
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica");
+    let n = sqlx::query(
+        "INSERT INTO author_binding_clients (client_id, agent_id, operator_id, reason) \
+         SELECT id, $1, $2, 'seeded' FROM oauth_clients WHERE agent_id = $2 LIMIT 1",
+    )
+    .bind(d.node)
+    .bind(a)
+    .execute(&mut *tx)
+    .await
+    .expect("allowance")
+    .rows_affected();
+    tx.commit().await.expect("commit");
+    assert_eq!(n, 1, "CALIBRATION: the person has a client");
+    let r = publicize(&pool, a, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node), kept("principal", None));
+}
+
+/// A retracted authorship of private work holds back neither its author nor
+/// an organization.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retracted_reference_holds_nothing_back(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-retr").await;
+    let team = team_of(&pool, a).await;
+    let d = doc(&pool, a, ga, "aw-retr-1", None, "Ada Invented").await;
+    let e = doc_by(&pool, a, ga, "aw-retr-2", d.node, None, "Ada Invented").await;
+    let org = organization(&pool, Some(ga), "wexcombe_institute").await;
+    credited(&pool, d.node, d.claim, Some(org)).await;
+    credited(&pool, d.node, e.claim, None).await;
+    let n = sqlx::query(
+        "UPDATE edges SET valid_to = now() - interval '1 minute' \
+          WHERE $1 IN (source_id, target_id) AND ($2 IN (source_id, target_id) \
+                                               OR $3 IN (source_id, target_id))",
+    )
+    .bind(d.node)
+    .bind(e.claim)
+    .bind(e.paper)
+    .execute(&pool)
+    .await
+    .expect("retract")
+    .rows_affected();
+    assert_eq!(n, 4, "CALIBRATION: every edge to the second document");
+    let r = act(&pool, a, &[d.claim], Some(team)).await;
+    assert_eq!(outcome(&r, d.node).0, "widened", "{r}");
+    assert_eq!(outcome(&r, org).0, "widened", "{r}");
+}
+
+/// The answer and the event say that a link to a person moved with a merge,
+/// only to somebody that person is named to; the merge's record always does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_moved_identity_link_is_reported_to_who_may_know(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-l9").await;
+    let (h, _) = fixture::seed_human_operator(&pool, "aw-l9-h").await;
+    for (i, human, told_it) in [(1, a, true), (2, h, false)] {
+        let orcid = format!("0000-0002-0000-001{i}");
+        let tag = format!("aw-l9-{i}");
+        public_author(&pool, &format!("{tag}-p"), Some(&orcid), "Ada Invented").await;
+        let d = doc(&pool, a, ga, &tag, Some(&orcid), &format!("Ada {i}")).await;
+        sqlx::query(
+            "INSERT INTO agent_identity_links (ingest_agent_id, human_agent_id, approved_by, \
+                                               reason) VALUES ($1, $2, $2, 'seeded')",
+        )
+        .bind(d.node)
+        .bind(human)
+        .execute(&pool)
+        .await
+        .expect("link");
+        let r = publicize(&pool, a, &[d.claim]).await;
+        assert_eq!(outcome(&r, d.node).0, "merged", "{r}");
+        let want = if told_it { json!(true) } else { Value::Null };
+        assert_eq!(r[0]["identity_link_moved"], want, "{r}");
+        let ev = events(&pool, "author.widened").await.pop().expect("event");
+        assert_eq!(ev["authors"][0]["identity_link_moved"], want, "{ev}");
+        let moved: i32 = sqlx::query_scalar(
+            "SELECT jsonb_array_length(moved_identity_links) FROM agent_merges WHERE id = $1",
+        )
+        .bind(live_merge(&pool, d.node).await)
+        .fetch_one(&pool)
+        .await
+        .expect("record");
+        assert_eq!(moved, 1);
+    }
+}
+
+// ===========================================================================
+// 7. Reverts, and writes that reach a merged node
+// ===========================================================================
+
+/// The author list and signature of a document's ingest record.
+async fn record_of(pool: &PgPool, record: Uuid) -> Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_array(properties -> 'ingest_authors', signature, signer_id, \
+                                  content_hash) FROM edges WHERE id = $1",
+    )
+    .bind(record)
+    .fetch_one(pool)
+    .await
+    .expect("record")
+}
+
+/// A document's record lists `authors`, signed.
+async fn sign_record(pool: &PgPool, record: Uuid, signer: Uuid, authors: Value) {
+    let mut tx = pool.begin().await.expect("tx");
+    for sql in [
+        "SELECT set_config('epigraph.ingest_record_edge', 'on', true), \
+                set_config('epigraph.ingest_written_edge', 'on', true)",
+        "UPDATE edges SET properties = jsonb_set(properties, '{ingest_authors}', $2) WHERE id = $1",
+        "UPDATE edges SET signature = decode(repeat('ab', 64), 'hex'), signer_id = $2, \
+                content_hash = decode(repeat('cd', 32), 'hex') WHERE id = $1",
+    ] {
+        let q = sqlx::query(sql);
+        let q = if sql.contains("jsonb_set") {
+            q.bind(record).bind(&authors)
+        } else if sql.contains("$2") {
+            q.bind(record).bind(signer)
+        } else {
+            q
+        };
+        q.execute(&mut *tx).await.expect(sql);
+    }
+    tx.commit().await.expect("commit");
+}
+
+/// Two authors of one document merge in one act, into two nodes or into one,
+/// and both merges are reverted, in either order: the record has its list and
+/// signature again, and every revert says which records are not yet back.
+async fn two_merges_on_one_record(pool: &PgPool, into_one: bool, latest_first: bool) {
+    let (a, ga) = fixture::seed_human_operator(pool, "aw-two").await;
+    let x = public_author(pool, "aw-two-x", Some(ORCID), "Ada X").await;
+    let other = if into_one { ORCID } else { OTHER_ORCID };
+    let y = if into_one {
+        x
+    } else {
+        public_author(pool, "aw-two-y", Some(other), "Bo Y").await
+    };
+    let d = doc(pool, a, ga, "aw-two-1", Some(ORCID), "Ada Invented").await;
+    let b = node(pool, Some(ga), "Bo Invented", "bo").await;
+    authored(pool, b, d.paper, a, Some(other), "Bo Invented").await;
+    sign_record(pool, d.record, a, json!([d.node, b])).await;
+    let before = (
+        record_of(pool, d.record).await,
+        edges_at(pool, &[d.node, b]).await,
+    );
+    let r = publicize(pool, a, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node), ("merged".into(), None, Some(x)));
+    assert_eq!(outcome(&r, b), ("merged".into(), None, Some(y)));
+
+    // The act goes by agent id.
+    let mut order = [d.node, b];
+    order.sort();
+    if latest_first {
+        order.reverse();
+    }
+    let first = revert(pool, live_merge(pool, order[0]).await)
+        .await
+        .expect("revert");
+    let second = revert(pool, live_merge(pool, order[1]).await)
+        .await
+        .expect("revert");
+    assert_eq!(record_of(pool, d.record).await, before.0);
+    assert_eq!(edges_at(pool, &[d.node, b]).await, before.1);
+    assert_eq!(second["records_restored"], 1, "{second}");
+    assert_eq!(second["records_left"], json!([]), "{second}");
+    // Reverting the older one first cannot give back the list it found.
+    let left = if latest_first {
+        json!([])
+    } else {
+        json!([d.record])
+    };
+    assert_eq!(first["records_left"], left, "{first}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_merges_on_one_record_revert_oldest_first(pool: PgPool) {
+    two_merges_on_one_record(&pool, false, false).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_merges_on_one_record_revert_latest_first(pool: PgPool) {
+    two_merges_on_one_record(&pool, false, true).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_merges_into_one_node_revert_oldest_first(pool: PgPool) {
+    two_merges_on_one_record(&pool, true, false).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_merges_into_one_node_revert_latest_first(pool: PgPool) {
+    two_merges_on_one_record(&pool, true, true).await;
+}
+
+/// A record that listed both the node and its survivor gets both back; one
+/// that somebody has rewritten since gets the node back in the survivor's
+/// place, unsigned, and is named.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_record_is_restored_or_named(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-list").await;
+    let x = public_author(&pool, "aw-list-x", Some(ORCID), "Ada X").await;
+    let d = doc(&pool, a, ga, "aw-list-1", Some(ORCID), "Ada Invented").await;
+    sign_record(&pool, d.record, a, json!([d.node, x])).await;
+    let before = record_of(&pool, d.record).await;
+    publicize(&pool, a, &[d.claim]).await;
+    assert_eq!(record_of(&pool, d.record).await[0], json!([x]));
+    let out = revert(&pool, live_merge(&pool, d.node).await)
+        .await
+        .expect("revert");
+    assert_eq!(record_of(&pool, d.record).await, before);
+    assert_eq!(out["records_left"], json!([]), "{out}");
+
+    let y = public_author(&pool, "aw-list-y", Some(OTHER_ORCID), "Bo Y").await;
+    let e = doc(&pool, a, ga, "aw-list-2", Some(OTHER_ORCID), "Bo Invented").await;
+    publicize(&pool, a, &[e.claim]).await;
+    let stranger = Uuid::new_v4();
+    sign_record(&pool, e.record, a, json!([stranger, y])).await;
+    let out = revert(&pool, live_merge(&pool, e.node).await)
+        .await
+        .expect("revert");
+    assert_eq!(
+        record_of(&pool, e.record).await,
+        json!([[stranger, e.node], null, null, null])
+    );
+    assert_eq!(out["records_restored"], 0, "{out}");
+    assert_eq!(out["records_left"], json!([e.record]), "{out}");
+}
+
+/// The group ingested the author again before the revert. Publicizing the
+/// newer node's claim does not join what the revert separated.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reverted_pair_stays_apart_through_the_groups_newer_node(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-newer").await;
+    let x = public_author(&pool, "aw-newer-x", Some(ORCID), "Ada X").await;
+    let d = doc(&pool, a, ga, "aw-newer-1", Some(ORCID), "Ada Invented").await;
+    publicize(&pool, a, &[d.claim]).await;
+    let again = doc(&pool, a, ga, "aw-newer-2", Some(ORCID), "Ada Invented").await;
+    let out = revert(&pool, live_merge(&pool, d.node).await)
+        .await
+        .expect("revert");
+    assert_eq!(out["identity_not_restored"], again.node.to_string());
+    let r = publicize(&pool, a, &[again.claim]).await;
+    assert_eq!(outcome(&r, again.node), kept("kept_distinct", Some(x)));
+}
+
+/// An ingest that found the node before its merge writes to it after. The next
+/// act on that work takes everything left on the node to the survivor, opens
+/// what the act opens and nothing else, and the merge still reverts exactly.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_write_left_on_a_merged_node_follows_the_merge(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-stray").await;
+    let s = public_author(&pool, "aw-stray-pub", Some(ORCID), "Ada X").await;
+    let d = doc(&pool, a, ga, "aw-stray-1", Some(ORCID), "Ada Invented").await;
+    let between = edge(
+        &pool,
+        (d.node, "agent"),
+        (s, "agent"),
+        "related_to",
+        json!({}),
+    )
+    .await;
+    let mut want = edges_at(&pool, &[d.node]).await;
+    let row = agent_row(&pool, d.node).await;
+    publicize(&pool, a, &[d.claim]).await;
+    let late = doc_by(
+        &pool,
+        a,
+        ga,
+        "aw-stray-2",
+        d.node,
+        Some(ORCID),
+        "Ada Invented",
+    )
+    .await;
+    let kept_back = doc_by(
+        &pool,
+        a,
+        ga,
+        "aw-stray-3",
+        d.node,
+        Some(ORCID),
+        "Ada Invented",
+    )
+    .await;
+    let strays = edges_at(&pool, &[d.node]).await;
+    for (k, v) in strays.as_object().expect("object") {
+        if *k != between.to_string() {
+            want[k] = v.clone();
+        }
+    }
+    let r = publicize(&pool, a, &[late.claim]).await;
+    assert_eq!(outcome(&r, d.node), ("merged".into(), None, Some(s)));
+    assert_eq!(scope_of(&pool, d.node).await, Some(ga));
+    let at_node = edges_at(&pool, &[d.node]).await;
+    assert_eq!(n_edges(&at_node), 1, "only the retired one: {at_node}");
+    let shown = edges_of(&pool, s, &late).await;
+    assert_eq!(shown.len(), 2);
+    assert_eq!(opened(&r), shown, "{r}");
+    let ids: Vec<Uuid> = shown.into_iter().collect();
+    assert_eq!(reads(&pool, &[], "edges", &ids).await, 2);
+    let ids: Vec<Uuid> = edges_of(&pool, s, &kept_back).await.into_iter().collect();
+    assert_eq!((ids.len(), reads(&pool, &[], "edges", &ids).await), (2, 0));
+    assert_eq!(
+        record_of(&pool, late.record).await[0],
+        json!([s]),
+        "the late document names the survivor"
+    );
+    // A second act on the same claim's document finds nothing left to move.
+    let out = revert(&pool, live_merge(&pool, d.node).await)
+        .await
+        .expect("the merge still reverts");
+    assert_eq!(out["edges_left"], json!([]), "{out}");
+    assert_eq!(edges_at(&pool, &[d.node]).await, want);
+    assert_eq!(agent_row(&pool, d.node).await, row);
+    assert_eq!(record_of(&pool, late.record).await[0], json!([d.node]));
+}
+
+/// The same through two merges, which are then reverted from the end.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_write_left_at_the_start_of_a_chain_goes_to_its_end(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-strayc").await;
+    let s = public_author(&pool, "aw-strayc-pub", Some(ORCID), "Ada X").await;
+    let first = doc(&pool, a, ga, "aw-strayc-1", None, "Ada Invented").await;
+    let second = doc(&pool, a, ga, "aw-strayc-2", Some(ORCID), "A. Invented").await;
+    let nodes = [first.node, second.node];
+    let mut want = edges_at(&pool, &nodes).await;
+    let m1 = merge_named(&pool, second.node, first.node)
+        .await
+        .expect("named");
+    publicize(&pool, a, &[second.claim]).await;
+    let m2 = live_merge(&pool, second.node).await;
+    let late = doc_by(
+        &pool,
+        a,
+        ga,
+        "aw-strayc-3",
+        first.node,
+        None,
+        "Ada Invented",
+    )
+    .await;
+    for (k, v) in edges_at(&pool, &nodes).await.as_object().expect("object") {
+        want[k] = v.clone();
+    }
+    let r = publicize(&pool, a, &[late.claim]).await;
+    assert_eq!(outcome(&r, first.node), ("merged".into(), None, Some(s)));
+    assert_eq!(edges_of(&pool, s, &late).await.len(), 2);
+    assert_eq!(n_edges(&edges_at(&pool, &nodes).await), 0);
+    revert(&pool, m2).await.expect("the later one");
+    revert(&pool, m1).await.expect("then the first");
+    assert_eq!(edges_at(&pool, &nodes).await, want);
+}
+
+/// The survivor is the group's own node: the write reaches it, and it follows
+/// the act as the author it now is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_write_left_on_a_merged_node_takes_its_survivor_along(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-strays").await;
+    let dup = doc(&pool, a, ga, "aw-strays-1", None, "Ada Invented").await;
+    let own = doc(&pool, a, ga, "aw-strays-2", Some(ORCID), "A. Invented").await;
+    merge_named(&pool, own.node, dup.node).await.expect("named");
+    let late = doc_by(&pool, a, ga, "aw-strays-3", dup.node, None, "Ada Invented").await;
+    let r = publicize(&pool, a, &[late.claim]).await;
+    assert_eq!(outcome(&r, own.node), ("widened".into(), None, None));
+    assert_eq!(
+        outcome(&r, dup.node),
+        ("merged".into(), None, Some(own.node))
+    );
+    assert_eq!(scope_of(&pool, dup.node).await, Some(ga));
+    let ids: Vec<Uuid> = edges_of(&pool, own.node, &late).await.into_iter().collect();
+    assert_eq!((ids.len(), reads(&pool, &[], "edges", &ids).await), (2, 2));
+}
+
+/// The team's retired node keeps an edge that records the ORCID: it is no
+/// match any more. Mutation: drop the merged-away condition where the act
+/// reads the ORCID's nodes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merged_away_node_is_no_match_for_its_orcid(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-gone1").await;
+    let team = team_of(&pool, a).await;
+    let own = doc(&pool, a, team, "aw-gone1-t", None, "Bo Kept").await;
+    let old = doc(&pool, a, team, "aw-gone1-o", None, "Ada Old").await;
+    merge_named(&pool, own.node, old.node).await.expect("named");
+    let p = paper(&pool, "10.5555/aw-gone1-late", "group", team).await;
+    authored(&pool, old.node, p, a, Some(ORCID), "Ada Old").await;
+    let d = doc(&pool, a, ga, "aw-gone1-d", Some(ORCID), "Ada Invented").await;
+    let r = act(&pool, a, &[d.claim], Some(team)).await;
+    assert_eq!(outcome(&r, d.node), ("widened".into(), None, None));
+}
+
+/// Nor for its name. Mutation: drop the merged-away condition from
+/// `epigraph_author_name_matches`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merged_away_node_is_no_match_for_its_name(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-gone2").await;
+    let team = team_of(&pool, a).await;
+    let own = doc(&pool, a, team, "aw-gone2-t", None, "Bo Kept").await;
+    let old = doc(&pool, a, team, "aw-gone2-o", None, "Ada Invented").await;
+    merge_named(&pool, own.node, old.node).await.expect("named");
+    let d = doc(&pool, a, ga, "aw-gone2-d", None, "Ada Invented").await;
+    let r = act(&pool, a, &[d.claim], Some(team)).await;
+    assert_eq!(outcome(&r, d.node), ("widened".into(), None, None));
+}
+
+/// Two public nodes record the ORCID, and a person separated the author from
+/// the newer one: the act does not take the older one instead. Mutation: take
+/// the oldest whatever the marks.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_mark_against_one_of_two_nodes_of_an_orcid_holds(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-pref").await;
+    let marked = public_author(&pool, "aw-pref-1", Some(ORCID), "Ada X").await;
+    let d = doc(&pool, a, ga, "aw-pref-d", Some(ORCID), "Ada Invented").await;
+    publicize(&pool, a, &[d.claim]).await;
+    revert(&pool, live_merge(&pool, d.node).await)
+        .await
+        .expect("revert");
+    let older = public_author(&pool, "aw-pref-2", Some(ORCID), "Ada Y").await;
+    sqlx::query("UPDATE agents SET created_at = created_at - interval '1 day' WHERE id = $1")
+        .bind(older)
+        .execute(&pool)
+        .await
+        .expect("age it");
+    let e = doc_by(
+        &pool,
+        a,
+        ga,
+        "aw-pref-e",
+        d.node,
+        Some(ORCID),
+        "Ada Invented",
+    )
+    .await;
+    let r = publicize(&pool, a, &[e.claim]).await;
+    assert_eq!(outcome(&r, d.node), kept("kept_distinct", Some(marked)));
+}
+
+/// The survivor's authorship awaits its author's countersignature and the
+/// moving one does not: they do not say the same, and both stay in force.
+/// Mutation: drop the `pending_countersign` comparison.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_confirmed_authorship_is_not_closed_for_a_pending_one(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-pend").await;
+    let s = public_author(&pool, "aw-pend-pub", Some(ORCID), "Ada X").await;
+    let d = doc(&pool, a, ga, "aw-pend-1", Some(ORCID), "Ada Invented").await;
+    let marker = json!({"tool": "test", "by": a, "author_orcid": ORCID});
+    edge(
+        &pool,
+        (s, "agent"),
+        (d.paper, "paper"),
+        "authored",
+        json!({"ingest_written": marker, "pending_countersign": true}),
+    )
+    .await;
+    let r = publicize(&pool, a, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node), ("merged".into(), None, Some(s)));
+    let pending: Vec<bool> = sqlx::query_scalar(
+        "SELECT COALESCE(properties ->> 'pending_countersign', 'false') = 'true' FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'authored' \
+            AND valid_to IS NULL ORDER BY 1",
+    )
+    .bind(s)
+    .bind(d.paper)
+    .fetch_all(&pool)
+    .await
+    .expect("authorships");
+    assert_eq!(pending, vec![false, true]);
+}
+
+// ===========================================================================
+// 8. The undo
 // ===========================================================================
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -1843,4 +2818,36 @@ async fn the_476_undo_refuses_while_a_merge_or_a_mark_stands(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("then it applies");
+}
+
+/// A merge that has not committed when the undo starts is waited for, and then
+/// refuses it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_476_undo_waits_for_a_merge_in_progress(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-undow").await;
+    public_author(&pool, "aw-undow-pub", Some(ORCID), "Ada X").await;
+    let d = doc(&pool, a, ga, "aw-undow-1", Some(ORCID), "Ada Invented").await;
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SELECT set_config('epigraph.group_ids', $1, true)")
+        .bind(ga.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("groups");
+    stamp(&mut tx, &pool, a).await;
+    sqlx::query("SELECT * FROM public.epigraph_publicize_claims($1, 'open it up')")
+        .bind(vec![d.claim])
+        .execute(&mut *tx)
+        .await
+        .expect("publicize");
+    let undo = repo_file("docs/runbooks/476-undo.sql");
+    let run = sqlx::raw_sql(&undo).execute(&pool);
+    tokio::pin!(run);
+    tokio::select! {
+        r = &mut run => panic!("the undo did not wait: {r:?}"),
+        () = waiting(&pool) => {}
+    }
+    tx.commit().await.expect("commit");
+    let err = run.await.expect_err("the merge is live");
+    assert!(format!("{err:?}").contains("not reverted"), "{err:?}");
+    assert!(merged_into(&pool, &[ga], d.node).await.is_some());
 }

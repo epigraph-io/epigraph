@@ -14,21 +14,42 @@
 --   * the target scope already has a node with the same ORCID: the group's
 --     node is MERGED into it. The ORCID is the one an ingest recorded in the
 --     marker of the node's `authored` edge, never `agents.orcid`, which an
---     agent states about itself;
+--     agent states about itself, and on the other node one that the session
+--     can read, as the ingest's own look-up: so an ORCID recorded only on
+--     private work joins nothing, and a second node of that author may stand
+--     in the target scope;
 --   * no such node, but one of the same name: nothing changes, and the match
 --     is reported (`name_match`). A name is not an identity;
 --   * neither: the node is widened in place.
 --
 -- An organisation those authors are affiliated with follows after them, in
 -- place and never merged, once everything its authors are credited on may be
--- read there: an affiliation does not say which claim it was recorded for.
+-- read there: an affiliation does not say which claim it was recorded for. The
+-- affiliation itself waits for the same, also with an organisation that is
+-- public already. One that was held is not looked at again by a later act on
+-- the claim it was recorded for.
+--
+-- Of a node's other edges only its AUTHORSHIPS become readable to anybody new;
+-- the answer names every edge the act opened (`epigraph_author_edges_settle`).
 --
 -- A merge moves every edge of the node, keeps the merged row in its group
 -- under a retired key, and leaves one `agent_merges` row: the audit, the
 -- revert record and the redirect. `epigraph_revert_agent_merge` puts the rows
 -- back and records the pair in `agent_kept_distinct`, so no later act joins
 -- them again; a person can, by naming both (`epigraph_merge_authors`,
--- `epigraph-operator merge-authors`).
+-- `epigraph-operator merge-authors`), which is also the only way to end such a
+-- mark.
+--
+-- An ingest that read the group's node just before a merge can write to it
+-- just after. Nothing here prevents that; the next act on that work takes what
+-- was left on the node to the survivor, into the same merge's record.
+--
+-- Nothing another group keeps private decides an outcome or shows in the
+-- answer or in the event, which the acting person reads: only edges of the
+-- groups the claims left, of the target and of the session's groups count.
+-- Three tests look further, so as never to move what they protect: whether a
+-- node is a `principal`, a mark that keeps two nodes apart, and 470's
+-- declarations.
 --
 -- ===================================================================
 -- 2. THREE RULES, ONE PLACE EACH
@@ -50,19 +71,22 @@
 --   narrower_reference        (share) it also touches work the team cannot read;
 --                             an organisation: so does one of its authors
 --   kept_distinct             the pair was separated by a revert
---   name_match                see above
---   identity_held             (share) another node of the team has its key
+--   name_match                see above; (share) also a node of the team with the
+--                             same key, which may be made from a name
+--   identity_held             the target scope's node of this ORCID cannot take
+--                             it: the reason is about that node, or both, and
+--                             is not given
 --   declared_edge             an edge of it is declared private to a group
 --                             that the move leaves no room for (470)
---   identity_link_conflict    the two nodes are linked to different people (371)
---   edge_conflict             a unique rule on edges refuses the move
 --
 -- ===================================================================
 -- 4. LOCKS
 --
 -- The ingest's own lock per identity (`epigraph:ingest-author:<scope>:...`),
--- all of an act's in byte order, then the nodes in id order, then what those
--- hold is read again. An ingest that is creating the target scope's node for
+-- all of an act's in byte order, then in id order the nodes together with those
+-- they may be merged into (the order the two operator verbs take theirs in),
+-- then everything is read again; a node to merge into that appeared meanwhile
+-- is AGM12, to be retried. An ingest that is creating the target scope's node for
 -- the same identity is waited for. The act holds its claims' and papers' row
 -- locks by then: against an ingest writing the same claims PostgreSQL may
 -- roll one side back (40P01), which can be retried.
@@ -73,9 +97,14 @@
 --   epigraph.author_widening_act     `<xact id>:<agent id>` while a node's
 --                                    scope or scoped key is changed here
 --   epigraph.author_widening_report  the act's answer: a JSON list of
---                                    {agent_id, outcome, why, other_agent_id}.
---                                    `other_agent_id` only when the session may
---                                    read that node
+--                                    {agent_id, outcome, why, other_agent_id,
+--                                    merge_id, edges_opened,
+--                                    identity_link_moved}. Nodes, edges and a
+--                                    linked person only when the session may
+--                                    read them
+--
+-- Any login can write a setting: neither is a permission. The columns they
+-- speak of are writable to the maintenance role alone.
 --
 -- DEPLOY ORDER: before the binary (`get_agent` calls
 -- `epigraph_agent_merged_into`).
@@ -103,6 +132,8 @@ END $$;
 -- security, no privilege for PUBLIC or the application role.
 CREATE TABLE public.agent_merges (
     id                      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    -- Two merges of one act share `merged_at`: this is their order.
+    seq                     bigint NOT NULL GENERATED ALWAYS AS IDENTITY,
     act                     text NOT NULL
         CONSTRAINT agent_merges_act_check CHECK (act IN ('publicize', 'share', 'named')),
     basis                   text NOT NULL
@@ -182,12 +213,14 @@ END $$;
 -- WHICH AUTHORS FOLLOW AN ACT. The author nodes of the groups the act's claims
 -- left that assert one of the claims, or are listed on a document that was
 -- widened or merged with them. The first arm takes the author of a published
--- claim along even while the document stays private. `affiliated`: an
--- organisation of those groups that one of these authors, or anyone credited on
--- one of the claims, is affiliated with.
+-- claim along even while the document stays private. `kind`: `author`;
+-- `merged`, such a node that is merged away already and was written to since,
+-- whose edges follow its merge; `organisation`, one of those groups that one
+-- of these authors, or anyone credited on one of the claims, is affiliated
+-- with.
 CREATE FUNCTION public.epigraph_author_widening_candidates(
     p_claims uuid[], p_papers uuid[], p_from uuid[])
-RETURNS TABLE (agent_id uuid, affiliated boolean)
+RETURNS TABLE (agent_id uuid, kind text)
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     WITH author AS (
         SELECT a.id FROM public.agents a
@@ -215,9 +248,13 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
            AND e.source_type = 'claim' AND e.source_id = ANY (p_claims)
            AND (e.valid_to IS NULL OR e.valid_to > now())
     )
-    SELECT author.id, false FROM author
+    SELECT author.id, CASE WHEN EXISTS (SELECT 1 FROM public.agent_merges m
+                                         WHERE m.merged_agent_id = author.id
+                                           AND m.reverted_at IS NULL)
+                           THEN 'merged' ELSE 'author' END
+      FROM author
     UNION ALL
-    SELECT o.id, true FROM public.agents o
+    SELECT o.id, 'organisation' FROM public.agents o
      WHERE o.scope_group_id = ANY (p_from)
        AND ('organization' = ANY (o.labels) OR o.display_name LIKE 'org:%')
        AND o.id NOT IN (SELECT author.id FROM author)
@@ -228,23 +265,46 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
                        AND (e.valid_to IS NULL OR e.valid_to > now()))
 $$;
 
+-- Whether somebody who may read exactly `p_groups` reads an edge of this
+-- tenancy: both of its owners are needed. NULL groups: whoever reads all.
+CREATE FUNCTION public.epigraph_author_edge_read(
+    p_visibility text, p_owner uuid, p_co_owner uuid, p_groups uuid[])
+RETURNS boolean
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT COALESCE(p_groups IS NULL OR p_visibility = 'public'
+                    OR (p_owner = ANY (p_groups)
+                        AND (p_co_owner IS NULL OR p_co_owner = ANY (p_groups))), false)
+$$;
+
 -- WHAT KEEPS AN AUTHOR OUT OF A SHARE. Anything at the far end of one of its
--- edges that the team could not read: the group keeps its author. An
+-- edges in force that the team could not read: the group keeps its author. An
 -- organisation it is affiliated with does not count, being no work of its. A
 -- publicize (`p_to_group` NULL) has no such case, for a private row's edge
 -- stays private.
 -- An ORGANISATION is asked on both acts, after the authors moved: everyone
 -- affiliated with it must be readable in the target, and so must every claim
 -- and document they are credited on.
-CREATE FUNCTION public.epigraph_author_narrower_reference(p_agent uuid, p_to_group uuid)
+-- Only rows and edges of `p_groups` count (NULL: all): the groups the act's
+-- claims left and those the session reads. Work of any other group changes
+-- neither the outcome nor the answer.
+CREATE FUNCTION public.epigraph_author_narrower_reference(
+    p_agent uuid, p_to_group uuid, p_groups uuid[])
 RETURNS boolean
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     WITH far AS (
         SELECT e.target_id AS id, e.target_type AS type, lower(e.relationship) AS rel
-          FROM public.edges e WHERE e.source_type = 'agent' AND e.source_id = p_agent
+          FROM public.edges e
+         WHERE e.source_type = 'agent' AND e.source_id = p_agent
+           AND (e.valid_to IS NULL OR e.valid_to > now())
+           AND public.epigraph_author_edge_read(e.visibility, e.owner_group_id,
+                                                e.co_owner_group_id, p_groups)
         UNION
         SELECT e.source_id, e.source_type, lower(e.relationship)
-          FROM public.edges e WHERE e.target_type = 'agent' AND e.target_id = p_agent
+          FROM public.edges e
+         WHERE e.target_type = 'agent' AND e.target_id = p_agent
+           AND (e.valid_to IS NULL OR e.valid_to > now())
+           AND public.epigraph_author_edge_read(e.visibility, e.owner_group_id,
+                                                e.co_owner_group_id, p_groups)
     ), org AS (
         SELECT a.id FROM public.agents a
          WHERE a.id IN (SELECT far.id FROM far WHERE far.type = 'agent' UNION ALL SELECT p_agent)
@@ -268,18 +328,24 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
          WHERE far.type = 'agent' AND far.rel = 'affiliated_with'
            AND EXISTS (SELECT 1 FROM org WHERE org.id = p_agent)
            AND lower(e.relationship) IN ('asserts', 'authored', 'attributed_to')
+           AND (e.valid_to IS NULL OR e.valid_to > now())
+           AND public.epigraph_author_edge_read(e.visibility, e.owner_group_id,
+                                                e.co_owner_group_id, p_groups)
     )
     SELECT EXISTS (
         SELECT 1 FROM asked
           CROSS JOIN LATERAL public.epigraph_node_tenancy(asked.id, asked.type) t
-         WHERE t.v = 'group' AND t.g IS DISTINCT FROM p_to_group)
+         WHERE t.v = 'group' AND t.g IS DISTINCT FROM p_to_group
+           AND (p_groups IS NULL OR t.g = ANY (p_groups)))
 $$;
 
 -- WHAT COUNTS AS THE SAME NAME. For each of `p_agents`, a node of the target
 -- scope with the same name, spelled as the ingest compares names
 -- (`epigraph_author_name_key`), whether or not either has an ORCID. A match
 -- changes nothing: the act leaves both nodes as they are and reports it. An
--- organisation is compared with organisations only.
+-- organisation is compared with organisations only. Only author records of the
+-- ingest are compared, by the name stored on them: the rule for who is shown a
+-- person by name (309) is not asked here.
 CREATE FUNCTION public.epigraph_author_name_key(p_name text)
 RETURNS text
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
@@ -313,20 +379,38 @@ $$;
 -- ===================================================================
 -- The ORCIDs an ingest recorded on the node's authorships, in force or not: a
 -- retracted authorship says the node did not write that paper, not that it is
--- somebody else.
-CREATE FUNCTION public.epigraph_author_recorded_orcids(p_agent uuid)
+-- somebody else. Here and below, only on edges that `p_groups` read.
+CREATE FUNCTION public.epigraph_author_recorded_orcids(p_agent uuid, p_groups uuid[])
 RETURNS text[]
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT COALESCE(array_agg(DISTINCT x.o ORDER BY x.o), ARRAY[]::text[])
       FROM (SELECT e.properties -> 'ingest_written' ->> 'author_orcid' AS o
               FROM public.edges e
              WHERE e.source_type = 'agent' AND e.source_id = p_agent
-               AND e.relationship = 'authored' AND e.target_type = 'paper') x
+               AND e.relationship = 'authored' AND e.target_type = 'paper'
+               AND public.epigraph_author_edge_read(e.visibility, e.owner_group_id,
+                                                    e.co_owner_group_id, p_groups)) x
      WHERE x.o IS NOT NULL
 $$;
 
+-- The nodes of the target scope that an ingest recorded one of the ORCIDs on.
+CREATE FUNCTION public.epigraph_author_orcid_nodes(
+    p_orcids text[], p_to_group uuid, p_groups uuid[])
+RETURNS TABLE (orcid text, agent_id uuid, created_at timestamptz)
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT DISTINCT e.properties -> 'ingest_written' ->> 'author_orcid', a.id, a.created_at
+      FROM public.edges e JOIN public.agents a ON a.id = e.source_id
+     WHERE e.source_type = 'agent' AND e.relationship = 'authored' AND e.target_type = 'paper'
+       AND e.properties -> 'ingest_written' ->> 'author_orcid' = ANY (p_orcids)
+       AND public.epigraph_author_edge_read(e.visibility, e.owner_group_id,
+                                            e.co_owner_group_id, p_groups)
+       AND a.scope_group_id IS NOT DISTINCT FROM p_to_group
+       AND NOT EXISTS (SELECT 1 FROM public.agent_merges m
+                        WHERE m.merged_agent_id = a.id AND m.reverted_at IS NULL)
+$$;
+
 -- Why a node is no author record to move or merge, or NULL (header, section 3).
-CREATE FUNCTION public.epigraph_author_hold(p_agent uuid)
+CREATE FUNCTION public.epigraph_author_hold(p_agent uuid, p_groups uuid[])
 RETURNS text
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT CASE
@@ -336,6 +420,8 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
           OR EXISTS (SELECT 1 FROM public.oauth_clients o WHERE o.agent_id = a.id)
           OR EXISTS (SELECT 1 FROM public.operator_links l
                       WHERE a.id IN (l.agent_id, l.operator_id))
+          OR EXISTS (SELECT 1 FROM public.author_binding_clients b
+                      WHERE a.id IN (b.agent_id, b.operator_id))
           OR EXISTS (SELECT 1 FROM public.group_memberships m WHERE m.agent_id = a.id)
           OR EXISTS (SELECT 1 FROM public.agent_prompt_snapshots ps WHERE ps.agent_id = a.id)
           OR EXISTS (SELECT 1 FROM public.claims c WHERE c.agent_id = a.id)
@@ -344,7 +430,7 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
             THEN 'principal'
         WHEN 'organization' = ANY (a.labels) OR a.display_name LIKE 'org:%'
             THEN 'organisation'
-        WHEN cardinality(public.epigraph_author_recorded_orcids(a.id)) > 1
+        WHEN cardinality(public.epigraph_author_recorded_orcids(a.id, p_groups)) > 1
             THEN 'conflicting_orcid'
         END
       FROM public.agents a WHERE a.id = p_agent
@@ -353,7 +439,7 @@ $$;
 -- Whether an operator's author replacement on one of the node's documents
 -- names it by id: that record would no longer point at it after a merge, and
 -- a later ingest could credit the removed author again.
-CREATE FUNCTION public.epigraph_author_is_replaced(p_agent uuid)
+CREATE FUNCTION public.epigraph_author_is_replaced(p_agent uuid, p_groups uuid[])
 RETURNS boolean
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT EXISTS (
@@ -361,7 +447,9 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
           JOIN public.edges r ON r.target_id = e.target_id AND r.target_type = 'paper'
                              AND r.source_type = 'agent'
                              AND r.properties ->> 'replaces_author' = p_agent::text
-         WHERE e.source_type = 'agent' AND e.source_id = p_agent AND e.target_type = 'paper')
+         WHERE e.source_type = 'agent' AND e.source_id = p_agent AND e.target_type = 'paper'
+           AND public.epigraph_author_edge_read(r.visibility, r.owner_group_id,
+                                                r.co_owner_group_id, p_groups))
 $$;
 
 -- The node and everything merged into it, at any depth.
@@ -390,14 +478,30 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
                  AND k.agent_high IN (SELECT x.agent_id FROM public.epigraph_agent_absorbed(a) x))))
 $$;
 
--- `p_ids` that sit on their endpoint meet now, or carry a declaration: what
--- the acts re-meet after a move (406's selection).
-CREATE FUNCTION public.epigraph_author_edges_on_meet(p_agent uuid)
-RETURNS uuid[]
+-- Every edge of `p_agents` as it stands: {edge: {n, v, g, co, on_meet}}, `n`
+-- the first of `p_agents` it touches. `on_meet`: it sits on its endpoints'
+-- meet, or carries a declaration (406's selection).
+CREATE FUNCTION public.epigraph_author_edges_was(p_agents uuid[])
+RETURNS jsonb
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
-    SELECT COALESCE(array_agg(m.id), ARRAY[]::uuid[])
+    SELECT COALESCE(jsonb_object_agg(m.id::text, jsonb_build_object(
+               'n', m.n, 'v', m.visibility, 'g', m.owner_group_id, 'co', m.co_owner_group_id,
+               'on_meet', m.dg IS NOT NULL
+                   OR (m.visibility::text, m.owner_group_id, m.co_owner_group_id)
+                      IS NOT DISTINCT FROM (
+                       CASE WHEN m.sv = 'public' AND m.tv = 'public' THEN 'public' ELSE 'group' END,
+                       CASE WHEN m.sv = 'public' AND m.tv = 'public'
+                                 THEN COALESCE(m.wg, '00000000-0000-0000-0000-000000000000'::uuid)
+                            WHEN m.sv = 'public' THEN m.tg
+                            ELSE m.sg END,
+                       CASE WHEN m.sv = 'group' AND m.tv = 'group' AND m.sg <> m.tg
+                                 THEN m.tg ELSE NULL END))), '{}'::jsonb)
       FROM (SELECT e.id, e.visibility, e.owner_group_id, e.co_owner_group_id,
                    e.declared_owner_group_id AS dg,
+                   LEAST(CASE WHEN e.source_type = 'agent'
+                              THEN array_position(p_agents, e.source_id) END,
+                         CASE WHEN e.target_type = 'agent'
+                              THEN array_position(p_agents, e.target_id) END) AS n,
                    COALESCE(s.v, 'public')::text AS sv,
                    COALESCE(s.g, '00000000-0000-0000-0000-000000000000'::uuid) AS sg,
                    COALESCE(t.v, 'public')::text AS tv,
@@ -409,17 +513,20 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
               FROM public.edges e
               CROSS JOIN LATERAL public.epigraph_node_tenancy(e.source_id, e.source_type) s
               CROSS JOIN LATERAL public.epigraph_node_tenancy(e.target_id, e.target_type) t
-             WHERE (e.source_type = 'agent' AND e.source_id = p_agent)
-                OR (e.target_type = 'agent' AND e.target_id = p_agent)) m
-     WHERE m.dg IS NOT NULL
-        OR (m.visibility::text, m.owner_group_id, m.co_owner_group_id) IS NOT DISTINCT FROM (
-             CASE WHEN m.sv = 'public' AND m.tv = 'public' THEN 'public' ELSE 'group' END,
-             CASE WHEN m.sv = 'public' AND m.tv = 'public'
-                       THEN COALESCE(m.wg, '00000000-0000-0000-0000-000000000000'::uuid)
-                  WHEN m.sv = 'public' THEN m.tg
-                  ELSE m.sg END,
-             CASE WHEN m.sv = 'group' AND m.tv = 'group' AND m.sg <> m.tg
-                       THEN m.tg ELSE NULL END)
+             WHERE (e.source_type = 'agent' AND e.source_id = ANY (p_agents))
+                OR (e.target_type = 'agent' AND e.target_id = ANY (p_agents))) m
+$$;
+
+-- Whether an edge's new tenancy lets somebody read it who could not before.
+CREATE FUNCTION public.epigraph_author_edge_opens(
+    old_v text, old_g uuid, old_co uuid, new_v text, new_g uuid, new_co uuid)
+RETURNS boolean
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT old_v IS DISTINCT FROM 'public'
+       AND new_co IS DISTINCT FROM '00000000-0000-0000-0000-00000000dead'::uuid
+       AND (new_v = 'public'
+            OR NOT (COALESCE(old_g IN (new_g, new_co), false)
+                    AND (old_co IS NULL OR COALESCE(old_co IN (new_g, new_co), false))))
 $$;
 
 -- Whether both ends of an edge exist: `edges_validate_refs` refuses every
@@ -433,12 +540,28 @@ LANGUAGE sql STABLE SET search_path = public, pg_temp AS $$
       FROM public.edges e WHERE e.id = p_edge
 $$;
 
--- The acts' re-meet (406, step (e)).
-CREATE FUNCTION public.epigraph_author_edges_remeet(p_edges uuid[])
+-- What the edges of a node that moved become (`p_was`: `epigraph_author_edges_was`
+-- before the move; `p_node`: the node, or the one it was merged into).
+--   * a declared edge: what its declaration and its ends allow (470);
+--   * an AUTHORSHIP (`asserts`, `authored`, `attributed_to` with a claim or a
+--     document) that sat on its endpoints' meet: their meet now, so that a
+--     published claim shows its author;
+--   * any other: their meet now unless somebody new could then read it. Then
+--     it keeps the owners it had, and one held by a single group also needs
+--     the group the node is in now. `p_open` names edges to treat as
+--     authorships.
+-- Returns the number of edges changed.
+CREATE FUNCTION public.epigraph_author_edges_settle(p_was jsonb, p_node uuid, p_open uuid[])
 RETURNS bigint
 LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
     WITH ep AS (
       SELECT e.id, e.declared_owner_group_id AS dg, e.declared_co_owner_group_id AS dco,
+             j.w ->> 'v' AS ov, (j.w ->> 'g')::uuid AS og, (j.w ->> 'co')::uuid AS oco,
+             (j.w ->> 'on_meet')::boolean AS on_meet,
+             e.id = ANY (p_open)
+               OR (lower(e.relationship) IN ('asserts', 'authored', 'attributed_to')
+                   AND (e.source_type IN ('claim', 'paper') OR e.target_type IN ('claim', 'paper')))
+               AS shows,
              COALESCE(s.v, 'public')::text AS sv,
              COALESCE(s.g, '00000000-0000-0000-0000-000000000000'::uuid) AS sg,
              COALESCE(t.v, 'public')::text AS tv,
@@ -446,12 +569,13 @@ LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
              CASE WHEN public.epigraph_edge_writer_scope(e.source_type, e.target_type)
                        AND EXISTS (SELECT 1 FROM public.groups wg WHERE wg.id = e.writer_group_id)
                   THEN e.writer_group_id END AS wg
-        FROM public.edges e
+        FROM jsonb_each(p_was) j(k, w)
+        JOIN public.edges e ON e.id = j.k::uuid
         CROSS JOIN LATERAL public.epigraph_node_tenancy(e.source_id, e.source_type) s
         CROSS JOIN LATERAL public.epigraph_node_tenancy(e.target_id, e.target_type) t
-       WHERE e.id = ANY (p_edges) AND public.epigraph_author_edge_ends_exist(e.id)
+       WHERE public.epigraph_author_edge_ends_exist(e.id)
     ), meet AS (
-      SELECT ep.id, ep.dg, ep.dco,
+      SELECT ep.*,
              (CASE WHEN ep.sv = 'public' AND ep.tv = 'public'
                    THEN 'public' ELSE 'group' END)::varchar(16) AS v,
              CASE WHEN ep.sv = 'public' AND ep.tv = 'public'
@@ -461,10 +585,22 @@ LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
              CASE WHEN ep.sv = 'group' AND ep.tv = 'group' AND ep.sg <> ep.tg
                        THEN ep.tg ELSE NULL END AS co
         FROM ep
-    ), decided AS (
-      SELECT m.id, d.v, d.g, d.co
+    ), ruled AS (
+      SELECT m.*, CASE WHEN m.dg IS NOT NULL OR (m.on_meet AND m.shows) THEN 'meet'
+                       WHEN public.epigraph_author_edge_opens(m.ov, m.og, m.oco, m.v, m.g, m.co)
+                       THEN 'hold'
+                       WHEN m.on_meet THEN 'meet' ELSE 'stay' END AS rule
         FROM meet m
-        CROSS JOIN LATERAL public.epigraph_edge_declared_meet(m.dg, m.dco, m.v, m.g, m.co) d
+    ), decided AS (
+      SELECT r.id, d.v, d.g, d.co
+        FROM ruled r
+        CROSS JOIN LATERAL public.epigraph_edge_declared_meet(r.dg, r.dco, r.v, r.g, r.co) d
+       WHERE r.rule = 'meet'
+      UNION ALL
+      SELECT r.id, 'group', r.og,
+             COALESCE(r.oco, (SELECT NULLIF(a.scope_group_id, r.og) FROM public.agents a
+                               WHERE a.id = p_node))
+        FROM ruled r WHERE r.rule = 'hold'
     ), upd AS (
       UPDATE public.edges e
          SET visibility = d.v, owner_group_id = d.g, co_owner_group_id = d.co
@@ -474,6 +610,35 @@ LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
              IS DISTINCT FROM (d.v, d.g, d.co)
       RETURNING e.id)
     SELECT count(*) FROM upd
+$$;
+
+-- Whether moving the node to the target leaves an edge declared private (470)
+-- with no two groups that could read it. One that has none already is no
+-- reason: the move changes nothing for it.
+CREATE FUNCTION public.epigraph_author_declared_without_room(p_agent uuid, p_to_group uuid)
+RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM public.edges e
+          CROSS JOIN LATERAL public.epigraph_node_tenancy(
+              CASE WHEN e.source_type = 'agent' AND e.source_id = p_agent
+                   THEN e.target_id ELSE e.source_id END,
+              CASE WHEN e.source_type = 'agent' AND e.source_id = p_agent
+                   THEN e.target_type ELSE e.source_type END) t
+          CROSS JOIN LATERAL public.epigraph_edge_declared_meet(
+              e.declared_owner_group_id, e.declared_co_owner_group_id,
+              (CASE WHEN p_to_group IS NOT NULL OR t.v = 'group'
+                    THEN 'group' ELSE 'public' END)::varchar,
+              COALESCE(p_to_group, CASE WHEN t.v = 'group' THEN t.g END,
+                       '00000000-0000-0000-0000-000000000000'::uuid),
+              CASE WHEN p_to_group IS NOT NULL AND t.v = 'group' AND t.g <> p_to_group
+                   THEN t.g END) d
+         WHERE ((e.source_type = 'agent' AND e.source_id = p_agent)
+             OR (e.target_type = 'agent' AND e.target_id = p_agent))
+           AND e.declared_owner_group_id IS NOT NULL
+           AND e.co_owner_group_id IS DISTINCT FROM '00000000-0000-0000-0000-00000000dead'::uuid
+           AND public.epigraph_author_edge_ends_exist(e.id)
+           AND d.unmet)
 $$;
 
 -- One statement that changes a node's scope or scoped key, declared.
@@ -496,19 +661,14 @@ BEGIN
     END IF;
 END $$;
 
--- The merge both ways in use: the acts' (`publicize`, `share`) and a person's
--- (`named`). The caller has decided the pair and holds both rows.
-CREATE FUNCTION public.epigraph_merge_author_node(
-    p_merged uuid, p_into uuid, p_act text, p_basis text, p_orcid text, p_to_group uuid,
-    p_reason text)
-RETURNS uuid
+-- Every edge of `p_merged` goes to `p_into`: the merge's own step, and later
+-- that of an edge written to a node already merged (`epigraph_author_follow_merge`).
+-- Returns what the revert needs: {moved, closed, retired, records}.
+CREATE FUNCTION public.epigraph_author_move_edges(p_merged uuid, p_into uuid, p_act text)
+RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    v_principal uuid := public.epigraph_principal_id();
-    v_from uuid;
-    v_key bytea;
-    v_retired bytea := sha256(convert_to('epigraph:merged-author:' || p_merged::text, 'UTF8'));
-    v_meet uuid[];
+    v_was jsonb := public.epigraph_author_edges_was(ARRAY[p_merged]);
     v_self uuid[];
     v_ids uuid[];
     v_old jsonb;
@@ -516,19 +676,9 @@ DECLARE
     v_closed jsonb;
     v_retired_edges jsonb;
     v_records jsonb;
-    v_links jsonb := '[]'::jsonb;
-    v_dis jsonb;
-    v_link record;
-    v_human uuid;
-    v_new uuid;
-    v_merge uuid;
 BEGIN
-    SELECT a.scope_group_id, a.scoped_name_key INTO v_from, v_key
-      FROM public.agents a WHERE a.id = p_merged;
-    v_meet := public.epigraph_author_edges_on_meet(p_merged);
-
     -- An edge between the two would join the survivor to itself: retired where
-    -- it is, and recorded.
+    -- it is, and recorded. One that is not in force stays where it is.
     SELECT COALESCE(array_agg(e.id), ARRAY[]::uuid[]) INTO v_self
       FROM public.edges e
      WHERE e.source_type = 'agent' AND e.target_type = 'agent'
@@ -579,8 +729,9 @@ BEGIN
      WHERE e.id = ANY (v_ids);
     PERFORM pg_catalog.set_config('epigraph.ingest_written_edge', '', true);
     IF p_act <> 'named' THEN
-        PERFORM public.epigraph_author_edges_remeet(
-            ARRAY(SELECT unnest(v_meet) INTERSECT SELECT unnest(v_ids)));
+        PERFORM public.epigraph_author_edges_settle(
+            (SELECT COALESCE(jsonb_object_agg(j.k, j.w), '{}'::jsonb) FROM jsonb_each(v_was) j(k, w)
+              WHERE j.k::uuid = ANY (v_ids)), p_into, ARRAY[]::uuid[]);
     ELSIF EXISTS (
         -- A person's merge widens nothing.
         SELECT 1 FROM public.edges e
@@ -681,6 +832,34 @@ BEGIN
                         'prior_valid_to', cl.prior, 'valid_to', cl.valid_to)), '{}'::jsonb)
       INTO v_closed FROM cl;
 
+    RETURN jsonb_build_object('moved', v_moved, 'closed', v_closed, 'retired', v_retired_edges,
+                              'records', v_records);
+END $$;
+
+-- The merge both ways in use: the acts' (`publicize`, `share`) and a person's
+-- (`named`). The caller has decided the pair and holds both rows.
+CREATE FUNCTION public.epigraph_merge_author_node(
+    p_merged uuid, p_into uuid, p_act text, p_basis text, p_orcid text, p_to_group uuid,
+    p_reason text)
+RETURNS uuid
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_principal uuid := public.epigraph_principal_id();
+    v_from uuid;
+    v_key bytea;
+    v_retired bytea := sha256(convert_to('epigraph:merged-author:' || p_merged::text, 'UTF8'));
+    v_edges jsonb;
+    v_links jsonb := '[]'::jsonb;
+    v_dis jsonb;
+    v_link record;
+    v_human uuid;
+    v_new uuid;
+    v_merge uuid;
+BEGIN
+    SELECT a.scope_group_id, a.scoped_name_key INTO v_from, v_key
+      FROM public.agents a WHERE a.id = p_merged;
+    v_edges := public.epigraph_author_move_edges(p_merged, p_into, p_act);
+
     -- 371's link to a person goes with the author record. A link only ever ends
     -- (AIL09), so the survivor gets one of its own.
     SELECT l.id, l.human_agent_id, l.approved_by, l.reason INTO v_link
@@ -722,10 +901,60 @@ BEGIN
          retired_scoped_name_key, from_group_id, to_group_id, principal_id, reason, moved_edges,
          closed_edges, retired_edges, rewritten_records, moved_identity_links, disagreements)
     VALUES (p_act, p_basis, p_merged, p_into, p_orcid, v_key, v_retired, v_from, p_to_group,
-            v_principal, p_reason, v_moved, v_closed, v_retired_edges, v_records, v_links, v_dis)
+            v_principal, p_reason, v_edges -> 'moved', v_edges -> 'closed', v_edges -> 'retired',
+            v_edges -> 'records', v_links, v_dis)
     RETURNING id INTO v_merge;
     RETURN v_merge;
 END $$;
+
+-- What was written to a node after it was merged (an ingest that had read it
+-- before) goes on to the survivor, merge by merge to the end of the chain, and
+-- into the record of each merge: reverting it takes these edges back too.
+-- Returns {into, merges}. The caller holds every row of the chain.
+CREATE FUNCTION public.epigraph_author_follow_merge(p_agent uuid, p_act text)
+RETURNS jsonb
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_cur uuid := p_agent;
+    v_merge uuid;
+    v_next uuid;
+    v_edges jsonb;
+    v_merges uuid[] := ARRAY[]::uuid[];
+BEGIN
+    LOOP
+        SELECT m.id, m.merged_into INTO v_merge, v_next FROM public.agent_merges m
+         WHERE m.merged_agent_id = v_cur AND m.reverted_at IS NULL FOR UPDATE;
+        EXIT WHEN NOT FOUND;
+        v_edges := public.epigraph_author_move_edges(v_cur, v_next, p_act);
+        UPDATE public.agent_merges m
+           SET moved_edges = m.moved_edges || (v_edges -> 'moved'),
+               closed_edges = m.closed_edges || (v_edges -> 'closed'),
+               retired_edges = m.retired_edges || (v_edges -> 'retired'),
+               rewritten_records = m.rewritten_records || (v_edges -> 'records')
+         WHERE m.id = v_merge;
+        v_merges := v_merges || v_merge;
+        v_cur := v_next;
+    END LOOP;
+    RETURN jsonb_build_object('into', v_cur, 'merges', to_jsonb(v_merges));
+END $$;
+
+-- A document's author list with every live merge that rewrote this record
+-- applied, `p_without` left out: each node at the end of its merges, once.
+CREATE FUNCTION public.epigraph_author_record_replay(p_record uuid, p_list jsonb, p_without uuid)
+RETURNS jsonb
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    WITH RECURSIVE w(n, id, hop) AS (
+        SELECT j.n, j.v, 0 FROM jsonb_array_elements_text(p_list) WITH ORDINALITY j(v, n)
+        UNION ALL
+        SELECT w.n, m.merged_into::text, w.hop + 1 FROM w
+          JOIN public.agent_merges m ON m.merged_agent_id::text = w.id AND m.reverted_at IS NULL
+                                    AND m.id IS DISTINCT FROM p_without
+                                    AND m.rewritten_records ? p_record::text
+         WHERE w.hop < 16
+    ), e AS (SELECT DISTINCT ON (w.n) w.n, w.id FROM w ORDER BY w.n, w.hop DESC)
+    SELECT COALESCE(jsonb_agg(x.id ORDER BY x.n), '[]'::jsonb)
+      FROM (SELECT e.id, min(e.n) AS n FROM e GROUP BY e.id) x
+$$;
 
 -- ===================================================================
 -- D. THE AUTHOR STEP OF THE TWO ACTS
@@ -742,11 +971,21 @@ DECLARE
     v_principal uuid := public.epigraph_principal_id();
     v_public boolean := p_to_group IS NULL;
     v_scope text := COALESCE(p_to_group::text, 'public');
-    v_groups uuid[] := COALESCE(public.epigraph_session_groups(), ARRAY[]::uuid[]);
-    v_bypass boolean := public.epigraph_bypass();
+    -- What the session reads, and that with the groups of the act itself: the
+    -- only edges and rows whose content may decide or show anything here (NULL:
+    -- all).
+    v_reads uuid[] := CASE WHEN public.epigraph_bypass() THEN NULL
+                           ELSE COALESCE(public.epigraph_session_groups(), ARRAY[]::uuid[]) END;
+    v_known uuid[] := CASE WHEN v_reads IS NOT NULL
+                           THEN array_remove(v_reads || p_from || p_to_group, NULL) END;
     v_lock text;
-    v_ids uuid[];          -- authors first, then the organisations
+    v_touch uuid[];        -- the act's nodes, and what those are merged into
+    v_locked uuid[];
+    v_ids uuid[];          -- the rows of the answer: merged, authors, organisations
+    v_merged uuid[];
     v_affiliated uuid[];   -- the organisations
+    v_start jsonb;         -- every edge of those nodes before the step
+    v_nodes uuid[];
     v_id uuid;
     r record;
     v_orcids text[];
@@ -758,9 +997,10 @@ DECLARE
     v_why text;
     v_other uuid;
     v_merge uuid;
-    v_meet uuid[];
-    v_edges bigint := 0;
+    v_merges uuid[] := ARRAY[]::uuid[];
+    v_was jsonb;
     v_out jsonb := '[]'::jsonb;
+    v_opened jsonb;
 BEGIN
     IF p_act IS NULL OR p_act NOT IN ('publicize', 'share')
        OR (p_act = 'publicize') <> v_public THEN
@@ -768,49 +1008,89 @@ BEGIN
                         'act''s shape', p_act, p_to_group
             USING ERRCODE = '22023';
     END IF;
-    SELECT array_agg(c.agent_id) INTO v_ids
-      FROM public.epigraph_author_widening_candidates(p_claims, p_papers, p_from) c;
-    IF v_ids IS NULL THEN
+    WITH RECURSIVE w(id) AS (
+        SELECT c.agent_id
+          FROM public.epigraph_author_widening_candidates(p_claims, p_papers, p_from) c
+        UNION
+        SELECT m.merged_into FROM w
+          JOIN public.agent_merges m ON m.merged_agent_id = w.id AND m.reverted_at IS NULL)
+    SELECT array_agg(w.id) INTO v_touch FROM w;
+    IF v_touch IS NULL THEN
         RETURN;
     END IF;
 
     -- The ingest's locks (`IngestAuthorRepository::lock_identities_conn`), in
-    -- its order; then the nodes; then everything is read again.
+    -- its order; then, in id order, the nodes with those they may be merged
+    -- into; then everything is read again.
     FOR v_lock IN
         SELECT DISTINCT 'epigraph:ingest-author:' || v_scope || CASE
                    WHEN w.m ->> 'author_orcid' IS NOT NULL THEN ':orcid:' || (w.m ->> 'author_orcid')
                    ELSE ':name:' || (w.m ->> 'author_name') END COLLATE "C" AS k
           FROM (SELECT e.properties -> 'ingest_written' AS m FROM public.edges e
-                 WHERE e.source_type = 'agent' AND e.source_id = ANY (v_ids)
+                 WHERE e.source_type = 'agent' AND e.source_id = ANY (v_touch)
                    AND e.relationship = 'authored' AND e.target_type = 'paper') w
          WHERE w.m ->> 'author_orcid' IS NOT NULL OR w.m ->> 'author_name' IS NOT NULL
          ORDER BY 1
     LOOP
         PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(v_lock, 0));
     END LOOP;
-    PERFORM 1 FROM public.agents a WHERE a.id = ANY (v_ids) ORDER BY a.id FOR UPDATE;
-    SELECT array_agg(c.agent_id ORDER BY c.affiliated, c.agent_id),
-           array_agg(c.agent_id) FILTER (WHERE c.affiliated) INTO v_ids, v_affiliated
+    SELECT array_agg(DISTINCT x.o) INTO v_orcids
+      FROM unnest(v_touch) t(id),
+           unnest(public.epigraph_author_recorded_orcids(t.id, v_known)) x(o);
+    v_locked := v_touch || ARRAY(
+        SELECT h.agent_id FROM public.epigraph_author_orcid_nodes(v_orcids, p_to_group, v_reads) h);
+    PERFORM 1 FROM public.agents a WHERE a.id = ANY (v_locked) ORDER BY a.id FOR UPDATE;
+
+    SELECT COALESCE(array_agg(c.agent_id ORDER BY c.agent_id)
+                        FILTER (WHERE c.kind = 'merged'), ARRAY[]::uuid[])
+      INTO v_merged
       FROM public.epigraph_author_widening_candidates(p_claims, p_papers, p_from) c
-     WHERE c.agent_id = ANY (v_ids);
-    IF v_ids IS NULL THEN
+     WHERE c.agent_id = ANY (v_touch);
+    v_nodes := v_merged || ARRAY(
+        SELECT a.id FROM public.agents a
+         WHERE a.id = ANY (v_touch) AND a.id <> ALL (v_merged) AND a.scope_group_id = ANY (p_from)
+         ORDER BY COALESCE('organization' = ANY (a.labels) OR a.display_name LIKE 'org:%', false),
+                  a.id);
+    v_start := public.epigraph_author_edges_was(v_nodes);
+
+    -- What was written to a node after its merge follows that merge first: the
+    -- survivor may be one of the act's authors by it.
+    FOREACH v_id IN ARRAY v_merged LOOP
+        v_why := NULL;
+        v_was := NULL;
+        BEGIN
+            v_was := public.epigraph_author_follow_merge(v_id, p_act);
+        EXCEPTION
+            WHEN check_violation THEN
+                IF SQLERRM NOT LIKE 'TEN09%' THEN RAISE; END IF;
+                v_why := 'declared_edge';
+            WHEN unique_violation THEN
+                v_why := 'identity_held';
+        END;
+        v_merges := v_merges || ARRAY(
+            SELECT x::uuid FROM jsonb_array_elements_text(v_was -> 'merges') x);
+        v_out := v_out || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
+            'agent_id', v_id, 'outcome', CASE WHEN v_why IS NULL THEN 'merged' ELSE 'kept' END,
+            'why', v_why, 'other_agent_id', v_was -> 'into')));
+    END LOOP;
+
+    SELECT COALESCE(array_agg(c.agent_id ORDER BY c.kind = 'organisation', c.agent_id),
+                    ARRAY[]::uuid[]),
+           array_agg(c.agent_id) FILTER (WHERE c.kind = 'organisation')
+      INTO v_ids, v_affiliated
+      FROM public.epigraph_author_widening_candidates(p_claims, p_papers, p_from) c
+     WHERE c.agent_id = ANY (v_touch) AND c.kind <> 'merged';
+    IF v_out = '[]'::jsonb AND v_ids = ARRAY[]::uuid[] THEN
         RETURN;
     END IF;
 
-    SELECT COALESCE(jsonb_agg(jsonb_build_object('orcid', h.o, 'agent_id', h.id)
-                              ORDER BY h.created_at, h.id), '[]'::jsonb)
+    SELECT COALESCE(jsonb_agg(jsonb_build_object('orcid', h.orcid, 'agent_id', h.agent_id)
+                              ORDER BY h.created_at, h.agent_id), '[]'::jsonb)
       INTO v_holders
-      FROM (SELECT DISTINCT e.properties -> 'ingest_written' ->> 'author_orcid' AS o, a.id,
-                   a.created_at
-              FROM public.edges e JOIN public.agents a ON a.id = e.source_id
-             WHERE e.source_type = 'agent' AND e.relationship = 'authored'
-               AND e.target_type = 'paper'
-               AND a.scope_group_id IS NOT DISTINCT FROM p_to_group
-               AND NOT EXISTS (SELECT 1 FROM public.agent_merges m
-                                WHERE m.merged_agent_id = a.id AND m.reverted_at IS NULL)
-               AND e.properties -> 'ingest_written' ->> 'author_orcid' IN (
-                    SELECT unnest(public.epigraph_author_recorded_orcids(i.id))
-                      FROM unnest(v_ids) i(id))) h;
+      FROM public.epigraph_author_orcid_nodes(
+          ARRAY(SELECT x.o FROM unnest(v_ids) i(id),
+                       unnest(public.epigraph_author_recorded_orcids(i.id, v_known)) x(o)),
+          p_to_group, v_reads) h;
     SELECT COALESCE(jsonb_object_agg(n.agent_id::text, n.other_agent_id), '{}'::jsonb)
       INTO v_names FROM public.epigraph_author_name_matches(v_ids, p_to_group) n;
 
@@ -819,9 +1099,9 @@ BEGIN
         v_merge := NULL;
         SELECT a.scoped_name_key, a.display_name INTO r FROM public.agents a WHERE a.id = v_id;
         v_name := public.epigraph_author_name_key(r.display_name);
-        v_orcids := public.epigraph_author_recorded_orcids(v_id);
+        v_orcids := public.epigraph_author_recorded_orcids(v_id, v_known);
         v_orcid := v_orcids[1];
-        v_why := public.epigraph_author_hold(v_id);
+        v_why := public.epigraph_author_hold(v_id, v_known);
         IF v_id = ANY (v_affiliated) THEN
             v_name := 'org:' || v_name;
             v_orcid := NULL;
@@ -829,8 +1109,8 @@ BEGIN
         END IF;
         v_why := COALESCE(
             v_why,
-            CASE WHEN public.epigraph_author_is_replaced(v_id) THEN 'author_replacement'
-                 WHEN public.epigraph_author_narrower_reference(v_id, p_to_group)
+            CASE WHEN public.epigraph_author_is_replaced(v_id, v_known) THEN 'author_replacement'
+                 WHEN public.epigraph_author_narrower_reference(v_id, p_to_group, v_known)
                  THEN 'narrower_reference' END);
 
         IF v_why IS NULL AND v_orcid IS NOT NULL THEN
@@ -839,48 +1119,55 @@ BEGIN
              WHERE h ->> 'orcid' = v_orcid
              ORDER BY public.epigraph_agents_kept_distinct(v_id, (h ->> 'agent_id')::uuid) DESC, n
              LIMIT 1;
+            IF v_other <> ALL (v_locked) THEN
+                RAISE EXCEPTION 'AGM12: another node of an author appeared while the act ran; '
+                                'nothing was changed, retry'
+                    USING ERRCODE = '40001';
+            END IF;
         END IF;
         IF v_why IS NULL AND v_other IS NULL AND NOT v_public THEN
-            -- The team's node with this node's key. For an ORCID that key is the
-            -- ORCID's, so it is the same author, from before the marker.
+            -- The team's node with this node's key. A key is made from an ORCID
+            -- or from a name, and the row does not say which: no identity.
             SELECT a.id INTO v_other FROM public.agents a
              WHERE a.scope_group_id = p_to_group AND a.scoped_name_key = r.scoped_name_key
                AND a.id <> v_id;
-            IF v_other IS NOT NULL
-               AND (v_orcid IS NULL
-                    OR public.epigraph_author_recorded_orcids(v_other) <> ARRAY[]::text[]) THEN
-                v_why := CASE WHEN v_orcid IS NULL THEN 'name_match' ELSE 'identity_held' END;
+            IF v_other IS NOT NULL THEN
+                v_why := 'name_match';
             END IF;
         END IF;
 
         IF v_why IS NULL AND v_other IS NOT NULL THEN
-            PERFORM 1 FROM public.agents a WHERE a.id = v_other FOR UPDATE;
-            v_why := CASE WHEN public.epigraph_agents_kept_distinct(v_id, v_other)
-                          THEN 'kept_distinct' ELSE public.epigraph_author_hold(v_other) END;
-            IF v_why IS NULL THEN
+            IF public.epigraph_agents_kept_distinct(v_id, v_other) THEN
+                v_why := 'kept_distinct';
+            ELSIF public.epigraph_author_hold(v_other, v_reads) IS NOT NULL THEN
+                v_why := 'identity_held';
+            ELSE
                 BEGIN
                     v_merge := public.epigraph_merge_author_node(
                         v_id, v_other, p_act, 'orcid', v_orcid, p_to_group, p_reason);
+                    v_merges := v_merges || v_merge;
                 EXCEPTION
                     WHEN check_violation THEN
                         IF SQLERRM NOT LIKE 'TEN09%' THEN RAISE; END IF;
                         v_why := 'declared_edge';
                     WHEN unique_violation THEN
-                        v_why := 'edge_conflict';
+                        v_why := 'identity_held';
                     WHEN object_not_in_prerequisite_state THEN
                         IF SQLERRM NOT LIKE 'AGM09%' THEN RAISE; END IF;
-                        v_why := 'identity_link_conflict';
+                        v_why := 'identity_held';
                 END;
             END IF;
         ELSIF v_why IS NULL THEN
             v_other := COALESCE(v_names ->> v_id::text, v_new_names ->> v_name)::uuid;
             IF v_other IS NOT NULL THEN
                 v_why := 'name_match';
+            ELSIF public.epigraph_author_declared_without_room(v_id, p_to_group) THEN
+                v_why := 'declared_edge';
             ELSE
-                v_meet := public.epigraph_author_edges_on_meet(v_id);
+                v_was := public.epigraph_author_edges_was(ARRAY[v_id]);
                 PERFORM public.epigraph_author_set_scope(
                     v_id, p_to_group, CASE WHEN v_public THEN NULL ELSE r.scoped_name_key END);
-                v_edges := v_edges + public.epigraph_author_edges_remeet(v_meet);
+                PERFORM public.epigraph_author_edges_settle(v_was, v_id, ARRAY[]::uuid[]);
                 v_new_names := v_new_names || jsonb_build_object(COALESCE(v_name, ''), v_id);
                 IF v_orcid IS NOT NULL THEN
                     v_holders := v_holders || jsonb_build_array(
@@ -888,26 +1175,82 @@ BEGIN
                 END IF;
             END IF;
         END IF;
-
-        -- A node the session cannot read is not named, here or in the event.
-        IF v_other IS NOT NULL AND NOT v_bypass AND NOT EXISTS (
-            SELECT 1 FROM public.agents a WHERE a.id = v_other
-               AND (a.scope_group_id IS NULL OR a.scope_group_id = ANY (v_groups))) THEN
-            v_other := NULL;
-        END IF;
         v_out := v_out || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
             'agent_id', v_id,
             'outcome', CASE WHEN v_why IS NOT NULL THEN 'kept'
                             WHEN v_merge IS NOT NULL THEN 'merged' ELSE 'widened' END,
-            'why', v_why, 'other_agent_id', v_other, 'merge_id', v_merge)));
+            'why', v_why, 'other_agent_id', v_other, 'merge_id', v_merge,
+            -- 371's link to a person, to a session that person is named to (309).
+            'identity_link_moved', (
+                SELECT true FROM public.agent_merges m
+                  CROSS JOIN LATERAL jsonb_array_elements(m.moved_identity_links) j(v)
+                  JOIN public.agent_identity_links l ON l.id = (j.v ->> 'new')::uuid
+                 WHERE m.id = v_merge
+                   AND (v_reads IS NULL
+                        OR public.epigraph_human_named_to_viewer(l.human_agent_id)) LIMIT 1))));
     END LOOP;
 
+    -- An affiliation does not say which claim it was recorded for, so it was
+    -- held above. It opens with an organisation that is in the target scope by
+    -- now, or public, and passes the organisation's own rule.
+    SELECT COALESCE(jsonb_object_agg(j.k, j.w), '{}'::jsonb) INTO v_was
+      FROM jsonb_each(v_start) j(k, w)
+      JOIN public.edges e ON e.id = j.k::uuid
+     WHERE (j.w ->> 'on_meet')::boolean AND e.declared_owner_group_id IS NULL
+       AND e.source_type = 'agent' AND e.target_type = 'agent'
+       AND lower(e.relationship) = 'affiliated_with'
+       AND e.target_id IN (
+            SELECT o.id FROM public.agents o
+             WHERE ('organization' = ANY (o.labels) OR o.display_name LIKE 'org:%')
+               AND (o.scope_group_id IS NULL OR o.scope_group_id = p_to_group)
+               AND o.id IN (SELECT x.target_id FROM public.edges x
+                             WHERE x.id IN (SELECT k::uuid FROM jsonb_object_keys(v_start) k)
+                               AND x.target_type = 'agent')
+               AND NOT public.epigraph_author_narrower_reference(o.id, p_to_group, v_known));
+    PERFORM public.epigraph_author_edges_settle(
+        v_was, NULL, ARRAY(SELECT k::uuid FROM jsonb_object_keys(v_was) k));
+    -- The act's merges left those edges so, for the revert.
+    UPDATE public.agent_merges m
+       SET moved_edges = m.moved_edges || s.now_
+      FROM (SELECT am.id, jsonb_object_agg(e.id::text, (am.moved_edges -> e.id::text)
+                       || jsonb_build_object('now', jsonb_build_object(
+                              'visibility', e.visibility, 'owner', e.owner_group_id,
+                              'co_owner', e.co_owner_group_id))) AS now_
+              FROM public.agent_merges am
+              JOIN public.edges e ON am.moved_edges ? e.id::text
+                                 AND am.merged_into IN (e.source_id, e.target_id)
+             WHERE am.id = ANY (v_merges)
+               AND e.id IN (SELECT k::uuid FROM jsonb_object_keys(v_was) k)
+             GROUP BY am.id) s
+     WHERE m.id = s.id;
+
+    -- Every edge that somebody can read now who could not before, on the row of
+    -- the node it was at; and no edge and no node the session cannot read.
+    SELECT COALESCE(jsonb_object_agg(x.node, x.edges), '{}'::jsonb) INTO v_opened
+      FROM (SELECT v_nodes[(j.w ->> 'n')::integer]::text AS node,
+                   jsonb_agg(e.id ORDER BY e.id) AS edges
+              FROM jsonb_each(v_start) j(k, w) JOIN public.edges e ON e.id = j.k::uuid
+             WHERE public.epigraph_author_edge_opens(
+                       j.w ->> 'v', (j.w ->> 'g')::uuid, (j.w ->> 'co')::uuid,
+                       e.visibility, e.owner_group_id, e.co_owner_group_id)
+               AND public.epigraph_author_edge_read(e.visibility, e.owner_group_id,
+                                                    e.co_owner_group_id, v_reads)
+             GROUP BY 1) x;
+    SELECT jsonb_agg(jsonb_strip_nulls(o.x || jsonb_build_object(
+               'other_agent_id', (SELECT a.id FROM public.agents a
+                                   WHERE a.id = (o.x ->> 'other_agent_id')::uuid
+                                     AND (v_reads IS NULL OR a.scope_group_id IS NULL
+                                          OR a.scope_group_id = ANY (v_reads))),
+               'edges_opened', v_opened -> (o.x ->> 'agent_id'))) ORDER BY o.n)
+      INTO v_out FROM jsonb_array_elements(v_out) WITH ORDINALITY o(x, n);
+
     PERFORM pg_catalog.set_config('epigraph.author_widening_report', v_out::text, true);
+    -- The person who acted reads this event: it says no more than the answer.
     INSERT INTO public.security_events (event_type, agent_id, success, details)
     VALUES ('author.widened', v_principal, true,
             jsonb_build_object('act', p_act, 'claim_ids', to_jsonb(p_claims),
                                'from_group_ids', to_jsonb(p_from), 'to_group_id', p_to_group,
-                               'reason', p_reason, 'authors', v_out, 'edges_rewritten', v_edges,
+                               'reason', p_reason, 'authors', v_out,
                                'migration', 476, 'session_user', session_user::text));
 END $$;
 
@@ -1379,11 +1722,11 @@ BEGIN
             USING ERRCODE = '22023';
     END IF;
     SELECT array_agg(DISTINCT o) INTO v_orcids
-      FROM (SELECT unnest(public.epigraph_author_recorded_orcids(p_canonical)) AS o
-            UNION SELECT unnest(public.epigraph_author_recorded_orcids(p_duplicate))) x;
-    v_why := COALESCE(public.epigraph_author_hold(p_canonical),
-                      public.epigraph_author_hold(p_duplicate),
-                      CASE WHEN public.epigraph_author_is_replaced(p_duplicate)
+      FROM (SELECT unnest(public.epigraph_author_recorded_orcids(p_canonical, NULL)) AS o
+            UNION SELECT unnest(public.epigraph_author_recorded_orcids(p_duplicate, NULL))) x;
+    v_why := COALESCE(public.epigraph_author_hold(p_canonical, NULL),
+                      public.epigraph_author_hold(p_duplicate, NULL),
+                      CASE WHEN public.epigraph_author_is_replaced(p_duplicate, NULL)
                            THEN 'author_replacement'
                            WHEN cardinality(v_orcids) > 1 THEN 'conflicting_orcid' END);
     IF v_why IS NOT NULL THEN
@@ -1420,8 +1763,12 @@ END $$;
 -- closed, retired or rewrote is undone where it still stands as the merge left
 -- it; the link to a person goes back; and the pair is marked, with any mark the
 -- merge had ended. If the group has ingested the author again, that newer node
--- keeps the key, this one gets a fresh one, and the report says so. An edge
--- written since at the survivor stays there. Refuses, changing nothing: AGM01
+-- keeps the key, this one gets a fresh one, the report says so, and the newer
+-- node is marked too. An edge written since at the survivor stays there.
+-- A document's author list becomes what it would be without this merge, the
+-- later ones kept, so the order of two reverts does not matter; it gets a
+-- signature back only with the very list that was signed. `records_left`:
+-- every record whose list is not one it had before. Refuses, changing nothing: AGM01
 -- no such merge; AGM02 a blank reason; AGM03 reverted already; AGM04 the
 -- survivor was merged on (revert that merge first); AGM05 the row no longer has
 -- its retired key.
@@ -1441,6 +1788,10 @@ DECLARE
     v_left jsonb := '[]'::jsonb;
     v_reopened bigint := 0;
     v_records bigint := 0;
+    v_records_left jsonb := '[]'::jsonb;
+    v_now jsonb;
+    v_list jsonb;
+    v_signed jsonb;
     v_links bigint := 0;
     v_marks uuid[];
     v_report jsonb;
@@ -1543,15 +1894,48 @@ BEGIN
     FOR x IN SELECT j.k::uuid AS id, j.v AS was FROM jsonb_each(m.rewritten_records) j(k, v)
               ORDER BY 1
     LOOP
-        UPDATE public.edges r
-           SET properties = jsonb_set(r.properties, '{ingest_authors}', x.was -> 'was'),
-               signature = decode(x.was ->> 'signature', 'hex'),
-               signer_id = (x.was ->> 'signer')::uuid,
-               content_hash = decode(x.was ->> 'content_hash', 'hex')
-         WHERE r.id = x.id AND r.properties -> 'ingest_authors' = x.was -> 'now'
-           AND public.epigraph_author_edge_ends_exist(r.id);
-        GET DIAGNOSTICS v_rows = ROW_COUNT;
-        v_records := v_records + v_rows;
+        v_now := NULL;
+        v_list := NULL;
+        v_signed := NULL;
+        SELECT r.properties -> 'ingest_authors' INTO v_now FROM public.edges r
+         WHERE r.id = x.id AND public.epigraph_author_edge_ends_exist(r.id) FOR UPDATE;
+        IF v_now ? m.merged_into::text THEN
+            -- The first list a merge found that explains the present one.
+            SELECT public.epigraph_author_record_replay(
+                       x.id, b.rewritten_records -> x.id::text -> 'was', p_merge)
+              INTO v_list FROM public.agent_merges b
+             WHERE b.rewritten_records ? x.id::text
+               AND public.epigraph_author_record_replay(
+                       x.id, b.rewritten_records -> x.id::text -> 'was', NULL) = v_now
+             ORDER BY b.seq LIMIT 1;
+            IF v_list IS NULL THEN
+                -- Somebody rewrote it since: only this merge's own change.
+                SELECT jsonb_agg(j.v ORDER BY j.n, j.o) INTO v_list
+                  FROM (SELECT l.v, l.n, 1 AS o
+                          FROM jsonb_array_elements_text(v_now) WITH ORDINALITY l(v, n)
+                         WHERE l.v <> m.merged_into::text OR x.was -> 'was' ? m.merged_into::text
+                        UNION ALL
+                        SELECT m.merged_agent_id::text, l.n, 0
+                          FROM jsonb_array_elements_text(v_now) WITH ORDINALITY l(v, n)
+                         WHERE l.v = m.merged_into::text
+                           AND NOT v_now ? m.merged_agent_id::text) j;
+            ELSE
+                SELECT b.rewritten_records -> x.id::text INTO v_signed FROM public.agent_merges b
+                 WHERE b.rewritten_records -> x.id::text -> 'was' = v_list
+                 ORDER BY b.seq DESC LIMIT 1;
+            END IF;
+            UPDATE public.edges r
+               SET properties = jsonb_set(r.properties, '{ingest_authors}', v_list),
+                   signature = decode(v_signed ->> 'signature', 'hex'),
+                   signer_id = (v_signed ->> 'signer')::uuid,
+                   content_hash = decode(v_signed ->> 'content_hash', 'hex')
+             WHERE r.id = x.id;
+        END IF;
+        IF v_signed IS NULL THEN
+            v_records_left := v_records_left || to_jsonb(x.id);
+        ELSE
+            v_records := v_records + 1;
+        END IF;
     END LOOP;
     PERFORM pg_catalog.set_config('epigraph.ingest_record_edge', '', true);
 
@@ -1573,6 +1957,10 @@ BEGIN
         SELECT LEAST(m.merged_agent_id, m.merged_into) AS lo,
                GREATEST(m.merged_agent_id, m.merged_into) AS hi
         UNION
+        -- The group's newer node of this author is the same author.
+        SELECT LEAST(v_holder, m.merged_into), GREATEST(v_holder, m.merged_into)
+         WHERE v_holder <> m.merged_into
+        UNION
         SELECT k.agent_low, k.agent_high FROM public.agent_kept_distinct k
          WHERE k.ended_by_merge = p_merge
     ), ins AS (
@@ -1585,7 +1973,8 @@ BEGIN
     v_report := jsonb_build_object(
         'merge_id', p_merge, 'agent_id', m.merged_agent_id, 'merged_into', m.merged_into,
         'edges_moved_back', v_back, 'edges_left', v_left, 'edges_reopened', v_reopened,
-        'records_restored', v_records, 'links_restored', v_links,
+        'records_restored', v_records, 'records_left', v_records_left,
+        'links_restored', v_links,
         'kept_distinct', to_jsonb(v_marks))
         || CASE WHEN v_holder IS NULL THEN '{}'::jsonb
                 ELSE jsonb_build_object('identity_not_restored', v_holder) END;
@@ -1612,18 +2001,25 @@ DECLARE
 BEGIN
     FOREACH f IN ARRAY ARRAY[
         'epigraph_author_widening_candidates(uuid[], uuid[], uuid[])',
-        'epigraph_author_narrower_reference(uuid, uuid)',
+        'epigraph_author_edge_read(text, uuid, uuid, uuid[])',
+        'epigraph_author_narrower_reference(uuid, uuid, uuid[])',
         'epigraph_author_name_key(text)',
         'epigraph_author_name_matches(uuid[], uuid)',
-        'epigraph_author_recorded_orcids(uuid)',
-        'epigraph_author_hold(uuid)',
-        'epigraph_author_is_replaced(uuid)',
+        'epigraph_author_recorded_orcids(uuid, uuid[])',
+        'epigraph_author_orcid_nodes(text[], uuid, uuid[])',
+        'epigraph_author_hold(uuid, uuid[])',
+        'epigraph_author_is_replaced(uuid, uuid[])',
         'epigraph_agent_absorbed(uuid)',
         'epigraph_agents_kept_distinct(uuid, uuid)',
-        'epigraph_author_edges_on_meet(uuid)',
-        'epigraph_author_edges_remeet(uuid[])',
+        'epigraph_author_edges_was(uuid[])',
+        'epigraph_author_edge_opens(text, uuid, uuid, text, uuid, uuid)',
+        'epigraph_author_edges_settle(jsonb, uuid, uuid[])',
+        'epigraph_author_declared_without_room(uuid, uuid)',
         'epigraph_author_edge_ends_exist(uuid)',
         'epigraph_author_set_scope(uuid, uuid, bytea)',
+        'epigraph_author_move_edges(uuid, uuid, text)',
+        'epigraph_author_follow_merge(uuid, text)',
+        'epigraph_author_record_replay(uuid, jsonb, uuid)',
         'epigraph_merge_author_node(uuid, uuid, text, text, text, uuid, text)',
         'epigraph_widen_act_authors(uuid[], uuid[], uuid[], uuid, text, text)',
         'epigraph_agent_merged_into(uuid)',

@@ -231,8 +231,7 @@ pub struct AuthorOutcome {
     pub outcome: String,
     /// Why it was kept: `principal`, `organisation`, `conflicting_orcid`,
     /// `author_replacement`, `narrower_reference`, `name_match`,
-    /// `kept_distinct`, `identity_held`, `declared_edge`,
-    /// `identity_link_conflict` or `edge_conflict`.
+    /// `kept_distinct`, `identity_held` or `declared_edge`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// The other author record concerned, when the caller may read it.
@@ -241,6 +240,14 @@ pub struct AuthorOutcome {
     /// The name of a `widened` record, which the new audience can now read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// The edges of this record that somebody can read after the act and could
+    /// not before, as far as the caller may read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges_opened: Vec<Uuid>,
+    /// The merge moved this record's link to a person (371) to
+    /// `other_agent_id`; said only to a caller that person is named to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity_link_moved: bool,
 }
 
 impl VisibilityActOutcome {

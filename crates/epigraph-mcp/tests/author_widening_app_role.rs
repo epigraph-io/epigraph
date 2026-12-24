@@ -171,6 +171,19 @@ async fn claims_of(pool: &PgPool, tag: &str) -> Vec<Uuid> {
     ids
 }
 
+/// Every edge at `node`, in id order: its credits, which an act that
+/// publishes them names.
+async fn edges_at(pool: &PgPool, node: Uuid) -> Vec<Uuid> {
+    let edges: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM edges WHERE $1 IN (source_id, target_id) ORDER BY id")
+            .bind(node)
+            .fetch_all(pool)
+            .await
+            .expect("the node's edges");
+    assert!(!edges.is_empty(), "CALIBRATION: it is credited");
+    edges
+}
+
 /// The agents in force as authors of document `tag`.
 async fn authors_of(pool: &PgPool, tag: &str) -> Vec<Uuid> {
     sqlx::query_scalar(
@@ -313,7 +326,8 @@ async fn publishing_a_document_publishes_its_author(pool: PgPool) {
     hidden("before").await;
 
     let widened = serde_json::json!([
-        {"agent_id": node, "outcome": "widened", "display_name": name}
+        {"agent_id": node, "outcome": "widened", "display_name": name,
+         "edges_opened": edges_at(&pool, node).await}
     ]);
     let preview = publicize(&pool, &server, p.admin, "one", true).await;
     assert_eq!(preview["authors"], widened, "{preview}");
@@ -354,8 +368,10 @@ async fn a_merged_author_answers_as_the_one_it_was_merged_into(pool: PgPool) {
     let node = ingest(&pool, &server, p.admin, "private", who, team).await;
     assert_ne!(node, public, "CALIBRATION: the team has its own node");
 
+    let edges = edges_at(&pool, node).await;
     let merged = serde_json::json!([
-        {"agent_id": node, "outcome": "merged", "other_agent_id": public}
+        {"agent_id": node, "outcome": "merged", "other_agent_id": public,
+         "edges_opened": edges}
     ]);
     let preview = publicize(&pool, &server, p.admin, "private", true).await;
     assert_eq!(preview["authors"], merged, "{preview}");
