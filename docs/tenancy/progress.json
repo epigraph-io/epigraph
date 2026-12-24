@@ -2280,11 +2280,11 @@
       "where": "crates/epigraph-db/tests/ - the absent belief_computation_scoped_read_policy.rs sibling",
       "what": "Conversion shard 4 is the first shard in the series to ship its api-side scoped-read proof WITHOUT the epigraph-db/tests/ `_policy` sibling that pins the same conversion on a DOWNGRADED (non-bypass) role. Each of PR-26, PR-28 and PR-29 shipped one; shard 4 did not.",
       "detail": "MEASURED, not inferred. `epigraph-db/tests/` holds exactly three files that use `downgraded_pool` or `scoped_pool` (privatization_authz.rs, privatization_plan_policies.rs, viewer_fixture.rs) and none of them names MassFunctionRepository, DivergenceRepository, ScopedBeliefRepository or FrameRepository - the intersection with shard 4's converted primitives is EMPTY. What DOES exist for mass_functions, ds_combined_beliefs and ds_bayesian_divergence is relation-level membership in rls_enforcement.rs's protected-relation list (RLS-enabled + FORCE assertions), which is a different property from a read through the repo primitive on a stamped, filtered connection. The api-side file `belief_computation_scoped_read.rs` observes the in-query $V predicate under a superuser scoped arm, which is what its own 'What IS and is NOT proven here' section now says. CONSEQUENCE IF LEFT: after 9.2 step 11d runs, a policy on one of these relations that OVER-suppresses a legitimate group member degrades the affected responses silently and with a 200, which is the direction this series calls silent and permanent. The reason shard 4 did not ship the sibling is the same fixture gap that bounded its api-side coverage to 8 of 19 sites: viewer_fixture.rs has no seeder for mass_functions, ds_bayesian_divergence, ds_combined_beliefs or frames. Writing those seeders is the work.",
-      "status": "open",
+      "status": "CLOSED 2026-12-24 by the sibling this entry names (backlog d1501f79).",
       "assigned": "the conversion-shard series - shard 5, which is being sized on distinct relations needing a new fixture precisely because of this",
-      "disposition": "CONVERSION-TAIL",
-      "disposition_note": "Belongs to the unnumbered conversion tail. Real remaining work with no owner TODAY; the label records the absence of a current owner, NOT a decision to leave it undone. Filed on review of shard 4, before landing, in place of a module-doc sentence that asserted the coverage existed.",
-      "disposition_date": "2026-09-16"
+      "disposition": "CLOSED",
+      "disposition_note": "crates/epigraph-db/tests/belief_computation_scoped_read_policy.rs reads group-private rows as epigraph_app through DivergenceRepository::get_latest and ::top_divergent, ScopedBeliefRepository::get and ::list_for_claim, and MassFunctionRepository::get_for_claim: a member is served, a non-member is not, and the policy and the in-query predicate are each measured alone. viewer_fixture.rs now seeds frames, mass_functions, ds_combined_beliefs and ds_bayesian_divergence. The other MassFunctionRepository readers and the HTTP handlers above these primitives are not driven by it.",
+      "disposition_date": "2026-12-24"
     },
     {
       "id": "F-PR29-A1",

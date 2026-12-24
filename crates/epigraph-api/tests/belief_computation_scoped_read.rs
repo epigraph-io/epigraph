@@ -35,16 +35,12 @@
 //!
 //! # Coverage, stated as a fraction rather than implied
 //!
-//! Four arms drive 8 of the shard's 19 converted sites. That is not every site,
-//! and the reason is a fixture gap rather than a judgement about which sites
-//! matter: the remaining handlers read `mass_functions`, `ds_bayesian_divergence`
-//! and `ds_combined_beliefs`, and **no seeder exists for any of those relations
-//! in `epigraph-db/tests/viewer_fixture.rs`** — a grep for
-//! `mass_function|divergence|scoped_belief` there returns nothing. Writing four
-//! new seeders is a larger and separable piece of work than the conversion it
-//! would cover. The sizing consequence is stated in the PR body: for this series
-//! the unit that predicts test cost is *distinct relations needing a new
-//! fixture*, not site count.
+//! Four arms drive 8 of the shard's 19 converted sites. The remaining handlers
+//! read `mass_functions`, `ds_bayesian_divergence` and `ds_combined_beliefs`.
+//! `epigraph-db/tests/viewer_fixture.rs` had no seeder for them when this file
+//! was written; it has now, and the repo primitives behind those handlers are
+//! covered on the application role (see below), but no arm here drives the
+//! handlers themselves.
 //!
 //! | route | sites driven | arm |
 //! |---|---|---|
@@ -59,26 +55,12 @@
 //! superuser session and the assertions below observe the in-query `$V`
 //! predicate on the converted path, not migration 077's policies.
 //!
-//! **The policy half on the CONVERTED side is NOT pinned anywhere, and shard 4
-//! is the first shard in the series to ship without pinning it.** An earlier
-//! revision of this paragraph said it was "pinned on the repo primitives
-//! elsewhere in `epigraph-db/tests/`", which does not survive measurement and is
-//! corrected here rather than left to stop the next reader looking. What exists
-//! for `mass_functions`, `ds_combined_beliefs` and `ds_bayesian_divergence` is
-//! RELATION-level: membership in `rls_enforcement.rs`'s protected-relation list,
-//! which asserts the relation is RLS-enabled and FORCEd. That is not a read
-//! through these repo primitives on a downgraded stamped connection. Measured:
-//! the three files under `epigraph-db/tests/` that use `downgraded_pool` or
-//! `scoped_pool` name none of `MassFunctionRepository`, `DivergenceRepository`,
-//! `ScopedBeliefRepository` or `FrameRepository` — the intersection is EMPTY.
-//!
-//! Each of the three preceding shards shipped a `_policy` sibling under
-//! `epigraph-db/tests/` that does exactly this (`claims_query_scoped_read_policy`,
-//! `lineage_scoped_read_policy`, `search_voids_methods_scoped_read_policy`).
-//! Shard 4 shipped none, for the same fixture reason the coverage fraction above
-//! gives. The gap is registered as `F-SHARD4-A4` with an owner; the mutation
-//! proofs and the arms below stand regardless, because what they pin is the
-//! executor, not the policy.
+//! The policy half is pinned in
+//! `epigraph-db/tests/belief_computation_scoped_read_policy.rs`, on the repo
+//! primitives and as `epigraph_app`: a group member reads the group's private
+//! `mass_functions`, `ds_combined_beliefs` and `ds_bayesian_divergence` rows,
+//! and a non-member is refused by the policy and by the predicate, each
+//! measured alone.
 //!
 //! **The UNCONVERTED side is proven here, and more sharply than the template
 //! files this copies claim for themselves.** Reverting
