@@ -1,0 +1,21 @@
+# The alert for a failed maintenance job: started by a service's OnFailure=
+# with the failing unit's name as the instance (%i).
+#
+# A TEMPLATE: nothing in this repository installs it. Copy it and install it
+# by hand, without the `.example` suffix, as
+# /etc/systemd/system/epigraph-maintenance-alert@.service (docs/deploy.md,
+# step 10). Replace ExecStart with your alert command, one that sends the unit
+# name and its last journal lines (journalctl -u %i -n 50) through a mail or
+# chat path whose delivery you have verified end to end. An alert nobody
+# receives is no alert.
+#
+# It fires on every failed run, and the jobs that use it run as often as every
+# five minutes and keep failing until someone acts: let the command hold back
+# repeats for one unit, not the unit's OnFailure=.
+
+[Unit]
+Description=Alert: %i failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/epigraph-unit-alert %i

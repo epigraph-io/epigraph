@@ -1,0 +1,51 @@
+# EpiGraph backup status file: runs the backup health check as root and records
+# the verdict for the jobs that must not write while the backup is unhealthy.
+#
+# A TEMPLATE: nothing in this repository installs it. Copy it, replace the
+# placeholders (the script path, the environment file) and install it by hand,
+# without the `.example` suffix, as
+# /etc/systemd/system/epigraph-backup-status.service, together with the scripts
+# epigraph-backup-status and epigraph-backup-check and
+# epigraph-maintenance-alert@.service (docs/deploy.md, step 10).
+#
+# The environment file (0600, owned by root) holds EPIGRAPH_BACKUP_HEALTH_CMD,
+# a shell command that exits 0 only when the last backup succeeded, is recent
+# enough and WAL archiving works. Test it against a backup you know is bad: a
+# command that only prints a status and always exits 0 checks nothing. sudo does
+# not work under NoNewPrivileges= (the unit is root already; use runuser to
+# drop to another user), and ProtectHome= hides every home folder.
+#
+# It runs as root because the check needs access the maintenance user must not
+# have. Its readers need none: the file is world-readable and holds only the
+# verdict and the time. Everything it runs must be writable by root alone.
+
+[Unit]
+Description=EpiGraph backup status file
+After=network-online.target
+Wants=network-online.target
+OnFailure=epigraph-maintenance-alert@%n.service
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/epigraph/backup-status.env
+# Not RuntimeDirectory=, which systemd removes when the oneshot ends.
+StateDirectory=epigraph-backup-status
+StateDirectoryMode=0755
+ExecStart=/usr/local/bin/epigraph-backup-status
+# Exit 1 (unhealthy) is a failure on purpose, so the alert fires. The time
+# limit is above the check's own (300 s by default), so a check that hangs is
+# still recorded as unhealthy.
+TimeoutStartSec=6min
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077

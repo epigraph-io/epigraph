@@ -18,13 +18,20 @@
 //! * `the_units_carry_only_placeholders`: the repository is public.
 //! * `deploy_md_points_at_the_units`: the runbook names the directory and
 //!   every timer's template, and no longer says no unit files ship.
+//! * The `backup_check_*` tests run the shipped backup status writer and
+//!   checker: the checker refuses a missing, stale, unhealthy, future-dated,
+//!   malformed or wrongly owned file, and the recompute's own disk gate
+//!   refuses with it.
 //! * `systemd_analyze_verifies_the_units` (when `systemd-analyze` is on the
 //!   host): every file, with `ExecStart=` pointed at `/bin/true`, passes
 //!   `systemd-analyze verify` with no complaint about any of them.
 
+use epigraph_cli::recompute_betp::DiskGate;
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 type Unit = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 
@@ -40,7 +47,15 @@ const JOBS: &[(&str, &str)] = &[
     ),
     // Migration 386: the belief recompute queue's drain.
     ("epigraph-recompute-belief", "recompute_claim_belief"),
+    // Runs a script that ships beside the units.
+    ("epigraph-backup-status", "epigraph-backup-status"),
 ];
+
+/// The alert the units below start when a run fails.
+const ALERT: &str = "epigraph-maintenance-alert@.service";
+
+/// The jobs whose failure must reach a person.
+const ALERTED: &[&str] = &["epigraph-recompute-belief", "epigraph-backup-status"];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -356,10 +371,15 @@ fn the_units_keep_the_binaries_contracts() {
                 }
                 // A writing run names its disk gate (clap refuses one without).
                 assert!(has_flag(&args, "--disk-path"), "{sname}");
-                assert!(
-                    has_flag(&args, "--disk-check-cmd") || has_flag(&args, "--no-backup-check"),
-                    "{sname}: no backup check"
+                // The check is the shipped reader of the root-written status
+                // file, never the opt-out.
+                assert_eq!(
+                    flag_value(&args, "--disk-check-cmd"),
+                    Some("/usr/local/bin/epigraph-backup-check"),
+                    "{sname}"
                 );
+                assert!(!has_flag(&args, "--no-backup-check"), "{sname}");
+                assert!(shipped("epigraph-backup-check").is_some());
                 // Each run needs a NEW wave file: a fixed --snapshot path
                 // holds a run's records and refuses the next run.
                 assert!(!has_flag(&args, "--snapshot"), "{sname}");
@@ -376,9 +396,269 @@ fn the_units_keep_the_binaries_contracts() {
                     "{tname}: the queue drains every five minutes"
                 );
             }
+            "epigraph-backup-status" => {
+                assert!(shipped(binary).is_some(), "{binary} does not ship");
+                assert_eq!(one(&service, &sname, "Service", "User"), "root");
+                assert!(ok_codes(&service).is_empty(), "{sname}");
+                // systemd removes a RuntimeDirectory= when the oneshot ends.
+                assert!(get(&service, "Service", "RuntimeDirectory").is_none());
+                let state = one(&service, &sname, "Service", "StateDirectory");
+                assert_eq!(
+                    one(&service, &sname, "Service", "StateDirectoryMode"),
+                    "0755",
+                    "{sname}: the readers are other users"
+                );
+                let path = format!("/var/lib/{state}/status");
+                for script in [*binary, "epigraph-backup-check"] {
+                    assert!(read(script).contains(&path), "{script} does not use {path}");
+                }
+                // The writer's own limit (300 s) must end first, so a check
+                // that hangs is recorded as unhealthy.
+                let timeout = span_secs(one(&service, &sname, "Service", "TimeoutStartSec"));
+                assert!(timeout > 300 + 10, "{sname}: {timeout}s");
+                // `backup_check_accepts_only_a_recent_healthy_root_status`
+                // pins the checker's limit against this interval and timeout.
+                assert_eq!(
+                    one(&timer, &tname, "Timer", "OnCalendar"),
+                    "*:0/15",
+                    "{tname}"
+                );
+            }
             other => panic!("no checks for {other}"),
         }
     }
+}
+
+#[test]
+fn a_failed_run_starts_the_alert_unit() {
+    for stem in ALERTED {
+        let name = format!("{stem}.service");
+        assert_eq!(
+            one(&unit(&name), &name, "Unit", "OnFailure"),
+            "epigraph-maintenance-alert@%n.service",
+            "{name}"
+        );
+    }
+    let alert = unit(ALERT);
+    assert_eq!(one(&alert, ALERT, "Service", "Type"), "oneshot");
+    let (_, args) = exec(&alert, ALERT);
+    assert_eq!(args, ["%i"], "the alert names the unit that failed");
+}
+
+/// A new folder for one test, closed to group and others.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("maintenance-units-{name}-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    chmod(&dir, 0o700);
+    dir
+}
+
+fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn script(name: &str) -> PathBuf {
+    shipped(name).unwrap_or_else(|| panic!("deploy/systemd/{name}.example does not ship"))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Every file in `dir`, hidden ones included.
+fn reports(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Run the shipped writer with `cmd` as the health check.
+fn write_status(file: &Path, cmd: Option<&str>) -> Output {
+    let mut run = Command::new("sh");
+    run.arg(script("epigraph-backup-status"))
+        .env("EPIGRAPH_BACKUP_STATUS_FILE", file)
+        .env("EPIGRAPH_BACKUP_HEALTH_TIMEOUT", "1")
+        .env_remove("EPIGRAPH_BACKUP_HEALTH_CMD");
+    if let Some(cmd) = cmd {
+        run.env("EPIGRAPH_BACKUP_HEALTH_CMD", cmd);
+    }
+    run.output().unwrap()
+}
+
+/// The shipped checker as the recompute's gate runs it, through `sh -c`,
+/// believing files owned by `owner`.
+fn gate(file: &Path, owner: u32) -> DiskGate {
+    DiskGate {
+        path: std::env::temp_dir(),
+        min_free_bytes: 0,
+        projected_bytes_per_claim: 0,
+        check_cmd: Some(format!(
+            "sh '{}' --status-file '{}' --owner-uid {owner}",
+            script("epigraph-backup-check").display(),
+            file.display()
+        )),
+    }
+}
+
+/// The checker's refusal, or `None` when it passes. The recompute's gate must
+/// agree with it.
+fn refusal(file: &Path, owner: u32) -> Option<String> {
+    let gate = gate(file, owner);
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(gate.check_cmd.as_ref().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(
+        gate.check(1).is_ok(),
+        out.status.success(),
+        "the recompute's disk gate and the checker disagree"
+    );
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        assert!(err.is_empty(), "{err}");
+        return None;
+    }
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("REFUSED: "), "not a refusal: {err}");
+    Some(err)
+}
+
+/// Write a status file by hand, as the writer would.
+fn status(file: &Path, state: &str, checked_at: u64) {
+    let text = format!("epigraph-backup-status 1\nstate={state}\nchecked_at={checked_at}\n");
+    std::fs::write(file, text).unwrap();
+    chmod(file, 0o644);
+}
+
+#[track_caller]
+fn refuses(file: &Path, owner: u32, why: &str) {
+    let got = refusal(file, owner).unwrap_or_else(|| panic!("accepted; want: {why}"));
+    assert!(got.contains(why), "want {why:?}, got {got:?}");
+}
+
+#[test]
+fn backup_check_follows_the_writer() {
+    let dir = scratch("backup-writer");
+    let file = dir.join("status");
+    let me = std::fs::metadata(&dir).unwrap().uid();
+
+    refuses(&file, me, "missing");
+
+    let out = write_status(&file, Some("echo a-private-detail; exit 0"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(refusal(&file, me), None);
+    // Readable by the maintenance user, whatever the unit's umask, and
+    // nothing the command printed is in it.
+    let mode = std::fs::metadata(&file).unwrap().mode() & 0o777;
+    assert_eq!(mode, 0o644, "{mode:o}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("a-private-detail"), "{text}");
+
+    // A failing check, one that hangs past its limit, and none configured:
+    // each replaces the healthy verdict and fails the unit (its alert).
+    for cmd in [Some("exit 3"), Some("exec sleep 30"), None] {
+        assert!(write_status(&file, Some("true")).status.success());
+        assert_eq!(refusal(&file, me), None);
+        let out = write_status(&file, cmd);
+        assert_eq!(out.status.code(), Some(1), "{cmd:?}");
+        refuses(&file, me, "unhealthy");
+    }
+    assert_eq!(reports(&dir), ["status"], "a temporary file was left");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn backup_check_accepts_only_a_recent_healthy_root_status() {
+    let dir = scratch("backup-check");
+    let file = dir.join("status");
+    let me = std::fs::metadata(&dir).unwrap().uid();
+
+    // The timer's interval plus the service's time limit is inside the
+    // checker's default limit; an hour is not.
+    let service = unit("epigraph-backup-status.service");
+    let limit = span_secs(one(
+        &service,
+        "epigraph-backup-status.service",
+        "Service",
+        "TimeoutStartSec",
+    ));
+    status(&file, "healthy", now() - (15 * 60 + limit));
+    assert_eq!(refusal(&file, me), None);
+    status(&file, "healthy", now() - 3600);
+    refuses(&file, me, "stale");
+    status(&file, "healthy", now() + 3600);
+    refuses(&file, me, "future");
+    status(&file, "unhealthy", now());
+    refuses(&file, me, "unhealthy");
+
+    // Only the expected owner is believed, and by default that is root.
+    status(&file, "healthy", now());
+    refuses(&file, me + 1, "not owned by");
+    if me != 0 {
+        let out = Command::new("sh")
+            .arg(script("epigraph-backup-check"))
+            .arg("--status-file")
+            .arg(&file)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("not owned by uid 0"), "{err}");
+    }
+    for mode in [0o664, 0o646] {
+        chmod(&file, mode);
+        refuses(&file, me, "writable by group or others");
+    }
+    chmod(&file, 0o644);
+    assert_eq!(refusal(&file, me), None);
+
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    refuses(&link, me, "missing");
+    refuses(&dir, me, "missing");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn backup_check_refuses_a_malformed_status() {
+    let dir = scratch("backup-malformed");
+    let file = dir.join("status");
+    let me = std::fs::metadata(&dir).unwrap().uid();
+    let t = now();
+    let good = format!("epigraph-backup-status 1\nstate=healthy\nchecked_at={t}\n");
+    std::fs::write(&file, &good).unwrap();
+    chmod(&file, 0o644);
+    assert_eq!(refusal(&file, me), None, "the baseline must pass");
+    for bad in [
+        String::new(),
+        "state=healthy\n".to_string(),
+        good.replace("status 1", "status 2"),
+        good.replace("healthy", "HEALTHY"),
+        good.replace("healthy", ""),
+        good.replace("checked_at=", ""),
+        good.replace(&t.to_string(), ""),
+        good.replace(&t.to_string(), "$(date +%s)"),
+        good.replace(&t.to_string(), &format!("0{t}")),
+        good.replace(&t.to_string(), "99999999999999999999"),
+        good.trim_end().to_string(),
+        format!("{good}state=unhealthy\n"),
+    ] {
+        std::fs::write(&file, &bad).unwrap();
+        refuses(&file, me, "malformed");
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A dotted quad not inside a longer dotted run (a version string).
@@ -447,6 +727,12 @@ fn deploy_md_points_at_the_units() {
             "docs/deploy.md never names the template {stem}.timer.example"
         );
     }
+    for name in [ALERT, "epigraph-backup-status", "epigraph-backup-check"] {
+        assert!(
+            flat.contains(&format!("`{name}.example`")),
+            "docs/deploy.md never names the template {name}.example"
+        );
+    }
 }
 
 #[test]
@@ -462,19 +748,24 @@ fn systemd_analyze_verifies_the_units() {
     let dir = std::env::temp_dir().join(format!("maintenance-units-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut paths = Vec::new();
-    for (stem, _) in JOBS {
-        for name in [format!("{stem}.service"), format!("{stem}.timer")] {
-            let text: String = read(&name)
-                .lines()
-                .map(|l| match l.strip_prefix("ExecStart=") {
-                    Some(rest) => {
-                        let program = rest.split_whitespace().next().unwrap();
-                        format!("ExecStart={}\n", rest.replacen(program, "/bin/true", 1))
-                    }
-                    None => format!("{l}\n"),
-                })
-                .collect();
-            std::fs::write(dir.join(&name), text).unwrap();
+    // The alert goes in the folder, where OnFailure= finds it, but not on the
+    // command line: a template has no instance to verify by itself.
+    let jobs = JOBS
+        .iter()
+        .flat_map(|(stem, _)| [format!("{stem}.service"), format!("{stem}.timer")]);
+    for name in jobs.chain([ALERT.to_string()]) {
+        let text: String = read(&name)
+            .lines()
+            .map(|l| match l.strip_prefix("ExecStart=") {
+                Some(rest) => {
+                    let program = rest.split_whitespace().next().unwrap();
+                    format!("ExecStart={}\n", rest.replacen(program, "/bin/true", 1))
+                }
+                None => format!("{l}\n"),
+            })
+            .collect();
+        std::fs::write(dir.join(&name), text).unwrap();
+        if name != ALERT {
             paths.push(dir.join(&name));
         }
     }

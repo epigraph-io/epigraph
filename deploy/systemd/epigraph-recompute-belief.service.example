@@ -22,7 +22,10 @@
 # --disk-path must be a path on the database's data volume that this user can
 # stat, and --disk-check-cmd the backup and archive health check (exit 0 =
 # healthy); the gate runs before every batch and stops the run (exit 4) when
-# either fails. Each run with work writes its wave file to the state directory
+# either fails. epigraph-backup-check (shipped beside this file) reads the
+# status file that epigraph-backup-status.timer keeps as root, so this user
+# needs no access to the backup tool: install and enable that timer first, or
+# every run is refused. Do not replace it with --no-backup-check. Each run with work writes its wave file to the state directory
 # (`restore_belief_cache --from <file>` undoes that run); nothing prunes those
 # files, so add a retention (systemd-tmpfiles, say).
 
@@ -30,6 +33,7 @@
 Description=EpiGraph belief recompute queue drain
 After=network-online.target
 Wants=network-online.target
+OnFailure=epigraph-maintenance-alert@%n.service
 
 [Service]
 Type=oneshot
