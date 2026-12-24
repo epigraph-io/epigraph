@@ -67,7 +67,8 @@ pub const VALID_RELATIONSHIPS: &[&str] = &[
 ///   discarded entry named an in-range `pair_index`, so we know whose entry it
 ///   was.
 /// - **Batch-scoped** ([`Self::BatchCallFailed`], [`Self::ResponseNotArray`],
-///   [`Self::UnattributableEntry`], [`Self::PairIndexOutOfBounds`]) — we know
+///   [`Self::UnattributableEntry`], [`Self::PairIndexOutOfBounds`],
+///   [`Self::ScopeCheckFailed`]) — we know
 ///   the batch was damaged but not which pair paid for it. Their [`Self::as_str`]
 ///   text is therefore phrased as a statement about *the batch*, never about
 ///   this pair's own entry.
@@ -77,6 +78,9 @@ pub enum DiscardReason {
     /// retry), so no response was ever parsed. Batch-scoped: applies to every
     /// pair in the batch, and none of them were ever answered.
     BatchCallFailed,
+    /// The batch's claims could not be read again just before its model call,
+    /// so the call was not made. Batch-scoped.
+    ScopeCheckFailed,
     /// The whole response was not a JSON array. Batch-scoped.
     ResponseNotArray,
     /// An entry failed to deserialize and carried a usable `pair_index`.
@@ -120,6 +124,9 @@ impl DiscardReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::BatchCallFailed => "the LLM call for this batch failed",
+            Self::ScopeCheckFailed => {
+                "the claims of this batch could not be checked before its call"
+            }
             Self::ResponseNotArray => "the batch response was not a JSON array",
             Self::EntrySchemaMismatch => "this pair's entry did not match the verdict schema",
             Self::UnattributableEntry => {

@@ -1,17 +1,26 @@
 //! `bridge_component` — bridge a single disconnected component into the
 //! giant connected component via LLM-validated semantic edges.
 //!
+//! Components are computed over the whole graph; the atoms proposed to the
+//! model are public, current claims.
+//!
 //! See docs/superpowers/specs/2026-05-05-cross-component-bridge-sweep-design.md.
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use epigraph_cli::bridge::candidates::{build_candidate_table, CandidateTableLifetime};
+use epigraph_cli::bridge::candidates::{
+    bridgeable_atoms, build_candidate_table, CandidateTableLifetime,
+};
 use epigraph_cli::bridge::components::{compute_components, ComponentSummary};
-use epigraph_cli::rerank::{find_candidates_from_table, rerank_candidates, RerankConfig};
+use epigraph_cli::rerank::{
+    find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig,
+};
 
 const USAGE: &str = r#"
 bridge-component — bridge a single disconnected component into the giant CC
+
+Candidates are public, current level-3 claims.
 
 USAGE:
   bridge-component <component-id> [OPTIONS]
@@ -191,19 +200,6 @@ fn locate_component(components: &[ComponentSummary], target: &Uuid) -> Option<us
         .position(|c| c.component_id == *target || c.claim_ids.contains(target))
 }
 
-async fn level3_atoms_in_component(
-    pool: &PgPool,
-    component: &ComponentSummary,
-) -> Result<Vec<Uuid>, sqlx::Error> {
-    let rows: Vec<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM claims WHERE id = ANY($1) AND (properties->>'level')::int = 3 AND embedding IS NOT NULL",
-    )
-    .bind(&component.claim_ids)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
-}
-
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
@@ -305,18 +301,22 @@ async fn run_pipeline(pool: &PgPool, args: &Args) -> Result<Report, String> {
     let component = &components[component_idx];
     let target = &components[target_idx];
 
-    let source_atoms = level3_atoms_in_component(pool, component)
+    let source_atoms = bridgeable_atoms(pool, &component.claim_ids)
         .await
         .map_err(|e| format!("source atoms: {e}"))?;
-    let target_atoms = level3_atoms_in_component(pool, target)
+    let target_atoms = bridgeable_atoms(pool, &target.claim_ids)
         .await
         .map_err(|e| format!("target atoms: {e}"))?;
 
     if source_atoms.is_empty() {
-        return Err("source component has no level-3 atoms with embeddings".to_string());
+        return Err(
+            "source component has no public, current level-3 atoms with embeddings".to_string(),
+        );
     }
     if target_atoms.is_empty() {
-        return Err("target component has no level-3 atoms with embeddings".to_string());
+        return Err(
+            "target component has no public, current level-3 atoms with embeddings".to_string(),
+        );
     }
 
     let table_name = format!("bridge_sweep_{}_candidates", Uuid::new_v4().simple());
@@ -327,6 +327,7 @@ async fn run_pipeline(pool: &PgPool, args: &Args) -> Result<Report, String> {
         provider: args.provider.clone(),
         model: args.model.clone(),
         dry_run: !args.apply,
+        scope: ClaimScope::PublicCurrent,
         limit: args.limit,
         verbose: false, // bridge_component owns its own progress logging
     };

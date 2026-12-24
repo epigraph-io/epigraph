@@ -14,6 +14,7 @@
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::bridge::candidates::public_current;
 use crate::enrichment::llm_client::{create_llm_client, LlmError, LlmProvider};
 use crate::rerank::candidates::{CandidatePair, DiscardReason, ValidationResult};
 use crate::rerank::errors::RerankError;
@@ -23,6 +24,31 @@ use crate::rerank::prompt::{build_validation_prompt, parse_validation_response};
 // CONFIG / SUMMARY
 // =============================================================================
 
+/// Which claims a run may take its candidates from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClaimScope {
+    /// Both ends public and current, checked when the candidates are read and
+    /// again just before each model call, because a run can outlast a change.
+    #[default]
+    PublicCurrent,
+    /// Every claim the connection reads. For a caller that has already chosen
+    /// its pairs under its own rule: the cross-source verifier
+    /// ([`crate::matching_client::RerankBridgesClient`]).
+    Corpus,
+}
+
+impl ClaimScope {
+    /// The scope as an `AND …` fragment over the two claim aliases.
+    fn and_clause(self, a: &str, b: &str) -> String {
+        match self {
+            Self::PublicCurrent => {
+                format!("AND {} AND {}", public_current(a), public_current(b))
+            }
+            Self::Corpus => String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RerankConfig {
     pub min_similarity: f64,
@@ -31,6 +57,8 @@ pub struct RerankConfig {
     pub model: Option<String>,
     pub dry_run: bool,
     pub limit: Option<i64>,
+    /// Which claims candidates are taken from.
+    pub scope: ClaimScope,
     /// Print per-batch progress to stdout. Binary sets true; library callers
     /// that just want a summary should leave false.
     pub verbose: bool,
@@ -45,6 +73,7 @@ impl Default for RerankConfig {
             model: None,
             dry_run: false,
             limit: None,
+            scope: ClaimScope::default(),
             verbose: false,
         }
     }
@@ -52,8 +81,12 @@ impl Default for RerankConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct RerankSummary {
-    /// Number of candidate pairs sent to the LLM (= input candidate count).
+    /// Number of candidate pairs sent to the LLM (= input candidate count,
+    /// less `out_of_scope`).
     pub candidates_evaluated: usize,
+    /// Pairs dropped just before their model call because an end had left
+    /// [`RerankConfig::scope`] since the candidates were read.
+    pub out_of_scope: usize,
     /// Pairs the LLM marked `valid: true` (regardless of edge creation).
     pub llm_accepted: usize,
     /// Pairs the LLM marked `valid: false`.
@@ -152,13 +185,17 @@ pub(crate) struct BatchInterpretation {
 }
 
 /// No response ever came back for this batch: the LLM call itself failed
-/// (after the one rate-limit retry), so nothing was parsed.
+/// (after the one rate-limit retry), or was not made, so nothing was parsed.
 ///
-/// Every pair is unanswered and every one carries
-/// [`DiscardReason::BatchCallFailed`]. Without this, a failed call left all
+/// Every pair is unanswered and every one carries `reason`
+/// ([`DiscardReason::BatchCallFailed`] or
+/// [`DiscardReason::ScopeCheckFailed`]). Without this, a failed call left all
 /// `batch_size` pairs looking exactly like pairs the model *answered about and
 /// omitted* — the same conflation this module exists to remove, one layer up.
-pub(crate) fn interpret_failed_batch(batch: &[CandidatePair]) -> BatchInterpretation {
+pub(crate) fn interpret_failed_batch(
+    batch: &[CandidatePair],
+    reason: DiscardReason,
+) -> BatchInterpretation {
     BatchInterpretation {
         results: Vec::new(),
         verdicts: Vec::new(),
@@ -167,7 +204,7 @@ pub(crate) fn interpret_failed_batch(batch: &[CandidatePair]) -> BatchInterpreta
             .map(|pair| PerPairDiscard {
                 source_id: pair.source_id,
                 target_id: pair.target_id,
-                reason: DiscardReason::BatchCallFailed,
+                reason,
             })
             .collect(),
         unanswered: (0..batch.len()).collect(),
@@ -275,7 +312,8 @@ pub(crate) fn interpret_batch_response(
 
 /// Rerank the global candidate space — equivalent to the original
 /// `rerank_bridges` invocation pattern. `source_filter` and `target_filter`
-/// are optional WHERE fragments aliased as `c1` / `c2`.
+/// are optional WHERE fragments aliased as `c1` / `c2`; each narrows
+/// `config.scope`.
 pub async fn rerank_global_join(
     pool: &PgPool,
     source_filter: Option<&str>,
@@ -341,8 +379,9 @@ async fn find_candidates_global(
     target_filter: Option<&str>,
     config: &RerankConfig,
 ) -> Result<Vec<CandidatePair>, RerankError> {
-    let source_clause = source_filter.map_or(String::new(), |f| format!("AND {f}"));
-    let target_clause = target_filter.map_or(String::new(), |f| format!("AND {f}"));
+    let source_clause = source_filter.map_or(String::new(), |f| format!("AND ({f})"));
+    let target_clause = target_filter.map_or(String::new(), |f| format!("AND ({f})"));
+    let scope_clause = config.scope.and_clause("c1", "c2");
     let limit_clause = config
         .limit
         .map_or("LIMIT 10000".to_string(), |n| format!("LIMIT {n}"));
@@ -367,6 +406,7 @@ async fn find_candidates_global(
               WHERE (e.source_id = c1.id AND e.target_id = c2.id)
                  OR (e.source_id = c2.id AND e.target_id = c1.id)
           )
+          {scope_clause}
           {source_clause}
           {target_clause}
         ORDER BY similarity DESC
@@ -417,8 +457,8 @@ async fn find_candidates_global(
 /// Read the candidate pairs listed in `candidates_table` (columns
 /// `(source_id uuid, target_id uuid)`), joined to their claims, on `conn`.
 ///
-/// Pairs without an embedding on either side, and pairs already connected by
-/// an edge in either direction, are dropped; `config.limit` caps the rest,
+/// Pairs without an embedding on either side, pairs already connected by an
+/// edge in either direction, and pairs outside `config.scope` are dropped; `config.limit` caps the rest,
 /// highest similarity first. `config.min_similarity` is ignored here.
 ///
 /// `conn` must be a session that can see the table. For a TEMP table that is
@@ -439,6 +479,7 @@ pub async fn find_candidates_from_table(
         )));
     }
 
+    let scope_clause = config.scope.and_clause("c1", "c2");
     let limit_clause = config.limit.map_or(String::new(), |n| format!("LIMIT {n}"));
 
     let query = format!(
@@ -461,6 +502,7 @@ pub async fn find_candidates_from_table(
               WHERE (e.source_id = c1.id AND e.target_id = c2.id)
                  OR (e.source_id = c2.id AND e.target_id = c1.id)
           )
+          {scope_clause}
         ORDER BY similarity DESC
         {limit_clause}
         "#
@@ -502,6 +544,31 @@ pub async fn find_candidates_from_table(
                 similarity,
             },
         )
+        .collect())
+}
+
+/// The pairs of `batch` whose two claims are still public and current.
+async fn still_public_current(
+    pool: &PgPool,
+    batch: &[CandidatePair],
+) -> Result<Vec<CandidatePair>, sqlx::Error> {
+    let ids: Vec<Uuid> = batch
+        .iter()
+        .flat_map(|p| [p.source_id, p.target_id])
+        .collect();
+    let eligible: std::collections::HashSet<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT c.id FROM claims c WHERE c.id = ANY($1) AND {}",
+        public_current("c")
+    ))
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    Ok(batch
+        .iter()
+        .filter(|p| eligible.contains(&p.source_id) && eligible.contains(&p.target_id))
+        .cloned()
         .collect())
 }
 
@@ -552,6 +619,32 @@ async fn rerank_inner(
             );
         }
 
+        // From here on `batch` is what the prompt describes: every
+        // `pair_index` the model answers with is an index into it.
+        let in_scope;
+        let batch = match config.scope {
+            ClaimScope::Corpus => batch,
+            ClaimScope::PublicCurrent => match still_public_current(pool, batch).await {
+                Ok(pairs) => {
+                    summary.out_of_scope += batch.len() - pairs.len();
+                    summary.candidates_evaluated -= batch.len() - pairs.len();
+                    in_scope = pairs;
+                    &in_scope[..]
+                }
+                Err(e) => {
+                    eprintln!("  ERROR checking the batch's claims: {e}");
+                    summary.errors += batch.len();
+                    summary.per_pair_discards.extend(
+                        interpret_failed_batch(batch, DiscardReason::ScopeCheckFailed).discards,
+                    );
+                    continue;
+                }
+            },
+        };
+        if batch.is_empty() {
+            continue;
+        }
+
         let prompt = build_validation_prompt(batch);
 
         let json = match call_llm_with_retry(&*llm, &prompt).await {
@@ -565,7 +658,7 @@ async fn rerank_inner(
                 // omitted.
                 summary
                     .per_pair_discards
-                    .extend(interpret_failed_batch(batch).discards);
+                    .extend(interpret_failed_batch(batch, DiscardReason::BatchCallFailed).discards);
                 continue;
             }
         };
@@ -832,7 +925,7 @@ mod tests {
     fn failed_batch_marks_every_pair_as_call_failed() {
         let batch = vec![candidate(), candidate(), candidate()];
 
-        let interpretation = interpret_failed_batch(&batch);
+        let interpretation = interpret_failed_batch(&batch, DiscardReason::BatchCallFailed);
 
         assert!(interpretation.results.is_empty());
         assert!(interpretation.verdicts.is_empty());
@@ -857,6 +950,7 @@ mod tests {
         }
         for r in [
             DiscardReason::BatchCallFailed,
+            DiscardReason::ScopeCheckFailed,
             DiscardReason::ResponseNotArray,
             DiscardReason::UnattributableEntry,
             DiscardReason::PairIndexOutOfBounds,
@@ -932,7 +1026,10 @@ mod tests {
         let silent = candidate();
 
         let s = summarize(vec![
-            interpret_failed_batch(std::slice::from_ref(&call_failed)),
+            interpret_failed_batch(
+                std::slice::from_ref(&call_failed),
+                DiscardReason::BatchCallFailed,
+            ),
             // Well-formed empty array: the model answered and named nobody.
             interpret_batch_response(std::slice::from_ref(&silent), &serde_json::json!([])),
         ]);

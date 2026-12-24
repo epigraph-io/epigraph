@@ -21,6 +21,9 @@
 //!   from a `(source_id uuid, target_id uuid)` table — used by `bridge_component`
 //!   and `bridge_sweep` to avoid the O(N²) global join.
 //!
+//! In both modes a candidate is a pair of public, current claims; a pair of
+//! the table with any other end is not evaluated.
+//!
 //! # Feature gate
 //!
 //! Requires the `genai` feature (implies `db`). Will not compile without it.
@@ -28,7 +31,7 @@
 //! unless `--provider mock`. Prefers OAuth when both are set.
 
 use epigraph_cli::rerank::{
-    rerank_candidates_table, rerank_global_join, RerankConfig, RerankSummary,
+    rerank_candidates_table, rerank_global_join, ClaimScope, RerankConfig, RerankSummary,
 };
 
 // =============================================================================
@@ -37,6 +40,8 @@ use epigraph_cli::rerank::{
 
 const USAGE: &str = r#"
 rerank_bridges — LLM re-ranker for semantic similarity validation
+
+Candidates are pairs of public, current claims, whichever way they are chosen.
 
 USAGE:
   rerank_bridges [OPTIONS]
@@ -216,6 +221,7 @@ impl Args {
             provider: self.provider.clone(),
             model: self.model.clone(),
             dry_run: self.dry_run,
+            scope: ClaimScope::PublicCurrent,
             limit: self.limit,
             verbose: true,
         }
