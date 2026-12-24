@@ -14,7 +14,7 @@
 //! * A `fully_private` claim, sealed inside its insert transaction, enqueues
 //!   nothing: the trigger's body re-checks the seal at COMMIT.
 //! * A claim sealed AFTER its commit keeps the job the trigger wrote; that job
-//!   is refused by the production `ConfigurableEmbeddingHandler` over
+//!   is skipped by the production `ConfigurableEmbeddingHandler` over
 //!   `ClaimEmbeddingJobService` without a provider call and without writing a
 //!   vector; its unsealed
 //!   sibling's job, run the same way, writes one (the calibration that the
@@ -255,7 +255,7 @@ async fn team_group(pool: &PgPool, admin: Uuid, seed: &str) -> Uuid {
 /// job. A public claim posted on the same router gets its job (the
 /// calibration). With that tier gone no HTTP path seals a claim in its insert
 /// transaction; 375's seal clause is still pinned at the handler by
-/// `a_sealed_claims_job_is_refused_without_writing_a_vector`.
+/// `a_sealed_claims_job_is_skipped_without_writing_a_vector`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn post_claims_fully_private_is_refused_and_enqueues_no_job(pool: PgPool) {
     let (addr, _stop) = spawn_app_shaped(&pool, true).await;
@@ -391,10 +391,10 @@ async fn trigger_job(pool: &PgPool, claim: Uuid) -> epigraph_jobs::Job {
     .expect("the queue yields the enqueued job")
 }
 
-/// (6) A sealed claim's job is refused by the handler, with no provider call
-/// and no vector written.
+/// (6) A sealed claim's job is completed by the handler as a skip, with no
+/// provider call and no vector written.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_sealed_claims_job_is_refused_without_writing_a_vector(pool: PgPool) {
+async fn a_sealed_claims_job_is_skipped_without_writing_a_vector(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "outbox-sealed").await;
     let sealed = fixture::seed_group_claim(&pool, agent, group, "outbox: sealed later").await;
     let open = fixture::seed_group_claim(&pool, agent, group, "outbox: stays open").await;
@@ -412,11 +412,11 @@ async fn a_sealed_claims_job_is_refused_without_writing_a_vector(pool: PgPool) {
         provider.clone(),
     )));
 
-    let refused = handler.handle(&sealed_job).await;
-    assert!(
-        refused.is_err(),
-        "a sealed claim's job must be refused: {refused:?}"
-    );
+    let skipped = handler
+        .handle(&sealed_job)
+        .await
+        .expect("a sealed claim is owed no vector, so its job must not fail");
+    assert_eq!(skipped.output["skipped"], "not_in_embedded_population");
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         0,

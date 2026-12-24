@@ -434,10 +434,9 @@ enqueues one `embedding_generation` job per plan claim at commit; the drain
 completes each as an `embed_opt_out` skip with no text read and no provider
 call (`EmbeddingJobService::embedding_declined`, answered by
 `ClaimRepository::claim_in_embed_opted_out_plan`, the same predicate). A
-skip, not a failure: a text read that answered nothing would FAIL the job and
-turn every drain run red. The check is sound because the ingest writes the
-claims, their `executes` edges and the flag in one transaction, which the
-trigger's job commits with. A declared-tenancy (`tenancy`) ingest that does
+skip, not a failure: nothing is owed on such a claim. The check is sound
+because the ingest writes the claims, their `executes` edges and the flag in
+one transaction, which the trigger's job commits with. A declared-tenancy (`tenancy`) ingest that does
 embed stores through the claims' known author
 (`workflow_ingest::store_ingest_embedding`), because the embedder's
 public-reader path cannot resolve a group-private claim's author.
@@ -456,7 +455,13 @@ for clause. The `drain_jobs` timer carries the job out
 (`ConfigurableEmbeddingHandler` over `ClaimEmbeddingJobService`), and a job
 whose claim already has a vector completes as an `already_embedded` skip
 without a provider call (and one whose claim is an opted-out workflow plan, as
-an `embed_opt_out` skip; see "Declared opt-out" above). A new write path that
+an `embed_opt_out` skip; see "Declared opt-out" above). A job whose claim left
+the embedded population before it ran (retired, sealed, telemetry, deleted),
+or was retired, sealed or deleted during the provider call, completes as a
+`not_in_embedded_population` skip; a text read that could not
+run is an error, retried and then `failed`. A skipped job does not come back,
+so a claim that re-enters the population is owed its vector by the path that
+put it back (first bullet below). A new write path that
 inserts a claim in its final shape therefore needs nothing extra to be owed
 its vector, and there is no list of sites to keep.
 

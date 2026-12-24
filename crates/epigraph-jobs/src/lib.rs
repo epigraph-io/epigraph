@@ -1116,10 +1116,19 @@ pub enum EmbeddingJobError {
 #[allow(clippy::double_must_use)] // async_trait's generated #[must_use] on an already-must-use boxed future
 #[async_trait]
 pub trait EmbeddingJobService: Send + Sync {
-    /// Get the text content of a claim by ID.
+    /// Get the text to embed for a claim by ID.
     ///
-    /// Returns `None` if the claim does not exist.
-    async fn get_claim_text(&self, claim_id: Uuid) -> Option<String>;
+    /// `Ok(None)` means the read SUCCEEDED and the claim is not one the corpus
+    /// embeds: it does not exist, was retired, is sealed, or is telemetry. The
+    /// handler then completes the job as a skip (`"skipped":
+    /// "not_in_embedded_population"`), so an implementor must never answer it
+    /// for a read that did not run.
+    ///
+    /// # Errors
+    /// An `EmbeddingJobError` when the read itself could not run (no
+    /// connection, a failed query); the handler classifies it like a store
+    /// error, so `ApiError` is retried.
+    async fn get_claim_text(&self, claim_id: Uuid) -> Result<Option<String>, EmbeddingJobError>;
 
     /// Whether the claim already carries a stored vector.
     ///
@@ -1163,6 +1172,10 @@ pub trait EmbeddingJobService: Send + Sync {
     /// * `Ok(Vec<f32>)` - The generated embedding vector
     /// * `Err(EmbeddingJobError::AlreadyEmbedded)` - The claim gained a vector
     ///   during the provider call; nothing was stored (the handler skips)
+    /// * `Err(EmbeddingJobError::NotFound)` - The store refused the claim and
+    ///   nothing was stored. The handler reads the text again: `Ok(None)` (the
+    ///   claim left the embedded population during the provider call) is a
+    ///   skip, and a claim that still has text is a permanent failure
     /// * `Err(EmbeddingJobError)` - If generation or storage fails
     async fn generate_and_store(
         &self,
@@ -1243,16 +1256,18 @@ impl<S: EmbeddingJobService + 'static> JobHandler for ConfigurableEmbeddingHandl
             return Ok(skipped_result(claim_id, "embed_opt_out", start.elapsed()));
         }
 
-        // Step 3: Get the claim text from the service. `None` stays TRANSIENT:
-        // the service also answers `None` when it could not get a connection
-        // or the read failed, which a later run may not hit.
-        let claim_text = self
+        // Step 3: Get the claim text from the service. `Ok(None)` is a read
+        // that succeeded on a claim owed no vector (retired since the job was
+        // enqueued, sealed, telemetry, deleted), so the job is done. A read
+        // that could not run is an `Err` and stays TRANSIENT.
+        let Some(claim_text) = self
             .embedding_service
             .get_claim_text(claim_id)
             .await
-            .ok_or_else(|| JobError::ProcessingFailed {
-                message: format!("Claim not found: {claim_id}"),
-            })?;
+            .map_err(embedding_job_error)?
+        else {
+            return Ok(not_in_population_result(claim_id, start.elapsed()));
+        };
 
         // Step 4: Generate and store the embedding. A vector that landed
         // during the provider call is kept, and the job completes as a skip
@@ -1265,6 +1280,21 @@ impl<S: EmbeddingJobService + 'static> JobHandler for ConfigurableEmbeddingHandl
             Ok(embedding) => embedding,
             Err(EmbeddingJobError::AlreadyEmbedded { .. }) => {
                 return Ok(already_embedded_result(claim_id, start.elapsed()));
+            }
+            // The store refused the claim and wrote nothing. Read it again: a
+            // claim retired, sealed or deleted during the provider call is
+            // owed no vector, as in step 3. One that still has text was
+            // refused for another reason, and that stays a failure.
+            Err(e @ EmbeddingJobError::NotFound { .. }) => {
+                return match self
+                    .embedding_service
+                    .get_claim_text(claim_id)
+                    .await
+                    .map_err(embedding_job_error)?
+                {
+                    None => Ok(not_in_population_result(claim_id, start.elapsed())),
+                    Some(_) => Err(embedding_job_error(e)),
+                };
             }
             Err(e) => return Err(embedding_job_error(e)),
         };
@@ -1321,8 +1351,15 @@ fn already_embedded_result(claim_id: Uuid, execution_duration: Duration) -> JobR
     skipped_result(claim_id, "already_embedded", execution_duration)
 }
 
-/// The result of an `embedding_generation` job completed without generating
-/// or storing anything, for the reason `skipped`.
+/// The result of an `embedding_generation` job whose claim is not one the
+/// corpus embeds (retired, sealed, telemetry, deleted), whether it left the
+/// population before the job ran or during the provider call.
+fn not_in_population_result(claim_id: Uuid, execution_duration: Duration) -> JobResult {
+    skipped_result(claim_id, "not_in_embedded_population", execution_duration)
+}
+
+/// The result of an `embedding_generation` job completed without storing
+/// anything, for the reason `skipped`.
 fn skipped_result(claim_id: Uuid, skipped: &str, execution_duration: Duration) -> JobResult {
     let mut extra = std::collections::HashMap::new();
     extra.insert("skipped".to_string(), serde_json::json!(skipped));
@@ -1343,9 +1380,9 @@ fn skipped_result(claim_id: Uuid, skipped: &str, execution_duration: Duration) -
 /// Classify an [`EmbeddingJobError`] for the runner's retry decision
 /// ([`JobError::should_retry`]).
 ///
-/// Permanent: the claim is gone, sealed or retired (`NotFound`,
-/// `ClaimNotFound`: a re-run reads the same row), its text is empty, or the
-/// provider returns the wrong dimension (a configuration error a retry does not
+/// Permanent: the claim was refused (`NotFound`, which the handler maps here
+/// only when the claim still has text to embed; `ClaimNotFound`), its text is
+/// empty, or the provider returns the wrong dimension (a configuration error a retry does not
 /// change). Transient: a request or database error (`ApiError`), which a later
 /// run may not hit. Transient and not the job's fault: a rate limit or an
 /// unavailable provider, which every queued claim hits alike and which
