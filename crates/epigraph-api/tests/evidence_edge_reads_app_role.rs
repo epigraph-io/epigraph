@@ -17,7 +17,7 @@ use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::routes::edges::{claim_provenance, get_evidence, EvidenceAccessParams};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_db::{EvidenceRepository, ScopedPool, SessionGucMode};
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
@@ -179,7 +179,7 @@ async fn evidence_names_its_claim_in_either_stored_direction(pool: PgPool) {
     }
 }
 
-/// With several links the choice is fixed, one rule at a time: in force, then
+/// Several links are ranked, one rule at a time: in force, then
 /// the claim the row is filed on, then the canonical direction, then age.
 /// Each case stores the edge that must lose first.
 #[sqlx::test(migrations = "../../migrations")]
@@ -300,6 +300,35 @@ async fn evidence_names_a_claim_only_through_a_readable_link(pool: PgPool) {
             assert_eq!(mine.expect("served"), Some(claim), "{label}: member");
             let theirs = claim_id_for(&pool, &state, reader, evidence).await;
             assert_eq!(theirs.expect("served"), None, "{label}: reader");
+        }
+    }
+}
+
+/// `linked_claim_id` applies the evidence predicate itself, without relying on
+/// its caller to have read the evidence first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn linked_claim_id_reads_the_evidence_as_the_viewer(pool: PgPool) {
+    let (reader, _) = seed_agent_with_group(&pool, "ev-row-reader").await;
+    let (member, group) = seed_agent_with_group(&pool, "ev-row-member").await;
+    let world = ("public", world_group(&pool).await);
+    let host = seed_group_claim(&pool, member, group, "group host").await;
+    let evidence = seed_evidence(&pool, host, "document").await;
+    let linked = seed_public_claim(&pool, member, "public claim").await;
+    edge(
+        &pool,
+        (evidence, "evidence"),
+        (linked, "claim"),
+        "supports",
+        world,
+    )
+    .await;
+
+    for (label, state) in states(&pool).await {
+        for (agent, want) in [(member, Some(linked)), (reader, None)] {
+            let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+            let mut read = state.read_as(&viewer).await.expect("stamped read");
+            let got = EvidenceRepository::linked_claim_id(&mut *read, &viewer, evidence).await;
+            assert_eq!(got.expect("read"), want, "{label}");
         }
     }
 }

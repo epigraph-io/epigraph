@@ -1122,10 +1122,11 @@ impl EvidenceRepository {
     /// ([`Self::link_to_claims_signed_conn`]). Older rows may hold only a
     /// `claim -> evidence` edge, so both directions resolve.
     ///
-    /// Evidence can be linked to several claims, and any edge writer may add a
-    /// link, so the choice is fixed. In order: an edge in force before a
-    /// retired one, the claim the row is filed on (`evidence.claim_id`), the
-    /// canonical direction, then the oldest edge (id breaks a tie).
+    /// Evidence can be linked to several claims, so the links present at read
+    /// time are ranked: an edge in force before a retired one, then the claim
+    /// the row is filed on (`evidence.claim_id`), then the canonical direction,
+    /// then the oldest edge (id breaks a tie). The rank orders the links; it
+    /// does not pin the answer, which follows the links as they change.
     ///
     /// Backs the `claim_id` of `GET /api/v1/evidence/:id`.
     ///

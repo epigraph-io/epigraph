@@ -78,10 +78,8 @@
 //! [`ApiError::EdgeNotOwned`]: crate::errors::ApiError::EdgeNotOwned
 //! [`AppState::write_as`]: crate::AppState::write_as
 //!
-//! `claim_provenance` carries an open finding, `F-SEC14-A`. Converting its
-//! executor does NOT discharge it — that entry's remedy is a different change to
-//! a different layer — and it stays open. Nothing further about it is recorded
-//! here; see `docs/tenancy/progress.json`.
+//! `get_evidence` and `claim_provenance` hold no inline `edges` query: both read
+//! their edges through `EvidenceRepository`, with the shared edge predicate.
 //!
 //! [`AppState::read_as`]: crate::AppState::read_as
 
