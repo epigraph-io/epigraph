@@ -16,15 +16,23 @@
 --            one group to another outside a widening act.
 --    Making a group's node public passes. A move between groups passes only
 --    while `epigraph.author_widening_act` is `<transaction id>:<agent id>`
---    (406's shape): the act that moves the node re-meets what names it. That
+--    (406's shape): the act that moves the node re-meets what names it. The
+--    guard locks the row (FOR UPDATE) before it asks, so it waits for a
+--    transaction that is adding a row with a foreign key to the agent. That
 --    setting switches off AGN02 for a MOVE only, never AGN01, and never the
 --    count for a public node. A change of `scoped_name_key` alone passes.
 --    The application role holds no UPDATE on either column (118).
 -- 4. `epigraph_agent_edges_follow()`, trigger `agents_edges_follow_tenancy`:
 --    406's rule for papers. The edges on the node are re-met in the same
---    statement; it narrows or moves, and never makes an edge public. A declared
+--    statement, so an edge has the groups its two ends have now. It never makes
+--    an edge public. A group can gain it (the node leaves g, or is made public:
+--    an edge of g and h onto h's paper is then h's alone), and a group that is
+--    in the tuple only, neither an end's nor declared, is dropped. A declared
 --    edge is settled by 470's `agents_declared_edges_follow`, which fires first
---    (by name), and this one agrees with it.
+--    (by name), and this one agrees with it. An edge whose other end no longer
+--    exists refuses every UPDATE; as in 470 it keeps its tuple and stops
+--    neither the node nor the other edges. (A public node with a public edge of
+--    that kind is refused, AGN02.)
 -- 5. `epigraph_paper_edges_follow()` (406) and `epigraph_workflow_edges_follow()`
 --    (368) re-stated: each joined the endpoint tables itself and had no arm for
 --    an author node, an experiment, a result or an analysis, so moving a paper
@@ -32,14 +40,31 @@
 --    followers read `epigraph_node_tenancy`, so a new arm there reaches them.
 --    The meet, the declared meet, 368's opt-out, the owners and the ACLs are
 --    unchanged.
+-- 6. Six partial indexes, so that (1) answers for a node that passes without
+--    reading a whole table: `idx_mass_functions_source_agent`,
+--    `idx_mass_functions_retracted_by`, `idx_claims_retired_by`,
+--    `idx_claims_candidate_decided_by`, `idx_edges_candidate_decided_by` and
+--    `idx_privatization_audit_actor` (its row policy is asked for each row read).
+--    The rule's other columns have an index already or are on smaller tables.
 --
--- WHAT COUNTS AS A PRINCIPAL. Of the columns that reference `agents`, those
--- that show an identity, a key, a membership or an act. NOT counted: `events`
--- (every public agent's own registration is one), `agent_state_history`,
--- `agent_spans`, `agent_capabilities`, `recall_events`, `security_events`,
--- `tasks`, `activities`, `source_artifacts` and `webhook_subscriptions`
--- (telemetry and assignments), and the plan, audit, elevation and withdrawal
--- records, which only a member or a role holder (counted) can cause.
+-- WHAT COUNTS AS A PRINCIPAL. Every foreign key to `agents`, and every column
+-- without one that holds the agent who acted, but for these:
+--   * `agents.parent_agent_id` and `agent_identity_links.ingest_agent_id` name
+--     the node, not an act of it: (2) counts them.
+--   * `events.actor_id`: every public agent's own registration is one.
+--   * `edges.source_id` and `edges.target_id`: (2) counts them.
+--   * `mass_function_purge_grants.granted_by` and
+--     `team_group_roster_grants.agent_id`: grants for one transaction, cleared
+--     in it.
+--   * `entity_types.registered_by`, `provenance_log.submitted_by`,
+--     `provenance_log.principal_id`, `provenance_log.authorization_chain` and
+--     the `client_id` columns name an OAuth client, whose agent is counted.
+--   * `submit_idempotency_records.principal_id` and `workflow_runs.principal_id`:
+--     380 and 425 show a row to its principal only, not to a maintenance session.
+--     That principal signed in, through a client or an identity that is counted.
+--   * An id inside a JSON document (an edge's properties, an event's details).
+-- `author_narrowing_475.rs` fails when a foreign key to `agents` is neither read
+-- by (1) nor in this list.
 --
 -- WHAT COUNTS AS A REFERENCE. 406's rule, in force or retracted: an edge that
 -- names another group as owner or co-owner, or whose other end is public or
@@ -55,7 +80,27 @@
 --   * An edge written while the narrowing is uncommitted reads the node as
 --     public, as every edge write reads the committed state. `scope-authors`
 --     locks `edges` against writers; another writer of these columns must too.
+--   * The guard's row lock needs READ COMMITTED: under REPEATABLE READ it waits
+--     and then still reads the older state. It does not wait for a row that
+--     names the agent without a foreign key.
+--   * Nothing refuses a membership or a client given to a node that has a group
+--     already (405's state).
 --   * The `agent.registered` event of a public author node keeps its name.
+--
+-- LOCKS. SHARE on the four indexed tables (writes wait, reads do not) for the
+-- scans that build the indexes, then a brief lock on `agents`, all to COMMIT.
+-- Measured on a build machine, tables in memory:
+--     590,000 `claims`                  0.17 s and 0.13 s (two indexes)
+--     1,200,000 `edges`                 0.12 s
+--     406,000 `mass_functions`          0.15 s and 0.04 s (two indexes)
+--     100,000 `privatization_audit`     0.04 s
+-- A larger or uncached table takes longer by its size. What they save, on those
+-- rows: the principal question takes 4 ms for a node that passes and about 2 s
+-- without them, and `scope-authors --apply` held `edges` against writers for
+-- 0.6 s for 10 nodes (2.4 s for 100), and 45 s for 10 without.
+-- To keep the scans out of it, build them first, by hand and outside a
+-- transaction, one at a time, with the definitions of section 0 and CREATE INDEX
+-- CONCURRENTLY; this file keeps them, and refuses one that is INVALID.
 --
 -- DEPLOY ORDER: none against the binaries.
 -- UNDO: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and 368's.
@@ -80,6 +125,49 @@ BEGIN
         END IF;
     END LOOP;
 END $$;
+
+-- ===================================================================
+-- 0. THE INDEXES
+-- ===================================================================
+DO $$
+DECLARE r record;
+BEGIN
+    FOR r IN SELECT * FROM (VALUES
+        ('idx_mass_functions_source_agent', 'mass_functions', 'source_agent_id'),
+        ('idx_mass_functions_retracted_by', 'mass_functions', 'retracted_by'),
+        ('idx_claims_retired_by', 'claims', 'retired_by'),
+        ('idx_claims_candidate_decided_by', 'claims', 'candidate_decided_by'),
+        ('idx_edges_candidate_decided_by', 'edges', 'candidate_decided_by'),
+        ('idx_privatization_audit_actor', 'privatization_audit', 'actor_agent_id')) AS x(name, tbl, col)
+    LOOP
+        IF EXISTS (SELECT 1 FROM pg_catalog.pg_index i
+                    WHERE i.indexrelid = pg_catalog.to_regclass('public.' || r.name)
+                      AND NOT (i.indisvalid AND NOT i.indisunique
+                               AND i.indrelid = pg_catalog.to_regclass('public.' || r.tbl)
+                               AND pg_catalog.pg_get_indexdef(i.indexrelid) LIKE
+                                   pg_catalog.format('%% USING btree (%s) WHERE (%s IS NOT NULL)',
+                                                     r.col, r.col)))
+        THEN
+            RAISE EXCEPTION '475: % exists but is INVALID (a failed CREATE INDEX CONCURRENTLY) '
+                            'or is another index; nothing was changed', r.name
+                USING ERRCODE = '55000',
+                      HINT = pg_catalog.format('DROP INDEX CONCURRENTLY public.%s, then re-run.',
+                                               r.name);
+        END IF;
+    END LOOP;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_mass_functions_source_agent
+    ON public.mass_functions USING btree (source_agent_id) WHERE source_agent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_mass_functions_retracted_by
+    ON public.mass_functions USING btree (retracted_by) WHERE retracted_by IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_claims_retired_by
+    ON public.claims USING btree (retired_by) WHERE retired_by IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_claims_candidate_decided_by
+    ON public.claims USING btree (candidate_decided_by) WHERE candidate_decided_by IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_edges_candidate_decided_by
+    ON public.edges USING btree (candidate_decided_by) WHERE candidate_decided_by IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_privatization_audit_actor
+    ON public.privatization_audit USING btree (actor_agent_id) WHERE actor_agent_id IS NOT NULL;
 
 -- ===================================================================
 -- 1. WHO IS A PRINCIPAL
@@ -161,6 +249,78 @@ BEGIN
             THEN 'the principal of an ingest'
         WHEN EXISTS (SELECT 1 FROM public.workflow_executions x WHERE x.created_by = p_agent)
             THEN 'the author of a workflow run'
+        WHEN EXISTS (SELECT 1 FROM public.agent_identity_links x WHERE x.approved_by = p_agent OR x.revoked_by = p_agent)
+            THEN 'the approver or revoker of an author link'
+        WHEN EXISTS (SELECT 1 FROM public.agent_keys x WHERE x.revoked_by = p_agent)
+            THEN 'the revoker of a key'
+        WHEN EXISTS (SELECT 1 FROM public.group_invitations x WHERE x.invited_by = p_agent OR x.invitee_agent_id = p_agent)
+            THEN 'an end of a group invitation'
+        WHEN EXISTS (SELECT 1 FROM public.groups x WHERE x.created_by_agent_id = p_agent)
+            THEN 'the creator of a group'
+        WHEN EXISTS (SELECT 1 FROM public.person_team_groups x WHERE x.created_by = p_agent)
+            THEN 'the creator of a team'
+        WHEN EXISTS (SELECT 1 FROM public.instance_admins x WHERE x.granted_by = p_agent)
+            THEN 'the grantor of an instance admin'
+        WHEN EXISTS (SELECT 1 FROM public.passkey_enrollments x WHERE x.person_agent_id = p_agent)
+            THEN 'a person enrolling a passkey'
+        WHEN EXISTS (SELECT 1 FROM public.team_authority_readers x WHERE x.agent_id = p_agent)
+            THEN 'a team authority reader'
+        WHEN EXISTS (SELECT 1 FROM public.elevated_access x WHERE x.person_agent_id = p_agent)
+            THEN 'a person with elevated access'
+        WHEN EXISTS (SELECT 1 FROM public.elevation_sessions x WHERE x.person_agent_id = p_agent)
+            THEN 'a person with an elevation session'
+        WHEN EXISTS (SELECT 1 FROM public.elevation_tickets x WHERE x.person_agent_id = p_agent)
+            THEN 'a person with an elevation ticket'
+        WHEN EXISTS (SELECT 1 FROM public.pending_admin_acts x WHERE x.proposed_by = p_agent)
+            THEN 'the proposer of an administrative act'
+        WHEN EXISTS (SELECT 1 FROM public.admin_borrow_acts x WHERE x.caller = p_agent OR x.server_agent = p_agent)
+            THEN 'an end of an administrative borrow'
+        WHEN EXISTS (SELECT 1 FROM public.claim_versions x WHERE x.created_by = p_agent)
+            THEN 'the author of a claim version'
+        WHEN EXISTS (SELECT 1 FROM public.claims x WHERE x.retired_by = p_agent)
+            THEN 'the principal who retired a claim'
+        WHEN EXISTS (SELECT 1 FROM public.claims x WHERE x.candidate_decided_by = p_agent)
+            THEN 'the reviewer of a claim'
+        WHEN EXISTS (SELECT 1 FROM public.edges x WHERE x.candidate_decided_by = p_agent)
+            THEN 'the reviewer of an edge'
+        WHEN EXISTS (SELECT 1 FROM public.match_candidates x WHERE x.decided_by = p_agent)
+            THEN 'the reviewer of a match'
+        WHEN EXISTS (SELECT 1 FROM public.claim_withdrawals x WHERE x.retired_by = p_agent OR x.reverted_by = p_agent)
+            THEN 'the principal of a claim withdrawal'
+        WHEN EXISTS (SELECT 1 FROM public.mass_functions x WHERE x.retracted_by = p_agent)
+            THEN 'the principal who retracted a belief input'
+        WHEN EXISTS (SELECT 1 FROM public.evidence_visibility_pins x WHERE x.pinned_by = p_agent)
+            THEN 'the principal of an evidence pin'
+        WHEN EXISTS (SELECT 1 FROM public.privatization_plans x WHERE x.created_by = p_agent OR x.approved_by = p_agent OR x.dispatched_by = p_agent)
+            THEN 'the principal of a visibility plan'
+        WHEN EXISTS (SELECT 1 FROM public.privatization_audit x WHERE x.actor_agent_id = p_agent)
+            THEN 'the actor of a visibility change'
+        WHEN EXISTS (SELECT 1 FROM public.paper_correction_audit x WHERE x.principal_id = p_agent)
+            THEN 'the principal of a paper correction'
+        WHEN EXISTS (SELECT 1 FROM public.paper_merges x WHERE x.principal_id = p_agent)
+            THEN 'the principal of a paper merge'
+        WHEN EXISTS (SELECT 1 FROM public.workflow_outcome_reports x WHERE x.reporter_id = p_agent)
+            THEN 'the reporter of a workflow outcome'
+        WHEN EXISTS (SELECT 1 FROM public.bug_report_intake_marks x WHERE x.reporter_id = p_agent)
+            THEN 'the reporter of a bug'
+        WHEN EXISTS (SELECT 1 FROM public.activities x WHERE x.agent_id = p_agent)
+            THEN 'the agent of an activity'
+        WHEN EXISTS (SELECT 1 FROM public.agent_spans x WHERE x.agent_id = p_agent OR x.user_id = p_agent)
+            THEN 'an end of an agent span'
+        WHEN EXISTS (SELECT 1 FROM public.agent_state_history x WHERE x.agent_id = p_agent OR x.changed_by = p_agent)
+            THEN 'an end of an agent state change'
+        WHEN EXISTS (SELECT 1 FROM public.agent_capabilities x WHERE x.agent_id = p_agent)
+            THEN 'an agent with declared capabilities'
+        WHEN EXISTS (SELECT 1 FROM public.recall_events x WHERE x.agent_id = p_agent)
+            THEN 'the principal of a recall'
+        WHEN EXISTS (SELECT 1 FROM public.security_events x WHERE x.agent_id = p_agent)
+            THEN 'the principal of a security event'
+        WHEN EXISTS (SELECT 1 FROM public.source_artifacts x WHERE x.agent_id = p_agent)
+            THEN 'the owner of a source artifact'
+        WHEN EXISTS (SELECT 1 FROM public.tasks x WHERE x.assigned_agent = p_agent)
+            THEN 'the agent a task is assigned to'
+        WHEN EXISTS (SELECT 1 FROM public.webhook_subscriptions x WHERE x.agent_id = p_agent)
+            THEN 'the owner of a webhook subscription'
         ELSE NULL
     END;
 END $$;
@@ -229,6 +389,9 @@ BEGIN
        OR NEW.scope_group_id IS NULL THEN
         RETURN NEW;
     END IF;
+    -- A row that names the agent by a foreign key holds KEY SHARE on it until it
+    -- commits: wait for it, and the next statement reads it.
+    PERFORM 1 FROM public.agents a WHERE a.id = NEW.id FOR UPDATE;
     v_reason := public.epigraph_agent_principal_reason(NEW.id);
     IF v_reason IS NOT NULL THEN
         RAISE EXCEPTION 'AGN01: agent % is a principal (%), not a plain author node; only an '
@@ -274,58 +437,68 @@ CREATE OR REPLACE FUNCTION public.epigraph_agent_edges_follow()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_edge uuid;
 BEGIN
     IF NOT public.epigraph_definer_bypass() THEN
         RAISE EXCEPTION 'epigraph tenancy: an author node''s edge re-meet requires a '
                         'maintenance-role owner; refusing to run RLS-filtered'
               USING ERRCODE = '42501';
     END IF;
-    UPDATE public.edges e
-       SET owner_group_id    = m.g,
-           visibility        = m.v,
-           co_owner_group_id = m.co
-      FROM (
-        SELECT mm.id, d.g, mm.v, d.co
-          FROM (
-        SELECT DISTINCT e2.id, e2.dg, e2.dco,
-               CASE WHEN s.v = 'public' AND t.v = 'public'
-                         THEN '00000000-0000-0000-0000-000000000000'::uuid
-                    WHEN s.v = 'public' THEN t.g
-                    WHEN t.v = 'public' THEN s.g
-                    ELSE s.g END AS g,
-               CASE WHEN s.v = 'public' AND t.v = 'public'
-                         THEN 'public'::character varying(16)
-                    ELSE 'group'::character varying(16) END AS v,
-               CASE WHEN s.v = 'group' AND t.v = 'group' AND s.g <> t.g
-                         THEN t.g
-                    ELSE NULL END AS co
-          FROM (SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
-                       x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
-                  FROM public.edges x
-                 WHERE x.source_id = NEW.id AND x.source_type = 'agent'
-                UNION
-                SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
-                       x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
-                  FROM public.edges x
-                 WHERE x.target_id = NEW.id AND x.target_type = 'agent') e2
-          -- LIMIT 1: each function is estimated at 1000 rows (470, section A).
-          CROSS JOIN LATERAL (
-            SELECT n.g, n.v
-              FROM public.epigraph_node_tenancy(e2.source_id, e2.source_type) n LIMIT 1) s
-          CROSS JOIN LATERAL (
-            SELECT n.g, n.v
-              FROM public.epigraph_node_tenancy(e2.target_id, e2.target_type) n LIMIT 1) t
-          ) mm
-          CROSS JOIN LATERAL (
-            SELECT k.g, k.co
-              FROM public.epigraph_edge_declared_meet(mm.dg, mm.dco, mm.v, mm.g, mm.co) k
-             LIMIT 1) d
-      ) m
-     WHERE e.id = m.id
-       AND m.g IS NOT NULL
-       AND m.v = 'group'
-       AND (e.owner_group_id, e.visibility, e.co_owner_group_id)
-           IS DISTINCT FROM (m.g, m.v, m.co);
+    -- One edge at a time, as 470's: see point 4 of the header.
+    FOR v_edge IN
+        SELECT x.id FROM public.edges x
+         WHERE x.source_id = NEW.id AND x.source_type = 'agent'
+        UNION
+        SELECT x.id FROM public.edges x
+         WHERE x.target_id = NEW.id AND x.target_type = 'agent'
+         ORDER BY 1
+    LOOP
+        BEGIN
+            UPDATE public.edges e
+               SET owner_group_id    = m.g,
+                   visibility        = m.v,
+                   co_owner_group_id = m.co
+              FROM (
+                SELECT mm.id, d.g, mm.v, d.co
+                  FROM (
+                SELECT DISTINCT e2.id, e2.dg, e2.dco,
+                       CASE WHEN s.v = 'public' AND t.v = 'public'
+                                 THEN '00000000-0000-0000-0000-000000000000'::uuid
+                            WHEN s.v = 'public' THEN t.g
+                            WHEN t.v = 'public' THEN s.g
+                            ELSE s.g END AS g,
+                       CASE WHEN s.v = 'public' AND t.v = 'public'
+                                 THEN 'public'::character varying(16)
+                            ELSE 'group'::character varying(16) END AS v,
+                       CASE WHEN s.v = 'group' AND t.v = 'group' AND s.g <> t.g
+                                 THEN t.g
+                            ELSE NULL END AS co
+                  FROM (SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
+                               x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
+                          FROM public.edges x
+                         WHERE x.id = v_edge) e2
+                  -- LIMIT 1: each function is estimated at 1000 rows (470, section A).
+                  CROSS JOIN LATERAL (
+                    SELECT n.g, n.v
+                      FROM public.epigraph_node_tenancy(e2.source_id, e2.source_type) n LIMIT 1) s
+                  CROSS JOIN LATERAL (
+                    SELECT n.g, n.v
+                      FROM public.epigraph_node_tenancy(e2.target_id, e2.target_type) n LIMIT 1) t
+                  ) mm
+                  CROSS JOIN LATERAL (
+                    SELECT k.g, k.co
+                      FROM public.epigraph_edge_declared_meet(mm.dg, mm.dco, mm.v, mm.g, mm.co) k
+                     LIMIT 1) d
+              ) m
+             WHERE e.id = m.id
+               AND m.g IS NOT NULL
+               AND m.v = 'group'
+               AND (e.owner_group_id, e.visibility, e.co_owner_group_id)
+                   IS DISTINCT FROM (m.g, m.v, m.co);
+        EXCEPTION WHEN foreign_key_violation THEN
+            NULL;
+        END;
+    END LOOP;
     RETURN NULL;
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_agent_edges_follow() FROM PUBLIC;

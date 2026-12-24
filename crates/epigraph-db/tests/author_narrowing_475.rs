@@ -352,7 +352,182 @@ const PRINCIPAL_ARMS: &[(&str, &str)] = &[
     ("paper_ingest_records", "ingested_by"),
     ("paper_ingest_records", "human_id"),
     ("workflow_executions", "created_by"),
+    ("agent_identity_links", "approved_by"),
+    ("agent_identity_links", "revoked_by"),
+    ("agent_keys", "revoked_by"),
+    ("group_invitations", "invited_by"),
+    ("group_invitations", "invitee_agent_id"),
+    ("groups", "created_by_agent_id"),
+    ("person_team_groups", "created_by"),
+    ("instance_admins", "granted_by"),
+    ("passkey_enrollments", "person_agent_id"),
+    ("team_authority_readers", "agent_id"),
+    ("elevated_access", "person_agent_id"),
+    ("elevation_sessions", "person_agent_id"),
+    ("elevation_tickets", "person_agent_id"),
+    ("pending_admin_acts", "proposed_by"),
+    ("admin_borrow_acts", "caller"),
+    ("admin_borrow_acts", "server_agent"),
+    ("claim_versions", "created_by"),
+    ("claims", "retired_by"),
+    ("claims", "candidate_decided_by"),
+    ("edges", "candidate_decided_by"),
+    ("match_candidates", "decided_by"),
+    ("claim_withdrawals", "retired_by"),
+    ("claim_withdrawals", "reverted_by"),
+    ("mass_functions", "retracted_by"),
+    ("evidence_visibility_pins", "pinned_by"),
+    ("privatization_plans", "created_by"),
+    ("privatization_plans", "approved_by"),
+    ("privatization_plans", "dispatched_by"),
+    ("privatization_audit", "actor_agent_id"),
+    ("paper_correction_audit", "principal_id"),
+    ("paper_merges", "principal_id"),
+    ("workflow_outcome_reports", "reporter_id"),
+    ("bug_report_intake_marks", "reporter_id"),
+    ("activities", "agent_id"),
+    ("agent_spans", "agent_id"),
+    ("agent_spans", "user_id"),
+    ("agent_state_history", "agent_id"),
+    ("agent_state_history", "changed_by"),
+    ("agent_capabilities", "agent_id"),
+    ("recall_events", "agent_id"),
+    ("security_events", "agent_id"),
+    ("source_artifacts", "agent_id"),
+    ("tasks", "assigned_agent"),
+    ("webhook_subscriptions", "agent_id"),
 ];
+
+/// Foreign keys to `agents` that show no principal; 475's header has the reason
+/// for each.
+const NOT_COUNTED: &[(&str, &str)] = &[
+    ("agent_identity_links", "ingest_agent_id"),
+    ("agents", "parent_agent_id"),
+    ("events", "actor_id"),
+];
+
+/// Every foreign key to `agents` is read by the rule or is in [`NOT_COUNTED`].
+/// A new one fails here: add it to `epigraph_agent_principal_reason` (in a new
+/// migration) or to the list, with its reason.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_foreign_key_to_agents_is_counted_or_listed(pool: PgPool) {
+    let keys: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.conrelid::regclass::text, a.attname::text \
+           FROM pg_constraint c \
+           JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey) \
+          WHERE c.contype = 'f' AND c.confrelid = 'public.agents'::regclass",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("foreign keys");
+    let listed = |t: &str, c: &str, list: &[(&str, &str)]| list.contains(&(t, c));
+    let missing: Vec<_> = keys
+        .iter()
+        .filter(|(t, c)| !listed(t, c, PRINCIPAL_ARMS) && !listed(t, c, NOT_COUNTED))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "neither counted nor listed: {missing:?}"
+    );
+    for (t, c) in NOT_COUNTED {
+        assert!(
+            keys.iter().any(|(kt, kc)| kt == t && kc == c),
+            "{t}.{c} is no foreign key to agents any more"
+        );
+        assert!(!listed(t, c, PRINCIPAL_ARMS), "{t}.{c} is in both lists");
+    }
+}
+
+/// The rule's columns on the tables that grow with the graph have an index
+/// that a maintenance session's lookup can use under row security.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_rule_reads_no_large_table_whole(pool: PgPool) {
+    for (table, column, index) in [
+        (
+            "mass_functions",
+            "source_agent_id",
+            "idx_mass_functions_source_agent",
+        ),
+        (
+            "mass_functions",
+            "retracted_by",
+            "idx_mass_functions_retracted_by",
+        ),
+        ("claims", "retired_by", "idx_claims_retired_by"),
+        (
+            "claims",
+            "candidate_decided_by",
+            "idx_claims_candidate_decided_by",
+        ),
+        (
+            "edges",
+            "candidate_decided_by",
+            "idx_edges_candidate_decided_by",
+        ),
+        (
+            "privatization_audit",
+            "actor_agent_id",
+            "idx_privatization_audit_actor",
+        ),
+    ] {
+        let plan = fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+            sqlx::query("SET enable_seqscan = off")
+                .execute(&mut *conn)
+                .await
+                .expect("set");
+            let plan: Vec<String> = sqlx::query_scalar(&format!(
+                "EXPLAIN SELECT 1 FROM public.{table} x WHERE x.{column} = '{WORLD}'"
+            ))
+            .fetch_all(&mut *conn)
+            .await
+            .expect("explain");
+            sqlx::query("RESET enable_seqscan")
+                .execute(&mut *conn)
+                .await
+                .expect("reset");
+            (conn, plan.join("\n"))
+        })
+        .await;
+        assert!(plan.contains(index), "{table}.{column}: {plan}");
+    }
+}
+
+/// The guard waits for a transaction that is adding a row with a foreign key
+/// to the agent, and then counts that row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_guard_waits_for_a_row_in_flight(pool: PgPool) {
+    let (_, g) = fixture::seed_agent_with_group(&pool, "flight-g").await;
+    let node = author(&pool, "Row In Flight").await;
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(
+        "INSERT INTO activities (activity_type, started_at, agent_id) \
+         VALUES ('fixture', now(), $1)",
+    )
+    .bind(node)
+    .execute(&mut *tx)
+    .await
+    .expect("an uncommitted act");
+    let narrowing = tokio::spawn({
+        let pool = pool.clone();
+        async move { re_scope(&pool, node, Some(g), false).await }
+    });
+    for _ in 0..100 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("activity");
+        if waiting || narrowing.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tx.commit().await.expect("commit the act");
+    assert_refused(narrowing.await.expect("join"), "AGN01");
+    assert_eq!(scope_of(&pool, node).await, None);
+}
 
 /// Write one row of `table` that names `node` in `column` and nothing else:
 /// the table's own constraints are taken off first, in the transaction the
@@ -544,6 +719,109 @@ async fn a_node_named_from_outside_the_group_is_refused(pool: PgPool) {
     re_scope(&pool, n, Some(g), false)
         .await
         .expect("a revoked link names nobody");
+}
+
+/// Each group an edge names, in its tuple or its declaration, counts on its
+/// own; so does the far end's group. The world and the reserved owner do not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_group_an_edge_names_counts_on_its_own(pool: PgPool) {
+    let (_, g) = fixture::seed_agent_with_group(&pool, "named-g").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "named-h").await;
+    let node = author(&pool, "Named Case").await;
+    let own = paper(&pool, "group", g).await;
+    let theirs = paper(&pool, "group", h).await;
+    let e = edge(&pool, (node, "agent"), (own, "paper"), "authored").await;
+    let no = None::<Uuid>;
+    // (owner, co-owner, declared owner, declared co-owner, far end), counted.
+    for (row, want) in [
+        ((g, no, no, no, own), 0),
+        ((h, no, no, no, own), 1),
+        ((g, Some(h), no, no, own), 1),
+        ((g, no, Some(h), no, own), 1),
+        ((g, no, no, Some(h), own), 1),
+        ((g, no, no, no, theirs), 1),
+        ((WORLD, no, no, no, own), 0),
+        ((g, Some(NOBODY), no, no, own), 0),
+    ] {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL session_replication_role = 'replica'")
+            .execute(&mut *tx)
+            .await
+            .expect("no triggers");
+        sqlx::query(
+            "UPDATE edges SET owner_group_id = $2, co_owner_group_id = $3, \
+                    visibility = CASE WHEN $2 = $7 THEN 'public' ELSE 'group' END, \
+                    declared_owner_group_id = $4, declared_co_owner_group_id = $5, \
+                    target_id = $6 WHERE id = $1",
+        )
+        .bind(e)
+        .bind(row.0)
+        .bind(row.1)
+        .bind(row.2)
+        .bind(row.3)
+        .bind(row.4)
+        .bind(WORLD)
+        .execute(&mut *tx)
+        .await
+        .expect("the row as named");
+        let n: i64 = sqlx::query_scalar("SELECT public.epigraph_agent_foreign_references($1, $2)")
+            .bind(node)
+            .bind(g)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("count");
+        assert_eq!(n, want, "{row:?}");
+        tx.rollback().await.expect("rollback");
+    }
+}
+
+/// The reference count takes the node at either end of an edge. A group's own
+/// private edge to a public agent does not count, nor does a child node of the
+/// same group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reference_count_takes_both_ends_and_leaves_the_groups_own(pool: PgPool) {
+    let (a, g) = fixture::seed_agent_with_group(&pool, "count-g").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "count-h").await;
+    let count = |n: Uuid| {
+        let pool = pool.clone();
+        async move {
+            fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+                let c: i64 =
+                    sqlx::query_scalar("SELECT public.epigraph_agent_foreign_references($1, $2)")
+                        .bind(n)
+                        .bind(g)
+                        .fetch_one(&mut *conn)
+                        .await
+                        .expect("count");
+                (conn, c)
+            })
+            .await
+        }
+    };
+    let n = author(&pool, "Target Case").await;
+    let public = paper(&pool, "public", WORLD).await;
+    edge(&pool, (public, "paper"), (n, "agent"), "authored").await;
+    assert_eq!(count(n).await, 1, "the node as an edge's target");
+
+    let n = author(&pool, "Private Edge Case").await;
+    let own = declared(&pool, n, (a, "agent"), g, None).await;
+    assert_eq!(tuple(&pool, own).await, t(g, None), "fixture");
+    assert_eq!(count(n).await, 0, "the group's own private edge");
+
+    let n = author(&pool, "Parent Of Own Case").await;
+    for (name, owner, want) in [("Own Child", g, 0), ("Other Child", h, 1)] {
+        let child = author(&pool, name).await;
+        re_scope(&pool, child, Some(owner), false)
+            .await
+            .expect("a child node of a group");
+        sqlx::query("UPDATE agents SET parent_agent_id = $2 WHERE id = $1")
+            .bind(child)
+            .bind(n)
+            .execute(&pool)
+            .await
+            .expect("child");
+        assert_eq!(count(n).await, want, "{name}");
+    }
 }
 
 /// A held edge shows its declared owner and the reserved group only; the
@@ -845,13 +1123,119 @@ async fn a_declared_edge_is_held_and_restored_through_both_followers(pool: PgPoo
     assert_eq!(tuple(&pool, plain).await, t(g, None));
 }
 
+/// No follower makes an edge public. When the change leaves both ends public,
+/// the edge keeps the group it has, whichever end the row is, and for each of
+/// the three tables.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_that_leaves_both_ends_public_leaves_the_edge(pool: PgPool) {
+    let (_, g) = fixture::seed_agent_with_group(&pool, "both-public-g").await;
+    let node = author(&pool, "Widened Author").await;
+    let other = author(&pool, "Public Author").await;
+    let mine = paper(&pool, "group", g).await;
+    let open = paper(&pool, "public", WORLD).await;
+    let plan = workflow(&pool, g).await;
+    re_scope(&pool, node, Some(g), false).await.expect("narrow");
+    let edges = [
+        edge(&pool, (node, "agent"), (open, "paper"), "authored").await,
+        edge(&pool, (open, "paper"), (node, "agent"), "mentions").await,
+        edge(&pool, (other, "agent"), (mine, "paper"), "authored").await,
+        edge(&pool, (mine, "paper"), (other, "agent"), "mentions").await,
+        edge(&pool, (other, "agent"), (plan, "workflow"), "authored").await,
+        edge(&pool, (plan, "workflow"), (other, "agent"), "mentions").await,
+    ];
+    for e in edges {
+        assert_eq!(tuple(&pool, e).await, t(g, None), "before");
+    }
+    re_scope(&pool, node, None, false).await.expect("widen");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(
+        "SELECT set_config('epigraph.paper_widening_act', \
+                           pg_current_xact_id()::text || ':' || $1::text, true)",
+    )
+    .bind(mine.to_string())
+    .execute(&mut *tx)
+    .await
+    .expect("406's act");
+    for (table, id) in [("papers", mine), ("workflows", plan)] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET visibility = 'public', owner_group_id = $2 WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(WORLD)
+        .execute(&mut *tx)
+        .await
+        .expect("made public");
+    }
+    tx.commit().await.expect("commit");
+    for (i, e) in edges.into_iter().enumerate() {
+        assert_eq!(tuple(&pool, e).await, t(g, None), "edge {i}");
+    }
+}
+
+/// An edge whose other end is gone keeps its tuple, and stops neither the move
+/// nor the node's other edges. A public node with a public one is not narrowed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dangling_edge_does_not_stop_a_move(pool: PgPool) {
+    let (_, g) = fixture::seed_agent_with_group(&pool, "dangle-g").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "dangle-h").await;
+    let node = author(&pool, "Dangling Case").await;
+    let public = author(&pool, "Dangling Public").await;
+    re_scope(&pool, node, Some(g), false).await.expect("narrow");
+    let doc = paper(&pool, "group", g).await;
+    let mut gone = Vec::new();
+    // On both sides of the live edge in id order, whatever the ids are.
+    for n in [node, node, node, public] {
+        let lost = paper(
+            &pool,
+            if n == node { "group" } else { "public" },
+            if n == node { g } else { WORLD },
+        )
+        .await;
+        gone.push((
+            lost,
+            edge(&pool, (n, "agent"), (lost, "paper"), "authored").await,
+        ));
+    }
+    let live = edge(&pool, (node, "agent"), (doc, "paper"), "authored").await;
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = 'replica'")
+        .execute(&mut *tx)
+        .await
+        .expect("no triggers");
+    for (lost, _) in &gone {
+        sqlx::query("DELETE FROM papers WHERE id = $1")
+            .bind(lost)
+            .execute(&mut *tx)
+            .await
+            .expect("lose the paper");
+    }
+    tx.commit().await.expect("commit");
+    re_scope(&pool, node, Some(h), true)
+        .await
+        .expect("the move passes");
+    assert_eq!(tuple(&pool, live).await, t(h, Some(g)));
+    for (_, e) in &gone[..3] {
+        assert_eq!(tuple(&pool, *e).await, t(g, None), "kept");
+    }
+    assert_refused(re_scope(&pool, public, Some(g), false).await, "AGN02");
+}
+
 /// The three followers are one statement over one oracle: they differ in the
-/// endpoint type, the words of the refusal and 368's opt-out only.
+/// endpoint type, the words of the refusal and 368's opt-out only, and the
+/// agents' runs it one edge at a time.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_followers_read_the_oracle_and_differ_in_the_type_only(pool: PgPool) {
     let statement = |src: String, ty: &str| {
         let from = src.find("UPDATE public.edges e").expect("the re-meet");
-        src[from..].replace(&format!("'{ty}'"), "'<type>'")
+        let to = from + src[from..].find(';').expect("its end");
+        let sql = src[from..to]
+            .replace(&format!("'{ty}'"), "'<type>'")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (head, rest) = sql.split_once("FROM (SELECT x.id").expect("the edges");
+        let (edges, tail) = rest.split_once(") e2 ").expect("their end");
+        (format!("{head}{tail}"), edges.to_string())
     };
     let mut bodies = Vec::new();
     for (name, ty) in [
@@ -873,8 +1257,11 @@ async fn the_followers_read_the_oracle_and_differ_in_the_type_only(pool: PgPool)
         assert!(!src.contains("LEFT JOIN"), "{name} reads no table itself");
         bodies.push(statement(src, ty));
     }
-    assert_eq!(bodies[0], bodies[1]);
-    assert_eq!(bodies[0], bodies[2]);
+    assert_eq!(bodies[1], bodies[2]);
+    assert_eq!(bodies[0].0, bodies[1].0);
+    assert!(bodies[0]
+        .1
+        .ends_with("FROM public.edges x WHERE x.id = v_edge"));
 }
 
 // =====================================================================
@@ -915,13 +1302,14 @@ fn repo_file(rel: &str) -> String {
     .unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
-/// Every function (definition, owner, ACL) and trigger of the schema.
+/// Every function (definition, owner, ACL), trigger and index of the schema.
 async fn catalog(pool: &PgPool) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT 'f ' || p.oid::regprocedure::text || ' ' || md5(pg_get_functiondef(p.oid)) || ' ' \
                 || p.proowner::regrole::text || ' ' || coalesce(p.proacl::text, '-') \
            FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.prokind = 'f' \
          UNION ALL SELECT 't ' || pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal \
+         UNION ALL SELECT 'i ' || indexdef FROM pg_indexes WHERE schemaname = 'public' \
          ORDER BY 1",
     )
     .fetch_all(pool)
@@ -935,10 +1323,13 @@ async fn the_475_undo_returns_the_catalog_and_475_re_applies(pool: PgPool) {
     let before = catalog(&pool).await;
     migrate_to(&pool, 475).await;
     let at_475 = catalog(&pool).await;
+    let added: Vec<&String> = at_475.iter().filter(|l| !before.contains(l)).collect();
+    let kinds = |k: &str| added.iter().filter(|l| l.starts_with(k)).count();
+    // Four new functions and the two re-stated ones.
     assert_eq!(
-        at_475.len(),
-        before.len() + 6,
-        "four functions, two triggers"
+        (kinds("f "), kinds("t "), kinds("i ")),
+        (6, 2, 6),
+        "{added:#?}"
     );
     let undo = repo_file("docs/runbooks/475-undo.sql");
     for run in ["first", "second"] {
@@ -955,6 +1346,109 @@ async fn the_475_undo_returns_the_catalog_and_475_re_applies(pool: PgPool) {
             .expect("475 applies again");
         assert_eq!(catalog(&pool).await, at_475);
     }
+    // Over a follower that is neither body, 475 and its undo change nothing.
+    let body: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('public.epigraph_paper_edges_follow()'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("body");
+    sqlx::raw_sql(&body.replacen("BEGIN", "BEGIN -- re-stated", 1))
+        .execute(&pool)
+        .await
+        .expect("a later body");
+    for file in [
+        "migrations/475_author_node_narrowing.sql",
+        "docs/runbooks/475-undo.sql",
+    ] {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let e = sqlx::raw_sql(&repo_file(file))
+            .execute(&mut *conn)
+            .await
+            .expect_err("another body");
+        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
+        let db = e.as_database_error().expect("a database refusal");
+        assert_eq!(db.code().as_deref(), Some("55000"), "{file}: {db}");
+        assert!(db.message().contains("epigraph_paper_edges_follow"), "{db}");
+    }
+    sqlx::raw_sql(&body)
+        .execute(&pool)
+        .await
+        .expect("475's body");
+    // An INVALID index, or another one, under one of the six names is
+    // refused, not kept.
+    for sql in [
+        "UPDATE pg_index SET indisvalid = false \
+          WHERE indexrelid = 'public.idx_claims_retired_by'::regclass",
+        "DROP INDEX idx_claims_retired_by; \
+         CREATE INDEX idx_claims_retired_by ON claims (retired_by);",
+    ] {
+        sqlx::raw_sql(sql)
+            .execute(&pool)
+            .await
+            .expect("another index");
+        let e = sqlx::raw_sql(&repo_file("migrations/475_author_node_narrowing.sql"))
+            .execute(&pool)
+            .await
+            .expect_err("not 475's index");
+        let db = e.as_database_error().expect("a database refusal");
+        assert_eq!(db.code().as_deref(), Some("55000"), "{sql}: {db}");
+        assert!(db.message().contains("idx_claims_retired_by"), "{db}");
+    }
+}
+
+/// Every undo that drops a table or a column the principal rule reads is named
+/// in 475-undo's ORDER, or refuses while 475 stands.
+#[test]
+fn the_undo_names_every_older_one_that_breaks_the_rule() {
+    let own = repo_file("docs/runbooks/475-undo.sql");
+    let order = &own[own.find("-- ORDER:").expect("ORDER")..own.find("BEGIN;").expect("BEGIN")];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks");
+    let mut found = 0;
+    for entry in std::fs::read_dir(dir).expect("runbooks") {
+        let name = entry
+            .expect("entry")
+            .file_name()
+            .into_string()
+            .expect("name");
+        let Some(number) = name
+            .strip_suffix("-undo.sql")
+            .filter(|n| n.parse::<u32>().is_ok_and(|n| n < 475))
+        else {
+            continue;
+        };
+        let sql = repo_file(&format!("docs/runbooks/{name}"))
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let breaks = sql.split(';').any(|statement| {
+            let words: Vec<&str> = statement
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|w| !w.is_empty())
+                .collect();
+            // Every name after a `DROP TABLE`, the first after a `DROP COLUMN`.
+            let dropped = |kind: &str, name: &str| {
+                words.windows(2).enumerate().any(|(i, w)| {
+                    w == ["DROP", kind]
+                        && words[i + 2..]
+                            .iter()
+                            .take_while(|w| **w != "DROP")
+                            .filter(|w| !["IF", "EXISTS", "public"].contains(*w))
+                            .take(if kind == "TABLE" { usize::MAX } else { 1 })
+                            .any(|w| *w == name)
+                })
+            };
+            PRINCIPAL_ARMS
+                .iter()
+                .any(|(t, c)| dropped("TABLE", t) || words.contains(t) && dropped("COLUMN", c))
+        });
+        if breaks {
+            found += 1;
+            assert!(order.contains(number), "{name} is not in 475-undo's ORDER");
+        }
+    }
+    assert!(found >= 20, "the scan found {found} only");
 }
 
 /// The undos 475's must run before refuse while it stands, and change nothing;

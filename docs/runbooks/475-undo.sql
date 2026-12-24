@@ -11,6 +11,7 @@
 --     `agents_edges_follow_tenancy` and the functions
 --     `epigraph_agents_narrowing_guard`, `epigraph_agent_edges_follow`,
 --     `epigraph_agent_foreign_references` and `epigraph_agent_principal_reason`;
+--   * drops 475's six indexes (section 0 of the migration);
 --   * re-states 406's `epigraph_paper_edges_follow` and 368's
 --     `epigraph_workflow_edges_follow` byte for byte (`CREATE OR REPLACE` keeps
 --     their owner and ACL);
@@ -23,7 +24,12 @@
 -- migration, never a re-run of 475.
 --
 -- ORDER: run it BEFORE 470's, 406's, 405's and 368's undos, which refuse while
--- 475 stands. Idempotent.
+-- 475 stands. Also BEFORE any of these, which do not refuse: each drops a table
+-- or a column that `epigraph_agent_principal_reason` reads, and while 475 stands
+-- every later narrowing then fails (42P01 or 42703, nothing changed):
+--   439, 431, 417, 398, 395, 376, 371, 366, 357, 356, 272, 263, 221, 166,
+--   149, 130, 127, 125, 124.
+-- Idempotent.
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
@@ -55,6 +61,12 @@ DROP FUNCTION IF EXISTS public.epigraph_agents_narrowing_guard();
 DROP FUNCTION IF EXISTS public.epigraph_agent_edges_follow();
 DROP FUNCTION IF EXISTS public.epigraph_agent_foreign_references(uuid, uuid);
 DROP FUNCTION IF EXISTS public.epigraph_agent_principal_reason(uuid);
+DROP INDEX IF EXISTS public.idx_mass_functions_source_agent;
+DROP INDEX IF EXISTS public.idx_mass_functions_retracted_by;
+DROP INDEX IF EXISTS public.idx_claims_retired_by;
+DROP INDEX IF EXISTS public.idx_claims_candidate_decided_by;
+DROP INDEX IF EXISTS public.idx_edges_candidate_decided_by;
+DROP INDEX IF EXISTS public.idx_privatization_audit_actor;
 
 -- 406's body, verbatim.
 CREATE OR REPLACE FUNCTION public.epigraph_paper_edges_follow()
