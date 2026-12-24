@@ -1503,8 +1503,10 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "mark_duplicate",
         &[
             "ClaimRepository::mark_duplicate_act_attributed_conn",
-            "ProvenanceRepository::append_conn",
             "admin_session_or_deferral",
+            // The dedup's `provenance_log` row, on the act's own caller-stamped
+            // transaction, before its commit.
+            "record_mark_duplicate",
         ],
     ),
     // gated (`write_target_of`, both claims) then write: the retraction act
