@@ -14,7 +14,7 @@ use epigraph_cli::bridge::candidates::{
 };
 use epigraph_cli::bridge::components::{compute_components, ComponentSummary};
 use epigraph_cli::rerank::{
-    find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig,
+    find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig, RerankReport,
 };
 
 const USAGE: &str = r#"
@@ -41,6 +41,11 @@ OPTIONS:
   --report-out <PATH>        JSON report path (else stdout)
   --limit <N>                Cap LLM evaluations
   -h, --help                 Show this message
+
+EXIT STATUS:
+  1 when the pipeline failed, a model call failed or gave no readable answer,
+  or an accepted edge could not be written. In the last two cases the report is
+  written first (rerank.complete is false).
 "#;
 
 #[derive(Debug)]
@@ -247,6 +252,11 @@ async fn main() {
 
     let elapsed = started.elapsed();
     eprintln!("Done in {:.2}s", elapsed.as_secs_f64());
+
+    if report.rerank.as_ref().is_some_and(|r| !r.complete) {
+        eprintln!("ERROR: the rerank is incomplete; see `rerank` in the report");
+        std::process::exit(1);
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -260,14 +270,6 @@ struct Report {
     rerank: Option<RerankReport>,
     duration_ms: u128,
     apply: bool,
-}
-
-#[derive(serde::Serialize)]
-struct RerankReport {
-    candidates_evaluated: usize,
-    llm_accepted: usize,
-    edges_created: usize,
-    duration_ms: u128,
 }
 
 async fn run_pipeline(pool: &PgPool, args: &Args) -> Result<Report, String> {
@@ -369,12 +371,7 @@ async fn run_pipeline(pool: &PgPool, args: &Args) -> Result<Report, String> {
 
     let rerank = match candidates {
         Some(c) => match rerank_candidates(pool, c, &config).await {
-            Ok(s) => Some(RerankReport {
-                candidates_evaluated: s.candidates_evaluated,
-                llm_accepted: s.llm_accepted,
-                edges_created: s.edges_created,
-                duration_ms: s.duration_ms,
-            }),
+            Ok(s) => Some(RerankReport::from(&s)),
             Err(e) => return Err(format!("rerank: {e}")),
         },
         None => None,

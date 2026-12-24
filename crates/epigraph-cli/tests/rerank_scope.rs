@@ -260,6 +260,30 @@ async fn a_pair_retired_after_the_read_is_not_sent(pool: PgPool) {
     assert_eq!(edges, vec![c.open]);
 }
 
+/// An accepted edge the database refuses is counted on its own, and makes the
+/// run incomplete.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_edge_makes_the_run_incomplete(pool: PgPool) {
+    let c = corpus(&pool).await;
+    table_of(&pool, &[c.open]).await;
+    let model = Recorder::register(None);
+    let config = model.config();
+    let found = {
+        let mut conn = pool.acquire().await.unwrap();
+        find_candidates_from_table(&mut conn, "scope_pairs", &config)
+            .await
+            .unwrap()
+    };
+    sqlx::query("ALTER TABLE edges ADD CONSTRAINT refuse_all CHECK (false) NOT VALID")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let summary = rerank_candidates(&pool, found, &config).await.unwrap();
+    assert_eq!((summary.llm_accepted, summary.edges_created), (1, 0));
+    assert_eq!((summary.edge_failures, summary.errors), (1, 1));
+    assert!(!summary.is_complete());
+}
+
 /// The check is made per batch, not once per run.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_pair_retired_during_the_run_is_not_sent(pool: PgPool) {

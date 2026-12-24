@@ -19,7 +19,7 @@ use epigraph_cli::bridge::candidates::{
 use epigraph_cli::bridge::components::{compute_components, ComponentSummary};
 use epigraph_cli::bridge::spine::{compute_spine_destination, SpineUmbrella};
 use epigraph_cli::rerank::{
-    find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig,
+    find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig, RerankReport,
 };
 
 const USAGE: &str = r#"
@@ -50,6 +50,12 @@ OPTIONS:
   --report-out <PATH>        JSON report path (else stdout).
   --limit <N>                Per-component LLM evaluation cap.
   -h, --help
+
+EXIT STATUS:
+  1 when the sweep failed, or, after the report, when a component has an `error`
+  or an incomplete rerank (rerank.complete is false): a model call failed or
+  gave no readable answer, or an accepted edge could not be written. A component
+  with nothing to propose is `skipped`, which is not a failure.
 "#;
 
 #[derive(Debug)]
@@ -297,6 +303,15 @@ async fn main() {
         elapsed.as_secs_f64(),
         report.components.len()
     );
+
+    let failed = report.components.iter().filter(|c| c.failed()).count();
+    if failed > 0 {
+        eprintln!(
+            "ERROR: {failed} of {} components failed or are incomplete; see the report",
+            report.components.len()
+        );
+        std::process::exit(1);
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -329,16 +344,16 @@ struct ComponentReport {
     candidates_count: usize,
     spine_top_umbrellas: Vec<SpineUmbrella>,
     rerank: Option<RerankReport>,
+    /// Why there was nothing to do for this component. Not a failure.
+    skipped: Option<String>,
     error: Option<String>,
     duration_ms: u128,
 }
 
-#[derive(serde::Serialize)]
-struct RerankReport {
-    candidates_evaluated: usize,
-    llm_accepted: usize,
-    edges_created: usize,
-    duration_ms: u128,
+impl ComponentReport {
+    fn failed(&self) -> bool {
+        self.error.is_some() || self.rerank.as_ref().is_some_and(|r| !r.complete)
+    }
 }
 
 async fn run_sweep(pool: &PgPool, args: &Args) -> Result<SweepReport, String> {
@@ -454,9 +469,10 @@ async fn process_component(
                 candidates_count: 0,
                 spine_top_umbrellas: Vec::new(),
                 rerank: None,
-                error: Some(
+                skipped: Some(
                     "source component has no public, current level-3 atoms with embeddings".into(),
                 ),
+                error: None,
                 duration_ms: started.elapsed().as_millis(),
             }
         }
@@ -469,6 +485,7 @@ async fn process_component(
                 candidates_count: 0,
                 spine_top_umbrellas: Vec::new(),
                 rerank: None,
+                skipped: None,
                 error: Some(format!("source atoms: {e}")),
                 duration_ms: started.elapsed().as_millis(),
             }
@@ -484,6 +501,7 @@ async fn process_component(
                 candidates_count: 0,
                 spine_top_umbrellas: Vec::new(),
                 rerank: None,
+                skipped: None,
                 error: Some(
                     "target component has no public, current level-3 atoms with embeddings".into(),
                 ),
@@ -499,6 +517,7 @@ async fn process_component(
                 candidates_count: 0,
                 spine_top_umbrellas: Vec::new(),
                 rerank: None,
+                skipped: None,
                 error: Some(format!("target atoms: {e}")),
                 duration_ms: started.elapsed().as_millis(),
             }
@@ -513,6 +532,7 @@ async fn process_component(
             candidates_count,
             spine_top_umbrellas: spine,
             rerank: None,
+            skipped: None,
             error: Some(error),
             duration_ms: started.elapsed().as_millis(),
         };
@@ -593,12 +613,7 @@ async fn process_component(
     // Step 4b: rerank the materialized candidates on the pool.
     let rerank = match candidates {
         Some(c) => match rerank_candidates(pool, c, &config).await {
-            Ok(s) => Some(RerankReport {
-                candidates_evaluated: s.candidates_evaluated,
-                llm_accepted: s.llm_accepted,
-                edges_created: s.edges_created,
-                duration_ms: s.duration_ms,
-            }),
+            Ok(s) => Some(RerankReport::from(&s)),
             Err(e) => return fail(candidates_count, spine, format!("rerank: {e}")),
         },
         None => None,
@@ -611,6 +626,7 @@ async fn process_component(
         candidates_count,
         spine_top_umbrellas: spine,
         rerank,
+        skipped: None,
         error: None,
         duration_ms: started.elapsed().as_millis(),
     }

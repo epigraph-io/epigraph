@@ -95,6 +95,9 @@ pub struct RerankSummary {
     pub edges_created: usize,
     /// Per-batch errors (LLM failures, edge insert failures, missing entries).
     pub errors: usize,
+    /// Accepted pairs whose edge could not be checked or written. Also counted
+    /// in `errors`.
+    pub edge_failures: usize,
     /// Wall-clock duration of the rerank loop.
     pub duration_ms: u128,
     /// First accepted pair whose relationship is `contradicts`.
@@ -141,6 +144,58 @@ impl RerankSummary {
             *out.entry(d.reason.as_str()).or_insert(0) += 1;
         }
         out
+    }
+
+    /// Whether the run did what it was asked: every batch got an answer that
+    /// could be read, and every accepted edge was written.
+    ///
+    /// The bridge programs exit 1 when it did not. Not the same as
+    /// `errors == 0`, which also counts single pairs the model left out of, or
+    /// answered wrongly in, an otherwise readable answer.
+    pub fn is_complete(&self) -> bool {
+        self.edge_failures == 0
+            && !self
+                .per_pair_discards
+                .iter()
+                .any(|d| d.reason.is_batch_lost())
+    }
+}
+
+/// What `bridge_component` and `bridge_sweep` report about one rerank.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RerankReport {
+    pub candidates_evaluated: usize,
+    /// Pairs left out before their model call ([`RerankSummary::out_of_scope`]).
+    pub out_of_scope: usize,
+    pub llm_accepted: usize,
+    pub llm_rejected: usize,
+    pub edges_created: usize,
+    pub edge_failures: usize,
+    /// Pairs without a verdict, plus `edge_failures`.
+    pub errors: usize,
+    /// Pairs without a verdict, by reason ([`RerankSummary::discard_breakdown`]).
+    /// A pair the model left out of a readable answer has no reason, so it is
+    /// in `errors` only.
+    pub no_verdict: std::collections::BTreeMap<&'static str, usize>,
+    /// [`RerankSummary::is_complete`].
+    pub complete: bool,
+    pub duration_ms: u128,
+}
+
+impl From<&RerankSummary> for RerankReport {
+    fn from(s: &RerankSummary) -> Self {
+        Self {
+            candidates_evaluated: s.candidates_evaluated,
+            out_of_scope: s.out_of_scope,
+            llm_accepted: s.llm_accepted,
+            llm_rejected: s.llm_rejected,
+            edges_created: s.edges_created,
+            edge_failures: s.edge_failures,
+            errors: s.errors,
+            no_verdict: s.discard_breakdown(),
+            complete: s.is_complete(),
+            duration_ms: s.duration_ms,
+        }
     }
 }
 
@@ -722,11 +777,13 @@ async fn rerank_inner(
                             }
                             Err(e) => {
                                 summary.errors += 1;
+                                summary.edge_failures += 1;
                                 eprintln!("    ERROR creating edge: {e}");
                             }
                         },
                         Err(e) => {
                             summary.errors += 1;
+                            summary.edge_failures += 1;
                             eprintln!("    ERROR checking edge existence: {e}");
                         }
                     }
@@ -997,6 +1054,41 @@ mod tests {
                 d.reason.as_str()
             );
         }
+    }
+
+    /// A lost batch or a lost edge makes a run incomplete; a pair the model
+    /// left out, or one bad entry in a readable answer, does not.
+    #[test]
+    fn a_run_is_complete_unless_a_batch_or_an_edge_was_lost() {
+        let batch = [candidate(), candidate()];
+        let answered = |json| interpret_batch_response(&batch, &json);
+        let bad_entry = serde_json::json!([
+            {"pair_index": 0, "valid": true, "relationship": "causes",
+             "strength": 0.7, "rationale": "r"}
+        ]);
+        for (complete, interpretation) in [
+            (true, answered(serde_json::json!([]))),
+            (true, answered(bad_entry)),
+            (false, answered(serde_json::json!({"verdicts": []}))),
+            (
+                false,
+                interpret_failed_batch(&batch, DiscardReason::BatchCallFailed),
+            ),
+            (
+                false,
+                interpret_failed_batch(&batch, DiscardReason::ScopeCheckFailed),
+            ),
+        ] {
+            let discards = format!("{:?}", interpretation.discards);
+            let summary = summarize(vec![interpretation]);
+            assert_eq!(summary.errors, 2);
+            assert_eq!(summary.is_complete(), complete, "{discards}");
+        }
+        let edge_lost = RerankSummary {
+            edge_failures: 1,
+            ..RerankSummary::default()
+        };
+        assert!(!edge_lost.is_complete());
     }
 
     /// Accumulate batches into a `RerankSummary` the way `rerank_inner` does,

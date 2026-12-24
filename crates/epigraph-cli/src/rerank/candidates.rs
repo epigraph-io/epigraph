@@ -142,6 +142,15 @@ impl DiscardReason {
         }
     }
 
+    /// Whether the reason means the whole batch went without an answer that
+    /// could be read, as opposed to a bad entry in one that could.
+    pub fn is_batch_lost(self) -> bool {
+        matches!(
+            self,
+            Self::BatchCallFailed | Self::ScopeCheckFailed | Self::ResponseNotArray
+        )
+    }
+
     /// Whether the reason is a statement about one identified pair (`true`) or
     /// about the whole batch (`false`).
     ///
