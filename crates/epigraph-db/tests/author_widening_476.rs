@@ -2635,6 +2635,8 @@ fn told(rows: &Value, names: &[(Uuid, &str)]) -> Vec<String> {
 #[derive(Clone, Copy)]
 enum Unseen {
     CreditsTheOrganizationsAuthor,
+    /// The credit alone is hidden: it is on a claim the person reads.
+    CreditsTheAuthorOnOurClaim,
     IsAlsoTheSharedAuthors,
     RecordsAnotherOrcid,
     ReplacesTheAuthor,
@@ -2650,9 +2652,27 @@ async fn unseen_work_changes_nothing(pool: &PgPool, case: Unseen) {
         let (h, gh) = fixture::seed_human_operator(pool, &format!("{tag}-h")).await;
         let theirs = fixture::seed_group_claim(pool, h, gh, &format!("{tag} theirs")).await;
         let their_paper = paper(pool, &format!("10.5555/{tag}-h"), "group", gh).await;
-        let (r, names) = if matches!(case, Unseen::CreditsTheOrganizationsAuthor) {
+        let on_ours = matches!(case, Unseen::CreditsTheAuthorOnOurClaim);
+        let (r, names) = if on_ours || matches!(case, Unseen::CreditsTheOrganizationsAuthor) {
             let x = public_author(pool, &format!("{tag}-x"), None, &format!("Pub {hidden}")).await;
-            if hidden {
+            let other = fixture::seed_group_claim(pool, g, gg, &format!("{tag} other")).await;
+            if hidden && on_ours {
+                // Declared to the other group as well as ours.
+                let by: Uuid = sqlx::query_scalar(
+                    "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                         relationship, visibility, owner_group_id, co_owner_group_id) \
+                     VALUES ($1, 'agent', $2, 'claim', 'AUTHORED', 'group', $3, $4) RETURNING id",
+                )
+                .bind(x)
+                .bind(other)
+                .bind(gg)
+                .bind(gh)
+                .fetch_one(pool)
+                .await
+                .expect("a credit declared to two groups");
+                assert_eq!(reads(pool, &[gg], "claims", &[other]).await, 1);
+                assert_eq!(reads(pool, &[gg], "edges", &[by]).await, 0);
+            } else if hidden {
                 credited(pool, x, theirs, None).await;
             }
             let c = fixture::seed_group_claim(pool, g, gg, &format!("{tag} ours")).await;
@@ -2700,6 +2720,11 @@ async fn unseen_work_changes_nothing(pool: &PgPool, case: Unseen) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_unseen_credit_does_not_change_the_organizations_answer(pool: PgPool) {
     unseen_work_changes_nothing(&pool, Unseen::CreditsTheOrganizationsAuthor).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unseen_credit_on_a_claim_one_reads_does_not_change_the_answer(pool: PgPool) {
+    unseen_work_changes_nothing(&pool, Unseen::CreditsTheAuthorOnOurClaim).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
