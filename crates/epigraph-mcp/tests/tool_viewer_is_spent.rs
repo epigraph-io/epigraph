@@ -1170,11 +1170,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // personal group is recognised) and asks `resolve_visibility_choice`, the
     // caller's OWN write authority (definers bound to the caller as
     // principal, migration 346); `gate` reads the item through the viewer
-    // first (404).
+    // first (404). authority: for a ruling, `require_human_operator`
+    // (migration 122's `epigraph_is_human_operator` on the caller's id: a
+    // boolean, on the caller's viewer-stamped read).
     (
         "epigraph-service/src/rulings_docket/record.rs",
         "gate",
-        &["team_gate"],
+        &["require_human_operator", "team_gate"],
     ),
     // stamped: the tenancy of the ruling claim this request just read through
     // the viewer, on the same write transaction.
@@ -1186,11 +1188,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: the ruling's `derived_from` edges to the legacy claims it
     // restates (backlog e1223f7a), on the transaction stamped from the caller
     // after `require_readable_legacy` read each legacy claim through the
-    // viewer; the edge trigger and WITH CHECK decide them.
+    // viewer; the edge trigger and WITH CHECK decide them. authority:
+    // `require_human_operator`, as in `gate`, asked again on that transaction.
     (
         "epigraph-service/src/rulings_docket/record.rs",
         "record_ruling_on",
-        &["link_legacy"],
+        &["link_legacy", "require_human_operator"],
     ),
     // untenanted: the caller's own agent row (its key, when no API signer
     // attests). write: the new item's labels and the caller's `AUTHORED`
@@ -1244,16 +1247,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "docket_put_dossier",
         &["claim_helper::begin_author_stamped_tx_for"],
     ),
-    // opener: `claim_helper::begin_author_stamped_tx_for`; authority:
-    // `record::require_human_operator` (migration 122's `epigraph_is_human_operator` on the
-    // caller's id: a boolean, on the caller's viewer-stamped read).
+    // opener: `claim_helper::begin_author_stamped_tx_for` (the operator check
+    // is the core's: `gate` and `record_ruling_on`).
     (
         "docket.rs",
         "docket_record_ruling",
-        &[
-            "claim_helper::begin_author_stamped_tx_for",
-            "record::require_human_operator",
-        ],
+        &["claim_helper::begin_author_stamped_tx_for"],
     ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`,
     // `ds_divergence::record_divergence`; opener: `claim_helper::begin_author_stamped_tx`;

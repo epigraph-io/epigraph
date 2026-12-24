@@ -1519,6 +1519,7 @@ undocumented, not anonymous.
 | `POST /api/v1/ingest/paper`, `POST /api/v1/ingest/paper-url` | `claims:admin` | **403**. With the scope, a `source` that is not an arXiv id or arXiv DOI is **400** and an unknown body field (such as the removed `output_dir`) is **422**, before any file is written. |
 | `POST /api/v1/analyze/unconstrained` | `claims:admin` | **403**, checked before the body is parsed, so no provider call is made. |
 | `POST /api/v1/groups`, `POST /api/v1/communities` | `groups:write` | 403 |
+| `POST /api/v1/rulings/docket/:item_id/ruling` | `claims:write` **and** a registered human operator's own token | **403** for an agent client's token (even one naming the operator), a delegated run token, and a person not registered with `epigraph-operator register-human-operator`. The dossier route asks for `claims:write` only. |
 | `POST`/`DELETE /api/v1/groups/:id/members`, `POST /api/v1/communities/:id/members` | `groups:admin` **and** live membership | 403 |
 | `DELETE /api/v1/communities/:id/members/:perspective_id` | `groups:admin` **and** live membership, or the caller's own perspective | 403 |
 
