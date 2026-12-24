@@ -1532,6 +1532,32 @@ async fn a_revocation_upstream_did_not_answer_is_repeated() {
     assert_eq!(revoked(&app).await, twice, "done once upstream answered");
 }
 
+/// The write grant's revocation alone fails: it is repeated too.
+#[tokio::test]
+async fn a_write_grant_whose_revocation_failed_is_tried_again() {
+    let app = app().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/revoke"))
+        .and(|req: &wiremock::Request| String::from_utf8_lossy(&req.body).contains("w1"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&app.upstream)
+        .await;
+    mount_revoke(&app, ResponseTemplate::new(200)).await;
+    let hour = Utc::now() + Duration::hours(1);
+    let sid = app.state.sessions.create("a1".into(), "r1".into(), hour);
+    grant_write(&app, &sid, "w1");
+    end_session(&app.state, &sid).unwrap().await.unwrap();
+
+    settle_sessions(&app.state).await;
+    let calls = revoked(&app).await;
+    let of_grant = calls.iter().filter(|(token, _)| token == "w1").count();
+    assert_eq!(of_grant, 2, "{calls:?}");
+    settle_sessions(&app.state).await;
+    assert_eq!(revoked(&app).await, calls, "done once it succeeded");
+}
+
 /// A browser that goes away during its sign-out still has every token revoked.
 #[tokio::test]
 async fn an_abandoned_logout_still_revokes_every_token() {
@@ -1697,13 +1723,18 @@ async fn a_refresh_whose_answer_was_lost_ends_the_session() {
 /// pair when it does. A session with no refresh pending is left alone.
 #[tokio::test]
 async fn a_failed_refresh_is_repeated_and_the_session_survives_an_outage() {
-    for outage in [503, 429] {
+    for outage in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(429),
+        ResponseTemplate::new(408),
+        ResponseTemplate::new(200).set_body_string("not a token answer"),
+    ] {
         let app = app().await;
         let hour = Utc::now() + Duration::hours(1);
         let sid = app.state.sessions.create("a1".into(), "r1".into(), hour);
         let idle = app.state.sessions.create("b1".into(), "s1".into(), hour);
         any_token_call()
-            .respond_with(ResponseTemplate::new(outage))
+            .respond_with(outage.clone())
             .up_to_n_times(3)
             .with_priority(1)
             .mount(&app.upstream)
@@ -1726,7 +1757,7 @@ async fn a_failed_refresh_is_repeated_and_the_session_survives_an_outage() {
         assert_eq!(
             (s.access_token.as_str(), s.refresh_token.as_str()),
             ("a2", "r2"),
-            "{outage}"
+            "{outage:?}"
         );
         settle_sessions(&app.state).await;
         assert_eq!(token_calls(&app).await, 4, "nothing left to settle");

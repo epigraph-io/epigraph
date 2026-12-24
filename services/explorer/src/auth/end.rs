@@ -115,3 +115,41 @@ async fn settle_refresh(state: &AppState, id: &SessionId) {
         Ok(_) => tracing::debug!("an unanswered refresh was repeated; session kept"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, ENV_API_URL, ENV_PUBLIC_BASE_URL};
+    use chrono::Utc;
+    use std::collections::HashMap;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Upstream never answers: the tokens are kept for a repeat up to the
+    /// limit, and forgotten after it.
+    #[tokio::test]
+    async fn an_unanswered_revocation_is_given_up_after_the_limit() {
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&upstream)
+            .await;
+        let env = HashMap::from([
+            (ENV_PUBLIC_BASE_URL, "https://explorer.example.com".into()),
+            (ENV_API_URL, upstream.uri()),
+        ]);
+        let state = AppState::new(Config::from_lookup(|k| env.get(k).cloned()).unwrap()).unwrap();
+        let hour = Utc::now() + chrono::Duration::hours(1);
+        let id = state.sessions.create("a1".into(), "r1".into(), hour);
+        end_session(&state, &id).unwrap().await.unwrap();
+
+        let minute = Duration::from_secs(60);
+        state.sessions.backdate_end(&id, REVOKE_RETRY_FOR - minute);
+        settle_sessions(&state).await;
+        assert!(state.sessions.ended(&id).is_some(), "kept within the limit");
+        state.sessions.backdate_end(&id, minute);
+        settle_sessions(&state).await;
+        assert!(state.sessions.ended(&id).is_none(), "given up after it");
+        let calls = upstream.received_requests().await.unwrap().len();
+        assert_eq!(calls, 3, "tried once more before it is given up");
+    }
+}

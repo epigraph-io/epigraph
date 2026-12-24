@@ -324,6 +324,14 @@ impl SessionStore {
             .and_then(|e| e.ended_at.map(|at| (e.session.clone(), at)))
     }
 
+    /// Move an ended session's end `by` into the past.
+    #[cfg(test)]
+    pub(super) fn backdate_end(&self, id: &SessionId, by: std::time::Duration) {
+        let mut map = self.write();
+        let ended_at = map.get_mut(&id.0).unwrap().ended_at.as_mut().unwrap();
+        *ended_at = ended_at.checked_sub(by).unwrap();
+    }
+
     /// Forget an ended session. Hold its refresh lock: a rotated pair stored
     /// after the last look at the tokens would be lost otherwise.
     pub(super) fn forget_ended(&self, id: &SessionId) {
