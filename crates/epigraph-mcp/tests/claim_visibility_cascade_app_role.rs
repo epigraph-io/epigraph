@@ -3790,6 +3790,76 @@ async fn the_replay_reaches_the_stored_folds_of_a_compound_that_lost_its_input(p
     assert!(global.is_some_and(|g| !same(&g, &stale)));
 }
 
+/// A compound of another owner that takes evidence between the act and the
+/// replay: the fold that writes takes in the BBA the act could not replace.
+/// The replay leaves nothing of it, in the compound or in the claim it feeds,
+/// and keeps a compound's cache that is a fold of what the compound holds now.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_settles_a_compound_that_folded_an_input_it_replaces(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "window-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "window-owner").await;
+    let mut worlds = Vec::new();
+    for mass in [0.9, 0.1] {
+        let name = |n: &str| format!("{n} {mass}");
+        let from = write(&pool, &s, eve, &name("moved"), "private", None).await;
+        hide_input(&pool, &s, eve, from, mass).await;
+        let compound = write(&pool, &s, dora, &name("compound"), "public", None).await;
+        let part = write(&pool, &s, dora, &name("part"), "public", None).await;
+        decompose(&pool, compound, part).await;
+        let after = write(&pool, &s, dora, &name("after"), "public", None).await;
+        wire_refutation(&pool, from, dora, compound).await;
+        publicize(&pool, &s, eve, &[from])
+            .await
+            .expect("publicized");
+        support_through_mcp(&pool, &s, dora, compound).await;
+        wire_refutation(&pool, compound, dora, after).await;
+        worlds.push([from, compound, after]);
+    }
+    // `truth_value` is the evidence writer's, and no replay's.
+    let read = || async {
+        let mut read = Vec::new();
+        for ids in &worlds {
+            let mut world = Vec::new();
+            for id in &ids[1..] {
+                world.push(numbers(&pool, &s, eve, *id, false).await);
+            }
+            read.push(world);
+        }
+        read
+    };
+    let before = read().await;
+    for (one, other) in before[0].iter().zip(&before[1]) {
+        assert_ne!(one, other, "PREMISE: the fold took the old BBA in");
+    }
+    replay(&pool).await;
+    let settled = read().await;
+    assert_eq!(settled[0], settled[1]);
+
+    // A compound wired since holds the BBA of the new value, and its evidence
+    // folds that one: a replay that reaches it finds nothing to change.
+    let [from, ..] = worlds[0];
+    let compound = write(&pool, &s, dora, "a later compound", "public", None).await;
+    let part = write(&pool, &s, dora, "its part", "public", None).await;
+    decompose(&pool, compound, part).await;
+    wire_refutation(&pool, from, dora, compound).await;
+    refute_through_mcp(&pool, &s, dora, compound).await;
+    let folded = cache(&pool, compound).await;
+    assert!(!vacuous(&folded), "PREMISE: {folded:?}");
+    sqlx::query(
+        "INSERT INTO security_events (event_type, agent_id, success, details, created_at) \
+         SELECT event_type, agent_id, success, details, now() FROM security_events \
+          WHERE event_type = 'claim.publicized' AND details::text LIKE '%' || $1 || '%'",
+    )
+    .bind(from.to_string())
+    .execute(&pool)
+    .await
+    .expect("the same act again");
+    let again = replay(&pool).await;
+    assert_eq!((again.pending, again.applied), (1, 1), "PREMISE: {again:?}");
+    assert_eq!(cache(&pool, compound).await, folded);
+}
+
 /// Edges wired from a claim while an act on it runs. On a claim the act has
 /// locked, the wire waits and derives its BBA from the new value. On one the
 /// act does not know, the wire reads the value of before, and stores its BBA

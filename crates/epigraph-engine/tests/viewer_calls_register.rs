@@ -507,6 +507,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "settle_target",
         &["is_compound_target"],
     ),
+    // keyed: the same check of a claim the replay settles.
+    (
+        "retraction_cascade.rs",
+        "settle_rederived",
+        &["is_compound_target"],
+    ),
     // maintenance: the act's own audit row (which claims it moved, and when),
     // read by the replay on the maintenance connection.
     (

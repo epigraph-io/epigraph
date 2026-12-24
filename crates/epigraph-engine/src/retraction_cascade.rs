@@ -72,9 +72,11 @@
 //! neither refolded from the BBAs that remain nor vacated when none does, and
 //! the compound is reported under [`CascadeReport::unchanged`]. So a cache
 //! `update_with_evidence` wrote can still hold the influence of a BBA that is
-//! gone, until `update_with_evidence` writes it again or an act widens the
+//! gone, until `update_with_evidence` writes it again, an act widens the
 //! compound's audience
-//! ([`crate::edge_factor::recompute_widened_claim_cached_belief`]). Whether a
+//! ([`crate::edge_factor::recompute_widened_claim_cached_belief`]) or the
+//! replay of an act re-derives the compound's edges ([`settle_rederived`]).
+//! Whether a
 //! claim is a compound is decided on the whole graph, whatever the session can
 //! see ([`crate::compound_write_guard::is_compound`]).
 //!
@@ -108,8 +110,11 @@
 //! once, over a set of claims fixed and locked beforehand
 //! ([`lock_downstream`]). Inside a cycle one claim goes first; the claim that
 //! closes the cycle is refolded once more at the end and not followed again,
-//! so there a BBA can be one step behind. A compound's cache is kept here as everywhere
-//! in this cascade, so the walk stops at a compound that did not move itself.
+//! so there a BBA can be one step behind. An act keeps the cache of a compound
+//! that did not move itself, as this cascade does everywhere, and stops there.
+//! The replay judges it once the compound's edges have their new BBAs
+//! ([`settle_rederived`]): a cache that is no fold of the BBAs the compound
+//! holds is vacated, and the walk goes on from it.
 //!
 //! **What the act's caller cannot repair.** A target it cannot write (or an
 //! edge it cannot re-derive) keeps its BBA and its cache together, and one it
@@ -1939,7 +1944,7 @@ pub(crate) async fn cascade_after_widening(
             refold_moved_claim(&mut *conn, viewer, claim_id, &mut done).await?;
             true
         } else if due.remove(&claim_id) {
-            settle(&mut *conn, viewer, frame_id, claim_id, &mut done).await?;
+            settle_rederived(&mut *conn, viewer, frame_id, claim_id, walk, &mut done).await?;
             true
         } else {
             false
@@ -1958,7 +1963,7 @@ pub(crate) async fn cascade_after_widening(
         if acting.contains(&claim_id) {
             refold_moved_claim(&mut *conn, viewer, claim_id, &mut done).await?;
         } else {
-            settle(&mut *conn, viewer, frame_id, claim_id, &mut done).await?;
+            settle_rederived(&mut *conn, viewer, frame_id, claim_id, walk, &mut done).await?;
         }
     }
 
@@ -2349,6 +2354,27 @@ async fn settle(
         .await
         .map_err(|e| downstream_failed("refold a claim downstream", &e))?;
     done.settled.insert(claim_id);
+    Ok(())
+}
+
+/// [`settle`] a claim whose incoming edges have their BBAs again. The replay
+/// also judges a compound's cache then, as an act does for a compound that
+/// moved: evidence added since the act can have folded in a BBA that is
+/// replaced now. One that is no fold of what the compound holds is vacated.
+async fn settle_rederived(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    claim_id: Uuid,
+    walk: WideningWalk,
+    done: &mut Widened,
+) -> Result<(), String> {
+    settle(&mut *conn, viewer, frame_id, claim_id, done).await?;
+    if matches!(walk, WideningWalk::Replay) && is_compound_target(&mut *conn, claim_id).await? {
+        crate::edge_factor::settle_unrefolded_cache(&mut *conn, viewer, claim_id)
+            .await
+            .map_err(|e| downstream_failed("settle a compound's cache", &e))?;
+    }
     Ok(())
 }
 
