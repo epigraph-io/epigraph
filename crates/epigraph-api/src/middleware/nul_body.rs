@@ -10,8 +10,14 @@
 //! extractor yields the value. A handler that takes an optional body and
 //! succeeds without it keeps its answer, as it does for any malformed body.
 //!
-//! A raw `0x00` byte is not looked for: JSON does not allow one, and the parser
-//! already answers it `400`.
+//! Each router installs the layer inside the ones that set its response
+//! headers, and outside any other reader of the body. The OAuth router uses
+//! [`refuse_nul_oauth_body`]: its error has RFC 6749's shape, and a body that is
+//! not JSON is scanned as a form whatever its type, because `/oauth/token` and
+//! `/oauth/revoke` parse it so.
+//!
+//! A raw `0x00` byte is looked for in a form only: JSON does not allow one, and
+//! the parser already answers it `400`.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -34,7 +40,7 @@ use crate::errors::ApiError;
 enum Encoding {
     /// `\u0000`, where the backslash is not itself escaped.
     Json,
-    /// `%00`.
+    /// `%00`, or the byte itself.
     Form,
 }
 
@@ -66,6 +72,9 @@ impl Scanner {
             Encoding::Form => b"%00",
         };
         for &byte in chunk {
+            if byte == 0 && self.encoding == Encoding::Form {
+                return true;
+            }
             // In JSON the byte after a backslash belongs to its escape, so the
             // second backslash of `\\` starts nothing.
             let escaped = self.encoding == Encoding::Json && self.matched == 1;
@@ -82,11 +91,35 @@ impl Scanner {
     }
 }
 
+const REFUSAL: &str = "the request body contains a NUL character (U+0000), which cannot be stored";
+
 /// See the module text.
 pub async fn refuse_nul_body(request: Request, next: Next) -> Response {
     let Some(encoding) = Encoding::of(request.headers()) else {
         return next.run(request).await;
     };
+    scan(encoding, request, next, || ApiError::BadRequest {
+        message: REFUSAL.to_string(),
+    })
+    .await
+}
+
+/// [`refuse_nul_body`] for the OAuth router; see the module text.
+pub async fn refuse_nul_oauth_body(request: Request, next: Next) -> Response {
+    let encoding = Encoding::of(request.headers()).unwrap_or(Encoding::Form);
+    scan(encoding, request, next, || ApiError::OAuthGrantError {
+        error: "invalid_request",
+        description: REFUSAL.to_string(),
+    })
+    .await
+}
+
+async fn scan(
+    encoding: Encoding,
+    request: Request,
+    next: Next,
+    refusal: impl FnOnce() -> ApiError,
+) -> Response {
     let found = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&found);
     let mut scanner = Scanner {
@@ -107,11 +140,7 @@ pub async fn refuse_nul_body(request: Request, next: Next) -> Response {
     });
     let response = next.run(request).await;
     if found.load(Ordering::Relaxed) && !response.status().is_success() {
-        return ApiError::BadRequest {
-            message: "the request body contains a NUL character (U+0000), which cannot be stored"
-                .to_string(),
-        }
-        .into_response();
+        return refusal().into_response();
     }
     response
 }
@@ -145,11 +174,13 @@ mod tests {
         for body in [r#""\\u0000""#, r#""\\\\u0000""#, r#""u0000 %00 \u000A""#] {
             assert!(!finds(Encoding::Json, &[body]), "{body}");
         }
+        // Not JSON at all: left to the parser.
+        assert!(!finds(Encoding::Json, &["\"a\0b\""]));
     }
 
     #[test]
     fn a_form_nul_is_found_and_its_neighbours_are_not() {
-        for body in ["a=%00", "a=%%00", "a=%0%00"] {
+        for body in ["a=%00", "a=%%00", "a=%0%00", "a=x\0y", "a=%0\0"] {
             assert!(finds(Encoding::Form, &[body]), "{body}");
         }
         assert!(finds(Encoding::Form, &["a=%", "0", "0"]));

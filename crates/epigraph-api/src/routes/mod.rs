@@ -1452,6 +1452,11 @@ pub fn create_router_with_extensions(
             state.clone(),
             crate::middleware::elevated_access::record_elevated_access,
         ))
+        // Outside the recorder, which reads the body too and stores the names
+        // of its id fields.
+        .layer(middleware::from_fn(
+            crate::middleware::nul_body::refuse_nul_body,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
@@ -1595,6 +1600,9 @@ pub fn create_router_with_extensions(
     // The anonymous body limit (`ANONYMOUS_BODY_LIMIT`) is innermost, so it
     // overrides the global limit the merged router sets below.
     let public = public
+        .layer(middleware::from_fn(
+            crate::middleware::nul_body::refuse_nul_body,
+        ))
         .layer(DefaultBodyLimit::max(ANONYMOUS_BODY_LIMIT))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1634,6 +1642,9 @@ pub fn create_router_with_extensions(
             get(crate::oauth::protected_resource_metadata),
         )
         .route("/.well-known/jwks.json", get(crate::oauth::jwks_document))
+        .layer(middleware::from_fn(
+            crate::middleware::nul_body::refuse_nul_oauth_body,
+        ))
         // Anonymous, so held to `ANONYMOUS_BODY_LIMIT` rather than the
         // global limit the merged router sets below.
         .layer(DefaultBodyLimit::max(ANONYMOUS_BODY_LIMIT))
@@ -1659,9 +1670,6 @@ pub fn create_router_with_extensions(
         .merge(protected)
         .merge(public)
         .merge(oauth)
-        .layer(middleware::from_fn(
-            crate::middleware::nul_body::refuse_nul_body,
-        ))
         .layer(DefaultBodyLimit::max(state.config.max_request_size))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2036,6 +2044,9 @@ pub fn create_router_with_extensions(
     // The rate limiter sits inside the bearer layer, so it charges each
     // request to its verified principal (backlog bd5c0f40).
     let protected = extensions::mount_all(protected, extensions, &state)
+        .layer(middleware::from_fn(
+            crate::middleware::nul_body::refuse_nul_body,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
@@ -2080,6 +2091,9 @@ pub fn create_router_with_extensions(
     // The anonymous body limit (`ANONYMOUS_BODY_LIMIT`) is innermost, so it
     // overrides the global limit the merged router sets below.
     let public = public
+        .layer(middleware::from_fn(
+            crate::middleware::nul_body::refuse_nul_body,
+        ))
         .layer(DefaultBodyLimit::max(ANONYMOUS_BODY_LIMIT))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2114,6 +2128,9 @@ pub fn create_router_with_extensions(
             get(crate::oauth::protected_resource_metadata),
         )
         .route("/.well-known/jwks.json", get(crate::oauth::jwks_document))
+        .layer(middleware::from_fn(
+            crate::middleware::nul_body::refuse_nul_oauth_body,
+        ))
         // Anonymous, so held to `ANONYMOUS_BODY_LIMIT` rather than the
         // global limit the merged router sets below.
         .layer(DefaultBodyLimit::max(ANONYMOUS_BODY_LIMIT))
@@ -2139,9 +2156,6 @@ pub fn create_router_with_extensions(
         .merge(protected)
         .merge(public)
         .merge(oauth)
-        .layer(middleware::from_fn(
-            crate::middleware::nul_body::refuse_nul_body,
-        ))
         .layer(DefaultBodyLimit::max(state.config.max_request_size))
         .layer(middleware::from_fn_with_state(
             state.clone(),

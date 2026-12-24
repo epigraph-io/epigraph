@@ -513,15 +513,65 @@ async fn a_nul_in_a_request_body_is_400(pool_opts: PgPoolOptions, conn_opts: PgC
         .expect("request");
     assert_eq!(unauthenticated.status().as_u16(), 401);
 
-    let form = client
-        .post(format!("http://{}/oauth/token", w.addr))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body("grant_type=refresh_token&refresh_token=a%00b")
-        .send()
-        .await
-        .expect("request");
-    let status = form.status().as_u16();
-    let text = form.text().await.expect("body");
-    assert_eq!(status, 400, "{text}");
-    assert!(text.contains("NUL character"), "{text}");
+    // The OAuth router answers in its own error shape, with the headers its
+    // every response carries, for each spelling a form or JSON body has.
+    let form = Some("application/x-www-form-urlencoded");
+    let oauth: [(&str, Option<&str>, &[u8]); 8] = [
+        (
+            "token",
+            form,
+            b"grant_type=refresh_token&refresh_token=a%00b",
+        ),
+        (
+            "token",
+            form,
+            b"grant_type=client_credentials&client_id=a\0b",
+        ),
+        (
+            "token",
+            None,
+            b"grant_type=client_credentials&client_id=a%00b",
+        ),
+        (
+            "token",
+            Some("text/plain"),
+            b"grant_type=client_credentials&client_id=a%00b",
+        ),
+        ("revoke", form, b"token=a%00b"),
+        ("authorize/consent", form, b"ticket=a%00b&decision=allow"),
+        ("authorize/consent", form, b"ticket=a\0b&decision=allow"),
+        (
+            "register",
+            Some("application/json"),
+            br#"{"client_name":"a\u0000b","redirect_uris":["https://client.example/cb"]}"#,
+        ),
+    ];
+    for (path, content_type, body) in oauth {
+        let what = format!("{path} {content_type:?} {}", body.escape_ascii());
+        let mut request = client
+            .post(format!("http://{}/oauth/{path}", w.addr))
+            .body(body);
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        let response = request.send().await.expect("request");
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let text = response.text().await.expect("body");
+        assert_eq!(status, 400, "{what}: {text}");
+        let answer: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(answer["error"], "invalid_request", "{what}: {text}");
+        let description = answer["error_description"].as_str().unwrap_or_default();
+        assert!(description.contains("NUL character"), "{what}: {text}");
+        for (name, value) in [
+            ("content-security-policy", "frame-ancestors 'none'"),
+            ("x-frame-options", "DENY"),
+            ("cache-control", "no-store"),
+            ("pragma", "no-cache"),
+            ("referrer-policy", "no-referrer"),
+        ] {
+            let got = headers.get(name).and_then(|v| v.to_str().ok());
+            assert_eq!(got, Some(value), "{what}: {name}");
+        }
+    }
 }
