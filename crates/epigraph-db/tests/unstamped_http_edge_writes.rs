@@ -86,17 +86,11 @@
 //! writing edges of their own) is not counted here. On the request paths those
 //! repo edges are now signed at INSERT (backlog `dae795f8`); signing does not
 //! stamp them.
-//! The unseen set includes `cross_source.rs::decide_candidate`'s promote, which left
-//! this register in U012 WITHOUT being stamped: its matcher edge (claim -> claim,
-//! in D8 scope) is written inside `MatchCandidateRepo::promote_if_pending`, on
-//! the same transaction as the candidate's status flip, still on the raw pool
-//! the repo was built from. Its disposition is unchanged (OPERATOR
-//! CONFIRMATION: the MCP `decide_match_candidate` promote writes the same matcher
-//! edge on its unstamped pool, so stamping the HTTP side alone would split the
-//! matcher edges' owner by surface; the matcher retirement path retracts them
-//! administratively either way). The
-//! raw-pool handler that reaches it is in `no_unscoped_pool.rs`'s per-file
-//! register, which is where its stamping is tracked.
+//! `cross_source.rs::decide_candidate`'s promote was in that unseen set from
+//! U012 until migration 482: its matcher edge (claim -> claim) is written inside
+//! `MatchCandidateRepo::promote_if_pending_conn`, on the same transaction as the
+//! candidate's status flip, and that transaction is now the decider's
+//! (`AppState::write_as`), as on the MCP twin `decide_match_candidate`.
 //!
 //! # How a site is counted
 //!
@@ -143,8 +137,8 @@ const UNSTAMPED: &[(&str, usize)] = &[
     // transaction with the claim. 6 before the W12b revise, which stamped
     // `share_skill`'s and `forget_convention`'s in-scope edge statements.
     // `cross_source.rs` (1) left in U012: the promote's matcher edge moved into
-    // `MatchCandidateRepo::promote_if_pending`, still unstamped (module doc,
-    // "What this file does NOT see").
+    // `MatchCandidateRepo::promote_if_pending_conn`, on the decider's stamped
+    // transaction since migration 482.
     // R-50: moved here from RAW_INSERTS (its four raw INSERTs became
     // `EdgeRepository::create_signed` on the same raw pool); not new writes.
     // `experiment_loop.rs` (4) left with the D1127c-03 conversion: `create_experiment`,

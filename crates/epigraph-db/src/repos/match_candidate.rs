@@ -75,7 +75,7 @@ impl UpsertOutcome {
     }
 }
 
-/// Outcome of a conditional decide ([`MatchCandidateRepo::promote_if_pending`],
+/// Outcome of a conditional decide ([`MatchCandidateRepo::promote_if_pending_conn`],
 /// [`MatchCandidateRepo::reject_if_pending`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecideOutcome {
@@ -165,7 +165,7 @@ impl MatchCandidateRepo {
     ///
     /// The discriminator is `decided_at`, not `status != 'pending'`, because
     /// only the decide and retire writers ([`Self::set_status`],
-    /// [`Self::promote_if_pending`], [`Self::reject_if_pending`] and the
+    /// [`Self::promote_if_pending_conn`], [`Self::reject_if_pending`] and the
     /// retirement's `mark_retired_on`) write `decided_at`, while the matcher
     /// itself writes `status = 'rejected'` with `decided_at` NULL. Keying on status would
     /// freeze matcher-set rejections forever and defeat re-scoring.
@@ -183,7 +183,7 @@ impl MatchCandidateRepo {
     /// that was about to be overwritten.
     ///
     /// A re-score of a still-`pending` row can still land between a promote's
-    /// read and its write; [`Self::promote_if_pending`] is conditional on the
+    /// read and its write; [`Self::promote_if_pending_conn`] is conditional on the
     /// verdict the promote read, so that promote is refused
     /// ([`DecideOutcome::VerdictChanged`]) rather than writing an edge whose
     /// polarity the row no longer supports.
@@ -429,10 +429,9 @@ impl MatchCandidateRepo {
     ///   paragraph); one found refuses the promote with
     ///   [`DecideOutcome::StructuralEndpoint`]. The read runs on the caller's
     ///   connection and sees what that session's row security admits. On the
-    ///   MCP path that is the deciding agent's stamped transaction, whose
+    ///   request paths that is the decider's stamped transaction, whose
     ///   viewer-filtered `are_all_current` guard has already refused an
-    ///   endpoint the caller cannot read; the pool form reads as its pool's
-    ///   session does.
+    ///   endpoint the caller cannot read.
     ///
     /// - **A concurrent verdict re-score.** The caller resolved `relationship`
     ///   from the `verifier_verdict` it read (`read_verdict`), and
@@ -453,46 +452,19 @@ impl MatchCandidateRepo {
     /// `AlreadyDecided`, `VerdictChanged` or `StructuralEndpoint` nothing is
     /// written (the transaction rolls back).
     ///
+    /// # The connection
+    ///
+    /// The caller owns it, and it may already be inside a transaction (the flip
+    /// and the edge then run in a SAVEPOINT of it, and the caller's COMMIT is
+    /// what lands them). It must be stamped with the decider: the matcher edge
+    /// is a tenancy row, owned by its group-private endpoint's group, or, between
+    /// two public claims, by the group that owns the source claim (migration
+    /// 482). `edges_tenancy`'s `WITH CHECK` admits it only for a writer of that
+    /// group. Anyone else gets the database's refusal (`LNK01` between public
+    /// claims), the flip rolls back with it, and the candidate stays `pending`.
+    ///
     /// # Errors
     /// The query's error; a candidate that does not exist is `RowNotFound`.
-    pub async fn promote_if_pending(
-        &self,
-        key: Option<EdgeSigningKey<'_>>,
-        id: Uuid,
-        by: Option<Uuid>,
-        read_verdict: Option<&str>,
-        relationship: &str,
-        properties: serde_json::Value,
-    ) -> Result<DecideOutcome, DbError> {
-        let mut conn = self.pool.acquire().await?;
-        Self::promote_if_pending_conn(
-            &mut conn,
-            key,
-            id,
-            by,
-            read_verdict,
-            relationship,
-            properties,
-        )
-        .await
-    }
-
-    /// [`Self::promote_if_pending`] on a connection the caller owns, which may
-    /// already be inside a transaction (the flip and the edge then run in a
-    /// SAVEPOINT of it, and the caller's COMMIT is what lands them).
-    ///
-    /// # Why a connection form exists
-    ///
-    /// The matcher edge is a tenancy row: migration 070's trigger derives its
-    /// owner from the two claims it joins, so an edge touching a group-private
-    /// claim is owned by that group and `edges_tenancy`'s `WITH CHECK` admits it
-    /// only on a session stamped with a writer of that group. On the pool form's
-    /// plain checkout (an unstamped application session in production) that
-    /// promote is refused. A request path passes its author-stamped transaction
-    /// here instead (`epigraph-mcp` `tools/matching.rs::decide_match_candidate`).
-    ///
-    /// # Errors
-    /// As [`Self::promote_if_pending`].
     pub async fn promote_if_pending_conn(
         conn: &mut sqlx::PgConnection,
         key: Option<EdgeSigningKey<'_>>,
@@ -577,7 +549,7 @@ impl MatchCandidateRepo {
     /// The edge writers
     /// (`epigraph-api/src/routes/cross_source.rs::decide_candidate` and
     /// `epigraph-mcp/src/tools/matching.rs::decide_match_candidate`, both
-    /// through `MatchCandidateRepo::promote_if_pending` / `promote_if_pending_conn`
+    /// through `MatchCandidateRepo::promote_if_pending_conn`
     /// and `EdgeRepository::create_symmetric_if_absent_signed_conn`, and the
     /// matcher's auto-promote, `epigraph-engine/src/matching/policy.rs::write_edge`,
     /// through `EdgeRepository::create_symmetric_if_absent_conn`) never call
@@ -991,12 +963,12 @@ async fn require_privileged(conn: &mut sqlx::PgConnection, what: &str) -> Result
 ///
 /// The row lock serialises retirement against a concurrent decide and against
 /// a concurrent retire of the same row. A decide's write is
-/// [`MatchCandidateRepo::promote_if_pending`] / `reject_if_pending`: a decide
+/// [`MatchCandidateRepo::promote_if_pending_conn`] / `reject_if_pending`: a decide
 /// that arrives after this lock waits for it, re-reads the row as `stale` and
 /// is refused. A promote already in flight holds the row lock from its status
 /// flip until its edge INSERT commits (one transaction), so this `FOR UPDATE`
 /// waits for it, reads `promoted`, and the cascade below retracts the edge it
-/// wrote. (Before `promote_if_pending`, the flip and the INSERT were two
+/// wrote. (Before `promote_if_pending_conn`, the flip and the INSERT were two
 /// autocommit statements and a retirement could run between them, leaving the
 /// row `stale` with a live matcher edge.)
 ///

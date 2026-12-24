@@ -1225,6 +1225,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // promote arm's own `EdgeRepository::create_symmetric_if_absent(&state.db_pool, …)`:
     // the edge is now written inside `MatchCandidateRepo::promote_if_pending`,
     // on the same transaction as the status flip, through the repo's own pool.
+    // Since migration 482 that is the caller's `AppState::write_as` transaction
+    // (`promote_if_pending_conn`; the pool form is gone).
     // The rest of this note is the measurement that held the count at 7.
     //
     // UNCHANGED at 7, and that is a measurement rather than an omission.

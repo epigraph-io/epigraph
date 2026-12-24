@@ -723,7 +723,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "MatchCandidateRepo::get",
             "MatchCandidateRepo::get",
             "MatchCandidateRepo::new",
-            "MatchCandidateRepo::promote_if_pending",
+            "MatchCandidateRepo::promote_if_pending_conn",
             "MatchCandidateRepo::reject_if_pending",
             "admin_cascade::record_deferral",
         ],

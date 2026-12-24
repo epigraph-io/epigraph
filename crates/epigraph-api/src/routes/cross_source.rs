@@ -624,14 +624,18 @@ pub async fn decide_candidate(
             }
 
             // One transaction, conditional on the row still being `pending`
-            // with the verdict read above (`MatchCandidateRepo::promote_if_pending`):
+            // with the verdict read above (`MatchCandidateRepo::promote_if_pending_conn`):
             // `reject_if_decided` above is a read-then-gate check that two
             // concurrent decides can both pass, and this write is what decides
             // the race. A reject that commits first is never overwritten, a
             // retirement cannot slip between the status flip and the edge
             // INSERT, and a matcher re-score of the verdict `relationship` was
-            // resolved from refuses the promote instead of inverting it. The edge write
-            // runs on the repo's pool, so this handler adds no `db_pool` site.
+            // resolved from refuses the promote instead of inverting it.
+            //
+            // The transaction is stamped with the caller: the edge belongs to
+            // the group that owns its source claim (migration 482), so the
+            // database refuses a decider who does not write for that group
+            // (`LNK01`, 403) and the candidate stays `pending`.
             let props = serde_json::json!({
                 "candidate_id": id,
                 "score": row.score,
@@ -640,20 +644,22 @@ pub async fn decide_candidate(
                 "decided_by": decided_by,
                 "source": "cross_source_matcher",
             });
-            let outcome = repo
-                .promote_if_pending(
-                    state.edge_signing_key(),
-                    id,
-                    decided_by,
-                    row.verifier_verdict.as_deref(),
-                    relationship,
-                    props,
-                )
-                .await
-                .map_err(|e| ApiError::DatabaseError {
-                    message: e.to_string(),
-                })?;
+            let mut tx = state.write_as(&viewer, "decide_candidate").await?;
+            let outcome = epigraph_db::MatchCandidateRepo::promote_if_pending_conn(
+                &mut tx,
+                state.edge_signing_key(),
+                id,
+                decided_by,
+                row.verifier_verdict.as_deref(),
+                relationship,
+                props,
+            )
+            .await
+            .map_err(ApiError::from)?;
             refuse_if_lost_race(id, outcome)?;
+            tx.commit().await.map_err(|e| ApiError::DatabaseError {
+                message: e.to_string(),
+            })?;
         }
         "reject" => {
             reject_if_decided()?;
