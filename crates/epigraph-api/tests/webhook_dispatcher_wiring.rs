@@ -553,6 +553,60 @@ async fn events_beyond_the_preparation_limit_are_dropped() {
     assert_eq!(after.0, 257, "the room did not come back");
 }
 
+/// An event gives its preparation place back before it is sent, so events that
+/// wait on slow endpoints leave room for others.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_being_sent_hold_no_preparation_place() {
+    let pool = test_pool().await;
+    let answer_after = std::time::Duration::from_secs(60);
+    let sink = MockServer::start().await;
+    mount(&sink, SINK_A, 200, answer_after).await;
+    mount(&sink, SINK_B, 200, std::time::Duration::ZERO).await;
+    // Four principals with slow endpoints share as many events as may be
+    // prepared at once, each below its own limit of 100 pending deliveries.
+    let mut subs = Vec::new();
+    let mut slow = Vec::new();
+    for i in 0..4 {
+        let label = format!("slow-{i}");
+        let (agent, group) = fixture::seed_agent_with_group(&pool, &label).await;
+        let claim = fixture::seed_group_claim(&pool, agent, group, &label).await;
+        subs.push(sub_to(sink_url(&sink, SINK_A), agent));
+        slow.push(claim_submitted(claim, agent));
+    }
+    let (other, group) = fixture::seed_agent_with_group(&pool, "prompt").await;
+    let claim = fixture::seed_group_claim(&pool, other, group, "prompt").await;
+    subs.push(sub_to(sink_url(&sink, SINK_B), other));
+    let prompt = claim_submitted(claim, other);
+
+    let bus: SharedEventBus = Arc::new(epigraph_events::EventBus::new(1024));
+    let mut config = fast_config();
+    config.timeout = answer_after * 2;
+    let _dispatcher = start_webhook_dispatcher_with_egress(
+        &bus,
+        pool.clone(),
+        store_of(&subs),
+        config,
+        egress_resolving_to(&sink),
+    );
+    for i in 0..256 {
+        bus.publish(slow[i % slow.len()].clone())
+            .await
+            .expect("publish");
+    }
+
+    // Published again until it arrives: while the others are still being
+    // prepared it may be dropped. None of their sends is answered meanwhile.
+    let deadline = std::time::Instant::now() + answer_after / 2;
+    let mut arrived = 0;
+    while arrived == 0 && std::time::Instant::now() < deadline {
+        bus.publish(prompt.clone()).await.expect("publish");
+        arrived = hits_until(&sink, std::time::Duration::from_secs(1), |h| h.1 > 0)
+            .await
+            .1;
+    }
+    assert!(arrived > 0, "events being sent left no room to prepare one");
+}
+
 /// Deliveries beyond a principal's pending limit are reported as dropped, not
 /// queued.
 #[tokio::test(flavor = "multi_thread")]
