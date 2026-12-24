@@ -620,6 +620,18 @@ impl ClaimRepository {
                 })
             }
         }
+        // The head's link lock BEFORE the chain's row locks: a link writer
+        // holds the lock in share mode when it writes the head's belief, so a
+        // cascade holding the row and waiting for the lock would deadlock it.
+        // The chain is read again under the row locks; a head that changed in
+        // between gets its lock in `migrate_superseded_edges`.
+        if let Ok(chain) = canonical_chain(&mut tx, viewer, new_id, ChainLock::None).await? {
+            if let Some(&head) = chain.last() {
+                lock_repoint_destination(&mut tx, head).await?;
+                crate::repos::edge::EdgeRepository::lock_link_endpoint_for_repoint(&mut tx, head)
+                    .await?;
+            }
+        }
         let chain = match canonical_chain(&mut tx, viewer, new_id, ChainLock::ForShare).await? {
             Ok(chain) => chain,
             Err(why) => {
@@ -920,6 +932,47 @@ fn live_duplicate_on_destination_sql(
     )
 }
 
+/// SQL: a row of the CTE `movers` that sorts before the moved row states the
+/// same fact to every reader of the moved row (backlog 54ae8f50).
+///
+/// [`live_duplicate_on_destination_sql`] sees only what the destination held
+/// when the statement started, so two edges on the retired claim that state
+/// ONE fact would both pass it and both arrive. `movers` holds every edge the
+/// statement would otherwise move, locked, and exactly one row of each fact
+/// goes: the match on relationship and readers is that function's. Among
+/// twins the order is committed first (a candidate or rejected edge carries
+/// no belief, migration 417, so it never stands in for a committed one), then
+/// public, then oldest, then id. Both conditions are transitive, so the first
+/// row of a fact always moves and every reader of a row left behind reads it.
+///
+/// A symmetric relationship's reverse twin needs no arm here: it is the OTHER
+/// statement's row, and the second statement sees the first one's move.
+fn earlier_mover_states_it_sql(kept: &str, folded: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM movers t \
+                  WHERE t.id <> m.id AND t.{kept} = m.{kept} \
+                    AND (t.relationship = m.relationship \
+                         OR (lower(m.relationship) = ANY({folded}) \
+                             AND t.relationship IN (lower(m.relationship), \
+                                                    upper(m.relationship)))) \
+                    AND (t.visibility = 'public' \
+                         OR (t.visibility = m.visibility \
+                             AND t.owner_group_id IS NOT DISTINCT FROM m.owner_group_id \
+                             AND t.co_owner_group_id IS NOT DISTINCT FROM m.co_owner_group_id)) \
+                    AND (t.candidate_state = 'committed' \
+                         OR t.candidate_state = m.candidate_state) \
+                    AND (t.candidate_state <> 'committed', t.visibility <> 'public', \
+                         t.created_at, t.id) \
+                      < (m.candidate_state <> 'committed', m.visibility <> 'public', \
+                         m.created_at, m.id))"
+    )
+}
+
+/// The columns [`earlier_mover_states_it_sql`] and the re-points read from a
+/// mover.
+const MOVER_COLUMNS: &str = "id, source_id, target_id, relationship, visibility, \
+                             owner_group_id, co_owner_group_id, candidate_state, created_at";
+
 /// The two edge-migration statements of a supersession, unchecked: the
 /// callers ([`ClaimRepository::supersede_conn`],
 /// [`ClaimRepository::migrate_superseded_edges_conn`]) establish the privilege
@@ -965,7 +1018,12 @@ fn live_duplicate_on_destination_sql(
 /// every reader of the moved edge ([`live_duplicate_on_destination_sql`],
 /// `link_epistemic`'s idempotency rule as the moved edge's own tenancy would
 /// see it; backlog c7b9d39f): it stays on the retired claim, as history,
-/// instead of becoming a second copy of the fact on the head.
+/// instead of becoming a second copy of the fact on the head. Of two edges on
+/// the retired claim that state one fact to the same readers, one moves
+/// ([`earlier_mover_states_it_sql`]; backlog 54ae8f50) and the other stays the
+/// same way. A link filed against the head while this runs is serialized by
+/// the head's link lock (`EdgeRepository::lock_link_endpoint_for_repoint`):
+/// whichever takes it second sees the other's edge.
 ///
 /// Neither direction moves a RETRACTED edge (`valid_to` set): it is history
 /// about the retired claim, as the dedup and merge cascades already treat
@@ -1003,6 +1061,10 @@ async fn migrate_superseded_edges(
     // The incoming re-point below can move a workflow's `executes` edge onto
     // `onto`'s step lineage: serialize with an `evolve_step` of that lineage.
     lock_repoint_destination(&mut *conn, onto).await?;
+    // Then with every link writer that names `onto` (row, lineage key, link
+    // key: the row first, so a cascade queued behind an `evolve_step` of
+    // `onto` holds no key the evolve's own links need).
+    crate::repos::edge::EdgeRepository::lock_link_endpoint_for_repoint(&mut *conn, onto).await?;
     let weakening: Vec<String> = crate::repos::edge::WEAKENING_RELATIONSHIPS
         .iter()
         .map(|s| (*s).to_string())
@@ -1083,7 +1145,8 @@ async fn migrate_superseded_edges(
         .map(|s| (*s).to_string())
         .collect();
     let retarget_sql = format!(
-        "UPDATE edges SET target_id = $1 \
+        "WITH movers AS MATERIALIZED (\
+         SELECT {MOVER_COLUMNS} FROM edges \
          WHERE target_id = $2 AND target_type = 'claim' \
            AND valid_to IS NULL \
            AND lower(relationship) <> 'supersedes' \
@@ -1100,8 +1163,12 @@ async fn migrate_superseded_edges(
                     AND EXISTS (SELECT 1 FROM claims r \
                                  WHERE r.id = edges.source_id AND r.labels && $14)) \
            AND NOT {} \
-         RETURNING id",
+           FOR UPDATE) \
+         UPDATE edges SET target_id = $1 FROM movers m \
+          WHERE edges.id = m.id AND NOT {} \
+         RETURNING edges.id",
         live_duplicate_on_destination_sql("source_id", true, "$12", "$13"),
+        earlier_mover_states_it_sql("source_id", "$12"),
     );
     let retargeted: Vec<Uuid> = sqlx::query_scalar(&retarget_sql)
         .bind(onto)
@@ -1124,7 +1191,8 @@ async fn migrate_superseded_edges(
 
     // Migrate outgoing edges: redirect edges FROM old claim to come from new claim
     let resource_sql = format!(
-        "UPDATE edges SET source_id = $1 \
+        "WITH movers AS MATERIALIZED (\
+         SELECT {MOVER_COLUMNS} FROM edges \
          WHERE source_id = $2 AND source_type = 'claim' \
            AND valid_to IS NULL \
            AND lower(relationship) <> 'supersedes' \
@@ -1138,8 +1206,12 @@ async fn migrate_superseded_edges(
                     AND EXISTS (SELECT 1 FROM claims r \
                                  WHERE r.id = edges.target_id AND r.labels && $9)) \
            AND NOT {} \
-         RETURNING id",
+           FOR UPDATE) \
+         UPDATE edges SET source_id = $1 FROM movers m \
+          WHERE edges.id = m.id AND NOT {} \
+         RETURNING edges.id",
         live_duplicate_on_destination_sql("target_id", false, "$7", "$8"),
+        earlier_mover_states_it_sql("target_id", "$7"),
     );
     let resourced: Vec<Uuid> = sqlx::query_scalar(&resource_sql)
         .bind(onto)

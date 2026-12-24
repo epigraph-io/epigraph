@@ -2778,6 +2778,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          writer's own transaction. Reads nothing back and returns nothing.",
     ),
     (
+        "edge.rs",
+        "lock_link_endpoints",
+        "WRITE-PATH LOCK (backlog 54ae8f50), private to the create-or-get claim links: the shared \
+         half of the per-claim advisory link lock on both endpoints, on the writer's own \
+         transaction. Names no table, reads nothing back and returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_link_endpoint_for_repoint",
+        "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the supersession cascade: the \
+         exclusive half of the per-claim advisory link lock on the claim it re-points edges onto, \
+         on the cascade's own privileged transaction. Names no table, reads nothing back and \
+         returns nothing.",
+    ),
+    (
         "claim.rs",
         "lock_repoint_destination",
         "WRITE-PATH LOCK (backlog 449a2afb), private to the replacement cascades (supersede, \
@@ -6804,11 +6819,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
     // privileged: refuses unless the session is the privileged maintenance session, then
-    // re-points the superseded claim's edges to the head of the chain the spliced read admitted.
+    // re-points the superseded claim's edges to the head of the chain the spliced read admitted;
+    // the two locks are advisory or `FOR KEY SHARE`, on that head, and read nothing back.
     (
         "claim.rs",
         "migrate_superseded_edges_to_head_conn",
-        &["migrate_superseded_edges", "require_privileged_session"],
+        &[
+            "EdgeRepository::lock_link_endpoint_for_repoint",
+            "lock_repoint_destination",
+            "migrate_superseded_edges",
+            "require_privileged_session",
+        ],
     ),
     // session: as `search_by_embedding_scoped_in_space` (below): the novelty gate's kNN (backlog
     // b00aa40e).

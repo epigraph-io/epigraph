@@ -1,0 +1,440 @@
+//! Backlog 54ae8f50, race (a) of c7b9d39f: a supersession cascade never leaves
+//! two in-force edges stating one fact on the replacement.
+//!
+//! Two ways it could. Two edges on the RETIRED claim state one fact, and the
+//! check against the replacement's edges sees neither: exactly one moves (the
+//! committed one, then the public one, then the oldest), and only when the
+//! readers of the one left behind read it. Or a link is filed against the
+//! replacement while the cascade runs, and neither transaction sees the
+//! other's row: both take the replacement's link lock (the link in share
+//! mode, the cascade exclusively), so the second waits and sees the first's.
+//! Both orders are driven here on two connections, for a directional and a
+//! symmetric relationship.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use epigraph_core::{ClaimId, TruthValue};
+use epigraph_db::{ClaimRepository, EdgeRepository, SupersedeActor, SupersedeTool};
+use sqlx::{PgConnection, PgPool};
+use std::time::Duration;
+use uuid::Uuid;
+
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// A public claim authored by `agent`, owned by `group`.
+async fn claim_of(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let hash: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, $2, $3, 0.5, $4, true, 'public', $5)",
+    )
+    .bind(id)
+    .bind(format!("{content} {id}"))
+    .bind(&hash)
+    .bind(agent)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    id
+}
+
+/// A claim-to-claim edge written on the harness, stored byte-exact.
+async fn edge(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', $3) RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("seed {relationship} edge: {e}"))
+}
+
+/// `(source_id, target_id)` of each edge in `ids`, in that order.
+async fn ends(pool: &PgPool, ids: &[Uuid]) -> Vec<(Uuid, Uuid)> {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        out.push(
+            sqlx::query_as("SELECT source_id, target_id FROM edges WHERE id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .expect("edge"),
+        );
+    }
+    out
+}
+
+/// How many IN-FORCE edges `source -> target` carry `relationship`, in any
+/// ASCII case.
+async fn live_count(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND lower(relationship) = lower($3) \
+            AND (valid_to IS NULL OR valid_to > now())",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .fetch_one(pool)
+    .await
+    .expect("count")
+}
+
+/// The supersede act on the application role, stamped as `author`, committed.
+async fn supersede_act(pool: &PgPool, author: Uuid, group: Uuid, old: Uuid) -> Uuid {
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        sqlx::query(
+            "SELECT set_config('epigraph.principal_id', $1, false), \
+                    set_config('epigraph.group_ids', $2, false), \
+                    set_config('epigraph.writable_group_ids', $2, false)",
+        )
+        .bind(author.to_string())
+        .bind(group.to_string())
+        .execute(&mut *conn)
+        .await
+        .expect("stamp");
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+        let (new_id, _) = ClaimRepository::supersede_act_conn(
+            &mut tx,
+            None,
+            ClaimId::from_uuid(old),
+            &format!("a restatement of {old}"),
+            TruthValue::clamped(0.6),
+            "restated",
+            SupersedeActor::new(author, SupersedeTool::SupersedeClaim),
+        )
+        .await
+        .expect("the author's supersede act on the application role");
+        tx.commit().await.expect("commit");
+        sqlx::query(
+            "SELECT set_config('epigraph.principal_id', '', false), \
+                    set_config('epigraph.group_ids', '', false), \
+                    set_config('epigraph.writable_group_ids', '', false)",
+        )
+        .execute(&mut *conn)
+        .await
+        .expect("unstamp");
+        (conn, new_id)
+    })
+    .await
+}
+
+/// A claim-to-claim edge declared private to `group` (`visibility = 'group'`):
+/// the tenancy trigger keeps a declared narrowing on two public endpoints.
+async fn private_edge(
+    pool: &PgPool,
+    source: Uuid,
+    target: Uuid,
+    relationship: &str,
+    group: Uuid,
+) -> Uuid {
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id) \
+         VALUES ($1, 'claim', $2, 'claim', $3, 'group', $4) RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("seed private {relationship} edge: {e}"));
+    let stored: (String, Uuid) =
+        sqlx::query_as("SELECT visibility::text, owner_group_id FROM edges WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read the seeded edge");
+    assert_eq!(
+        stored,
+        ("group".to_string(), group),
+        "fixture: the edge is private"
+    );
+    id
+}
+
+/// The Supersede cascade's edge half, on the maintenance role, committed.
+async fn cascade(pool: &PgPool, old: Uuid, new: Uuid) {
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        ClaimRepository::migrate_superseded_edges_conn(&mut conn, old, new)
+            .await
+            .expect("supersede edge migration on the maintenance role");
+        (conn, ())
+    })
+    .await;
+}
+
+/// Make a committed edge a candidate. The state machine only goes the other
+/// way (417), so its trigger is off for this one statement.
+async fn as_candidate(pool: &PgPool, edge: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE edges SET candidate_state = 'candidate' WHERE id = $1")
+        .bind(edge)
+        .execute(&mut *tx)
+        .await
+        .expect("candidate edge");
+    tx.commit().await.unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn of_two_edges_stating_one_fact_the_oldest_moves(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "one-fact").await;
+    let a = claim_of(&pool, author, group, "A").await;
+    let b = claim_of(&pool, author, group, "B").await;
+    let c = claim_of(&pool, author, group, "C").await;
+    let x = claim_of(&pool, author, group, "X").await;
+    let y = claim_of(&pool, author, group, "Y").await;
+    let out = [
+        edge(&pool, a, b, "qualifies").await,
+        edge(&pool, a, b, "qualifies").await,
+        edge(&pool, a, b, "qualifies").await,
+    ];
+    let folded = [
+        edge(&pool, a, c, "SUPPORTS").await,
+        edge(&pool, a, c, "supports").await,
+    ];
+    let incoming = [
+        edge(&pool, x, a, "elaborates").await,
+        edge(&pool, x, a, "elaborates").await,
+    ];
+    // Not case-folded: two relationships, two facts.
+    let two_facts = [
+        edge(&pool, y, a, "REFINES").await,
+        edge(&pool, y, a, "refines").await,
+    ];
+    // One fact over the unordered pair, one row in each direction.
+    let both_ways = [
+        edge(&pool, y, a, "corroborates").await,
+        edge(&pool, a, y, "corroborates").await,
+    ];
+
+    let a2 = supersede_act(&pool, author, group, a).await;
+    cascade(&pool, a, a2).await;
+    cascade(&pool, a, a2).await;
+
+    assert_eq!(ends(&pool, &out).await, vec![(a2, b), (a, b), (a, b)]);
+    assert_eq!(ends(&pool, &folded).await, vec![(a2, c), (a, c)]);
+    assert_eq!(ends(&pool, &incoming).await, vec![(x, a2), (x, a)]);
+    assert_eq!(ends(&pool, &two_facts).await, vec![(y, a2), (y, a2)]);
+    assert_eq!(ends(&pool, &both_ways).await, vec![(y, a2), (a, y)]);
+    assert_eq!(live_count(&pool, a2, b, "qualifies").await, 1);
+}
+
+/// Whoever read the fact on the retired claim reads it on the replacement.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_edge_that_moves_is_read_by_every_reader_of_the_ones_that_stay(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "one-fact-ten").await;
+    let (_, g1) = fixture::seed_agent_with_group(&pool, "one-fact-g1").await;
+    let (_, g2) = fixture::seed_agent_with_group(&pool, "one-fact-g2").await;
+    let a = claim_of(&pool, author, group, "A").await;
+    let b = claim_of(&pool, author, group, "B").await;
+    let public_newer = [
+        private_edge(&pool, a, b, "qualifies", g1).await,
+        edge(&pool, a, b, "qualifies").await,
+    ];
+    let three = [
+        private_edge(&pool, a, b, "refines", g1).await,
+        private_edge(&pool, a, b, "refines", g2).await,
+        private_edge(&pool, a, b, "refines", g1).await,
+    ];
+    let state = [
+        edge(&pool, a, b, "elaborates").await,
+        edge(&pool, a, b, "elaborates").await,
+    ];
+    as_candidate(&pool, state[0]).await;
+    // The committed one is private: it cannot stand in for the public
+    // candidate, nor the candidate for it.
+    let crossed = [
+        edge(&pool, a, b, "specializes").await,
+        private_edge(&pool, a, b, "specializes", g1).await,
+    ];
+    as_candidate(&pool, crossed[0]).await;
+
+    let a2 = supersede_act(&pool, author, group, a).await;
+    cascade(&pool, a, a2).await;
+
+    assert_eq!(
+        ends(&pool, &public_newer).await,
+        vec![(a, b), (a2, b)],
+        "the public edge moves though the private one is older"
+    );
+    assert_eq!(
+        ends(&pool, &three).await,
+        vec![(a2, b), (a2, b), (a, b)],
+        "one per group"
+    );
+    assert_eq!(
+        ends(&pool, &state).await,
+        vec![(a, b), (a2, b)],
+        "the committed edge moves though the candidate is older"
+    );
+    assert_eq!(ends(&pool, &crossed).await, vec![(a2, b), (a2, b)]);
+}
+
+async fn advisory_waiters(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+         AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read pg_stat_activity")
+}
+
+/// `task` must stop on an advisory lock, not finish.
+async fn assert_queues<T>(pool: &PgPool, task: &tokio::task::JoinHandle<T>, what: &str) {
+    for _ in 0..200 {
+        assert!(!task.is_finished(), "{what} did not wait");
+        if advisory_waiters(pool).await > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{what} never queued on the link lock");
+}
+
+async fn finish<T>(task: tokio::task::JoinHandle<T>, what: &str) -> T {
+    tokio::time::timeout(DEADLINE, task)
+        .await
+        .unwrap_or_else(|_| panic!("{what} finishes once the other commits"))
+        .unwrap()
+}
+
+/// The link tools' create-or-get, by the relationship's kind.
+async fn link(conn: &mut PgConnection, from: Uuid, to: Uuid, rel: &str) -> (Uuid, bool) {
+    let r = if rel == "corroborates" {
+        EdgeRepository::create_symmetric_if_absent_row_conn(conn, from, to, rel, None, None, None)
+            .await
+    } else {
+        EdgeRepository::create_if_not_exists_conn(
+            conn, from, "claim", to, "claim", rel, None, None, None,
+        )
+        .await
+    };
+    let (row, created) = r.expect("link");
+    (row.id, created)
+}
+
+/// Order one: the link is written and not committed when the cascade starts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cascade_waits_for_a_link_in_flight_and_leaves_its_twin(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "link-first").await;
+    for rel in ["qualifies", "corroborates"] {
+        let a = claim_of(&pool, author, group, "A").await;
+        let b = claim_of(&pool, author, group, "B").await;
+        let old_edge = edge(&pool, a, b, rel).await;
+        let a2 = supersede_act(&pool, author, group, a).await;
+
+        let mut linker = pool.begin().await.unwrap();
+        let (filed, created) = link(&mut linker, a2, b, rel).await;
+        assert!(created, "PREMISE: nothing on A2 yet");
+        let p = pool.clone();
+        let task = tokio::spawn(async move { cascade(&p, a, a2).await });
+        assert_queues(&pool, &task, "the cascade").await;
+        linker.commit().await.unwrap();
+        finish(task, "the cascade").await;
+
+        assert_eq!(
+            ends(&pool, &[old_edge, filed]).await,
+            vec![(a, b), (a2, b)],
+            "{rel}: the cascade saw the committed link and left the twin on A"
+        );
+    }
+}
+
+/// Order two: the cascade has moved the edge and not committed when the link
+/// is filed. A link that names another claim does not wait.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_waits_for_a_cascade_in_flight_and_returns_the_moved_edge(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "cascade-first").await;
+    for rel in ["qualifies", "corroborates"] {
+        let a = claim_of(&pool, author, group, "A").await;
+        let b = claim_of(&pool, author, group, "B").await;
+        let c = claim_of(&pool, author, group, "C").await;
+        let old_edge = edge(&pool, a, b, rel).await;
+        let a2 = supersede_act(&pool, author, group, a).await;
+
+        let mut open = pool.begin().await.unwrap();
+        ClaimRepository::migrate_superseded_edges_conn(&mut open, a, a2)
+            .await
+            .expect("cascade");
+        let mut elsewhere = pool.begin().await.unwrap();
+        let free = link(&mut elsewhere, b, c, rel);
+        assert!(
+            tokio::time::timeout(DEADLINE, free)
+                .await
+                .expect("no wait")
+                .1,
+            "a link between two other claims is written while the cascade is open"
+        );
+        elsewhere.commit().await.unwrap();
+
+        let p = pool.clone();
+        let task = tokio::spawn(async move {
+            let mut tx = p.begin().await.unwrap();
+            let r = link(&mut tx, a2, b, rel).await;
+            tx.commit().await.unwrap();
+            r
+        });
+        assert_queues(&pool, &task, "the link").await;
+        open.commit().await.unwrap();
+        assert_eq!(
+            finish(task, "the link").await,
+            (old_edge, false),
+            "{rel}: the link returns the edge the cascade moved"
+        );
+        assert_eq!(live_count(&pool, a2, b, rel).await, 1);
+    }
+}
+
+/// The deferred replay re-points onto the chain's head under row locks on the
+/// chain. A link transaction writes the head's belief after its edge, so the
+/// replay must hold no row lock while it waits for the link lock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replay_waiting_for_a_link_does_not_block_that_links_belief_write(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "replay-link").await;
+    let a = claim_of(&pool, author, group, "A").await;
+    let b = claim_of(&pool, author, group, "B").await;
+    let old_edge = edge(&pool, a, b, "qualifies").await;
+    let next = supersede_act(&pool, author, group, a).await;
+    let head = supersede_act(&pool, author, group, next).await;
+
+    let mut linker = pool.begin().await.unwrap();
+    let (filed, _) = link(&mut linker, head, b, "qualifies").await;
+    let p = pool.clone();
+    let task = tokio::spawn(async move {
+        let (_scoped, v) = fixture::bypass(&p).await;
+        let v = &v;
+        fixture::as_role(&p, "epigraph_maintenance", |mut conn| async move {
+            ClaimRepository::migrate_superseded_edges_to_head_conn(&mut conn, v, a, next)
+                .await
+                .expect("the replay onto the head");
+            (conn, ())
+        })
+        .await;
+    });
+    assert_queues(&pool, &task, "the replay").await;
+    sqlx::query("UPDATE claims SET truth_value = 0.7 WHERE id = $1")
+        .bind(head)
+        .execute(&mut *linker)
+        .await
+        .expect("the link's own belief write is not deadlocked");
+    linker.commit().await.unwrap();
+    finish(task, "the replay").await;
+    assert_eq!(
+        ends(&pool, &[old_edge, filed]).await,
+        vec![(a, b), (head, b)]
+    );
+}
