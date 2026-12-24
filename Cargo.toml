@@ -128,7 +128,9 @@ axum = { version = "0.7", features = ["macros"] }
 # uses (`{ workspace = true, features = [...] }`), so moving a pin here
 # changes no crate's feature set (backlog 013f9bd6).
 tower = "0.5"
-tower-http = "0.5"
+# Floor 0.6.7: the first release with `TimeoutLayer::with_status_code`, which
+# epigraph-api's serving.rs calls (`TimeoutLayer::new` is deprecated from there on).
+tower-http = "0.6.7"
 
 # Database
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "tls-rustls", "macros", "migrate"] }
