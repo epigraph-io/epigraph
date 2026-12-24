@@ -2,8 +2,8 @@
 //! revoked upstream, and only then is it forgotten.
 //!
 //! Every path that ends a session goes through [`end_session`]: sign-out, a
-//! sign-in that replaces it, a refused refresh, a second upstream 401, and
-//! the age limit.
+//! page-mode sign-in that replaces it, a refused refresh, a second upstream
+//! 401, and the age limit.
 
 use std::time::Duration;
 

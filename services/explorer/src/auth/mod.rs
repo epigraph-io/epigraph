@@ -14,12 +14,12 @@
 //!   (`Sec-Fetch-Dest: iframe`, i.e. the Notion embed) gets a page with a
 //!   button that opens the popup instead, because the AS cannot be framed.
 //! - `GET /auth/callback` checks `state` and the binding, redeems the code at
-//!   once (upstream codes live 60 s), and creates the session. Page mode sets
+//!   once (upstream codes live 60 s), and creates the session. Page mode ends
+//!   the session the browser presented, whose tokens are then revoked, sets
 //!   the first-party cookie and 303s to `return_to`; popup mode renders a page
 //!   that hands a single-use code to the opening iframe (`static/embed.js`).
 //! - `POST /auth/redeem` (Origin-checked) swaps that code for the
 //!   `SameSite=None; Partitioned` cookie the iframe can hold.
-//!   A session the browser already had is ended and its tokens revoked.
 //! - `POST /auth/logout` (Origin-checked) ends the session, revokes its tokens
 //!   upstream (`end.rs`) and clears both cookies.
 //! - `GET /auth/step-up?return_to=` (the ruling form, operator ruling
