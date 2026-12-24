@@ -230,6 +230,14 @@ class CleanupMainTests(unittest.TestCase):
         self.assertIn(f"### `{B1}`", review)
         self.assertIn("may have been reopened", review)
 
+    def test_an_item_resolved_since_it_was_listed_is_left_alone(self):
+        with mock.patch.object(cbl, "changed_since", return_value=cbl.ALREADY_RESOLVED):
+            rc, patched, sections = self._run(
+                ["--apply"], [_item(B1)], [_item(R1, content=f"Resolves {B1}")]
+            )
+        self.assertEqual((rc, patched), (0, []))
+        self.assertFalse([title for title, body in sections.items() if B1 in body])
+
     def test_a_resolution_naming_an_old_version_names_the_open_successor(self):
         backlog = [_item(B1, is_current=False), _item(B2), _item(B3, is_current=False)]
         rc, patched, sections = self._run(

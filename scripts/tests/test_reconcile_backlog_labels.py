@@ -527,6 +527,18 @@ class ReconcilerMainTests(unittest.TestCase):
             backlog, resolved, {B1: {"updated_at": touched}}
         ))
 
+    def test_an_item_resolved_since_it_was_listed_is_left_alone(self):
+        # Closed between the page read and the item's own read: no work, no log.
+        now = _now_iso()
+        later = (datetime.datetime.now(datetime.timezone.utc)
+                 + datetime.timedelta(minutes=1)).isoformat()
+        backlog = [{"id": B1, "content": "x", "created_at": now}]
+        resolved = [{"id": R1, "content": f"Resolves {B1}", "created_at": now}]
+        row = {"updated_at": later, "labels": ["backlog", "resolved"]}
+        self.assertEqual(self._reviewed(backlog, resolved, {B1: row}), "")
+        row["labels"] = ["backlog"]
+        self.assertIn("may have been reopened", self._reviewed(backlog, resolved, {B1: row}))
+
     def test_an_item_that_cannot_be_read_is_not_closed(self):
         now = _now_iso()
         backlog = [{"id": B1, "content": "x", "created_at": now}]

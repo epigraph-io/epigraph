@@ -37,6 +37,7 @@ from pathlib import Path
 import httpx
 
 from reconcile_backlog_labels import (
+    ALREADY_RESOLVED,
     changed_since,
     fetch_claim,
     match_resolutions,
@@ -213,6 +214,8 @@ def main() -> int:
             still_open.append(bc)
         elif len(matches) == 1 and not prefix_ambiguous and bc["id"] not in unclear:
             reason = changed_since(args.base_url, bc, matches[0])
+            if reason == ALREADY_RESOLVED:
+                continue
             if reason:
                 needs_review.append((bc, matches, reason))
             else:

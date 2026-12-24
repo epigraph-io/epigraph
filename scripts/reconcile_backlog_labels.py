@@ -23,6 +23,9 @@ Two kinds of named item always go to review:
   another one (a belief update, a theme assignment), so an item someone may have
   reopened is not closed again on the same claim.
 
+An item that already has the `resolved` label when it is read again was closed
+during the run: it is neither patched, logged nor counted.
+
 Output, last line: `Reconciler: patched=N needs_review=M apply=<bool>`.
 
 - Dry run (default): N is the number of unambiguous matches an `--apply`
@@ -242,6 +245,10 @@ def parse_time(value: str) -> datetime.datetime:
     return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+# `changed_since`'s reason for an item closed since the open items were listed.
+ALREADY_RESOLVED = "already labelled resolved"
+
+
 def changed_since(base_url: str, item: dict, resolution: dict) -> str | None:
     """Why `item` must not be closed on `resolution` although it states it, or None.
 
@@ -250,9 +257,12 @@ def changed_since(base_url: str, item: dict, resolution: dict) -> str | None:
     history of label edits. An item that cannot be read is not closed either.
     """
     try:
-        updated = fetch_claim(base_url, item["id"]).get("updated_at")
+        row = fetch_claim(base_url, item["id"])
     except httpx.HTTPError as e:
         return f"item not read: {e}"
+    if "resolved" in (row.get("labels") or []):
+        return ALREADY_RESOLVED
+    updated = row.get("updated_at")
     if not updated:
         return "item has no updated_at"
     if parse_time(updated) > parse_time(resolution["created_at"]):
@@ -328,6 +338,8 @@ def main() -> int:
                 note = f" not_current=not_read ({e})"
         elif close:
             reason = changed_since(args.base_url, bc, matches[0])
+            if reason == ALREADY_RESOLVED:
+                continue
             if reason:
                 close = False
                 note = f" ({reason})"
