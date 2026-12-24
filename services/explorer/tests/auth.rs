@@ -1378,7 +1378,7 @@ async fn post_logout(app: &TestApp, sid: Option<&SessionId>, origin: Option<&str
 }
 
 #[tokio::test]
-async fn logout_revokes_the_refresh_token_and_clears_both_cookies() {
+async fn logout_revokes_the_read_pair_and_clears_both_cookies() {
     let app = app().await;
     let sid = app
         .state
@@ -1389,6 +1389,15 @@ async fn logout_revokes_the_refresh_token_and_clears_both_cookies() {
         .and(header("content-type", "application/json"))
         .and(body_json(
             json!({"token": "r1", "token_type_hint": "refresh_token"}),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&app.upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/revoke"))
+        .and(body_json(
+            json!({"token": "a1", "token_type_hint": "access_token"}),
         ))
         .respond_with(ResponseTemplate::new(200))
         .expect(1)
@@ -1439,13 +1448,15 @@ async fn logout_refuses_cross_origin_posts() {
     assert!(app.state.sessions.get(&sid).is_some(), "session untouched");
 }
 
+/// The refresh token and the read access token are each tried, and neither
+/// failure keeps the visitor signed in.
 #[tokio::test]
 async fn logout_survives_a_failed_revocation() {
     let app = app().await;
     Mock::given(method("POST"))
         .and(path("/oauth/revoke"))
         .respond_with(ResponseTemplate::new(500))
-        .expect(1)
+        .expect(2)
         .mount(&app.upstream)
         .await;
     let sid = app.sign_in("a1");
@@ -1508,7 +1519,7 @@ async fn a_revocation_upstream_did_not_answer_is_repeated() {
     Mock::given(method("POST"))
         .and(path("/oauth/revoke"))
         .respond_with(ResponseTemplate::new(503))
-        .up_to_n_times(2)
+        .up_to_n_times(3)
         .with_priority(1)
         .mount(&app.upstream)
         .await;
@@ -1522,40 +1533,48 @@ async fn a_revocation_upstream_did_not_answer_is_repeated() {
     let res = post_logout(&app, Some(&sid), Some(ORIGIN)).await;
     assert_eq!(res.status, StatusCode::SEE_OTHER);
     assert!(app.state.sessions.get(&sid).is_none(), "signed out");
-    let both = [("w1", "access_token"), ("r1", "refresh_token")];
-    assert_eq!(revoked(&app).await, pairs(&both), "tried at sign-out");
+    let all = pairs(&[
+        ("w1", "access_token"),
+        ("r1", "refresh_token"),
+        ("a1", "access_token"),
+    ]);
+    assert_eq!(revoked(&app).await, all, "tried at sign-out");
 
     settle_sessions(&app.state).await;
-    let twice = pairs(&[both[0], both[1], both[0], both[1]]);
+    let twice = [all.clone(), all].concat();
     assert_eq!(revoked(&app).await, twice, "repeated");
     settle_sessions(&app.state).await;
     assert_eq!(revoked(&app).await, twice, "done once upstream answered");
 }
 
-/// The write grant's revocation alone fails: it is repeated too.
+/// One of the three revocations fails: that token is revoked again too.
 #[tokio::test]
-async fn a_write_grant_whose_revocation_failed_is_tried_again() {
-    let app = app().await;
-    Mock::given(method("POST"))
-        .and(path("/oauth/revoke"))
-        .and(|req: &wiremock::Request| String::from_utf8_lossy(&req.body).contains("w1"))
-        .respond_with(ResponseTemplate::new(503))
-        .up_to_n_times(1)
-        .with_priority(1)
-        .mount(&app.upstream)
-        .await;
-    mount_revoke(&app, ResponseTemplate::new(200)).await;
-    let hour = Utc::now() + Duration::hours(1);
-    let sid = app.state.sessions.create("a1".into(), "r1".into(), hour);
-    grant_write(&app, &sid, "w1");
-    end_session(&app.state, &sid).unwrap().await.unwrap();
+async fn a_token_whose_revocation_failed_is_tried_again() {
+    for failing in ["w1", "r1", "a1"] {
+        let app = app().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/revoke"))
+            .and(move |req: &wiremock::Request| {
+                String::from_utf8_lossy(&req.body).contains(failing)
+            })
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&app.upstream)
+            .await;
+        mount_revoke(&app, ResponseTemplate::new(200)).await;
+        let hour = Utc::now() + Duration::hours(1);
+        let sid = app.state.sessions.create("a1".into(), "r1".into(), hour);
+        grant_write(&app, &sid, "w1");
+        end_session(&app.state, &sid).unwrap().await.unwrap();
 
-    settle_sessions(&app.state).await;
-    let calls = revoked(&app).await;
-    let of_grant = calls.iter().filter(|(token, _)| token == "w1").count();
-    assert_eq!(of_grant, 2, "{calls:?}");
-    settle_sessions(&app.state).await;
-    assert_eq!(revoked(&app).await, calls, "done once it succeeded");
+        settle_sessions(&app.state).await;
+        let calls = revoked(&app).await;
+        let tries = calls.iter().filter(|(token, _)| token == failing).count();
+        assert_eq!(tries, 2, "{failing}: {calls:?}");
+        settle_sessions(&app.state).await;
+        assert_eq!(revoked(&app).await, calls, "done once it succeeded");
+    }
 }
 
 /// A browser that goes away during its sign-out still has every token revoked.
@@ -1584,8 +1603,12 @@ async fn an_abandoned_logout_still_revokes_every_token() {
     assert!(request.await.unwrap_err().is_cancelled());
 
     assert_eq!(
-        revoked_until(&app, 2).await,
-        pairs(&[("w1", "access_token"), ("r1", "refresh_token")])
+        revoked_until(&app, 3).await,
+        pairs(&[
+            ("w1", "access_token"),
+            ("r1", "refresh_token"),
+            ("a1", "access_token")
+        ])
     );
 }
 
@@ -1613,7 +1636,7 @@ async fn a_session_that_ends_during_a_refresh_has_the_rotated_token_revoked() {
         assert!(app.state.sessions.get(&sid).is_none());
         assert_eq!(
             revoked(&app).await,
-            pairs(&[("r2", "refresh_token")]),
+            pairs(&[("r2", "refresh_token"), ("a2", "access_token")]),
             "by_age={by_age}"
         );
     }
@@ -1637,8 +1660,12 @@ async fn a_session_upstream_refuses_has_its_tokens_revoked() {
         .await;
     let res = app.get_as("/explorer/bff/probe", &refused).await;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
-    let mut expected = vec![("w1", "access_token"), ("r-old", "refresh_token")];
-    assert_eq!(revoked_until(&app, 2).await, pairs(&expected));
+    let mut expected = vec![
+        ("w1", "access_token"),
+        ("r-old", "refresh_token"),
+        ("a1", "access_token"),
+    ];
+    assert_eq!(revoked_until(&app, 3).await, pairs(&expected));
 
     let sid = app
         .state
@@ -1652,8 +1679,8 @@ async fn a_session_upstream_refuses_has_its_tokens_revoked() {
         .await;
     let res = app.get_as("/explorer/bff/probe", &sid).await;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
-    expected.push(("r2", "refresh_token"));
-    assert_eq!(revoked_until(&app, 3).await, pairs(&expected));
+    expected.extend([("r2", "refresh_token"), ("a2", "access_token")]);
+    assert_eq!(revoked_until(&app, 5).await, pairs(&expected));
 }
 
 /// Signing in again in the same browser replaces its session: the old one's
@@ -1682,8 +1709,12 @@ async fn a_new_sign_in_revokes_the_tokens_of_the_session_it_replaces() {
     let new = SessionId::parse(&new).unwrap();
     assert_eq!(app.state.sessions.get(&new).unwrap().refresh_token, "r-new");
     assert!(app.state.sessions.get(&old).is_none());
-    let expected = pairs(&[("w1", "access_token"), ("r1", "refresh_token")]);
-    assert_eq!(revoked_until(&app, 2).await, expected);
+    let expected = pairs(&[
+        ("w1", "access_token"),
+        ("r1", "refresh_token"),
+        ("a1", "access_token"),
+    ]);
+    assert_eq!(revoked_until(&app, 3).await, expected);
     settle_sessions(&app.state).await;
     assert_eq!(revoked(&app).await, expected, "nothing else is revoked");
 }
@@ -1711,11 +1742,12 @@ async fn a_refresh_whose_answer_was_lost_ends_the_session() {
     assert_eq!(app.state.sessions.get(&sid).unwrap().refresh_token, "r1");
 
     let task = explorer_app::spawn_housekeeping(app.state.clone());
-    let seen = revoked_until(&app, 1).await;
+    let seen = revoked_until(&app, 2).await;
     task.abort();
     assert!(app.state.sessions.get(&sid).is_none());
     assert_eq!(token_calls(&app).await, 2, "presented once more, not again");
-    assert_eq!(seen, pairs(&[("r1", "refresh_token")]));
+    let expected = pairs(&[("r1", "refresh_token"), ("a1", "access_token")]);
+    assert_eq!(seen, expected);
 }
 
 /// The other half: a refresh that failed without spending the token. The
@@ -1800,8 +1832,8 @@ async fn a_refused_refresh_is_not_repeated() {
     settle_sessions(&app.state).await;
     assert!(app.state.sessions.get(&expired).is_none(), "ended");
     assert_eq!(token_calls(&app).await, 2);
-    let expected = pairs(&[("s1", "refresh_token")]);
-    assert_eq!(revoked_until(&app, 1).await, expected);
+    let expected = pairs(&[("s1", "refresh_token"), ("b1", "access_token")]);
+    assert_eq!(revoked_until(&app, 2).await, expected);
 }
 
 #[tokio::test]

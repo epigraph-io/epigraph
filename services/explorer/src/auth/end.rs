@@ -58,6 +58,7 @@ async fn revoke_ended(state: &AppState, id: &SessionId) {
     if !session.refresh_token.is_empty() {
         settled &= is_settled(oauth::revoke_refresh_token(state, &session.refresh_token).await);
     }
+    settled &= is_settled(oauth::revoke_read_token(state, &session.access_token).await);
     if !settled {
         if ended_at.elapsed() < REVOKE_RETRY_FOR {
             return;
@@ -150,6 +151,6 @@ mod tests {
         settle_sessions(&state).await;
         assert!(state.sessions.ended(&id).is_none(), "given up after it");
         let calls = upstream.received_requests().await.unwrap().len();
-        assert_eq!(calls, 3, "tried once more before it is given up");
+        assert_eq!(calls, 6, "both tokens, once more before they are given up");
     }
 }

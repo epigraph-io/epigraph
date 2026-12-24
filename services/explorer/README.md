@@ -815,13 +815,11 @@ Then sign in through the browser and open a claim.
   second tab's `/auth/login` replaces the first tab's binding, so the first
   tab's callback is refused and it has to start again.
 - **Logout** is a `POST /auth/logout`, checked against Origin. The session
-  stops working at once, its refresh token and write grant are revoked
-  upstream, and only then is it forgotten; a revocation the API did not answer
-  is repeated once a minute for up to 24 hours. Every other way a session ends
-  (a refused refresh, a second 401, the 30-day limit, a new page-mode sign-in
-  in the same browser) does the same. A restart forgets the tokens still waiting.
-  An already-issued read access token stays valid upstream until it expires
-  (at most 1 hour): the Explorer does not revoke it.
+  stops working at once, its refresh token, read access token and write grant
+  are revoked upstream, and only then is it forgotten; a revocation the API did
+  not answer is repeated once a minute for up to 24 hours. Every other way a
+  session ends (a refused refresh, a second 401, the 30-day limit, a new
+  page-mode sign-in in the same browser) does the same. A restart forgets the tokens still waiting.
 - **Headers.** Every response carries:
 
   ```

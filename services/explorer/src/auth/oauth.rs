@@ -318,11 +318,17 @@ fn refresh_error(e: TokenError) -> RefreshError {
 }
 
 /// `POST /oauth/revoke` with the JSON body `{token, token_type_hint:
-/// "refresh_token"}` (JSON only upstream, `revoke.rs:9-61`). Revoking the
-/// access token would only reach one API process's memory, so logout
-/// revokes the refresh token and lets the access token run out.
+/// "refresh_token"}`. It does not reach the access token issued with it;
+/// [`revoke_read_token`] revokes that one.
 pub async fn revoke_refresh_token(state: &AppState, refresh_token: &str) -> Result<(), TokenError> {
     revoke(state, refresh_token, "refresh_token").await
+}
+
+/// Revoke a session's read access token (`token_type_hint: "access_token"`),
+/// which upstream records like a write grant's ([`revoke_access_token`]). One
+/// that has already expired is answered with success too.
+pub async fn revoke_read_token(state: &AppState, access_token: &str) -> Result<(), TokenError> {
+    revoke(state, access_token, "access_token").await
 }
 
 /// Revoke a step-up write grant's access token (`token_type_hint:
