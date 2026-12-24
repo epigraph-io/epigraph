@@ -323,7 +323,8 @@ def main():
         f"  -> Checked {misplaced_stats['checked']}, "
         f"reassigned {misplaced_stats['reassigned']}, "
         f"unthemed {misplaced_stats['unthemed']}, "
-        f"kept {misplaced_stats['kept']}",
+        f"kept {misplaced_stats['kept']}, "
+        f"errors {misplaced_stats['errors']}",
         file=sys.stderr,
     )
 
@@ -374,7 +375,9 @@ def main():
         "new_theme_candidates": new_themes[:10] if new_themes else [],
     }
     print(json.dumps(result, indent=2))
-    return 0
+    # A refused reassignment must not look like a healthy run to a chain or a
+    # timer. The other phases have run; a rerun evaluates the same claims again.
+    return 1 if misplaced_stats["errors"] else 0
 
 
 if __name__ == "__main__":
