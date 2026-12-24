@@ -308,6 +308,8 @@ fn clause_join_count(text: &str) -> usize {
     while i < chars.len() {
         let c = chars[i];
         match c {
+            // The point of a decimal ends nothing: `4, 7.5, and 9` is a list.
+            '.' if chars.get(i + 1).is_some_and(char::is_ascii_digit) => {}
             '.' | '!' | '?' | '\n' => commas = 0,
             ';' => {
                 // A semicolon with more text after it joins two clauses.
@@ -1122,6 +1124,12 @@ mod tests {
         let s = screen("Apples, pears, and plums are fruit.");
         assert_eq!(s.clause_joins, 0, "{s:?}");
         assert!(!s.is_compound());
+        // A decimal inside the list does not end it.
+        let s = screen("Weights were 4 g, 7.5 g, and 9 g.");
+        assert_eq!(s.clause_joins, 0, "{s:?}");
+        // A boundary between a list and a join still does.
+        let s = screen("Apples, pears and plums ripened. The frost came, and the figs died.");
+        assert_eq!(s.clause_joins, 1, "{s:?}");
     }
 
     #[test]
