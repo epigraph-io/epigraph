@@ -7,7 +7,7 @@ Standard-library only:
 The image is too heavy to build in CI, so these tests pull the RUN commands
 out of the Dockerfile and execute them with /bin/sh (the shell Docker uses
 for the shell form), with `python` and `pip` on PATH replaced where needed.
-They check three things:
+They check four things:
   * torch (the wheel alone, not its dependencies) is installed from the
     PyTorch CPU wheel index, at the version requirements.txt pins, before the
     rest of the requirements, and the build fails if a CUDA build of torch
@@ -15,7 +15,9 @@ They check three things:
   * the model pre-cache loads and scores the model, and each way the model
     can fail (load error, inverted label order, wrong-direction scores)
     fails the build instead of being masked;
-  * the NLI_STUB build argument reaches the pre-cache step and skips it.
+  * the NLI_STUB build argument reaches the pre-cache step and skips it;
+  * the service, and the pre-cache that fills its model cache, run as a
+    non-root user the image creates.
 """
 from __future__ import annotations
 
@@ -329,6 +331,26 @@ class ModelPrecacheTest(unittest.TestCase):
             res = _sh(instructions[precache][1], cwd=HERE, env=env)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn(PRECACHE_SKIPPED, res.stdout)
+
+
+class NonRootUserTest(unittest.TestCase):
+    def test_the_service_and_the_precache_run_as_the_created_user(self):
+        instructions = _instructions()
+        users = [(i, args) for i, (kw, args) in enumerate(instructions) if kw == "USER"]
+        self.assertEqual(len(users), 1, "exactly one USER, so nothing switches back to root")
+        at, user = users[0]
+        # Numeric, so an orchestrator can verify it is not root.
+        self.assertRegex(user, r"^[1-9][0-9]*$")
+        created = _run_index(lambda a: re.search(r"\buseradd\b", a) is not None)
+        self.assertLess(created, at)
+        self.assertRegex(instructions[created][1], rf"--uid {user}\b")
+        # Without a home directory the model cache has nowhere to go.
+        self.assertIn("--create-home", instructions[created][1])
+        # The cache is written by the user that reads it at run time.
+        self.assertLess(at, _run_index(_is_precache))
+        # Installs need root; the last one comes before the switch.
+        self.assertGreater(at, _run_index(_is_requirements_install))
+        self.assertGreater([i for i, (kw, _) in enumerate(instructions) if kw == "CMD"][-1], at)
 
 
 if __name__ == "__main__":

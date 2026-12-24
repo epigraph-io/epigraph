@@ -91,7 +91,9 @@ async def fetch_nli(
     """Call POST /nli on the cross-encoder service and return the raw
     {entailment, neutral, contradiction, model, stub} dict.
 
-    `service_url` defaults to NLI_SERVICE_URL (e.g. http://localhost/nli).
+    `service_url` defaults to NLI_SERVICE_URL (e.g.
+    http://127.0.0.1:8000/nli). NLI_SERVICE_TOKEN, when set, is sent as the
+    bearer token the service requires.
     Lazily imports httpx so the pure mapping path needs no HTTP deps.
     Raises RuntimeError if the service is unconfigured or the call fails.
     """
@@ -103,9 +105,13 @@ async def fetch_nli(
         )
     import httpx  # lazy: only the I/O path needs it
 
+    token = os.environ.get("NLI_SERVICE_TOKEN", "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     async with httpx.AsyncClient(timeout=timeout_secs) as http:
         resp = await http.post(
-            url, json={"premise": premise, "hypothesis": hypothesis}
+            url,
+            json={"premise": premise, "hypothesis": hypothesis},
+            headers=headers,
         )
         resp.raise_for_status()
         return resp.json()
