@@ -2092,6 +2092,265 @@ meanwhile! {
         a_publicize_by_merge_leaves_an_edge_committed_after_it: false, true;
 }
 
+/// `agent` takes its own claims back to its group on the application role, in a
+/// transaction that `meanwhile` runs inside.
+async fn narrowing<F, Fut, T>(pool: &PgPool, agent: Uuid, claims: &[Uuid], meanwhile: F) -> T
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let (p, ids) = (pool.clone(), claims.to_vec());
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        stamp(&mut conn, &p, agent).await;
+        sqlx::query("BEGIN")
+            .execute(&mut *conn)
+            .await
+            .expect("begin");
+        let out: Vec<String> = sqlx::query_scalar(
+            "SELECT outcome FROM public.epigraph_narrow_claims($1, 'group', 'take it back')",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await
+        .expect("narrow");
+        assert_eq!(out, vec!["narrowed"; ids.len()]);
+        let r = meanwhile().await;
+        sqlx::query("COMMIT")
+            .execute(&mut *conn)
+            .await
+            .expect("commit");
+        (conn, r)
+    })
+    .await
+}
+
+/// A public claim that `agent` published, and `node`'s authorship of it.
+async fn published_work(pool: &PgPool, agent: Uuid, group: Uuid, node: Uuid) -> (Uuid, Uuid) {
+    let claim = fixture::seed_group_claim(pool, agent, group, "published before").await;
+    publicize(pool, agent, &[claim]).await;
+    let by = edge(
+        pool,
+        (node, "agent"),
+        (claim, "claim"),
+        "AUTHORED",
+        json!({}),
+    )
+    .await;
+    (claim, by)
+}
+
+/// The other work of a shared author is being made private: the share waits for
+/// it and then answers what it answers in order.
+async fn a_share_waits_for_a_narrowing_claim(pool: PgPool, merge: bool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-nf").await;
+    let team = team_of(&pool, a).await;
+    if merge {
+        doc(&pool, a, team, "aw-nf-into", Some(ORCID), "Ada Invented").await;
+    }
+    let d = doc(&pool, a, ga, "aw-nf-d", Some(ORCID), "Ada Invented").await;
+    let (work, by) = published_work(&pool, a, ga, d.node).await;
+    let (p, claim) = (pool.clone(), d.claim);
+    let share = narrowing(&pool, a, &[work], || async {
+        let mut share = tokio::spawn(async move { act(&p, a, &[claim], Some(team)).await });
+        tokio::select! {
+            r = &mut share => Err(r.expect("share")),
+            () = waiting(&pool) => Ok(share),
+        }
+    })
+    .await;
+    let (waited, report) = match share {
+        Ok(running) => (true, running.await.expect("share")),
+        Err(report) => (false, report),
+    };
+    assert_eq!(reads(&pool, &[team], "edges", &[by]).await, 0, "{report}");
+    assert_eq!(reads(&pool, &[ga], "edges", &[by]).await, 1);
+    assert_eq!(outcome(&report, d.node), kept("narrower_reference", None));
+    assert!(waited, "{report}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_in_place_waits_for_a_narrowing_claim(pool: PgPool) {
+    a_share_waits_for_a_narrowing_claim(pool, false).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_by_merge_waits_for_a_narrowing_claim(pool: PgPool) {
+    a_share_waits_for_a_narrowing_claim(pool, true).await;
+}
+
+/// The same for a document of the author, under every spelling of authorship
+/// that a move opens; and a narrowing that is given up holds nothing back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_waits_for_a_narrowing_document(pool: PgPool) {
+    for (i, (rel, keep)) in [
+        ("authored", true),
+        ("AUTHORED", true),
+        ("asserts", true),
+        ("attributed_to", true),
+        ("authored", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (a, ga) = fixture::seed_human_operator(&pool, &format!("aw-np{i}")).await;
+        let team = team_of(&pool, a).await;
+        let d = doc(
+            &pool,
+            a,
+            ga,
+            &format!("aw-np{i}"),
+            None,
+            &format!("Ada {i}"),
+        )
+        .await;
+        let work = paper(&pool, &format!("10.5555/aw-np{i}-w"), "public", ga).await;
+        let ends = ((d.node, "agent"), (work, "paper"));
+        let (src, tgt) = if rel == "attributed_to" {
+            (ends.1, ends.0)
+        } else {
+            ends
+        };
+        let by = edge(&pool, src, tgt, rel, json!({})).await;
+        let mut narrow = pool.begin().await.expect("tx");
+        sqlx::query("UPDATE papers SET visibility = 'group' WHERE id = $1")
+            .bind(work)
+            .execute(&mut *narrow)
+            .await
+            .expect("narrow the document");
+        let (p, claim) = (pool.clone(), d.claim);
+        let mut share = tokio::spawn(async move { act(&p, a, &[claim], Some(team)).await });
+        let early = tokio::select! {
+            r = &mut share => Some(r.expect("share")),
+            () = waiting(&pool) => None,
+        };
+        if keep {
+            narrow.commit().await.expect("commit");
+        } else {
+            narrow.rollback().await.expect("give up");
+        }
+        let waited = early.is_none();
+        let report = match early {
+            Some(r) => r,
+            None => share.await.expect("share"),
+        };
+        let seen = reads(&pool, &[team], "edges", &[by]).await;
+        assert_eq!(seen, i64::from(!keep), "{rel}: {report}");
+        let want = if keep {
+            kept("narrower_reference", None)
+        } else {
+            ("widened".into(), None, None)
+        };
+        assert_eq!(outcome(&report, d.node), want, "{rel}");
+        assert!(waited, "{rel}: {report}");
+    }
+}
+
+/// The other order: the claim is made private while the share is under way. The
+/// narrowing waits for the share and takes the team's view of the authorship
+/// back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_narrowing_waits_for_the_share_of_the_author(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-sf").await;
+    let team = team_of(&pool, a).await;
+    let d = doc(&pool, a, ga, "aw-sf-d", Some(ORCID), "Ada Invented").await;
+    let (work, by) = published_work(&pool, a, ga, d.node).await;
+    // The share stops at its last statement, with every edge settled.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.test_pause() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock(476476); RETURN NEW; END $$; \
+         CREATE TRIGGER aaa_test_pause BEFORE INSERT ON public.security_events \
+             FOR EACH ROW WHEN (NEW.event_type = 'author.widened') \
+             EXECUTE FUNCTION public.test_pause()",
+    )
+    .execute(&pool)
+    .await
+    .expect("the pause");
+    let mut gate = pool.begin().await.expect("tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(476476)")
+        .execute(&mut *gate)
+        .await
+        .expect("hold the pause");
+    let (p, claim) = (pool.clone(), d.claim);
+    let share = tokio::spawn(async move { act(&p, a, &[claim], Some(team)).await });
+    queued(&pool, 1).await;
+    let p = pool.clone();
+    let mut back = tokio::spawn(async move { narrowing(&p, a, &[work], || async {}).await });
+    let went_on = tokio::select! {
+        r = &mut back => { r.expect("narrow"); true }
+        () = queued(&pool, 2) => false,
+    };
+    let on_claim: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity s ON s.pid = l.pid \
+                         WHERE s.datname = current_database() AND l.locktype = 'tuple' \
+                           AND l.relation = 'public.claims'::regclass)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("pg_locks");
+    gate.commit().await.expect("go on");
+    let report = share.await.expect("share");
+    assert_eq!(outcome(&report, d.node).0, "widened");
+    if !went_on {
+        back.await.expect("narrow");
+    }
+    assert_eq!(reads(&pool, &[team], "claims", &[work]).await, 0);
+    assert_eq!(reads(&pool, &[team], "edges", &[by]).await, 0);
+    assert_eq!(reads(&pool, &[team, ga], "edges", &[by]).await, 1);
+    assert!(on_claim, "the narrowing waits for the claim's row");
+}
+
+/// A publicize waits for a narrowing document as well. The author is published;
+/// its authorship of that document stays the group's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_waits_for_a_narrowing_document(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-pp").await;
+    let d = doc(&pool, a, ga, "aw-pp-d", Some(ORCID), "Ada Invented").await;
+    let work = paper(&pool, "10.5555/aw-pp-w", "public", ga).await;
+    let by = authored(&pool, d.node, work, a, Some(ORCID), "Ada Invented").await;
+    let mut narrow = pool.begin().await.expect("tx");
+    sqlx::query("UPDATE papers SET visibility = 'group' WHERE id = $1")
+        .bind(work)
+        .execute(&mut *narrow)
+        .await
+        .expect("narrow the document");
+    let (p, claim) = (pool.clone(), d.claim);
+    let mut act = tokio::spawn(async move { publicize(&p, a, &[claim]).await });
+    let early = tokio::select! {
+        r = &mut act => Some(r.expect("publicize")),
+        () = waiting(&pool) => None,
+    };
+    narrow.commit().await.expect("commit");
+    let waited = early.is_none();
+    let report = match early {
+        Some(r) => r,
+        None => act.await.expect("publicize"),
+    };
+    assert_eq!(reads(&pool, &[], "papers", &[work]).await, 0);
+    assert_eq!(reads(&pool, &[], "edges", &[by]).await, 0, "{report}");
+    assert_eq!(reads(&pool, &[ga], "edges", &[by]).await, 1);
+    assert_eq!(outcome(&report, d.node), ("widened".into(), None, None));
+    assert!(waited, "{report}");
+}
+
+/// The same for a claim, which needs no lock of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_waits_for_a_narrowing_claim(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-pc").await;
+    let d = doc(&pool, a, ga, "aw-pc-d", Some(ORCID), "Ada Invented").await;
+    let (work, by) = published_work(&pool, a, ga, d.node).await;
+    let (p, claim) = (pool.clone(), d.claim);
+    let act = narrowing(&pool, a, &[work], || async {
+        let act = tokio::spawn(async move { publicize(&p, a, &[claim]).await });
+        waiting(&pool).await;
+        act
+    })
+    .await;
+    let report = act.await.expect("publicize");
+    assert_eq!(outcome(&report, d.node), ("widened".into(), None, None));
+    assert_eq!(reads(&pool, &[], "edges", &[by]).await, 0, "{report}");
+    assert_eq!(reads(&pool, &[ga], "edges", &[by]).await, 1);
+}
+
 // ===========================================================================
 // 6. What an act opens, and what it says
 // ===========================================================================

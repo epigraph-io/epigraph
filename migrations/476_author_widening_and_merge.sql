@@ -92,6 +92,15 @@
 -- locks by then: against an ingest writing the same claims PostgreSQL may
 -- roll one side back (40P01), which can be retried.
 --
+-- Then, FOR SHARE and in id order, the public work its nodes are credited on: for
+-- a share the claims, for both acts the documents. The act decides in later
+-- statements, so a change to one of these rows is waited for, or waits. A
+-- publicize needs no lock on the claims: it and every statement that makes a
+-- public claim private update the world's row of `readable_set_epochs` (452),
+-- and so take turns. Whoever holds one of these rows and waits for something the
+-- act holds is a deadlock: PostgreSQL rolls one side back (40P01), which can be
+-- retried.
+--
 -- The table `edges` is not locked against writers, which would stop every edge
 -- write until the act commits. The act reads its nodes' edges once, after the
 -- node locks, and only what it read then may change. A node's move lets 475
@@ -1091,6 +1100,29 @@ BEGIN
         v_nodes || ARRAY(SELECT t.id FROM unnest(v_touch) t(id) WHERE t.id <> ALL (v_nodes)));
     SELECT COALESCE(jsonb_object_agg(j.k, j.w), '{}'::jsonb) INTO v_start
       FROM jsonb_each(v_seen) j(k, w) WHERE (j.w ->> 'n')::integer <= cardinality(v_nodes);
+
+    -- The act decides by the public claims and documents its nodes are credited
+    -- on, so they stay as they are until it commits: one being made private is
+    -- waited for, and every statement below reads what became of it. A public
+    -- node's own edges are open already. The claims only for a share: a
+    -- publicize and the narrowing of a public claim take turns before this
+    -- (section 4).
+    IF NOT v_public THEN
+        PERFORM 1 FROM public.claims c
+          WHERE c.visibility = 'public' AND c.id IN (
+                SELECT CASE WHEN e.source_type = 'agent' THEN e.target_id ELSE e.source_id END
+                  FROM jsonb_each(v_seen) j(k, w) JOIN public.edges e ON e.id = j.k::uuid
+                 WHERE j.w ->> 'v' = 'group' AND 'claim' IN (e.source_type, e.target_type)
+                   AND lower(e.relationship) = ANY (public.epigraph_author_credit_names()))
+          ORDER BY c.id FOR SHARE;
+    END IF;
+    PERFORM 1 FROM public.papers p
+      WHERE p.visibility = 'public' AND p.id IN (
+            SELECT CASE WHEN e.source_type = 'agent' THEN e.target_id ELSE e.source_id END
+              FROM jsonb_each(v_seen) j(k, w) JOIN public.edges e ON e.id = j.k::uuid
+             WHERE j.w ->> 'v' = 'group' AND 'paper' IN (e.source_type, e.target_type)
+               AND lower(e.relationship) = ANY (public.epigraph_author_credit_names()))
+      ORDER BY p.id FOR SHARE;
 
     -- What was written to a node after its merge follows that merge first: the
     -- survivor may be one of the act's authors by it.
