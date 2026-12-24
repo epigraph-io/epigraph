@@ -7904,7 +7904,8 @@ the commit that closes it. No block is open.
   assignment. The share first locks what it moves and the claims at the other end of the edges it
   recomputes (NEW `epigraph_share_lock_set`, not callable by the application). Publicize and narrow are
   untouched, and so is what a share admits, moves and answers. No row is changed. Pinned by
-  `epigraph-db/tests/claim_lock_order_479.rs`. **Deploy order:** none against the binaries. Undo:
+  `epigraph-db/tests/claim_lock_order_479.rs`. **Deploy order:** with, or after, the binaries of
+  #1495, in which re-assessment locks the claim first. Undo:
   `docs/runbooks/479-undo.sql` (md5-guarded, idempotent), BEFORE `469-undo.sql` and
   `456-undo.sql`. **Validated on throwaway databases only.**
 

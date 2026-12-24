@@ -4,7 +4,7 @@
 -- frame-assignment trigger and the three functions 479 added.
 --
 -- ORDER: BEFORE docs/runbooks/469-undo.sql and docs/runbooks/456-undo.sql,
--- whose preconditions refuse 479's bodies. No binary depends on 479.
+-- whose preconditions refuse 479's bodies. The binaries can stay as they are.
 --
 -- WHAT IT LEAVES: every row, and 479's `_sqlx_migrations` row (re-introducing
 -- the rule is a NEW migration).
