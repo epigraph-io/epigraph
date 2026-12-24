@@ -1388,8 +1388,9 @@ async fn verify_checks_the_operator_function_grants_to_the_app_role(pool: PgPool
     );
 }
 
-/// `verify` covers the seven definers of 074, 077 and 106, and the application
-/// role's EXECUTE on migration 118's functions, and says so when a registered
+/// `verify` covers the seven definers of 074, 077 and 106, the application
+/// role's EXECUTE on the five of them the request path calls and on migration
+/// 118's functions, and says so when a registered
 /// function is absent.
 ///
 /// CALIBRATION: at head `verify` passes and skips no EXECUTE check, so every
@@ -1439,6 +1440,21 @@ async fn verify_covers_the_early_definers_and_the_118_grants(pool: PgPool) {
         );
     }
     own(&pool, &definers, "epigraph_maintenance").await;
+    // The round trip dropped the application role's grants with its ownership.
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(code, 1, "missing grants fail verify; stderr:\n{stderr}");
+    for sig in &definers[2..] {
+        assert!(
+            stderr.contains(&format!("epigraph_app cannot EXECUTE public.{sig}")),
+            "verify must name {sig}; stderr:\n{stderr}"
+        );
+        sqlx::query(&format!(
+            "GRANT EXECUTE ON FUNCTION public.{sig} TO epigraph_app"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("re-grant {sig}: {e}"));
+    }
 
     // Both directions of 118's grants: a request-path function the application
     // role lost, and the approval that is a maintenance act.

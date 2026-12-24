@@ -4017,6 +4017,37 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
 /// checked. Module scope so the tests can hold it against
 /// [`DEFERRED_DEFINER_FUNCTIONS`] (backlog a2b079a1).
 const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
+    // 077 (re-granted by 092): the group policies call it on the application
+    // role's own reads and writes of `group_memberships` and
+    // `group_key_epochs`.
+    (
+        "epigraph_is_group_creator",
+        "public.epigraph_is_group_creator(uuid)",
+        true,
+    ),
+    // 077 (re-granted by 105): `AgentRepository::ensure_personal_group`.
+    (
+        "epigraph_ensure_personal_group",
+        "public.epigraph_ensure_personal_group(uuid)",
+        true,
+    ),
+    // 077: the agent upsert at client provisioning, in `AgentRepository`.
+    (
+        "epigraph_provision_oauth_agent",
+        "public.epigraph_provision_oauth_agent(bytea, text, text)",
+        true,
+    ),
+    // 106: the two membership writes of `CommunityRepository`.
+    (
+        "epigraph_community_add_member",
+        "public.epigraph_community_add_member(uuid, uuid, uuid)",
+        true,
+    ),
+    (
+        "epigraph_community_remove_member",
+        "public.epigraph_community_remove_member(uuid, uuid, uuid)",
+        true,
+    ),
     // 118: the privileged-session predicate. The application role's own
     // statements call it through SECURITY INVOKER trigger bodies
     // (`match_candidates`, `agents`), so without EXECUTE those writes are 42501.
@@ -5480,7 +5511,7 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
 ];
 
 /// The EXECUTE grants to `epigraph_app` of the definers in
-/// [`OPERATOR_FUNCTION_GRANTS`] (migrations 107's and 118's, then every deferred
+/// [`OPERATOR_FUNCTION_GRANTS`] (those of 077, 106, 107 and 118, then every deferred
 /// definer from 161 on that is not a trigger), which the ownership check above
 /// does not see. Returns the number of failing checks.
 ///
@@ -7223,6 +7254,44 @@ mod definer_register_tests {
                     .expect("check"),
                 n + 1,
                 "a stray app grant on {signature} is reported"
+            );
+        }
+    }
+
+    /// `verify`'s app-grant check covers the definers of 077 and 106 that the
+    /// request path calls: each one the application role cannot EXECUTE is
+    /// reported. CONTROL: at head all pass.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_grant_check_covers_the_077_and_106_definers(pool: sqlx::PgPool) {
+        assert_eq!(
+            super::verify_operator_function_grants(&pool)
+                .await
+                .expect("check at head"),
+            0,
+            "a database migrated to head passes"
+        );
+        for (n, signature) in [
+            "public.epigraph_is_group_creator(uuid)",
+            "public.epigraph_ensure_personal_group(uuid)",
+            "public.epigraph_provision_oauth_agent(bytea, text, text)",
+            "public.epigraph_community_add_member(uuid, uuid, uuid)",
+            "public.epigraph_community_remove_member(uuid, uuid, uuid)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(&format!(
+                "REVOKE EXECUTE ON FUNCTION {signature} FROM epigraph_app"
+            ))
+            .execute(&pool)
+            .await
+            .expect(signature);
+            assert_eq!(
+                super::verify_operator_function_grants(&pool)
+                    .await
+                    .expect("check"),
+                n + 1,
+                "{signature} is reported"
             );
         }
     }
