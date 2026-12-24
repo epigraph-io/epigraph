@@ -3017,6 +3017,33 @@ pub async fn query_undecomposed_claims(
 mod tests {
     // Nested in `tests` because `tests/no_inline_sql_in_tools.rs` requires the first
     // `#[cfg(test)]` in a tools file to introduce `mod tests` and be the last item.
+    mod repeated_evidence_tests {
+        use super::super::repeated_evidence_refusal;
+        use epigraph_db::DbError;
+        use uuid::Uuid;
+
+        fn duplicate_key(constraint: Option<&str>) -> DbError {
+            DbError::DuplicateKey {
+                entity: "Evidence".into(),
+                constraint: constraint.map(Into::into),
+            }
+        }
+
+        /// The repository's own de-duplication names no constraint and is the
+        /// caller's repeat. A unique violation the database raised names one:
+        /// it is not a repeated body, so it is left to the caller's mapping.
+        #[test]
+        fn only_the_repositorys_own_duplicate_is_a_repeated_body() {
+            let claim = Uuid::new_v4();
+            let refusal = repeated_evidence_refusal(&duplicate_key(None), claim, "remedy")
+                .expect("the repository's own de-duplication is named");
+            assert_eq!(refusal.data.expect("data")["error"], "duplicate_evidence");
+
+            let raised = duplicate_key(Some("evidence_pkey"));
+            assert!(repeated_evidence_refusal(&raised, claim, "remedy").is_none());
+        }
+    }
+
     mod dedup_block_tests {
         //! The lists `dedup_block` reports per path. Both arms are also measured
         //! end-to-end: the content-hash arm in `tests/dedup_response_signal.rs`,
