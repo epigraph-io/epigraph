@@ -27,7 +27,8 @@ other label is skipped and counted per label:
                      nothing says who wrote the row.
 A row whose `evidence_type` the calibration knows gets its weight and locality
 from that type and `locality_tag` at the fold, whatever its stored strength is
-(`edge_factor.rs::global_source_strength`); only an untyped one moves.
+(`edge_factor.rs::global_source_strength`); an untyped or `class_weight_baked`
+row's stored strength is the one it reads.
 
 Mirrors: the engine's locality-factor resolution, `edge_intra_locality_factor`
 in crates/epigraph-engine/src/edge_factor.rs (the frame's
