@@ -2286,7 +2286,8 @@ pub(crate) struct RecallCoverage {
     pub(crate) n_total_candidates: i64,
     /// Returned well-matched claims divided by `n_total_candidates`, clamped
     /// to [0, 1]; 1.0 when the pool holds no well-matched candidate (nothing
-    /// was left out). With `offset`, it is this page's share of the pool.
+    /// was left out). With `offset`, it is this page's share of the pool. An
+    /// upper bound when `candidate_pool_saturated` is set.
     pub(crate) coverage_rate: f64,
     /// The true total may be higher than `n_total_candidates`: a leg's cap
     /// may have cut well-matched rows off, or the dense leg's exact retry

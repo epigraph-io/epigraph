@@ -1368,6 +1368,13 @@ share of them this response returns (0.0-1.0; 1.0 when there are none), and
   search's exact retry timed out. Rows past the retrieved set are only
   counted: they do not change the hits, `below_confidence_floor` or
   `insufficient_confidence`.
+- When `candidate_pool_saturated=true`, `coverage_rate` is only an upper bound:
+  the total is a lower bound, so the true share may be smaller, and 1.0 does
+  not mean everything was returned; `recall`'s rate reads the same way. A
+  search that found nothing because its exact retry timed out reports 0
+  candidates, a rate of 1.0 and `candidate_pool_saturated=true`: it is
+  unfinished, not proof that nothing matches. An empty search that did finish
+  reports `false`.
 - A low `coverage_rate` means well-matched candidates were left out: by
   `limit` (raise it, up to 50), or by `min_truth`, `exclude_contested` or
   `diversity_radius` (raising `limit` does not bring those back). A hit that

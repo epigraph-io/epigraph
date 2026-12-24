@@ -435,7 +435,8 @@ pub struct RecallWithContextResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n_total_candidates: Option<i64>,
     /// The share of `n_total_candidates` this response returns, in [0, 1];
-    /// 1.0 when there are none.
+    /// 1.0 when there are none. An upper bound when `candidate_pool_saturated`
+    /// is set, since the total is then a lower bound.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_rate: Option<f64>,
     /// The true total may be higher than `n_total_candidates`: every row of a
