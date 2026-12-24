@@ -143,6 +143,7 @@ LIGHT_BRANCHES = ("fix/triage-*",)
 LIGHT_TARGETS = {
     "epigraph-api": (
         "no_inline_sql_in_routes",
+        "raw_pool_register",
         "router_extension_seam_lint",
         "viewer_route_table_lint",
         "viewer_spend_lint",
