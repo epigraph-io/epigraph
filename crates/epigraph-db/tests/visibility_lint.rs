@@ -1569,6 +1569,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "event.rs",
+        "log_bounds",
+        "READ of positions in the event log (migration 448): the snapshot horizon, the highest \
+         `events.written_xact` below it, and the transaction and `graph_version` where the page's \
+         scan budget ends. The horizon moves with every write \
+         transaction in the cluster. By replaying cursors, a caller can learn how many hidden \
+         events there are, their `graph_version` numbers, and which share a transaction with \
+         each other or with an event the caller can read. No event id, type, actor, payload or \
+         claim is returned. The events themselves are read by `EventRepository::fetch`, which \
+         splices the viewer.",
+    ),
+    (
+        "event.rs",
         "publish_or_log_conn",
         "WRITE, append-only. Publishes an event row inside the caller's transaction and returns \
          only the new id. The read side of `events` is where tenancy is enforced \
@@ -6964,6 +6976,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_scalar(SELECT).fetch_one",
         ],
     ),
+    // untenanted: `events` has no tenancy columns, and `log_bounds` returns log positions (the
+    // horizon, the newest `written_xact` below it, the end of the scan budget), never an event's
+    // id, type, actor or payload. What a caller can still learn about hidden events from them is
+    // in its CONN_WITHOUT_VIEWER entry. The page's events come from `fetch`, which splices the
+    // viewer.
+    ("event.rs", "list_after", &["Self::log_bounds"]),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     ("evidence.rs", "delete", &["sqlx::query!(WITH).fetch_one"]),
     // write: the evidence insert, its tenancy dedup probe and its link edge, all for a parent

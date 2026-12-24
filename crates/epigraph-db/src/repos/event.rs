@@ -31,7 +31,8 @@ pub struct EventRow {
 /// why it lives inside this struct rather than beside it.
 ///
 /// Neither form is commit-ordered: see [`EventRepository::publish_or_log_conn`]
-/// ("An event's `created_at` is NOT its visibility order").
+/// ("An event's `created_at` is NOT its visibility order"). A consumer that
+/// must not miss events uses [`EventLogCursor`] instead.
 ///
 /// The ONE codec both transports use (backlog 5dbfa597): `GET /api/v1/events`
 /// and MCP `list_events` take the cursor as the same two parts, check them
@@ -89,6 +90,178 @@ impl EventCursor {
             after_id: Some(id),
         }
     }
+}
+
+/// A position in the event log in the order [`EventRepository::list_after`]
+/// pages: `(written_xact, graph_version, id)` (migration 448, backlog
+/// 5dbfa597). Unlike [`EventCursor`] it is commit-safe: a consumer that passes
+/// back each page's cursor is served every event it may read exactly once,
+/// whatever order the writing transactions commit in.
+///
+/// OPAQUE to consumers: they hold the [`Display`](std::fmt::Display) string
+/// and never build one. The position is one event the consumer was served, the
+/// end of a whole transaction ([`Self::end_of`]), or a `graph_version` inside
+/// one ([`Self::through_version`]). The last two carry no event id: a page that
+/// ends on events the consumer may not read must not hand it their ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EventLogCursor {
+    // Field order is the sort order.
+    written_xact: u64,
+    graph_version: i64,
+    id: Uuid,
+}
+
+impl EventLogCursor {
+    /// Before every event.
+    pub const START: Self = Self {
+        written_xact: 0,
+        graph_version: i64::MIN,
+        id: Uuid::nil(),
+    };
+
+    /// After every event transaction `written_xact` wrote.
+    const fn end_of(written_xact: u64) -> Self {
+        Self {
+            written_xact,
+            graph_version: i64::MAX,
+            id: Uuid::max(),
+        }
+    }
+
+    /// After every event of transaction `written_xact` up to and including
+    /// `graph_version`, whatever their ids.
+    const fn through_version(written_xact: u64, graph_version: i64) -> Self {
+        Self {
+            written_xact,
+            graph_version,
+            id: Uuid::max(),
+        }
+    }
+}
+
+/// The token's format tag; a change of order or fields needs a new one, so an
+/// old token is refused rather than misread.
+const EVENT_LOG_CURSOR_TAG: &str = "e1";
+
+impl std::fmt::Display for EventLogCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{EVENT_LOG_CURSOR_TAG}.{}.{}.{}",
+            self.written_xact,
+            self.graph_version,
+            self.id.simple()
+        )
+    }
+}
+
+/// Where a [`EventRepository::list_after`] page starts: the `after` parameter
+/// of `GET /api/v1/events` and MCP `list_events`, parsed by both with
+/// [`FromStr`](std::str::FromStr).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventAfter {
+    /// `start`: from the oldest event.
+    Start,
+    /// `now`: serve nothing and return the cursor of the log's current end, for
+    /// a consumer that wants only what comes next.
+    Now,
+    /// A cursor an earlier page returned.
+    Cursor(EventLogCursor),
+}
+
+impl EventAfter {
+    /// Why a malformed `after` is refused, on both transports.
+    pub const MALFORMED: &'static str =
+        "after must be \"start\", \"now\" or the next_cursor of an earlier `after` page, unchanged";
+
+    /// Why `after` beside `since` / `after_id` is refused, on both transports:
+    /// they are positions in two different orders.
+    pub const WITH_SINCE: &'static str = "after cannot be combined with since or after_id";
+}
+
+impl std::str::FromStr for EventAfter {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "start" => return Ok(Self::Start),
+            "now" => return Ok(Self::Now),
+            _ => {}
+        }
+        let mut parts = s.split('.');
+        let (Some(EVENT_LOG_CURSOR_TAG), Some(xact), Some(version), Some(id), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(Self::MALFORMED);
+        };
+        let cursor = EventLogCursor {
+            written_xact: xact.parse().map_err(|_| Self::MALFORMED)?,
+            graph_version: version.parse().map_err(|_| Self::MALFORMED)?,
+            id: Uuid::try_parse(id).map_err(|_| Self::MALFORMED)?,
+        };
+        // Only the spelling this server writes.
+        if cursor.to_string() == s {
+            Ok(Self::Cursor(cursor))
+        } else {
+            Err(Self::MALFORMED)
+        }
+    }
+}
+
+/// One [`EventRepository::list_after`] page, oldest first.
+#[derive(Debug, Clone)]
+pub struct EventPage {
+    pub events: Vec<EventRow>,
+    /// Pass back as [`EventAfter::Cursor`]. Always set: the log is a live feed
+    /// with no last page.
+    pub next_cursor: EventLogCursor,
+    /// `true` when this page read to the end of what was RELEASED (below the
+    /// snapshot horizon) when it ran. `false` means more may be ready now: page
+    /// again from `next_cursor`, even if `events` is short or empty. Newer
+    /// events can exist when it is `true`, waiting for an open write
+    /// transaction to end.
+    pub caught_up: bool,
+}
+
+/// The part of the log one [`EventRepository::list_after`] page reads.
+#[derive(Clone, Copy)]
+struct LogRange {
+    /// Exclusive.
+    after: EventLogCursor,
+    /// Inclusive, and below the snapshot horizon: its transaction and every
+    /// earlier one have ended.
+    through: EventLogCursor,
+}
+
+/// What [`EventRepository::log_bounds`] reads before a page.
+struct LogBounds {
+    /// Every transaction below it has ended.
+    horizon: u64,
+    /// The newest transaction below the horizon with an event in the log.
+    head: Option<u64>,
+    /// Where the scan budget ends, when more than the budget lies after the
+    /// page's cursor or exactly fills it; `None` when the budget reaches the
+    /// end of the log.
+    budget_end: Option<EventLogCursor>,
+}
+
+/// An [`EventRow`] with its `written_xact`, which only a [`LogRange`] read
+/// selects.
+#[derive(sqlx::FromRow)]
+struct PositionedEventRow {
+    #[sqlx(flatten)]
+    row: EventRow,
+    written_xact: Option<String>,
+}
+
+fn parse_xact(text: &str) -> Result<u64, DbError> {
+    text.parse().map_err(|_| DbError::InvalidData {
+        reason: format!("the database returned {text:?} as a transaction id"),
+    })
 }
 
 /// The filters of one [`EventRepository::list_query`] call.
@@ -469,35 +642,251 @@ impl EventRepository {
         viewer: &crate::visibility::Viewer,
         query: &EventQuery<'_>,
     ) -> Result<Vec<EventRow>, DbError> {
-        if let Some(group) = query.group_id {
-            if !Self::may_filter_by_group(viewer, group) {
-                return Err(DbError::Refused {
-                    kind: crate::errors::RefusalKind::Authority,
-                    message: format!(
-                        "group_id {group} is not one of your groups: the event log can be \
-                         filtered only by a group you are a member of"
-                    ),
-                });
-            }
+        let rows = Self::fetch(executor, viewer, query, None).await?;
+        Ok(rows.into_iter().map(|r| r.row).collect())
+    }
+
+    /// The events after `after`, oldest first, for a consumer that must
+    /// process each event exactly once (backlog 5dbfa597).
+    ///
+    /// Same filters and same tenancy rules as [`Self::list_query`], through the
+    /// same statement; only the order and the position differ.
+    /// `query.cursor` (the `since` cursor) must be `None`.
+    ///
+    /// # Why a cursor here cannot be overtaken
+    ///
+    /// The page is ordered by `(written_xact, graph_version, id)` and reads
+    /// only transactions below the snapshot horizon
+    /// (`pg_snapshot_xmin(pg_current_snapshot())`). Every one of those has
+    /// ended, and a transaction that starts later gets a higher id, so nothing
+    /// can appear at or before a position this function returned. A rolled-back
+    /// transaction leaves no row.
+    ///
+    /// The horizon is read FIRST, in its own statement. The page statement's
+    /// snapshot is the same or later, so it sees every event below it.
+    ///
+    /// # The scan budget
+    ///
+    /// The filters are judged per event and are not indexed (about 0.5 ms for
+    /// an event naming a few claims), so a page for a filter that matches little
+    /// would otherwise read the whole log before it answered, and a client that
+    /// gave up would start again from nothing. A page therefore examines at
+    /// most [`Self::LOG_SCAN_BUDGET`] events, matching or not. The position of
+    /// the last one is read with the horizon, the page statement's range ends
+    /// there, and a page that is not full returns it as the cursor: every event
+    /// at or before the cursor was examined. Such a page can be short or empty
+    /// with `caught_up` false.
+    ///
+    /// # What a consumer must know
+    ///
+    /// * **A long write transaction holds the feed back.** Events wait until
+    ///   every older transaction in the CLUSTER that has written (in any
+    ///   database) has ended. They arrive late, never lost.
+    /// * Order is by transaction, then insertion within it. It is neither
+    ///   `created_at` order nor commit order.
+    /// * Visibility and the filters are judged when the page is read. An event
+    ///   passed over because the viewer could not then read something it names
+    ///   (a claim, an edge) is not delivered if that becomes readable later.
+    /// * Only `caught_up` says whether to ask again at once; a short page does
+    ///   not. When it is `true` the cursor is the end of the log, not the
+    ///   page's last event, so the next poll does not rescan. That position is
+    ///   the last WRITTEN event's transaction, not the horizon itself, because
+    ///   an id that committed nothing can be handed out again after a crash.
+    /// * **A restore that loses commits voids every cursor.** Point-in-time
+    ///   recovery, or failover to a standby that was behind, turns the
+    ///   transaction counter back, and new events reuse ids a cursor has
+    ///   already passed. The consumer restarts from [`EventAfter::Start`] and
+    ///   drops repeats by event id. The refusal below notices such a cursor
+    ///   only until the counter catches up with it; after that the cursor is
+    ///   accepted and the events behind it are skipped with no error.
+    ///
+    /// # Errors
+    ///
+    /// * [`DbError::Refused`] (`Authority`) for a group the viewer may not
+    ///   filter by, as [`Self::list_query`].
+    /// * [`DbError::Refused`] (`Input`) when `query.cursor` is set, or when the
+    ///   cursor is at or past the horizon. This database never issued such a
+    ///   cursor (it comes from before a restore, or was made up). This is a
+    ///   temporary sign of a restore, not a check for one: see above.
+    /// * Otherwise a [`DbError`] if a query fails.
+    pub async fn list_after(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        query: &EventQuery<'_>,
+        after: EventAfter,
+    ) -> Result<EventPage, DbError> {
+        let refuse = |message: &str| DbError::Refused {
+            kind: crate::errors::RefusalKind::Input,
+            message: message.to_string(),
+        };
+        if query.cursor.is_some() {
+            return Err(refuse(EventAfter::WITH_SINCE));
         }
-        let order = if query.cursor.is_some() {
-            "e.created_at ASC, e.id ASC"
-        } else if query.max_version.is_some() {
-            "e.graph_version DESC, e.id"
+        Self::check_group_filter(viewer, query.group_id)?;
+
+        let from = match after {
+            EventAfter::Cursor(c) => c,
+            EventAfter::Start | EventAfter::Now => EventLogCursor::START,
+        };
+        let bounds = Self::log_bounds(conn, from).await?;
+        let end = bounds
+            .head
+            .map_or(EventLogCursor::START, EventLogCursor::end_of);
+
+        let after = match after {
+            EventAfter::Now => {
+                return Ok(EventPage {
+                    events: Vec::new(),
+                    next_cursor: end,
+                    caught_up: true,
+                })
+            }
+            EventAfter::Cursor(c) if c.written_xact >= bounds.horizon => {
+                return Err(refuse(
+                    "after is ahead of this event log, so this database did not issue it (was \
+                     it restored?). Restart from after=start and skip the event ids already \
+                     processed.",
+                ))
+            }
+            EventAfter::Start | EventAfter::Cursor(_) => from,
+        };
+        // `max`: retention can delete the log's newest events, and a cursor
+        // must not move back.
+        let through = bounds.budget_end.unwrap_or(end).max(after);
+
+        let rows = Self::fetch(conn, viewer, query, Some(LogRange { after, through })).await?;
+        let full = i64::try_from(rows.len()).is_ok_and(|n| n >= query.limit);
+        let next_cursor = match rows.last() {
+            // Full: the rest of the range is unread, so stop at the last event.
+            Some(last) if full => EventLogCursor {
+                written_xact: parse_xact(last.written_xact.as_deref().unwrap_or_default())?,
+                graph_version: last.row.graph_version,
+                id: last.row.id,
+            },
+            _ => through,
+        };
+        Ok(EventPage {
+            events: rows.into_iter().map(|r| r.row).collect(),
+            next_cursor,
+            caught_up: !full && bounds.budget_end.is_none(),
+        })
+    }
+
+    /// The most events one [`Self::list_after`] page examines, matching or not
+    /// (its "The scan budget"). Above both transports' largest `limit`, so an
+    /// unfiltered page can still be full.
+    pub const LOG_SCAN_BUDGET: i64 = 2_000;
+
+    /// The horizon, the end of the log below it, and where the scan budget
+    /// counted from `after` ends.
+    ///
+    /// No viewer: it returns transaction ids and one `graph_version`. The
+    /// horizon moves with every write transaction in the cluster. By replaying
+    /// cursors, a caller can learn how many hidden events there are, their
+    /// `graph_version` numbers, and which share a transaction with each other
+    /// or with an event the caller can read. No event id, type, actor, payload
+    /// or claim is returned.
+    async fn log_bounds(
+        conn: &mut sqlx::PgConnection,
+        after: EventLogCursor,
+    ) -> Result<LogBounds, DbError> {
+        type Row = (String, Option<String>, Option<String>, Option<i64>);
+        let (horizon, head, budget_xact, budget_version): Row = sqlx::query_as(
+            "SELECT s.horizon::text, \
+                    (SELECT e.written_xact::text FROM events e \
+                      WHERE e.written_xact < s.horizon \
+                      ORDER BY e.written_xact DESC LIMIT 1), \
+                    b.written_xact::text, b.graph_version \
+             FROM (SELECT pg_catalog.pg_snapshot_xmin(pg_catalog.pg_current_snapshot()) \
+                          AS horizon) s \
+             LEFT JOIN LATERAL ( \
+                    SELECT e.written_xact, e.graph_version FROM events e \
+                     WHERE (e.written_xact, e.graph_version, e.id) \
+                           > ($1::text::xid8, $2::bigint, $3::uuid) \
+                       AND e.written_xact < s.horizon \
+                     ORDER BY e.written_xact, e.graph_version, e.id \
+                     OFFSET $4::bigint - 1 LIMIT 1) b ON true",
+        )
+        .bind(after.written_xact.to_string())
+        .bind(after.graph_version)
+        .bind(after.id)
+        .bind(Self::LOG_SCAN_BUDGET)
+        .fetch_one(conn)
+        .await?;
+        let budget_xact = budget_xact.as_deref().map(parse_xact).transpose()?;
+        Ok(LogBounds {
+            horizon: parse_xact(&horizon)?,
+            head: head.as_deref().map(parse_xact).transpose()?,
+            budget_end: budget_xact
+                .zip(budget_version)
+                .map(|(xact, version)| EventLogCursor::through_version(xact, version)),
+        })
+    }
+
+    /// Refuse a group the viewer may not filter by ([`Self::may_filter_by_group`]).
+    fn check_group_filter(
+        viewer: &crate::visibility::Viewer,
+        group: Option<Uuid>,
+    ) -> Result<(), DbError> {
+        match group {
+            Some(group) if !Self::may_filter_by_group(viewer, group) => Err(DbError::Refused {
+                kind: crate::errors::RefusalKind::Authority,
+                message: format!(
+                    "group_id {group} is not one of your groups: the event log can be \
+                     filtered only by a group you are a member of"
+                ),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// The one statement behind [`Self::list_query`] (`range` is `None`) and
+    /// [`Self::list_after`], so every tenancy rule holds for both.
+    async fn fetch<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        query: &EventQuery<'_>,
+        range: Option<LogRange>,
+    ) -> Result<Vec<PositionedEventRow>, DbError> {
+        Self::check_group_filter(viewer, query.group_id)?;
+        // The position predicate, the order, and the bind index after the
+        // position's own binds. Only a `LogRange` read names `written_xact`.
+        let (xact, position, order, group_set_bind) = if range.is_some() {
+            (
+                "e.written_xact::text",
+                "(e.written_xact, e.graph_version, e.id) \
+                   > ($9::text::xid8, $10::bigint, $11::uuid) \
+                 AND (e.written_xact, e.graph_version, e.id) \
+                   <= ($12::text::xid8, $13::bigint, $14::uuid)",
+                "e.written_xact ASC, e.graph_version ASC, e.id ASC",
+                15,
+            )
         } else {
-            "e.created_at DESC"
+            (
+                "NULL::text",
+                "($9::timestamptz IS NULL OR e.created_at > $9 \
+                  OR (e.created_at = $9 AND ($10::uuid IS NULL OR e.id > $10)))",
+                if query.cursor.is_some() {
+                    "e.created_at ASC, e.id ASC"
+                } else if query.max_version.is_some() {
+                    "e.graph_version DESC, e.id"
+                } else {
+                    "e.created_at DESC"
+                },
+                11,
+            )
         };
         // Token replace, not `format!`: the literal holds regex quantifiers
         // and the `{VISIBILITY:c}` marker, both of which are brace syntax.
         let sql = viewer.splice(
-            &"SELECT e.id, e.event_type, e.actor_id, e.payload, e.graph_version, e.created_at \
+            &"SELECT e.id, e.event_type, e.actor_id, e.payload, e.graph_version, e.created_at, \
+                    __EVENT_XACT__ AS written_xact \
              FROM events e \
              WHERE ($1::text IS NULL OR e.event_type = $1) \
                AND ($2::uuid IS NULL OR e.actor_id = $2) \
-               AND ($4::timestamptz IS NULL OR e.created_at > $4 \
-                    OR (e.created_at = $4 AND ($5::uuid IS NULL OR e.id > $5))) \
-               AND (e.event_type <> ALL($6::text[]) OR $7::bool \
-                    OR (e.actor_id IS NOT NULL AND e.actor_id = $8::uuid)) \
+               AND __EVENT_POSITION__ \
+               AND (e.event_type <> ALL($4::text[]) OR $5::bool \
+                    OR (e.actor_id IS NOT NULL AND e.actor_id = $6::uuid)) \
                AND NOT EXISTS ( \
                      SELECT 1 \
                      FROM regexp_matches(e.payload::text, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-\
@@ -520,32 +909,32 @@ impl EventRepository {
 [0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', 'g') AS me)) ed \
                      WHERE (true /* {EDGE_VISIBILITY:ed} */) IS NOT TRUE \
                    ) \
-               AND ($7::bool OR public.epigraph_event_type_norm(e.event_type) NOT LIKE 'edge.%' OR EXISTS ( \
+               AND ($5::bool OR public.epigraph_event_type_norm(e.event_type) NOT LIKE 'edge.%' OR EXISTS ( \
                      SELECT 1 \
                      FROM public.epigraph_edge_tenancy_by_ids(ARRAY( \
                             SELECT mi[1]::uuid \
                             FROM regexp_matches(e.payload->>'edge_id', \
 '^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$') AS mi)) \
                    )) \
-               AND ($9::uuid IS NULL OR EXISTS ( \
+               AND ($7::uuid IS NULL OR EXISTS ( \
                      SELECT 1 \
                      FROM regexp_matches(e.payload::text, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-\
 [0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', 'g') AS mg \
                      CROSS JOIN LATERAL \
                           public.epigraph_claim_tenancy_by_ids(ARRAY[mg[1]::uuid]) g \
-                     WHERE g.owner_group_id = $9::uuid /* {VISIBILITY:g} */ \
+                     WHERE g.owner_group_id = $7::uuid /* {VISIBILITY:g} */ \
                    )) \
-               AND e.graph_version <= COALESCE($10::bigint, 9223372036854775807) \
+               AND e.graph_version <= COALESCE($8::bigint, 9223372036854775807) \
              ORDER BY __EVENT_ORDER__ LIMIT $3"
+                .replace("__EVENT_XACT__", xact)
+                .replace("__EVENT_POSITION__", position)
                 .replace("__EVENT_ORDER__", order),
-            11,
+            group_set_bind,
         );
-        let mut q = sqlx::query_as::<_, EventRow>(&sql)
+        let mut q = sqlx::query_as::<_, PositionedEventRow>(&sql)
             .bind(query.event_type)
             .bind(query.actor_id)
             .bind(query.limit)
-            .bind(query.cursor.map(|c| c.since))
-            .bind(query.cursor.and_then(|c| c.after_id))
             .bind(Self::ACTOR_PRIVATE_EVENT_TYPES)
             // Only the maintenance shape reads every actor's rows. Explicit,
             // not "no principal": a NULL bind below must never mean "all".
@@ -553,6 +942,18 @@ impl EventRepository {
             .bind(viewer.principal())
             .bind(query.group_id)
             .bind(query.max_version);
+        q = match range {
+            Some(r) => q
+                .bind(r.after.written_xact.to_string())
+                .bind(r.after.graph_version)
+                .bind(r.after.id)
+                .bind(r.through.written_xact.to_string())
+                .bind(r.through.graph_version)
+                .bind(r.through.id),
+            None => q
+                .bind(query.cursor.map(|c| c.since))
+                .bind(query.cursor.and_then(|c| c.after_id)),
+        };
         // Guarded, not `unwrap_or(&[])`: `render_predicate` emits nothing for a
         // `Bypass` viewer, so an unconditional bind would send one more
         // parameter than the rendered statement references.
@@ -676,15 +1077,12 @@ impl EventRepository {
     /// those conversions put whole ingest walks (many events, long
     /// transactions) on this path.
     ///
-    /// Not fixed here, deliberately: `clock_timestamp()` would narrow the
-    /// window without closing it (it is still pre-commit), and a
-    /// commit-ordered cursor is a change to the events API's contract, not to
-    /// this helper. A consumer that must not miss events should re-read an
-    /// overlap window behind its cursor (the endpoint's `since` is inclusive)
-    /// and dedupe by event id. The window is named by `epigraph-api`'s
-    /// `routes::events::EVENTS_SINCE_OVERLAP_SECS`, and that route's
-    /// `list_events` doc states the cursor contract and the trigger for a
-    /// commit-ordered cursor.
+    /// `clock_timestamp()` would narrow the window without closing it (it is
+    /// still pre-commit). The commit-safe order is `written_xact` (migration
+    /// 448), which this INSERT leaves to its column default: a consumer that
+    /// must not miss events pages with [`Self::list_after`]. One that stays on
+    /// `since` re-reads an overlap window behind its cursor
+    /// ([`EventCursor::SINCE_OVERLAP_SECS`]) and dedupes by event id.
     ///
     /// Uses runtime `sqlx::query` (not the compile-time macro) to avoid
     /// adding offline-data churn for callers in transactional contexts.

@@ -33,10 +33,12 @@ const _: () = assert!(
 /// `GET /api/v1/events`, through the same codec
 /// (`epigraph_db::EventCursor::from_parts`) and the same SQL: the OLDEST
 /// `limit` events after the cursor, oldest first, plus a `next_cursor` to pass
-/// back, so a consumer can resume after a restart and is served each event
-/// once while it pages. The cursor is not commit-ordered (see
-/// `EventCursor` and the REST route's "Cursor contract"). `group_id` narrows
-/// to events naming a readable claim of one of the caller's groups.
+/// back. That cursor is not commit-ordered and can miss an event that commits
+/// late. `after` is the commit-safe one (`EventRepository::list_after`): its
+/// `next_cursor` is an opaque string, a consumer that passes it back is served
+/// each event exactly once, and `caught_up` (under `after` only) says whether to
+/// page again at once. `group_id` narrows to events naming a
+/// readable claim of one of the caller's groups.
 pub async fn list_events(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -77,36 +79,53 @@ pub async fn list_events(
         .transpose()?;
     let cursor = epigraph_db::EventCursor::from_parts(since, after_id).map_err(invalid_params)?;
 
-    let limit = params.limit.unwrap_or(50).clamp(1, 500);
+    let after = params
+        .after
+        .as_deref()
+        .map(str::parse::<epigraph_db::EventAfter>)
+        .transpose()
+        .map_err(invalid_params)?;
+
+    let query = epigraph_db::EventQuery {
+        event_type: params.event_type.as_deref(),
+        actor_id,
+        group_id,
+        cursor,
+        max_version: None,
+        limit: params.limit.unwrap_or(50).clamp(1, 500),
+    };
 
     let mut read = server.read_as(viewer, "list_events").await?;
-    let events = EventRepository::list_query(
-        &mut *read,
-        viewer,
-        &epigraph_db::EventQuery {
-            event_type: params.event_type.as_deref(),
-            actor_id,
-            group_id,
-            cursor,
-            max_version: None,
-            limit,
-        },
-    )
-    .await
-    .map_err(|e| match e {
-        // A group the caller is not in: the repo's designed refusal, as a
-        // caller error with its own text.
+    let page = match after {
+        Some(after) => EventRepository::list_after(&mut read, viewer, &query, after)
+            .await
+            .map(|p| {
+                (
+                    p.events,
+                    serde_json::json!(p.next_cursor.to_string()),
+                    Some(p.caught_up),
+                )
+            }),
+        None => EventRepository::list_query(&mut *read, viewer, &query)
+            .await
+            .map(|events| {
+                // Under `since` the page is oldest first, so its last event is
+                // where the next page starts; an empty page leaves the cursor
+                // where it was.
+                let next = cursor.map(|c| {
+                    events
+                        .last()
+                        .map_or(c, |e| epigraph_db::EventCursor::after(e.created_at, e.id))
+                });
+                (events, serde_json::json!(next), None)
+            }),
+    };
+    let (events, next_cursor, caught_up) = page.map_err(|e| match e {
+        // A group the caller is not in, or a cursor this log did not issue:
+        // the repo's designed refusal, as a caller error with its own text.
         epigraph_db::DbError::Refused { kind, message } => refused(kind, message),
         other => db_caller_error(other),
     })?;
-
-    // Under a cursor the page is oldest first, so its last event is where the
-    // next page starts; an empty page leaves the cursor where it was.
-    let next_cursor = cursor.map(|c| {
-        events
-            .last()
-            .map_or(c, |e| epigraph_db::EventCursor::after(e.created_at, e.id))
-    });
 
     let results: Vec<serde_json::Value> = events
         .into_iter()
@@ -122,13 +141,16 @@ pub async fn list_events(
         })
         .collect();
 
+    let mut body = serde_json::json!({
+        "events": results,
+        "total": results.len(),
+        "next_cursor": next_cursor,
+    });
+    if let Some(caught_up) = caught_up {
+        body["caught_up"] = caught_up.into();
+    }
     Ok(CallToolResult::success(vec![ContentBlock::text(
-        serde_json::json!({
-            "events": results,
-            "total": results.len(),
-            "next_cursor": next_cursor,
-        })
-        .to_string(),
+        body.to_string(),
     )]))
 }
 
