@@ -305,7 +305,9 @@ async fn a_claims_frame_is_bound_by_its_groups_writer_only(pool: PgPool) {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_candidate_is_rejected_only_by_a_reader_of_both_claims(pool: PgPool) {
-    let state = app_role_state(&pool).await;
+    // `match_candidates` has no row security: only a closed raw pool shows the
+    // connection the reject runs on.
+    let state = stamped_only_state(&pool).await;
     let (member, group) = seed_agent_with_group(&pool, "candidate-member").await;
     let (stranger, _) = seed_agent_with_group(&pool, "candidate-stranger").await;
     let private = seed_group_claim(&pool, member, group, "a private endpoint").await;
