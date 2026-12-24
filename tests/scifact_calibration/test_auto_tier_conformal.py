@@ -42,7 +42,8 @@ class StubLLM:
         self.enrichment = enrichment
         self.calls = []
 
-    async def __call__(self, prompt, timeout_secs=90, model=None):
+    async def __call__(self, prompt, timeout_secs=90, model=None, extra_args=None):
+        assert extra_args == te.NO_TOOLS_ARGS, "every tier's prompt quotes claim text"
         if prompt.startswith("Analyze this scientific evidence and classify"):
             self.calls.append(1)
             return json.dumps(self.enrichment)

@@ -568,3 +568,69 @@ async fn the_reversal_restores_the_before_image_and_holds_a_moved_edge(pool: PgP
     );
     assert_eq!(image(&pool).await, before, "the whole before-image is back");
 }
+
+/// The verb and its reversal never touch a declared private edge: the
+/// population is public edges only, so the manifest records none, and an edge
+/// declared private since the run is held as it is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_private_edge_is_neither_recorded_nor_restored(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let ends: (Uuid, Uuid) = sqlx::query_as("SELECT source_id, target_id FROM edges WHERE id = $1")
+        .bind(fx.e_ref_personal)
+        .fetch_one(&pool)
+        .await
+        .expect("a workflow pair");
+    let declared: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id) \
+         VALUES ($1, 'workflow', $2, 'workflow', 'invokes', 'group', $3) RETURNING id",
+    )
+    .bind(ends.0)
+    .bind(ends.1)
+    .bind(fx.writer_group)
+    .fetch_one(&pool)
+    .await
+    .expect("declare a private edge");
+    let private = (fx.writer_group, "group".to_string());
+    assert_eq!(owner(&pool, declared).await, private);
+
+    let manifest = scratch("declared.jsonl");
+    let m = manifest.to_str().expect("utf-8 path");
+    let r = run_with(&apply_args(&fx, "4", m), &fx.dsn);
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(owner(&pool, declared).await, private);
+    let text = std::fs::read_to_string(&manifest).expect("manifest");
+    assert!(!text.contains(&declared.to_string()), "{text}");
+
+    // One recorded edge is declared private after the run.
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $2, \
+                declared_owner_group_id = $2 WHERE id = $1",
+    )
+    .bind(fx.e_exec_team)
+    .bind(fx.writer_group)
+    .execute(&pool)
+    .await
+    .expect("declare a recorded edge");
+    let r = run_with(
+        &[
+            "reverse-workflow-edges",
+            "--manifest",
+            m,
+            "--operator",
+            &fx.operator,
+            "--apply",
+            "--reason",
+            "test reversal",
+        ],
+        &fx.dsn,
+    );
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert!(
+        r.stdout.contains(&fx.e_exec_team.to_string()) && r.stdout.contains("HELD-COUNT\t1"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(owner(&pool, fx.e_exec_team).await, private);
+    assert_eq!(owner(&pool, declared).await, private);
+}

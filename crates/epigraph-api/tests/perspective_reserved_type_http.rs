@@ -27,10 +27,11 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn router(pool: &PgPool) -> axum::Router {
-    let state = epigraph_api::state::AppState::with_db(
+    let mut state = epigraph_api::state::AppState::with_db(
         pool.clone(),
         epigraph_api::state::ApiConfig::default(),
     );
+    state.scoped = Some(viewer_fixture::scoped_pool(pool).await);
     state
         .load_entity_type_cache()
         .await

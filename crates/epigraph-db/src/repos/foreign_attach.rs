@@ -19,9 +19,14 @@
 //! write takes, so every caller asks the same question. It is TRUE only when
 //! the session is not privileged (superuser, BYPASSRLS, a maintenance member),
 //! carries a principal (an UNSTAMPED session has no writer to attribute the
-//! write to, so it keeps the pre-114 answer: 077's refusal), can READ the claim (the read is the session's own, RLS-filtered), the claim
-//! is `public`, and its owning group is not in the session's writable set. In
-//! every other case — the owner, an admin writing its own group, a maintenance
+//! write to, so it keeps the pre-114 answer: 077's refusal), can READ the claim
+//! (the read is the session's own, RLS-filtered), the claim is `public`, and its
+//! owning group is not in the session's writable set, nor one of the teams the
+//! session's live human operator writes (migration 392's
+//! `epigraph_session_operator_teams`, asked for `evidence_write`): an operated
+//! agent's attach to such a claim is the team's own, and 392's policies admit
+//! it (backlog bc68d4f8; migration 469 is the trigger half). In every other
+//! case — the owner, an admin writing its own group, a maintenance
 //! session, a claim the session cannot see, a private claim — the caller's
 //! statement is exactly the one it always ran, and fails or succeeds as it
 //! always did.
@@ -37,13 +42,19 @@ use crate::errors::DbError;
 /// `epigraph_session_is_privileged_writer()` is migration 114's; it is the
 /// same test the `<table>_attach_writer` trigger applies, so a row the trigger
 /// leaves to the claim's owner is never sent down the definer path, and vice
-/// versa.
+/// versa. The operator-team arm is 469's too, with one difference: the trigger
+/// asks `edge_write` for an edge slot's BBA, this asks `evidence_write` always.
+/// They part only for an agent whose armed scopes (370) declare one class and not
+/// the other, and then the claim's cache still goes through the definer path.
 pub(crate) const FOREIGN_PUBLIC_CLAIM: &str =
     "(NOT public.epigraph_session_is_privileged_writer() \
      AND public.epigraph_principal_id() IS NOT NULL \
      AND EXISTS (SELECT 1 FROM public.claims fc \
                   WHERE fc.id = {claim} AND fc.visibility = 'public' \
-                    AND NOT (fc.owner_group_id = ANY (public.epigraph_writable_groups()))))";
+                    AND NOT (fc.owner_group_id = ANY (public.epigraph_writable_groups())) \
+                    AND NOT (fc.owner_group_id = ANY ((SELECT \
+                             public.epigraph_session_operator_teams(ARRAY['evidence_write']) \
+                             )::uuid[]))))";
 
 /// [`FOREIGN_PUBLIC_CLAIM`] with its placeholder bound to `param` (e.g. `"$1"`).
 pub(crate) fn foreign_public_claim(param: &str) -> String {
@@ -66,4 +77,27 @@ pub async fn is_foreign_public_claim(
         .fetch_one(conn)
         .await?;
     Ok(foreign)
+}
+
+/// Whether `claim_id` is a PUBLIC claim of a team this session's live human
+/// operator writes, so that evidence attached to it is the team's (migrations
+/// 392 and 469). The complement of [`is_foreign_public_claim`] for a session
+/// that is not itself a writer of the team, asked with the same scope class.
+///
+/// # Errors
+/// Returns `DbError::QueryFailed` if the query fails.
+pub async fn is_operator_team_public_claim(
+    conn: &mut PgConnection,
+    claim_id: Uuid,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.claims c \
+                         WHERE c.id = $1 AND c.visibility = 'public' \
+                           AND c.owner_group_id = ANY ((SELECT \
+                               public.epigraph_session_operator_teams(ARRAY['evidence_write']) \
+                               )::uuid[]))",
+    )
+    .bind(claim_id)
+    .fetch_one(conn)
+    .await?)
 }

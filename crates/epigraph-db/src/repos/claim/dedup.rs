@@ -1254,13 +1254,16 @@ impl ClaimRepository {
     /// [`DedupReversal::drifted`].
     ///
     /// Runs on a PRIVILEGED session (it re-points other writers' edges and
-    /// moves their BBAs), as the repair does.
+    /// moves their BBAs), as the repair does. `viewer` is that session's: it
+    /// bounds the write that settles a declared edge
+    /// ([`crate::DeclaredEdge::settle`]) and stands for no privilege of its own.
     ///
     /// # Errors
     /// `DbError::InvalidData` on a non-privileged session; `DbError::QueryFailed`
     /// on a failed statement (nothing is changed).
     pub async fn reverse_marked_duplicate_conn(
         conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
         dup: ClaimId,
         canonical_chain: &[Uuid],
         record: &DedupRevert,
@@ -1272,7 +1275,9 @@ impl ClaimRepository {
         )
         .await?;
         let mut tx = conn.begin().await?;
-        let out = reverse_marked_duplicate(&mut tx, dup.into(), canonical_chain, record).await?;
+        let (out, moved) =
+            reverse_marked_duplicate(&mut tx, dup.into(), canonical_chain, record).await?;
+        settle_moved_edges(&mut tx, viewer, &moved).await?;
         tx.commit().await?;
         Ok(out)
     }
@@ -1307,8 +1312,9 @@ impl ClaimRepository {
                 ),
             });
         }
-        let reversal =
+        let (reversal, moved) =
             reverse_marked_duplicate(&mut tx, dup.into(), &unmarked.chain, record).await?;
+        settle_moved_edges(&mut tx, viewer, &moved).await?;
         tx.commit().await?;
         Ok((unmarked, reversal))
     }
@@ -1650,6 +1656,20 @@ async fn repair_marked_duplicate(
         .map(|s| (*s).to_string())
         .collect();
 
+    // An execution record stays on the duplicate, the claim that was executed
+    // (backlog 4cca5b35, as in `migrate_superseded_edges`): an edge to a run,
+    // span or measured result, and, when the duplicate is a workflow step, an
+    // edge to an `actual` / `observation` claim or a `deviates_from`. The
+    // collision guards skip the claim-to-claim records too: an edge that never
+    // moves cannot collide, and retracting it would drop the record. Read
+    // before the re-points, which can move the step's `executes` edge.
+    let steps = retired_steps(&mut *conn, &[dup_uuid], &[canon_uuid]).await?;
+    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
+    let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
     // The act's identity edge, which keys this repair's revert record (a
     // mark made before identity edges existed has none).
     let identity_edge: Option<Uuid> = sqlx::query_scalar(
@@ -1689,6 +1709,8 @@ async fn repair_marked_duplicate(
          AND NOT COALESCE(e.properties->>$5 = ANY($4), false)
          AND e.source_type = 'claim' AND e.source_id != $1
          AND e.valid_to IS NULL
+         AND NOT (e.relationship = ANY($7))
+         AND NOT EXISTS (SELECT 1 FROM claims r WHERE r.id = e.source_id AND r.labels && $6)
          AND EXISTS (
          SELECT 1 FROM edges e2
          WHERE e2.source_id = e.source_id
@@ -1705,6 +1727,8 @@ async fn repair_marked_duplicate(
     .bind(&frozen)
     .bind(&act_tools)
     .bind(SUPERSEDE_ACT_PROPERTY)
+    .bind(&record_labels)
+    .bind(&record_relationships)
     .fetch_all(&mut *conn)
     .await?;
 
@@ -1721,6 +1745,8 @@ async fn repair_marked_duplicate(
              AND NOT (e.relationship = 'same_as' AND e.properties ? 'dedup')
              AND e.target_type = 'claim' AND e.target_id != $1
              AND e.valid_to IS NULL
+             AND NOT (e.relationship = ANY($5))
+             AND NOT EXISTS (SELECT 1 FROM claims r WHERE r.id = e.target_id AND r.labels && $4)
              AND EXISTS (
              SELECT 1 FROM edges e2
              WHERE e2.source_id = $1
@@ -1735,6 +1761,8 @@ async fn repair_marked_duplicate(
         .bind(canon_uuid)
         .bind(dup_uuid)
         .bind(&frozen)
+        .bind(&record_labels)
+        .bind(&record_relationships)
         .fetch_all(&mut *conn)
         .await?,
     );
@@ -1766,7 +1794,8 @@ async fn repair_marked_duplicate(
     // the self-loop guards in the migration UPDATEs below. An INCOMING
     // (`T→dup`) edge carrying the act marker is left alone: the incoming
     // re-point keeps it on the duplicate, so it cannot collide (as in the
-    // incoming guard above).
+    // incoming guard above). So is an edge to a step's record claim, in either
+    // direction (no pair-unique relationship is itself an execution record).
     let pair_unique: Vec<String> = crate::repos::edge::PAIR_UNIQUE_RELATIONSHIPS
         .iter()
         .map(|s| (*s).to_string())
@@ -1781,6 +1810,9 @@ async fn repair_marked_duplicate(
              AND (e.source_id = $2 OR e.target_id = $2)
              AND e.source_id != $1 AND e.target_id != $1
              AND NOT (e.target_id = $2 AND COALESCE(e.properties->>$4 = ANY($3), false))
+             AND NOT EXISTS (SELECT 1 FROM claims r
+             WHERE r.id = CASE WHEN e.source_id = $2 THEN e.target_id ELSE e.source_id END
+             AND r.labels && $6)
              AND EXISTS (
              SELECT 1 FROM edges e2
              WHERE e2.relationship = e.relationship
@@ -1799,6 +1831,7 @@ async fn repair_marked_duplicate(
         .bind(&act_tools)
         .bind(SUPERSEDE_ACT_PROPERTY)
         .bind(&pair_unique)
+        .bind(&record_labels)
         .fetch_all(&mut *conn)
         .await?,
     );
@@ -1840,11 +1873,18 @@ async fn repair_marked_duplicate(
     // record keeps the re-pointed ones.
     let edge_tenancy_before: Vec<EdgeTenancy> = sqlx::query_as(
         r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
-         SELECT id, owner_group_id, visibility::text AS visibility, co_owner_group_id
-           FROM edges
-          WHERE valid_to IS NULL
-            AND ((target_id = $1 AND target_type = 'claim')
-                 OR (source_id = $1 AND source_type = 'claim'))"#,
+         SELECT e.id, e.owner_group_id, e.visibility::text AS visibility, e.co_owner_group_id,
+                e.declared_owner_group_id, e.declared_co_owner_group_id,
+                CASE WHEN e.declared_owner_group_id IS NOT NULL THEN ARRAY(
+                    SELECT s.g FROM public.epigraph_node_tenancy(e.source_id, e.source_type) s
+                     WHERE s.v = 'group'
+                    UNION
+                    SELECT t.g FROM public.epigraph_node_tenancy(e.target_id, e.target_type) t
+                     WHERE t.v = 'group') END AS endpoint_group_ids
+           FROM edges e
+          WHERE e.valid_to IS NULL
+            AND ((e.target_id = $1 AND e.target_type = 'claim')
+                 OR (e.source_id = $1 AND e.source_type = 'claim'))"#,
     )
     .bind(dup_uuid)
     .fetch_all(&mut *conn)
@@ -1872,6 +1912,12 @@ async fn repair_marked_duplicate(
            -- The document ingest's own edges stay on the row its ingest
            -- created or found (`INGEST_WRITTEN_FROZEN`).
            AND NOT (properties ? $7 OR labels @> ARRAY[$8]::text[]) \
+           -- Execution records stay on the claim that was executed.
+           AND NOT (source_type = ANY($9)) \
+           AND NOT (relationship = ANY($11)) \
+           AND NOT (source_type = 'claim' \
+                    AND EXISTS (SELECT 1 FROM claims r \
+                                 WHERE r.id = edges.source_id AND r.labels && $10)) \
          RETURNING id",
     )
     .bind(canon_uuid)
@@ -1882,6 +1928,9 @@ async fn repair_marked_duplicate(
     .bind(SUPERSEDE_ACT_PROPERTY)
     .bind(INGEST_WRITTEN_FROZEN)
     .bind(INGEST_WRITTEN_FROZEN_LABEL)
+    .bind(&execution_records)
+    .bind(&record_labels)
+    .bind(&record_relationships)
     .fetch_all(&mut *conn)
     .await?;
 
@@ -2253,14 +2302,24 @@ async fn repair_marked_duplicate(
            AND NOT (target_type = 'claim' AND target_id = $1) \
            AND NOT (relationship = ANY($3)) \
            AND NOT (relationship = 'same_as' AND properties ? 'dedup') \
+           -- Execution records stay on the claim that was executed.
+           AND NOT (target_type = ANY($4)) \
+           AND NOT (relationship = ANY($6)) \
+           AND NOT (target_type = 'claim' \
+                    AND EXISTS (SELECT 1 FROM claims r \
+                                 WHERE r.id = edges.target_id AND r.labels && $5)) \
          RETURNING id, target_id, relationship, target_type",
     )
     .bind(canon_uuid)
     .bind(dup_uuid)
     .bind(&frozen)
+    .bind(&execution_records)
+    .bind(&record_labels)
+    .bind(&record_relationships)
     .fetch_all(&mut *conn)
     .await?;
     let resourced_rows_ids: Vec<Uuid> = resourced_rows.iter().map(|r| r.0).collect();
+    record_moved_steps(&mut *conn, &steps, canon_uuid).await?;
 
     // The BP factor graph (backlog ddb231b7). The act's retirement of the
     // duplicate deleted every factor naming it (`claims_deactivate_factors`),
@@ -2402,15 +2461,32 @@ const MOVE_BBAS_ONTO_CANONICAL_SQL: &str = "\
       WHERE c.id = $1 AND mf.id = b.id
      RETURNING b.id, b.owner_group_id, b.visibility, b.writer_owned";
 
+/// A declared edge a reversal moved back, and the declaration it gets again.
+type MovedDeclaredEdge = (crate::DeclaredEdge, Vec<Uuid>);
+
+/// Settle the declared edges [`reverse_marked_duplicate`] moved back, in its
+/// transaction. An edge the write does not reach fails the reversal.
+async fn settle_moved_edges(
+    conn: &mut sqlx::PgConnection,
+    viewer: &crate::visibility::Viewer,
+    moved: &[MovedDeclaredEdge],
+) -> Result<(), DbError> {
+    for (edge, declared) in moved {
+        edge.settle(&mut *conn, viewer, declared).await?;
+    }
+    Ok(())
+}
+
 /// The reversal of a dedup repair, unchecked: the callers establish the
-/// privilege and own the transaction. See
+/// privilege, own the transaction, and settle the declared edges it moved back
+/// ([`settle_moved_edges`]), which it returns with their declarations. See
 /// [`ClaimRepository::reverse_marked_duplicate_conn`].
 async fn reverse_marked_duplicate(
     conn: &mut sqlx::PgConnection,
     dup_uuid: Uuid,
     canonical_chain: &[Uuid],
     record: &DedupRevert,
-) -> Result<DedupReversal, DbError> {
+) -> Result<(DedupReversal, Vec<MovedDeclaredEdge>), DbError> {
     // The recorded canonical (where the repair bound frames) and the current
     // one (whose BP factor slots the un-mark frees); a repaired row is taken
     // back from wherever along the chain it now is.
@@ -2430,6 +2506,43 @@ async fn reverse_marked_duplicate(
         drifted.extend(asked.iter().filter(|id| !done.contains(id)).copied());
     };
 
+    // What a DECLARED edge's reversal cannot settle is a refusal of the state:
+    // the record, or the edge, no longer says why it is as private as it is.
+    let unsettled = |why: String| DbError::Refused {
+        kind: crate::RefusalKind::State,
+        message: format!(
+            "{}{why}; nothing was changed",
+            crate::UNSETTLED_EDGE_REFUSAL
+        ),
+    };
+    let recorded_tenancy = |id: Uuid| record.edge_tenancy.iter().find(|t| t.id == id);
+    // Asked before the edges move back, while the canonical is still an
+    // endpoint and explains the group the mark's re-point gave them.
+    let on_canonical: Vec<Uuid> = sqlx::query_scalar(
+        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
+         SELECT id FROM edges
+          WHERE valid_to IS NULL
+            AND ((id = ANY($2) AND source_id = ANY($1) AND source_type = 'claim')
+                 OR (id = ANY($3) AND target_id = ANY($1) AND target_type = 'claim'))
+          ORDER BY id FOR UPDATE"#,
+    )
+    .bind(&chain)
+    .bind(&record.resourced_edges)
+    .bind(&record.retargeted_edges)
+    .fetch_all(&mut *conn)
+    .await?;
+    for edge in crate::DeclaredEdge::fetch(&mut *conn, &on_canonical).await? {
+        // A group the edge had before the mark too is no narrowing since: the
+        // record is asked for its origin below, with the duplicate an endpoint
+        // again (an older record does not say it was the duplicate's).
+        let mut known = crate::EdgeOrigin::default();
+        if let Some(before) = recorded_tenancy(edge.id) {
+            known = before.origin().unwrap_or_default();
+            known.endpoints.extend(before.groups());
+        }
+        edge.explained(Some(&known)).map_err(unsettled)?;
+    }
+
     // Edges first, so the BBAs below go back beside the edges they are keyed
     // to. Only an edge still in force and still on the canonical moves.
     let resourced: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
@@ -2443,8 +2556,8 @@ async fn reverse_marked_duplicate(
     .bind(&record.resourced_edges)
     .fetch_all(&mut *conn)
     .await?;
-    let done: Vec<Uuid> = resourced.iter().map(|r| r.0).collect();
-    note_drift(&record.resourced_edges, &done, &mut drifted);
+    let resourced_ids: Vec<Uuid> = resourced.iter().map(|r| r.0).collect();
+    note_drift(&record.resourced_edges, &resourced_ids, &mut drifted);
     out.resourced_back = resourced
         .into_iter()
         .filter(|(_, _, _, tt)| tt == "claim")
@@ -2477,6 +2590,27 @@ async fn reverse_marked_duplicate(
         .copied()
         .chain(out.resourced_back.iter().map(|(id, _, _)| *id))
         .collect();
+    // A DECLARED edge takes back its declaration instead, and the tuple it and
+    // the endpoints give now (`crate::DeclaredEdge`), whatever their tenancy
+    // and whatever the type of its other end. Decided here; the caller settles
+    // them, with its viewer, in this transaction (`settle_moved_edges`).
+    let moved_edges: Vec<Uuid> = out
+        .retargeted_back
+        .iter()
+        .chain(&resourced_ids)
+        .copied()
+        .collect();
+    let mut declared_edges: Vec<Uuid> = Vec::new();
+    let mut settle = Vec::new();
+    for edge in crate::DeclaredEdge::fetch(&mut *conn, &moved_edges).await? {
+        declared_edges.push(edge.id);
+        if let Some(before) = recorded_tenancy(edge.id) {
+            let declared = edge
+                .restored(&before.groups(), before.origin().as_ref())
+                .map_err(unsettled)?;
+            settle.push((edge, declared));
+        }
+    }
     if !repointed.is_empty() && !record.edge_tenancy.is_empty() {
         let tenancy =
             serde_json::to_value(&record.edge_tenancy).map_err(|e| DbError::InvalidData {
@@ -2490,7 +2624,7 @@ async fn reverse_marked_duplicate(
                     co_owner_group_id = r.co_owner_group_id
                FROM jsonb_to_recordset($1)
                     AS r(id uuid, owner_group_id uuid, visibility text, co_owner_group_id uuid)
-              WHERE e.id = r.id AND e.id = ANY($2)
+              WHERE e.id = r.id AND e.id = ANY($2) AND e.id <> ALL($3)
                 AND e.source_type = 'claim' AND e.target_type = 'claim'
                 AND EXISTS (SELECT 1 FROM claims s
                              WHERE s.id = e.source_id AND s.visibility::text = 'public')
@@ -2501,6 +2635,7 @@ async fn reverse_marked_duplicate(
         )
         .bind(&tenancy)
         .bind(&repointed)
+        .bind(&declared_edges)
         .execute(&mut *conn)
         .await?;
     }
@@ -2791,7 +2926,7 @@ async fn reverse_marked_duplicate(
     drifted.sort_unstable();
     drifted.dedup();
     out.drifted = drifted;
-    Ok(out)
+    Ok((out, settle))
 }
 
 /// A BBA on the duplicate (`mf`) that part 3 of the dedup repair pools: not

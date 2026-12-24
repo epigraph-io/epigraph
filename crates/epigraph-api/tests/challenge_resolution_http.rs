@@ -6,8 +6,9 @@
 //! * a writer of the challenged claim's owning group sets the status of an
 //!   OUTSIDER's challenge; the resolver recorded is the token's own agent, and
 //!   a body that names a resolver is refused (R-13);
-//! * R-14: a pending challenge is accepted directly and a settled one
-//!   re-resolved, every change audited;
+//! * R-14: a pending challenge is accepted directly and a settled one resolved
+//!   again; each writes a resolution claim, and the later one challenges the
+//!   earlier, which stands until that challenge is settled (backlog 915dc064);
 //! * R-13: the outsider (the row's owner) is refused 403, `withdrawn` is not a
 //!   resolution (400), a withdrawn challenge takes none (409), a token without
 //!   `claims:write` is 403; nothing is written by any refusal;
@@ -284,19 +285,78 @@ async fn the_claims_owner_resolves_an_outsiders_challenge_and_nobody_else_does(
         ("accepted".to_string(), Some(w.owner), true, Some(details)),
     );
 
-    // Re-resolution (R-14).
+    let first = v["resolution_claim_id"]
+        .as_str()
+        .expect("a claim")
+        .to_string();
+    assert!(v.get("challenges_resolution_ids").is_none(), "{v}");
+
+    // Re-resolution (R-14): a second claim, which challenges the first.
     let (s, b) = resolve_as(
         &w,
         w.owner,
         &["claims:write"],
         theirs,
-        json!({"state": "rejected"}),
+        json!({"state": "rejected", "reasoning": "on reflection", "evidence": "the 2nd edition"}),
     )
     .await;
     assert_eq!(
         s, 200,
         "the owner re-resolves a settled challenge (R-14): {b}"
     );
+    let again: Value = serde_json::from_str(&b).expect("json");
+    assert_eq!(again["state"], "accepted", "the first answer stands: {b}");
+    assert_eq!(again["challenges_resolution_ids"], json!([first]), "{b}");
+    assert_eq!(resolution(&w, theirs).await.0, "accepted");
+    let second = again["resolution_claim_id"].as_str().expect("a claim");
+    let filed: Uuid = again["filed_challenge_ids"][0]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .expect("a challenge");
+
+    // `under_review` would put the recorded answer aside with no claim.
+    let (s, b) = resolve_as(
+        &w,
+        w.owner,
+        &["claims:write"],
+        theirs,
+        json!({"state": "under_review"}),
+    )
+    .await;
+    assert_eq!(s, 409, "{b}");
+    assert!(b.contains("RSV04"), "{b}");
+
+    // What a reader outside the team is shown.
+    let listed = challenges_of(&w, w.outsider, w.public).await;
+    let shown = &listed["challenges"][0]["resolutions"];
+    assert_eq!(shown.as_array().map(Vec::len), Some(2), "{listed}");
+    assert_eq!(shown[0]["resolution_claim_id"], first, "{listed}");
+    assert_eq!(shown[0]["resolved_by"], w.owner.to_string(), "{listed}");
+    assert_eq!(
+        (&shown[0]["in_force"], &shown[0]["disputed"]),
+        (&json!(true), &json!(true)),
+        "{listed}"
+    );
+    assert_eq!(shown[1]["resolution_claim_id"], second, "{listed}");
+    assert_eq!(shown[1]["in_force"], false, "{listed}");
+    let on_first = challenges_of(&w, w.outsider, first.parse().expect("uuid")).await;
+    assert_eq!(on_first["challenges"][0]["id"], filed.to_string());
+    assert_eq!(
+        on_first["challenges"][0]["resolutions"][0]["resolution_claim_id"], second,
+        "the ground of an automatic challenge: {on_first}"
+    );
+
+    // Settling that challenge decides it, and ends there.
+    let (s, b) = resolve_as(
+        &w,
+        w.owner,
+        &["claims:write"],
+        filed,
+        json!({"state": "accepted"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    assert!(!b.contains("filed_challenge_ids"), "{b}");
     assert_eq!(resolution(&w, theirs).await.0, "rejected");
     assert_eq!(
         audit(&w, theirs).await,
@@ -306,6 +366,22 @@ async fn the_claims_owner_resolves_an_outsiders_challenge_and_nobody_else_does(
         ],
         "every change is audited, naming the resolver"
     );
+}
+
+/// `GET /api/v1/claims/:id/challenges` as `agent`.
+async fn challenges_of(w: &World, agent: Uuid, claim: Uuid) -> Value {
+    let token = common::mint_token_with_agent(&["claims:read"], agent);
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{}/api/v1/claims/{claim}/challenges",
+            w.addr
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(resp.status().as_u16(), 200);
+    resp.json().await.expect("json")
 }
 
 /// A withdrawn challenge takes no resolution status: 409, nothing written.
@@ -331,6 +407,32 @@ async fn a_withdrawn_challenge_is_409(pool_opts: PgPoolOptions, conn_opts: PgCon
         resolution(&w, theirs).await,
         ("withdrawn".to_string(), None, false, None)
     );
+}
+
+/// Two acts that wait for each other: the one the database rolls back is told
+/// to send it again, for a resolution and for a withdrawal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deadlock_is_answered_as_retry(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) {
+    let w = world(pool_opts, conn_opts).await;
+    let theirs = outsiders_challenge(&w, w.public).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_deadlock() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01'; END $$; \
+         GRANT EXECUTE ON FUNCTION test_deadlock() TO PUBLIC; \
+         CREATE TRIGGER test_deadlock BEFORE UPDATE ON challenges \
+         FOR EACH ROW EXECUTE FUNCTION test_deadlock();",
+    )
+    .execute(&w.pool)
+    .await
+    .expect("a deadlock on demand");
+    let scopes = &["claims:write"];
+    let resolved = resolve_as(&w, w.owner, scopes, theirs, json!({"state": "rejected"})).await;
+    let path = format!("/api/v1/challenges/{theirs}/withdraw");
+    let withdrawn = post(&w, w.outsider, scopes, &path, json!({})).await;
+    for (what, (s, b)) in [("resolve", resolved), ("withdraw", withdrawn)] {
+        assert_eq!(s, 409, "{what}: {b}");
+        assert!(b.contains("retry"), "{what}: {b}");
+    }
 }
 
 /// R-CH1b: a challenge on a claim the caller cannot read answers EXACTLY like

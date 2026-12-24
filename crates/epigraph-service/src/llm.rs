@@ -38,6 +38,7 @@
 
 use async_trait::async_trait;
 use std::sync::Arc;
+use std::time::Duration;
 
 // Re-exported so a caller of the factory names one module: the canonical
 // home is `epigraph_interfaces::llm`.
@@ -339,6 +340,27 @@ pub struct AnthropicClient {
 /// Production Anthropic API origin (no trailing slash).
 const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
 
+/// The longest one request may take, answer included. Answers are not
+/// streamed, so this must cover the generation of [`MAX_OUTPUT_TOKENS`]: about
+/// 27 tokens a second is fast enough.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The longest a connection attempt may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The HTTP client. It always has a total timeout: reqwest sets none by
+/// default, and a connection that stalls without closing would then hold its
+/// caller for ever.
+fn http_client(timeout: Duration) -> Result<reqwest::Client, LlmError> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| LlmError::RequestFailed {
+            message: format!("could not build the HTTP client: {e}"),
+        })
+}
+
 /// The model a request names when neither the caller nor `ENRICHMENT_MODEL`
 /// does.
 const DEFAULT_MODEL: &str = "claude-sonnet-5-6";
@@ -354,7 +376,8 @@ impl AnthropicClient {
     /// Create a new Anthropic client with an API key
     ///
     /// # Errors
-    /// Returns `LlmError::MissingApiKey` if the API key is empty.
+    /// Returns `LlmError::MissingApiKey` if the API key is empty, and
+    /// `LlmError::RequestFailed` if the HTTP client cannot be built.
     pub fn new(api_key: String, model: Option<String>) -> Result<Self, LlmError> {
         if api_key.is_empty() {
             return Err(LlmError::MissingApiKey {
@@ -367,7 +390,7 @@ impl AnthropicClient {
             model: model.unwrap_or_else(|| {
                 std::env::var("ENRICHMENT_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string())
             }),
-            http_client: reqwest::Client::new(),
+            http_client: http_client(REQUEST_TIMEOUT)?,
             base_url: ANTHROPIC_API_BASE.to_string(),
         })
     }
@@ -375,7 +398,8 @@ impl AnthropicClient {
     /// Create a new Anthropic client with an OAuth token (Max plan subscription)
     ///
     /// # Errors
-    /// Returns `LlmError::MissingApiKey` if the token is empty.
+    /// Returns `LlmError::MissingApiKey` if the token is empty, and
+    /// `LlmError::RequestFailed` if the HTTP client cannot be built.
     pub fn with_oauth(token: String, model: Option<String>) -> Result<Self, LlmError> {
         if token.is_empty() {
             return Err(LlmError::MissingApiKey {
@@ -388,7 +412,7 @@ impl AnthropicClient {
             model: model.unwrap_or_else(|| {
                 std::env::var("ENRICHMENT_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string())
             }),
-            http_client: reqwest::Client::new(),
+            http_client: http_client(REQUEST_TIMEOUT)?,
             base_url: ANTHROPIC_API_BASE.to_string(),
         })
     }
@@ -981,6 +1005,33 @@ mod tests {
                 "stop_sequence": null,
                 "usage": {"input_tokens": 1, "output_tokens": 1}
             })
+        }
+
+        /// A server that accepts the request and never answers fails the call
+        /// at the timeout. Kills: a client built without the total timeout (the
+        /// outer guard fires instead).
+        #[tokio::test]
+        async fn a_server_that_never_answers_fails_the_call_at_the_timeout() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    held.push(socket);
+                }
+            });
+            let mut client = AnthropicClient::new("test-key".to_string(), Some("m".to_string()))
+                .unwrap()
+                .with_base_url(&base);
+            client.http_client = http_client(Duration::from_millis(200)).unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(10), client.complete_json("prompt"))
+                .await
+                .expect("the call ends at its timeout")
+                .unwrap_err();
+            assert!(
+                matches!(err, LlmError::RequestFailed { .. }),
+                "expected RequestFailed, got {err:?}"
+            );
         }
 
         /// Control: a normal `end_turn` answer whose text is JSON (fenced, as

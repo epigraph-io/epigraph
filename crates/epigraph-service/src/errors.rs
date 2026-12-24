@@ -294,7 +294,7 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> ServiceError {
 
 /// The caller-facing text of a refusal the codebase authored, or `None`.
 ///
-/// Three shapes qualify:
+/// Four shapes qualify:
 ///
 /// * a `sqlx::Error::Database` (bare or inside `DbError::QueryFailed`) whose
 ///   own message opens with a schema refusal code ([`coded`]: `FA07: ...`,
@@ -314,6 +314,9 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> ServiceError {
 ///   repository that returns `DbError` must not turn the caller's remedy into
 ///   the redacted fault (backlog 9122935f); OPL02 is the fixed text, so the
 ///   human operator's id stays in the log.
+/// * `DbError::CheckViolation` (a 23514) whose message opens with a reviewed
+///   caller code (`epigraph_db::caller_refusal_code`: TEN07, TEN09, TEN10).
+///   Any other CHECK failure is redacted.
 ///
 /// A designed refusal without a code (a `RAISE` that names no code) is
 /// redacted like any other error: that fails closed.
@@ -327,6 +330,9 @@ pub fn designed_refusal(e: &dyn std::any::Any) -> Option<String> {
         return match db {
             epigraph_db::DbError::Refused { message, .. } => Some(message.clone()),
             epigraph_db::DbError::QueryFailed { source } => database(source),
+            epigraph_db::DbError::CheckViolation { message, .. } => {
+                epigraph_db::caller_refusal_code(message).map(|_| message.clone())
+            }
             other => write_authority_refusal_text(other),
         };
     }

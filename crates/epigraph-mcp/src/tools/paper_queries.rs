@@ -2,7 +2,7 @@
 
 use rmcp::model::*;
 
-use crate::errors::{internal_error, McpError};
+use crate::errors::{internal_error, invalid_params, unit_interval, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::*;
 
@@ -16,12 +16,12 @@ fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpErro
     )]))
 }
 
-/// Render `ClaimRepository::list` rows a handler selected as `ClaimResponse`s,
+/// Render the `Claim` rows a handler selected as `ClaimResponse`s,
 /// with their stored labels and real retirement state.
 ///
 /// `query_claims_by_evidence` and `query_claims_by_methodology` used to emit
 /// `labels: Vec::new()`, `is_current: true`, `supersedes: None` for every row —
-/// although `ClaimRepository::list` returns superseded rows and projects their
+/// although their reads return superseded rows and project their
 /// `is_current` / `supersedes` (drain unit U008, backlog `1e6efd2d` residual;
 /// the same defect `query_claims` had under `babd5904` / `a85ee585`). Labels
 /// come from ONE `labels_by_ids` read over the selection, which is viewer-spliced
@@ -344,99 +344,93 @@ pub async fn query_paper(
     })
 }
 
+/// The stored `evidence.evidence_type` an `evidence_type` argument names: the
+/// stored value itself, or the domain name of a type stored under another one
+/// (`literature`, `consensus`).
+fn stored_evidence_type(named: &str) -> Result<&'static str, McpError> {
+    let named = named.trim().to_lowercase();
+    let stored = match named.as_str() {
+        "literature" => "reference",
+        "consensus" => "computation",
+        other => other,
+    };
+    epigraph_core::STORED_EVIDENCE_TYPES
+        .iter()
+        .copied()
+        .find(|t| *t == stored)
+        .ok_or_else(|| {
+            invalid_params(format!(
+                "evidence_type {named:?} is not one of {}",
+                epigraph_core::STORED_EVIDENCE_TYPES.join(", ")
+            ))
+        })
+}
+
+/// The newest readable claims with readable evidence of the named type; the
+/// filter is `ClaimRepository::list_by_evidence_type`'s.
 pub async fn query_claims_by_evidence(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: QueryClaimsByEvidenceParams,
 ) -> Result<CallToolResult, McpError> {
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let min_truth = params.min_truth.unwrap_or(0.0);
+    let min_truth = unit_interval("min_truth", params.min_truth.unwrap_or(0.0))?;
+    // 0.0 is the documented default: no strength filter, so evidence with no
+    // recorded strength still matches.
+    let min_strength = Some(unit_interval(
+        "min_strength",
+        params.min_strength.unwrap_or(0.0),
+    )?)
+    .filter(|s| *s > 0.0);
+    let evidence_type = stored_evidence_type(&params.evidence_type)?;
 
-    // Search claims and filter by evidence type
     let mut read = server.read_as(viewer, "query_claims_by_evidence").await?;
-    let claims = ClaimRepository::list(&mut *read, viewer, limit * 2, 0, None)
-        .await
-        .map_err(internal_error)?;
+    let claims = ClaimRepository::list_by_evidence_type(
+        &mut *read,
+        viewer,
+        evidence_type,
+        min_strength,
+        min_truth,
+        limit,
+    )
+    .await
+    .map_err(internal_error)?;
 
-    let evidence_type_lower = params.evidence_type.to_lowercase();
-    let mut matched: Vec<epigraph_core::Claim> = Vec::new();
-
-    for claim in claims {
-        if claim.truth_value.value() < min_truth {
-            continue;
-        }
-
-        let evidence_list = EvidenceRepository::get_by_claim(&mut *read, viewer, claim.id)
-            .await
-            .unwrap_or_default();
-
-        let matches = evidence_list.iter().any(|e| {
-            let type_name = match &e.evidence_type {
-                epigraph_core::EvidenceType::Observation { .. } => "observation",
-                epigraph_core::EvidenceType::Document { .. } => "document",
-                epigraph_core::EvidenceType::Testimony { .. } => "testimony",
-                epigraph_core::EvidenceType::Literature { .. } => "reference",
-                epigraph_core::EvidenceType::Consensus { .. } => "consensus",
-                epigraph_core::EvidenceType::Figure { .. } => "figure",
-                epigraph_core::EvidenceType::Dataset { .. } => "dataset",
-            };
-            type_name == evidence_type_lower
-                || (evidence_type_lower == "computation" && type_name == "document")
-        });
-
-        if matches {
-            matched.push(claim);
-        }
-
-        if matched.len() >= limit as usize {
-            break;
-        }
-    }
-
-    success_json(&claim_responses(&mut read, viewer, matched).await?)
+    success_json(&claim_responses(&mut read, viewer, claims).await?)
 }
 
+/// The newest readable claims whose readable reasoning trace is of the named
+/// methodology; the filter is `ClaimRepository::list_by_reasoning_type`'s.
 pub async fn query_claims_by_methodology(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: QueryClaimsByMethodologyParams,
 ) -> Result<CallToolResult, McpError> {
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let min_truth = params.min_truth.unwrap_or(0.0);
+    let min_truth = unit_interval("min_truth", params.min_truth.unwrap_or(0.0))?;
+    let reasoning_types = ReasoningTraceRepository::reasoning_types_matching(&params.methodology);
+    if reasoning_types.is_empty() {
+        return Err(invalid_params(format!(
+            "methodology {:?} is not one of {}",
+            params.methodology,
+            ReasoningTraceRepository::REASONING_TYPES.join(", ")
+        )));
+    }
 
     let mut read = server
         .read_as(viewer, "query_claims_by_methodology")
         .await?;
-    let claims = ClaimRepository::list(&mut *read, viewer, limit * 2, 0, None)
-        .await
-        .map_err(internal_error)?;
+    let claims = ClaimRepository::list_by_reasoning_type(
+        &mut *read,
+        viewer,
+        &reasoning_types,
+        min_truth,
+        limit,
+    )
+    .await
+    .map_err(internal_error)?;
 
-    let methodology_lower = params.methodology.to_lowercase();
-    let mut matched: Vec<epigraph_core::Claim> = Vec::new();
-
-    for claim in claims {
-        if claim.truth_value.value() < min_truth {
-            continue;
-        }
-
-        // Check reasoning traces for methodology
-        if let Some(trace_id) = claim.trace_id {
-            if let Ok(Some(trace)) =
-                ReasoningTraceRepository::get_by_id(&mut *read, viewer, trace_id).await
-            {
-                let method_name = trace.methodology.description().to_lowercase();
-                if method_name.contains(&methodology_lower) {
-                    matched.push(claim);
-                }
-            }
-        }
-
-        if matched.len() >= limit as usize {
-            break;
-        }
-    }
-
-    success_json(&claim_responses(&mut read, viewer, matched).await?)
+    success_json(&claim_responses(&mut read, viewer, claims).await?)
 }
 
 pub async fn query_claims_by_label(

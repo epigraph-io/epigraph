@@ -126,6 +126,72 @@ pub async fn create_frame(
     })
 }
 
+/// The `data.rule` of [`bba_not_writer`].
+pub const BBA_NOT_WRITER_RULE: &str = "bba_requires_owning_group_writer";
+
+/// The named refusal for `submit_ds_evidence` when row security refuses the
+/// frame assignment or the BBA: the row's owning group is not one this write's
+/// identity can write. Three cases, told apart by what this call already read:
+///
+/// * a claim that is not public, in a group the caller only reads;
+/// * a public claim where this agent's earlier BBA for the same key belongs to
+///   a group it no longer writes (`replaces`), so the upsert cannot reach it;
+/// * a public claim the caller has no group of its own to attach from.
+///
+/// A denial of authority, so `INVALID_REQUEST` like
+/// `tools::claims::update_with_evidence`'s refusals, not the `INTERNAL_ERROR`
+/// a server fault takes. It names no owning group.
+fn bba_not_writer(claim_id: uuid::Uuid, foreign_claim: bool, replaces: bool) -> McpError {
+    let why = if foreign_claim && replaces {
+        "this agent already has a BBA for this claim, frame and perspective_id, and it is owned \
+         by a group this write's identity holds no live writer or admin membership in, so it \
+         cannot be replaced; nothing was written and the stored BBA still counts. A writer of \
+         that group can retract it (retract_bba)"
+    } else if foreign_claim {
+        "a BBA a non-owner attaches to a public claim is owned by the caller's own personal \
+         group (or its operator's), and this write's identity can write neither; nothing was \
+         written. Submit it from an identity that can write its own personal group"
+    } else {
+        "the claim is owned by a group this write's identity holds no live writer or admin \
+         membership in; nothing was written. Submit it as a writer of that group"
+    };
+    McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: std::borrow::Cow::from(format!("cannot file a BBA on claim {claim_id}: {why}")),
+        data: Some(serde_json::json!({
+            "error": "not_writer",
+            "rule": BBA_NOT_WRITER_RULE,
+            "claim_id": claim_id,
+            "retryable": false,
+        })),
+    }
+}
+
+/// [`bba_not_writer`] for the uncoded row-security refusal on `table`;
+/// everything else (a coded refusal, a fault) keeps [`internal_error`].
+fn bba_write_error(
+    e: epigraph_db::DbError,
+    table: &str,
+    claim_id: uuid::Uuid,
+    foreign_claim: bool,
+    replaces: bool,
+) -> McpError {
+    if crate::tools::claims::refused_by_row_security_on(&e, table) {
+        tracing::warn!(
+            target: "tenancy.scoped_write",
+            claim_id = %claim_id,
+            tool = "submit_ds_evidence",
+            foreign_claim,
+            replaces,
+            error = %e,
+            "BBA write refused by row security: the row's owning group is not in the stamp's \
+             writable set; nothing was written"
+        );
+        return bba_not_writer(claim_id, foreign_claim, replaces);
+    }
+    internal_error(e)
+}
+
 pub async fn submit_ds_evidence(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -456,10 +522,11 @@ pub async fn submit_ds_evidence(
     // caller's own row, but the claim's frame assignment and its cached belief
     // stay the owner's. Say so in the response rather than let a kept
     // hypothesis_index or an un-re-pointed cache look like a silent drop.
-    if epigraph_db::repos::foreign_attach::is_foreign_public_claim(&mut tx, claim_id)
-        .await
-        .map_err(internal_error)?
-    {
+    let foreign_claim =
+        epigraph_db::repos::foreign_attach::is_foreign_public_claim(&mut tx, claim_id)
+            .await
+            .map_err(internal_error)?;
+    if foreign_claim {
         warnings.push(format!(
             "claim {claim_id} is a public claim this caller does not own: this BBA is stored, \
              owned by the caller's group and public. The claim's frame assignment keeps the \
@@ -489,7 +556,7 @@ pub async fn submit_ds_evidence(
         .and_then(|a| a.hypothesis_index);
     FrameRepository::assign_claim(&mut *tx, claim_id, frame_id, Some(params.hypothesis_index))
         .await
-        .map_err(internal_error)?;
+        .map_err(|e| bba_write_error(e, "claim_frames", claim_id, foreign_claim, false))?;
 
     // source_strength stays NULL either way: the calibrated path derives
     // reliability dynamically from evidence_type at recompute time
@@ -560,7 +627,10 @@ pub async fn submit_ds_evidence(
         None, // manual DS submission has no evidence row in scope (issue #197 Phase 3)
     )
     .await
-    .map_err(internal_error)?;
+    .map_err(|e| {
+        let replaces = write_outcome != BbaWriteOutcome::Inserted;
+        bba_write_error(e, "mass_functions", claim_id, foreign_claim, replaces)
+    })?;
 
     // Count stored BBAs for the response (bba_count is informational only).
     // Read INSIDE the transaction so it counts the row just stored rather than

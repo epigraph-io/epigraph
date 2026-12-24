@@ -5,17 +5,12 @@
 //! - `GET /api/v1/perspectives/:id` — get perspective detail
 //! - `GET /api/v1/agents/:id/perspectives` — list perspectives for an agent
 //!
-//! # Tenancy: 4 of this file's 5 raw-pool sites are converted
+//! # Tenancy
 //!
-//! Conversion shard 5. `list_perspectives`, `get_perspective` and
-//! `agent_perspectives` each read through one viewer-stamped connection from
-//! [`AppState::read_as`]. `set_source_reliability` (an `UPDATE`) writes on a
-//! caller-stamped transaction from [`AppState::write_as`] (backlog 0f2f9ddb).
-//!
-//! The one that remains WRITES and its repo method takes no `Viewer`:
-//! `create_perspective` (which also materializes a PERSPECTIVE_OF edge). Same
-//! owner as `context.rs`'s residue, and the same note applies about where this
-//! shard's behavioural assertion lives.
+//! `list_perspectives`, `get_perspective` and `agent_perspectives` each read
+//! through one viewer-stamped connection from [`AppState::read_as`].
+//! `create_perspective` and `set_source_reliability` each write on one
+//! caller-stamped transaction from [`AppState::write_as`].
 //!
 //! [`AppState::read_as`]: crate::AppState::read_as
 //! [`AppState::write_as`]: crate::AppState::write_as
@@ -124,10 +119,18 @@ fn default_limit() -> i64 {
 /// Create a new perspective
 ///
 /// `POST /api/v1/perspectives`
+///
+/// The caller owns the perspective. The row and its best-effort PERSPECTIVE_OF
+/// edge are written on one transaction stamped with the caller's viewer.
+///
+/// # Errors
+/// 400 for a field outside its range or a reserved `perspective_type`; 403,
+/// with nothing written, for an `owner_agent_id` that is not the caller.
 #[cfg(feature = "db")]
 pub async fn create_perspective(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
     _scope: crate::middleware::bearer::RequireScopeWrite,
+    ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
     Json(request): Json<CreatePerspectiveRequest>,
 ) -> Result<(StatusCode, Json<PerspectiveResponse>), ApiError> {
@@ -153,12 +156,25 @@ pub async fn create_perspective(
         });
     }
 
-    let pool = &state.db_pool;
+    let Some(owner) = viewer.principal() else {
+        return Err(ApiError::Forbidden {
+            reason: "a perspective needs an authenticated caller to own it".to_string(),
+        });
+    };
+    if request.owner_agent_id.is_some_and(|named| named != owner) {
+        return Err(ApiError::Forbidden {
+            reason: "owner_agent_id is not the calling agent; a perspective is owned by its \
+                     caller. Nothing was written"
+                .to_string(),
+        });
+    }
+
+    let mut tx = state.write_as(&viewer, "create_perspective").await?;
     let row = epigraph_db::PerspectiveRepository::create(
-        pool,
+        &mut *tx,
         &request.name,
         request.description.as_deref(),
-        request.owner_agent_id,
+        Some(owner),
         Some(&request.perspective_type),
         &request.frame_ids,
         Some(&request.extraction_method),
@@ -166,22 +182,21 @@ pub async fn create_perspective(
     )
     .await?;
 
-    // Materialize PERSPECTIVE_OF edge (agent → perspective) if owner specified
-    if let Some(agent_id) = request.owner_agent_id {
-        let _ = epigraph_db::EdgeRepository::create_signed(
-            pool,
-            state.edge_signing_key(),
-            row.id,
-            "perspective",
-            agent_id,
-            "agent",
-            "PERSPECTIVE_OF",
-            None,
-            None,
-            None,
-        )
-        .await;
-    }
+    // The PERSPECTIVE_OF edge (perspective -> agent), best-effort.
+    crate::routes::belief::create_edge_under_savepoint(
+        &mut tx,
+        state.edge_signing_key(),
+        row.id,
+        "perspective",
+        owner,
+        "agent",
+        "PERSPECTIVE_OF",
+        None,
+    )
+    .await?;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the perspective: {e}"),
+    })?;
 
     Ok((StatusCode::CREATED, Json(perspective_to_response(row))))
 }

@@ -971,6 +971,16 @@ async fn a_merge_keeps_replacement_records_that_name_different_removed_authors(p
     let mut want = vec![x1, x2];
     want.sort_unstable();
     assert_eq!(withheld, want, "both removed authors stay uncredited");
+    // `y2` keeps two in-force rows after the merge.
+    let listed =
+        epigraph_db::PaperRepository::list_authors_by(&mut *conn, &viewer, canonical, by, 10)
+            .await
+            .expect("listed authors");
+    let mut listed: Vec<Uuid> = listed.iter().map(|a| a.agent_id).collect();
+    listed.sort_unstable();
+    let mut want = vec![y, y2, y3];
+    want.sort_unstable();
+    assert_eq!(listed, want, "each standing author is listed once");
     drop(conn);
     drop_login(&pool, &login).await;
 }

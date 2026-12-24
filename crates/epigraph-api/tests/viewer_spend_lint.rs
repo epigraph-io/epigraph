@@ -144,13 +144,18 @@ use std::path::Path;
 /// Do not add an entry to make the build pass. Read the call; if it reads
 /// something the caller may not read, give it the viewer.
 const REVIEWED: &[(&str, &str, &[&str])] = &[
-    // untenanted: `activities`, each on the caller's stamped connection (backlog
-    // 30c84267).
+    // gated (the activity's agent is one the caller speaks for) then write, on
+    // the caller's stamped transaction; `activities` is untenanted.
     (
         "activities.rs",
         "complete_activity",
-        &["ActivityRepository::complete"],
+        &[
+            "ActivityRepository::complete",
+            "ActivityRepository::get_by_id",
+        ],
     ),
+    // gated (`speaks_for`) then write, on the caller's stamped transaction;
+    // `activities` is untenanted.
     (
         "activities.rs",
         "create_activity",
@@ -160,6 +165,13 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "activities.rs",
         "get_activity",
         &["ActivityRepository::get_by_id"],
+    ),
+    // authority: whether the viewer's principal is, or operates, one agent;
+    // an allow or refuse over untenanted `agents` and operator links.
+    (
+        "activities.rs",
+        "speaks_for",
+        &["AgentRepository::speaks_for"],
     ),
     // stamped: the caller's own pending acts.
     (
@@ -266,14 +278,10 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "AgentRepository::get_by_id",
         ],
     ),
-    // stamped: the admin identity-link verbs (migration 371) run on the
+    // stamped: the admin identity-unlink verb (migration 371) runs on the
     // handler's `write_as(viewer)` transaction; the definer reads the stamped
-    // principal for its admin gate and returns only the link it wrote.
-    (
-        "agents.rs",
-        "link_agent_identity",
-        &["AgentIdentityLinkRepository::link_conn"],
-    ),
+    // principal for its admin gate and returns only the link it ended.
+    // `link_conn` takes the viewer itself.
     (
         "agents.rs",
         "unlink_agent_identity",
@@ -301,8 +309,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // 310): `set_profile_visibility_conn` runs on `AppState::write_as(viewer)`,
     // a transaction STAMPED from it, and writes the stamped principal's own
     // row, so the viewer is spent on the stamp. untenanted: the agent row
-    // (`get_by_id`) and the pre-existing profile-column write (`update`, on the
-    // pool, self or `claims:admin` as before; spec section 15.R8). Its
+    // (`get_by_id`) and the profile-column write (`update`), on one transaction
+    // stamped from the viewer. Its
     // `record_provenance` audit row spends the viewer on its own stamped
     // transaction (backlog 95c3f4fc). After review
     // (correctness#7) the response is redacted by the stamped disclosure on
@@ -445,17 +453,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EventRepository::publish_or_log_conn",
         ],
     ),
-    // stamped: the resolution definer (`epigraph_resolve_challenge`, migration
-    // 168 section 7, the only resolution path since 170) runs on the caller's
-    // stamped write transaction; a missing challenge and one whose claim the
-    // session cannot read are one not-found (CR02), and a reader that does not
-    // write the claim's group is 42501 (CR03). The row returned is read
-    // through the viewer.
-    (
-        "challenge.rs",
-        "resolve_challenge",
-        &["ChallengeRepository::resolve_as_claim_owner"],
-    ),
     // no SQL: `ChallengeWithdrawal::decide` classifies the row the handler
     // read through its viewer (`ChallengeRepository::get`) against the
     // caller. The read and the `{WRITABLE}`-spliced withdrawal both take the
@@ -559,8 +556,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ClusterRunRepository::insert_bridge_run",
         ],
     ),
-    // write: the caller's principal is the community's creator (one `groups`
-    // insert, no read), and its `community.formed` event (one `events` insert,
+    // write, on a transaction stamped from the viewer: the caller's principal is
+    // the community's creator (one `groups` insert, no read), and its `community.formed` event (one `events` insert,
     // backlog 8fcc36a0; `events` has no row security, readers are filtered by
     // `EventRepository::list`).
     (
@@ -568,7 +565,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "create_community",
         &[
             "CommunityRepository::create",
-            "EventRepository::publish_or_log",
+            "EventRepository::publish_or_log_conn",
         ],
     ),
     // gated (community and perspective) then write. The membership write is a
@@ -605,15 +602,13 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // stamped / write (backlog 30c84267): ONE `write_as` transaction. Both
     // claims are first read with the viewer (`require_readable_claims`,
-    // `admission_of`); migration 170 fixes the challenger to the session
-    // principal and 168's definer admits only a writer of the losing claim's
-    // owning group. `learning_events` and `events` are untenanted.
+    // `admission_of`); the resolution itself, claim and challenge both, is
+    // `epigraph_service::resolutions::resolve`, which receives the viewer.
+    // `learning_events` and `events` are untenanted.
     (
         "conflicts.rs",
         "resolve_conflict",
         &[
-            "ChallengeRepository::create",
-            "ChallengeRepository::resolve_as_claim_owner",
             "LearningEventRepository::insert",
             "EventRepository::publish_or_log_conn",
         ],
@@ -710,8 +705,10 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "countersign_authorship",
         &["CountersignRepository::countersign_conn"],
     ),
-    // untenanted: match_candidates rows; both claims are checked through the
-    // viewer (`are_all_current`) before a promotion writes.
+    // untenanted: match_candidates rows. A promote or reject first reads the
+    // candidate through the viewer (`get_readable_conn`: both claims readable);
+    // the unviewed reads are `retire`'s (`claims:admin`) and the read-back of a
+    // row just decided.
     (
         "cross_source.rs",
         "decide_candidate",
@@ -734,6 +731,21 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "crud.rs",
         "assign_claim_to_frame",
         &["FrameRepository::assign_claim"],
+    ),
+    // gated / write (backlog 75d6dd3c): each concluded claim is read through the
+    // viewer first (`require_readable_claim`, 404); the analysis and its edges
+    // are written on one `AppState::write_as` transaction, where the row
+    // policies admit them only into a group the caller writes (migration 472).
+    // An analysis of several groups' private claims is the agent's own group's,
+    // so the same transaction then asks which of those claims the session does
+    // not write, and any one is a 403 with nothing written.
+    (
+        "crud.rs",
+        "create_analysis",
+        &[
+            "AnalysisRepository::persist_bundle",
+            "ClaimRepository::private_claims_not_writable_on_session",
+        ],
     ),
     // stamped / write (backlog 73d4f7ff): the claim's viewer-spliced
     // pre-read, the author-key read (agents are untenanted), the evidence with
@@ -871,14 +883,17 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // write: the `edge.updated` / `edge.retired` events and the
     // `provenance_log` row are appended on the patch's transaction (backlogs
-    // 8fcc36a0, 49efaec1).
+    // 8fcc36a0, 49efaec1). stamped: the response's author record, as in
+    // `list_edges`; no SQL: `slice::from_mut`.
     (
         "edges.rs",
         "patch_edge",
         &[
+            "AgentDisclosureRepository::redact_authored_edges",
             "EdgeRepository::update_valid_to_and_properties",
             "EdgeRepository::withdraw_edge_bbas_conn",
             "WriteRecord::edge_patched",
+            "slice::from_mut",
         ],
     ),
     // gated (both claims through the viewer) then write.
@@ -1139,6 +1154,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PaperRepository::registered_row",
         ],
     ),
+    // write, on a transaction stamped with the caller's viewer, who owns the
+    // perspective.
+    (
+        "perspective.rs",
+        "create_perspective",
+        &[
+            "PerspectiveRepository::create",
+            "belief::create_edge_under_savepoint",
+        ],
+    ),
     // gated (`PerspectiveRepository::get_by_id`) then write, on a transaction
     // stamped with the caller's viewer: `perspectives`' owner-scoped UPDATE
     // (migration 117) decides write authority, and the repo answers
@@ -1201,6 +1226,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "Connection::begin",
             "PrivatizationRepository::create_previewed_plan",
+            "PrivatizationRepository::plan_conflicts_conn",
+            "PrivatizationRepository::public_items_of_other_groups_conn",
             "PrivatizationRepository::select",
             "authors_losing_own_claims",
             "boundary_edge_counts",
@@ -1228,6 +1255,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "get_plan",
         &[
             "PrivatizationRepository::item_state_counts_conn",
+            "PrivatizationRepository::skipped_item_counts_conn",
             "lifecycle_served",
             "require_plan_authority",
         ],
@@ -1249,6 +1277,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PrivatizationRepository::list_plans_conn",
             "lifecycle_served",
         ],
+    ),
+    // lifecycle: called by `apply_plan` after its authority check. The verdict is
+    // read on the maintenance connection; the refusal lists only the conflicting
+    // claims the actor's own viewer reads, and counts the rest.
+    (
+        "privatization.rs",
+        "refuse_unresolved_conflicts",
+        &["maintenance"],
     ),
     (
         "privatization.rs",

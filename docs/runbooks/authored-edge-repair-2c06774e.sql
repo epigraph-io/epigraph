@@ -149,10 +149,11 @@
 --                399): its copy would be refused, and forging the act's
 --                declaration to write it is not this runbook's to do;
 --   declared_private  the moved row carries a recorded declaration, but the
---                agent or the original claim is no longer public: a fresh
---                INSERT would drop the declaration for the plain meet, which
---                can be wider than the declaration intersected with that meet
---                (what a re-point keeps, migration 284). Left for an operator;
+--                agent or the original claim is no longer public. Since
+--                migration 450 a fresh INSERT records the declaration and
+--                intersects it with the endpoints' own groups, or is refused
+--                (TEN07) when the edge would need a third group, which would
+--                roll the whole batch back. Left for an operator;
 --   report_only  arm `older_survivor`.
 -- Only `restore` and `retire_only` are ever applied, and only with
 -- `author_match`: the apply takes no other row, and the backup table's CHECK
@@ -181,7 +182,9 @@
 --      moved row's recorded declaration when it carries one, and the world
 --      tuple otherwise, so the trigger derives what a fresh INSERT of the
 --      edge on the original claim derives: the meet of the agent and the
---      original claim, or the declaration where both are public. Its
+--      original claim, with the declaration recorded and kept (it is the
+--      tuple where both are public, and is intersected with the meet
+--      otherwise, migration 450). Its
 --      `writer_group_id` is the session's (none on the migration DSN); the
 --      backup row keeps the moved row's. The backup row is the record that
 --      the replacement is a repair.
@@ -418,12 +421,11 @@ staged AS (
                                AND NOT EXISTS (SELECT 1 FROM authored_repair_prior pr
                                                 WHERE pr.replacement_edge_id = o.id))
                     THEN 'retire_only'
-               -- A recorded declaration is kept by a fresh INSERT only between
-               -- two public endpoints. Onto an original (or from an agent)
-               -- that is no longer public, the INSERT would take the plain
-               -- meet, which can be wider than the declaration intersected
-               -- with it (what a re-point keeps, migration 284). Never
-               -- applied.
+               -- A recorded declaration is kept by a fresh INSERT, and since
+               -- 450 between private endpoints too, intersected with their
+               -- meet. Onto an original (or from an agent) that is no longer
+               -- public it can need a third group, and the INSERT is then
+               -- refused (TEN07) with its whole batch. Never applied.
                WHEN m.declared_owner IS NOT NULL
                     AND NOT ((SELECT n.v FROM public.epigraph_node_tenancy(m.source_id, 'agent') n) = 'public'
                              AND (SELECT n.v FROM public.epigraph_node_tenancy(ch.original_id, 'claim') n) = 'public')

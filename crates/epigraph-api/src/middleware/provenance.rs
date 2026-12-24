@@ -8,23 +8,10 @@ use uuid::Uuid;
 use crate::errors::ApiError;
 use crate::middleware::bearer::AuthContext;
 
-/// The session a provenance row is written on (see [`record_provenance`]).
-#[cfg(feature = "db")]
-#[derive(Clone, Copy, Debug)]
-pub enum ProvenanceSession<'a> {
-    /// The caller's viewer: the row is written on its own transaction stamped
-    /// from it (`AppState::write_as`).
-    Viewer(&'a epigraph_db::visibility::Viewer),
-    /// The raw pool, ONLY for a kind migration 421 stamps public whatever the
-    /// record ([`PUBLIC_ONLY_KIND`], `analysis`: `analyses` carries no
-    /// tenancy), whose handler has no viewer. Any other kind is refused here
-    /// rather than silently dropped by the database.
-    PublicKindPool(&'a sqlx::PgPool),
-}
-
 /// Records provenance for a mutation. Pass `Some(&diff)` for PATCH operations.
 ///
-/// The row is written after the record's write has committed, on `session`:
+/// The row is written after the record's write has committed, on its own
+/// transaction stamped from the caller's `viewer` (`AppState::write_as`):
 /// since migration 421 (backlog 95c3f4fc) `provenance_log` is FORCEd row
 /// security, its stamp gives the row the record's pair, and its INSERT policy
 /// admits the row only when the session reads that record, so on the
@@ -34,7 +21,7 @@ pub enum ProvenanceSession<'a> {
 #[allow(clippy::too_many_arguments)]
 pub async fn record_provenance(
     state: &crate::state::AppState,
-    session: ProvenanceSession<'_>,
+    viewer: &epigraph_db::visibility::Viewer,
     auth: &AuthContext,
     record_type: &str,
     record_id: Uuid,
@@ -51,63 +38,27 @@ pub async fn record_provenance(
         message: format!("Failed to record provenance: {e}"),
     };
 
-    match session {
-        ProvenanceSession::Viewer(viewer) => {
-            let mut tx = state.write_as(viewer, "record_provenance").await?;
-            let id = ProvenanceRepository::append_conn(
-                &mut tx,
-                record_type,
-                record_id,
-                action,
-                auth.client_id,
-                principal_id,
-                &[AUTO_POLICY_AUTHORIZER_ID],
-                "auto_policy",
-                content_hash,
-                provenance_sig,
-                auth.jti,
-                &scopes_used,
-                patch_payload,
-            )
-            .await
-            .map_err(failed)?;
-            tx.commit().await.map_err(failed)?;
-            Ok(id)
-        }
-        ProvenanceSession::PublicKindPool(pool) => {
-            if record_type != PUBLIC_ONLY_KIND {
-                return Err(ApiError::InternalError {
-                    message: format!(
-                        "Failed to record provenance: a {record_type} row needs the caller's \
-                         viewer"
-                    ),
-                });
-            }
-            ProvenanceRepository::append(
-                pool,
-                record_type,
-                record_id,
-                action,
-                auth.client_id,
-                principal_id,
-                &[AUTO_POLICY_AUTHORIZER_ID],
-                "auto_policy",
-                content_hash,
-                provenance_sig,
-                auth.jti,
-                &scopes_used,
-                patch_payload,
-            )
-            .await
-            .map_err(failed)
-        }
-    }
+    let mut tx = state.write_as(viewer, "record_provenance").await?;
+    let id = ProvenanceRepository::append_conn(
+        &mut tx,
+        record_type,
+        record_id,
+        action,
+        auth.client_id,
+        principal_id,
+        &[AUTO_POLICY_AUTHORIZER_ID],
+        "auto_policy",
+        content_hash,
+        provenance_sig,
+        auth.jti,
+        &scopes_used,
+        patch_payload,
+    )
+    .await
+    .map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
+    Ok(id)
 }
-
-/// The one record kind migration 421 stamps public whatever the record, so
-/// its row may be written on the raw pool.
-#[cfg(feature = "db")]
-pub const PUBLIC_ONLY_KIND: &str = "analysis";
 
 /// The caller of an HTTP write, for the domain events and the
 /// `provenance_log` row `epigraph_db::WriteRecord` writes (backlog 49efaec1).

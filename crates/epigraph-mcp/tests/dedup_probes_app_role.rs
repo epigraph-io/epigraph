@@ -322,6 +322,47 @@ async fn a_member_promotes_a_candidate_over_its_own_private_claim(pool: PgPool) 
     );
 }
 
+/// `decide_match_candidate` decides only a candidate whose two claims the
+/// caller can read: a stranger's reject of a pair touching a group-private
+/// claim answers like a missing candidate and changes nothing; the member's
+/// lands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_candidate_is_rejected_only_by_a_reader_of_both_claims(pool: PgPool) {
+    let (member, group) = fixture::seed_agent_with_group(&pool, "reject-member").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "reject-stranger").await;
+    let private = fixture::seed_group_claim(&pool, member, group, "the member's claim").await;
+    let public = fixture::seed_public_claim(&pool, stranger, "a public paraphrase").await;
+    let candidate = seed_pending_candidate(&pool, private, public).await;
+    let server = app_server(&pool).await;
+    let reject = |id: Uuid| DecideMatchCandidateParams {
+        candidate_id: id.to_string(),
+        verdict: "reject".to_string(),
+    };
+
+    for id in [candidate, Uuid::new_v4()] {
+        let err = tools::matching::decide_match_candidate(
+            &server,
+            &viewer_of(&pool, stranger).await,
+            reject(id),
+            Some(&caller_token(stranger)),
+        )
+        .await
+        .expect_err("an unreadable or missing candidate");
+        assert_eq!(err.message, format!("match candidate {id} not found"));
+    }
+    assert_eq!(candidate_status(&pool, candidate).await, "pending");
+
+    let out = tools::matching::decide_match_candidate(
+        &server,
+        &viewer_of(&pool, member).await,
+        reject(candidate),
+        Some(&caller_token(member)),
+    )
+    .await
+    .expect("the member's reject");
+    assert_eq!(json_of(&out)["status"], "rejected");
+}
+
 /// `check_already_ingested` reads its `processed_by` stamp as the caller. The
 /// stamp written on the member's stamped transaction is world-owned
 /// (paper→agent is a structural edge), so the member AND a stranger both see

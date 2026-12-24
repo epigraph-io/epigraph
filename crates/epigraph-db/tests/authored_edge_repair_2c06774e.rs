@@ -1019,8 +1019,9 @@ async fn the_replacement_takes_the_tenancy_a_fresh_insert_derives(pool: PgPool) 
 
     // E. An edge declared private to gd while A's W was public; W was then
     //    made private to A's group and B's private successor took the edge. A
-    //    fresh INSERT on W would drop the declaration for the plain meet, so
-    //    the row is reported, never applied.
+    //    fresh INSERT on a private original keeps the declaration (450) but
+    //    can be refused for want of room, so the row is reported, never
+    //    applied.
     let w = claim(&pool, a, &h(100), None, true, none.clone()).await;
     let e_dpriv: Uuid = sqlx::query_scalar(&format!(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \

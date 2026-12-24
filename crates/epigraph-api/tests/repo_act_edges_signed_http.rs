@@ -272,6 +272,7 @@ async fn create_analysis_attests_its_edges_with_the_api_key(pool: PgPool) {
 
     let before = edge_ids(&pool).await;
     let _written = epigraph_api::routes::crud::create_analysis(
+        viewer(&pool, caller).await,
         State(state.clone()),
         writer(caller),
         Json(

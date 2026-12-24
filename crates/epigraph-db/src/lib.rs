@@ -86,8 +86,9 @@ pub use corroborated_act::{
     CORROBORATED_ACT_ONLY_REFUSAL, CORROBORATED_RELATIONSHIP,
 };
 pub use errors::{
-    DbError, RefusalKind, OPERATOR_LINK_FIX, OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED,
-    PERSONAL_GROUP_NOT_OWNED, PERSONAL_MEMBERSHIP_REVOKED, ROLE_HOLDER_REQUIRED,
+    DbError, RefusalKind, DEADLOCK_RETRY, OPERATOR_LINK_FIX, OPERATOR_LINK_REQUIRED,
+    OPERATOR_SCOPE_REFUSED, PERSONAL_GROUP_NOT_OWNED, PERSONAL_MEMBERSHIP_REVOKED,
+    ROLE_HOLDER_REQUIRED,
 };
 pub use label_validation::{
     check_label_bounds, reject_unexpanded_labels, MAX_LABELS_PER_CLAIM, MAX_LABEL_CHARS,
@@ -106,6 +107,7 @@ pub use refusal_codes::{
     caller_refusal_code, supersede_refusal_code, CALLER_REFUSAL_CODES, SUPERSEDE_REFUSAL_CODES,
 };
 pub use repos::bug_report::{BugReportInput, BugReportReceipt, BugReportRepository, BugReportRow};
+pub use repos::declared_edge::{DeclaredEdge, EdgeOrigin, UNSETTLED_EDGE_REFUSAL};
 pub use repos::person_team_group::{
     AcceptedInvitation, MyGroup, MyInvitation, PersonTeamGroupRepository, INVITATION_ROLES,
 };
@@ -176,9 +178,10 @@ pub use repos::{
     PromotionStanding, ProvenanceChain, ProvenanceChainRepository, ProvenanceEdge,
     ProvenanceLogRow, ProvenanceNode, ProvenanceRepository, ReasoningTraceRepository,
     RecallEventRepository, RecallEventRow, RefreshCheck, RefreshRevokeReason, RefreshRotateOutcome,
-    RefreshTokenRepository, RefreshTokenRow, RegisteredSpace, ReporterStanding, ResolvedStep,
-    RetiredLinkOutcome, Retraction, RevokeOutcome, RevokedAccessTokenRepository, RoleAgentRunGate,
-    RotateOutcome, ScopedBeliefRepository, ScoredHierarchicalWorkflowRow, SecurityEventRepository,
+    RefreshTokenRepository, RefreshTokenRow, RegisteredSpace, ReporterStanding, ResolutionPlan,
+    ResolutionRepository, ResolutionSubject, ResolutionView, ResolvedStep, RetiredLinkOutcome,
+    Retraction, RevokeOutcome, RevokedAccessTokenRepository, RoleAgentRunGate, RotateOutcome,
+    ScopedBeliefRepository, ScoredHierarchicalWorkflowRow, SecurityEventRepository,
     SecurityEventRow, SemanticFlatPage, SemanticSelectedClaim, SheafRepository, SortDirection,
     SupersedeActor, SupersedeEdgeMigration, SupersedeTool, SweepCandidate, TeamAuthority,
     TeamAuthorityOutcome, TenancyPrecondition, ThemeMemberRow, ThemeSummaryRow,
@@ -192,6 +195,7 @@ pub use repos::{
     RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY, SUPERSEDE_ACT_KEY_RESERVED,
     SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
 };
+pub use repos::{create_ingest_author_edge_if_absent_conn, AuthorRecord, IngestAuthorRepository};
 pub use repos::{
     create_ingest_written_edge_if_absent_conn, credited_agent_end, ingest_only_edge_refusal,
     ingest_written, ingest_written_by_sql, ingest_written_edge_sql, is_agent_attribution,

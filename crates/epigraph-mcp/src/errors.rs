@@ -512,6 +512,10 @@ fn designed_refusal_kind(e: &dyn std::any::Any) -> McpErrorKind {
     let kind = match e.downcast_ref::<D>() {
         Some(D::Refused { kind, .. }) => Some(*kind),
         Some(D::QueryFailed { source }) => database(source),
+        // 23514 is the caller's input: HTTP's 400.
+        Some(D::CheckViolation { message, .. }) => {
+            epigraph_db::caller_refusal_code(message).map(|_| epigraph_db::RefusalKind::Input)
+        }
         Some(db) if write_authority_refusal_text(db).is_some() => {
             Some(epigraph_db::RefusalKind::Authority)
         }
@@ -1445,6 +1449,30 @@ mod tests {
             message: "violated".to_string(),
         });
         assert_eq!(other.message, INTERNAL_ERROR_MESSAGE, "{}", other.message);
+    }
+
+    /// A 23514 that opens with a reviewed caller code keeps its message and is
+    /// the caller's input, through either mapper.
+    #[test]
+    fn a_check_violation_with_a_listed_code_reaches_the_caller() {
+        for code in ["TEN07", "TEN09", "TEN10"] {
+            let text = format!("{code}: epigraph tenancy: the edge names a third group");
+            for map in [
+                db_caller_error as fn(epigraph_db::DbError) -> McpError,
+                internal_error,
+            ] {
+                let answer = map(epigraph_db::DbError::CheckViolation {
+                    constraint: "<unnamed>".to_string(),
+                    message: text.clone(),
+                });
+                assert_eq!(answer.message, text);
+                assert!(
+                    format!("{:?}", answer.data).contains("\"invalid\""),
+                    "{:?}",
+                    answer.data
+                );
+            }
+        }
     }
 
     /// A designed refusal is sent as written AND logged (backlog 365e0749):

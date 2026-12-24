@@ -1339,6 +1339,8 @@ const MET_ENDPOINTS: &[(&str, &str, &str)] = &[
     // experiment's.
     ("experiment", "experiments", "q"),
     ("experiment_result", "experiment_results", "k"),
+    // 472: an analysis carries the tenancy of the claims it concludes on.
+    ("analysis", "analyses", "y"),
 ];
 
 /// The `(group, visibility)` expressions of one [`MET_ENDPOINTS`] join alias,
@@ -1363,11 +1365,12 @@ fn endpoint_tenancy_cols(ty: &str, alias: &str) -> (String, String) {
 }
 
 /// Which of the oracle's later arms a database has, read from the catalog:
-/// 246's `paper` arm, 258's four registry arms, 405's `agent` arm and 426's
-/// `experiment` and `experiment_result` arms. A type whose arm is absent is
+/// 246's `paper` arm, 258's four registry arms, 405's `agent` arm, 426's
+/// `experiment` and `experiment_result` arms and 472's `analysis` arm. A type whose arm is absent is
 /// met as `('public', world)`, as that database's oracle meets it (and, below
 /// 246, `papers` has no tenancy columns to read; below 405, `agents` has no
-/// `scope_group_id`; below 426, neither experiment table has tenancy columns).
+/// `scope_group_id`; below 426, neither experiment table has tenancy columns;
+/// below 472, `analyses` has none).
 #[derive(Debug, Clone, Copy)]
 struct OracleArms {
     /// 246's `paper` arm ([`paper_endpoints_met`]).
@@ -1380,6 +1383,8 @@ struct OracleArms {
     /// 426's `experiment` and `experiment_result` arms
     /// ([`experiment_endpoints_met`]).
     experiments: bool,
+    /// 472's `analysis` arm ([`analysis_endpoints_met`]).
+    analyses: bool,
 }
 
 impl OracleArms {
@@ -1389,6 +1394,7 @@ impl OracleArms {
             registries: registry_endpoints_met(pool).await?,
             agents: agent_endpoints_met(pool).await?,
             experiments: experiment_endpoints_met(pool).await?,
+            analyses: analysis_endpoints_met(pool).await?,
         })
     }
 
@@ -1401,6 +1407,8 @@ impl OracleArms {
             self.agents
         } else if ty == "experiment" || ty == "experiment_result" {
             self.experiments
+        } else if ty == "analysis" {
+            self.analyses
         } else {
             true
         }
@@ -1624,6 +1632,20 @@ async fn experiment_endpoints_met(pool: &PgPool) -> anyhow::Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p \
                          WHERE p.oid = to_regprocedure('public.epigraph_node_tenancy(uuid, text)') \
                            AND p.prosrc LIKE '%p_type = ''experiment''%')",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether migration 472 is applied: `epigraph_node_tenancy` meets an
+/// `analysis` endpoint with its own row. Read from the catalog (the oracle's
+/// body), as [`registry_endpoints_met`]; below 472 `analyses` has no tenancy
+/// columns to read.
+async fn analysis_endpoints_met(pool: &PgPool) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p \
+                         WHERE p.oid = to_regprocedure('public.epigraph_node_tenancy(uuid, text)') \
+                           AND p.prosrc LIKE '%p_type = ''analysis''%')",
     )
     .fetch_one(pool)
     .await?)
@@ -2045,6 +2067,30 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // and its UPDATE by 077's WITH CHECK (the outsider's row is not the
     // owner's), so every resolution is refused "not found" or 42501 (loud).
     ("epigraph_resolve_challenge", 168),
+    // 471 (backlog 915dc064): the resolution claims. Under a non-member owner
+    // `_begin` finds no hidden earlier resolution and `_record`'s INSERT is
+    // refused by the table's WITH CHECK, so every resolution errors with
+    // nothing written (loud); `_statuses` reads public resolutions only; and
+    // the trigger bodies miss a private resolution, so a claim that narrows
+    // would leave a resolution of it public, and a seal would leave its words
+    // (silent, the reason to check).
+    ("epigraph_resolution_home", 471),
+    ("epigraph_resolution_readable", 471),
+    ("epigraph_resolution_subject", 471),
+    ("epigraph_resolution_answer", 471),
+    ("epigraph_resolution_statuses", 471),
+    ("epigraph_resolution_lineage", 471),
+    ("epigraph_resolution_lock", 471),
+    ("epigraph_resolution_lock_challenge", 471),
+    ("epigraph_resolution_begin", 471),
+    ("epigraph_resolution_project", 471),
+    ("epigraph_resolution_record", 471),
+    ("epigraph_resolution_challenge_withdrawn", 471),
+    ("epigraph_resolution_tenancy", 471),
+    ("epigraph_claim_resolutions_follow", 471),
+    ("epigraph_claim_resolution_width_guard", 471),
+    ("epigraph_claim_resolution_not_retired", 471),
+    ("epigraph_resolution_scrub", 471),
     // 184 (ruling R-79), the audited BBA retraction. Fails CLOSED under a
     // non-member owner: its `security_events` audit INSERT and its UPDATE of
     // another group's row are refused by the tenancy policies, and the retract
@@ -3299,6 +3345,17 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // CLIs' `tables::RunsFollow` check would notice.
     ("epigraph_claim_experiments_follow", 426),
     ("epigraph_experiment_results_follow", 426),
+    // 472 (backlog 75d6dd3c), the pair an analysis's concluded claims decide,
+    // its INSERT stamp and its follow of a re-tenanted claim. They read the
+    // FORCEd `claims`, `groups` and `analyses` through
+    // `epigraph_definer_bypass()` (the owner). Under a non-member owner the
+    // stamp refuses 23503 a conclusion the session cannot read: fail CLOSED
+    // (loud). The follow, on a re-tenant from a session without a bypass,
+    // matches no row and raises nothing: fail OPEN (quiet), and the write-up of
+    // a narrowed conclusion stays readable to its old readers.
+    ("epigraph_analysis_conclusion_tenancy", 472),
+    ("epigraph_analysis_inherit_tenancy", 472),
+    ("epigraph_claim_analyses_follow", 472),
     // 449 (backlog 770e32e0), the per-space evidence vector store's row guard,
     // its commit-time seal check, its stamp and its follow. Each reads or
     // writes the FORCEd `evidence`, `evidence_encryption` and
@@ -3395,6 +3452,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // so every registration that stores one is refused 55000 at commit: fail
     // CLOSED (loud).
     ("epigraph_agent_prompt_snapshot_has_its_parts", 459),
+    // 470: ends the hold of a declared edge when its endpoint's tenancy makes
+    // room. Under a non-member owner it is RLS-filtered: the hold outlives its
+    // cause, so the edge stays unreadable (quiet, fail CLOSED).
+    ("epigraph_declared_edges_follow", 470),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -3917,6 +3978,13 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
 /// checked. Module scope so the tests can hold it against
 /// [`DEFERRED_DEFINER_FUNCTIONS`] (backlog a2b079a1).
 const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
+    // 472: what an analysis's conclusions decide. It answers for any claim id,
+    // so only the maintenance-owned definers and the operator tools call it.
+    (
+        "epigraph_analysis_conclusion_tenancy",
+        "public.epigraph_analysis_conclusion_tenancy(uuid[], uuid, uuid)",
+        false,
+    ),
     // 439: records a `claims:admin` borrow. The MCP server calls it on the
     // borrowed act's own stamped transaction, which the application role runs.
     (
@@ -4668,6 +4736,26 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_resolve_challenge(uuid, text, jsonb)",
         true,
     ),
+    // 471: resolving calls `_begin` and `_record`, a withdrawal calls
+    // `_lock_challenge`, and every reader of a resolution calls `_statuses`, on
+    // the request DSN; the rest run only inside them or a trigger.
+    ("epigraph_resolution_home", "public.epigraph_resolution_home(uuid[], uuid)", false),
+    ("epigraph_resolution_readable", "public.epigraph_resolution_readable(uuid)", false),
+    ("epigraph_resolution_subject", "public.epigraph_resolution_subject(text)", false),
+    ("epigraph_resolution_answer", "public.epigraph_resolution_answer(uuid)", false),
+    ("epigraph_resolution_statuses", "public.epigraph_resolution_statuses(uuid[])", true),
+    ("epigraph_resolution_lineage", "public.epigraph_resolution_lineage(uuid[])", false),
+    ("epigraph_resolution_lock", "public.epigraph_resolution_lock(uuid[])", false),
+    ("epigraph_resolution_lock_challenge", "public.epigraph_resolution_lock_challenge(uuid)", true),
+    ("epigraph_resolution_begin", "public.epigraph_resolution_begin(uuid, uuid, uuid, uuid, text)", true),
+    ("epigraph_resolution_project", "public.epigraph_resolution_project(text[])", false),
+    ("epigraph_resolution_record", "public.epigraph_resolution_record(uuid, uuid, uuid, uuid, uuid, text, uuid[], jsonb)", true),
+    ("epigraph_resolution_challenge_withdrawn", "public.epigraph_resolution_challenge_withdrawn()", false),
+    ("epigraph_resolution_tenancy", "public.epigraph_resolution_tenancy(uuid)", false),
+    ("epigraph_claim_resolutions_follow", "public.epigraph_claim_resolutions_follow()", false),
+    ("epigraph_claim_resolution_width_guard", "public.epigraph_claim_resolution_width_guard()", false),
+    ("epigraph_claim_resolution_not_retired", "public.epigraph_claim_resolution_not_retired()", false),
+    ("epigraph_resolution_scrub", "public.epigraph_resolution_scrub()", false),
     // 184: `retract_bba` / `unretract_bba` call them on the request DSN; each
     // decides the caller's own authority over the BBA.
     (
@@ -7188,6 +7276,8 @@ mod definer_register_tests {
         "epigraph_workflow_outcome_reports_follow",
         // 368: a workflow row's edges re-met on its re-tenant.
         "epigraph_workflow_edges_follow",
+        // 470: an endpoint row's held declared edges, settled on its re-tenant.
+        "epigraph_declared_edges_follow",
         // 387: an anchored enrollment's two pending-credential guards.
         "epigraph_passkey_enrollments_guard_insert_pending",
         "epigraph_person_authenticators_guard_insert_pending",
@@ -7212,6 +7302,9 @@ mod definer_register_tests {
         "epigraph_experiment_result_inherit_tenancy",
         "epigraph_claim_experiments_follow",
         "epigraph_experiment_results_follow",
+        // 472: the analysis tenancy stamp and its follow.
+        "epigraph_analysis_inherit_tenancy",
+        "epigraph_claim_analyses_follow",
         // 449: the evidence-vector guard, its seal check, its stamp and follow.
         "epigraph_evidence_embedding_guard",
         "epigraph_sealed_evidence_has_no_embeddings",
@@ -7528,6 +7621,7 @@ mod met_endpoints_tests {
             registries: true,
             agents: true,
             experiments: true,
+            analyses: true,
         };
         let sql = endpoint_side_sql("source", "s", all);
         assert!(
@@ -7555,6 +7649,7 @@ mod met_endpoints_tests {
             registries: true,
             agents: true,
             experiments: true,
+            analyses: true,
         };
         let sql = endpoint_side_sql("target", "t", all);
         assert!(
@@ -7577,5 +7672,30 @@ mod met_endpoints_tests {
         };
         let sql = endpoint_side_sql("target", "t", below_426);
         assert!(!sql.contains("public.experiment"), "{sql}");
+    }
+
+    /// The `analysis` arm reads the row's own pair, and only on a database
+    /// whose oracle has it (472).
+    #[test]
+    fn the_analysis_arm_reads_its_row_and_only_where_the_oracle_has_it() {
+        let all = OracleArms {
+            papers: true,
+            registries: true,
+            agents: true,
+            experiments: true,
+            analyses: true,
+        };
+        let sql = endpoint_side_sql("source", "s", all);
+        assert!(
+            sql.contains("LEFT JOIN public.analyses sy ON e2.source_type = 'analysis'"),
+            "{sql}"
+        );
+        assert!(sql.contains("sy.owner_group_id"), "{sql}");
+        let below_472 = OracleArms {
+            analyses: false,
+            ..all
+        };
+        let sql = endpoint_side_sql("source", "s", below_472);
+        assert!(!sql.contains("public.analyses"), "{sql}");
     }
 }

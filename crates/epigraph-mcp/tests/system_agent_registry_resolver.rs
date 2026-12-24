@@ -658,6 +658,7 @@ fn workflow_extraction(
                     affiliations: vec![],
                     roles: vec![],
                     agent_id: None,
+                    orcid: None,
                 })
                 .collect(),
             expected_outcome: None,
@@ -939,11 +940,17 @@ async fn an_author_resolving_to_a_registered_agent_is_never_adopted(pool: PgPool
     .await
     .map_err(|e| e.message.to_string())
     .expect("document ingest");
-    assert_eq!(
-        edges_from(&pool, ada, Some("authored")).await,
-        1,
-        "document: control: Ada authored the paper"
-    );
+    // A document's name-only author is a node the document ingest created, so
+    // its Ada is not the workflow's.
+    let ada: Uuid = sqlx::query_scalar(
+        "SELECT a.id FROM agents a JOIN edges e ON e.source_id = a.id \
+          WHERE a.display_name = 'Ada Lovelace' AND e.relationship = 'authored' \
+            AND e.target_type = 'paper'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("document: control: Ada authored the paper");
+    assert_eq!(edges_from(&pool, ada, Some("authored")).await, 1);
     assert_eq!(
         edges_from(&pool, n, Some("authored")).await,
         0,

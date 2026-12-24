@@ -201,6 +201,7 @@ pub async fn link_agent_identity(
         .map_err(crate::errors::db_caller_error)?;
     let link = epigraph_db::repos::agent::AgentIdentityLinkRepository::link_conn(
         &mut tx,
+        viewer,
         ingest,
         human,
         &params.reason,
