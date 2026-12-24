@@ -10,16 +10,16 @@ There is NO undo: the old value is not stored anywhere. Do a dry run first
 
 Which rows (`ROW_CLASS_SQL`): only rows labelled `combination_method =
 'auto_wire'`, in every scope. A strength says the locality discount is still to
-be applied only if its writer stored the evidence weight and left locality out;
-the label names the writer, and the evidence auto-wire
-(crates/epigraph-service/src/ds_auto.rs) is the one that does so. Every
-other label is skipped and counted per label:
+be applied only if every writer of its label leaves locality out. That can be
+shown for the evidence auto-wire (crates/epigraph-service/src/ds_auto.rs): it
+stores the weight of the evidence or, in older rows, the writer's confidence,
+and never the locality factor. Every other label is skipped and counted per
+label:
   truth_value_seed   1.0 on purpose, so the seed's BetP stays the claim's
                      truth_value.
-  discount           the submit route stores 1.0 because the caller's
-                     `reliability` is already in the masses.
-  edge_factor        the edge wiring applied its own locality factor, or found
-                     the edge cross-source.
+  discount           more than one writer; the label does not tell them apart.
+  edge_factor        the label does not show whether the discount is still to
+                     be applied.
   auto_cdst, propagated_from_parent, propagated_from_neighbor
                      no code in this repo writes them, so what their strength
                      means cannot be shown.
@@ -137,6 +137,7 @@ is now just to emit the claim list for it to consume.
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import sys
 from collections import Counter
@@ -234,8 +235,8 @@ MAYBE_DISCOUNTED_SQL = (
     f"AND abs(t.tier::float8 * k.factor - mf.source_strength) < {_STRENGTH_TOLERANCE})"
 )
 
-# The labels whose writer stores a strength without the locality factor (see the
-# module docstring). Add one only with its writer as the proof.
+# The labels whose every writer stores a strength without the locality factor (see the
+# module docstring). Add one only with its writers as the proof.
 UNDISCOUNTED_LABELS = ("auto_wire",)
 
 # What a run does with BBA `mf`: writes only 'discount'. The preview and the
@@ -289,8 +290,8 @@ def print_skipped(rows: list[Candidate]) -> None:
         print(f"  skipped {counts['retracted']} retracted BBAs (kept for audit, never rewritten)")
     if counts["label"]:
         print(
-            f"  skipped {counts['label']} BBAs whose label does not show that the discount "
-            "is still to be applied:"
+            f"  skipped {counts['label']} BBAs whose label does not show whether the "
+            "discount is still to be applied:"
         )
         for label, n in Counter(r.label for r in rows if r.row_class == "label").most_common():
             print(f"    {label:<30} {n:>10}")
@@ -462,7 +463,16 @@ def write_affected_claims(path: Path, claim_ids: list) -> None:
                 f.write(f"{cid}\n")
             f.flush()
             os.fsync(f.fileno())
-        os.link(partial, path)  # a rename that fails on an existing `path`
+        try:
+            os.link(partial, path)  # a rename that fails on an existing `path`
+        except OSError as e:
+            if e.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+                raise OSError(
+                    e.errno,
+                    "its file system does not support hard links; name a file on one "
+                    "that does with --affected-claims-out",
+                ) from e
+            raise
     finally:
         partial.unlink(missing_ok=True)
 
@@ -508,7 +518,7 @@ def main() -> int:
         default=Path("/tmp/locality-backfill-affected-claims.txt"),
         help=(
             "Where to write the list of affected claim_ids on --execute; a file "
-            "that already exists is refused. "
+            "that already exists is refused, and its file system must support hard links. "
             "Feed this file to `epigraph-recompute-belief --input <path>` "
             "(plus its disk-gate flags) to refresh the cached BetP on the "
             "affected claims."
@@ -569,9 +579,17 @@ def main() -> int:
 
     print()
     print("executing UPDATE (source_strength * the factor shown per row above)...")
-    written, claim_ids = execute_backfill(
-        conn, scope_tiers, intra_factor, args.affected_claims_out
-    )
+    try:
+        written, claim_ids = execute_backfill(
+            conn, scope_tiers, intra_factor, args.affected_claims_out
+        )
+    except OSError as e:
+        conn.close()
+        print(
+            f"ERROR: nothing was changed. Could not write {args.affected_claims_out}: {e}",
+            file=sys.stderr,
+        )
+        return 1
     print(f"  updated {written} BBAs across {len(claim_ids)} claims")
     conn.close()
 

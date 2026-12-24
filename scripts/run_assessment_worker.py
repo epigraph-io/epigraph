@@ -428,7 +428,12 @@ async def process_entry(entry: dict, dry_run: bool, token) -> bool:
 
 async def main() -> int:
     """Run one batch. Returns the exit code: 1 when a database read or a status write failed."""
-    parser = argparse.ArgumentParser(description="Assessment queue worker with tiered enrichment")
+    parser = argparse.ArgumentParser(
+        description="Assessment queue worker with tiered enrichment",
+        epilog="Exits 1 when a database read or a status write failed, and names each entry "
+        "whose status write failed. If the connection was lost during the commit, that write "
+        "may have landed: check the entry's status before you set it to 'pending'.",
+    )
     parser.add_argument("--limit", type=int, default=10, help="Max assessments to process per run")
     parser.add_argument("--dry-run", action="store_true", help="Show pending entries without processing")
     parser.add_argument("--retry-failed", action="store_true", help="Also retry previously failed entries")
@@ -499,7 +504,8 @@ async def main() -> int:
     if unwritten:
         log.error(
             "%d entries have a status that could not be written. No run picks up one "
-            "left at 'assessing'; set it to 'pending' to retry it. Entry ids: %s",
+            "left at 'assessing'. A write cut off during its commit may have landed: check "
+            "the status, then set it to 'pending' to retry. Entry ids: %s",
             len(unwritten), ", ".join(unwritten),
         )
     return 1 if unread or unwritten else 0
