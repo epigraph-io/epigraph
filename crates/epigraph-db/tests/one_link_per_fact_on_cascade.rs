@@ -454,6 +454,12 @@ async fn create_or_get_with_a_retired_repeat_returns_the_edge_in_force(pool: PgP
         .execute(&pool)
         .await
         .expect("retire the repeat");
+    // Rewrite the kept row, so the retired one comes first in the table.
+    sqlx::query("UPDATE edges SET properties = '{\"why\": \"x\"}' WHERE id = $1")
+        .bind(kept)
+        .execute(&pool)
+        .await
+        .expect("rewrite the kept row");
     let mut conn = pool.acquire().await.unwrap();
     let (row, created) = EdgeRepository::create_if_absent_including_retracted_conn(
         &mut conn, a, "claim", b, "claim", "cites", None, None, None,
