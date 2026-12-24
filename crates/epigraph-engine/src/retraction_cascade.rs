@@ -593,7 +593,11 @@ async fn compound_source_interval(
             .map_err(|e| format!("interval of {source_id}: {e}")),
         Err(e) => Err(e),
     };
-    let _ = trial.rollback().await;
+    // The trial wrote the compound's cache: an unconfirmed rollback is an error.
+    trial
+        .rollback()
+        .await
+        .map_err(|e| format!("undo the trial fold of {source_id}: {e}"))?;
     interval
 }
 
@@ -1221,7 +1225,10 @@ async fn repair_one(
         },
         Err(e) => Err(format!("recompute: {e}")),
     };
-    let _ = probe.rollback().await;
+    probe
+        .rollback()
+        .await
+        .map_err(|e| format!("undo the repair probe: {e}"))?;
     outcome
 }
 
