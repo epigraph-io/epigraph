@@ -102,7 +102,7 @@ use epigraph_db::{
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, Row};
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -802,10 +802,7 @@ async fn apply(
     // Created only now, after every refusal above (a refused run leaves no
     // manifest, so a retry may name the same path), and durable BEFORE the
     // commit. A failure here drops `tx`, which rolls the merge back.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    let mut file = super::create_private(path)
         .with_context(|| format!("creating manifest {}", path.display()))?;
     manifest_line(
         &mut file,
