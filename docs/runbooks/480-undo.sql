@@ -10,8 +10,9 @@
 --
 -- WHAT IT DOES: drops the trigger `claims_enqueue_embedding_on_return` on
 -- `public.claims`, the function
--- `public.epigraph_enqueue_claim_embedding_on_return()` and the index
--- `jobs_pending_claim_embedding_idx`. 375's trigger is not touched, and the two
+-- `public.epigraph_enqueue_claim_embedding_on_return()`, the index
+-- `jobs_pending_claim_embedding_idx` and the function it indexes,
+-- `public.epigraph_embedding_job_claim_id(jsonb)`. 375's trigger is not touched, and the two
 -- undos run in either order.
 --
 -- WHAT IT LEAVES: the jobs 480 already enqueued (ordinary embedding jobs the
@@ -24,5 +25,6 @@ SET LOCAL lock_timeout = '3s';
 DROP TRIGGER IF EXISTS claims_enqueue_embedding_on_return ON public.claims;
 DROP FUNCTION IF EXISTS public.epigraph_enqueue_claim_embedding_on_return();
 DROP INDEX IF EXISTS public.jobs_pending_claim_embedding_idx;
+DROP FUNCTION IF EXISTS public.epigraph_embedding_job_claim_id(jsonb);
 
 COMMIT;

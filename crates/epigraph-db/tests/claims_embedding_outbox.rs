@@ -1219,7 +1219,10 @@ async fn the_return_trigger_has_its_catalog_shape(pool: PgPool) {
         (
             true,
             "epigraph_maintenance".to_string(),
-            vec!["search_path=pg_catalog, pg_temp".to_string()],
+            vec![
+                "search_path=pg_catalog, pg_temp".to_string(),
+                "enable_seqscan=off".to_string()
+            ],
             false,
             false
         ),
@@ -1254,12 +1257,88 @@ async fn the_return_trigger_has_its_catalog_shape(pool: PgPool) {
     .await
     .expect("the index exists");
     for part in [
-        "{EmbeddingGeneration,claim_id}",
+        "epigraph_embedding_job_claim_id(payload)",
         "embedding_generation",
         "pending",
     ] {
         assert!(index.contains(part), "{part}: {index}");
     }
+
+    let accessor: (bool, String, Vec<String>) = sqlx::query_as(
+        "SELECT proleakproof, provolatile::text, proconfig FROM pg_proc \
+          WHERE oid = 'public.epigraph_embedding_job_claim_id(jsonb)'::regprocedure",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the accessor exists");
+    assert_eq!(
+        accessor,
+        (
+            true,
+            "i".to_string(),
+            vec!["search_path=pg_catalog, pg_temp".to_string()]
+        ),
+        "leakproof, immutable, and not inlined back to the bare operator"
+    );
+}
+
+/// The function's own look-up of a pending job is an index probe on the claim's
+/// id in the frame it runs in: `jobs`' policies bind the maintenance role, so
+/// only a LEAKPROOF expression can be an index condition there. The bare
+/// operator is the calibration: with an index of its own it still is not one.
+/// `jobs` is empty and vacuumed, when a scan looks cheapest and the function's
+/// own settings must still choose the probe: its plan is cached.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_pending_job_look_up_is_an_index_probe_under_row_security(pool: PgPool) {
+    let body: String = sqlx::query_scalar(
+        "SELECT prosrc FROM pg_proc \
+          WHERE oid = 'public.epigraph_enqueue_claim_embedding_on_return()'::regprocedure",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the function exists");
+    let (_, from) = body
+        .split_once("PERFORM 1\n       FROM public.jobs")
+        .expect("the body looks a pending job up");
+    let (rest, _) = from.split_once(';').expect("a statement");
+    let look_up = format!("SELECT 1 FROM public.jobs{rest}")
+        .replace("NEW.id::text", &format!("'{}'", Uuid::new_v4()));
+    let accessor = "public.epigraph_embedding_job_claim_id(j.payload)";
+    assert!(look_up.contains(accessor), "{look_up}");
+    let bare = look_up.replace(accessor, "j.payload #>> '{EmbeddingGeneration,claim_id}'");
+
+    sqlx::query("VACUUM ANALYZE public.jobs")
+        .execute(&pool)
+        .await
+        .expect("vacuum");
+    let mut tx = pool.begin().await.expect("begin");
+    for stmt in [
+        "CREATE INDEX jobs_bare_calibration ON public.jobs \
+           ((payload #>> '{EmbeddingGeneration,claim_id}')) \
+           WHERE job_type = 'embedding_generation' AND state = 'pending'",
+        "SET LOCAL ROLE epigraph_maintenance",
+        // The function's own planner setting, read from the catalog.
+        "SELECT set_config(split_part(s, '=', 1), split_part(s, '=', 2), true) \
+           FROM pg_proc p, unnest(p.proconfig) s \
+          WHERE p.oid = 'public.epigraph_enqueue_claim_embedding_on_return()'::regprocedure \
+            AND s LIKE 'enable%'",
+    ] {
+        sqlx::query(stmt).execute(&mut *tx).await.expect(stmt);
+    }
+    let mut conditions = Vec::new();
+    for sql in [&look_up, &bare] {
+        let plan = sqlx::query_scalar::<_, String>(&format!("EXPLAIN (COSTS OFF) {sql}"))
+            .fetch_all(&mut *tx)
+            .await
+            .expect("explain")
+            .join("\n");
+        let probe = plan
+            .lines()
+            .any(|l| l.contains("Index Cond:") && l.contains("payload"));
+        conditions.push((probe, plan));
+    }
+    assert!(conditions[0].0, "480's look-up:\n{}", conditions[0].1);
+    assert!(!conditions[1].0, "CALIBRATION:\n{}", conditions[1].1);
 }
 
 /// 480's half of the divergence pin above: its WHEN is `EMBEDDABLE_POPULATION`
@@ -1329,12 +1408,13 @@ async fn the_undo_removes_the_return_trigger_and_keeps_the_insert_one(pool: PgPo
     assert_eq!(job_count(&pool, claim).await, 0, "480's trigger is gone");
     let inserted = commit_claim(&scoped, &who.2, who.0, who.1, "undo", &Row::PLAIN).await;
     assert_eq!(job_count(&pool, inserted).await, 1, "375's is not");
-    let left: (bool, bool) = sqlx::query_as(
+    let left: (bool, bool, bool) = sqlx::query_as(
         "SELECT to_regprocedure('public.epigraph_enqueue_claim_embedding_on_return()') IS NULL, \
-                to_regclass('public.jobs_pending_claim_embedding_idx') IS NULL",
+                to_regclass('public.jobs_pending_claim_embedding_idx') IS NULL, \
+                to_regprocedure('public.epigraph_embedding_job_claim_id(jsonb)') IS NULL",
     )
     .fetch_one(&pool)
     .await
     .expect("catalog");
-    assert_eq!(left, (true, true));
+    assert_eq!(left, (true, true, true));
 }

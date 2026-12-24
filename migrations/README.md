@@ -7904,11 +7904,15 @@ the commit that closes it. No block is open.
   COMMIT. The un-mark of a duplicate, the reuse of a step a workflow deprecation retired, the
   reversal of a withdrawal and the removal of `telemetry` or `properties.event` all go through it.
   An UPDATE of no membership queues no trigger event. Index `jobs_pending_claim_embedding_idx`
-  (partial, on `jobs`). KEEP IN STEP with the const, as 375. Pinned by
+  (partial, on `jobs`) serves the pending-job look-up through
+  `epigraph_embedding_job_claim_id(jsonb)`, LEAKPROOF so that it can be an index condition under
+  `jobs`' row security (as 335; the runner must be a superuser, LKP03), and the trigger function sets `enable_seqscan = off` for
+  itself so that a plan cached while `jobs` was tiny still probes it. KEEP IN STEP with the const, as 375. Pinned by
   `epigraph-db/tests/claims_embedding_outbox.rs`. **Numbers 476 to 479 are left to other open
   changes; the gap is deliberate.** **Deploy order:** after 375, none against the binaries; the drain
   must own `claims.embedding`, as for 375. The index build blocks writes to `jobs`, so claim inserts
-  too, for one scan of it: on a large `jobs` build it first with `CREATE INDEX CONCURRENTLY`. Claims
+  too, for one scan of it: on a large `jobs` create that function first, then the index with
+  `CREATE INDEX CONCURRENTLY`. Claims
   that came back earlier get no job: `embed_backfill` fills them. Undo: `docs/runbooks/480-undo.sql`.
   **Validated on throwaway databases only.**
 

@@ -31,7 +31,22 @@
 -- vector, the second completes as an `already_embedded` skip.
 --
 -- `jobs_pending_claim_embedding_idx`, a partial index over pending embedding
--- jobs by claim id, makes that look-up one probe however many are pending.
+-- jobs by claim id, serves that look-up, so its cost does not grow with the
+-- number pending. `jobs` is under FORCE RLS, its policies bind the function's
+-- owner too, and PostgreSQL uses a condition as an index condition ahead of a
+-- policy only when it is LEAKPROOF, which jsonb's `#>>` is not. The index and
+-- the look-up therefore both read the id through
+-- `public.epigraph_embedding_job_claim_id(jsonb)`, as 335 does for `edges`:
+--   * LEAKPROOF is true of it: `#>>` with a constant path returns the member's
+--     text or NULL for any jsonb and never raises. It returns text, not uuid: a
+--     cast could raise with the value in its message.
+--   * Its SET clause keeps it from being inlined back to the bare `#>>`.
+--   * EXECUTE stays with PUBLIC: it reads no table, and every role that writes
+--     an embedding job evaluates the index expression.
+-- The trigger function sets `enable_seqscan = off` for itself: its plans are
+-- cached for the session, and one made while `jobs` is a page or less would
+-- otherwise scan the table for every row of a bulk return, reading all the jobs
+-- that return itself has added.
 --
 -- KEEP IN STEP with `EMBEDDABLE_POPULATION`
 -- (`crates/epigraph-db/src/repos/claim/mod.rs`), as 375's header says of its own
@@ -64,20 +79,43 @@
 -- insert waits meanwhile (375 writes `jobs`). CREATE TRIGGER takes SHARE ROW
 -- EXCLUSIVE on `claims` for the catalog update. `lock_timeout` makes a busy
 -- table fail this migration fast; re-run it. On a large `jobs`, build the index
--- first by hand with CREATE INDEX CONCURRENTLY; this file then keeps it.
+-- first by hand, as a superuser: `epigraph_embedding_job_claim_id` as written
+-- below, then the index with CREATE INDEX CONCURRENTLY. Check that it is valid:
+-- this file keeps an index of that name as it finds it.
+--
+-- PRECONDITION (LKP03, 42501, nothing changed): only a superuser may declare a
+-- function LEAKPROOF, as for 335 and 351.
 --
 -- Undo: `docs/runbooks/480-undo.sql`.
 
 SET LOCAL lock_timeout = '3s';
 
+DO $$
+BEGIN
+    IF NOT COALESCE((SELECT r.rolsuper FROM pg_catalog.pg_roles r
+                      WHERE r.rolname = current_user), false) THEN
+        RAISE EXCEPTION 'LKP03: 480 declares a LEAKPROOF function, which only a superuser may '
+                        'do; run the migrations as a superuser; nothing was changed'
+            USING ERRCODE = '42501';
+    END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION public.epigraph_embedding_job_claim_id(p_payload jsonb)
+RETURNS text
+LANGUAGE sql IMMUTABLE LEAKPROOF PARALLEL SAFE SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp AS $$
+    SELECT p_payload #>> '{EmbeddingGeneration,claim_id}'
+$$;
+
 CREATE INDEX IF NOT EXISTS jobs_pending_claim_embedding_idx
-    ON public.jobs ((payload #>> '{EmbeddingGeneration,claim_id}'))
+    ON public.jobs (public.epigraph_embedding_job_claim_id(payload))
     WHERE job_type = 'embedding_generation' AND state = 'pending';
 
 CREATE FUNCTION public.epigraph_enqueue_claim_embedding_on_return()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp AS $$
+SET search_path = pg_catalog, pg_temp
+SET enable_seqscan = off AS $$
 BEGIN
     -- Deferred to COMMIT: the row as this transaction leaves it decides, not
     -- `NEW`. KEEP IN STEP with `EMBEDDABLE_POPULATION`, every clause.
@@ -98,7 +136,7 @@ BEGIN
        FROM public.jobs j
       WHERE j.job_type = 'embedding_generation'
         AND j.state = 'pending'
-        AND j.payload #>> '{EmbeddingGeneration,claim_id}' = NEW.id::text
+        AND public.epigraph_embedding_job_claim_id(j.payload) = NEW.id::text
       LIMIT 1
         FOR UPDATE SKIP LOCKED;
     IF FOUND THEN
@@ -123,6 +161,8 @@ DO $$ BEGIN
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
         EXECUTE 'ALTER FUNCTION public.epigraph_enqueue_claim_embedding_on_return() '
+                'OWNER TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_embedding_job_claim_id(jsonb) '
                 'OWNER TO epigraph_maintenance';
     END IF;
 END $$;
