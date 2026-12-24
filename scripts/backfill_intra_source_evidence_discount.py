@@ -106,8 +106,9 @@ run). A factor of exactly 1 changes nothing, so its rows are skipped.
 Retracted rows are skipped and counted: they are kept for audit, and migration
 184 refuses a rewrite of their strength.
 
-The affected-claims file is written before the UPDATE commits, and an existing
-file is refused: it may be an earlier run's list that was never recomputed.
+The affected-claims file is written in full under a temporary name and renamed
+before the UPDATE commits, and an existing file is refused: it may be an earlier
+run's list that was never recomputed.
 
 Cached beliefs: migration 386's trigger queues every claim whose BBA this
 UPDATE rewrites. Where the belief recompute queue drain is scheduled
@@ -446,16 +447,23 @@ def write_affected_claims(path: Path, claim_ids: list) -> None:
 
     Consumed by `epigraph-recompute-belief --input <path>` to refresh
     the cached `claims.{belief, plausibility, pignistic_prob, ...}`
-    that this script's UPDATE invalidates. Refuses an existing file.
+    that this script's UPDATE invalidates. Refuses an existing file. Written
+    under a temporary name first, so a failed write leaves nothing at `path`
+    for the next run to be refused over.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x") as f:
-        f.write("# affected claim_ids from backfill_intra_source_evidence_discount.py\n")
-        f.write(f"# {len(claim_ids)} unique claims\n")
-        for cid in claim_ids:
-            f.write(f"{cid}\n")
-        f.flush()
-        os.fsync(f.fileno())
+    partial = path.with_name(f".{path.name}.{os.getpid()}.partial")
+    try:
+        with partial.open("x") as f:
+            f.write("# affected claim_ids from backfill_intra_source_evidence_discount.py\n")
+            f.write(f"# {len(claim_ids)} unique claims\n")
+            for cid in claim_ids:
+                f.write(f"{cid}\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(partial, path)  # a rename that fails on an existing `path`
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def main() -> int:
