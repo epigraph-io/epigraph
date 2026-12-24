@@ -683,9 +683,10 @@ pub struct ReasoningTraceResponse {
 /// (`AppState::write_as`), so the database decides the trace's owner from the
 /// caller's writable groups.
 ///
-/// The claim is read as the caller on that transaction first: a claim the
-/// caller cannot read gets the same `404` as one that does not exist, so the
-/// route is no existence oracle (as `belief.rs::submit_evidence` step 5a). A
+/// The claim, and every claim `inputs` cites, is read as the caller on that
+/// transaction first: a claim the caller cannot read gets the same `404` as one
+/// that does not exist, so the route is no existence oracle (as
+/// `belief.rs::submit_evidence` step 5a and `submit.rs` step 2b). A
 /// readable claim the database refuses the trace on is `403` with nothing
 /// written. The edge stays best-effort, as it was, under a savepoint so a
 /// refused edge does not roll the trace back.
@@ -756,14 +757,20 @@ pub async fn create_reasoning_trace(
     };
     let mut tx = state.write_as(&viewer, "create_reasoning_trace").await?;
 
-    // The claim, read as the caller. Unreadable and nonexistent answer alike.
+    // The claim and every claim the inputs cite, read as the caller.
+    // Unreadable and nonexistent answer alike.
+    let named: Vec<Uuid> = std::iter::once(request.claim_id)
+        .chain(inputs.iter().filter_map(|input| match input {
+            TraceInput::Claim { id } => Some(id.as_uuid()),
+            TraceInput::Evidence { .. } => None,
+        }))
+        .collect();
     let readable =
-        epigraph_db::ClaimRepository::visible_claim_ids(&mut *tx, &viewer, &[request.claim_id])
-            .await?;
-    if !readable.contains(&request.claim_id) {
+        epigraph_db::ClaimRepository::visible_claim_ids(&mut *tx, &viewer, &named).await?;
+    if let Some(unknown) = named.iter().find(|id| !readable.contains(id)) {
         return Err(ApiError::NotFound {
             entity: "claim".to_string(),
-            id: request.claim_id.to_string(),
+            id: unknown.to_string(),
         });
     }
 
