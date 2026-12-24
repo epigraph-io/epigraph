@@ -7,8 +7,8 @@
 //!
 //! The `evidence --interpreted_by--> analysis` edges are the record of what an
 //! analysis interpreted, and the only one (`input_links_sql`, backlog
-//! 93184de6). No statement here names the older `analyses.input_evidence_ids`
-//! column, so this code runs the same with it and without it.
+//! 93184de6). Migration 483 dropped the older array column
+//! `analyses.input_evidence_ids`.
 
 use crate::errors::DbError;
 use crate::repos::claim_role::is_compound_sql;

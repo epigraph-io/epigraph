@@ -7894,6 +7894,16 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
+- **483**: `drop_analyses_input_evidence_ids` (backlog 93184de6). Drops `analyses.input_evidence_ids`
+  (001), the older record of an analysis's inputs; the `evidence --interpreted_by--> analysis` edges
+  are the only one. Refuses (55000, nothing changed) while an array names an id that exists as
+  evidence or as a claim and has no `interpreted_by` edge, current or retired, onto that analysis,
+  and names the first; an id that names no row is dropped and counted in a NOTICE. Refuses (42501) a
+  role that cannot read every row. Pinned by `epigraph-db/tests/analyses_inputs_column_483.rs`. Undo:
+  `docs/runbooks/483-undo.sql` (the column comes back empty; run it BEFORE rolling back to a binary
+  that names the column). **Deploy order:** at least one deploy AFTER the binaries that stopped using
+  the column (`docs/deploy.md`, row 483). **Validated on a throwaway database when written.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

@@ -57,14 +57,9 @@ async fn inputs_for_claim(
 }
 
 /// Each linked input once, in link order, from every read; none when nothing
-/// is linked or the link is retired. The older column is dropped first, so a
-/// statement that names it fails here.
+/// is linked or the link is retired.
 #[sqlx::test(migrations = "../../migrations")]
 async fn analysis_inputs_are_the_interpreted_by_edges_alone(pool: PgPool) {
-    sqlx::query("ALTER TABLE analyses DROP COLUMN IF EXISTS input_evidence_ids")
-        .execute(&pool)
-        .await
-        .expect("drop the older record");
     let (_scoped, bypass) = fixture::bypass(&pool).await;
     let agent = Uuid::new_v4();
     sqlx::query("INSERT INTO agents (id, public_key, agent_type) VALUES ($1, $2, 'system')")
