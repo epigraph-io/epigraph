@@ -11,16 +11,24 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import sys
 import uuid
 
+import psycopg2
 import pytest
 
 from tests import db_roles
 from tests.dedup.test_fuzzy_dedup_retraction import REPO_ROOT, TEST_DSN, db  # noqa: F401
 
 SCRIPT = REPO_ROOT / "scripts" / "compute_semantic_dedup.py"
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import compute_semantic_dedup as csd  # noqa: E402
+
+# A test table is small, so the planner would sort it. With both off, the
+# vector index is the only way to serve the neighbour query's ORDER BY.
+INDEX_ONLY = "-c enable_seqscan=off -c enable_sort=off"
 
 
 class Corpus:
@@ -92,13 +100,14 @@ def corpus(db):  # noqa: F811
     made.drop()
 
 
-def snapshot(tmp_path, *argv) -> tuple[dict, str]:
+def snapshot(tmp_path, *argv, pgoptions: str = "") -> tuple[dict, str]:
     """Run the script; return the parsed snapshot and the file's raw text."""
     out = tmp_path / "semantic-dedup.json"
     proc = subprocess.run(
         [sys.executable, str(SCRIPT), "--output", str(out),
          "--database-url", db_roles.script_dsn(TEST_DSN), *argv],
         capture_output=True, text=True, cwd=str(REPO_ROOT / "scripts"),
+        env={**os.environ, "PGOPTIONS": pgoptions},
     )
     assert proc.returncode == 0, proc.stderr
     raw = out.read_text()
@@ -171,3 +180,59 @@ def test_a_filed_bug_report_stays_out_as_in_every_stored_label(corpus, tmp_path)
 
     assert groups_of(snap, pair) == [set(pair)]
     assert report not in raw
+
+
+def test_a_crowd_of_other_claims_does_not_hide_a_public_pair(corpus, tmp_path):
+    """80 rows that are not public lie nearer to each of the two than the other
+    one does, twice what a plain scan of the vector index returns."""
+    pair = [corpus.claim(710, 0), corpus.claim(710, 10)]
+    for i in range(80):
+        corpus.claim(710, 1 + i / 10, visibility="group")
+
+    snap, _ = snapshot(tmp_path, pgoptions=INDEX_ONLY)
+    assert groups_of(snap, pair) == [set(pair)]
+
+    # Calibration: under these settings the search does run on the index.
+    conn = psycopg2.connect(db_roles.script_dsn(TEST_DSN), options=INDEX_ONLY)
+    try:
+        csd.configure_vector_scan(conn)
+        with conn.cursor() as cur:
+            cur.execute("EXPLAIN " + csd.NEIGHBOUR_SQL, (pair[0], pair[0], 8))
+            plan = "\n".join(r[0] for r in cur.fetchall())
+    finally:
+        conn.close()
+    assert "Index Scan using idx_claims_embedding_hnsw" in plan, plan
+
+
+def test_reports_between_two_public_claims_do_not_hide_the_pair(corpus, tmp_path):
+    """More filed reports than --top-k lie between them. They are public, so
+    they are dropped after the LIMIT."""
+    pair = [corpus.claim(710, 0), corpus.claim(710, 10)]
+    for i in range(20):
+        corpus.mark_as_report(corpus.claim(710, 1 + i / 3))
+
+    for pgoptions in ("", INDEX_ONLY):
+        snap, _ = snapshot(tmp_path, pgoptions=pgoptions)
+        assert groups_of(snap, pair) == [set(pair)]
+
+
+def test_two_public_claims_are_not_linked_through_a_filed_report(corpus, tmp_path):
+    ends = [corpus.claim(710, 0), corpus.claim(710, 30)]
+    corpus.mark_as_report(corpus.claim(710, 15))
+
+    snap, _ = snapshot(tmp_path)
+
+    assert groups_of(snap, ends) == []
+
+
+def test_a_claim_narrowed_during_the_walk_is_left_out_of_its_group(corpus, db):  # noqa: F811
+    public = [corpus.claim(710), corpus.claim(710)]
+    narrowed = corpus.claim(710, visibility="group")
+    uf = csd.UnionFind()
+    for cid in (public[1], narrowed):
+        uf.union(public[0], cid)
+
+    groups, n_groups, n_claims = csd.materialize_groups(db, uf)
+
+    assert [set(g["members"]) for g in groups] == [set(public)]
+    assert (n_groups, n_claims) == (1, 2)

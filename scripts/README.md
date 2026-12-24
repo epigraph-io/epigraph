@@ -179,20 +179,20 @@ embedding-similarity snapshot the GUI uses to collapse semantically
 equivalent claims at viz time, and that `fuzzy_dedup_claims.py`
 consumes for backend dedup.
 
-The snapshot holds public claims only, so `fuzzy_dedup_claims.py` marks no
-others from it.
+The snapshot holds public claims only.
 
 Walks every embedded public claim, pulls its top-k nearest public neighbours via the
-`idx_claims_embedding_hnsw_cosine` HNSW index, filters to cosine
+`idx_claims_embedding_hnsw` HNSW index (an iterative scan, which needs
+pgvector 0.8.0 or later), filters to cosine
 similarity ≥ threshold, builds connected components via union-find,
 and writes the snapshot atomically.
 
 ```bash
-# Full refresh (writes to GUI's public/ by default):
-python3 scripts/compute_semantic_dedup.py
+# Full refresh (--output is required):
+python3 scripts/compute_semantic_dedup.py --output semantic-dedup.json
 
 # Tighter threshold + larger k:
-python3 scripts/compute_semantic_dedup.py --threshold 0.92 --top-k 10
+python3 scripts/compute_semantic_dedup.py --threshold 0.92 --top-k 10 --output semantic-dedup.json
 
 # Smoke test on a slice, alternative output:
 python3 scripts/compute_semantic_dedup.py --limit 5000 --output /tmp/quick.json

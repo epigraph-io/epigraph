@@ -32,7 +32,9 @@ Output format (matches existing public/semantic-dedup.json):
 
 Canonical-rep choice mirrors fuzzy_dedup_claims.py:
 (reasoning_trace count, mass_function count, edge count) descending,
-breaking ties by oldest created_at.
+breaking ties by oldest created_at, then id.
+
+The neighbour search needs pgvector >= 0.8.0 (`hnsw.iterative_scan`).
 
 Usage (--output is required; there is no default location):
     python3 scripts/compute_semantic_dedup.py --output semantic-dedup.json
@@ -89,6 +91,70 @@ class UnionFind:
         return groups
 
 
+# The nearest public claims of one claim, nearest first: (claim, claim, limit).
+# The CTE materialises the target embedding once, so the ORDER BY can use the
+# HNSW index on `claims.embedding`; the earlier JOIN form looked like a
+# cross-join to the planner and scanned every row per claim. For the same reason
+# only the plain column test of `public_label_source` is inside the LIMIT; its
+# intake lookups run on the rows that come out, as the `quotable` column.
+NEIGHBOUR_SQL = f"""
+    WITH t AS (
+        SELECT embedding FROM claims WHERE id = %s::uuid
+    )
+    SELECT n.id::text, n.dist, {not_intake_owned('n')} AS quotable
+      FROM (
+        SELECT c.id, c.owner_group_id,
+               c.embedding <=> (SELECT embedding FROM t) AS dist
+          FROM claims c
+         WHERE c.embedding IS NOT NULL
+           AND c.visibility = 'public'
+           AND c.id != %s::uuid
+      ORDER BY c.embedding <=> (SELECT embedding FROM t)
+         LIMIT %s
+      ) n
+  ORDER BY n.dist
+"""
+
+
+def configure_vector_scan(conn) -> None:
+    """Let an HNSW scan run on until the LIMIT is filled.
+
+    A plain scan yields `hnsw.ef_search` rows (default 40) BEFORE the visibility
+    test, so rows that are not public could fill it and leave a public claim
+    without its public neighbours. `strict_order` keeps scanning in distance
+    order, as `begin_iterative_hnsw` (epigraph-db, repos/vector_scan.rs) does.
+    That one adds an exact retry behind the default bound of 20,000 rows; this
+    batch raises the bound (and the memory it may take, in units of work_mem)
+    and counts the walks that still come back short.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT set_config('hnsw.iterative_scan', 'strict_order', false), "
+            "       set_config('hnsw.max_scan_tuples', '100000', false), "
+            "       set_config('hnsw.scan_mem_multiplier', '8', false)"
+        )
+
+
+def neighbours(cur, claim_id: str, top_k: int, distance_cap: float) -> tuple[list[str], bool]:
+    """The `top_k` nearest quotable public claims within `distance_cap`.
+
+    A public claim that may not be quoted (an intake claim) takes no slot: the
+    search widens until it has `top_k` others, passes the cap, or runs out.
+    Returns `(ids, short)`; `short` says the search ran out before the cap.
+    """
+    limit = top_k
+    while True:
+        cur.execute(NEIGHBOUR_SQL, (claim_id, claim_id, limit))
+        rows = cur.fetchall()
+        kept = [nbr for nbr, dist, quotable in rows if quotable and dist <= distance_cap][:top_k]
+        past_cap = bool(rows) and rows[-1][1] > distance_cap
+        if len(rows) < limit:
+            return kept, not past_cap
+        if len(kept) == top_k or past_cap:
+            return kept, False
+        limit *= 2
+
+
 def collect_pairs(
     conn,
     threshold: float,
@@ -107,11 +173,17 @@ def collect_pairs(
             f"WHERE c.embedding IS NOT NULL AND {public_label_source('c')}"
         )
         n_claims = cur.fetchone()[0]
+        cur.execute(
+            "SELECT count(*) FROM claims WHERE embedding IS NOT NULL AND visibility = 'public'"
+        )
+        n_public = cur.fetchone()[0]
     if limit is not None:
         n_claims = min(n_claims, limit)
 
     uf = UnionFind()
     started = time.monotonic()
+    n_short = 0
+    configure_vector_scan(conn)
 
     with conn.cursor(name="claim_walk") as walker:
         walker.itersize = 500
@@ -124,36 +196,11 @@ def collect_pairs(
             for i, (claim_id,) in enumerate(walker):
                 if limit is not None and i >= limit:
                     break
-                # CTE materialises the target embedding once, then the ORDER BY
-                # can use the HNSW index on `claims.embedding`. The earlier JOIN
-                # form looked like a cross-join to the planner and scanned all
-                # 391k rows per claim. For the same reason only the plain column
-                # test of `public_label_source` is inside the LIMIT, where rows
-                # it drops take no top-k slot; its intake lookups run on the
-                # rows that come out.
-                q.execute(
-                    f"""
-                    WITH t AS (
-                        SELECT embedding FROM claims WHERE id = %s::uuid
-                    )
-                    SELECT n.id::text, n.dist
-                      FROM (
-                        SELECT c.id, c.owner_group_id,
-                               c.embedding <=> (SELECT embedding FROM t) AS dist
-                          FROM claims c
-                         WHERE c.embedding IS NOT NULL
-                           AND c.visibility = 'public'
-                           AND c.id != %s::uuid
-                      ORDER BY c.embedding <=> (SELECT embedding FROM t)
-                         LIMIT %s
-                      ) n
-                     WHERE {not_intake_owned('n')}
-                    """,
-                    (claim_id, claim_id, top_k),
-                )
-                for nbr_id, dist in q.fetchall():
-                    if dist <= distance_cap:
-                        uf.union(claim_id, nbr_id)
+                found, short = neighbours(q, claim_id, top_k, distance_cap)
+                for nbr_id in found:
+                    uf.union(claim_id, nbr_id)
+                # Fewer than top_k others exist: running out is no shortfall.
+                n_short += short and n_public > top_k
                 # Ensure isolated claims still appear in the union-find so the
                 # snapshot's n_claims count is honest.
                 uf.find(claim_id)
@@ -168,6 +215,12 @@ def collect_pairs(
                         file=sys.stderr,
                     )
 
+    if n_short:
+        print(
+            f"  {n_short} claims: the neighbour search ended before {top_k} neighbours or the "
+            "similarity threshold; some of their duplicates may be missing",
+            file=sys.stderr,
+        )
     return uf, n_claims
 
 
@@ -229,6 +282,7 @@ def materialize_groups(
                 -mi[1]["mf_count"],
                 -mi[1]["edge_count"],
                 mi[1]["created_at"],
+                mi[0],
             )
         )
         rep, rep_info = scored[0]
