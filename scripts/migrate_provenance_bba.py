@@ -137,7 +137,7 @@ TELEMETRY_PREDICATE = """
 """
 
 
-def eligible_sql(extra: str = "") -> str:
+def eligible_sql(extra: str = "", seedable_only: bool = False) -> str:
     """(claim, frame) PAIRS eligible for a synthesized provenance BBA.
 
     The unit is a PAIR, not a claim: `claim_frames` is keyed
@@ -156,7 +156,18 @@ def eligible_sql(extra: str = "") -> str:
       * truth_value NOT NULL — there is no provenance number to migrate otherwise.
       * no existing BBA for THAT (claim, frame) — real evidence outranks a prior,
         per context. A claim assessed in one frame still gets provenance in another.
+
+    `seedable_only` also leaves out the pairs whose seed is vacuous (truth_value
+    1/2, the test `pignistic_prior_masses` makes). They write nothing, so they
+    stay eligible forever: under a LIMIT they would refill the front of every
+    batch and hide the pairs behind them. The census counts them, so it does not
+    set this.
     """
+    seedable = (
+        f"AND abs(c.truth_value - 0.5::float8) >= {SUM_TOLERANCE}::float8"
+        if seedable_only
+        else ""
+    )
     return f"""
         SELECT c.id AS claim_id,
                f.id AS frame_id,
@@ -172,6 +183,7 @@ def eligible_sql(extra: str = "") -> str:
           AND c.truth_value IS NOT NULL
           AND f.id = ANY(%(frame_ids)s::uuid[])
           AND {TELEMETRY_PREDICATE}
+          {seedable}
           AND NOT EXISTS (
               SELECT 1 FROM mass_functions mf
               WHERE mf.claim_id = c.id AND mf.frame_id = f.id
@@ -354,7 +366,7 @@ def migrate(cur, args, manifest) -> int:
         extra += " OFFSET %(offset)s"
         params["offset"] = args.offset
 
-    cur.execute(eligible_sql(extra), params)
+    cur.execute(eligible_sql(extra, seedable_only=True), params)
     rows = cur.fetchall()
     print(f"selected {len(rows)} (claim, frame) pairs "
           f"(limit={args.limit} offset={args.offset})")
@@ -567,7 +579,13 @@ def main() -> None:
     p.add_argument("--source-strength", type=float, default=0.7)
     p.add_argument("--evidence-type", default="textbook_assertion")
     p.add_argument("--limit", type=int)
-    p.add_argument("--offset", type=int, default=0)
+    p.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="Skip this many pairs that WOULD be written. Not needed between --execute "
+        "batches: a written pair is no longer eligible, so repeat the same --limit.",
+    )
     p.add_argument("--manifest", help="JSONL journal of inserts; required with --execute")
     p.add_argument("--rollback", action="store_true", help="Delete rows listed in --manifest")
     p.add_argument("--execute", action="store_true", help="Commit (default: dry-run)")
