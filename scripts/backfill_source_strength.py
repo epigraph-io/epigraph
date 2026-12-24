@@ -1,18 +1,32 @@
 #!/usr/bin/env python3
 """Backfill `mass_functions.source_strength` for legacy NULL rows.
 
-Mass-function rows written before the evidence-type-weighted writer landed
-carry NULL `source_strength`. The discount path treats NULL as 1.0
-(no discount), so undiscounted Dempster combination runs away to BetP≈1.0
-with even mid-confidence supporting sources. Backfilling source_strength
-restores Shafer's reliability discount on the legacy rows.
+Rows the evidence auto-wire stored before `source_strength` existed carry
+NULL. The engine reads an untyped NULL row at the unknown-type weight
+(`edge_factor.rs::global_source_strength`, 0.5 in the shipped calibration), not
+at its evidence's weight; this backfill gives those rows that weight.
 
-Policy:
-  - For each NULL row with ≥1 attached evidence row: take the highest
-    evidence-type weight (best-evidence wins) using the calibration map
-    + DB-vocab aliases.
-  - For each NULL row with no attached evidence on the claim:
-    use the conversational / agent-only tier (0.3).
+NULL is also stored ON PURPOSE, so a NULL alone does not make a row legacy:
+  - MCP `submit_ds_evidence` always stores NULL: a typed row's weight is read
+    from its type at the fold, and an untyped row's masses already carry the
+    caller's `reliability`;
+  - a `class_weight_baked` row (migration 412) already carries its weight.
+
+So every NULL row falls in exactly one class (`CLASS_SQL`):
+  legacy       untyped, not baked, `combination_method = 'auto_wire'`. Only the
+               auto-wire writes that label, and it stores a strength whenever
+               the column exists, so its NULL predates the column. Written.
+  typed        `evidence_type` is set. Left NULL.
+  baked        `class_weight_baked`. Left NULL.
+  retracted    kept for audit; migration 184 refuses a rewrite. Left NULL.
+  undecidable  anything else: an old row and a deliberate NULL look the same.
+               `--execute` lists these, writes NOTHING and exits 3.
+               `--undecidable-out PATH` writes every one of their ids.
+
+Policy for the legacy rows:
+  - ≥1 evidence row on the claim: the highest evidence-type weight
+    (best-evidence wins) using the calibration map + DB-vocab aliases.
+  - no evidence row on the claim: the conversational / agent-only tier (0.3).
 
 Mirrors: the engine's evidence-type weight lookup,
 `CalibrationConfig::get_evidence_type_weight` in
@@ -52,6 +66,22 @@ from maintenance_dsn import (
 DEFAULT_CALIBRATION = Path(__file__).resolve().parent.parent / "calibration.toml"
 AGENT_ONLY_TIER_KEY = "conversational"  # claims with no evidence rows
 UNKNOWN_TYPE_DEFAULT = 0.5
+
+# The class of a NULL-strength row `m` (see the module docstring). Every count
+# and both UPDATEs read this one expression, so the preview is what is written.
+CLASS_SQL = """CASE
+        WHEN m.retracted_at IS NOT NULL THEN 'retracted'
+        WHEN m.class_weight_baked THEN 'baked'
+        WHEN m.evidence_type IS NOT NULL THEN 'typed'
+        WHEN m.combination_method = 'auto_wire' THEN 'legacy'
+        ELSE 'undecidable'
+    END"""
+LEGACY = f"m.source_strength IS NULL AND {CLASS_SQL} = 'legacy'"
+UNDECIDABLE = f"m.source_strength IS NULL AND {CLASS_SQL} = 'undecidable'"
+
+# How many undecidable rows the terminal shows; --undecidable-out has them all.
+UNDECIDABLE_SHOWN = 20
+EXIT_UNDECIDABLE = 3
 
 
 # DB-vocab fallback: applied if calibration.toml predates PR #75 and lacks
@@ -96,6 +126,42 @@ def build_case_expression(weight_map: dict[str, float]) -> str:
     END"""
 
 
+def class_counts(cur) -> dict[str, int]:
+    """How many NULL-strength rows fall in each class of `CLASS_SQL`."""
+    cur.execute(
+        f"SELECT {CLASS_SQL}, COUNT(*) FROM mass_functions m "
+        "WHERE m.source_strength IS NULL GROUP BY 1"
+    )
+    counts = dict.fromkeys(("legacy", "typed", "baked", "retracted", "undecidable"), 0)
+    counts.update(cur.fetchall())
+    return counts
+
+
+def undecidable_rows(cur) -> list[tuple]:
+    """(id, claim_id, combination_method) of every row no rule can classify."""
+    cur.execute(
+        "SELECT m.id::text, m.claim_id::text, COALESCE(m.combination_method, '<null>') "
+        f"FROM mass_functions m WHERE {UNDECIDABLE} ORDER BY m.created_at, m.id"
+    )
+    return cur.fetchall()
+
+
+def report_undecidable(rows: list[tuple], out: Path | None) -> None:
+    """List the rows whose NULL may be deliberate (all of them in `out`)."""
+    print(f"{len(rows)} NULL rows may be deliberate or old; nothing on the row tells which:")
+    print("  mass_function_id  claim_id  combination_method")
+    for row in rows[:UNDECIDABLE_SHOWN]:
+        print("  " + "  ".join(row))
+    if out is not None:
+        out.write_text("".join("\t".join(row) + "\n" for row in rows), encoding="utf-8")
+        print(f"  all {len(rows)} written to {out}")
+    elif len(rows) > UNDECIDABLE_SHOWN:
+        print(
+            f"  ... and {len(rows) - UNDECIDABLE_SHOWN} more "
+            "(--undecidable-out PATH writes them all)"
+        )
+
+
 def preview_distribution(cur, weight_map: dict[str, float], agent_only_weight: float) -> None:
     """Print the distribution of resolved source_strength values without writing."""
     case_expr = build_case_expression(weight_map)
@@ -104,7 +170,7 @@ def preview_distribution(cur, weight_map: dict[str, float], agent_only_weight: f
         WITH null_rows AS (
             SELECT m.id AS mf_id, m.claim_id
               FROM mass_functions m
-             WHERE m.source_strength IS NULL
+             WHERE {LEGACY}
         ),
         per_claim AS (
             SELECT n.mf_id,
@@ -150,7 +216,7 @@ def execute_backfill(
             WITH null_rows AS (
                 SELECT m.id AS mf_id, m.claim_id
                   FROM mass_functions m
-                 WHERE m.source_strength IS NULL
+                 WHERE {LEGACY}
             ),
             per_claim AS (
                 SELECT n.mf_id,
@@ -163,13 +229,14 @@ def execute_backfill(
                SET source_strength = pc.best_weight
               FROM per_claim pc
              WHERE m.id = pc.mf_id
+               AND {LEGACY}
             RETURNING m.id
             """
         )
         with_ev = cur.rowcount
 
         cur.execute(
-            "UPDATE mass_functions SET source_strength = %s WHERE source_strength IS NULL",
+            f"UPDATE mass_functions m SET source_strength = %s WHERE {LEGACY}",
             (agent_only_weight,),
         )
         agent_only = cur.rowcount
@@ -197,6 +264,12 @@ def main() -> int:
         action="store_true",
         help="Actually write. Without this flag, the script only previews.",
     )
+    parser.add_argument(
+        "--undecidable-out",
+        type=Path,
+        default=None,
+        help="Write every undecidable row (id, claim, label; tab-separated) to this file.",
+    )
     args = parser.parse_args()
     # No built-in default (backlog 62bdae04): with no flag and no
     # environment, maintenance_dsn() refuses instead of reaching a live database.
@@ -218,13 +291,22 @@ def main() -> int:
         warn_unless_maintenance_session(conn)
 
     with conn.cursor() as cur:
-        cur.execute(
-            "SELECT count(*) FROM mass_functions WHERE source_strength IS NULL"
-        )
-        n_null = cur.fetchone()[0]
-    print(f"NULL source_strength rows: {n_null}")
-    if n_null == 0:
+        counts = class_counts(cur)
+        undecidable = undecidable_rows(cur)
+    print(f"NULL source_strength rows: {sum(counts.values())}")
+    for name, n in counts.items():
+        print(f"  {name:<12} {n:>10}")
+    if undecidable:
+        print()
+        report_undecidable(undecidable, args.undecidable_out)
+        if args.execute:
+            conn.close()
+            print()
+            print("REFUSED: nothing was written, because of the undecidable rows above.")
+            return EXIT_UNDECIDABLE
+    if counts["legacy"] == 0:
         print("nothing to do.")
+        conn.close()
         return 0
     print()
 
@@ -233,7 +315,10 @@ def main() -> int:
 
     if not args.execute:
         print()
-        print("DRY-RUN — pass --execute to commit.")
+        if undecidable:
+            print("DRY-RUN — --execute would refuse because of the undecidable rows above.")
+        else:
+            print("DRY-RUN — pass --execute to commit.")
         conn.close()
         return 0
 
@@ -246,8 +331,7 @@ def main() -> int:
     print(f"  total updated:             {with_ev + agent_only}")
     print()
     print("Next: trigger reconcile_sheaf (or wait for nightly graph-integrity)")
-    print("to re-aggregate beliefs. Hub BetPs should drop from ~1.0 toward")
-    print("their actual support distribution.")
+    print("to re-aggregate beliefs.")
     return 0
 
 

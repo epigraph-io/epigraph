@@ -198,12 +198,17 @@ in 5–6 h. Read-only against the database.
 
 ## backfill_source_strength.py
 
-One-shot backfill for `mass_functions.source_strength` rows that
-predate the evidence-type-weighted writer. The discount path treats
-NULL as 1.0 (no discount); under undiscounted Dempster combination
-even mid-confidence supporters can drive a target's BetP toward 1.0.
+One-shot backfill for the evidence auto-wire's rows that predate the
+`mass_functions.source_strength` column. The engine reads an untyped NULL row
+at the unknown-type weight (0.5 in the shipped calibration).
 
-For each NULL row:
+A NULL can also be deliberate (`submit_ds_evidence` always stores one), so only
+untyped, live `auto_wire` rows are written. Typed, `class_weight_baked` and
+retracted rows are counted and left alone. Any other NULL row could be either:
+`--execute` then lists those rows, writes nothing and exits 3
+(`--undecidable-out PATH` writes all their ids).
+
+For each legacy row:
 - If the claim has ≥1 evidence row: take the **highest** evidence-type
   weight from the calibration file (with the DB-vocab aliases applied —
   and a hardcoded fallback if the alias section is absent). Best-evidence
@@ -222,7 +227,7 @@ python3 scripts/backfill_source_strength.py --execute
 
 After --execute, run `reconcile_sheaf` (or wait for the next nightly
 graph-integrity task) so beliefs re-aggregate against the new
-discount weights. Idempotent — re-runs only touch rows still NULL.
+discount weights. Idempotent — re-runs only touch legacy rows still NULL.
 
 ## recall_route_ab.py
 
