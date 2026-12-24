@@ -77,6 +77,8 @@
 //! `reverse-merge-papers` and `reverse-scope-authors` exit 3, dry run or not,
 //! when a recorded row was held, kept or no longer matched. A row an earlier reversal of the same manifest
 //! put back no longer matches either, so a repeated reversal exits 3.
+//! `scope-authors --apply` and `reverse-scope-authors` also exit 3 when an edge
+//! joins a node of the run to a row outside the group (an ingest in flight).
 //! `arm-operator-binding --apply` exits 1 when the census of unbound
 //! recent writers refused it. `verify-confirmations` exits 2 when at least one
 //! stored confirmation does not verify (each is recorded).
@@ -287,7 +289,8 @@
 //!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
 //!     epigraph-operator scope-authors --group <uuid> [--limit N] \
-//!         [--apply --confirm-count N --manifest-out authors-1.jsonl --reason TEXT]
+//!         [--apply --confirm-count N --confirm-digest HEX --manifest-out authors-1.jsonl \
+//!          --reason TEXT]
 //!     epigraph-operator reverse-scope-authors --manifest authors-1.jsonl [--apply]
 //!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
 //!         --reason TEXT [--apply]
@@ -2342,16 +2345,23 @@ enum Command {
     /// (default) is read-only: it lists the nodes to narrow, and the ones LEFT
     /// public with the reason (a principal, an organization, a node that
     /// something outside the group names, an author the group already has).
-    /// `--apply` does it in one transaction, holding `edges` against writers,
-    /// with an `author.scope` audit row and a manifest that is PRIVATE to the
-    /// group. Run it while no ingest is in flight. Reversed by
-    /// `reverse-scope-authors --manifest`.
+    /// `--apply` does it in one transaction, only for the plan whose count and
+    /// digest are repeated, with an `author.scope` audit row and a manifest
+    /// that is PRIVATE to the group. EVERY EDGE WRITE WAITS WHILE IT RUNS
+    /// (`edges` is locked against writers; `--limit` bounds how long). Run it
+    /// while no ingest is in flight: one that had found a node public still
+    /// credits it, and then only the group reads that author on the document,
+    /// a public one too. Such edges that are committed when the run ends are
+    /// listed as LATE and the exit code is 3; the dry run of the reversal lists
+    /// them again later. What stays public: each node's `agent.registered`
+    /// event, with its name. Reversed by `reverse-scope-authors --manifest`.
     ScopeAuthors {
         /// The group that gets the nodes.
         #[arg(long)]
         group: Uuid,
-        /// The most nodes one run narrows; run again for the rest.
-        #[arg(long, default_value_t = 100)]
+        /// The most nodes one run narrows; run again for the rest. Edge writes
+        /// wait for the whole run.
+        #[arg(long, default_value_t = 10)]
         limit: u32,
         /// Narrow. Without it, the plan only (read-only).
         #[arg(long)]
@@ -2359,6 +2369,9 @@ enum Command {
         /// Under `--apply`, the dry run's `to_narrow`.
         #[arg(long)]
         confirm_count: Option<u64>,
+        /// Under `--apply`, the dry run's `digest`: it names the nodes.
+        #[arg(long)]
+        confirm_digest: Option<String>,
         /// Where to write the undo manifest (must not exist).
         #[arg(long)]
         manifest_out: Option<PathBuf>,
@@ -2371,8 +2384,11 @@ enum Command {
     },
     /// Reverse a `scope-authors` run from its manifest: each recorded node is
     /// public again under its old key, only while it is as the run left it and
-    /// no other row holds that key. The edges stay as they are. Dry run rolls
-    /// back.
+    /// no other row holds that key. The edges stay as they are: one the run
+    /// narrowed stays narrow, and so does the author record on it, so a later
+    /// public ingest finds the node by its key and not by that record. An edge
+    /// that an ingest wrote late (see `scope-authors`) is listed, not repaired
+    /// (exit 3). A manifest that is cut off is refused. Dry run rolls back.
     ReverseScopeAuthors {
         /// The run's manifest.
         #[arg(long)]
@@ -3847,12 +3863,14 @@ async fn main_inner() -> anyhow::Result<i32> {
         limit,
         apply,
         confirm_count,
+        confirm_digest,
         manifest_out,
         reason,
         lock_timeout,
     } = &cli.command
     {
         let o = scope_authors::Options {
+            confirm_digest: confirm_digest.clone(),
             group: *group,
             limit: *limit,
             apply: *apply,
@@ -5800,8 +5818,8 @@ async fn main_inner() -> anyhow::Result<i32> {
         }
         Command::ScopeAuthors { .. } => {
             let opts = scope_authors_opts.expect("built above");
-            scope_authors::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
-            Ok(0)
+            let r = scope_authors::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(r.exit_code())
         }
         Command::ReverseScopeAuthors {
             manifest,

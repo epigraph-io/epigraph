@@ -28,9 +28,12 @@
 //!
 //! # What `--apply` does
 //!
+//! Only the plan a person has read: `--confirm-count` and `--confirm-digest`
+//! (over the group and the chosen ids, [`plan_digest`]) must be the dry run's.
 //! In ONE transaction, at most `--limit` nodes, holding the advisory lock
 //! [`LOCK_NAME`], the ingest's own lock on each author, and `edges` against
-//! writers (an edge written meanwhile would read the node as public). Under
+//! writers (an edge written meanwhile would read the node as public). Every
+//! edge write waits until the run ends, which is why `--limit` is low. Under
 //! those locks the chosen nodes are read again; a node that no longer
 //! qualifies refuses the run. Each node then gets:
 //!
@@ -46,7 +49,10 @@
 //! Run it while no ingest is in flight: an ingest that found a node public
 //! before the run committed still credits it, and the edge it then writes is
 //! met with the node's group (so it shows no more than it should, and an author
-//! is missing from that document for everybody else).
+//! is missing from that document for everybody else). After the commit, and
+//! again in the reversal (its dry run too), such edges are listed as LATE
+//! ([`late_edges`]) and the exit code is 3. An ingest that has not committed
+//! yet is not seen; no run repairs such an edge.
 //!
 //! It suits a group whose workflows are ingested again only once the workflow
 //! ingest looks under `scoped_name_key` too. One that looks authors up by
@@ -56,7 +62,8 @@
 //! The manifest is written and synced before the commit. It holds the
 //! name-derived keys the nodes had, so it is PRIVATE to the group: it is
 //! created readable by its owner only, and no display name is printed or
-//! recorded anywhere.
+//! recorded anywhere. The `agent.registered` event a node got when it was made
+//! stays public with its name.
 //!
 //! # The reversal
 //!
@@ -64,7 +71,10 @@
 //! key, only while it is as the run left it, and only while no other row holds
 //! that key; any other node is KEPT and counted (exit 3). An edge the run
 //! narrowed stays narrow: it lies on a row of the group, which is what its
-//! tenancy now says. The manifest has its old tenancy.
+//! tenancy now says. The manifest has its old tenancy. The ingest's record of
+//! the author is on that edge, so a later public ingest finds the node by its
+//! key and not by that record. A manifest with fewer nodes than the run
+//! confirmed is refused.
 
 use anyhow::{anyhow, bail, Context};
 use chrono::Utc;
@@ -73,6 +83,7 @@ use epigraph_db::{
 };
 use epigraph_service::ingest::GroupAuthor;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, Row};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -100,6 +111,7 @@ pub struct Options {
     pub limit: u32,
     pub apply: bool,
     pub confirm_count: Option<u64>,
+    pub confirm_digest: Option<String>,
     pub manifest_out: Option<PathBuf>,
     pub reason: String,
     pub lock_timeout: String,
@@ -108,8 +120,8 @@ pub struct Options {
 /// Refuse a bad option set before any connection.
 ///
 /// # Errors
-/// `--limit 0`; under `--apply`, no `--confirm-count`, `--manifest-out` or
-/// `--reason`, or a manifest path that exists.
+/// `--limit 0`; under `--apply`, no `--confirm-count`, `--confirm-digest`,
+/// `--manifest-out` or `--reason`, or a manifest path that exists.
 pub fn validate(o: &Options) -> anyhow::Result<()> {
     if o.limit == 0 {
         bail!("--limit must be at least 1");
@@ -117,6 +129,9 @@ pub fn validate(o: &Options) -> anyhow::Result<()> {
     if o.apply {
         if o.confirm_count.is_none() {
             bail!("--apply needs --confirm-count <the dry run's to_narrow>");
+        }
+        if o.confirm_digest.is_none() {
+            bail!("--apply needs --confirm-digest <the dry run's digest>");
         }
         let Some(path) = &o.manifest_out else {
             bail!("--apply needs --manifest-out <a new file>");
@@ -148,6 +163,20 @@ struct Plan {
     ready: Vec<Ready>,
     /// Left public, and why.
     left: Vec<(Uuid, String)>,
+}
+
+/// What `--confirm-digest` repeats: the group and the chosen nodes, in id order.
+#[must_use]
+pub fn plan_digest(group: Uuid, chosen: &[Uuid]) -> String {
+    let mut ids = chosen.to_vec();
+    ids.sort_unstable();
+    let mut h = Sha256::new();
+    h.update(b"epigraph:scope-authors:1:");
+    h.update(group.as_bytes());
+    for id in ids {
+        h.update(id.as_bytes());
+    }
+    hex::encode(h.finalize())
 }
 
 /// The public author nodes on `group`'s papers and workflows, by id.
@@ -276,9 +305,72 @@ pub struct Report {
     pub left: u64,
     pub narrowed: u64,
     pub edges_narrowed: u64,
+    /// Edges [`late_edges`] found after the commit.
+    pub late: u64,
+    /// The commit stands, but [`late_edges`] could not be asked.
+    pub late_unknown: bool,
 }
 
-fn describe(plan: &Plan, chosen: usize, out: &mut impl Write) -> anyhow::Result<Report> {
+impl Report {
+    /// 3 when a late edge was found, or could not be looked for, else 0.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        if self.late > 0 || self.late_unknown {
+            3
+        } else {
+            0
+        }
+    }
+}
+
+/// The edges that join one of `nodes` to a row outside `group` and yet carry
+/// the group (or a hold): written by an ingest that had found the node public.
+/// An edge to a public agent is not one: a group may keep such an edge private.
+async fn late_edges(
+    conn: &mut PgConnection,
+    group: Uuid,
+    nodes: &[Uuid],
+) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+    Ok(sqlx::query_as(
+        "SELECT i.id, i.node \
+           FROM (SELECT e.id, e.source_id AS node, e.target_id AS other, \
+                        e.target_type AS other_type, e.owner_group_id, e.co_owner_group_id \
+                   FROM public.edges e WHERE e.source_type = 'agent' AND e.source_id = ANY($2) \
+                 UNION \
+                 SELECT e.id, e.target_id, e.source_id, e.source_type, e.owner_group_id, \
+                        e.co_owner_group_id \
+                   FROM public.edges e WHERE e.target_type = 'agent' AND e.target_id = ANY($2)) i \
+          CROSS JOIN LATERAL \
+                public.epigraph_node_tenancy(i.other, i.other_type::text) o \
+          WHERE (i.owner_group_id = $1 OR i.co_owner_group_id = $1 \
+                 OR i.co_owner_group_id = '00000000-0000-0000-0000-00000000dead') \
+            AND ((o.v = 'public' AND i.other_type <> 'agent') \
+                 OR (o.v = 'group' AND o.g IS DISTINCT FROM $1)) \
+          ORDER BY i.id",
+    )
+    .bind(group)
+    .bind(nodes)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+fn describe_late(late: &[(Uuid, Uuid)], out: &mut impl Write) -> anyhow::Result<()> {
+    for (edge, node) in late {
+        writeln!(
+            out,
+            "LATE: edge {edge} joins node {node} to a row outside the group and only the group \
+             reads it: an ingest wrote it that had found the node public. No run changes it"
+        )?;
+    }
+    Ok(())
+}
+
+fn describe(
+    plan: &Plan,
+    group: Uuid,
+    chosen: usize,
+    out: &mut impl Write,
+) -> anyhow::Result<(Report, String)> {
     for (id, why) in &plan.left {
         writeln!(out, "LEFT: node {id}: {why}")?;
     }
@@ -297,7 +389,10 @@ fn describe(plan: &Plan, chosen: usize, out: &mut impl Write) -> anyhow::Result<
          public",
         r.to_narrow, r.waiting, r.left
     )?;
-    Ok(r)
+    let ids: Vec<Uuid> = plan.ready[..chosen].iter().map(|n| n.id).collect();
+    let digest = plan_digest(group, &ids);
+    writeln!(out, "digest: {digest}")?;
+    Ok((r, digest))
 }
 
 async fn try_lock(conn: &mut PgConnection) -> anyhow::Result<()> {
@@ -345,11 +440,13 @@ pub async fn run(
         let ids = candidates(&mut tx, o.group).await?;
         let plan = classify(&mut tx, o.group, &ids).await?;
         tx.rollback().await?;
-        let r = describe(&plan, plan.ready.len().min(o.limit as usize), out)?;
+        let chosen = plan.ready.len().min(o.limit as usize);
+        let (r, digest) = describe(&plan, o.group, chosen, out)?;
         writeln!(
             out,
             "DRY RUN: read-only; nothing was written. --apply --confirm-count {} \
-             --manifest-out <new file> --reason <text> narrows the nodes listed.",
+             --confirm-digest {digest} --manifest-out <new file> --reason <text> narrows the \
+             nodes listed. Every edge write waits while it runs.",
             r.to_narrow
         )?;
         return Ok(r);
@@ -402,13 +499,19 @@ async fn apply(
     let ids = candidates(&mut tx, o.group).await?;
     let mut plan = classify(&mut tx, o.group, &ids).await?;
     let chosen = plan.ready.len().min(o.limit as usize);
-    let mut r = describe(&plan, chosen, out)?;
+    let (mut r, digest) = describe(&plan, o.group, chosen, out)?;
     let confirm = o.confirm_count.ok_or_else(|| anyhow!("validated"))?;
     if confirm != r.to_narrow {
         bail!(
             "refusing --apply: --confirm-count {confirm} is not the plan's to_narrow {}; re-run \
              the dry run. Nothing was written",
             r.to_narrow
+        );
+    }
+    if o.confirm_digest.as_deref().map(str::trim) != Some(digest.as_str()) {
+        bail!(
+            "refusing --apply: --confirm-digest is not this plan's ({digest}): it narrows other \
+             nodes than the dry run listed; re-run the dry run. Nothing was written"
         );
     }
     if chosen == 0 {
@@ -450,6 +553,7 @@ async fn apply(
         "group": o.group,
         "nodes": ids,
         "confirm_count": confirm,
+        "confirm_digest": digest,
         "manifest": path.display().to_string(),
     }))
     .execute(&mut *tx)
@@ -518,25 +622,70 @@ async fn apply(
             "reason": o.reason,
             "group": o.group,
             "confirm_count": confirm,
+            "confirm_digest": digest,
         }),
     )?;
     for l in &lines {
         manifest_line(&mut file, l)?;
     }
     file.sync_all()?;
+    sync_dir(path)?;
     tx.commit().await?;
-    manifest_line(&mut file, &json!({ "committed": true }))?;
-    file.sync_all()?;
+
+    // The run stands from here on: nothing below may report it as failed.
+    mark_committed(&mut file, path, out)?;
     writeln!(
         out,
         "APPLIED: {} node(s) given to group {}; {} edge(s) narrowed with them; manifest {} \
-         (private: keep it as the group's own data)",
+         (private: keep it as the group's own data). Each node's agent.registered event stays \
+         public with its name",
         r.narrowed,
         o.group,
         r.edges_narrowed,
         path.display()
     )?;
+    match late_edges(conn, o.group, &ids).await {
+        Ok(late) => {
+            describe_late(&late, out)?;
+            r.late = late.len() as u64;
+        }
+        Err(e) => {
+            r.late_unknown = true;
+            writeln!(
+                out,
+                "WARNING: the run is committed, but the check for late edges failed ({e:#}); the \
+                 dry run of reverse-scope-authors makes it again"
+            )?;
+        }
+    }
     Ok(r)
+}
+
+/// Make the new file's directory entry durable.
+fn sync_dir(path: &Path) -> anyhow::Result<()> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
+}
+
+/// Write the manifest's last line. The run is committed, so a failure here is
+/// a warning.
+fn mark_committed(file: &mut File, path: &Path, out: &mut impl Write) -> anyhow::Result<()> {
+    if let Err(e) = manifest_line(file, &json!({ "committed": true }))
+        .and_then(|()| file.sync_all().map_err(Into::into))
+    {
+        writeln!(
+            out,
+            "WARNING: the run is committed, but {} could not be marked so ({e:#}); it records \
+             every node, and its reversal works",
+            path.display()
+        )?;
+    }
+    Ok(())
 }
 
 /// What a reversal did.
@@ -548,14 +697,16 @@ pub struct ReverseReport {
     pub kept: u64,
     /// Edges the run narrowed; no reversal widens them.
     pub edges_left_narrow: u64,
+    /// Edges [`late_edges`] found; no reversal widens them either.
+    pub late: u64,
 }
 
 impl ReverseReport {
-    /// 3 when a recorded node was kept, else 0. The edges do not count: no run
-    /// widens them.
+    /// 3 when a recorded node was kept or a late edge was found, else 0. The
+    /// edges the run narrowed do not count: they lie on the group's own rows.
     #[must_use]
     pub fn exit_code(&self) -> i32 {
-        if self.kept > 0 {
+        if self.kept > 0 || self.late > 0 {
             3
         } else {
             0
@@ -576,6 +727,8 @@ struct Manifest {
     group: Uuid,
     nodes: Vec<NodeLine>,
     edges: u64,
+    /// The last line is there: the run is known to have committed.
+    committed: bool,
 }
 
 fn read_manifest(path: &Path) -> anyhow::Result<Manifest> {
@@ -604,7 +757,12 @@ fn read_manifest(path: &Path) -> anyhow::Result<Manifest> {
         group: text(&header, "group")?.parse()?,
         nodes: Vec::new(),
         edges: 0,
+        committed: false,
     };
+    let confirmed = header
+        .get("confirm_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow!("manifest header without confirm_count"))?;
     for line in lines {
         let line = line?;
         if line.trim().is_empty() {
@@ -620,12 +778,16 @@ fn read_manifest(path: &Path) -> anyhow::Result<Manifest> {
             });
         } else if v.get("edge").is_some() {
             m.edges += 1;
+        } else if v.get("committed").and_then(Value::as_bool) == Some(true) {
+            m.committed = true;
         }
     }
-    if m.nodes.is_empty() {
+    if m.nodes.is_empty() || m.nodes.len() as u64 != confirmed {
         bail!(
-            "{} records no node; it is not a complete manifest",
-            path.display()
+            "{} records {} node(s) and its run confirmed {confirmed}; it is not a complete \
+             manifest. Nothing was done",
+            path.display(),
+            m.nodes.len()
         );
     }
     Ok(m)
@@ -669,6 +831,13 @@ async fn reverse_inner(
         edges_left_narrow: m.edges,
         ..ReverseReport::default()
     };
+    if !m.committed {
+        writeln!(
+            out,
+            "WARNING: the manifest's last line is missing: its run may not have committed, or its \
+             edge lines may be cut off. Each node is still checked against its record"
+        )?;
+    }
     let mut tx = conn.begin().await?;
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
         .bind(lock_timeout)
@@ -705,6 +874,10 @@ async fn reverse_inner(
             )?;
         }
     }
+    let ids: Vec<Uuid> = m.nodes.iter().map(|n| n.node).collect();
+    let late = late_edges(&mut tx, m.group, &ids).await?;
+    describe_late(&late, out)?;
+    r.late = late.len() as u64;
     if apply {
         sqlx::query(
             "INSERT INTO public.security_events (event_type, agent_id, success, details) \
@@ -716,6 +889,7 @@ async fn reverse_inner(
             "group": m.group,
             "nodes": restored,
             "kept": r.kept,
+            "late_edges": late.iter().map(|(edge, _)| edge).collect::<Vec<_>>(),
             "manifest": manifest.display().to_string(),
         }))
         .execute(&mut *tx)
@@ -727,7 +901,7 @@ async fn reverse_inner(
     writeln!(
         out,
         "{}: {} of {} recorded node(s) made public again; {} kept; {} edge(s) the run narrowed \
-         stay narrow",
+         stay narrow, and so does the author record on them; {} late edge(s)",
         if apply {
             "REVERSED"
         } else {
@@ -736,7 +910,38 @@ async fn reverse_inner(
         r.restored,
         r.recorded,
         r.kept,
-        r.edges_left_narrow
+        r.edges_left_narrow,
+        r.late
     )?;
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The run is committed when the last line is written, so a disk that
+    /// refuses it is told and not returned.
+    #[test]
+    fn a_manifest_that_cannot_be_marked_is_a_warning() {
+        let dir = std::env::temp_dir().join(format!("scope-authors-mark-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("m.jsonl");
+        std::fs::write(&path, "x").expect("file");
+        let mut read_only = File::open(&path).expect("open");
+        let mut out = Vec::new();
+        mark_committed(&mut read_only, &path, &mut out).expect("a warning, not an error");
+        let out = String::from_utf8(out).expect("utf-8");
+        assert!(out.starts_with("WARNING: the run is committed"), "{out}");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn the_digest_names_the_group_and_the_set() {
+        let [g, h, a, b] = [1, 2, 3, 4].map(Uuid::from_u128);
+        assert_eq!(plan_digest(g, &[a, b]), plan_digest(g, &[b, a]));
+        assert_ne!(plan_digest(g, &[a]), plan_digest(h, &[a]));
+        assert_ne!(plan_digest(g, &[a]), plan_digest(g, &[b]));
+        assert_ne!(plan_digest(g, &[a]), plan_digest(g, &[a, b]));
+    }
 }
