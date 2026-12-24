@@ -1130,8 +1130,9 @@ async fn verify_covers_the_086_read_definer_once_its_migration_is_applied(pool: 
 /// was supposed to be permissive turns out to be fatal on the one day it runs.
 ///
 /// The fixture reproduces that state by DROPPING the function, which is exactly
-/// what a pre-086 database looks like to this gate. It deliberately does NOT
-/// touch `_sqlx_migrations`: the gate reads `pg_proc`, and
+/// what a pre-086 database looks like to this gate, and by deleting the version
+/// row: with 086 still recorded as applied, the missing function is a failure,
+/// which the first half pins.
 /// [`verify_still_checks_the_086_definer_when_its_migration_row_is_missing`]
 /// below pins the fact that bookkeeping alone can no longer switch it off.
 ///
@@ -1151,6 +1152,22 @@ async fn verify_skips_the_086_definer_and_still_passes_before_that_migration_app
         .execute(&pool)
         .await
         .expect("drop the 086 read definer");
+
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(
+        code, 1,
+        "086 is recorded as applied, so its missing function is a failure; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "FAIL: SECURITY DEFINER function public.epigraph_claim_tenancy_by_ids does not exist"
+        ),
+        "and verify must name it; stderr:\n{stderr}"
+    );
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 86")
+        .execute(&pool)
+        .await
+        .expect("remove the 086 bookkeeping row");
 
     let (code, stderr) = run_backfill(&pool, &["verify"]).await;
     assert_eq!(
@@ -1488,15 +1505,32 @@ async fn verify_covers_the_early_definers_and_the_118_grants(pool: PgPool) {
         "GRANT EXECUTE ON FUNCTION public.epigraph_lockdown_privileged() TO epigraph_app",
         "REVOKE EXECUTE ON FUNCTION \
          public.epigraph_oauth_client_approve(uuid, text[], uuid, uuid) FROM epigraph_app",
-        // An absent function: skipped, and announced.
+        // An absent function: a failure while its migration is recorded, and
+        // otherwise skipped and announced.
         "DROP FUNCTION public.epigraph_refresh_token_revoke_by_hash(bytea)",
     ] {
         sqlx::query(stmt).execute(&pool).await.expect(stmt);
     }
     let (code, stderr) = run_backfill(&pool, &["verify"]).await;
     assert_eq!(
+        code, 1,
+        "118 is recorded as applied, so its missing function is a failure; stderr:\n{stderr}"
+    );
+    for line in [
+        "FAIL: SECURITY DEFINER function public.epigraph_refresh_token_revoke_by_hash does not \
+         exist",
+        "FAIL: public.epigraph_refresh_token_revoke_by_hash(bytea) does not exist",
+    ] {
+        assert!(stderr.contains(line), "missing `{line}`; stderr:\n{stderr}");
+    }
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 118")
+        .execute(&pool)
+        .await
+        .expect("unrecord 118");
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(
         code, 0,
-        "an absent function is not a failure; stderr:\n{stderr}"
+        "a function whose migration is not recorded is not a failure; stderr:\n{stderr}"
     );
     assert!(
         stderr.contains(
@@ -1785,6 +1819,18 @@ async fn undo_to_below_258(pool: &PgPool) {
             .execute(pool)
             .await
             .unwrap_or_else(|e| panic!("run the {runbook} runbook: {e}"));
+        // The runbook leaves the version row; a database below the migration has
+        // none, and `verify` fails a recorded migration whose function is gone.
+        let version: i64 = runbook
+            .trim_start_matches("../../docs/runbooks/")
+            .trim_end_matches("-undo.sql")
+            .parse()
+            .expect("a runbook is named by its version");
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
+            .bind(version)
+            .execute(pool)
+            .await
+            .expect("unrecord the migration");
     }
 }
 

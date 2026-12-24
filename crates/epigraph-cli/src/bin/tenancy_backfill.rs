@@ -1947,8 +1947,10 @@ async fn finish_entity(pool: &PgPool, entity: &str, rows_done: i64) -> anyhow::R
 ///
 /// Gating on the object is strictly stronger and costs nothing operationally:
 /// at step 11c the function legitimately does not exist yet, so the skip still
-/// fires exactly where it was designed to. The version in the tuple survives
-/// only to name the migration in the NOTE an operator reads.
+/// fires exactly where it was designed to. The version in the tuple names the
+/// migration in the NOTE an operator reads, and turns that NOTE into a FAIL when
+/// `_sqlx_migrations` records it as applied: the function is then gone, not yet
+/// to come.
 const DEFINER_FUNCTIONS: &[&str] = &[
     "epigraph_claims_require_tenancy",
     // Last redefined by migration 219 (the `workflow` arm; CREATE OR REPLACE
@@ -1976,7 +1978,8 @@ const DEFINER_FUNCTIONS: &[&str] = &[
 ///
 /// The version is NOT the gate — [`applicable_definer_functions`] gates on the
 /// function's presence in `pg_proc`. It is carried so the skip NOTE can name the
-/// migration an operator has to apply. See [`DEFINER_FUNCTIONS`]' last section.
+/// migration an operator has to apply, and so an absent function whose migration
+/// is recorded as applied fails instead. See [`DEFINER_FUNCTIONS`]' last section.
 /// `epigraph_is_instance_admin` (83) is deferred for the same reason as 086's
 /// entry and carries the same stake in a different direction. Its `ALTER
 /// FUNCTION ... OWNER TO epigraph_maintenance` is inside 083's guarded `DO`
@@ -3843,8 +3846,12 @@ async fn verify_identity_attestor_isolation(
 ///
 /// A skipped entry is announced on stderr rather than dropped silently: an
 /// operator reading a green `verify` must be able to tell "checked and passed"
-/// from "not checked yet".
+/// from "not checked yet". When `_sqlx_migrations` records the entry's migration
+/// the entry is not skipped but kept, and the caller reports the missing
+/// function: the bookkeeping only ever turns a skip into a failure, never a
+/// check into a skip.
 async fn applicable_definer_functions(pool: &PgPool) -> anyhow::Result<Vec<(&'static str, i64)>> {
+    let mut conn = pool.acquire().await?;
     let mut out: Vec<(&'static str, i64)> = DEFINER_FUNCTIONS.iter().map(|f| (*f, 70)).collect();
     for &(name, version) in DEFERRED_DEFINER_FUNCTIONS {
         let present: bool = sqlx::query_scalar(
@@ -3853,15 +3860,15 @@ async fn applicable_definer_functions(pool: &PgPool) -> anyhow::Result<Vec<(&'st
                              WHERE n.nspname = 'public' AND p.proname = $1)",
         )
         .bind(name)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await?;
-        if present {
+        if present || migration_recorded(&mut conn, version).await? {
             out.push((name, version));
         } else {
             eprintln!(
                 "NOTE: skipping the ownership check for public.{name} — the function does not \
-                 exist on this database, so migration {version}, which installs it, has not \
-                 been applied. That is the \
+                 exist on this database, and no readable _sqlx_migrations row records \
+                 migration {version}, which installs it. That is the \
                  EXPECTED state at plan 9.2 step 11c, which runs this pre-flight before the \
                  later migrations. Re-run verify after {version} applies; until then this \
                  definer body is UNCHECKED, not passing."
@@ -3919,8 +3926,8 @@ async fn applicable_definer_functions(pool: &PgPool) -> anyhow::Result<Vec<(&'st
 /// loop). `verify`'s exit code is the documented week-11c pre-flight, so the
 /// check belongs here, where an operator can act on it.
 ///
-/// A missing FUNCTION is reported too: 070/086 may have been rolled back
-/// without the code being rolled back with them.
+/// A missing FUNCTION is reported too, once its migration is recorded: the
+/// function may have been dropped or rolled back without its version row.
 async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
     // The role must exist at all. `epigraph_definer_bypass()` is written to
     // return FALSE rather than error when it is missing, so every definer body
@@ -3988,7 +3995,8 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
                 failures += 1;
                 eprintln!(
                     "FAIL: SECURITY DEFINER function public.{f} does not exist. \
-                     Apply migration {version:03}, which installs it, before running this."
+                     Migration {version:03} installs it: apply it, or, if it is recorded as \
+                     applied, restore the function from it."
                 );
             }
             Some((_, true)) => {}
@@ -5523,6 +5531,62 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     ),
 ];
 
+/// The registered signatures whose installing migration is not the one
+/// [`DEFERRED_DEFINER_FUNCTIONS`] gives for their name: overloads added later,
+/// and functions that register does not hold.
+const GRANT_SIGNATURE_VERSIONS: &[(&str, i64)] = &[
+    ("public.epigraph_lockdown_privileged()", 118),
+    (
+        "public.epigraph_grant_role(text, uuid, timestamp with time zone, timestamp with time zone, uuid, text, uuid)",
+        130,
+    ),
+    (
+        "public.epigraph_end_role_assignment(uuid, text, uuid)",
+        130,
+    ),
+    (
+        "public.epigraph_record_custodial_act(uuid, uuid, text, text, uuid, jsonb, uuid)",
+        130,
+    ),
+    (
+        "public.epigraph_create_passkey_enrollment(uuid, text, text, uuid)",
+        130,
+    ),
+    ("public.epigraph_link_operator_body(uuid, uuid, jsonb)", 161),
+    (
+        "public.epigraph_bind_group_role(text, uuid, text, text, text)",
+        179,
+    ),
+    (
+        "public.epigraph_define_group_role(text, text, uuid, text, text, text)",
+        179,
+    ),
+    (
+        "public.epigraph_oauth_client_approve(uuid, text[], uuid, uuid)",
+        348,
+    ),
+    (FRAME_PURGER_DEFINER, 410),
+    (
+        "public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)",
+        456,
+    ),
+];
+
+/// The migration that installs a registered signature.
+fn grant_signature_version(signature: &str) -> Option<i64> {
+    if let Some((_, version)) = GRANT_SIGNATURE_VERSIONS
+        .iter()
+        .find(|(s, _)| *s == signature)
+    {
+        return Some(*version);
+    }
+    let name = signature.strip_prefix("public.")?.split('(').next()?;
+    DEFERRED_DEFINER_FUNCTIONS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, version)| *version)
+}
+
 /// The EXECUTE grants to `epigraph_app` of the definers in
 /// [`OPERATOR_FUNCTION_GRANTS`] (those of 077, 106, 107 and 118, then every deferred
 /// definer from 161 on that is not a trigger), which the ownership check above
@@ -5553,10 +5617,11 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
 ///   grant), a `false` one what an app grant would let the request DSN do.
 ///   The FAIL lines below are worded for any entry, and point there.
 ///
-/// Each function is checked only when it exists (the same deferral as
-/// [`DEFERRED_DEFINER_FUNCTIONS`], announced by a NOTE the same way), and the
-/// whole check only when the app role
-/// exists — with no `epigraph_app` there is no grant to be wrong.
+/// Each function is checked only when it exists. An absent one FAILS when
+/// `_sqlx_migrations` records the migration that installs its signature
+/// ([`grant_signature_version`]) and is announced by a NOTE when it does not
+/// (the same deferral as [`DEFERRED_DEFINER_FUNCTIONS`]). The whole check runs
+/// only when the app role exists — with no `epigraph_app` there is no grant to be wrong.
 async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize> {
     const APP_ROLE: &str = "epigraph_app";
     let app_exists: bool =
@@ -5567,6 +5632,7 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
     if !app_exists {
         return Ok(0);
     }
+    let mut conn = pool.acquire().await?;
     let mut failures = 0usize;
     for (name, signature, app_must_execute) in OPERATOR_FUNCTION_GRANTS {
         // Presence by SIGNATURE, not by name: a name can exist through an
@@ -5576,16 +5642,27 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
         // it cannot resolve, which would abort this pre-flight.
         let present: bool = sqlx::query_scalar("SELECT to_regprocedure($1) IS NOT NULL")
             .bind(signature)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
         if !present {
+            if let Some(version) = grant_signature_version(signature) {
+                if migration_recorded(&mut conn, version).await? {
+                    failures += 1;
+                    eprintln!(
+                        "FAIL: {signature} does not exist, although _sqlx_migrations records \
+                         migration {version:03}, which installs it. Restore the function and \
+                         its grants from {version:03}."
+                    );
+                    continue;
+                }
+            }
             let name_exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_proc p
                                   JOIN pg_namespace n ON n.oid = p.pronamespace
                                  WHERE n.nspname = 'public' AND p.proname = $1)",
             )
             .bind(name)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
             if name_exists {
                 eprintln!(
@@ -5606,7 +5683,7 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
         let app_can: bool = sqlx::query_scalar("SELECT has_function_privilege($1, $2, 'EXECUTE')")
             .bind(APP_ROLE)
             .bind(signature)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
         if app_can != *app_must_execute {
             failures += 1;
@@ -7135,6 +7212,7 @@ mod definer_register_tests {
     /// `epigraph_bind_group_role` / `epigraph_define_group_role` but not 179's
     /// text overloads) must be CHECKED, not aborted: an entry whose SIGNATURE
     /// is not installed is skipped, although a function of that NAME exists.
+    /// With 179 recorded as applied, each missing overload is a failure.
     /// CONTROL: at head every entry is checked and passes, and a stray grant
     /// on an overload that IS installed is still reported.
     #[sqlx::test(migrations = "../../migrations")]
@@ -7152,6 +7230,17 @@ mod definer_register_tests {
         ] {
             sqlx::query(stmt).execute(&pool).await.expect(stmt);
         }
+        assert_eq!(
+            super::verify_operator_function_grants(&pool)
+                .await
+                .expect("a database that lost 179's overloads"),
+            2,
+            "179 is recorded as applied, so each missing overload is reported"
+        );
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 179")
+            .execute(&pool)
+            .await
+            .expect("unrecord 179");
         assert_eq!(
             super::verify_operator_function_grants(&pool)
                 .await
@@ -7563,6 +7652,42 @@ mod definer_register_tests {
             missing.is_empty(),
             "118 definers with no EXECUTE expectation in OPERATOR_FUNCTION_GRANTS: {missing:?}"
         );
+    }
+
+    /// Every registered signature resolves to a migration that creates a
+    /// function of its name, so an absent one can be held against the ledger;
+    /// no entry of the override table is stale.
+    #[test]
+    fn every_registered_signature_names_the_migration_that_installs_it() {
+        let migs = migrations();
+        let mut bad = Vec::new();
+        for (_, signature, _) in OPERATOR_FUNCTION_GRANTS {
+            let Some(version) = super::grant_signature_version(signature) else {
+                bad.push(format!("{signature}: no version"));
+                continue;
+            };
+            let name = signature
+                .trim_start_matches("public.")
+                .split('(')
+                .next()
+                .expect("a name");
+            let creates = migs
+                .iter()
+                .filter(|m| m.version == version)
+                .any(|m| latest_create_header(std::slice::from_ref(m), name).is_some());
+            if !creates {
+                bad.push(format!("{signature}: {version} does not create it"));
+            }
+        }
+        for (signature, _) in super::GRANT_SIGNATURE_VERSIONS {
+            if !OPERATOR_FUNCTION_GRANTS
+                .iter()
+                .any(|(_, s, _)| s == signature)
+            {
+                bad.push(format!("{signature}: not a registered signature"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// MUTATION PROBE: the ratchet is not vacuous. Dropping any one non-exempt
