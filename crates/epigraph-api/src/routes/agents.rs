@@ -1533,6 +1533,7 @@ pub async fn link_agent_identity(
     let mut tx = state.write_as(&viewer, "link_agent_identity").await?;
     let link = epigraph_db::repos::agent::AgentIdentityLinkRepository::link_conn(
         &mut tx,
+        &viewer,
         request.ingest_agent_id,
         id,
         &request.reason,

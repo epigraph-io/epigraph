@@ -1035,8 +1035,10 @@ pub async fn check_override_source(
     Ok(())
 }
 
-/// Every live member of `group`, with its role there and its live role in
-/// `target` (`None`: not a member, so the member loses read of what moves).
+/// Every live member of `group`, with its role there and its strongest live
+/// role in `target`, held directly or through a role binding (`None`:
+/// neither, so the member loses read of what moves). A personal group follows
+/// no role, so its own members are all direct.
 ///
 /// # Errors
 /// The read fails.
@@ -1047,9 +1049,10 @@ pub async fn source_members(
 ) -> anyhow::Result<Vec<(Uuid, String, Option<String>)>> {
     Ok(sqlx::query_as(
         "SELECT m.agent_id, m.role::text, \
-                (SELECT t.role::text FROM group_memberships t \
-                  WHERE t.group_id = $2 AND t.agent_id = m.agent_id AND t.revoked_at IS NULL \
-                  ORDER BY t.role LIMIT 1) \
+                (SELECT t.role FROM public.epigraph_live_memberships(m.agent_id) t \
+                  WHERE t.group_id = $2 \
+                  ORDER BY array_position(ARRAY['admin', 'writer', 'reader'], t.role) \
+                  LIMIT 1) \
            FROM group_memberships m \
           WHERE m.group_id = $1 AND m.revoked_at IS NULL \
           ORDER BY m.agent_id",
@@ -6018,6 +6021,56 @@ mod tests {
             ..o
         })
         .is_ok());
+    }
+
+    /// An override names its lineages in a file: `--lineage` and the
+    /// seed-group act are refused with it, whatever else is right.
+    #[test]
+    fn an_override_refuses_a_single_lineage_and_the_seed_act() {
+        let o = Options {
+            visibility: Visibility::Group,
+            from_private: true,
+            from_group: Some(Uuid::new_v4()),
+            override_personal_source: Some(Uuid::new_v4()),
+            ..opts()
+        };
+        validate(&o).expect("the control: a listed private move");
+        // With the flags a `--lineage` move otherwise needs, as a private move
+        // and as its own kind of move.
+        for (from_private, why) in [
+            (true, "--lineage does not take --from-visibility group"),
+            (
+                false,
+                "--override-personal-source needs --from-visibility group",
+            ),
+        ] {
+            let e = validate(&Options {
+                names_file: None,
+                lineage: Some("alpha".into()),
+                expect_target_head: Some(Uuid::new_v4()),
+                from_private,
+                ..o.clone()
+            })
+            .expect_err("--lineage");
+            assert!(
+                e.to_string().contains(why),
+                "from_private={from_private}: {e}"
+            );
+        }
+        // Refused in every shape a seed act can have, including its own.
+        for (from_private, visibility) in [(true, Visibility::Group), (false, Visibility::Keep)] {
+            assert!(
+                validate(&Options {
+                    from_seed: true,
+                    from_group: None,
+                    from_private,
+                    visibility,
+                    ..o.clone()
+                })
+                .is_err(),
+                "from_seed, from_private={from_private}"
+            );
+        }
     }
 
     #[test]

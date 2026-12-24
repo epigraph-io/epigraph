@@ -278,14 +278,10 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "AgentRepository::get_by_id",
         ],
     ),
-    // stamped: the admin identity-link verbs (migration 371) run on the
+    // stamped: the admin identity-unlink verb (migration 371) runs on the
     // handler's `write_as(viewer)` transaction; the definer reads the stamped
-    // principal for its admin gate and returns only the link it wrote.
-    (
-        "agents.rs",
-        "link_agent_identity",
-        &["AgentIdentityLinkRepository::link_conn"],
-    ),
+    // principal for its admin gate and returns only the link it ended.
+    // `link_conn` takes the viewer itself.
     (
         "agents.rs",
         "unlink_agent_identity",
@@ -740,10 +736,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // viewer first (`require_readable_claim`, 404); the analysis and its edges
     // are written on one `AppState::write_as` transaction, where the row
     // policies admit them only into a group the caller writes (migration 472).
+    // An analysis of several groups' private claims is the agent's own group's,
+    // so the same transaction then asks which of those claims the session does
+    // not write, and any one is a 403 with nothing written.
     (
         "crud.rs",
         "create_analysis",
-        &["AnalysisRepository::persist_bundle"],
+        &[
+            "AnalysisRepository::persist_bundle",
+            "ClaimRepository::private_claims_not_writable_on_session",
+        ],
     ),
     // stamped / write (backlog 73d4f7ff): the claim's viewer-spliced
     // pre-read, the author-key read (agents are untenanted), the evidence with
@@ -1224,6 +1226,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "Connection::begin",
             "PrivatizationRepository::create_previewed_plan",
+            "PrivatizationRepository::plan_conflicts_conn",
+            "PrivatizationRepository::public_items_of_other_groups_conn",
             "PrivatizationRepository::select",
             "authors_losing_own_claims",
             "boundary_edge_counts",
@@ -1251,6 +1255,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "get_plan",
         &[
             "PrivatizationRepository::item_state_counts_conn",
+            "PrivatizationRepository::skipped_item_counts_conn",
             "lifecycle_served",
             "require_plan_authority",
         ],
@@ -1272,6 +1277,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PrivatizationRepository::list_plans_conn",
             "lifecycle_served",
         ],
+    ),
+    // lifecycle: called by `apply_plan` after its authority check. The verdict is
+    // read on the maintenance connection; the refusal lists only the conflicting
+    // claims the actor's own viewer reads, and counts the rest.
+    (
+        "privatization.rs",
+        "refuse_unresolved_conflicts",
+        &["maintenance"],
     ),
     (
         "privatization.rs",

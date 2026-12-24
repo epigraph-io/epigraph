@@ -739,6 +739,50 @@ async fn every_endpoint_table_ends_a_hold(pool: PgPool) {
     assert_eq!(covered, types);
 }
 
+/// An analysis follows the claims it concludes on (472), and a declared edge
+/// onto it follows the analysis: held while the analysis's group leaves no room
+/// for the declaration, restored when its conclusion is published again. An
+/// edge with room keeps its declaration and gains the analysis's group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_edge_onto_an_analysis_follows_it(pool: PgPool) {
+    let w = world(&pool).await;
+    let analysis: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, agent_id, concluded_claim_ids) \
+         VALUES ('t', 'm', $1, ARRAY[$2]::uuid[]) RETURNING id",
+    )
+    .bind(w.author)
+    .bind(w.a)
+    .fetch_one(&pool)
+    .await
+    .expect("an analysis of a public claim");
+    let none = || serde_json::json!({});
+    let to = (analysis, "analysis");
+    let full = declare(&pool, (w.b, "claim"), to, w.h, Some(w.k), none()).await;
+    let room = declare(&pool, (w.b, "claim"), to, w.h, None, none()).await;
+    assert_eq!(tuple(&pool, full).await, t(w.h, Some(w.k)), "CALIBRATION");
+
+    narrow(&pool, &[w.a], w.g).await;
+    let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM analyses WHERE id = $1")
+        .bind(analysis)
+        .fetch_one(&pool)
+        .await
+        .expect("the analysis");
+    assert_eq!(owner, w.g, "CALIBRATION: the analysis followed its claim");
+    assert_held(&pool, full, (w.h, Some(w.k)), &w.all()).await;
+    let (a, vis, b) = tuple(&pool, room).await;
+    assert_eq!(vis, "group");
+    let mut owners = [Some(a), b];
+    owners.sort();
+    let mut both = [Some(w.h), Some(w.g)];
+    both.sort();
+    assert_eq!(owners, both, "the declared group and the analysis's");
+
+    widen(&pool, "claims", w.a).await;
+    assert_eq!(tuple(&pool, full).await, t(w.h, Some(w.k)));
+    assert_eq!(tuple(&pool, room).await, t(w.h, None));
+    assert!(reads(&pool, &[w.h, w.k], full).await);
+}
+
 /// Two transactions each move ONE end. The second waits for the edge's row and
 /// then sees both moves, so the edge is held, not left on one end's groups.
 #[sqlx::test(migrations = "../../migrations")]
@@ -1629,25 +1673,43 @@ async fn whole_schema(pool: &PgPool) -> Vec<String> {
     .expect("schema")
 }
 
-/// 470's triggers name columns that 426's and 405's undos drop. Each of the
-/// two refuses while 470 stands, says to run its undo first and changes
-/// nothing; after it, both run in their place in the order of undos.
+/// 470's triggers name columns that 426's and 405's undos drop, and a trigger
+/// of 472 calls a function that 470's undo drops; 475 is newer than those three.
+/// Each undo refuses while a later migration it depends on stands, says to run
+/// that one's undo first and changes nothing; after it, all run in their place
+/// in the order of undos.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
     let undo_426 = repo_file("docs/runbooks/426-undo.sql");
     let undo_405 = repo_file("docs/runbooks/405-undo.sql");
-    let before = whole_schema(&pool).await;
-    for undo in [&undo_426, &undo_405] {
+    let undo_470 = repo_file("docs/runbooks/470-undo.sql");
+    let undo_472 = repo_file("docs/runbooks/472-undo.sql");
+    let undo_475 = repo_file("docs/runbooks/475-undo.sql");
+    for (undo, first) in [
+        (&undo_426, "470"),
+        (&undo_405, "470"),
+        (&undo_470, "475"),
+        (&undo_475, ""),
+        (&undo_470, "472"),
+    ] {
+        if first.is_empty() {
+            sqlx::raw_sql(undo)
+                .execute(&pool)
+                .await
+                .expect("the 475 undo");
+            continue;
+        }
+        let before = whole_schema(&pool).await;
         let mut conn = pool.acquire().await.expect("acquire").detach();
         let e = sqlx::raw_sql(undo)
             .execute(&mut conn)
             .await
-            .expect_err("470 still stands");
+            .expect_err("the later migration still stands");
         let db = e.as_database_error().expect("a database refusal");
         assert_eq!(db.code().as_deref(), Some("55000"), "{db}");
         assert!(
             db.message()
-                .contains("Run 470-undo.sql first; nothing was changed"),
+                .contains(&format!("Run {first}-undo.sql first; nothing was changed")),
             "{db}"
         );
         drop(conn);
@@ -1657,8 +1719,8 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
         ("456", repo_file("docs/runbooks/456-undo.sql")),
         ("455", repo_file("docs/runbooks/455-undo.sql")),
         ("430", repo_file("docs/runbooks/430-undo.sql")),
-        ("475", repo_file("docs/runbooks/475-undo.sql")),
-        ("470", repo_file("docs/runbooks/470-undo.sql")),
+        ("472", undo_472),
+        ("470", undo_470),
         ("426", undo_426),
         ("457", repo_file("docs/runbooks/457-undo.sql")),
         ("421", repo_file("docs/runbooks/421-undo.sql")),

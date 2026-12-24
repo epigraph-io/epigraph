@@ -4927,6 +4927,166 @@ async fn an_override_refuses_an_owner_who_is_not_a_live_member_of_the_target(poo
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The owner's personal group must be ACTIVE: a suspended one is refused with
+/// nothing written, and the same run is accepted once it is active again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_override_refuses_a_source_group_that_is_not_active(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (person, person_group) = fixture::seed_human_operator(&pool, "the owner").await;
+    member(&pool, fx.target, person, "writer").await;
+    private_lineage(&pool, person, person_group, "zeta-person").await;
+    let status = |s: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE groups SET status = $2 WHERE id = $1")
+                .bind(person_group)
+                .bind(s)
+                .execute(&pool)
+                .await
+                .expect("set the group's status");
+        }
+    };
+    let dir = scratch_dir();
+    let names = ["zeta-person"];
+    let o = Ov::new(&fx, &names, person_group, person);
+    status("suspended").await;
+    ov_refused(
+        &pool,
+        &dir,
+        &o,
+        1,
+        "has status \"suspended\", not active",
+        "a suspended source",
+    )
+    .await;
+    status("active").await;
+    let dry = ov_run(&pool, &dir, &dir.join("active.jsonl"), &o).await;
+    assert_eq!(dry.code, 0, "the control: {}", dry.show());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A source member's standing in the target is what a session of that member
+/// reads by: a role binding of the target counts like a direct membership, the
+/// stronger of the two is named, and a revoked membership counts for nothing.
+/// The dry run and the audit row say the same.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_override_counts_a_members_role_in_the_target_and_not_a_revoked_membership(
+    pool: PgPool,
+) {
+    let fx = seed(&pool).await;
+    let (person, person_group) = fixture::seed_human_operator(&pool, "the owner").await;
+    member(&pool, fx.target, person, "writer").await;
+    private_lineage(&pool, person, person_group, "zeta-person").await;
+    let (by_role, _) = fixture::seed_human_operator(&pool, "holds the target's role").await;
+    let (both, _) = fixture::seed_human_operator(&pool, "holds the role, reads directly").await;
+    let (revoked, _) = fixture::seed_human_operator(&pool, "left the target").await;
+    let (gone, _) = fixture::seed_human_operator(&pool, "left the source").await;
+    for a in [by_role, both, revoked, gone] {
+        member(&pool, person_group, a, "reader").await;
+    }
+    member(&pool, fx.target, both, "reader").await;
+    member(&pool, fx.target, revoked, "writer").await;
+    for (g, a) in [(fx.target, revoked), (person_group, gone)] {
+        sqlx::query(
+            "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+        )
+        .bind(g)
+        .bind(a)
+        .execute(&pool)
+        .await
+        .expect("revoke a membership");
+    }
+    let mut c = pool.acquire().await.expect("acquire");
+    sqlx::query("SET SESSION AUTHORIZATION epigraph_maintenance")
+        .execute(&mut *c)
+        .await
+        .expect("act as maintenance");
+    let _: Uuid = sqlx::query_scalar(
+        "SELECT public.epigraph_define_group_role('role:probe', 'synthetic', $1, 'writer', \
+                false, 'probe')",
+    )
+    .bind(fx.target)
+    .fetch_one(&mut *c)
+    .await
+    .expect("bind a role to the target");
+    for a in [by_role, both] {
+        let _: Uuid = sqlx::query_scalar(
+            "SELECT public.epigraph_grant_role('role:probe', $1, now() - interval '5 s', NULL, \
+                    NULL, 'probe')",
+        )
+        .bind(a)
+        .fetch_one(&mut *c)
+        .await
+        .expect("grant the role");
+    }
+    sqlx::query("RESET SESSION AUTHORIZATION")
+        .execute(&mut *c)
+        .await
+        .expect("back to the test login");
+    drop(c);
+
+    let dir = scratch_dir();
+    let m = dir.join("roles.jsonl");
+    let names = ["zeta-person"];
+    let o = Ov::new(&fx, &names, person_group, person);
+    let want = [
+        (person, "admin", Some("writer")),
+        (by_role, "reader", Some("writer")),
+        (both, "reader", Some("writer")),
+        (revoked, "reader", None),
+    ];
+    for confirm in [None, Some("1")] {
+        let r = ov_run(&pool, &dir, &m, &Ov { confirm, ..o }).await;
+        assert_eq!(r.code, 0, "{confirm:?}: {}", r.show());
+        for (agent, role, in_target) in want {
+            let standing = in_target.unwrap_or("NONE");
+            let reads = if in_target.is_some() {
+                "keeps read"
+            } else {
+                "LOSES READ"
+            };
+            assert!(
+                line_with(
+                    &r.stdout,
+                    "SOURCE-MEMBER\t",
+                    &[
+                        &agent.to_string(),
+                        &format!("\t{role}\t{standing}\t"),
+                        reads
+                    ]
+                ),
+                "{confirm:?} {agent} {standing}: {}",
+                r.show()
+            );
+        }
+        assert_eq!(
+            r.stdout.matches("SOURCE-MEMBER\t").count(),
+            want.len(),
+            "live members only: {}",
+            r.show()
+        );
+    }
+    let d = audit_details(&pool, "operator.workflows_reowned").await;
+    let members = d["override"]["source_members"].as_array().expect("members");
+    assert_eq!(members.len(), want.len(), "{d}");
+    for (agent, _, in_target) in want {
+        let row = members
+            .iter()
+            .find(|x| x["agent_id"] == agent.to_string())
+            .unwrap_or_else(|| panic!("{agent}: {d}"));
+        assert_eq!(row["target_role"].as_str(), in_target, "{agent}: {d}");
+        let v = epigraph_db::visibility::Viewer::resolve(&pool, agent)
+            .await
+            .expect("the member's viewer");
+        assert_eq!(
+            v.group_bind().is_some_and(|g| g.contains(&fx.target)),
+            in_target.is_some(),
+            "{agent}: the report is what the member's session reads"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Every other shape is refused before anything is written: the flag with
 /// the public act (`--from-visibility public`, explicit or by default);
 /// without `--ruling`/`--reason` even on a dry run; without `--from-group`;
