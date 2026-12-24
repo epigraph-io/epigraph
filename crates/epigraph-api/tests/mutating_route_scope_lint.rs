@@ -29,6 +29,10 @@
 //!   extractor sits inside an `Option<..>` or `Result<..>`, on any route. axum
 //!   turns the extractor's refusal into a `None` or an `Err` there and runs the
 //!   handler.
+//! * [`every_mcp_twin_row_matches_its_route`]: for each route, GET or not, that
+//!   the MCP tool parity table names as a tool's twin
+//!   (`epigraph-mcp/tests/support/scope_twins.rs`, backlog 1393e60b), the
+//!   route exists and its handler checks the scopes the table says.
 //! * [`the_scope_evidence_scanner_is_not_vacuous`]: calibration. A handler
 //!   with no gate yields no evidence; each accepted spelling yields its scope.
 //!
@@ -386,6 +390,11 @@ fn db_router_body(mod_rs: &str) -> &str {
 
 /// `(METHOD, path, handler)` for every non-GET method router in `body`.
 fn write_routes(body: &str) -> Vec<(String, String, String)> {
+    routes_of(body, &["post", "put", "patch", "delete"])
+}
+
+/// `(METHOD, path, handler)` for every method router of `methods` in `body`.
+fn routes_of(body: &str, methods: &[&str]) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(rel) = body[from..].find(".route(") {
@@ -396,7 +405,7 @@ fn write_routes(body: &str) -> Vec<(String, String, String)> {
         let q2 = q1 + 1 + args[q1 + 1..].find('"').expect("route path literal end");
         let path = args[q1 + 1..q2].to_string();
         let rest = &args[q2 + 1..];
-        for method in ["post", "put", "patch", "delete"] {
+        for method in methods {
             let needle = format!("{method}(");
             let mut k = 0;
             while let Some(r) = rest[k..].find(&needle) {
@@ -596,6 +605,122 @@ fn plain_fn<'a>(src: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
     let sig_end = close_of(src, decl_start);
     let open = sig_end + src[sig_end..].find('{')?;
     Some((&src[decl_start..sig_end], &src[open..close_of(src, open)]))
+}
+
+#[path = "../../epigraph-mcp/tests/support/scope_twins.rs"]
+mod scope_twins;
+
+/// The scopes the `db` definition of `handler` checks: in its own source, in
+/// the same-file helpers it calls (its [`Gate::Via`] helper, or any
+/// `require_*`), or through a scope constant of the same file.
+fn handler_scopes(handler: &str) -> Result<BTreeSet<String>, String> {
+    let (src, name) = handler_source(handler);
+    let (sig, body) = db_fn(&src, &name).ok_or(format!("{handler}: no db definition"))?;
+    let mut found = scope_evidence(sig, body);
+    let mut helpers: BTreeSet<&str> = ROUTE_GATES
+        .iter()
+        .filter_map(|(h, gate)| match gate {
+            Via(_, helper) if *h == handler => Some(*helper),
+            _ => None,
+        })
+        .collect();
+    for (at, _) in body.match_indices("require_") {
+        let end = at + body[at..].find(|c: char| !is_ident(c)).unwrap_or(0);
+        if body[end..].starts_with('(') && !body[..at].ends_with(is_ident) {
+            helpers.insert(&body[at..end]);
+        }
+    }
+    for helper in helpers {
+        if let Some((hsig, hbody)) = db_fn(&src, helper).or_else(|| plain_fn(&src, helper)) {
+            found.extend(scope_evidence(hsig, hbody));
+        }
+    }
+    // `check_scopes(&auth, &[REQUIRED_SCOPE])`, the constant beside it.
+    for (at, _) in body.match_indices("check_scopes(") {
+        let open = at + "check_scopes(".len() - 1;
+        for word in body[open..close_of(body, open)].split(|c| !is_ident(c)) {
+            if word.is_empty() || !word.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+                continue;
+            }
+            if let Some(l) = src.find(&format!("const {word}: ")) {
+                scope_literals(&src[l..l + src[l..].find(';').unwrap_or(0)], &mut found);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What is wrong with one parity row, given the routes of the db router.
+fn twin_mismatch(
+    route: &str,
+    http: scope_twins::Http,
+    routes: &[(String, String, String)],
+) -> Option<String> {
+    let Some((_, _, handler)) = routes
+        .iter()
+        .find(|(method, path, _)| format!("{method} {path}") == route)
+    else {
+        return Some(format!("{route}: not a route of the db router"));
+    };
+    let found = match handler_scopes(handler) {
+        Ok(found) => found,
+        Err(e) => return Some(e),
+    };
+    let accepted: BTreeSet<String> = match http {
+        scope_twins::Http::AnyOf(scopes) => scopes.iter().map(|s| (*s).to_string()).collect(),
+        scope_twins::Http::SignedIn => BTreeSet::new(),
+    };
+    // A handler may also read claims:admin, for one verdict or for acting on
+    // another agent's record; it is not a second way in.
+    let extra: Vec<&String> = found
+        .difference(&accepted)
+        .filter(|s| accepted.is_empty() || *s != "claims:admin")
+        .collect();
+    (!accepted.is_subset(&found) || !extra.is_empty()).then(|| {
+        format!("{route} -> {handler}: the parity table says {accepted:?}, the source {found:?}")
+    })
+}
+
+/// The MCP side of the same table is `epigraph-mcp/tests/scope_parity.rs`.
+#[test]
+fn every_mcp_twin_row_matches_its_route() {
+    use scope_twins::{Http, Tool, MCP_ONLY, TWINS};
+    let mod_rs = read_stripped("routes/mod.rs");
+    let routes = routes_of(
+        db_router_body(&mod_rs),
+        &["get", "post", "put", "patch", "delete"],
+    );
+    let wrong: Vec<String> = TWINS
+        .iter()
+        .filter_map(|t| {
+            Some(format!(
+                "{}: {}",
+                t.tool,
+                twin_mismatch(t.route, t.http, &routes)?
+            ))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // CALIBRATION: each kind of row is in the table, and a wrong scope, a
+    // scope too many, a missing scope and an unknown route are all reported.
+    assert!(TWINS.len() > 80 && !MCP_ONLY.is_empty());
+    assert!(TWINS
+        .iter()
+        .any(|t| matches!(t.rule, Tool::Set(scope, why) if scope != why)));
+    for (route, http) in [
+        ("POST /api/v1/edges", Http::AnyOf(&["claims:write"])),
+        ("POST /api/v1/edges", Http::SignedIn),
+        ("POST /api/v1/evidence", Http::AnyOf(&["evidence:write"])),
+        ("GET /api/v1/recall-events", Http::SignedIn),
+        ("GET /api/v1/claims/:id/verify", Http::SignedIn),
+        ("GET /api/v1/claims/:id", Http::AnyOf(&["claims:read"])),
+        ("POST /api/v1/no-such-route", Http::SignedIn),
+    ] {
+        assert!(
+            twin_mismatch(route, http, &routes).is_some(),
+            "{route} as {http:?} must be reported"
+        );
+    }
 }
 
 #[test]

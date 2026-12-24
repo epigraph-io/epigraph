@@ -11,7 +11,9 @@
 //! one registry; they are re-exported here under their old paths. The
 //! coverage tests stay here because they need the tool router
 //! (`EpiGraphMcpFull::all_tools_json`), which is this crate's. **Adding a new
-//! tool?** Add its row to `crates/epigraph-service/src/catalog.rs`.
+//! tool?** Add its row to `crates/epigraph-service/src/catalog.rs`, and its
+//! HTTP twin's scope to `tests/support/scope_twins.rs`: `tests/scope_parity.rs`
+//! fails when a tool has no row there or asks for another scope than its twin.
 
 pub use epigraph_service::catalog::{required_scope, CLAIMS_ADMIN, SCOPE_MAP};
 

@@ -30,7 +30,8 @@ existing edges are allowed and may only shrink (section 5).
 
 Which OAuth scope each operation requires on each transport is a separate
 question, decided under backlog 8d5c8d50. This rule settles where the code
-lives, not which scopes guard it.
+lives, not which scopes guard it; section 4 names the test that keeps the two
+transports' scopes in step.
 
 ## 2. Which crate is which
 
@@ -104,6 +105,16 @@ the step that makes the swap lists the dev edge in the ratchet's allowed edges.
 - A new HTTP twin of an MCP tool (or the reverse) calls the same
   `epigraph-service` function on a viewer-stamped connection. It does not
   call the other front end's handler or tool.
+- Both sides of a twin ask for the same scope (backlogs c2dbcf27, 1393e60b).
+  Every tool of `epigraph_service::catalog::SCOPE_MAP` has a row in
+  `crates/epigraph-mcp/tests/support/scope_twins.rs`: its HTTP route and the
+  scopes that route accepts, or the reason it has no route. A new shared
+  operation adds a row. `crates/epigraph-mcp/tests/scope_parity.rs` fails when
+  a tool has none or asks for another scope, and
+  `every_mcp_twin_row_matches_its_route` in
+  `crates/epigraph-api/tests/mutating_route_scope_lint.rs` fails when the
+  route's handler checks something else. A tool whose scope differs from its
+  route's on purpose is a `Tool::Set` row with the reason.
 
 ## 5. How it is enforced
 

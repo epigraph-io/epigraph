@@ -1,0 +1,269 @@
+//! The parity table: every MCP tool of `epigraph_service::catalog::SCOPE_MAP`,
+//! the HTTP route that does the same thing, and the scopes that route accepts
+//! (backlog 1393e60b).
+//!
+//! Included by two test files, so that neither half can drift alone:
+//!
+//! * `epigraph-mcp/tests/scope_parity.rs` compares each tool's scope with its
+//!   row here, and fails on a tool that has no row;
+//! * `epigraph-api/tests/mutating_route_scope_lint.rs` compares each row with
+//!   the scope the route's handler checks in its source.
+//!
+//! **Adding a tool?** Add its row to [`TWINS`], or, when no route does the
+//! same thing, to [`MCP_ONLY`] with the reason.
+
+/// What an HTTP route asks of a bearer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Http {
+    /// Any ONE of these scopes is enough.
+    AnyOf(&'static [&'static str]),
+    /// The route names no scope: any signed-in caller, whose own visibility
+    /// filters what it reads. The tool may then ask for a `:read` scope only.
+    SignedIn,
+}
+
+/// How the tool's scope follows from the route's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    /// The tool asks for a scope the route accepts.
+    AsRoute,
+    /// The tool's scope was set on purpose and differs from the route's:
+    /// exactly this scope, for this reason.
+    Set(&'static str, &'static str),
+}
+
+/// One tool and its route.
+#[derive(Debug, Clone, Copy)]
+pub struct Twin {
+    pub tool: &'static str,
+    /// `METHOD path`, spelled as `routes/mod.rs` registers it.
+    pub route: &'static str,
+    pub http: Http,
+    pub rule: Tool,
+}
+
+const READ: Http = Http::AnyOf(&["claims:read"]);
+const WRITE: Http = Http::AnyOf(&["claims:write"]);
+const ADMIN: Http = Http::AnyOf(&["claims:admin"]);
+const EDGES: Http = Http::AnyOf(&["edges:write"]);
+const EVIDENCE: Http = Http::AnyOf(&["evidence:write", "evidence:submit"]);
+const GROUPS_READ: Http = Http::AnyOf(&["groups:read"]);
+const GROUPS: Http = Http::AnyOf(&["groups:write"]);
+const AGENTS: Http = Http::AnyOf(&["agents:write"]);
+
+const BELIEF_EVIDENCE: &str =
+    "every tool that writes or withdraws belief evidence asks for evidence:write (backlog c2dbcf27)";
+
+const fn same(tool: &'static str, route: &'static str, http: Http) -> Twin {
+    Twin {
+        tool,
+        route,
+        http,
+        rule: Tool::AsRoute,
+    }
+}
+
+const fn set(
+    tool: &'static str,
+    route: &'static str,
+    http: Http,
+    scope: &'static str,
+    why: &'static str,
+) -> Twin {
+    Twin {
+        tool,
+        route,
+        http,
+        rule: Tool::Set(scope, why),
+    }
+}
+
+/// Every tool with an HTTP twin.
+pub const TWINS: &[Twin] = &[
+    same("check_already_ingested", "GET /api/v1/ingest/already-ingested", READ),
+    same("check_sheaf_consistency", "GET /api/v1/sheaf/consistency", Http::SignedIn),
+    same("claim_context", "GET /api/v1/claims/:id/context", Http::SignedIn),
+    same("compare_methods", "GET /api/v1/claims/:id/compare-methods", READ),
+    same("docket_item", "GET /api/v1/rulings/docket/:item_id", Http::SignedIn),
+    same("docket_list", "GET /api/v1/rulings/docket", Http::SignedIn),
+    same("embedding_neighborhood_density", "POST /api/v1/embeddings/neighborhood-density", Http::SignedIn),
+    same("find_agent", "GET /api/v1/agents/search", READ),
+    same("find_cross_source_matches", "GET /api/v1/claims/:id/cross_source_matches", READ),
+    same("find_workflow", "GET /api/v1/workflows/search", Http::SignedIn),
+    same("find_workflow_hierarchical", "GET /api/v1/workflows/hierarchical/search", Http::SignedIn),
+    same("get_agent", "GET /api/v1/agents/:id", Http::SignedIn),
+    same("get_belief", "GET /api/v1/claims/:id/belief", Http::SignedIn),
+    same("get_claim", "GET /api/v1/claims/:id", Http::SignedIn),
+    same("get_divergence", "GET /api/v1/claims/:id/divergence", Http::SignedIn),
+    same("get_neighborhood", "GET /api/v1/claims/:id/neighborhood", Http::SignedIn),
+    same("get_perspective", "GET /api/v1/perspectives/:id", Http::SignedIn),
+    same("get_provenance", "GET /api/v1/claims/:id/provenance", Http::SignedIn),
+    same("get_provenance_chain", "GET /api/v1/claims/:id/provenance-chain", Http::SignedIn),
+    same("get_recall_events", "GET /api/v1/recall-events", READ),
+    same("get_theme", "GET /api/v1/graph/themes/:theme_id/expand", Http::SignedIn),
+    same("get_workflow_plan", "GET /api/v1/workflows/:id/plan", READ),
+    same("list_challenges", "GET /api/v1/claims/:id/challenges", Http::SignedIn),
+    same("list_events", "GET /api/v1/events", Http::SignedIn),
+    same("list_frames", "GET /api/v1/frames", Http::SignedIn),
+    same("list_match_candidates", "GET /api/v1/match_candidates", READ),
+    same("list_mcp_tools", "GET /api/v1/mcp/tools", Http::SignedIn),
+    same("list_perspectives", "GET /api/v1/perspectives", Http::SignedIn),
+    same("list_themes", "GET /api/v1/graph/themes/overview", Http::SignedIn),
+    same("list_workflows", "GET /api/v1/workflows", Http::SignedIn),
+    same("propose_admin_act", "POST /api/v1/admin/acts", Http::SignedIn),
+    same("query_claims", "GET /api/v1/claims", Http::SignedIn),
+    same("query_claims_by_label", "GET /api/v1/claims/by-labels", Http::SignedIn),
+    same("query_paper", "GET /api/v1/papers", Http::SignedIn),
+    same("query_undecomposed_claims", "GET /api/v1/claims/undecomposed", READ),
+    same("recall", "POST /api/v1/recall", READ),
+    same("recall_with_context", "POST /api/v1/recall/context", READ),
+    same("reconcile_sheaf", "POST /api/v1/sheaf/reconcile", Http::SignedIn),
+    same("resolve_claim_id_prefix", "GET /api/v1/resolve/prefix", READ),
+    same("resolve_external_id", "GET /api/v1/resolve/external", READ),
+    same("scoped_belief", "GET /api/v1/claims/:id/belief/scoped", Http::SignedIn),
+    same("sheaf_cohomology", "GET /api/v1/sheaf/cohomology", Http::SignedIn),
+    same("structure_source", "POST /api/v1/ingest/structure-source", READ),
+    same("suggest_alternative_sets", "GET /api/v1/alternative-sets/suggestions", READ),
+    same("system_stats", "GET /api/v1/stats", Http::SignedIn),
+    same("verify_claim", "GET /api/v1/claims/:id/verify", READ),
+    same("add_step", "POST /api/v1/workflows/steps", WRITE),
+    same("challenge_claim", "POST /api/v1/claims/:id/challenge", WRITE),
+    same("countersign_authorship", "POST /api/v1/papers/:id/authors/countersign", WRITE),
+    same("create_frame", "POST /api/v1/frames", WRITE),
+    same("create_perspective", "POST /api/v1/perspectives", WRITE),
+    same("decide_match_candidate", "POST /api/v1/match_candidates/:id/decide", WRITE),
+    same("delete_step", "POST /api/v1/workflows/steps/delete", WRITE),
+    same("deprecate_workflow", "DELETE /api/v1/workflows/:id", WRITE),
+    same("docket_put_dossier", "PUT /api/v1/rulings/docket/:item_id/dossier", WRITE),
+    same("docket_record_ruling", "POST /api/v1/rulings/docket/:item_id/ruling", WRITE),
+    same("evolve_step", "POST /api/v1/workflows/steps/:id/evolve", WRITE),
+    same("ingest_document_inline", "POST /api/v1/ingest/document", WRITE),
+    same("ingest_document_spine", "POST /api/v1/ingest/document/spine", WRITE),
+    same("ingest_workflow", "POST /api/v1/workflows/ingest", WRITE),
+    same("mark_duplicate", "POST /api/v1/claims/:id/dedup", WRITE),
+    same("narrow_claims", "POST /api/v1/claims/narrow", WRITE),
+    same("patch_claim", "PATCH /api/v1/claims/:id", WRITE),
+    same("publicize_claims", "POST /api/v1/claims/publicize", WRITE),
+    same("publish_event", "POST /api/v1/events", WRITE),
+    same("report_hierarchical_outcome", "POST /api/v1/workflows/hierarchical/:id/outcome", WRITE),
+    same("report_workflow_outcome", "POST /api/v1/workflows/:id/outcome", WRITE),
+    same("resolve_challenge", "POST /api/v1/challenges/:id/resolve", WRITE),
+    same("retract_claim", "POST /api/v1/claims/:id/retract", WRITE),
+    same("set_default_group", "PUT /api/v1/agents/me/default-group", WRITE),
+    same("set_source_reliability", "PUT /api/v1/perspectives/:id/source-reliability", WRITE),
+    same("share_claims_with_team", "POST /api/v1/claims/share-with-team", WRITE),
+    same("store_workflow", "POST /api/v1/workflows", WRITE),
+    same("submit_claim", "POST /api/v1/claims", WRITE),
+    same("supersede_claim", "POST /api/v1/claims/:id/supersede", WRITE),
+    same("unmark_duplicate", "POST /api/v1/claims/:id/undedup", WRITE),
+    same("update_labels", "PATCH /api/v1/claims/:id/labels", WRITE),
+    same("withdraw_challenge", "POST /api/v1/challenges/:id/withdraw", WRITE),
+    same("link_alternative", "POST /api/v1/edges", EDGES),
+    same("link_epistemic", "POST /api/v1/edges", EDGES),
+    same("link_hierarchical", "POST /api/v1/edges/hierarchical", EDGES),
+    same("patch_edge", "PATCH /api/v1/edges/:id", EDGES),
+    same("update_with_evidence", "POST /api/v1/evidence", EVIDENCE),
+    same("accept_group_invitation", "POST /api/v1/group-invitations/:id/accept", GROUPS),
+    same("create_team_group", "POST /api/v1/groups/team", GROUPS),
+    same("decline_group_invitation", "POST /api/v1/group-invitations/:id/decline", GROUPS),
+    same("invite_to_group", "POST /api/v1/groups/:id/invitations", GROUPS),
+    same("list_my_groups", "GET /api/v1/groups/mine", GROUPS_READ),
+    same("link_agent_identity", "POST /api/v1/admin/agents/:id/identity-links", ADMIN),
+    same("unlink_agent_identity", "DELETE /api/v1/admin/agents/:id/identity-links/:link_id", ADMIN),
+    same("retire_match_candidate", "POST /api/v1/match_candidates/:id/decide", ADMIN),
+    set("submit_ds_evidence", "POST /api/v1/frames/:id/evidence", WRITE, "evidence:write", BELIEF_EVIDENCE),
+    set("retract_bba", "POST /api/v1/mass-functions/:id/retract", WRITE, "evidence:write", BELIEF_EVIDENCE),
+    set("unretract_bba", "POST /api/v1/mass-functions/:id/unretract", WRITE, "evidence:write", BELIEF_EVIDENCE),
+    set("delete_edge", "DELETE /api/v1/edges/:id", EDGES, "claims:admin", "a hard delete keeps no record of the edge, so the tool agents hold is stricter than the route"),
+    set("set_profile_visibility", "PUT /api/v1/agents/:id", AGENTS, "claims:write", "a self-only setter, at the scope of set_default_group; the route also edits agent records"),
+];
+
+/// Tools no HTTP route does the same thing as, and why. A tool that gains a
+/// route moves to [`TWINS`].
+pub const MCP_ONLY: &[(&str, &str)] = &[
+    (
+        "compare_workflow_cohorts",
+        "a workflow comparison no route serves",
+    ),
+    (
+        "evaluate_workflow_promotion",
+        "a promotion check no route serves",
+    ),
+    (
+        "export_provenance_prov_o",
+        "a PROV-O export; the provenance routes answer in another shape",
+    ),
+    (
+        "get_workflow_executions",
+        "a listing of behavioral executions; the route only records one",
+    ),
+    ("label_dedup_index_view", "label-family dedup has no route"),
+    ("plan_label_dedup", "label-family dedup has no route"),
+    ("probe_label_dedup", "label-family dedup has no route"),
+    ("lint_claim_id_citations", "a citation lint no route serves"),
+    ("list_my_bug_reports", "the bug-report intake has no route"),
+    (
+        "memory_health_stats",
+        "write-path telemetry no route serves",
+    ),
+    (
+        "query_claims_by_evidence",
+        "a claim search by evidence type no route serves",
+    ),
+    (
+        "query_claims_by_methodology",
+        "a claim search by methodology no route serves",
+    ),
+    ("query_compound_claims", "the atomicity screen has no route"),
+    (
+        "screen_claim_atomicity",
+        "the atomicity screen has no route",
+    ),
+    ("sudo", "acts on the MCP connection's own token family"),
+    ("unsudo", "acts on the MCP connection's own token family"),
+    ("traverse", "a filtered multi-hop walk no route serves"),
+    ("apply_label_dedup", "label-family dedup has no route"),
+    ("revert_label_dedup", "label-family dedup has no route"),
+    (
+        "batch_link_epistemic",
+        "a batch form; no route takes a batch of edges",
+    ),
+    (
+        "batch_submit_claims",
+        "a batch form; no route takes a batch of claims",
+    ),
+    ("consolidate_claims", "a many-to-one merge no route serves"),
+    (
+        "docket_file_item_with_dossier",
+        "no route files a new docket item",
+    ),
+    (
+        "improve_workflow_hierarchy",
+        "a variant writer no route serves",
+    ),
+    (
+        "ingest_document",
+        "reads a file by path; the document route takes the content inline",
+    ),
+    (
+        "memorize",
+        "a shorthand over submit_claim with its own defaults",
+    ),
+    (
+        "refresh_workflow_promotion",
+        "a promotion refresh no route serves",
+    ),
+    (
+        "resolve_backlog_item",
+        "a claim and a label change in one act; no route does both",
+    ),
+    (
+        "set_workflow_portability",
+        "a workflow marker no route sets",
+    ),
+    ("start_workflow_run", "a run record no route opens"),
+    ("submit_bug_report", "the bug-report intake has no route"),
+    ("backfill_embeddings", "a corpus-wide maintenance job"),
+    ("recompute_beliefs", "a corpus-wide maintenance job"),
+    ("sweep_semantic_duplicates", "a corpus-wide maintenance job"),
+];

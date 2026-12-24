@@ -52,7 +52,9 @@ pub fn required_scope(tool_name: &str) -> Option<&'static str> {
 ///
 /// **Adding a new tool?** Add it here and to the matching scope bucket. The
 /// coverage test (in the MCP crate's `scope_map` module, beside the tool
-/// router) will fail until you do.
+/// router) will fail until you do. Then add its row, with its HTTP twin's
+/// scope, to `crates/epigraph-mcp/tests/support/scope_twins.rs`:
+/// `scope_parity` fails until the two agree.
 pub const SCOPE_MAP: &[(&str, &str)] = &[
     // ─── claims:read ───────────────────────────────────────────────────
     ("check_already_ingested", "claims:read"),
