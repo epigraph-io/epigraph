@@ -259,7 +259,7 @@ async fn a_standalone_claim_assesses_on_the_application_role(pool: PgPool) {
 /// cache.
 ///
 /// The compound role is scoped to the claim's own group (the owner clause in
-/// `epigraph_claim_is_compound`, migration 446): an OUTSIDER's decomposition
+/// `epigraph_claim_is_compound`, migration 476): an OUTSIDER's decomposition
 /// no longer freezes the claim, which `assess_refolds_a_compound_whose_only_\
 /// decomposition_is_an_outsiders` below pins. The protection this test keeps
 /// is the owner's own hidden-child decomposition (backlog 0dc20fad).
@@ -296,7 +296,7 @@ async fn assess_leaves_a_compound_whose_decomposition_the_caller_cannot_see(pool
     assert_eq!(after.3, Some(frame), "the recorded owner is untouched");
 }
 
-/// Migration 446, under row security: an outsider's decomposition does NOT
+/// Migration 476, under row security: an outsider's decomposition does NOT
 /// make the caller's claim compound, so assess refolds its cache from its own
 /// BBA. The only decomposition edge is owned by another group (`theirs`); the
 /// compound role counts only the claim's own group's (or a public) edge, so
