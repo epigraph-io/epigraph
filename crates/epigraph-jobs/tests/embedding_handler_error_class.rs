@@ -15,19 +15,20 @@ use epigraph_jobs::{
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// A service that has text for every claim (unless `text` is `None`), whose
+/// A service whose text read answers `text` (`Ok(None)`: the claim is not in
+/// the embedded population; `Err`: the read could not run), whose
 /// `already_embedded` pre-check fails with `check` (or answers `false` when it
 /// is `None`), and whose store fails with `error` (or succeeds when it is
 /// `None`).
 struct Service {
-    text: Option<String>,
+    text: Result<Option<String>, EmbeddingJobError>,
     check: Option<EmbeddingJobError>,
     error: Option<EmbeddingJobError>,
 }
 
 #[async_trait]
 impl EmbeddingJobService for Service {
-    async fn get_claim_text(&self, _claim_id: Uuid) -> Option<String> {
+    async fn get_claim_text(&self, _claim_id: Uuid) -> Result<Option<String>, EmbeddingJobError> {
         self.text.clone()
     }
 
@@ -89,7 +90,7 @@ async fn a_rate_limit_and_an_unavailable_provider_are_an_outage() {
         ),
     ] {
         let handler = ConfigurableEmbeddingHandler::new(Arc::new(Service {
-            text: Some("text".to_string()),
+            text: Ok(Some("text".to_string())),
             check: None,
             error: Some(error),
         }));
@@ -109,9 +110,12 @@ async fn a_rate_limit_and_an_unavailable_provider_are_an_outage() {
 }
 
 /// Whether the handler's error for this service is retryable.
-async fn retryable(text: Option<&str>, error: Option<EmbeddingJobError>) -> bool {
+async fn retryable(
+    text: Result<Option<&str>, EmbeddingJobError>,
+    error: Option<EmbeddingJobError>,
+) -> bool {
     let handler = ConfigurableEmbeddingHandler::new(Arc::new(Service {
-        text: text.map(str::to_string),
+        text: text.map(|t| t.map(str::to_string)),
         check: None,
         error,
     }));
@@ -143,7 +147,7 @@ async fn an_error_a_later_run_would_hit_again_is_permanent() {
         ),
     ] {
         assert!(
-            !retryable(Some("text"), Some(error)).await,
+            !retryable(Ok(Some("text")), Some(error)).await,
             "{name} was retryable: the job spends its whole budget on an error that recurs"
         );
     }
@@ -166,22 +170,49 @@ async fn a_provider_or_database_error_stays_transient() {
         ),
     ] {
         assert!(
-            retryable(Some("text"), Some(error)).await,
+            retryable(Ok(Some("text")), Some(error)).await,
             "{name} was permanent: one transient provider error fails the restore for good"
         );
     }
-    // `get_claim_text` answers `None` for a missing connection or a failed
-    // read as well as for a missing claim, so it is not proof of permanence.
+    // A text read that could not run says nothing about the claim: it fails
+    // the job (never a skip) and is retried.
     assert!(
-        retryable(None, None).await,
-        "no claim text was permanent, but it also means a failed read"
+        retryable(
+            Err(EmbeddingJobError::ApiError {
+                message: "connection reset".to_string(),
+            }),
+            None
+        )
+        .await,
+        "a failed text read was permanent"
+    );
+}
+
+/// A text read that succeeded with no text means the claim is owed no vector
+/// (retired, sealed, telemetry, deleted), so the job completes as a skip. The
+/// store errors here if it is reached.
+#[tokio::test]
+async fn a_claim_outside_the_embedded_population_completes_as_a_skip() {
+    let claim_id = Uuid::new_v4();
+    let handler = ConfigurableEmbeddingHandler::new(Arc::new(Service {
+        text: Ok(None),
+        check: None,
+        error: Some(EmbeddingJobError::EmptyText),
+    }));
+    let result = handler
+        .handle(&embedding_job(claim_id))
+        .await
+        .expect("a claim that is owed no vector fails the job");
+    assert_eq!(
+        result.output,
+        serde_json::json!({"claim_id": claim_id, "skipped": "not_in_embedded_population"})
     );
 }
 
 #[tokio::test]
 async fn a_payload_of_another_job_variant_is_permanent() {
     let handler = ConfigurableEmbeddingHandler::new(Arc::new(Service {
-        text: Some("text".to_string()),
+        text: Ok(Some("text".to_string())),
         check: None,
         error: None,
     }));
@@ -205,7 +236,7 @@ async fn a_payload_of_another_job_variant_is_permanent() {
 async fn a_store_that_finds_a_vector_completes_as_a_skip() {
     let claim_id = Uuid::new_v4();
     let handler = ConfigurableEmbeddingHandler::new(Arc::new(Service {
-        text: Some("text".to_string()),
+        text: Ok(Some("text".to_string())),
         check: None,
         error: Some(EmbeddingJobError::AlreadyEmbedded { claim_id }),
     }));
@@ -224,7 +255,7 @@ async fn a_store_that_finds_a_vector_completes_as_a_skip() {
 async fn already_embedded_outside_the_store_is_permanent() {
     let claim_id = Uuid::new_v4();
     let handler = ConfigurableEmbeddingHandler::new(Arc::new(Service {
-        text: Some("text".to_string()),
+        text: Ok(Some("text".to_string())),
         check: Some(EmbeddingJobError::AlreadyEmbedded { claim_id }),
         error: None,
     }));

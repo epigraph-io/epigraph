@@ -1980,3 +1980,108 @@ async fn an_outage_of_one_types_provider_does_not_stop_the_other_types(pool: PgP
         std::collections::BTreeMap::from([("drain_test_outage".to_string(), 2)])
     );
 }
+
+/// A claim superseded before the drain reached its job leaves the run clean:
+/// the job completes, nothing is listed in `failures`, and the exit code is 0.
+/// The successor's own job, in the same run, stores its vector, which shows
+/// the drain's login reads the rows (a hidden row would look deleted).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_superseded_before_its_job_ran_leaves_exit_0(pool: PgPool) {
+    let (agent, _group) = viewer_fixture::seed_agent_with_group(&pool, "drain-superseded").await;
+    let old = viewer_fixture::seed_public_claim(&pool, agent, "the first wording").await;
+    let (successor, _) = epigraph_db::ClaimRepository::supersede(
+        &pool,
+        epigraph_core::ClaimId::from_uuid(old),
+        "the second wording",
+        epigraph_core::TruthValue::new(0.7).expect("in range"),
+        "reworded before the drain ran",
+        epigraph_db::SupersedeActor::new(agent, epigraph_db::SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("supersede the claim");
+    assert_ne!(old, successor, "CALIBRATION");
+    let old_job = outbox_job_of(&pool, old).await;
+    let successor_job = outbox_job_of(&pool, successor).await;
+    assert_eq!(
+        job_state(&pool, old_job).await.0,
+        "pending",
+        "CALIBRATION: superseding a claim leaves its queued job in place"
+    );
+
+    let scoped = maintenance_scoped(&pool).await;
+    assert_maintenance_posture(&scoped).await;
+    let (runner, queue) = runner_on(&scoped, EmbeddingProviderKind::OpenAi);
+    let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+        .await
+        .expect("the drain ran");
+
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(
+        job_state(&pool, old_job).await,
+        ("completed".to_string(), None)
+    );
+    assert_eq!(job_state(&pool, successor_job).await.0, "completed");
+    assert!(!has_embedding(&pool, old).await);
+    assert!(
+        has_embedding(&pool, successor).await,
+        "the claim that is current must still be embedded"
+    );
+}
+
+/// A text read that cannot run is NOT a skip, even for a claim that is owed no
+/// vector: the drain does not know that yet. `claim_encryption` is renamed
+/// away, which only the text read uses (the two checks before it do not), so
+/// every attempt fails there: exit 1 each run, retried until the third attempt
+/// ends the job in `failed`. A second claim's job, read again once the table
+/// is back, embeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_text_read_is_retried_and_then_fails_loudly(pool: PgPool) {
+    async fn rename(pool: &PgPool, from: &str, to: &str) {
+        sqlx::query(&format!("ALTER TABLE public.{from} RENAME TO {to}"))
+            .execute(pool)
+            .await
+            .expect("rename the table");
+    }
+    let (agent, _group) = viewer_fixture::seed_agent_with_group(&pool, "drain-read-fails").await;
+    let given_up = viewer_fixture::seed_public_claim(&pool, agent, "read never works").await;
+    let given_up_job = outbox_job_of(&pool, given_up).await;
+
+    let scoped = maintenance_scoped(&pool).await;
+    let (runner, queue) = runner_on(&scoped, EmbeddingProviderKind::OpenAi);
+    rename(&pool, "claim_encryption", "claim_encryption_away").await;
+    for run in 1..=3 {
+        let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+            .await
+            .expect("the drain ran");
+        assert_eq!(report.exit_code(), 1, "run {run}: {report:?}");
+        assert_eq!(report.failures.len(), 1, "run {run}: {report:?}");
+        assert_eq!(report.failures[0].terminal, run == 3, "run {run}");
+        let (state, error) = job_state(&pool, given_up_job).await;
+        assert_eq!(state, if run == 3 { "failed" } else { "pending" });
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("text read failed")),
+            "run {run}: the job must fail at the text read, got {error:?}"
+        );
+        let_the_waits_pass(&pool).await;
+    }
+    rename(&pool, "claim_encryption_away", "claim_encryption").await;
+
+    let recovers = viewer_fixture::seed_public_claim(&pool, agent, "read works later").await;
+    let recovers_job = outbox_job_of(&pool, recovers).await;
+    rename(&pool, "claim_encryption", "claim_encryption_away").await;
+    let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+        .await
+        .expect("the drain ran");
+    assert_eq!(report.exit_code(), 1, "{report:?}");
+    rename(&pool, "claim_encryption_away", "claim_encryption").await;
+    let_the_waits_pass(&pool).await;
+    let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+        .await
+        .expect("the drain ran");
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(job_state(&pool, recovers_job).await.0, "completed");
+    assert!(has_embedding(&pool, recovers).await);
+}

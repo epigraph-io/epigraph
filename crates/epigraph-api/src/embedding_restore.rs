@@ -226,22 +226,25 @@ pub fn embedding_service_from_env() -> (
 ///
 /// # What a refusal looks like from the queue
 ///
-/// The trait returns `Option<String>`, so "sealed" and "no such claim" reach
-/// the handler as the same `None` and it fails the job. That is the intended
-/// direction: the job retries, and if the claim is still sealed when the budget
-/// runs out it lands in `failed`, where an operator can see it. The alternative
-/// — treating a sealed claim as success — would drop the restoration silently
-/// for the one population where silence is least acceptable.
+/// `get_claim_text` keeps two answers apart. A read that could not run (no
+/// maintenance connection, a failed query) is an `Err`: the job is retried and
+/// ends in `failed` if it never succeeds, where an operator sees it. A read
+/// that ran and found the claim outside the embedded population is `Ok(None)`:
+/// retired since the job was enqueued, sealed, telemetry, or deleted. Nothing
+/// is owed on such a row, so the handler completes the job as a
+/// `not_in_embedded_population` skip.
 ///
-/// There is a THIRD `None`, and for it `failed` is a correct decline rather
-/// than a missing restoration: a claim the corpus deliberately does not embed.
-/// `claim_text_for_embedding` applies the enumerator's population rules — the
-/// `telemetry` label, the `properties->>'event'` marker, `is_current` — and
-/// `unseal-commit` enqueues one job per restored claim without consulting them,
-/// so a claim of that population inside a seal plan reaches `failed` after the
-/// retry budget. Nothing is owed on such a row; the job row is a report, not a
-/// defect. Narrowing the enqueue to the embeddable population would remove the
-/// noise and is a larger change than a registration.
+/// A sealed claim's skip loses no restoration: `unseal-commit` enqueues a NEW
+/// job in the transaction that removes the seal. A path that makes a RETIRED
+/// row current again must embed it itself (CLAUDE.md, "Write paths"); the
+/// completed job does not come back.
+///
+/// `Ok(None)` is only sound on a connection that reads every row, because a
+/// row hidden by row security looks deleted. `drain_jobs` refuses to start on
+/// a login that does not satisfy `epigraph_bypass()`.
+///
+/// A claim retired, sealed or deleted DURING the provider call is still
+/// `NotFound` from `generate_and_store`, a permanent failure.
 #[cfg(feature = "db")]
 pub struct ClaimEmbeddingJobService {
     scoped: std::sync::Arc<epigraph_db::ScopedPool>,
@@ -268,28 +271,27 @@ impl ClaimEmbeddingJobService {
 #[cfg(feature = "db")]
 #[async_trait::async_trait]
 impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
-    async fn get_claim_text(&self, claim_id: uuid::Uuid) -> Option<String> {
+    async fn get_claim_text(
+        &self,
+        claim_id: uuid::Uuid,
+    ) -> Result<Option<String>, epigraph_jobs::EmbeddingJobError> {
         let (mut conn, lease) = self
             .scoped
             .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
             .await
-            .map_err(|e| {
-                tracing::error!(error = %e, %claim_id, "embedding restore: no maintenance connection");
-            })
-            .ok()?;
+            .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
+                message: format!("no maintenance connection: {e}"),
+            })?;
         let bypass = epigraph_db::visibility::Viewer::system(
             &lease,
             epigraph_db::visibility::SystemReason::EmbeddingBackfill,
         );
-        match epigraph_db::ClaimRepository::claim_text_for_embedding(&mut *conn, &bypass, claim_id)
+        // `Ok(None)`: the row is outside `EMBEDDABLE_POPULATION`, or gone.
+        epigraph_db::ClaimRepository::claim_text_for_embedding(&mut *conn, &bypass, claim_id)
             .await
-        {
-            Ok(text) => text,
-            Err(e) => {
-                tracing::error!(error = %e, %claim_id, "embedding restore: text read failed");
-                None
-            }
-        }
+            .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
+                message: format!("text read failed: {e}"),
+            })
     }
 
     async fn already_embedded(

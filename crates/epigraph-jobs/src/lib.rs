@@ -1116,10 +1116,19 @@ pub enum EmbeddingJobError {
 #[allow(clippy::double_must_use)] // async_trait's generated #[must_use] on an already-must-use boxed future
 #[async_trait]
 pub trait EmbeddingJobService: Send + Sync {
-    /// Get the text content of a claim by ID.
+    /// Get the text to embed for a claim by ID.
     ///
-    /// Returns `None` if the claim does not exist.
-    async fn get_claim_text(&self, claim_id: Uuid) -> Option<String>;
+    /// `Ok(None)` means the read SUCCEEDED and the claim is not one the corpus
+    /// embeds: it does not exist, was retired, is sealed, or is telemetry. The
+    /// handler then completes the job as a skip (`"skipped":
+    /// "not_in_embedded_population"`), so an implementor must never answer it
+    /// for a read that did not run.
+    ///
+    /// # Errors
+    /// An `EmbeddingJobError` when the read itself could not run (no
+    /// connection, a failed query); the handler classifies it like a store
+    /// error, so `ApiError` is retried.
+    async fn get_claim_text(&self, claim_id: Uuid) -> Result<Option<String>, EmbeddingJobError>;
 
     /// Whether the claim already carries a stored vector.
     ///
@@ -1243,16 +1252,22 @@ impl<S: EmbeddingJobService + 'static> JobHandler for ConfigurableEmbeddingHandl
             return Ok(skipped_result(claim_id, "embed_opt_out", start.elapsed()));
         }
 
-        // Step 3: Get the claim text from the service. `None` stays TRANSIENT:
-        // the service also answers `None` when it could not get a connection
-        // or the read failed, which a later run may not hit.
-        let claim_text = self
+        // Step 3: Get the claim text from the service. `Ok(None)` is a read
+        // that succeeded on a claim owed no vector (retired since the job was
+        // enqueued, sealed, telemetry, deleted), so the job is done. A read
+        // that could not run is an `Err` and stays TRANSIENT.
+        let Some(claim_text) = self
             .embedding_service
             .get_claim_text(claim_id)
             .await
-            .ok_or_else(|| JobError::ProcessingFailed {
-                message: format!("Claim not found: {claim_id}"),
-            })?;
+            .map_err(embedding_job_error)?
+        else {
+            return Ok(skipped_result(
+                claim_id,
+                "not_in_embedded_population",
+                start.elapsed(),
+            ));
+        };
 
         // Step 4: Generate and store the embedding. A vector that landed
         // during the provider call is kept, and the job completes as a skip
