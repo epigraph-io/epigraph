@@ -1006,6 +1006,9 @@ impl GraphViewRepository {
     /// atom from the response, and its absence would tell the viewer a hidden
     /// edge exists.
     ///
+    /// `frame_id` is the lowest of the claim's frames whose `claim_frames` row
+    /// the viewer can read, as in [`Self::theme_neighborhoods`].
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer))]
@@ -1041,12 +1044,16 @@ impl GraphViewRepository {
             )
             SELECT c.id, COALESCE(c.content, c.id::text) AS label, 'compound'::text AS kind,
                    cn.atom_count, c.pignistic_prob,
-                   (SELECT cf.frame_id FROM claim_frames cf WHERE cf.claim_id = c.id LIMIT 1) AS frame_id
+                   (SELECT cf.frame_id FROM claim_frames cf
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    ORDER BY cf.frame_id LIMIT 1) AS frame_id
             FROM compound_nodes cn JOIN claims c ON c.id = cn.id
             WHERE true /* {VISIBILITY:c} */
             UNION ALL
             SELECT c.id, COALESCE(c.content, c.id::text), 'standalone'::text, 0, c.pignistic_prob,
-                   (SELECT cf.frame_id FROM claim_frames cf WHERE cf.claim_id = c.id LIMIT 1)
+                   (SELECT cf.frame_id FROM claim_frames cf
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    ORDER BY cf.frame_id LIMIT 1)
             FROM standalone_nodes s JOIN claims c ON c.id = s.id
             WHERE true /* {VISIBILITY:c} */
             "#,
@@ -1062,7 +1069,8 @@ impl GraphViewRepository {
     /// Claim-level nodes belonging to one precomputed neighborhood.
     ///
     /// `compound_id` is a projected identifier, so its subquery walks only a
-    /// `decomposes_to` edge the viewer can read.
+    /// `decomposes_to` edge the viewer can read. `frame_id` is chosen
+    /// as in [`Self::neighborhood_compound_nodes`].
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -1081,7 +1089,9 @@ impl GraphViewRepository {
                       /* {EDGE_VISIBILITY:e} */
                     LIMIT 1) AS compound_id,
                    c.pignistic_prob,
-                   (SELECT cf.frame_id FROM claim_frames cf WHERE cf.claim_id = c.id LIMIT 1) AS frame_id
+                   (SELECT cf.frame_id FROM claim_frames cf
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    ORDER BY cf.frame_id LIMIT 1) AS frame_id
             FROM claim_neighborhood_membership m
             JOIN claims c ON c.id = m.claim_id
             WHERE m.neighborhood_id = $1 /* {VISIBILITY:c} */ /* {VISIBILITY:m} */
