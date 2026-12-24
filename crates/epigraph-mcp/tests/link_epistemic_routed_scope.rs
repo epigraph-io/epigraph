@@ -1,4 +1,4 @@
-//! `link_epistemic` through the server's REAL tool-call paths (backlog
+//! `link_epistemic` and `batch_link_epistemic` through the server's REAL tool-call paths (backlog
 //! c2dbcf27). Over HTTP a token with `claims:write` but not `edges:write` is
 //! refused with the scope error and nothing is written; the same principal
 //! with `edges:write` links the same pair. Over stdio there is no bearer and
@@ -77,6 +77,19 @@ async fn a_token_without_edges_write_cannot_link_over_http(pool: PgPool) {
         "the scope gate's refusal: {refused}"
     );
     assert_eq!(edges(&pool, source, target).await, 0, "nothing written");
+    let refused = call(
+        &url,
+        &token(owner, &["claims:read", "claims:write"]),
+        "batch_link_epistemic",
+        serde_json::json!({ "edges": [&args] }),
+    )
+    .await;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("tool 'batch_link_epistemic' requires scope 'edges:write'"),
+        "the scope gate's refusal: {refused}"
+    );
+    assert_eq!(edges(&pool, source, target).await, 0, "nothing written");
 
     let admitted = call(
         &url,
@@ -92,6 +105,22 @@ async fn a_token_without_edges_write_cannot_link_over_http(pool: PgPool) {
         .unwrap_or_else(|e| panic!("CALIBRATION: the tool's JSON reply ({e}): {admitted}"));
     assert_eq!(body["was_created"], true, "CALIBRATION: {body}");
     assert_eq!(edges(&pool, source, target).await, 1);
+
+    // The batch form serves the same token: the reverse pair, a new edge.
+    let admitted = call(
+        &url,
+        &token(owner, &["claims:read", "edges:write"]),
+        "batch_link_epistemic",
+        serde_json::json!({ "edges": [{
+            "source_claim_id": target, "target_claim_id": source, "relationship": "supports"
+        }] }),
+    )
+    .await;
+    assert_eq!(
+        edges(&pool, target, source).await,
+        1,
+        "CALIBRATION: an edges:write token is served: {admitted}"
+    );
 }
 
 /// Each moved tool, called over stdio with no arguments, gets past dispatch to
@@ -122,6 +151,7 @@ async fn stdio_asks_no_scope_of_the_moved_tools() {
             .await
             .expect("client side of the stdio handshake");
     for tool in [
+        "batch_link_epistemic",
         "link_alternative",
         "link_epistemic",
         "link_hierarchical",

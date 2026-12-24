@@ -158,7 +158,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("propose_admin_act", "claims:read"),
     // ─── claims:write ──────────────────────────────────────────────────
     ("add_step", "claims:write"),
-    ("batch_link_epistemic", "claims:write"),
     ("batch_submit_claims", "claims:write"),
     ("challenge_claim", "claims:write"),
     // The claim owner's twin of `POST /api/v1/challenges/:id/resolve`
@@ -258,8 +257,9 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // Its reversal: each step through `update_labels` / `unmark_duplicate`.
     ("revert_label_dedup", "claims:write"),
     // ─── edges:write ───────────────────────────────────────────────────
-    // The tools that write one edge ask for the scope the HTTP edge routes ask
-    // for (backlog c2dbcf27).
+    // The edge writers ask for the scope the HTTP edge routes ask for (backlog
+    // c2dbcf27), for one edge or a batch of them.
+    ("batch_link_epistemic", "edges:write"),
     ("link_alternative", "edges:write"),
     ("link_epistemic", "edges:write"),
     ("link_hierarchical", "edges:write"),

@@ -2415,7 +2415,7 @@ Two kinds of caller the check does not see. A client that names a fixed
 `scope` list when it asks for a token gets only that list: add both scopes to
 it. A delegated run token (`EPIGRAPH_RUN_TOKENS=on`) holds at most
 `epigraph_auth::DELEGATED_SCOPE_CEILING`, which has `edges:write` but not
-`evidence:write`, so under the remap it reaches the four edge tools and not
+`evidence:write`, so under the remap it reaches the five edge tools and not
 the four evidence tools (`submit_ds_evidence`, `update_with_evidence`,
 `retract_bba`, `unretract_bba`). Before deploying to a server that issues run
 tokens, make sure no delegated run needs those four.

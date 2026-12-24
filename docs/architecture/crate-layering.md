@@ -108,7 +108,7 @@ the step that makes the swap lists the dev edge in the ratchet's allowed edges.
 - Both sides of a twin ask for the same scope (backlogs c2dbcf27, 1393e60b).
   Every tool of `epigraph_service::catalog::SCOPE_MAP` has a row in
   `crates/epigraph-mcp/tests/support/scope_twins.rs`: its HTTP route and the
-  scopes that route accepts, or the reason it has no route. A new shared
+  scopes that route accepts, or, with no route, its own scope and the reason. A new shared
   operation adds a row. `crates/epigraph-mcp/tests/scope_parity.rs` fails when
   a tool has none or asks for another scope, and
   `every_mcp_twin_row_matches_its_route` in

@@ -2329,7 +2329,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Create up to 1000 link_epistemic edges in one call, under link_epistemic's rules. Every row is validated before any write. mode: per_edge (default) or all_or_nothing; dry_run rolls back. One belief recompute per target. Details: docs/architecture/mcp-tool-reference.md#batch_link_epistemic"
+        description = "Create up to 1000 link_epistemic edges in one call, under link_epistemic's rules. Every row is validated before any write. mode: per_edge (default) or all_or_nothing; dry_run rolls back. One belief recompute per target. Requires scope edges:write over HTTP. Details: docs/architecture/mcp-tool-reference.md#batch_link_epistemic"
     )]
     async fn batch_link_epistemic(
         &self,

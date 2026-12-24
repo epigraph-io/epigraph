@@ -231,7 +231,7 @@ mod tests {
         assert_eq!(required_scope("withdraw_challenge"), Some("claims:write"));
     }
 
-    /// Backlog c2dbcf27: the tools that write one edge ask for `edges:write`,
+    /// Backlog c2dbcf27: the edge writers ask for `edges:write`,
     /// and the tools that write or withdraw belief evidence for
     /// `evidence:write`. Asserted by name, because their tool tests call the
     /// functions directly, past the router's scope check, and the coverage
@@ -239,6 +239,7 @@ mod tests {
     #[test]
     fn edge_and_evidence_writers_ask_for_their_own_scopes() {
         for tool in [
+            "batch_link_epistemic",
             "link_alternative",
             "link_epistemic",
             "link_hierarchical",

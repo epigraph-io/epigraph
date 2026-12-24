@@ -3,7 +3,7 @@
 //!
 //! `tests/support/scope_twins.rs` holds the table: every tool of `SCOPE_MAP`
 //! with the route that does the same thing and the scopes that route accepts,
-//! or the reason it has no route. This file compares the tools with the table;
+//! or, with no route, its own scope and the reason. This file compares the tools with the table;
 //! `epigraph-api/tests/mutating_route_scope_lint.rs` compares the table with
 //! the scope each route's handler checks. A tool can therefore not be mapped,
 //! added or moved without a row that a reviewer reads.
@@ -27,6 +27,7 @@ type Map<'a> = [(&'a str, &'a str)];
 
 /// The tools backlog c2dbcf27 moved out of `claims:write`, and to what.
 const MOVED: &[(&str, &str)] = &[
+    ("batch_link_epistemic", "edges:write"),
     ("link_alternative", "edges:write"),
     ("link_epistemic", "edges:write"),
     ("link_hierarchical", "edges:write"),
@@ -42,6 +43,7 @@ fn agrees(twin: &Twin, scope: &str) -> bool {
     match (twin.rule, twin.http) {
         (Tool::Set(exactly, _), _) => scope == exactly,
         (Tool::AsRoute, Http::AnyOf(accepted)) => accepted.contains(&scope),
+        (Tool::AsRoute, Http::ForAct(this, _)) => scope == this,
         (Tool::AsRoute, Http::SignedIn) => scope.ends_with(":read"),
     }
 }
@@ -51,9 +53,9 @@ fn violations(map: &Map<'_>) -> Vec<String> {
     let mut out = Vec::new();
     for (tool, scope) in map {
         let twin = TWINS.iter().find(|t| t.tool == *tool);
-        let alone = MCP_ONLY.iter().any(|(t, _)| t == tool);
+        let alone = MCP_ONLY.iter().find(|(t, ..)| t == tool);
         match (twin, alone) {
-            (Some(t), false) => {
+            (Some(t), None) => {
                 if !agrees(t, scope) {
                     out.push(format!(
                         "{tool} asks for {scope}; its row says {:?} for {} ({:?})",
@@ -61,12 +63,18 @@ fn violations(map: &Map<'_>) -> Vec<String> {
                     ));
                 }
             }
-            (None, true) => {}
-            (None, false) => out.push(format!(
+            (None, Some((_, expected, why))) => {
+                if scope != expected {
+                    out.push(format!(
+                        "{tool} asks for {scope}; its MCP_ONLY row says {expected} ({why})"
+                    ));
+                }
+            }
+            (None, None) => out.push(format!(
                 "{tool} has no row: add it to TWINS with its HTTP route, or to MCP_ONLY with \
-                 the reason it has none (tests/support/scope_twins.rs)"
+                 its scope and the reason (tests/support/scope_twins.rs)"
             )),
-            (Some(_), true) => out.push(format!("{tool} is in both TWINS and MCP_ONLY")),
+            (Some(_), Some(_)) => out.push(format!("{tool} is in both TWINS and MCP_ONLY")),
         }
     }
     for tool in table_tools() {
@@ -81,7 +89,7 @@ fn table_tools() -> impl Iterator<Item = &'static str> {
     TWINS
         .iter()
         .map(|t| t.tool)
-        .chain(MCP_ONLY.iter().map(|(t, _)| *t))
+        .chain(MCP_ONLY.iter().map(|(t, ..)| *t))
 }
 
 /// `SCOPE_MAP` with `tool`'s scope replaced, or its row removed.
@@ -127,10 +135,10 @@ fn the_table_lists_each_tool_once_and_gives_its_reasons() {
             );
         }
     }
-    for (tool, why) in MCP_ONLY {
+    for (tool, _, why) in MCP_ONLY {
         assert!(
             why.split_whitespace().count() >= 4,
-            "{tool}: say why it has no route, got {why:?}"
+            "{tool}: say why it asks for that scope, got {why:?}"
         );
     }
 }
@@ -146,6 +154,20 @@ fn a_reverted_a_missing_or_an_unlisted_row_is_a_violation() {
                 .iter()
                 .any(|w| w.starts_with(&format!("{tool} asks for claims:write"))),
             "{tool} at claims:write must be a violation: {wrong:?}"
+        );
+    }
+    for (tool, scope, _) in MCP_ONLY {
+        let other = if *scope == "claims:write" {
+            "claims:read"
+        } else {
+            "claims:write"
+        };
+        let wrong = violations(&damaged(tool, Some(other)));
+        assert!(
+            wrong
+                .iter()
+                .any(|w| w.starts_with(&format!("{tool} asks for {other}"))),
+            "{tool} at {other} must be a violation: {wrong:?}"
         );
     }
     for tool in table_tools() {

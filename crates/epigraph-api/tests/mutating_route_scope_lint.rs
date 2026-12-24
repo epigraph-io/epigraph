@@ -668,6 +668,10 @@ fn twin_mismatch(
     };
     let accepted: BTreeSet<String> = match http {
         scope_twins::Http::AnyOf(scopes) => scopes.iter().map(|s| (*s).to_string()).collect(),
+        scope_twins::Http::ForAct(this, others) => std::iter::once(&this)
+            .chain(others)
+            .map(|s| (*s).to_string())
+            .collect(),
         scope_twins::Http::SignedIn => BTreeSet::new(),
     };
     // A handler may also read claims:admin, for one verdict or for acting on
@@ -714,6 +718,10 @@ fn every_mcp_twin_row_matches_its_route() {
         ("GET /api/v1/recall-events", Http::SignedIn),
         ("GET /api/v1/claims/:id/verify", Http::SignedIn),
         ("GET /api/v1/claims/:id", Http::AnyOf(&["claims:read"])),
+        (
+            "POST /api/v1/match_candidates/:id/decide",
+            Http::AnyOf(&["claims:admin"]),
+        ),
         ("POST /api/v1/no-such-route", Http::SignedIn),
     ] {
         assert!(

@@ -10,13 +10,16 @@
 //!   the scope the route's handler checks in its source.
 //!
 //! **Adding a tool?** Add its row to [`TWINS`], or, when no route does the
-//! same thing, to [`MCP_ONLY`] with the reason.
+//! same thing, to [`MCP_ONLY`] with its scope and the reason for it.
 
 /// What an HTTP route asks of a bearer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Http {
     /// Any ONE of these scopes is enough.
     AnyOf(&'static [&'static str]),
+    /// The route asks per request: this scope for the act the tool does, and
+    /// these for its other acts.
+    ForAct(&'static str, &'static [&'static str]),
     /// The route names no scope: any signed-in caller, whose own visibility
     /// filters what it reads. The tool may then ask for a `:read` scope only.
     SignedIn,
@@ -52,7 +55,7 @@ const GROUPS: Http = Http::AnyOf(&["groups:write"]);
 const AGENTS: Http = Http::AnyOf(&["agents:write"]);
 
 const BELIEF_EVIDENCE: &str =
-    "every tool that writes or withdraws belief evidence asks for evidence:write (backlog c2dbcf27)";
+    "by operator ruling, the MCP tools that write or withdraw belief evidence ask for evidence:write while their routes ask for claims:write (backlog c2dbcf27)";
 
 const fn same(tool: &'static str, route: &'static str, http: Http) -> Twin {
     Twin {
@@ -170,7 +173,10 @@ pub const TWINS: &[Twin] = &[
     same("list_my_groups", "GET /api/v1/groups/mine", GROUPS_READ),
     same("link_agent_identity", "POST /api/v1/admin/agents/:id/identity-links", ADMIN),
     same("unlink_agent_identity", "DELETE /api/v1/admin/agents/:id/identity-links/:link_id", ADMIN),
-    same("retire_match_candidate", "POST /api/v1/match_candidates/:id/decide", ADMIN),
+    same("retire_match_candidate", "POST /api/v1/match_candidates/:id/decide", Http::ForAct("claims:admin", &["claims:write"])),
+    // DELIBERATE, by operator ruling (backlog c2dbcf27): these three routes ask
+    // for claims:write and the MCP evidence tools for evidence:write. Do not
+    // align either side with the other without a new ruling.
     set("submit_ds_evidence", "POST /api/v1/frames/:id/evidence", WRITE, "evidence:write", BELIEF_EVIDENCE),
     set("retract_bba", "POST /api/v1/mass-functions/:id/retract", WRITE, "evidence:write", BELIEF_EVIDENCE),
     set("unretract_bba", "POST /api/v1/mass-functions/:id/unretract", WRITE, "evidence:write", BELIEF_EVIDENCE),
@@ -178,92 +184,181 @@ pub const TWINS: &[Twin] = &[
     set("set_profile_visibility", "PUT /api/v1/agents/:id", AGENTS, "claims:write", "a self-only setter, at the scope of set_default_group; the route also edits agent records"),
 ];
 
-/// Tools no HTTP route does the same thing as, and why. A tool that gains a
-/// route moves to [`TWINS`].
-pub const MCP_ONLY: &[(&str, &str)] = &[
+/// Tools no HTTP route does the same thing as: the scope each asks for, and
+/// why that one. Having no route does not weaken the scope: a tool that links
+/// existing claims asks for `edges:write`, one that writes evidence on an
+/// existing claim for `evidence:write`, and one that creates or changes claims
+/// or workflows, with the edges and evidence that belong to that act, for
+/// `claims:write`. A tool that gains a route moves to [`TWINS`].
+pub const MCP_ONLY: &[(&str, &str, &str)] = &[
     (
         "compare_workflow_cohorts",
-        "a workflow comparison no route serves",
+        "claims:read",
+        "reads workflow executions, writes nothing",
     ),
     (
         "evaluate_workflow_promotion",
-        "a promotion check no route serves",
+        "claims:read",
+        "reads a workflow's record, writes nothing",
     ),
     (
         "export_provenance_prov_o",
-        "a PROV-O export; the provenance routes answer in another shape",
+        "claims:read",
+        "reads provenance, writes nothing",
     ),
     (
         "get_workflow_executions",
-        "a listing of behavioral executions; the route only records one",
+        "claims:read",
+        "reads behavioral executions; the route only records one",
     ),
-    ("label_dedup_index_view", "label-family dedup has no route"),
-    ("plan_label_dedup", "label-family dedup has no route"),
-    ("probe_label_dedup", "label-family dedup has no route"),
-    ("lint_claim_id_citations", "a citation lint no route serves"),
-    ("list_my_bug_reports", "the bug-report intake has no route"),
+    (
+        "label_dedup_index_view",
+        "claims:read",
+        "reads the dedup index, writes nothing",
+    ),
+    (
+        "lint_claim_id_citations",
+        "claims:read",
+        "reads claims by id, writes nothing",
+    ),
+    (
+        "list_my_bug_reports",
+        "claims:read",
+        "reads the caller's own bug reports",
+    ),
     (
         "memory_health_stats",
-        "write-path telemetry no route serves",
+        "claims:read",
+        "reads write-path telemetry, writes nothing",
+    ),
+    (
+        "plan_label_dedup",
+        "claims:read",
+        "plans a label dedup, writes nothing",
+    ),
+    (
+        "probe_label_dedup",
+        "claims:read",
+        "probes for near duplicates, writes nothing",
     ),
     (
         "query_claims_by_evidence",
-        "a claim search by evidence type no route serves",
+        "claims:read",
+        "searches claims, writes nothing",
     ),
     (
         "query_claims_by_methodology",
-        "a claim search by methodology no route serves",
+        "claims:read",
+        "searches claims, writes nothing",
     ),
-    ("query_compound_claims", "the atomicity screen has no route"),
+    (
+        "query_compound_claims",
+        "claims:read",
+        "searches claims, writes nothing",
+    ),
     (
         "screen_claim_atomicity",
-        "the atomicity screen has no route",
+        "claims:read",
+        "screens a claim's text, writes nothing",
     ),
-    ("sudo", "acts on the MCP connection's own token family"),
-    ("unsudo", "acts on the MCP connection's own token family"),
-    ("traverse", "a filtered multi-hop walk no route serves"),
-    ("apply_label_dedup", "label-family dedup has no route"),
-    ("revert_label_dedup", "label-family dedup has no route"),
+    (
+        "sudo",
+        "claims:read",
+        "acts on the connection's own token family, no corpus row",
+    ),
+    (
+        "unsudo",
+        "claims:read",
+        "acts on the connection's own token family, no corpus row",
+    ),
+    (
+        "traverse",
+        "claims:read",
+        "walks the readable graph, writes nothing",
+    ),
     (
         "batch_link_epistemic",
-        "a batch form; no route takes a batch of edges",
+        "edges:write",
+        "the batch form of link_epistemic: the same edges, the same scope",
+    ),
+    (
+        "apply_label_dedup",
+        "claims:write",
+        "marks claims duplicate as mark_duplicate does and writes labels",
+    ),
+    (
+        "revert_label_dedup",
+        "claims:write",
+        "undoes apply_label_dedup through unmark_duplicate and update_labels",
     ),
     (
         "batch_submit_claims",
-        "a batch form; no route takes a batch of claims",
+        "claims:write",
+        "creates claims with their evidence, each as submit_claim does",
     ),
-    ("consolidate_claims", "a many-to-one merge no route serves"),
+    (
+        "consolidate_claims",
+        "claims:write",
+        "creates or retires claims; its edges record that act",
+    ),
     (
         "docket_file_item_with_dossier",
-        "no route files a new docket item",
+        "claims:write",
+        "creates claims; the dossier route asks for the same scope",
     ),
     (
         "improve_workflow_hierarchy",
-        "a variant writer no route serves",
+        "claims:write",
+        "creates a workflow generation, as ingest_workflow does",
     ),
     (
         "ingest_document",
-        "reads a file by path; the document route takes the content inline",
+        "claims:write",
+        "creates a document's claims, as ingest_document_inline does",
     ),
     (
         "memorize",
-        "a shorthand over submit_claim with its own defaults",
+        "claims:write",
+        "creates one claim with its evidence, as submit_claim does",
     ),
     (
         "refresh_workflow_promotion",
-        "a promotion refresh no route serves",
+        "claims:write",
+        "writes a workflow's promotion property, no edge or evidence",
     ),
     (
         "resolve_backlog_item",
-        "a claim and a label change in one act; no route does both",
+        "claims:write",
+        "creates the resolution claim and labels the resolved one",
     ),
     (
         "set_workflow_portability",
-        "a workflow marker no route sets",
+        "claims:write",
+        "writes a workflow's portability marker, no edge or evidence",
     ),
-    ("start_workflow_run", "a run record no route opens"),
-    ("submit_bug_report", "the bug-report intake has no route"),
-    ("backfill_embeddings", "a corpus-wide maintenance job"),
-    ("recompute_beliefs", "a corpus-wide maintenance job"),
-    ("sweep_semantic_duplicates", "a corpus-wide maintenance job"),
+    (
+        "start_workflow_run",
+        "claims:write",
+        "writes one run record, no edge or evidence",
+    ),
+    (
+        "submit_bug_report",
+        "claims:write",
+        "creates one claim in the intake group",
+    ),
+    (
+        "backfill_embeddings",
+        "claims:admin",
+        "a maintenance job over the whole corpus",
+    ),
+    (
+        "recompute_beliefs",
+        "claims:admin",
+        "a maintenance job over the whole corpus",
+    ),
+    (
+        "sweep_semantic_duplicates",
+        "claims:admin",
+        "a maintenance job over the whole corpus",
+    ),
 ];
