@@ -254,6 +254,28 @@ const CLAUSE_CONNECTORS: [&str; 9] = [
     "and", "but", "yet", "so", "while", "whereas", "although", "though", "which",
 ];
 
+/// `text` without what only names a place in a document: a leading
+/// `⟦document/section⟧` breadcrumb and Markdown heading lines (one to six
+/// `#` and a space).
+fn without_headings(text: &str) -> String {
+    let mut body = text.trim();
+    if let Some((_, rest)) = body
+        .strip_prefix('⟦')
+        .and_then(|inner| inner.split_once('⟧'))
+    {
+        body = rest;
+    }
+    let heading = |line: &str| {
+        let line = line.trim_start();
+        let marks = line.chars().take_while(|c| *c == '#').count();
+        (1..=6).contains(&marks) && line[marks..].starts_with(char::is_whitespace)
+    };
+    body.lines()
+        .filter(|line| !heading(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Estimate how many logically independent assertions `text` makes.
 ///
 /// A heuristic with no parser and no database, so the MCP server and the CLI
@@ -278,9 +300,10 @@ const CLAUSE_CONNECTORS: [&str; 9] = [
 /// non-restrictive `, which` that only describes ("the lab, which is in Oslo")
 /// is counted.
 pub fn conjunct_screen(text: &str) -> ConjunctScreen {
-    let sentences = count_sentences(text, true);
-    let clause_joins = clause_join_count(text);
-    let quantities = quantity_count(text);
+    let text = without_headings(text);
+    let sentences = count_sentences(&text, true);
+    let clause_joins = clause_join_count(&text);
+    let quantities = quantity_count(&text);
     ConjunctScreen {
         sentences,
         clause_joins,
@@ -1210,6 +1233,31 @@ mod tests {
             three.is_compound(),
             "three numbers bound to different referents"
         );
+    }
+
+    #[test]
+    fn headings_and_breadcrumbs_assert_nothing() {
+        // A heading alone makes no assertion.
+        for t in [
+            "## SETUP",
+            "\u{27e6}bakery notes (3 parts; 2 authors)/SETUP\u{27e7}\n## SETUP\n\n",
+        ] {
+            assert_eq!(screen(t), ConjunctScreen::default(), "{t:?}");
+        }
+        // One sentence under a heading is one assertion.
+        let one = "\u{27e6}bakery notes/PROOFING\u{27e7}\n### PROOFING\n\nDough rests overnight.";
+        assert_eq!(screen(one).conjunct_count, 1);
+        // What stands under the heading still counts in full.
+        let two = format!("{one} Salt is added last.");
+        assert_eq!(screen(&two).conjunct_count, 2);
+        // A `#` that opens no heading, and brackets that open no breadcrumb,
+        // are text.
+        assert_eq!(screen("#4 failed. Then it passed.").sentences, 2);
+        assert_eq!(
+            screen("Dough rests \u{27e6}cold\u{27e7}. Salt is last.").sentences,
+            2
+        );
+        assert_eq!(screen("\u{27e6}Dough rests. Salt is last.").sentences, 2);
     }
 
     /// Single assertions in the shapes that made up most of a 50-atom sample
