@@ -149,6 +149,20 @@ impl TokenError {
         }
     }
 
+    /// Whether the failure says nothing about the credential: no usable
+    /// answer, or a refusal to look at the request now (429, or 408).
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            TokenError::Unavailable(_)
+                | TokenError::Decode(_)
+                | TokenError::Rejected {
+                    status: 408 | 429,
+                    ..
+                }
+        )
+    }
+
     /// HTTP status for the page that reports this failure.
     pub fn page_status(&self) -> u16 {
         match self {
@@ -294,7 +308,9 @@ pub async fn refresh_grant(
 }
 
 fn refresh_error(e: TokenError) -> RefreshError {
+    let transient = e.is_transient();
     match e {
+        TokenError::Rejected { message, .. } if transient => RefreshError::Upstream(message),
         TokenError::NotConfigured => RefreshError::Unavailable,
         TokenError::Rejected { message, .. } => RefreshError::Rejected(message),
         TokenError::Unavailable(m) | TokenError::Decode(m) => RefreshError::Upstream(m),

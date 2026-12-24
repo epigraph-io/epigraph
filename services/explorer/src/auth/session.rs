@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use axum::http::{header, HeaderMap, HeaderValue};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -181,8 +182,22 @@ impl WriteGrant {
 
 struct Entry {
     session: Session,
-    /// Serialises refreshes for this session (single-flight, plan §3.3).
+    /// Serialises refreshes for this session (single-flight, plan §3.3), and
+    /// the revocation of its tokens once it has ended.
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The refresh token was presented upstream and no new pair has been
+    /// stored since, so upstream may have spent it. Housekeeping settles such
+    /// a session (`super::end::settle_sessions`).
+    refresh_unconfirmed: bool,
+    /// Set by [`SessionStore::end`]. An ended session is invisible to every
+    /// request; the entry stays only until its tokens are revoked.
+    ended_at: Option<Instant>,
+}
+
+impl Entry {
+    fn is_live(&self) -> bool {
+        self.ended_at.is_none()
+    }
 }
 
 /// Clonable handle to the process-wide session map.
@@ -221,17 +236,24 @@ impl SessionStore {
                 write: None,
             },
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            refresh_unconfirmed: false,
+            ended_at: None,
         };
         self.write().insert(id.0.clone(), entry);
         id
     }
 
     pub fn get(&self, id: &SessionId) -> Option<Session> {
-        self.read().get(&id.0).map(|e| e.session.clone())
+        self.read()
+            .get(&id.0)
+            .filter(|e| e.is_live())
+            .map(|e| e.session.clone())
     }
 
     /// Replace the tokens after a refresh. Returns false if the session is
-    /// gone (logged out or expired meanwhile).
+    /// gone (logged out or expired meanwhile). A session that ended while the
+    /// refresh was in flight still takes the pair, so that what is revoked is
+    /// the pair upstream issued last, but it hands no token out again.
     pub fn update_tokens(
         &self,
         id: &SessionId,
@@ -244,7 +266,8 @@ impl SessionStore {
                 e.session.access_token = access_token;
                 e.session.refresh_token = refresh_token;
                 e.session.expires_at = expires_at;
-                true
+                e.refresh_unconfirmed = false;
+                e.is_live()
             }
             None => false,
         }
@@ -257,7 +280,7 @@ impl SessionStore {
         id: &SessionId,
         grant: WriteGrant,
     ) -> Result<Option<WriteGrant>, WriteGrant> {
-        match self.write().get_mut(&id.0) {
+        match self.write().get_mut(&id.0).filter(|e| e.is_live()) {
             Some(e) => Ok(e.session.write.replace(grant)),
             None => Err(grant),
         }
@@ -267,11 +290,63 @@ impl SessionStore {
     pub fn take_write_grant(&self, id: &SessionId) -> Option<WriteGrant> {
         self.write()
             .get_mut(&id.0)
+            .filter(|e| e.is_live())
             .and_then(|e| e.session.write.take())
     }
 
-    pub fn remove(&self, id: &SessionId) -> Option<Session> {
-        self.write().remove(&id.0).map(|e| e.session)
+    /// End a session: from here on no request can use it. Its tokens are kept
+    /// until they are revoked; [`super::end_session`] does both. Returns false
+    /// if there was no live session.
+    pub fn end(&self, id: &SessionId) -> bool {
+        match self.write().get_mut(&id.0).filter(|e| e.is_live()) {
+            Some(e) => {
+                e.ended_at = Some(Instant::now());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// An ended session whose tokens are still held, and when it ended.
+    pub(super) fn ended(&self, id: &SessionId) -> Option<(Session, Instant)> {
+        self.read()
+            .get(&id.0)
+            .and_then(|e| e.ended_at.map(|at| (e.session.clone(), at)))
+    }
+
+    /// Forget an ended session. Hold its refresh lock: a rotated pair stored
+    /// after the last look at the tokens would be lost otherwise.
+    pub(super) fn forget_ended(&self, id: &SessionId) {
+        let mut map = self.write();
+        if map.get(&id.0).is_some_and(|e| !e.is_live()) {
+            map.remove(&id.0);
+        }
+    }
+
+    /// Record that the refresh token is about to be presented upstream.
+    /// [`SessionStore::update_tokens`] clears it.
+    pub(super) fn mark_refresh_unconfirmed(&self, id: &SessionId) {
+        if let Some(e) = self.write().get_mut(&id.0) {
+            e.refresh_unconfirmed = true;
+        }
+    }
+
+    fn ids_where(&self, wanted: impl Fn(&Entry) -> bool) -> Vec<SessionId> {
+        self.read()
+            .iter()
+            .filter(|(_, e)| wanted(e))
+            .map(|(id, _)| SessionId(id.clone()))
+            .collect()
+    }
+
+    /// Live sessions whose last refresh was never answered with a new pair.
+    pub(super) fn refresh_unconfirmed(&self) -> Vec<SessionId> {
+        self.ids_where(|e| e.is_live() && e.refresh_unconfirmed)
+    }
+
+    /// Ended sessions whose tokens are still held.
+    pub(super) fn awaiting_revocation(&self) -> Vec<SessionId> {
+        self.ids_where(|e| !e.is_live())
     }
 
     /// The per-session refresh mutex. Hold it across "re-read session →
@@ -280,18 +355,19 @@ impl SessionStore {
         self.read().get(&id.0).map(|e| Arc::clone(&e.refresh_lock))
     }
 
-    /// Drop sessions created more than `max_age` ago (their refresh token
-    /// has expired upstream anyway). Returns how many were dropped.
-    pub fn purge_older_than(&self, max_age: chrono::Duration) -> usize {
+    /// End the live sessions created more than `max_age` ago and return how
+    /// many there were. Their tokens may still be live upstream (each refresh
+    /// issues a new one), so they are kept for revocation like any other
+    /// ended session's.
+    pub fn end_older_than(&self, max_age: chrono::Duration) -> usize {
         let cutoff = Utc::now() - max_age;
-        let mut map = self.write();
-        let before = map.len();
-        map.retain(|_, e| e.session.created_at > cutoff);
-        before - map.len()
+        let aged = self.ids_where(|e| e.is_live() && e.session.created_at <= cutoff);
+        aged.iter().filter(|id| self.end(id)).count()
     }
 
+    /// Live sessions.
     pub fn len(&self) -> usize {
-        self.read().len()
+        self.read().values().filter(|e| e.is_live()).count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -416,8 +492,32 @@ mod tests {
         );
         assert!(s.refresh_lock(&id).is_some());
         assert!(!format!("{got:?}").contains("a2"));
-        assert!(s.remove(&id).is_some());
+    }
+
+    #[test]
+    fn an_ended_session_serves_nothing_and_keeps_its_latest_tokens() {
+        let s = SessionStore::new();
+        let exp = Utc::now() + chrono::Duration::hours(1);
+        let id = s.create("a1".into(), "r1".into(), exp);
+        assert!(s.ended(&id).is_none(), "a live session is not up to revoke");
+        s.forget_ended(&id);
+        assert!(s.get(&id).is_some(), "a live session is never forgotten");
+
+        assert!(s.end(&id));
+        assert!(!s.end(&id), "it ends once");
         assert!(s.get(&id).is_none());
+        assert!(s.is_empty());
+        // A refresh that was in flight when the session ended.
+        assert!(
+            !s.update_tokens(&id, "a2".into(), "r2".into(), exp),
+            "the refreshed token is not handed out"
+        );
+        assert!(s.get(&id).is_none());
+        assert_eq!(s.ended(&id).unwrap().0.refresh_token, "r2");
+        assert_eq!(s.awaiting_revocation(), vec![id.clone()]);
+
+        s.forget_ended(&id);
+        assert!(s.ended(&id).is_none());
         assert!(!s.update_tokens(&id, "x".into(), "y".into(), exp));
         assert!(s.refresh_lock(&id).is_none());
     }
@@ -452,19 +552,21 @@ mod tests {
 
         assert!(s.take_write_grant(&id).is_some());
         assert!(s.get(&id).unwrap().write.is_none());
-        s.remove(&id);
+        s.end(&id);
         assert!(s
             .set_write_grant(&id, WriteGrant::new("w".into(), exp))
             .is_err());
     }
 
     #[test]
-    fn purge_by_age() {
+    fn old_sessions_end_by_age_and_keep_their_tokens_for_revocation() {
         let s = SessionStore::new();
-        s.create("a".into(), "r".into(), Utc::now());
-        assert_eq!(s.purge_older_than(chrono::Duration::days(30)), 0);
-        assert_eq!(s.purge_older_than(chrono::Duration::seconds(-1)), 1);
+        let id = s.create("a".into(), "r".into(), Utc::now());
+        assert_eq!(s.end_older_than(chrono::Duration::days(30)), 0);
+        assert_eq!(s.end_older_than(chrono::Duration::seconds(-1)), 1);
+        assert_eq!(s.end_older_than(chrono::Duration::seconds(-1)), 0);
         assert!(s.is_empty());
+        assert_eq!(s.ended(&id).unwrap().0.refresh_token, "r");
     }
 
     #[test]

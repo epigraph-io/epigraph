@@ -191,8 +191,8 @@ the claim actions (below) are the only writes the Explorer can make:
    Write authority therefore lasts one access token (1 h upstream), is never
    refreshed, and is revoked at sign-out. A restart makes the Explorer forget
    it (sessions are in memory); the token itself then expires upstream within
-   the hour. A session that ends any other way (a refused refresh, the
-   30-day purge) drops its grant without revoking it, with the same bound.
+   the hour. A session that ends any other way (a refused refresh, a new
+   sign-in in the same browser, the 30-day limit) has its grant revoked too.
 3. With the grant, the form lists the current dossier's options (a radio per
    option key, plus `moot`, the API's literal for "no longer needs a
    decision") and a note (at most 20 000 bytes, checked on the server; the
@@ -755,7 +755,10 @@ Then sign in through the browser and open a claim.
   (`invalid_grant`, a revoked token, no such session). A refresh that could
   not reach `/oauth/token` at all — a restart, a timeout, a 5xx — keeps the
   session and reports the ordinary "API unavailable" failure, so an API
-  restart does not sign every user out.
+  restart does not sign every user out. The API may have rotated the token
+  before its answer was lost, so housekeeping repeats such a refresh once a
+  minute until the API answers: a new pair keeps the session, and a refusal
+  ends it.
 - **Absence, not blanking.** A row the viewer may not read is **absent** from
   the API's response — omitted from a list, or a 404 that is byte-identical to
   the one a nonexistent id gets. It is never returned blanked as
@@ -809,10 +812,14 @@ Then sign in through the browser and open a claim.
   check — the victim ends up signed in as the attacker. The cost is that a
   second tab's `/auth/login` replaces the first tab's binding, so the first
   tab's callback is refused and it has to start again.
-- **Logout** is a `POST /auth/logout`, checked against Origin. It revokes the
-  refresh token upstream and drops the session. An already-issued access token
-  stays valid upstream until it expires (at most 1 hour), because the API's
-  access-token revocation is in-memory in one process.
+- **Logout** is a `POST /auth/logout`, checked against Origin. The session
+  stops working at once, its refresh token and write grant are revoked
+  upstream, and only then is it forgotten; a revocation the API did not answer
+  is repeated once a minute for up to 24 hours. Every other way a session ends
+  (a refused refresh, a second 401, the 30-day limit, a new sign-in in the
+  same browser) does the same. A restart forgets the tokens still waiting.
+  An already-issued read access token stays valid upstream until it expires
+  (at most 1 hour): the Explorer does not revoke it.
 - **Headers.** Every response carries:
 
   ```

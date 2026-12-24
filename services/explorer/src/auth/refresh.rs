@@ -41,8 +41,11 @@ pub enum RefreshError {
 ///   task, which holds the lock until both are done. A request dropped
 ///   mid-refresh (the browser went away) cannot lose the rotated pair, and
 ///   the next caller waits for it. The upstream timeout bounds the wait.
-/// - Never removes the session; the caller decides (the upstream client
-///   drops it and reports `SessionExpired`).
+/// - **An unanswered exchange is remembered.** Upstream may have rotated the
+///   token and the answer may be lost, so the session is marked until a new
+///   pair is stored, and housekeeping settles it (`super::settle_sessions`).
+/// - Never ends the session; the caller decides (the upstream client ends it
+///   and reports `SessionExpired`).
 pub async fn refresh_session(
     state: &AppState,
     id: &SessionId,
@@ -64,6 +67,7 @@ pub async fn refresh_session(
     let exchange = async move {
         // Moved in here on purpose: the lock must outlive the caller.
         let _guard = guard;
+        task_state.sessions.mark_refresh_unconfirmed(&task_id);
         let tokens = oauth::refresh_grant(&task_state, &session.refresh_token).await?;
         if !task_state.sessions.update_tokens(
             &task_id,
