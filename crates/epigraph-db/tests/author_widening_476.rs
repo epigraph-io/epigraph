@@ -2851,3 +2851,21 @@ async fn the_476_undo_waits_for_a_merge_in_progress(pool: PgPool) {
     assert!(format!("{err:?}").contains("not reverted"), "{err:?}");
     assert!(merged_into(&pool, &[ga], d.node).await.is_some());
 }
+
+/// 406's undo drops the function 476 re-stated, so it refuses, changing
+/// nothing, while 476 is applied.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_406_undo_refuses_while_476_is_applied(pool: PgPool) {
+    let before = catalog(&pool).await;
+    let mut conn = pool.acquire().await.expect("conn");
+    let err = sqlx::raw_sql(&repo_file("docs/runbooks/406-undo.sql"))
+        .execute(&mut *conn)
+        .await
+        .expect_err("476 is applied");
+    assert!(format!("{err:?}").contains("476-undo.sql"), "{err:?}");
+    sqlx::query("ROLLBACK")
+        .execute(&mut *conn)
+        .await
+        .expect("rollback");
+    assert_eq!(catalog(&pool).await, before);
+}
