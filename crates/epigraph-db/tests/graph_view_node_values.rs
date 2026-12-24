@@ -182,7 +182,7 @@ async fn neighborhood_nodes_name_the_lowest_frame_the_viewer_can_read(pool: PgPo
 
 // ── confidence ──
 
-/// A `properties.confidence` that is not a number reads as "no confidence": it
+/// A `properties.confidence` that is not a finite number reads as "no confidence": it
 /// fails neither the node projection nor a filter on confidence, and the claims
 /// beside it keep their values. A numeric string is a number, as it always was.
 #[sqlx::test(migrations = "../../migrations")]
@@ -199,6 +199,10 @@ async fn a_non_numeric_confidence_is_no_confidence_and_fails_no_read(pool: PgPoo
         (r#"{"confidence": {"score": 1}}"#, None),
         // A JSON number, but no float8 holds it.
         (r#"{"confidence": 1e999}"#, None),
+        // Strings float8 accepts that are no finite number.
+        (r#"{"confidence": "NaN"}"#, None),
+        (r#"{"confidence": "Infinity"}"#, None),
+        (r#"{"confidence": "-inf"}"#, None),
         (r#"{"confidence": null}"#, None),
         ("{}", None),
     ]

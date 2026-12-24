@@ -375,8 +375,8 @@ impl GqlNodeTable {
 #[derive(Debug, Clone, PartialEq)]
 pub enum GqlColumn {
     TruthValue,
-    /// `properties->>'confidence'` as a number; NULL (no match) when it is not
-    /// one, as in [`GraphViewRepository::subgraph_claims`].
+    /// `properties->>'confidence'` as a finite number; NULL (no match) when it
+    /// is not one, as in [`GraphViewRepository::subgraph_claims`].
     Confidence,
     /// `properties->>'<name>'`; `name` must be ASCII alphanumeric or `_`.
     Property(String),
@@ -1554,7 +1554,8 @@ impl GraphViewRepository {
     /// what makes it worth its own repo function rather than a fix in place.
     ///
     /// `confidence` is `None` where the free-form `properties` hold anything
-    /// that is not a `float8`, so one such claim does not fail the whole read.
+    /// that is not a finite `float8`, so one such claim does not fail the whole
+    /// read. PostgreSQL sorts NaN above every number, so the bound drops it too.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -1566,7 +1567,8 @@ impl GraphViewRepository {
     ) -> Result<Vec<SubgraphClaimRow>, DbError> {
         let sql = viewer.splice(
             "SELECT id, content, truth_value, \
-                    CASE WHEN pg_input_is_valid(properties->>'confidence', 'float8') \
+                    CASE WHEN NOT pg_input_is_valid(properties->>'confidence', 'float8') THEN NULL \
+                         WHEN abs((properties->>'confidence')::float8) < 'Infinity' \
                          THEN (properties->>'confidence')::float8 END AS confidence, \
                     properties->>'methodology' AS methodology, \
                     belief, plausibility, pignistic_prob, mass_on_missing \
@@ -1742,7 +1744,8 @@ impl GraphViewRepository {
             let column = match &c.column {
                 GqlColumn::TruthValue => "truth_value".to_string(),
                 GqlColumn::Confidence => {
-                    "CASE WHEN pg_input_is_valid(properties->>'confidence', 'float8') \
+                    "CASE WHEN NOT pg_input_is_valid(properties->>'confidence', 'float8') THEN NULL \
+                     WHEN abs((properties->>'confidence')::float8) < 'Infinity' \
                      THEN (properties->>'confidence')::float8 END"
                         .to_string()
                 }
