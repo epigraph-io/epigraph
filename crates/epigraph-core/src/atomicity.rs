@@ -129,8 +129,74 @@ fn ends_screen_abbreviation(chars: &[char], dot: usize) -> bool {
         .is_some_and(|w| w.eq_ignore_ascii_case("et"))
 }
 
+/// Capitalised words whose following single letter is a name of its own
+/// (`Group B.`, `Vitamin D.`), so a `.` after that letter ends a sentence.
+const LETTER_LABEL_WORDS: [&str; 16] = [
+    "appendix",
+    "arm",
+    "class",
+    "figure",
+    "grade",
+    "group",
+    "hepatitis",
+    "panel",
+    "part",
+    "phase",
+    "protein",
+    "sample",
+    "site",
+    "table",
+    "type",
+    "vitamin",
+];
+
+/// Words that open a sentence far more often than they are a surname.
+const SENTENCE_OPENERS: [&str; 16] = [
+    "a", "after", "all", "an", "both", "but", "for", "however", "in", "it", "no", "the", "these",
+    "they", "this", "we",
+];
+
+/// Whether the `.` at `chars[dot]` ends a MIDDLE initial (`Ada B. Clarke`,
+/// `Ada B. C. Dunne`): one capital letter between a capitalised name and a
+/// capitalised word or another initial.
+///
+/// It errs toward keeping the boundary. A unit or symbol (`300 K. The`), an
+/// initial after a lower-case word (`by J. Smith`), a [`LETTER_LABEL_WORDS`]
+/// name, a [`SENTENCE_OPENERS`] word after it, and a name that is the first
+/// word of the text (`Compound B. Yields fell`) all still cut.
+fn ends_middle_initial(chars: &[char], dot: usize) -> bool {
+    if dot < 3 || !chars[dot - 1].is_uppercase() || chars[dot - 2] != ' ' {
+        return false;
+    }
+    let word_end = dot - 2;
+    // An initial before this one: the name is the word before that.
+    if chars[word_end - 1] == '.' {
+        return ends_middle_initial(chars, word_end - 1);
+    }
+    let mut start = word_end;
+    while start > 0 && chars[start - 1].is_alphabetic() {
+        start -= 1;
+    }
+    let name = &chars[start..word_end];
+    if start == 0
+        || name.len() < 2
+        || !name[0].is_uppercase()
+        || !name[1..].iter().all(|c| c.is_lowercase())
+        || LETTER_LABEL_WORDS.contains(&name.iter().collect::<String>().to_lowercase().as_str())
+    {
+        return false;
+    }
+    let next: String = chars[dot + 1..]
+        .iter()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_alphabetic())
+        .collect();
+    next.chars().next().is_some_and(char::is_uppercase)
+        && !SENTENCE_OPENERS.contains(&next.to_lowercase().as_str())
+}
+
 /// [`sentence_count`], or with `skip_abbreviations` the screen's count, which
-/// does not cut after a [`SCREEN_ABBREVIATIONS`] word.
+/// does not cut after a [`SCREEN_ABBREVIATIONS`] word or a middle initial.
 fn count_sentences(text: &str, skip_abbreviations: bool) -> usize {
     let chars: Vec<char> = text.trim().chars().collect();
     if chars.is_empty() {
@@ -151,8 +217,9 @@ fn count_sentences(text: &str, skip_abbreviations: bool) -> usize {
             while k < chars.len() && chars[k].is_whitespace() {
                 k += 1;
             }
-            let abbreviation =
-                skip_abbreviations && c == '.' && ends_screen_abbreviation(&chars, i);
+            let abbreviation = skip_abbreviations
+                && c == '.'
+                && (ends_screen_abbreviation(&chars, i) || ends_middle_initial(&chars, i));
             if k > j && k < chars.len() && !abbreviation {
                 let next = chars[k];
                 if next.is_uppercase() || next.is_ascii_digit() || opening(next) {
@@ -1258,6 +1325,29 @@ mod tests {
             2
         );
         assert_eq!(screen("\u{27e6}Dough rests. Salt is last.").sentences, 2);
+    }
+
+    #[test]
+    fn a_middle_initial_does_not_end_a_sentence() {
+        for t in [
+            "The letter from Ada B. Clarke is from the late 1970s.",
+            "The kiln was designed by Ada B. C. Dunne in Leeds.",
+        ] {
+            assert_eq!(screen(t).conjunct_count, 1, "{t:?}: {:?}", screen(t));
+            assert!(sentence_count(t) > 1, "`looks_atomic`'s count is unchanged");
+        }
+        // Everything else that ends in one capital letter keeps its boundary.
+        for t in [
+            "The film melts at 300 K. Dewetting follows.",
+            "The film melts in Kelvin at T. The rest holds.",
+            "The trial enrolled Group B. Patients improved.",
+            "The diet lacked Vitamin D. Deficiency followed.",
+            "Compound B. Yields fell.",
+            "The lead was Ada B. The kiln was cold.",
+            "It was built by J. Clarke in Leeds.",
+        ] {
+            assert_eq!(screen(t).sentences, 2, "{t:?}");
+        }
     }
 
     /// Single assertions in the shapes that made up most of a 50-atom sample
