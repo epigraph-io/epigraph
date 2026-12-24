@@ -4012,7 +4012,8 @@ rest. A script that runs them under `set -e` must expect it.
 and `reverse-scope-authors` exit 3, dry run or not, when they left a recorded row
 as it is (it changed since the run, or is in use). `scope-authors --apply` and
 `reverse-scope-authors` also exit 3 when they list a late edge: one that joins a
-node of the run to a row outside the group. Neither changes that edge. A repeated reversal exits 3
+node of the run to a row outside the group. Each line says whether the applied
+reversal takes the group off that edge or no run changes it. A repeated reversal exits 3
 too: the rows the first one put back no longer match the manifest.
 
 | Area | Verbs |

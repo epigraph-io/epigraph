@@ -769,13 +769,49 @@ async fn a_cut_off_manifest_is_refused(pool: PgPool) {
     drop_login(&pool, &role).await;
 }
 
+/// An edge with the tuple its writer declares for it.
+async fn declared(
+    pool: &PgPool,
+    agent: Uuid,
+    paper: Uuid,
+    owner: Uuid,
+    co_owner: Option<Uuid>,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id, co_owner_group_id) \
+         VALUES ($1, 'agent', $2, 'paper', 'authored', 'group', $3, $4) RETURNING id",
+    )
+    .bind(agent)
+    .bind(paper)
+    .bind(owner)
+    .bind(co_owner)
+    .fetch_one(pool)
+    .await
+    .expect("a declared edge")
+}
+
+async fn owners(pool: &PgPool, edge: Uuid) -> (Uuid, Option<Uuid>) {
+    sqlx::query_as("SELECT owner_group_id, co_owner_group_id FROM edges WHERE id = $1")
+        .bind(edge)
+        .fetch_one(pool)
+        .await
+        .expect("edge")
+}
+
 /// An ingest found the node public, waited for the run and then wrote its edge
-/// on a public paper: the reversal, dry run or not, lists that edge and exits
-/// 3.
+/// on a row outside the group: the reversal, dry run or not, lists each such
+/// edge, says whether it changes it, and exits 3. An edge the group chose to
+/// keep private is not one.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_edge_written_after_the_run_is_listed(pool: PgPool) {
     let (_, g) = fixture::seed_agent_with_group(&pool, "late-g").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "late-h").await;
+    let (_, k) = fixture::seed_agent_with_group(&pool, "late-k").await;
+    let nobody = Uuid::from_u128(0xdead);
     let mine = paper(&pool, "group", g).await;
+    let theirs = paper(&pool, "group", h).await;
+    let moved = paper(&pool, "group", h).await;
     let public = paper(&pool, "public", WORLD).await;
     let a = author(&pool, "Late Edge").await;
     let own = authored(&pool, a, mine, by_name("late_edge")).await;
@@ -786,7 +822,61 @@ async fn an_edge_written_after_the_run_is_listed(pool: PgPool) {
     let r = run_with(&apply_args(&group, "1", &read, &manifest), &dsn);
     assert_eq!(r.code, 0, "{}", r.show());
     assert!(!r.stdout.contains("LATE"), "{}", r.show());
-    let late = authored(&pool, a, public, by_name("late_edge")).await;
+
+    let on_public = authored(&pool, a, public, by_name("late_edge")).await;
+    let on_theirs = authored(&pool, a, theirs, by_name("late_edge")).await;
+    let into = credit(&pool, (theirs, "paper"), "mentions", (a, "agent")).await;
+    // Declared to h, and then its paper moves to k: no room for h, so it is held.
+    let held = declared(&pool, a, moved, h, None).await;
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(
+        "SELECT set_config('epigraph.paper_widening_act', \
+                           pg_current_xact_id()::text || ':' || $1::text, true)",
+    )
+    .bind(moved.to_string())
+    .execute(&mut *tx)
+    .await
+    .expect("406's act");
+    sqlx::query("UPDATE papers SET owner_group_id = $2 WHERE id = $1")
+        .bind(moved)
+        .bind(k)
+        .execute(&mut *tx)
+        .await
+        .expect("the paper moves");
+    tx.commit().await.expect("commit");
+    // (edge, its owners, whether the reversal changes it, its owners then)
+    let late = [
+        (on_public, (g, None), false, (g, None)),
+        (on_theirs, (g, Some(h)), true, (h, None)),
+        (into, (h, Some(g)), true, (h, None)),
+        (held, (h, Some(nobody)), true, (h, Some(k))),
+    ];
+    for (e, now, ..) in late {
+        assert_eq!(owners(&pool, e).await, now, "fixture");
+    }
+    // Not late: the group's private edge to a public agent, two whose writer
+    // declared them to the group, and one that everybody reads.
+    let other = author(&pool, "Public Colleague").await;
+    let not_late = [
+        own,
+        credit(&pool, (a, "agent"), "knows", (other, "agent")).await,
+        declared(&pool, a, public, g, None).await,
+        declared(&pool, a, theirs, h, Some(g)).await,
+        authored(&pool, a, public, by_name("late_edge")).await,
+    ];
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = 'replica'")
+        .execute(&mut *tx)
+        .await
+        .expect("no triggers");
+    sqlx::query("UPDATE edges SET visibility = 'public', owner_group_id = $2 WHERE id = $1")
+        .bind(not_late[4])
+        .bind(WORLD)
+        .execute(&mut *tx)
+        .await
+        .expect("a public edge");
+    tx.commit().await.expect("commit");
+
     for apply in [false, true] {
         let mut args = vec!["reverse-scope-authors", "--manifest", p(&manifest)];
         if apply {
@@ -794,15 +884,25 @@ async fn an_edge_written_after_the_run_is_listed(pool: PgPool) {
         }
         let r = run_with(&args, &dsn);
         assert_eq!(r.code, 3, "{}", r.show());
-        assert!(
-            r.stdout.contains(&format!("LATE: edge {late} ")),
-            "{}",
-            r.show()
-        );
-        assert!(!r.stdout.contains(&own.to_string()), "{}", r.show());
+        for (e, _, changes, _) in late {
+            let line = r
+                .stdout
+                .lines()
+                .find(|l| l.starts_with(&format!("LATE: edge {e} ")))
+                .unwrap_or_else(|| panic!("{e} is not listed: {}", r.show()));
+            assert_eq!(line.contains("takes the group off it"), changes, "{line}");
+            assert_eq!(line.contains("No run changes it"), !changes, "{line}");
+        }
+        for e in not_late {
+            assert!(!r.stdout.contains(&e.to_string()), "{e}: {}", r.show());
+        }
+        assert!(r.stdout.contains("; 4 late edge(s)"), "{}", r.show());
         assert!(r.stdout.contains("0 kept"), "{}", r.show());
     }
     assert_eq!(node(&pool, a).await.0, None, "public again");
+    for (e, _, _, then) in late {
+        assert_eq!(owners(&pool, e).await, then, "after the reversal");
+    }
     drop_login(&pool, &role).await;
 }
 

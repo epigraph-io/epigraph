@@ -2390,8 +2390,10 @@ enum Command {
     /// no other row holds that key. The edges stay as they are: one the run
     /// narrowed stays narrow, and so does the author record on it, so a later
     /// public ingest finds the node by its key and not by that record. An edge
-    /// that an ingest wrote late (see `scope-authors`) is listed, not repaired
-    /// (exit 3). A manifest that is cut off is refused. Dry run rolls back.
+    /// that an ingest wrote late (see `scope-authors`) is listed (exit 3), and
+    /// `--apply` takes the group off it only when it lies on another group's
+    /// row; one on a public row stays as it is. A manifest that is cut off is
+    /// refused. Dry run rolls back.
     ReverseScopeAuthors {
         /// The run's manifest.
         #[arg(long)]
