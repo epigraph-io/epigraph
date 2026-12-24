@@ -120,6 +120,11 @@ use std::path::{Path, PathBuf};
 /// visible diff naming the function. That matters more than the total: an
 /// exemption appearing on a READ path is almost always a leak being annotated.
 const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
+    // A WRITE through migration 371's definer on the caller's stamped
+    // transaction, under a savepoint. The viewer it takes is for the ingest's
+    // author record, which `IngestAuthorRepository::publicly_recorded_conn`
+    // splices; only the link the definer wrote is returned.
+    ("agent.rs", "link_conn"),
     ("claim.rs", "find_claims_needing_embeddings"),
     // Its per-space form (backlog a05fa2ba): same population, same reason.
     ("claim_embedding.rs", "find_claims_missing"),
@@ -4166,18 +4171,10 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
-        "link_conn",
-        "WRITE through migration 371's SECURITY DEFINER `epigraph_link_agent_identity` on the \
-         caller's STAMPED transaction: the definer admits only a live instance admin read from \
-         the stamped principal (AIL01), writes one `agent_identity_links` row (no `visibility` / \
-         `owner_group_id`; FORCEd, no application privilege) and its audit row, and returns the \
-         link it wrote. The viewer is spent on the stamp, which the definer reads.",
-    ),
-    (
-        "agent.rs",
         "unlink_conn",
         "WRITE through migration 371's SECURITY DEFINER `epigraph_unlink_agent_identity` on the \
-         caller's STAMPED transaction, gated as `link_conn`; returns the link it ended.",
+         caller's STAMPED transaction: the definer admits only a live instance admin read from \
+         the stamped principal (AIL01). Returns the link it ended.",
     ),
     (
         "agent.rs",
@@ -6621,6 +6618,20 @@ fn call_spends_viewer(region: &str) -> bool {
 /// No entry reads content into a response without the viewer: the review
 /// found nothing to fix. Do not add an entry to make the build pass.
 const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
+    // write, exempt: migration 371's link definer on the caller's stamped transaction and the
+    // savepoint around it. untenanted: `author_key_refusal` reads one `agents` row and returns
+    // only a refusal. The author record is read by `publicly_recorded_conn`, which is spliced.
+    (
+        "agent.rs",
+        "link_conn",
+        &[
+            "Self::author_key_refusal",
+            "sqlx::query(RELEASE).execute",
+            "sqlx::query(ROLLBACK).execute",
+            "sqlx::query(SAVEPOINT).execute",
+            "sqlx::query_as(SELECT).fetch_one",
+        ],
+    ),
     // untenanted: the name matcher over `agents`, whose tiers migration 309's
     // `epigraph_agent_disclosure` (a definer that applies its own audience) gates on the
     // STAMPED session `find` reads on; the viewer reaches the cards and counts it calls next.

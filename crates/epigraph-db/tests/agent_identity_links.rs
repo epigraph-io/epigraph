@@ -183,7 +183,7 @@ async fn link_as(
         None => fixture::public_viewer(pool).await,
     };
     let mut tx = scoped.begin_as(&v).await.expect("stamped tx");
-    let r = AgentIdentityLinkRepository::link_conn(&mut tx, ingest, target, reason).await;
+    let r = AgentIdentityLinkRepository::link_conn(&mut tx, &v, ingest, target, reason).await;
     if r.is_ok() {
         tx.commit().await.expect("commit");
     }
@@ -381,7 +381,8 @@ async fn a_non_admin_is_refused_and_nothing_changes(pool: PgPool) {
         .execute(&mut *conn)
         .await
         .expect("stamp the custodian");
-    let r = AgentIdentityLinkRepository::link_conn(&mut conn, record2, person, "rr").await;
+    let v = viewer(&pool, adm).await;
+    let r = AgentIdentityLinkRepository::link_conn(&mut conn, &v, record2, person, "rr").await;
     assert_eq!(refusal(&r), (RefusalKind::Authority, "AIL01".to_string()));
     sqlx::query("ROLLBACK")
         .execute(&mut *conn)
@@ -458,7 +459,7 @@ async fn a_key_refusal_leaves_nothing_behind_on_a_committed_transaction(pool: Pg
     let scoped = app_pool(&pool).await;
     let v = viewer(&pool, adm).await;
     let mut tx = scoped.begin_as(&v).await.expect("stamped tx");
-    let r = AgentIdentityLinkRepository::link_conn(&mut tx, mismatched, person, "probe").await;
+    let r = AgentIdentityLinkRepository::link_conn(&mut tx, &v, mismatched, person, "probe").await;
     assert_eq!(refusal(&r), (RefusalKind::Input, "AIL03".to_string()));
     assert!(
         message_of(&r).contains("no name- or ORCID-derived author key"),
@@ -479,46 +480,42 @@ async fn a_key_refusal_leaves_nothing_behind_on_a_committed_transaction(pool: Pg
     );
 }
 
-/// An author the document ingest matched on ORCID holds a random key: the
-/// ingest's own record on its `authored` edge is what makes it an author
-/// record, here and on its card.
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_author_the_ingest_recorded_by_orcid_can_be_linked(pool: PgPool) {
-    let adm = admin(&pool).await;
-    let person = human(&pool, "Ada Quill").await;
-    let ing = ingester(&pool).await;
-    let record = Uuid::new_v4();
+/// An author node with a random key, as the ingest makes one it matched on
+/// ORCID: only a name-attached public authorship, and no record of the ingest.
+async fn random_key_author(pool: &PgPool, name: &str) -> Uuid {
+    let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO agents (id, public_key, display_name, key_kind) \
-         VALUES ($1, $2, 'A. Quill', 'seed-derived')",
+         VALUES ($1, $2, $3, 'seed-derived')",
     )
-    .bind(record)
+    .bind(id)
     .bind(
         epigraph_crypto::AgentSigner::generate()
             .public_key()
             .as_slice(),
     )
-    .execute(&pool)
+    .bind(name)
+    .execute(pool)
     .await
     .expect("author node");
-    authored_by_name(&pool, record).await;
-    let r = link_as(&pool, Some(adm), record, person, "same ORCID").await;
-    assert_eq!(
-        refusal(&r),
-        (RefusalKind::Input, "AIL03".to_string()),
-        "CALIBRATION: without the record it is not an author record"
-    );
+    authored_by_name(pool, id).await;
+    id
+}
 
-    let p = paper(&pool, "10.9999/ail.orcid").await;
-    let scoped = app_pool(&pool).await;
-    let v = viewer(&pool, ing).await;
+/// The ingest's own record of `author`, by ORCID, on its `authored` edge to a
+/// fresh paper. Returns the edge.
+async fn recorded_by_orcid(pool: &PgPool, author: Uuid) -> Uuid {
+    let ing = ingester(pool).await;
+    let p = paper(pool, &format!("10.9999/ail.orcid.{}", Uuid::new_v4())).await;
+    let scoped = app_pool(pool).await;
+    let v = viewer(pool, ing).await;
     let mut tx = scoped.begin_as(&v).await.expect("stamped tx");
     epigraph_db::create_ingest_author_edge_if_absent_conn(
         &mut tx,
         None,
         "ingest_document",
         ing,
-        record,
+        author,
         p,
         Some(serde_json::json!({"position": 0, "role": "author"})),
         Some(&epigraph_db::AuthorRecord::Orcid {
@@ -529,7 +526,72 @@ async fn an_author_the_ingest_recorded_by_orcid_can_be_linked(pool: PgPool) {
     .await
     .expect("recorded authorship");
     tx.commit().await.expect("commit");
+    sqlx::query_scalar("SELECT id FROM edges WHERE source_id = $1 AND target_id = $2")
+        .bind(author)
+        .bind(p)
+        .fetch_one(pool)
+        .await
+        .expect("the recording edge")
+}
+
+/// An author the document ingest matched on ORCID holds a random key: the
+/// ingest's own record on its `authored` edge is what makes it an author
+/// record, here and on its card.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_the_ingest_recorded_by_orcid_can_be_linked(pool: PgPool) {
+    let adm = admin(&pool).await;
+    let person = human(&pool, "Ada Quill").await;
+    let record = random_key_author(&pool, "A. Quill").await;
+    let r = link_as(&pool, Some(adm), record, person, "same ORCID").await;
+    assert_eq!(
+        refusal(&r),
+        (RefusalKind::Input, "AIL03".to_string()),
+        "CALIBRATION: without the record it is not an author record"
+    );
+
+    recorded_by_orcid(&pool, record).await;
     link_as(&pool, Some(adm), record, person, "same ORCID")
+        .await
+        .expect("linked");
+    assert_eq!(links_rows(&pool).await, 1);
+}
+
+/// Only a PUBLIC record of the ingest vouches for a random key. One private to
+/// the caller's own group, which the caller reads, is refused as it is for a
+/// caller who cannot see it; a public record beside it is accepted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_record_private_to_the_callers_own_group_does_not_vouch(pool: PgPool) {
+    let adm = admin(&pool).await;
+    let person = human(&pool, "Ada Quill").await;
+    let record = random_key_author(&pool, "A. Quill").await;
+    let edge = recorded_by_orcid(&pool, record).await;
+    let v = viewer(&pool, adm).await;
+    let own = *v.writable_groups().first().expect("the admin's own group");
+    sqlx::query("UPDATE edges SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(edge)
+        .bind(own)
+        .execute(&pool)
+        .await
+        .expect("make the record private");
+    let sees = {
+        let scoped = app_pool(&pool).await;
+        let mut tx = scoped.begin_as(&v).await.expect("stamped tx");
+        epigraph_db::IngestAuthorRepository::recorded_conn(&mut tx, &v, &[record])
+            .await
+            .expect("read the record")
+    };
+    assert_eq!(sees, [record], "CALIBRATION: the caller reads the record");
+
+    let r = link_as(&pool, Some(adm), record, person, "private record").await;
+    assert_eq!(refusal(&r), (RefusalKind::Input, "AIL03".to_string()));
+    assert!(
+        message_of(&r).contains("no author record of its ingest"),
+        "the repository's key arm refused it: {r:?}"
+    );
+    assert_eq!(links_rows(&pool).await, 0);
+
+    recorded_by_orcid(&pool, record).await;
+    link_as(&pool, Some(adm), record, person, "public record")
         .await
         .expect("linked");
     assert_eq!(links_rows(&pool).await, 1);
