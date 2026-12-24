@@ -234,6 +234,43 @@ async fn the_verifier_keeps_the_scope_it_was_given(pool: PgPool) {
     assert!(slots[1].is_some(), "{slots:?}");
 }
 
+/// The verifier's batches are one model call each, in the order of the pairs
+/// it was given. A pair an edge already joins is in none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_verifiers_batches_are_one_call_each(pool: PgPool) {
+    let c = corpus(&pool).await;
+    let joined = (c.open.0, c.mixed.0);
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports')",
+    )
+    .bind(joined.0)
+    .bind(joined.1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The mixed pair is the more similar one, and comes last here.
+    let pairs = [c.open, joined, c.mixed];
+    for (batch_size, batches) in [(1, vec![vec![0], vec![2]]), (10, vec![vec![0, 2]])] {
+        let model = Recorder::register_with(None, true);
+        let config = RerankConfig {
+            scope: ClaimScope::Corpus,
+            batch_size,
+            ..model.config()
+        };
+        let verifier = RerankBridgesClient::with_config(pool.clone(), config);
+        assert_eq!(verifier.batches(&pairs).await.unwrap(), batches);
+        // The first call is repeated after its rate limit; the next is not.
+        for (i, calls) in batches.iter().zip([2, 1]) {
+            let batch: Vec<_> = i.iter().map(|&i| pairs[i]).collect();
+            let report = verifier.verify_reporting(&batch).await.unwrap();
+            assert_eq!(report.model_calls, calls);
+            assert_eq!(report.slots.len(), batch.len());
+        }
+        assert_eq!(model.prompts().len(), batches.len() + 1);
+    }
+}
+
 /// The claims are read again before the call: a pair whose end was retired
 /// after the candidate read is left out, and the answer about "pair 0" is then
 /// about the first pair that WAS sent.

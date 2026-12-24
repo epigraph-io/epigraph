@@ -19,8 +19,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::rerank::{
-    find_candidates_from_table, rerank_candidates, ClaimScope, PerPairVerdict, RerankConfig,
-    RerankSummary,
+    candidates::CandidatePair, find_candidates_from_table, rerank_candidates, ClaimScope,
+    PerPairVerdict, RerankConfig,
 };
 
 /// Wraps the Phase 7 reranker as a [`VerifierClient`].
@@ -64,6 +64,62 @@ impl RerankBridgesClient {
     pub fn with_config(pool: PgPool, mut config: RerankConfig) -> Self {
         config.dry_run = true;
         Self { pool, config }
+    }
+
+    /// The pairs the reranker would send, with their claims' text.
+    async fn read_candidates(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<CandidatePair>> {
+        // Canonical-order dedup before insertion: the reranker's internal
+        // similarity-DESC sort is stable, but it would otherwise see (a,b)
+        // and (b,a) as two distinct rows and burn tokens twice.
+        let mut canon: Vec<(Uuid, Uuid)> = pairs.iter().map(|&(a, b)| ordered(a, b)).collect();
+        canon.sort_unstable();
+        canon.dedup();
+
+        let table = format!("matcher_verify_{}", Uuid::new_v4().simple());
+        // The scratch table is a TEMP table, read in the session that created
+        // it. A regular table would need CREATE on a schema, which neither the
+        // application role nor the maintenance login holds (by design), and a
+        // TEMP table is invisible to any other pooled connection — so the
+        // create, the insert and the candidate read all run on ONE transaction.
+        // A transaction rather than a bare acquired connection because only a
+        // transaction keeps one server session behind a transaction-mode
+        // pooler (`EPIGRAPH_SESSION_GUC_MODE=transaction`). The maintenance
+        // bypass is keyed on the login (`session_user`), so it holds here as on
+        // any other statement on this pool.
+        //
+        // `ON COMMIT DROP` removes the table on commit, and a `?` below drops
+        // `tx`, which rolls back and removes it too: no exit path leaves it
+        // behind, and nothing has to remember to drop it. The transaction ends
+        // before the LLM calls, so it is never held open across them.
+        let (sources, targets): (Vec<Uuid>, Vec<Uuid>) = canon.iter().copied().unzip();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "CREATE TEMP TABLE {table} \
+             (source_id uuid NOT NULL, target_id uuid NOT NULL) ON COMMIT DROP"
+        ))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "INSERT INTO {table} (source_id, target_id) \
+             SELECT * FROM unnest($1::uuid[], $2::uuid[])"
+        ))
+        .bind(&sources)
+        .bind(&targets)
+        .execute(&mut *tx)
+        .await?;
+        let candidates = find_candidates_from_table(&mut tx, &table, &self.config)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        tx.commit().await?;
+        Ok(candidates)
+    }
+}
+
+fn ordered(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
     }
 }
 
@@ -165,7 +221,6 @@ fn unanswered_pairs(
     sent: &[(Uuid, Uuid)],
     per_pair_verdicts: &[PerPairVerdict],
 ) -> Vec<(Uuid, Uuid)> {
-    let ordered = |a: Uuid, b: Uuid| if a < b { (a, b) } else { (b, a) };
     let answered: HashSet<(Uuid, Uuid)> = per_pair_verdicts
         .iter()
         .map(|v| ordered(v.source_id, v.target_id))
@@ -174,55 +229,6 @@ fn unanswered_pairs(
         .copied()
         .filter(|&(a, b)| !answered.contains(&ordered(a, b)))
         .collect()
-}
-
-/// Did this rerank call reach the model for at least one pair and come back
-/// with a usable answer for **none** of them?
-///
-/// That is an outage, not a finding, and it must not be reported as a run of
-/// `None`s. `rerank_inner`'s LLM-failure arm does `continue`, not `return Err`,
-/// so a total provider failure returns `Ok` with an empty `per_pair_verdicts` —
-/// which post-fix means every pair is skipped, nothing is written, the pipeline
-/// returns `Ok`, and `cross_source_sweep` would go on to stamp
-/// `last_match_scan_at` on every seed and exit 0. Seven days of seeds
-/// black-holed by a successful-looking sweep. This has already been observed in
-/// prod as `401 Unauthorized` on every verifier call while the process still
-/// exited 0 with well-formed JSON — `cross-source-sweep-nightly.sh` currently
-/// greps stderr for auth strings to catch it, a heuristic this check replaces
-/// structurally.
-///
-/// `candidates_evaluated` is the count that survived
-/// `find_candidates_from_table`, so pairs dropped **before** the model — already
-/// edged (the routine, high-volume case on a re-run), no embedding, or
-/// `limit`-truncated — are not counted here. A fully already-linked corpus
-/// therefore yields `candidates_evaluated == 0` and is *not* flagged: the sweep
-/// legitimately had nothing to ask, and must still stamp its seeds or it would
-/// re-scan the same window forever. The predicate fires only when the model was
-/// genuinely asked and genuinely said nothing usable.
-///
-/// A *partial* failure is deliberately not flagged: some real answers came back,
-/// those are findings, and the unanswered remainder is reported through
-/// `RunReport::unanswered_pairs`, whose seeds the sweep leaves unstamped so the
-/// next one asks again. An honest batch of `valid: false` answers is
-/// likewise not flagged — `rerank_inner` pushes rejections into
-/// `per_pair_verdicts` too, so "the model said no to everything" is a result,
-/// not an outage.
-///
-/// **Known wedge, accepted deliberately.** A *persistent* malformed-response
-/// mode — every answer dropped by
-/// [`crate::rerank::prompt::parse_validation_response`] because the
-/// `relationship` is out of vocabulary or the `strength` is outside
-/// `[0.3, 1.0]` — also leaves `per_pair_verdicts` empty and so fires this
-/// predicate. That is intended: a model emitting only unusable answers is
-/// malfunctioning. But because the error aborts the run *upstream* of the
-/// `last_match_scan_at` stamp, the sweep will retry the same seed window every
-/// night until an operator intervenes. Loud-and-stuck is the deliberate choice
-/// over silent-and-advancing; the alternative — telling a transport failure
-/// apart from a parse failure — is not derivable from `RerankSummary::errors`
-/// (the whole-batch arm adds `batch.len()` at once, the parse-drop path adds one
-/// per unanswered index) and would need a new field on the summary.
-pub fn is_total_verifier_outage(summary: &RerankSummary) -> bool {
-    summary.candidates_evaluated > 0 && summary.per_pair_verdicts.is_empty()
 }
 
 #[async_trait]
@@ -235,57 +241,7 @@ impl VerifierClient for RerankBridgesClient {
         if pairs.is_empty() {
             return Ok(VerifyReport::default());
         }
-
-        // Canonical-order dedup before insertion: the reranker's internal
-        // similarity-DESC sort is stable, but it would otherwise see (a,b)
-        // and (b,a) as two distinct rows and burn tokens twice.
-        let mut canon: Vec<(Uuid, Uuid)> = pairs
-            .iter()
-            .map(|(a, b)| if a < b { (*a, *b) } else { (*b, *a) })
-            .collect();
-        canon.sort_unstable();
-        canon.dedup();
-
-        let table = format!("matcher_verify_{}", Uuid::new_v4().simple());
-        // The scratch table is a TEMP table, read in the session that created
-        // it. A regular table would need CREATE on a schema, which neither the
-        // application role nor the maintenance login holds (by design), and a
-        // TEMP table is invisible to any other pooled connection — so the
-        // create, the insert and the candidate read all run on ONE transaction.
-        // A transaction rather than a bare acquired connection because only a
-        // transaction keeps one server session behind a transaction-mode
-        // pooler (`EPIGRAPH_SESSION_GUC_MODE=transaction`). The maintenance
-        // bypass is keyed on the login (`session_user`), so it holds here as on
-        // any other statement on this pool.
-        //
-        // `ON COMMIT DROP` removes the table on commit, and a `?` below drops
-        // `tx`, which rolls back and removes it too: no exit path leaves it
-        // behind, and nothing has to remember to drop it. The transaction ends
-        // before the LLM calls, so it is never held open across them.
-        let (sources, targets): (Vec<Uuid>, Vec<Uuid>) = canon.iter().copied().unzip();
-        let candidates = {
-            let mut tx = self.pool.begin().await?;
-            sqlx::query(&format!(
-                "CREATE TEMP TABLE {table} \
-                 (source_id uuid NOT NULL, target_id uuid NOT NULL) ON COMMIT DROP"
-            ))
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(&format!(
-                "INSERT INTO {table} (source_id, target_id) \
-                 SELECT * FROM unnest($1::uuid[], $2::uuid[])"
-            ))
-            .bind(&sources)
-            .bind(&targets)
-            .execute(&mut *tx)
-            .await?;
-            let candidates = find_candidates_from_table(&mut tx, &table, &self.config)
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?;
-            tx.commit().await?;
-            candidates
-        };
-
+        let candidates = self.read_candidates(pairs).await?;
         let sent: Vec<(Uuid, Uuid)> = candidates
             .iter()
             .map(|c| (c.source_id, c.target_id))
@@ -294,25 +250,30 @@ impl VerifierClient for RerankBridgesClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        // Fail loudly BEFORE handing the pipeline a vector of `None`s it would
-        // (correctly) skip and the sweep would (incorrectly) read as "the
-        // corpus stopped matching". See `is_total_verifier_outage`.
-        if is_total_verifier_outage(&summary) {
-            anyhow::bail!(
-                "verifier outage: the reranker sent {} candidate pair(s) to the model \
-                 and got a usable answer for none of them ({} error(s) recorded). \
-                 Refusing to report this as \"no matches\" — a run of no-answers here \
-                 would skip every pair, write nothing, and still stamp every seed as \
-                 scanned.",
-                summary.candidates_evaluated,
-                summary.errors
-            );
-        }
-
         Ok(VerifyReport {
             unanswered: unanswered_pairs(&sent, &summary.per_pair_verdicts),
+            model_calls: summary.model_calls,
             slots: align_verdicts(pairs, summary.per_pair_verdicts),
         })
+    }
+
+    /// The pairs the reranker would send, `batch_size` at a time, so that each
+    /// batch is one model call.
+    async fn batches(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Vec<usize>>> {
+        let mut to_send: HashSet<(Uuid, Uuid)> = self
+            .read_candidates(pairs)
+            .await?
+            .iter()
+            .map(|c| ordered(c.source_id, c.target_id))
+            .collect();
+        // `remove`: a pair listed twice is sent once.
+        let indices: Vec<usize> = (0..pairs.len())
+            .filter(|&i| to_send.remove(&ordered(pairs[i].0, pairs[i].1)))
+            .collect();
+        Ok(indices
+            .chunks(self.config.batch_size)
+            .map(<[usize]>::to_vec)
+            .collect())
     }
 }
 
@@ -400,64 +361,6 @@ mod tests {
         assert!(
             !crate::rerank::candidates::VALID_RELATIONSHIPS.contains(&REJECTED_RELATIONSHIP),
             "REJECTED_RELATIONSHIP leaked into VALID_RELATIONSHIPS"
-        );
-    }
-
-    /// A total LLM failure must NOT be laundered into "the corpus stopped
-    /// matching". `rerank_inner`'s failure arm `continue`s, so the summary comes
-    /// back `Ok` with pairs sent and zero verdicts; post-fix that would skip
-    /// every pair, write nothing, and let the sweep stamp every seed as scanned
-    /// while exiting 0.
-    #[test]
-    fn pairs_sent_to_the_model_with_zero_answers_is_an_outage() {
-        let summary = RerankSummary {
-            candidates_evaluated: 10,
-            errors: 10,
-            per_pair_verdicts: Vec::new(),
-            ..Default::default()
-        };
-        assert!(
-            is_total_verifier_outage(&summary),
-            "10 pairs asked, 0 answered is an outage, not a corpus signal"
-        );
-    }
-
-    /// The routine case this must NOT fire on: every pair was filtered out
-    /// before the model (already edged / no embedding / `limit`), so nothing was
-    /// asked and nothing could be answered. Flagging it would fail the sweep
-    /// every night on an already-linked corpus AND wedge it re-scanning the same
-    /// seed window forever, because the `last_match_scan_at` stamp is downstream
-    /// of the error.
-    #[test]
-    fn a_corpus_with_nothing_left_to_ask_is_not_an_outage() {
-        let summary = RerankSummary {
-            candidates_evaluated: 0,
-            errors: 0,
-            per_pair_verdicts: Vec::new(),
-            ..Default::default()
-        };
-        assert!(
-            !is_total_verifier_outage(&summary),
-            "no pair reached the model, so there is no verifier failure to report"
-        );
-    }
-
-    /// A partial failure is a real result plus a shortfall, not an outage: the
-    /// answers that did arrive are findings and must be acted on. The
-    /// unanswered remainder is reported via `RunReport::unanswered_pairs`.
-    #[test]
-    fn a_partial_batch_failure_is_not_an_outage() {
-        let a = Uuid::new_v4();
-        let b = Uuid::new_v4();
-        let summary = RerankSummary {
-            candidates_evaluated: 10,
-            errors: 9,
-            per_pair_verdicts: vec![per_pair(a, b, true)],
-            ..Default::default()
-        };
-        assert!(
-            !is_total_verifier_outage(&summary),
-            "one real answer means the model was reachable; do not fail the run"
         );
     }
 

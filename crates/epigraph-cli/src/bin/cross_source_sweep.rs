@@ -16,11 +16,13 @@
 use async_trait::async_trait;
 use clap::Parser;
 use epigraph_cli::cross_source_recent::{
-    parse_window, select_due_seeds, select_recent_seeds, sweep_seeds, SweepInputs, DEFAULT_WINDOW,
+    parse_window, select_due_seeds, select_recent_seeds, sweep_seeds, SweepInputs,
+    DEFAULT_MAX_MODEL_CALLS, DEFAULT_WINDOW,
 };
 use epigraph_cli::matching_client::RerankBridgesClient;
 use epigraph_engine::matching::calibration::MatcherConfig;
 use epigraph_engine::matching::verifier::{Verdict, VerifierClient};
+use std::num::NonZeroUsize;
 use uuid::Uuid;
 
 /// Stub verifier for `--count-only`: **no answer** for every pair, so the band
@@ -80,6 +82,15 @@ struct Args {
     /// without `--recent`.
     #[arg(long, default_value = DEFAULT_WINDOW, value_parser = parse_window)]
     window: std::time::Duration,
+
+    /// Start no further batch once the run has made this many verifier model
+    /// calls (up to 10 pairs each; a call repeated after a rate limit counts
+    /// and can take the run one over). Pairs are taken seed by seed. The run
+    /// then ends normally: it says so on stderr and in the report
+    /// (`model_call_cap_reached`, `unasked`), and the seeds it did not finish
+    /// stay due for the next one.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_MODEL_CALLS)]
+    max_model_calls: NonZeroUsize,
 
     /// Run the pipeline without writing CORROBORATES edges. Match-candidate
     /// rows are still written so admins can review.
@@ -223,9 +234,18 @@ async fn main() -> anyhow::Result<()> {
             auto_promote,
             probe_embedder,
             stamp: !args.count_only,
+            max_model_calls: args.max_model_calls.get(),
         },
     )
     .await?;
+    if !report.unasked_pairs.is_empty() {
+        eprintln!(
+            "cross_source_sweep: stopped at the cap of {} model calls (--max-model-calls); \
+             {} pair(s) not asked about, their seeds stay due",
+            args.max_model_calls,
+            report.unasked_pairs.len()
+        );
+    }
 
     println!(
         "{}",
@@ -268,8 +288,8 @@ async fn main() -> anyhow::Result<()> {
             // reranker's pre-LLM query drops pairs that already carry an edge
             // while the pipeline does not, so a re-run over an already-linked
             // corpus lands a large routine baseline here. A total verifier
-            // outage is a hard error instead (see matching_client's
-            // `is_total_verifier_outage`): `run_pipeline` propagates it, so the
+            // outage is a hard error instead (see the engine's
+            // `is_verifier_outage`): `run_pipeline` returns it, so the
             // run exits nonzero and never reaches the `last_match_scan_at`
             // stamp above.
             "skipped_no_verdict": report.skipped_no_verdict,
@@ -277,6 +297,13 @@ async fn main() -> anyhow::Result<()> {
             // answer. Their seeds are left unstamped, so the next sweep asks
             // again.
             "unanswered": report.unanswered_pairs.len(),
+            // Verifier model calls, the cap on them, whether the run stopped
+            // there, and the pairs it did not get to. Those are in no counter
+            // above, and their seeds are left unstamped.
+            "model_calls":            report.model_calls,
+            "max_model_calls":        args.max_model_calls,
+            "model_call_cap_reached": !report.unasked_pairs.is_empty(),
+            "unasked":                report.unasked_pairs.len(),
             "apply":         auto_promote,
             "count_only":    args.count_only,
             "recent":        args.recent,
@@ -289,6 +316,24 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cap has a default, is stated in the help, and cannot be zero: such a
+    /// run would never finish a seed.
+    #[test]
+    fn the_cap_on_model_calls_is_a_flag_with_a_default() {
+        let cap = |argv: &[&str]| {
+            Args::try_parse_from([&["cross_source_sweep"], argv].concat())
+                .map(|a| a.max_model_calls.get())
+        };
+        assert_eq!(cap(&[]).unwrap(), 100);
+        assert_eq!(cap(&["--max-model-calls", "7"]).unwrap(), 7);
+        assert!(cap(&["--max-model-calls", "0"]).is_err());
+        let help = <Args as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--max-model-calls <N>"), "{help}");
+        assert!(help.contains("[default: 100]"), "{help}");
+    }
 
     /// Link 1 of 2 for "`--count-only` writes no `match_candidates` row":
     /// the stub answers **nothing** for every pair it is handed.

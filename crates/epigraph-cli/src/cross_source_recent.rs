@@ -39,6 +39,7 @@
 //! a test can drive exactly what the binary runs with a mock verifier.
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,6 +54,10 @@ use uuid::Uuid;
 
 /// The `--window` default: one day.
 pub const DEFAULT_WINDOW: &str = "1d";
+
+/// The `--max-model-calls` default. A run that would need more stops there and
+/// leaves the seeds it did not finish due, so the next run goes on with them.
+pub const DEFAULT_MAX_MODEL_CALLS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 
 /// The structural marker for a status claim. Like `telemetry`, it is now one
 /// of [`STATUS_CLAIM_LABELS`]' generic entries (backlog 093a17b1); kept here
@@ -187,10 +192,12 @@ pub struct SweepInputs {
     pub auto_promote: bool,
     pub probe_embedder: Option<Arc<dyn EmbeddingService>>,
     /// Stamp `last_match_scan_at` on the seeds after a successful run, except
-    /// the seeds of a pair the verifier left unanswered. False
+    /// the seeds of a pair the verifier left unanswered or did not reach. False
     /// only for `--count-only`, an analysis run that must not hide the seeds
     /// from the next real sweep.
     pub stamp: bool,
+    /// [`RunInputs::max_model_calls`].
+    pub max_model_calls: usize,
 }
 
 /// Run the matcher over `seeds`, then (when `inputs.stamp`) stamp them so the
@@ -198,7 +205,8 @@ pub struct SweepInputs {
 /// failed run leaves its seeds due. So is a seed of a pair the verifier was
 /// asked about and did not answer (`RunReport::unanswered_pairs`): stamping it
 /// would drop that pair from `--recent` for good and from the default sweep
-/// for 7 days. The blockers and the pair scorer both read
+/// for 7 days. The same holds for a pair the run did not reach before its cap
+/// on model calls (`RunReport::unasked_pairs`). The blockers and the pair scorer both read
 /// on `scorer`, the sweep's maintenance session (its connection and bypass
 /// viewer together).
 ///
@@ -219,18 +227,20 @@ pub async fn sweep_seeds(
             verifier: inputs.verifier,
             auto_promote: inputs.auto_promote,
             probe_embedder: inputs.probe_embedder,
+            max_model_calls: inputs.max_model_calls,
         },
     )
     .await?;
-    let unanswered: HashSet<Uuid> = report
+    let unfinished: HashSet<Uuid> = report
         .unanswered_pairs
         .iter()
+        .chain(&report.unasked_pairs)
         .flat_map(|&(a, b)| [a, b])
         .collect();
     let scanned: Vec<Uuid> = seeds
         .iter()
         .copied()
-        .filter(|id| !unanswered.contains(id))
+        .filter(|id| !unfinished.contains(id))
         .collect();
     if inputs.stamp && !scanned.is_empty() {
         sqlx::query("UPDATE claims SET last_match_scan_at = now() WHERE id = ANY($1)")

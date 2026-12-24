@@ -107,6 +107,8 @@ pub struct RerankSummary {
     /// verdict in it, or an entry in it that names no pair of the batch.
     /// Usable verdicts of such a batch are still acted on.
     pub batches_lost: usize,
+    /// Model calls made, the one repeated after a rate limit included.
+    pub model_calls: usize,
     /// Wall-clock duration of the rerank loop.
     pub duration_ms: u128,
     /// First accepted pair whose relationship is `contradicts`.
@@ -955,6 +957,7 @@ async fn ask(
         if pairs.is_empty() {
             return (pairs, Ok(serde_json::Value::Null));
         }
+        summary.model_calls += 1;
         match llm.complete_json(&build_validation_prompt(&pairs)).await {
             Ok(json) => return (pairs, Ok(json)),
             Err(LlmError::RateLimited { retry_after_secs }) if may_wait => {

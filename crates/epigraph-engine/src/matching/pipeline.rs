@@ -15,11 +15,14 @@ use crate::matching::blocker::{
 use crate::matching::calibration::MatcherConfig;
 use crate::matching::policy::{ActOutcome, Policy, PolicyAction};
 use crate::matching::scorer::{score_pair, MatchFeatures};
-use crate::matching::verifier::{map_relationship, MatchVerdict, VerifierClient, VerifyReport};
+use crate::matching::verifier::{
+    is_verifier_outage, map_relationship, MatchVerdict, VerifierClient, VerifyReport,
+};
 use epigraph_db::repos::match_candidate::MatchCandidateRepo;
 use epigraph_db::MaintenanceSession;
 use epigraph_embeddings::EmbeddingService;
 use sqlx::PgPool;
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -32,6 +35,10 @@ pub struct RunInputs {
     /// [`StanceProbeBlocker`] to the union; it must embed into the same space
     /// as `claims.embedding`. `None` runs the neighbourhood blockers only.
     pub probe_embedder: Option<Arc<dyn EmbeddingService>>,
+    /// No batch is started once the verifier has made this many model calls
+    /// ([`VerifyReport::model_calls`]). A call repeated after a rate limit
+    /// counts, so the last batch can take the run one over.
+    pub max_model_calls: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -79,12 +86,18 @@ pub struct RunReport {
     /// which is consistent with both a verifier problem and an already-linked
     /// corpus; this counter cannot tell them apart. Total verifier silence is
     /// alarmed at the seam that *can* tell them apart — see
-    /// `epigraph_cli::matching_client::is_total_verifier_outage`.
+    /// [`is_verifier_outage`].
     pub skipped_no_verdict: usize,
     /// The pairs among those that WERE sent to the model and got no usable
     /// answer ([`VerifyReport::unanswered`]). The sweep does not stamp their
     /// seeds, so the next one asks again.
     pub unanswered_pairs: Vec<(Uuid, Uuid)>,
+    /// Pairs left when the run reached [`RunInputs::max_model_calls`]; empty
+    /// when it did not. They are in none of the other outcome counters, and
+    /// their seeds stay due.
+    pub unasked_pairs: Vec<(Uuid, Uuid)>,
+    /// Model calls the verifier made.
+    pub model_calls: usize,
     /// Whether the stance-probe stage ran (an embedder was supplied).
     pub stance_probe_enabled: bool,
     /// Seeds, probe texts and skipped seeds of the stance-probe stage.
@@ -200,29 +213,62 @@ pub async fn run_pipeline(
     let decided = MatchCandidateRepo::new(pool.clone())
         .decided_pairs(&keys)
         .await?;
-    let (mid_pairs, mid_features): (Vec<_>, Vec<_>) = mid_pairs
+    let mut undecided: Vec<((Uuid, Uuid), MatchFeatures)> = mid_pairs
         .into_iter()
         .zip(mid_features)
         .filter(|(pair, _)| !decided.contains(&ordered(*pair)))
-        .unzip();
-    already_decided += keys.len() - mid_pairs.len();
+        .collect();
+    already_decided += keys.len() - undecided.len();
+    // Seed by seed, in the order given: a run that stops at its cap has then
+    // finished its first seeds, rather than a part of every seed.
+    let position: HashMap<Uuid, usize> = inputs
+        .seeds
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, i))
+        .collect();
+    let first_seed = |(a, b): (Uuid, Uuid)| {
+        let of = |id| position.get(&id).copied().unwrap_or(usize::MAX);
+        of(a).min(of(b))
+    };
+    undecided.sort_by_key(|(pair, _)| first_seed(*pair));
+    let (mid_pairs, mid_features): (Vec<_>, Vec<_>) = undecided.into_iter().unzip();
 
-    // Second pass: verifier batch + policy dispatch for mid-band.
+    // Second pass: verifier + policy dispatch for mid-band, batch by batch. The
+    // verdicts of a batch are written before the next one is asked about, so a
+    // run that stops part way keeps the ones it has.
     let mut unanswered_pairs = Vec::new();
-    if !mid_pairs.is_empty() {
+    let mut unasked_pairs = Vec::new();
+    let mut model_calls = 0usize;
+    let mut answered = 0usize;
+    let batches = if mid_pairs.is_empty() {
+        Vec::new()
+    } else {
+        inputs.verifier.batches(&mid_pairs).await?
+    };
+    // A pair in no batch is one the verifier would not ask about.
+    skipped_no_verdict += mid_pairs.len() - batches.iter().map(Vec::len).sum::<usize>();
+    for batch in batches {
+        let batch_pairs: Vec<(Uuid, Uuid)> = batch.iter().map(|&i| mid_pairs[i]).collect();
+        if model_calls >= inputs.max_model_calls {
+            unasked_pairs.extend(batch_pairs);
+            continue;
+        }
         let VerifyReport {
             slots: verdicts,
             unanswered,
-        } = inputs.verifier.verify_reporting(&mid_pairs).await?;
-        unanswered_pairs = unanswered;
-        if verdicts.len() != mid_pairs.len() {
+            model_calls: calls,
+        } = inputs.verifier.verify_reporting(&batch_pairs).await?;
+        model_calls += calls;
+        unanswered_pairs.extend(unanswered);
+        if verdicts.len() != batch_pairs.len() {
             anyhow::bail!(
                 "verifier returned {} verdict slots for {} pairs — alignment violated",
                 verdicts.len(),
-                mid_pairs.len()
+                batch_pairs.len()
             );
         }
-        for ((pair, slot), features) in mid_pairs.into_iter().zip(verdicts).zip(mid_features) {
+        for (i, slot) in batch.into_iter().zip(verdicts) {
             // No answer is not a verdict. Skip the pair completely: no upsert,
             // no `patch_verdict`, no edge. Whatever a previous run stored stays
             // stored. Writing anything here is the defect — the placeholder
@@ -233,8 +279,9 @@ pub async fn run_pipeline(
                 skipped_no_verdict += 1;
                 continue;
             };
+            answered += 1;
             let mv = map_relationship(&verdict.relationship, verdict.strength);
-            let (a, b) = pair;
+            let (a, b) = mid_pairs[i];
             let (action, counter) = match mv {
                 MatchVerdict::Same | MatchVerdict::Paraphrase => {
                     (PolicyAction::AutoPromote, &mut promoted)
@@ -244,11 +291,22 @@ pub async fn run_pipeline(
                     (PolicyAction::Reject, &mut rejected)
                 }
             };
-            match policy.act(action, a, b, &features, Some(verdict)).await? {
+            match policy
+                .act(action, a, b, &mid_features[i], Some(verdict))
+                .await?
+            {
                 ActOutcome::Recorded => *counter += 1,
                 ActOutcome::AlreadyDecided => already_decided += 1,
             }
         }
+    }
+    if is_verifier_outage(answered, unanswered_pairs.len()) {
+        anyhow::bail!(
+            "verifier outage: the reranker sent {} candidate pair(s) to the model and got \
+             a usable answer for none of them. Refusing to report this as \"no matches\": \
+             the seeds stay due.",
+            unanswered_pairs.len()
+        );
     }
 
     // When not auto-promoting, every AutoPromote/WriteContradicts decision
@@ -275,6 +333,8 @@ pub async fn run_pipeline(
         verdict_writes_suppressed: policy.verdict_writes_suppressed(),
         skipped_no_verdict,
         unanswered_pairs,
+        unasked_pairs,
+        model_calls,
         stance_probe_enabled,
         stance_probe,
         probe_retrieved_pairs: block_stats.probe_retrieved,

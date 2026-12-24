@@ -20,6 +20,7 @@
 //! * with the matcher's gate turned off (`exclude_labels = []`, which also
 //!   turns off its `event` filter) the matcher-only drops come back, while
 //!   the status claims and the unembedded claim stay out;
+//! * a seed the run did not reach before its cap on model calls stays due;
 //! * a pair the verifier was asked about and did not answer keeps its seed
 //!   due, while the seed of an answered pair is stamped;
 //! * neither seed selection (`--recent` nor the default sweep's) takes a
@@ -214,6 +215,7 @@ async fn recent_drain_finds_a_fresh_contradiction_then_stamps_it(pool: PgPool) {
             verifier: Box::new(AlwaysContradictsVerifier),
             auto_promote: true,
             probe_embedder: None,
+            max_model_calls: usize::MAX,
             stamp: true,
         },
     )
@@ -526,6 +528,7 @@ async fn the_default_sweep_waits_for_a_claims_embedding(pool: PgPool) {
             verifier: Box::new(AlwaysContradictsVerifier),
             auto_promote: false,
             probe_embedder: None,
+            max_model_calls: usize::MAX,
             stamp: true,
         },
     )
@@ -577,45 +580,49 @@ impl VerifierClient for PartlyFailingVerifier {
         Ok(VerifyReport {
             slots: self.verify(pairs).await?,
             unanswered,
+            model_calls: 1,
         })
     }
+}
+
+/// Two fresh claims, each with one match of its own.
+async fn two_matched_seeds(pool: &PgPool) -> [Uuid; 2] {
+    let mut seeds = Vec::new();
+    // Two seed/peer pairs whose embeddings are orthogonal to each other,
+    // each peer already scanned, each side from its own source.
+    for (axis, dois) in [(0, ["10.1/a1", "10.1/a2"]), (1, ["10.1/b1", "10.1/b2"])] {
+        for (doi, stamped) in dois.into_iter().zip([true, false]) {
+            let agent = insert_agent(pool).await;
+            let id = insert_claim(
+                pool,
+                Claim {
+                    paper_doi: doi,
+                    stamped,
+                    ..Claim::fresh(agent)
+                },
+            )
+            .await;
+            let mut v = vec!["0"; 1536];
+            v[axis] = "1";
+            sqlx::query("UPDATE claims SET embedding = $2::vector WHERE id = $1")
+                .bind(id)
+                .bind(format!("[{}]", v.join(",")))
+                .execute(pool)
+                .await
+                .expect("embedding");
+            if !stamped {
+                seeds.push(id);
+            }
+        }
+    }
+    [seeds[0], seeds[1]]
 }
 
 /// A partial verifier failure leaves the seed of the unanswered pair due, so
 /// the next drain asks again; the seed whose pair was answered is stamped.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_seed_with_an_unanswered_pair_stays_due(pool: PgPool) {
-    let [answered, unanswered] = {
-        let mut seeds = Vec::new();
-        // Two seed/peer pairs whose embeddings are orthogonal to each other,
-        // each peer already scanned, each side from its own source.
-        for (axis, dois) in [(0, ["10.1/a1", "10.1/a2"]), (1, ["10.1/b1", "10.1/b2"])] {
-            for (doi, stamped) in dois.into_iter().zip([true, false]) {
-                let agent = insert_agent(&pool).await;
-                let id = insert_claim(
-                    &pool,
-                    Claim {
-                        paper_doi: doi,
-                        stamped,
-                        ..Claim::fresh(agent)
-                    },
-                )
-                .await;
-                let mut v = vec!["0"; 1536];
-                v[axis] = "1";
-                sqlx::query("UPDATE claims SET embedding = $2::vector WHERE id = $1")
-                    .bind(id)
-                    .bind(format!("[{}]", v.join(",")))
-                    .execute(&pool)
-                    .await
-                    .expect("embedding");
-                if !stamped {
-                    seeds.push(id);
-                }
-            }
-        }
-        [seeds[0], seeds[1]]
-    };
+    let [answered, unanswered] = two_matched_seeds(&pool).await;
     let eligibility = served_config().eligibility;
     let mut seeds = select_recent_seeds(&pool, DAY, 200, &eligibility)
         .await
@@ -641,6 +648,7 @@ async fn a_seed_with_an_unanswered_pair_stays_due(pool: PgPool) {
             }),
             auto_promote: true,
             probe_embedder: None,
+            max_model_calls: usize::MAX,
             stamp: true,
         },
     )
@@ -656,4 +664,71 @@ async fn a_seed_with_an_unanswered_pair_stays_due(pool: PgPool) {
         .await
         .expect("select");
     assert_eq!(due, vec![unanswered], "only the unanswered seed stays due");
+}
+
+/// One pair per batch, one model call per batch, every answer a contradiction.
+struct OnePairPerCall;
+
+#[async_trait]
+impl VerifierClient for OnePairPerCall {
+    async fn verify(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Option<Verdict>>> {
+        AlwaysContradictsVerifier.verify(pairs).await
+    }
+
+    async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
+        Ok(VerifyReport {
+            slots: self.verify(pairs).await?,
+            model_calls: 1,
+            ..VerifyReport::default()
+        })
+    }
+
+    async fn batches(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Vec<usize>>> {
+        Ok((0..pairs.len()).map(|i| vec![i]).collect())
+    }
+}
+
+/// A seed the run did not reach before its cap on model calls stays due, and
+/// the next run finishes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seed_beyond_the_cap_on_model_calls_stays_due(pool: PgPool) {
+    two_matched_seeds(&pool).await;
+    let eligibility = served_config().eligibility;
+    let mut due = select_recent_seeds(&pool, DAY, 200, &eligibility)
+        .await
+        .expect("select");
+    assert_eq!(due.len(), 2, "CALIBRATION: both fresh claims are due");
+
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    for unasked in [1, 0] {
+        let mut session = scoped
+            .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+            .await
+            .expect("maintenance session");
+        let report = sweep_seeds(
+            &pool,
+            &mut session,
+            &due,
+            SweepInputs {
+                cfg: mid_band_config(),
+                verifier: Box::new(OnePairPerCall),
+                auto_promote: true,
+                probe_embedder: None,
+                stamp: true,
+                max_model_calls: 1,
+            },
+        )
+        .await
+        .expect("sweep");
+        assert_eq!(
+            (report.promoted, report.unasked_pairs.len()),
+            (1, unasked),
+            "{report:?}"
+        );
+        let left = select_recent_seeds(&pool, DAY, 200, &eligibility)
+            .await
+            .expect("select");
+        assert_eq!(left, due[1..], "the first seed is stamped, the rest is due");
+        due = left;
+    }
 }

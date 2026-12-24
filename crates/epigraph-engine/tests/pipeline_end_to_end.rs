@@ -11,8 +11,11 @@ use async_trait::async_trait;
 use epigraph_db::repos::match_candidate::MatchCandidateRepo;
 use epigraph_engine::matching::calibration::MatcherConfig;
 use epigraph_engine::matching::pipeline::{run_pipeline, RunInputs, RunReport};
-use epigraph_engine::matching::verifier::{Verdict, VerifierClient, REJECTED_RELATIONSHIP};
+use epigraph_engine::matching::verifier::{
+    Verdict, VerifierClient, VerifyReport, REJECTED_RELATIONSHIP,
+};
 use sqlx::PgPool;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 #[path = "viewer_fixture.rs"]
@@ -205,6 +208,7 @@ async fn high_band_pair_is_verified_not_blindly_corroborated(pool: PgPool) {
         }),
         auto_promote: true,
         probe_embedder: None,
+        max_model_calls: usize::MAX,
     };
     run_bypass(&pool, inputs).await.expect("pipeline");
 
@@ -297,6 +301,7 @@ async fn high_band_pair_verified_then_promotes_and_corroborates(pool: PgPool) {
         verifier: Box::new(AlwaysSameVerifier),
         auto_promote: true,
         probe_embedder: None,
+        max_model_calls: usize::MAX,
     };
     let report = run_bypass(&pool, inputs).await.expect("pipeline");
 
@@ -371,6 +376,7 @@ async fn auto_promote_false_stages_pending_for_review_and_skips_edge(pool: PgPoo
         verifier: Box::new(AlwaysSameVerifier),
         auto_promote: false,
         probe_embedder: None,
+        max_model_calls: usize::MAX,
     };
     let report = run_bypass(&pool, inputs).await.expect("pipeline");
     assert!(
@@ -462,6 +468,7 @@ async fn auto_promote_false_populates_pending_review_queue(pool: PgPool) {
         verifier: Box::new(AlwaysSameVerifier),
         auto_promote: false,
         probe_embedder: None,
+        max_model_calls: usize::MAX,
     };
     run_bypass(&pool, inputs).await.expect("pipeline");
 
@@ -508,6 +515,7 @@ async fn mid_band_same_verdict_promotes_and_writes_mapped_column(pool: PgPool) {
         verifier: Box::new(AlwaysSameVerifier),
         auto_promote: true,
         probe_embedder: None,
+        max_model_calls: usize::MAX,
     };
     let report = run_bypass(&pool, inputs).await.expect("pipeline");
     assert!(
@@ -574,6 +582,7 @@ async fn mid_band_contradicts_writes_contradicts_edge(pool: PgPool) {
         verifier: Box::new(AlwaysContradictsVerifier),
         auto_promote: true,
         probe_embedder: None,
+        max_model_calls: usize::MAX,
     };
     let report = run_bypass(&pool, inputs).await.expect("pipeline");
     assert!(report.mid_band >= 1);
@@ -649,6 +658,7 @@ async fn mid_band_distinct_verdict_records_rejected_row_and_no_edge(pool: PgPool
         verifier: Box::new(AlwaysRejectsVerifier),
         auto_promote: true,
         probe_embedder: None,
+        max_model_calls: usize::MAX,
     };
     let report = run_bypass(&pool, inputs).await.expect("pipeline");
     assert!(report.mid_band >= 1);
@@ -758,6 +768,7 @@ async fn verifier_no_answer_must_not_overwrite_stored_verdict(pool: PgPool) {
         verifier: Box::new(NoAnswerVerifier),
         auto_promote: true,
         probe_embedder: None,
+        max_model_calls: usize::MAX,
     };
     let report = run_bypass(&pool, inputs).await.expect("pipeline");
 
@@ -828,6 +839,7 @@ async fn verifier_no_answer_writes_nothing_and_is_counted_separately(pool: PgPoo
         verifier: Box::new(NoAnswerVerifier),
         auto_promote: true,
         probe_embedder: None,
+        max_model_calls: usize::MAX,
     };
     let report = run_bypass(&pool, inputs).await.expect("pipeline");
 
@@ -931,6 +943,7 @@ async fn a_decided_pair_is_not_sent_to_the_verifier(pool: PgPool) {
             }),
             auto_promote: true,
             probe_embedder: None,
+            max_model_calls: usize::MAX,
         },
     )
     .await
@@ -946,4 +959,174 @@ async fn a_decided_pair_is_not_sent_to_the_verifier(pool: PgPool) {
     );
     assert_eq!(report.already_decided, 1, "{report:?}");
     assert_eq!(report.promoted, 0, "nothing was promoted: {report:?}");
+}
+
+/// What a [`Scripted`] verifier does with one pair.
+#[derive(Clone, Copy)]
+enum Answer {
+    Same,
+    /// Asked, and no usable answer came back.
+    Silent,
+    /// The verifier itself fails.
+    Error,
+}
+
+/// One pair per batch and one model call per batch, answered from a script
+/// ([`Answer::Same`] once it runs out). Keeps the pairs it was asked about.
+struct Scripted {
+    script: Vec<Answer>,
+    asked: Arc<Mutex<Vec<(Uuid, Uuid)>>>,
+}
+
+#[async_trait]
+impl VerifierClient for Scripted {
+    async fn verify(&self, _: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Option<Verdict>>> {
+        unreachable!("the pipeline calls verify_reporting")
+    }
+
+    async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
+        assert_eq!(pairs.len(), 1, "one batch at a time");
+        let call = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(pairs[0]);
+            asked.len() - 1
+        };
+        let (slots, unanswered) = match self.script.get(call).unwrap_or(&Answer::Same) {
+            Answer::Same => (AlwaysSameVerifier.verify(pairs).await?, vec![]),
+            Answer::Silent => (vec![None], pairs.to_vec()),
+            Answer::Error => anyhow::bail!("scripted error"),
+        };
+        Ok(VerifyReport {
+            slots,
+            unanswered,
+            model_calls: 1,
+        })
+    }
+
+    async fn batches(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Vec<usize>>> {
+        Ok((0..pairs.len()).map(|i| vec![i]).collect())
+    }
+}
+
+/// `n` seeds, each matched by one peer of its own, in the reverse of the order
+/// in which the blockers list their pairs.
+async fn seeds_with_a_peer_each(pool: &PgPool, n: usize) -> Vec<(Uuid, Uuid)> {
+    let mut out = Vec::new();
+    for axis in 0..n {
+        let mut v = vec![0.0_f32; 1536];
+        v[axis] = 1.0;
+        let mut ends = Vec::new();
+        for side in ["seed", "peer"] {
+            let agent = insert_agent(pool).await;
+            let doi = serde_json::json!({ "paper_doi": format!("10.1/{side}{axis}") });
+            ends.push(insert_claim(pool, agent, doi, &v).await);
+        }
+        out.push((ends[0], ends[1]));
+    }
+    out.sort_by_key(|&(a, b)| std::cmp::Reverse(a.min(b)));
+    out
+}
+
+/// Run `script` over `pairs`' seeds; the outcome, and the index in `pairs` of
+/// each pair asked about.
+async fn run_scripted(
+    pool: &PgPool,
+    pairs: &[(Uuid, Uuid)],
+    script: &[Answer],
+    max_model_calls: usize,
+) -> (anyhow::Result<RunReport>, Vec<usize>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let inputs = RunInputs {
+        seeds: pairs.iter().map(|p| p.0).collect(),
+        cfg: mid_band_config(),
+        verifier: Box::new(Scripted {
+            script: script.to_vec(),
+            asked: asked.clone(),
+        }),
+        auto_promote: true,
+        probe_embedder: None,
+        max_model_calls,
+    };
+    let outcome = run_bypass(pool, inputs).await;
+    let asked = asked.lock().unwrap();
+    (outcome, asked.iter().map(|p| index_of(pairs, p)).collect())
+}
+
+fn index_of(pairs: &[(Uuid, Uuid)], asked: &(Uuid, Uuid)) -> usize {
+    pairs
+        .iter()
+        .position(|&(a, b)| (a, b) == *asked || (b, a) == *asked)
+        .expect("a pair of the fixture")
+}
+
+/// The indices in `pairs` of the pairs with a stored verdict.
+async fn stored(pool: &PgPool, pairs: &[(Uuid, Uuid)]) -> Vec<usize> {
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT claim_a, claim_b FROM match_candidates WHERE verifier_verdict IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("candidates");
+    let mut out: Vec<usize> = rows.iter().map(|p| index_of(pairs, p)).collect();
+    out.sort_unstable();
+    out
+}
+
+/// The verdicts of a batch are in the database before the next batch is asked
+/// about, so a run that ends there keeps them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_that_stops_part_way_keeps_the_verdicts_it_has(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 3).await;
+    let script = [Answer::Same, Answer::Same, Answer::Error];
+    let (outcome, asked) = run_scripted(&pool, &pairs, &script, usize::MAX).await;
+    let err = outcome.expect_err("the third call fails").to_string();
+    assert!(err.contains("scripted error"), "{err}");
+    assert_eq!(asked, vec![0, 1, 2], "seed by seed, in the order given");
+    assert_eq!(stored(&pool, &pairs).await, vec![0, 1]);
+}
+
+/// At its cap a run ends normally, with its first seeds finished and the pairs
+/// it did not get to listed apart from every other outcome.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_stops_at_its_cap_on_model_calls(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 3).await;
+    let (outcome, asked) = run_scripted(&pool, &pairs, &[], 2).await;
+    let report = outcome.expect("reaching the cap is not an error");
+    assert_eq!(asked, vec![0, 1]);
+    assert_eq!(stored(&pool, &pairs).await, vec![0, 1]);
+    assert_eq!(report.unasked_pairs.len(), 1, "{report:?}");
+    assert_eq!(index_of(&pairs, &report.unasked_pairs[0]), 2);
+    assert_eq!(
+        (report.model_calls, report.mid_band, report.promoted),
+        (2, 3, 2),
+        "{report:?}"
+    );
+    assert_eq!(report.skipped_no_verdict, 0, "{report:?}");
+    assert!(report.unanswered_pairs.is_empty(), "{report:?}");
+
+    // The run that finishes on its last allowed call left nothing.
+    let (outcome, _) = run_scripted(&pool, &pairs, &[], 3).await;
+    let report = outcome.expect("pipeline");
+    assert_eq!(report.model_calls, 3, "{report:?}");
+    assert!(report.unasked_pairs.is_empty(), "{report:?}");
+}
+
+/// Whether the model answered at all is a question about the run, not about a
+/// batch: one answer among silent batches is a result, none is an outage.
+#[sqlx::test(migrations = "../../migrations")]
+async fn silent_batches_are_an_outage_only_when_the_whole_run_is_silent(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 3).await;
+    let silent = [Answer::Silent; 3];
+    let (outcome, asked) = run_scripted(&pool, &pairs, &silent, usize::MAX).await;
+    let err = outcome.expect_err("no answer at all").to_string();
+    assert!(err.contains("sent 3 candidate pair(s)"), "{err}");
+    assert_eq!(asked.len(), 3);
+    assert!(stored(&pool, &pairs).await.is_empty());
+
+    let one = [Answer::Silent, Answer::Same, Answer::Silent];
+    let (outcome, _) = run_scripted(&pool, &pairs, &one, usize::MAX).await;
+    let report = outcome.expect("one answer is a result");
+    assert_eq!(report.promoted, 1, "{report:?}");
+    assert_eq!(report.unanswered_pairs.len(), 2, "{report:?}");
+    assert_eq!(report.skipped_no_verdict, 2, "{report:?}");
 }

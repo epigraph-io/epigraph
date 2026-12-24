@@ -244,6 +244,31 @@ pub struct VerifyReport {
     /// pair is absent here was never asked, for a lasting reason such as an
     /// edge that already joins the two; asking again soon would not help.
     pub unanswered: Vec<(Uuid, Uuid)>,
+    /// Model calls made, a repeated one included.
+    pub model_calls: usize,
+}
+
+/// Was the model asked about at least one pair in the whole run, and did it
+/// give a usable answer for **none**?
+///
+/// That is an outage, not a finding: read as "no matches" it would skip every
+/// pair, write nothing, and still let the sweep stamp every seed as scanned.
+/// `run_pipeline` returns an error instead, so the seeds stay due.
+///
+/// `unanswered` counts pairs that were sent ([`VerifyReport::unanswered`]).
+/// Pairs dropped before the model (already joined by an edge, no embedding) are
+/// not in it, so a corpus with nothing left to ask about is not an outage and
+/// its seeds are stamped. A partial failure is not one either: the answers that
+/// arrived are findings, and the seeds of the unanswered pairs stay due. An
+/// explicit rejection is an answer, so "the model said no to everything" is a
+/// result.
+///
+/// A model that only ever gives unusable answers counts as an outage too: it is
+/// malfunctioning, and loud-and-stuck is the deliberate choice over
+/// silent-and-advancing.
+#[must_use]
+pub fn is_verifier_outage(answered: usize, unanswered: usize) -> bool {
+    answered == 0 && unanswered > 0
 }
 
 /// Pluggable LLM verifier. The production impl wraps
@@ -282,7 +307,20 @@ pub trait VerifierClient: Send + Sync {
         Ok(VerifyReport {
             slots: self.verify(pairs).await?,
             unanswered: Vec::new(),
+            model_calls: 0,
         })
+    }
+
+    /// Divide `pairs` into the batches the pipeline passes to
+    /// [`Self::verify_reporting`] one at a time, as indices into `pairs`. The
+    /// pipeline writes the verdicts of a batch before it asks for the next.
+    ///
+    /// Implementations keep the order of `pairs`, which is the order of the
+    /// seeds, and leave out a pair they would not ask about: it is then a pair
+    /// without an answer. The default is one batch of everything, for an
+    /// implementation that makes no model call.
+    async fn batches(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Vec<usize>>> {
+        Ok(vec![(0..pairs.len()).collect()])
     }
 }
 
@@ -310,6 +348,17 @@ mod tests {
                 "round-trip failed for {v:?}"
             );
         }
+    }
+
+    /// (answered, sent and unanswered) -> outage. Nothing sent is a corpus with
+    /// nothing left to ask about; a partial failure is a result plus a
+    /// shortfall.
+    #[test]
+    fn a_run_that_asked_and_got_no_answer_is_an_outage() {
+        assert!(is_verifier_outage(0, 10));
+        assert!(!is_verifier_outage(0, 0));
+        assert!(!is_verifier_outage(1, 9));
+        assert!(!is_verifier_outage(10, 0));
     }
 
     /// The five column values the `match_candidates_verdict_valid` CHECK
