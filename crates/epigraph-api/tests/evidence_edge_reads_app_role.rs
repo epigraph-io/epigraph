@@ -334,37 +334,45 @@ async fn claim_provenance_returns_one_shape(pool: PgPool) {
     let world = ("public", world_group(&pool).await);
     let host = seed_group_claim(&pool, member, group, "host").await;
     let evidence = seed_evidence(&pool, host, "document").await;
+    let open_host = seed_public_claim(&pool, member, "open host").await;
+    let open = seed_evidence(&pool, open_host, "document").await;
     // One label for every subject: they differ after its 57 characters.
     let text = |n: &str| format!("{} {n}", "a claim with one label ".repeat(3));
 
     for traced in [true, false] {
         let mut subjects = Vec::new();
-        for tenancy in [None, Some(world), Some(("group", group))] {
+        for link in [
+            None,
+            Some((evidence, world)),
+            Some((evidence, ("group", group))),
+            Some((open, ("group", group))),
+        ] {
             let claim = seed_public_claim(&pool, member, &text(&Uuid::new_v4().to_string())).await;
             let trace = if traced {
                 seed_reasoning_trace(&pool, claim, "deductive").await
             } else {
                 Uuid::nil()
             };
-            if let Some(tenancy) = tenancy {
+            if let Some((evidence, tenancy)) = link {
                 let (from, to) = ((claim, "claim"), (evidence, "evidence"));
                 edge(&pool, from, to, "DERIVED_FROM", tenancy).await;
             }
-            subjects.push((claim, trace, tenancy));
+            subjects.push((claim, trace, link.map(|l| l.0)));
         }
         for (label, state) in states(&pool).await {
             let mut responses = Vec::new();
-            for &(claim, trace, tenancy) in &subjects {
-                let ids = [claim, trace, evidence];
+            for &(claim, trace, cited) in &subjects {
+                let ids = [claim, trace, cited.unwrap_or_default()];
                 responses.push(provenance(&pool, &state, reader, claim, &ids).await);
 
                 let (_, _, body) = provenance(&pool, &state, member, claim, &ids).await;
-                assert_eq!(body.contains("<2>"), tenancy.is_some(), "{label}: {body}");
+                assert_eq!(body.contains("<2>"), cited.is_some(), "{label}: {body}");
             }
             assert_eq!(responses[0].0, 200, "{label}");
             assert_eq!(responses[0].2.contains("<1>"), traced, "{label}");
-            assert_eq!(responses[1], responses[0], "{label}, traced: {traced}");
-            assert_eq!(responses[2], responses[0], "{label}, traced: {traced}");
+            for response in &responses[1..] {
+                assert_eq!(response, &responses[0], "{label}, traced: {traced}");
+            }
         }
     }
 }
