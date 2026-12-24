@@ -405,6 +405,30 @@ async fn held_evidence(pool: &PgPool, world: &fx::World, claim: Uuid, holder: Uu
     evidence
 }
 
+/// Give `evidence` a ciphertext record of its own, as a seal does.
+async fn seal_evidence(pool: &PgPool, evidence: Uuid, group: Uuid) {
+    sqlx::query(
+        "INSERT INTO evidence_encryption (evidence_id, group_id, epoch, privacy_tier, \
+                                          encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+    )
+    .bind(evidence)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("the evidence row's ciphertext record");
+}
+
+/// Evidence on `claim` that is `holder`'s as its writer's own.
+async fn writers_evidence(pool: &PgPool, world: &fx::World, claim: Uuid, holder: Uuid) {
+    let evidence = held_evidence(pool, world, claim, holder).await;
+    sqlx::query("UPDATE evidence SET writer_owned = true WHERE id = $1")
+        .bind(evidence)
+        .execute(pool)
+        .await
+        .expect("mark the evidence writer-owned");
+}
+
 /// Two claims `other` privately owns, in the order a run takes them.
 async fn two_claims_in_run_order(pool: &PgPool, world: &fx::World, other: Uuid) -> [Uuid; 2] {
     let mut ids = [
@@ -457,7 +481,8 @@ async fn assert_refused_with_a_count(err: ApiError, count: i64, never: &[Uuid]) 
 /// it that is not sealed, is refused at the preview, with a count, and is not
 /// stored. That holds for evidence the target group already holds and for the
 /// claim's own unsealed evidence, which would move with it. `skip` moves neither
-/// claim, so it is not refused, and neither is the plan without that evidence.
+/// claim, so it is not refused. Neither is a plan whose sealed claims carry sealed
+/// evidence, or already stand in the target group.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_preview_refuses_to_move_a_sealed_claim_with_plaintext_evidence(pool: PgPool) {
     let world = fx::World::seed(&pool).await;
@@ -469,25 +494,28 @@ async fn a_preview_refuses_to_move_a_sealed_claim_with_plaintext_evidence(pool: 
         seed("the target group holds evidence on it").await,
         seed("its own evidence is not sealed").await,
         seed("a writer's own evidence would become the claim's").await,
-        seed("sealed, no evidence").await,
+        seed("sealed with its evidence").await,
         seed("not sealed").await,
     );
     held_evidence(&pool, &world, held, world.target_group).await;
     viewer_fixture::seed_evidence(&pool, own, "document").await;
     let third = other_group(&pool, &world, "cf-sealed-third", None).await;
-    let writers = held_evidence(&pool, &world, attached, third).await;
-    sqlx::query("UPDATE evidence SET writer_owned = true WHERE id = $1")
-        .bind(writers)
-        .execute(&pool)
-        .await
-        .expect("mark the evidence writer-owned");
+    writers_evidence(&pool, &world, attached, third).await;
     // Evidence of a third group, and evidence on a claim that is not sealed, are
     // in nobody's way.
     held_evidence(&pool, &world, clean, third).await;
     held_evidence(&pool, &world, plain, world.target_group).await;
+    let sealed_too = viewer_fixture::seed_evidence(&pool, clean, "document").await;
     for claim in [held, own, attached, clean] {
         fx::encrypt_claim(&pool, claim, other).await;
     }
+    seal_evidence(&pool, sealed_too, other).await;
+    // It would count if the plan moved it, and the plan does not.
+    let target = world.target_group;
+    let settled =
+        viewer_fixture::seed_group_claim(&pool, world.actor, target, "there already").await;
+    writers_evidence(&pool, &world, settled, third).await;
+    fx::encrypt_claim(&pool, settled, target).await;
     let plans = || async {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM privatization_plans")
             .fetch_one(&pool)
@@ -510,8 +538,54 @@ async fn a_preview_refuses_to_move_a_sealed_claim_with_plaintext_evidence(pool: 
     assert_eq!(plans().await, 0, "a refused preview stores no plan");
 
     preview(&pool, &state, &world, all, Some("skip")).await;
-    preview(&pool, &state, &world, vec![clean, plain], Some("reassign")).await;
+    let movable = vec![clean, plain, settled];
+    preview(&pool, &state, &world, movable, Some("reassign")).await;
     assert_eq!(plans().await, 2);
+}
+
+/// A sealed claim that changed owner after the preview is one the apply leaves
+/// where it is, so its evidence does not stop the rest of the plan. The sealed
+/// evidence of a claim the plan does move goes with it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_is_not_refused_for_a_sealed_claim_it_leaves(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let state = fx::split_state(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let other = other_group(&pool, &world, "cf-gone", Some("admin")).await;
+    let third = other_group(&pool, &world, "cf-gone-third", None).await;
+    let next = other_group(&pool, &world, "cf-gone-next", None).await;
+    let [clean, gone] = two_claims_in_run_order(&pool, &world, other).await;
+    let sealed_too = viewer_fixture::seed_evidence(&pool, clean, "document").await;
+    let evidence = held_evidence(&pool, &world, gone, third).await;
+    for claim in [clean, gone] {
+        fx::encrypt_claim(&pool, claim, other).await;
+    }
+    seal_evidence(&pool, sealed_too, other).await;
+    let plan = preview(&pool, &state, &world, vec![clean, gone], Some("reassign")).await;
+
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(gone)
+        .bind(next)
+        .execute(&pool)
+        .await
+        .expect("the claim changes owner after the preview");
+    hand_evidence_to(&pool, evidence, world.target_group).await;
+
+    let dispatched = apply(&pool, &state, &world, &plan).await.expect("202");
+    let job = fx::apply_job(plan.plan_id, world.actor, &dispatched.correlation_id);
+    let result = fx::run_apply(&scoped, &job, 50).await.expect("apply");
+    assert_eq!(
+        result.output["skipped"]["changed_since_preview"], 1,
+        "{result:?}"
+    );
+    assert_eq!(fx::tenancy(&pool, gone).await.1, next);
+    assert_eq!(fx::tenancy(&pool, clean).await.1, world.target_group);
+    let moved: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM evidence WHERE id = $1")
+        .bind(sealed_too)
+        .fetch_one(&pool)
+        .await
+        .expect("read the sealed evidence");
+    assert_eq!(moved, world.target_group);
 }
 
 /// Evidence that reaches the target group after the preview: the apply route
