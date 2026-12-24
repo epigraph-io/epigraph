@@ -3,8 +3,8 @@
 //!
 //! Two ways it could. Two edges on the RETIRED claim state one fact, and the
 //! check against the replacement's edges sees neither: exactly one moves (the
-//! committed one, then the public one, then the oldest), and only when the
-//! readers of the one left behind read it. Or a link is filed against the
+//! committed one, then the public one, then the oldest), and only when it says
+//! everything the one left behind says, to the same readers. Or a link is filed against the
 //! replacement while the cascade runs, and neither transaction sees the
 //! other's row: both take the replacement's link lock (the link in share
 //! mode, the cascade exclusively), so the second waits and sees the first's.
@@ -16,6 +16,7 @@ mod fixture;
 
 use epigraph_core::{ClaimId, TruthValue};
 use epigraph_db::{ClaimRepository, EdgeRepository, SupersedeActor, SupersedeTool};
+use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
@@ -44,13 +45,26 @@ async fn claim_of(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uui
 
 /// A claim-to-claim edge written on the harness, stored byte-exact.
 async fn edge(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str) -> Uuid {
+    saying(pool, source, target, relationship, json!({})).await
+}
+
+/// [`edge`] with `properties`.
+async fn saying(
+    pool: &PgPool,
+    source: Uuid,
+    target: Uuid,
+    relationship: &str,
+    properties: Value,
+) -> Uuid {
     sqlx::query_scalar(
-        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
-         VALUES ($1, 'claim', $2, 'claim', $3) RETURNING id",
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         VALUES ($1, 'claim', $2, 'claim', $3, $4) RETURNING id",
     )
     .bind(source)
     .bind(target)
     .bind(relationship)
+    .bind(properties)
     .fetch_one(pool)
     .await
     .unwrap_or_else(|e| panic!("seed {relationship} edge: {e}"))
@@ -172,19 +186,25 @@ async fn cascade(pool: &PgPool, old: Uuid, new: Uuid) {
     .await;
 }
 
-/// Make a committed edge a candidate. The state machine only goes the other
-/// way (417), so its trigger is off for this one statement.
+/// Make a committed edge a candidate: the state machine only goes the other
+/// way (417).
 async fn as_candidate(pool: &PgPool, edge: Uuid) {
+    set_column(pool, edge, "candidate_state = 'candidate'").await;
+}
+
+/// Set one column the table's triggers derive or guard, with them off for
+/// this one statement.
+async fn set_column(pool: &PgPool, edge: Uuid, assignment: &str) {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SET LOCAL session_replication_role = replica")
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("UPDATE edges SET candidate_state = 'candidate' WHERE id = $1")
+    sqlx::query(&format!("UPDATE edges SET {assignment} WHERE id = $1"))
         .bind(edge)
         .execute(&mut *tx)
         .await
-        .expect("candidate edge");
+        .expect("set the column");
     tx.commit().await.unwrap();
 }
 
@@ -281,6 +301,173 @@ async fn the_edge_that_moves_is_read_by_every_reader_of_the_ones_that_stay(pool:
         "the committed edge moves though the candidate is older"
     );
     assert_eq!(ends(&pool, &crossed).await, vec![(a2, b), (a2, b)]);
+}
+
+/// Two private edges with one owner and different co-owners have different
+/// readers: neither stands in for the other.
+#[sqlx::test(migrations = "../../migrations")]
+async fn edges_with_different_co_owners_both_move(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "co-owner-author").await;
+    let (_, g1) = fixture::seed_agent_with_group(&pool, "co-owner-g1").await;
+    let (_, g2) = fixture::seed_agent_with_group(&pool, "co-owner-g2").await;
+    let a = claim_of(&pool, author, group, "A").await;
+    let b = claim_of(&pool, author, group, "B").await;
+    let mut edges = Vec::new();
+    for co_owner in [None, Some(g2), Some(g2)] {
+        let e = private_edge(&pool, a, b, "refines", g1).await;
+        if let Some(g) = co_owner {
+            set_column(&pool, e, &format!("co_owner_group_id = '{g}'")).await;
+        }
+        edges.push(e);
+    }
+
+    let a2 = supersede_act(&pool, author, group, a).await;
+    cascade(&pool, a, a2).await;
+
+    assert_eq!(
+        ends(&pool, &edges).await,
+        vec![(a2, b), (a2, b), (a, b)],
+        "one per audience"
+    );
+}
+
+/// An edge stays behind only when the one that moves says everything it says.
+/// Each group is one relationship over one pair, oldest first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn edges_that_say_different_things_all_move(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "different-content").await;
+    let a = claim_of(&pool, author, group, "A").await;
+    let b = claim_of(&pool, author, group, "B").await;
+    let x = claim_of(&pool, author, group, "X").await;
+    let (r1, r2) = (json!({"rationale": "r1"}), json!({"rationale": "r2"}));
+    let supports = [
+        saying(&pool, a, b, "supports", r1.clone()).await,
+        saying(&pool, a, b, "supports", r2.clone()).await,
+        saying(&pool, a, b, "SUPPORTS", r2.clone()).await,
+        edge(&pool, a, b, "supports").await,
+    ];
+    let cites = [
+        saying(&pool, x, a, "cites", json!({"locator": "p. 1"})).await,
+        saying(&pool, x, a, "cites", json!({"locator": "p. 2"})).await,
+        saying(&pool, x, a, "cites", json!({"locator": "p. 1"})).await,
+    ];
+    let bare_first = [
+        edge(&pool, a, b, "elaborates").await,
+        saying(&pool, a, b, "elaborates", r1).await,
+    ];
+    let columns = [
+        ("specializes", "labels = ARRAY['reviewed']"),
+        ("generalizes", "prov_type = 'wasDerivedFrom'"),
+        ("refines", "dimension_score = 0.5"),
+        ("qualifies", "valid_from = now()"),
+    ];
+    let mut by_column = Vec::new();
+    for (rel, assignment) in columns {
+        let pair = [edge(&pool, a, b, rel).await, edge(&pool, a, b, rel).await];
+        set_column(&pool, pair[1], assignment).await;
+        by_column.push((assignment, pair));
+    }
+
+    let a2 = supersede_act(&pool, author, group, a).await;
+    cascade(&pool, a, a2).await;
+
+    assert_eq!(
+        ends(&pool, &supports).await,
+        vec![(a2, b), (a2, b), (a, b), (a, b)],
+        "both rationales move; the exact repeat and the bare row add nothing"
+    );
+    assert_eq!(
+        ends(&pool, &cites).await,
+        vec![(x, a2), (x, a2), (x, a)],
+        "both locators move; the exact repeat stays"
+    );
+    assert_eq!(
+        ends(&pool, &bare_first).await,
+        vec![(a2, b), (a2, b)],
+        "an older edge without the rationale does not state it"
+    );
+    for (what, pair) in by_column {
+        assert_eq!(ends(&pool, &pair).await, vec![(a2, b), (a2, b)], "{what}");
+    }
+}
+
+/// Every `executes` edge is a place in its workflow's plan: all of them move,
+/// an exact copy included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_executes_edge_moves(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "executes-moves").await;
+    let step = claim_of(&pool, author, group, "step").await;
+    let workflow = Uuid::new_v4();
+    sqlx::query("INSERT INTO workflows (id, canonical_name, goal) VALUES ($1, $2, 'plan')")
+        .bind(workflow)
+        .bind(format!("plan-{workflow}"))
+        .execute(&pool)
+        .await
+        .expect("workflow");
+    let mut edges = Vec::new();
+    for plan_index in [0, 1, 1] {
+        edges.push(
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, properties) \
+                 VALUES ($1, 'workflow', $2, 'claim', 'executes', $3) RETURNING id",
+            )
+            .bind(workflow)
+            .bind(step)
+            .bind(json!({"plan_index": plan_index}))
+            .fetch_one(&pool)
+            .await
+            .expect("executes"),
+        );
+    }
+    let next = supersede_act(&pool, author, group, step).await;
+    cascade(&pool, step, next).await;
+    assert_eq!(ends(&pool, &edges).await, vec![(workflow, next); 3]);
+}
+
+/// A unique index holds one matcher `corroborates` per unordered pair in
+/// force. The second row a retired claim can hold beside it is an authored
+/// one: with a rationale of its own it moves too, in either direction, and the
+/// cascade does not fail on the index.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_differing_symmetric_row_moves_beside_the_matchers(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "symmetric-content").await;
+    let matcher = json!({"source": "cross_source_matcher", "score": 0.9});
+    let authored = json!({"rationale": "read both"});
+    // The end of each edge that is the retired claim: true = its source.
+    for (first, second) in [(true, true), (false, false), (false, true), (true, false)] {
+        for (p1, p2) in [(&matcher, &authored), (&authored, &matcher)] {
+            let a = claim_of(&pool, author, group, "A").await;
+            let b = claim_of(&pool, author, group, "B").await;
+            let at = |out: bool, end: Uuid| if out { (end, b) } else { (b, end) };
+            let (s, t) = at(first, a);
+            let e1 = saying(&pool, s, t, "corroborates", p1.clone()).await;
+            let (s, t) = at(second, a);
+            let e2 = saying(&pool, s, t, "corroborates", p2.clone()).await;
+            let third = sqlx::query(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, properties) \
+                 VALUES ($1, 'claim', $2, 'claim', 'corroborates', $3)",
+            )
+            .bind(b)
+            .bind(a)
+            .bind(&matcher)
+            .execute(&pool)
+            .await;
+            assert!(
+                matches!(&third, Err(sqlx::Error::Database(e)) if e.is_unique_violation()),
+                "PREMISE: the pair holds one matcher edge: {third:?}"
+            );
+
+            let a2 = supersede_act(&pool, author, group, a).await;
+            cascade(&pool, a, a2).await;
+            assert_eq!(
+                ends(&pool, &[e1, e2]).await,
+                vec![at(first, a2), at(second, a2)],
+                "out={first},{second}: {p1} then {p2}"
+            );
+        }
+    }
 }
 
 async fn advisory_waiters(pool: &PgPool) -> i64 {

@@ -898,12 +898,18 @@ async fn declare_supersede_act(conn: &mut sqlx::PgConnection, on: bool) -> Resul
 /// private to another group states the fact to that group only: counting it
 /// would strip the fact from the head for every other reader, and the edge left
 /// behind would tell them the hidden twin exists.
+///
+/// `moved`, when given, is the array of edges this cascade itself moved onto
+/// `$1`: they are the retired claim's own, so [`states_the_same_sql`] judges
+/// the row against them, not this check.
 fn live_duplicate_on_destination_sql(
     kept: &str,
     incoming: bool,
     folded: &str,
     symmetric: &str,
+    moved: Option<&str>,
 ) -> String {
+    let not_moved = moved.map_or_else(String::new, |m| format!("AND d.id <> ALL({m}) "));
     let (same, reverse) = if incoming {
         (
             format!("d.source_id = edges.{kept} AND d.target_id = $1"),
@@ -917,7 +923,7 @@ fn live_duplicate_on_destination_sql(
     };
     format!(
         "EXISTS (SELECT 1 FROM edges d \
-                  WHERE d.id <> edges.id \
+                  WHERE d.id <> edges.id {not_moved}\
                     AND (d.valid_to IS NULL OR d.valid_to > now()) \
                     AND (d.relationship = edges.relationship \
                          OR (lower(edges.relationship) = ANY({folded}) \
@@ -932,46 +938,79 @@ fn live_duplicate_on_destination_sql(
     )
 }
 
+/// SQL: edge `t` of the retired claim says everything its edge `m` says, to
+/// every reader of `m` (backlog 54ae8f50): a relationship in the same spelling
+/// set, `m`'s readers, a candidate state that stands for `m`'s, every property
+/// of `m`, and equal labels, `prov_type`, `dimension_score` and `valid_from`.
+/// `retire-repeated-edges` reads a link the same way, so an edge that states a
+/// rationale, locator or label of its own moves beside the others.
+///
+/// `executes` is never a repeat: each row is one place in a plan.
+fn states_the_same_sql(t: &str, m: &str, folded: &str) -> String {
+    format!(
+        "(lower({m}.relationship) <> 'executes' \
+          AND ({t}.relationship = {m}.relationship \
+               OR (lower({m}.relationship) = ANY({folded}) \
+                   AND {t}.relationship IN (lower({m}.relationship), upper({m}.relationship)))) \
+          AND ({t}.visibility = 'public' \
+               OR ({t}.visibility = {m}.visibility \
+                   AND {t}.owner_group_id IS NOT DISTINCT FROM {m}.owner_group_id \
+                   AND {t}.co_owner_group_id IS NOT DISTINCT FROM {m}.co_owner_group_id)) \
+          AND ({t}.candidate_state = 'committed' OR {t}.candidate_state = {m}.candidate_state) \
+          AND {t}.properties @> {m}.properties \
+          AND {t}.labels @> {m}.labels AND {m}.labels @> {t}.labels \
+          AND {t}.prov_type IS NOT DISTINCT FROM {m}.prov_type \
+          AND {t}.dimension_score IS NOT DISTINCT FROM {m}.dimension_score \
+          AND {t}.valid_from IS NOT DISTINCT FROM {m}.valid_from)"
+    )
+}
+
 /// SQL: a row of the CTE `movers` that sorts before the moved row states the
-/// same fact to every reader of the moved row (backlog 54ae8f50).
+/// same ([`states_the_same_sql`]).
 ///
 /// [`live_duplicate_on_destination_sql`] sees only what the destination held
 /// when the statement started, so two edges on the retired claim that state
 /// ONE fact would both pass it and both arrive. `movers` holds every edge the
 /// statement would otherwise move, locked, and exactly one row of each fact
-/// goes: the match on relationship and readers is that function's. Among
+/// goes; a row that says something no earlier row says goes too. Among
 /// twins the order is committed first (a candidate or rejected edge carries
 /// no belief, migration 417, so it never stands in for a committed one), then
 /// public, then oldest, then id. Both conditions are transitive, so the first
 /// row of a fact always moves and every reader of a row left behind reads it.
 ///
-/// A symmetric relationship's reverse twin needs no arm here: it is the OTHER
-/// statement's row, and the second statement sees the first one's move.
+/// A symmetric relationship's reverse twin is the OTHER statement's row:
+/// [`reverse_twin_moved_sql`]. Where a unique index allows a pair one row in
+/// force (`alternative_of`, `shifted_to`, the matcher's `corroborates`), the
+/// retired claim never held a second, so moving every differing row cannot
+/// collide.
 fn earlier_mover_states_it_sql(kept: &str, folded: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM movers t \
-                  WHERE t.id <> m.id AND t.{kept} = m.{kept} \
-                    AND (t.relationship = m.relationship \
-                         OR (lower(m.relationship) = ANY({folded}) \
-                             AND t.relationship IN (lower(m.relationship), \
-                                                    upper(m.relationship)))) \
-                    AND (t.visibility = 'public' \
-                         OR (t.visibility = m.visibility \
-                             AND t.owner_group_id IS NOT DISTINCT FROM m.owner_group_id \
-                             AND t.co_owner_group_id IS NOT DISTINCT FROM m.co_owner_group_id)) \
-                    AND (t.candidate_state = 'committed' \
-                         OR t.candidate_state = m.candidate_state) \
+                  WHERE t.id <> m.id AND t.{kept} = m.{kept} AND {} \
                     AND (t.candidate_state <> 'committed', t.visibility <> 'public', \
                          t.created_at, t.id) \
                       < (m.candidate_state <> 'committed', m.visibility <> 'public', \
-                         m.created_at, m.id))"
+                         m.created_at, m.id))",
+        states_the_same_sql("t", "m", folded)
     )
 }
 
-/// The columns [`earlier_mover_states_it_sql`] and the re-points read from a
-/// mover.
+/// SQL, for the outgoing re-point: the incoming re-point just moved (`moved`,
+/// its edge ids) the reverse edge of a symmetric relationship, and that edge
+/// states what the mover `m` states ([`states_the_same_sql`]).
+fn reverse_twin_moved_sql(folded: &str, symmetric: &str, moved: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM edges t \
+                  WHERE t.id = ANY({moved}) AND t.source_id = m.target_id \
+                    AND lower(m.relationship) = ANY({symmetric}) AND {})",
+        states_the_same_sql("t", "m", folded)
+    )
+}
+
+/// The columns [`states_the_same_sql`] and the re-points read from a mover.
 const MOVER_COLUMNS: &str = "id, source_id, target_id, relationship, visibility, \
-                             owner_group_id, co_owner_group_id, candidate_state, created_at";
+                             owner_group_id, co_owner_group_id, candidate_state, created_at, \
+                             properties, labels, prov_type, dimension_score, valid_from";
 
 /// The two edge-migration statements of a supersession, unchecked: the
 /// callers ([`ClaimRepository::supersede_conn`],
@@ -1019,11 +1058,12 @@ const MOVER_COLUMNS: &str = "id, source_id, target_id, relationship, visibility,
 /// `link_epistemic`'s idempotency rule as the moved edge's own tenancy would
 /// see it; backlog c7b9d39f): it stays on the retired claim, as history,
 /// instead of becoming a second copy of the fact on the head. Of two edges on
-/// the retired claim that state one fact to the same readers, one moves
-/// ([`earlier_mover_states_it_sql`]; backlog 54ae8f50) and the other stays the
-/// same way. A link filed against the head while this runs is serialized by
-/// the head's link lock (`EdgeRepository::lock_link_endpoint_for_repoint`):
-/// whichever takes it second sees the other's edge.
+/// the retired claim, one stays the same way only when the other says
+/// everything it says to the same readers ([`earlier_mover_states_it_sql`],
+/// [`reverse_twin_moved_sql`]; backlog 54ae8f50). A link filed against the
+/// head while this runs is serialized by the head's link lock
+/// (`EdgeRepository::lock_link_endpoint_for_repoint`): whichever takes it
+/// second sees the other's edge.
 ///
 /// Neither direction moves a RETRACTED edge (`valid_to` set): it is history
 /// about the retired claim, as the dedup and merge cascades already treat
@@ -1167,7 +1207,7 @@ async fn migrate_superseded_edges(
          UPDATE edges SET target_id = $1 FROM movers m \
           WHERE edges.id = m.id AND NOT {} \
          RETURNING edges.id",
-        live_duplicate_on_destination_sql("source_id", true, "$12", "$13"),
+        live_duplicate_on_destination_sql("source_id", true, "$12", "$13", None),
         earlier_mover_states_it_sql("source_id", "$12"),
     );
     let retargeted: Vec<Uuid> = sqlx::query_scalar(&retarget_sql)
@@ -1208,10 +1248,11 @@ async fn migrate_superseded_edges(
            AND NOT {} \
            FOR UPDATE) \
          UPDATE edges SET source_id = $1 FROM movers m \
-          WHERE edges.id = m.id AND NOT {} \
+          WHERE edges.id = m.id AND NOT {} AND NOT {} \
          RETURNING edges.id",
-        live_duplicate_on_destination_sql("target_id", false, "$7", "$8"),
+        live_duplicate_on_destination_sql("target_id", false, "$7", "$8", Some("$11")),
         earlier_mover_states_it_sql("target_id", "$7"),
+        reverse_twin_moved_sql("$7", "$8", "$11"),
     );
     let resourced: Vec<Uuid> = sqlx::query_scalar(&resource_sql)
         .bind(onto)
@@ -1224,6 +1265,7 @@ async fn migrate_superseded_edges(
         .bind(&symmetric)
         .bind(&record_labels)
         .bind(&record_relationships)
+        .bind(&retargeted)
         .fetch_all(&mut *conn)
         .await?;
 
