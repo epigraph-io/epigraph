@@ -2342,10 +2342,10 @@ async fn a_publicize_waits_for_a_narrowing_claim(pool: PgPool) {
     let act = narrowing(&pool, a, &[work], || async {
         let act = tokio::spawn(async move { publicize(&p, a, &[claim]).await });
         waiting(&pool).await;
-        act
+        Some(act)
     })
     .await;
-    let report = act.await.expect("publicize");
+    let report = act.expect("started").await.expect("publicize");
     assert_eq!(outcome(&report, d.node), ("widened".into(), None, None));
     assert_eq!(reads(&pool, &[], "edges", &[by]).await, 0, "{report}");
     assert_eq!(reads(&pool, &[ga], "edges", &[by]).await, 1);
