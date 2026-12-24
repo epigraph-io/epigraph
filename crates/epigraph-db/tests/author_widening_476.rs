@@ -257,7 +257,7 @@ async fn act_reading(
 ) -> Value {
     let p = pool.clone();
     let ids = claims.to_vec();
-    let (n, report) = fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+    let done = fixture::as_role(pool, "epigraph_app", |mut conn| async move {
         stamp(&mut conn, &p, agent).await;
         if let Some(g) = reads {
             sqlx::query("SELECT set_config('epigraph.group_ids', $1, false)")
@@ -276,12 +276,21 @@ async fn act_reading(
             "SELECT outcome FROM public.epigraph_publicize_claims($1, 'open it up') \
               WHERE $2::uuid IS NULL"
         };
-        let out: Vec<String> = sqlx::query_scalar(sql)
+        let out: Result<Vec<String>, _> = sqlx::query_scalar(sql)
             .bind(&ids)
             .bind(team)
             .fetch_all(&mut *conn)
-            .await
-            .expect("the act on the app role");
+            .await;
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => {
+                sqlx::query("ROLLBACK")
+                    .execute(&mut *conn)
+                    .await
+                    .expect("rollback");
+                return (conn, Err(e));
+            }
+        };
         let report: Option<String> = sqlx::query_scalar(
             "SELECT NULLIF(current_setting('epigraph.author_widening_report', true), '')",
         )
@@ -298,9 +307,10 @@ async fn act_reading(
             "publicized"
         };
         let n = out.iter().filter(|o| *o == want).count();
-        (conn, (n, report))
+        (conn, Ok((n, report)))
     })
     .await;
+    let (n, report) = done.expect("the act on the app role");
     assert_eq!(n, claims.len(), "every claim moved");
     report.map_or(json!([]), |r| serde_json::from_str(&r).expect("json"))
 }
@@ -1812,6 +1822,215 @@ async fn a_revert_waits_for_the_groups_ingest(pool: PgPool) {
     }
     gate.commit().await.expect("release");
     back.await.expect("revert");
+}
+
+/// An act that is stopped once, right after it read the edges of its nodes: at
+/// its next scope change, or, when it is to merge, at an edge between the two
+/// nodes that `gate` holds.
+#[derive(Clone, Copy, Debug)]
+struct Way {
+    share: bool,
+    merge: bool,
+}
+
+struct Paused {
+    a: Uuid,
+    ga: Uuid,
+    team: Option<Uuid>,
+    d: Doc,
+    at: Uuid,
+    /// A public claim and a public organization: an edge to either goes where
+    /// the node goes.
+    world: Uuid,
+    org: Uuid,
+    gate: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+async fn paused(pool: &PgPool, way: Way) -> Paused {
+    let (a, ga) = fixture::seed_human_operator(pool, "aw-mid").await;
+    let team = if way.share {
+        Some(team_of(pool, a).await)
+    } else {
+        None
+    };
+    let d = doc(pool, a, ga, "aw-mid-d", Some(ORCID), "Ada Invented").await;
+    let world = fixture::seed_public_claim(pool, a, "a public claim").await;
+    let org = organization(pool, None, "wexcombe_institute").await;
+    // Another author's work with it that stays private: its affiliations wait.
+    let private = fixture::seed_group_claim(pool, a, ga, "stays private").await;
+    let other = public_author(pool, "aw-mid-other", None, "Bo Invented").await;
+    credited(pool, other, private, Some(org)).await;
+    let mut at = d.node;
+    let mut gate = pool.begin().await.expect("tx");
+    if way.merge {
+        at = match team {
+            None => public_author(pool, "aw-mid-into", Some(ORCID), "Ada Invented").await,
+            Some(t) => {
+                doc(pool, a, t, "aw-mid-into", Some(ORCID), "Ada Invented")
+                    .await
+                    .node
+            }
+        };
+        let between = edge(pool, (d.node, "agent"), (at, "agent"), "knows", json!({})).await;
+        sqlx::query("SELECT 1 FROM edges WHERE id = $1 FOR UPDATE")
+            .bind(between)
+            .execute(&mut *gate)
+            .await
+            .expect("hold the edge between the nodes");
+    } else {
+        sqlx::raw_sql(
+            "CREATE FUNCTION public.test_pause() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_advisory_xact_lock(476476); RETURN NEW; END $$; \
+             CREATE TRIGGER aaa_test_pause BEFORE UPDATE OF scope_group_id ON public.agents \
+                 FOR EACH ROW EXECUTE FUNCTION public.test_pause()",
+        )
+        .execute(pool)
+        .await
+        .expect("the pause");
+        sqlx::query("SELECT pg_advisory_xact_lock(476476)")
+            .execute(&mut *gate)
+            .await
+            .expect("hold the pause");
+    }
+    Paused {
+        a,
+        ga,
+        team,
+        d,
+        at,
+        world,
+        org,
+        gate,
+    }
+}
+
+/// Edges written and committed between the act's reading of its nodes' edges and
+/// the node's move: the act asks to be retried and has changed nothing; the
+/// retry holds the affiliation and names the authorship it opens.
+async fn an_edge_written_meanwhile_is_not_opened_unseen(pool: PgPool, way: Way, affiliation: bool) {
+    let w = paused(&pool, way).await;
+    let (p, a, claim, team) = (pool.clone(), w.a, w.d.claim, w.team);
+    let running = tokio::spawn(async move { act(&p, a, &[claim], team).await });
+    waiting(&pool).await;
+    let n = (w.d.node, "agent");
+    let late = if affiliation {
+        let by = json!({"prov": "affiliation"});
+        edge(&pool, n, (w.org, "agent"), "AFFILIATED_WITH", by).await
+    } else {
+        edge(&pool, n, (w.world, "claim"), "AUTHORED", json!({})).await
+    };
+    w.gate.commit().await.expect("go on");
+    let ended = running.await;
+    let newcomers: Vec<Uuid> = team.into_iter().collect();
+    let seen = reads(&pool, &newcomers, "edges", &[late]).await;
+    let why = match ended {
+        Ok(report) => panic!("the act went on; newcomers read {seen} of 1: {report}"),
+        Err(e) => e
+            .into_panic()
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default(),
+    };
+    assert!(why.contains("AGM12") && why.contains("40001"), "{why}");
+    assert_eq!(seen, 0);
+    assert_eq!(scope_of(&pool, w.d.node).await, Some(w.ga));
+
+    let report = act(&pool, w.a, &[w.d.claim], team).await;
+    let want = if way.merge { "merged" } else { "widened" };
+    assert_eq!(outcome(&report, w.d.node).0, want);
+    let seen = reads(&pool, &newcomers, "edges", &[late]).await;
+    assert_eq!(seen, i64::from(!affiliation), "{report}");
+    assert_eq!(opened(&report).contains(&late), !affiliation, "{report}");
+}
+
+/// An edge with a node of another group is read by those in both groups. Once
+/// the author is public it would be read by the other group alone: written
+/// during the act, it is a retry, and the retry holds it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_in_place_sees_a_late_edge_to_another_group(pool: PgPool) {
+    let way = Way {
+        share: false,
+        merge: false,
+    };
+    let w = paused(&pool, way).await;
+    let (_h, gh) = fixture::seed_agent_with_group(&pool, "aw-mid-h").await;
+    let org = organization(&pool, Some(gh), "yarrow_institute").await;
+    let (p, a, claim) = (pool.clone(), w.a, w.d.claim);
+    let running = tokio::spawn(async move { publicize(&p, a, &[claim]).await });
+    waiting(&pool).await;
+    let late = edge(
+        &pool,
+        (w.d.node, "agent"),
+        (org, "agent"),
+        "AFFILIATED_WITH",
+        json!({}),
+    )
+    .await;
+    w.gate.commit().await.expect("go on");
+    let went_on = running.await.is_ok();
+    assert_eq!(reads(&pool, &[gh], "edges", &[late]).await, 0);
+    assert!(!went_on, "the act asks to be retried");
+    let report = publicize(&pool, w.a, &[w.d.claim]).await;
+    assert_eq!(outcome(&report, w.d.node).0, "widened");
+    assert_eq!(reads(&pool, &[gh], "edges", &[late]).await, 0);
+    assert_eq!(reads(&pool, &[w.ga, gh], "edges", &[late]).await, 1);
+}
+
+/// The other order: an edge whose insert read the node in its old group and
+/// commits once the act has. It keeps that group, and nobody new reads it.
+async fn an_edge_committed_after_the_act_keeps_its_group(pool: PgPool, way: Way) {
+    let w = paused(&pool, way).await;
+    w.gate.commit().await.expect("no pause here");
+    let mut slow = pool.begin().await.expect("tx");
+    let late: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'agent', $2, 'agent', 'AFFILIATED_WITH'), \
+                ($1, 'agent', $3, 'claim', 'AUTHORED') RETURNING id",
+    )
+    .bind(w.d.node)
+    .bind(w.org)
+    .bind(w.world)
+    .fetch_all(&mut *slow)
+    .await
+    .expect("late edges");
+    let report = act(&pool, w.a, &[w.d.claim], w.team).await;
+    let want = if way.merge { "merged" } else { "widened" };
+    assert_eq!(outcome(&report, w.d.node).0, want);
+    slow.commit().await.expect("commit after the act");
+    let newcomers: Vec<Uuid> = w.team.into_iter().collect();
+    assert_eq!(reads(&pool, &newcomers, "edges", &late).await, 0);
+    assert_eq!(reads(&pool, &[w.ga], "edges", &late).await, 2);
+    assert!(w.at == w.d.node || way.merge);
+}
+
+macro_rules! meanwhile {
+    ($($edge:ident $edge2:ident $after:ident: $share:literal, $merge:literal;)*) => {$(
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn $edge(pool: PgPool) {
+            let way = Way { share: $share, merge: $merge };
+            an_edge_written_meanwhile_is_not_opened_unseen(pool, way, true).await;
+        }
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn $edge2(pool: PgPool) {
+            let way = Way { share: $share, merge: $merge };
+            an_edge_written_meanwhile_is_not_opened_unseen(pool, way, false).await;
+        }
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn $after(pool: PgPool) {
+            let way = Way { share: $share, merge: $merge };
+            an_edge_committed_after_the_act_keeps_its_group(pool, way).await;
+        }
+    )*};
+}
+meanwhile! {
+    a_share_in_place_sees_a_late_affiliation a_share_in_place_sees_a_late_authorship
+        a_share_in_place_leaves_an_edge_committed_after_it: true, false;
+    a_share_by_merge_sees_a_late_affiliation a_share_by_merge_sees_a_late_authorship
+        a_share_by_merge_leaves_an_edge_committed_after_it: true, true;
+    a_publicize_in_place_sees_a_late_affiliation a_publicize_in_place_sees_a_late_authorship
+        a_publicize_in_place_leaves_an_edge_committed_after_it: false, false;
+    a_publicize_by_merge_sees_a_late_affiliation a_publicize_by_merge_sees_a_late_authorship
+        a_publicize_by_merge_leaves_an_edge_committed_after_it: false, true;
 }
 
 // ===========================================================================

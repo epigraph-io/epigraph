@@ -476,11 +476,11 @@ DROP FUNCTION IF EXISTS public.epigraph_author_edge_opens(text, uuid, uuid, text
 DROP FUNCTION IF EXISTS public.epigraph_author_edges_settle(jsonb, uuid, uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_author_declared_without_room(uuid, uuid);
 DROP FUNCTION IF EXISTS public.epigraph_author_edge_ends_exist(uuid);
-DROP FUNCTION IF EXISTS public.epigraph_author_set_scope(uuid, uuid, bytea);
-DROP FUNCTION IF EXISTS public.epigraph_author_move_edges(uuid, uuid, text);
-DROP FUNCTION IF EXISTS public.epigraph_author_follow_merge(uuid, text);
+DROP FUNCTION IF EXISTS public.epigraph_author_set_scope(uuid, uuid, bytea, jsonb);
+DROP FUNCTION IF EXISTS public.epigraph_author_move_edges(uuid, uuid, text, jsonb);
+DROP FUNCTION IF EXISTS public.epigraph_author_follow_merge(uuid, text, jsonb);
 DROP FUNCTION IF EXISTS public.epigraph_author_record_replay(uuid, jsonb, uuid);
-DROP FUNCTION IF EXISTS public.epigraph_merge_author_node(uuid, uuid, text, text, text, uuid, text);
+DROP FUNCTION IF EXISTS public.epigraph_merge_author_node(uuid, uuid, text, text, text, uuid, text, jsonb);
 DROP FUNCTION IF EXISTS public.epigraph_widen_act_authors(uuid[], uuid[], uuid[], uuid, text, text);
 DROP FUNCTION IF EXISTS public.epigraph_agent_merged_into(uuid);
 DROP FUNCTION IF EXISTS public.epigraph_merge_authors(uuid, uuid, text);
