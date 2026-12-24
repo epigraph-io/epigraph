@@ -934,3 +934,129 @@ async fn the_preview_names_the_public_claims_of_other_groups(pool: PgPool) {
         ("group".to_string(), world.target_group)
     );
 }
+
+/// A refused batch of a run that was superseded meanwhile. The older revert run
+/// waits for the sealed claim's row; an abort and a second revert dispatch queue
+/// behind it. When the database refuses the older run's batch, the plan is the
+/// newer run's: it stays `reverting`, and the newer run finishes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_batch_leaves_a_plan_dispatched_again_to_the_newer_run(pool: PgPool) {
+    use epigraph_db::repos::privatization::PRIVATIZATION_LOCK_KEY;
+    async fn until_waiting(pool: &PgPool, what: &str, advisory: bool) {
+        for _ in 0..500 {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+                  WHERE NOT l.granted AND a.datname = current_database() \
+                    AND (l.locktype = 'advisory') = $1)",
+            )
+            .bind(advisory)
+            .fetch_one(pool)
+            .await
+            .expect("read pg_locks");
+            if waits {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{what} never waited");
+    }
+    // What the route's dispatch records and the fixture's does not.
+    async fn record_dispatch(pool: &PgPool, plan: Uuid, actor: Uuid, correlation: &str) {
+        sqlx::query(
+            "INSERT INTO privatization_audit (plan_id, actor_agent_id, action, correlation_id) \
+             VALUES ($1, $2, 'plan.dispatch', $3)",
+        )
+        .bind(plan)
+        .bind(actor)
+        .bind(correlation)
+        .execute(pool)
+        .await
+        .expect("record the dispatch");
+    }
+
+    let world = fx::World::seed(&pool).await;
+    let state = fx::split_state(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let other = other_group(&pool, &world, "cf-again", Some("admin")).await;
+    let third = other_group(&pool, &world, "cf-again-third", None).await;
+    let sealed = viewer_fixture::seed_group_claim(&pool, world.actor, other, "theirs").await;
+    let evidence = held_evidence(&pool, &world, sealed, third).await;
+    fx::encrypt_claim(&pool, sealed, other).await;
+    let plan = preview(&pool, &state, &world, vec![sealed], Some("reassign")).await;
+    fx::run_plan(&pool, &world, &scoped, plan.plan_id, "applying").await;
+
+    let first = fx::dispatch(&pool, &world, plan.plan_id, "reverting").await;
+    record_dispatch(&pool, plan.plan_id, world.actor, &first).await;
+    let older = fx::revert_job(plan.plan_id, world.actor, &first);
+
+    // The evidence is on its way to the group the claim would go back to.
+    let mut hand_over = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(sealed)
+        .execute(&mut *hand_over)
+        .await
+        .expect("hold the claim");
+    sqlx::query("UPDATE evidence SET owner_group_id = $2 WHERE id = $1")
+        .bind(evidence)
+        .bind(other)
+        .execute(&mut *hand_over)
+        .await
+        .expect("hand the evidence over");
+
+    let run = tokio::spawn({
+        let (scoped, older) = (scoped.clone(), older.clone());
+        async move { fx::run_revert(&scoped, &older, 50).await }
+    });
+    until_waiting(&pool, "the run", false).await;
+    let queued = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.expect("acquire");
+            sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
+                .bind(PRIVATIZATION_LOCK_KEY)
+                .execute(&mut *conn)
+                .await
+                .expect("queue behind the batch");
+            conn
+        }
+    });
+    until_waiting(&pool, "the second dispatcher", true).await;
+    hand_over
+        .commit()
+        .await
+        .expect("the evidence changes hands");
+
+    let mut lock = queued.await.expect("join");
+    sqlx::query("UPDATE privatization_plans SET state = 'failed' WHERE id = $1")
+        .bind(plan.plan_id)
+        .execute(&pool)
+        .await
+        .expect("abort");
+    let second = fx::dispatch(&pool, &world, plan.plan_id, "reverting").await;
+    record_dispatch(&pool, plan.plan_id, world.actor, &second).await;
+    sqlx::query("SELECT pg_advisory_unlock(hashtext($1))")
+        .bind(PRIVATIZATION_LOCK_KEY)
+        .execute(&mut *lock)
+        .await
+        .expect("release");
+
+    let err = run
+        .await
+        .expect("join")
+        .expect_err("the older run is refused");
+    assert!(
+        matches!(&err, JobError::PermanentFailure { message } if message.contains("EVS02")),
+        "CALIBRATION: the database refused the batch: {err:?}"
+    );
+    assert_eq!(fx::plan_state(&pool, plan.plan_id).await, "reverting");
+    let actions = fx::audit_actions(&pool, plan.plan_id).await;
+    assert!(!actions.iter().any(|a| a == "plan.abort"), "{actions:?}");
+
+    hand_evidence_to(&pool, evidence, third).await;
+    let newer = fx::revert_job(plan.plan_id, world.actor, &second);
+    fx::run_revert(&scoped, &newer, 50)
+        .await
+        .expect("the newer run");
+    assert_eq!(fx::plan_state(&pool, plan.plan_id).await, "reverted");
+    assert_eq!(fx::tenancy(&pool, sealed).await.1, other);
+}
