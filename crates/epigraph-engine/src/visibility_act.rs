@@ -157,10 +157,9 @@
 //!   claim at the deprecation marker keeps it (see "`truth_value`").
 //! * Downstream of a moved claim, until the maintenance replay has run: a claim
 //!   the caller could not repair serves its earlier value, and a claim's stored
-//!   scoped rows are those of its earlier inputs. The replay does not remove a
-//!   scoped row whose key has no input left, and does not see an edge wired from the old value while the act was
-//!   running. A downstream claim's `truth_value` is left as it was, as every
-//!   edge write leaves it.
+//!   scoped rows and divergence records are those of its earlier inputs. A
+//!   downstream claim's `truth_value` is left as it was, as every edge write
+//!   leaves it.
 //! * Claims moved by 206 before this ran keep the value folded then. Claims
 //!   moved before the Beta-track rebuild existed keep the track they carried
 //!   (see "The Beta track") until an operator runs the one-off

@@ -168,8 +168,6 @@ pub struct SourcedEdgeBba {
     pub relationship: String,
     /// Whether the source is a current claim.
     pub source_current: bool,
-    /// When the row was written (reset when it is rewritten).
-    pub stored_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// One edge's endpoints and stored tenancy, as
@@ -2551,7 +2549,7 @@ impl EdgeRepository {
                 r#"
             SELECT mf.id AS mass_function_id, mf.claim_id AS holder_id, e.id AS edge_id,
                    e.source_id, e.target_id, e.relationship,
-                   COALESCE(s.is_current, true) AS source_current, mf.created_at AS stored_at
+                   COALESCE(s.is_current, true) AS source_current
             FROM edges e
             JOIN mass_functions mf
               ON mf.slot_kind = 'edge' AND mf.slot_id = e.id AND mf.retracted_at IS NULL

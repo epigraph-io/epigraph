@@ -3479,6 +3479,111 @@ async fn the_replay_reaches_the_stored_folds_of_a_compound_that_lost_its_input(p
     assert!(global.is_some_and(|g| !same(&g, &stale)));
 }
 
+/// Edges wired from a claim while an act on it runs. On a claim the act has
+/// locked, the wire waits and derives its BBA from the new value. On one the
+/// act does not know, the wire reads the value of before, and stores its BBA
+/// later than the act's own time; the replay derives that one anew. (A third
+/// connection holds the moved claim's evidence, which stops the act after it
+/// has its first locks.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_wired_while_the_act_runs_ends_on_the_new_value(
+    pool_opts: sqlx::postgres::PgPoolOptions,
+    conn_opts: sqlx::postgres::PgConnectOptions,
+) {
+    let pool = pool_opts
+        .max_connections(12)
+        .connect_with(conn_opts)
+        .await
+        .expect("pool");
+    let s = std::sync::Arc::new(app_role(&pool).await);
+    let (eve, _) = fixture::seed_human_operator(&pool, "race-author").await;
+    let masses = |edge: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT masses FROM mass_functions WHERE slot_kind = 'edge' AND slot_id = $1",
+            )
+            .bind(edge)
+            .fetch_one(&pool)
+            .await
+            .expect("the edge's BBA")
+        }
+    };
+    let mut worlds = Vec::new();
+    for mass in [0.9, 0.1] {
+        let mut ids = Vec::new();
+        for name in ["moved", "known", "unknown"] {
+            let text = format!("{name} {mass}");
+            ids.push(write(&pool, &s, eve, &text, "private", None).await);
+        }
+        let (from, known, unknown) = (ids[0], ids[1], ids[2]);
+        hide_input(&pool, &s, eve, from, mass).await;
+        wire_refutation(&pool, from, eve, known).await;
+
+        let mut held = pool.begin().await.expect("begin");
+        sqlx::query("SELECT 1 FROM evidence WHERE claim_id = $1 FOR UPDATE")
+            .bind(from)
+            .execute(&mut *held)
+            .await
+            .expect("hold the evidence");
+        let act = {
+            let (pool, s) = (pool.clone(), s.clone());
+            tokio::spawn(async move {
+                publicize(&pool, &s, eve, &[from])
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.message.to_string())
+            })
+        };
+        until_waiting(&pool, 1, &act).await;
+        let unseen = wire(&pool, from, eve, unknown, "supports").await;
+        let waiting = {
+            let pool = pool.clone();
+            tokio::spawn(async move { wire(&pool, from, eve, known, "supports").await })
+        };
+        until_waiting(&pool, 2, &waiting).await;
+        held.commit().await.expect("release");
+        act.await.expect("the act's task").expect("publicized");
+        let waited = waiting.await.expect("the wire's task");
+        worlds.push((waited, unseen, known, unknown));
+    }
+    let [(waited, unseen, known, unknown), (waited_low, unseen_low, known_low, unknown_low)] =
+        worlds[..]
+    else {
+        panic!("two worlds");
+    };
+    assert_eq!(
+        masses(waited).await,
+        masses(waited_low).await,
+        "on a claim the act had locked, right after the act"
+    );
+    assert_ne!(
+        masses(unseen).await,
+        masses(unseen_low).await,
+        "PREMISE: the other wire read the value of before the act"
+    );
+    let late: bool = sqlx::query_scalar(
+        "SELECT bool_and(m.created_at > (SELECT max(e.created_at) FROM security_events e \
+                                          WHERE e.event_type = 'claim.publicized')) \
+           FROM mass_functions m WHERE m.slot_id = $1",
+    )
+    .bind(unseen_low)
+    .fetch_one(&pool)
+    .await
+    .expect("the times");
+    assert!(late, "PREMISE: it was stored after the act's time");
+
+    let report = replay(&pool).await;
+    assert_eq!((report.pending, report.applied), (2, 2), "{report:?}");
+    assert_eq!(masses(unseen).await, masses(unseen_low).await);
+    for (high, low) in [(known, known_low), (unknown, unknown_low)] {
+        assert_eq!(
+            numbers(&pool, &s, eve, high, true).await,
+            numbers(&pool, &s, eve, low, true).await,
+        );
+    }
+}
+
 /// An act is followed up however long the replay was away, and counted until
 /// it is. One from before the fixed first act is historical: neither.
 #[sqlx::test(migrations = "../../migrations")]

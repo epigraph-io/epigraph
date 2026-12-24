@@ -117,8 +117,11 @@
 //! cannot read, or beyond [`MAX_ACT_DOWNSTREAM`] claims, is not visited. The
 //! caller is told nothing about either. The maintenance replay then repeats
 //! the walk for the act ([`replay_widening`], cause `widening` of
-//! [`crate::admin_cascade`]) on what the act left: the BBAs older than the act
-//! that a moved claim, or a claim whose cache changed since, still gives.
+//! [`crate::admin_cascade`]) from the moved claims and the claims refolded
+//! since: every BBA their edges give is derived anew, whenever it was stored,
+//! because one stored after the act can carry a value read before it. The
+//! stored scoped folds of the claims concerned are deleted, and written afresh
+//! where there is something to fold.
 //!
 //! # Structural discipline
 //!
@@ -1652,7 +1655,8 @@ pub(crate) enum WideningWalk {
     /// Inside the act, as its caller: every BBA the moved claims' edges give
     /// is replaced, and the moved claims are refolded for their new audience.
     Act,
-    /// Afterwards, on the maintenance connection: the BBAs older than the act.
+    /// Afterwards, on the maintenance connection: also from the claims
+    /// refolded since the act.
     Replay {
         /// When the act ran.
         acted_at: chrono::DateTime<chrono::Utc>,
@@ -1781,7 +1785,7 @@ pub(crate) struct Widened {
     emptied: BTreeMap<(Uuid, Uuid, Uuid), SourcedEdgeBba>,
     /// Edges this session cannot repair: left as they are.
     refused: HashSet<Uuid>,
-    /// Whether an old BBA was left on a claim outside [`Downstream`].
+    /// Whether a BBA to replace was left on a claim outside [`Downstream`].
     left_outside: bool,
 }
 
@@ -1828,16 +1832,9 @@ pub(crate) async fn cascade_after_widening(
         WideningWalk::Replay { .. } => reach.roots.clone(),
     };
     let mut drained: HashSet<Uuid> = frontier.iter().copied().collect();
-    let mut older_than = match walk {
-        WideningWalk::Act => None,
-        WideningWalk::Replay { acted_at, .. } => Some(acted_at),
-    };
     while !frontier.is_empty() {
-        let holders = empty_edges_of(
-            &mut *conn, viewer, frame_id, &frontier, older_than, reach, &mut done,
-        )
-        .await?;
-        older_than = None;
+        let holders =
+            empty_edges_of(&mut *conn, viewer, frame_id, &frontier, reach, &mut done).await?;
         frontier.clear();
         for holder in holders {
             // An act's moved claims are refolded in step 2, for the new
@@ -1867,16 +1864,7 @@ pub(crate) async fn cascade_after_widening(
         };
         if refold && changed(&mut *conn, viewer, claim_id, &done).await? {
             due.extend(
-                empty_edges_of(
-                    &mut *conn,
-                    viewer,
-                    frame_id,
-                    &[claim_id],
-                    None,
-                    reach,
-                    &mut done,
-                )
-                .await?,
+                empty_edges_of(&mut *conn, viewer, frame_id, &[claim_id], reach, &mut done).await?,
             );
         }
         due.extend(rederive_edges_of(&mut *conn, viewer, frame_id, claim_id, &mut done).await?);
@@ -2020,15 +2008,13 @@ fn sources_first(
     order
 }
 
-/// Delete the live BBAs the edges of `sources` give (only of edges with one
-/// older than `older_than`, when given), where this session can finish the
-/// repair. Returns the holders, in id order.
+/// Delete the live BBAs the edges of `sources` give, where this session can
+/// finish the repair. Returns the holders, in id order.
 async fn empty_edges_of(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     frame_id: Uuid,
     sources: &[Uuid],
-    older_than: Option<chrono::DateTime<chrono::Utc>>,
     reach: &Downstream,
     done: &mut Widened,
 ) -> Result<BTreeSet<Uuid>, String> {
@@ -2043,17 +2029,8 @@ async fn empty_edges_of(
         .filter(|r| !reach.claims.contains(&r.holder_id))
         .map(|r| r.edge_id)
         .collect();
-    let old: HashSet<Uuid> = rows
-        .iter()
-        .filter(|r| older_than.is_none_or(|t| r.stored_at < t))
-        .map(|r| r.edge_id)
-        .collect();
-    done.left_outside |= old.iter().any(|edge| outside.contains(edge));
-    rows.retain(|r| {
-        old.contains(&r.edge_id)
-            && !outside.contains(&r.edge_id)
-            && !done.refused.contains(&r.edge_id)
-    });
+    done.left_outside |= !outside.is_empty();
+    rows.retain(|r| !outside.contains(&r.edge_id) && !done.refused.contains(&r.edge_id));
     let mut holders = BTreeSet::new();
     if rows.is_empty() {
         return Ok(holders);
