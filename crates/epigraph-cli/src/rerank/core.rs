@@ -254,12 +254,14 @@ pub(crate) struct BatchInterpretation {
     pub lost: bool,
 }
 
-/// No response ever came back for this batch: the LLM call itself failed
-/// (after the one rate-limit retry), or was not made, so nothing was parsed.
+/// No list of verdicts came back for this batch: the LLM call itself failed
+/// (after the one rate-limit retry) or was not made, or the model declined, or
+/// its answer was not JSON.
 ///
 /// Every pair is unanswered and every one carries `reason`
-/// ([`DiscardReason::BatchCallFailed`] or
-/// [`DiscardReason::ScopeCheckFailed`]). Without this, a failed call left all
+/// ([`DiscardReason::BatchCallFailed`], [`DiscardReason::ScopeCheckFailed`],
+/// [`DiscardReason::AnswerRefused`] or [`DiscardReason::AnswerUnreadable`]).
+/// Without this, a failed call left all
 /// `batch_size` pairs looking exactly like pairs the model *answered about and
 /// omitted* — the same conflation this module exists to remove, one layer up.
 pub(crate) fn interpret_failed_batch(
@@ -984,7 +986,14 @@ async fn ask(
             }
             Err(e) => {
                 eprintln!("  ERROR calling LLM: {e}");
-                return (pairs, Err(DiscardReason::BatchCallFailed));
+                return (
+                    pairs,
+                    Err(match e {
+                        LlmError::Refusal { .. } => DiscardReason::AnswerRefused,
+                        LlmError::MalformedResponse { .. } => DiscardReason::AnswerUnreadable,
+                        _ => DiscardReason::BatchCallFailed,
+                    }),
+                );
             }
         }
     }
@@ -1092,6 +1101,8 @@ mod tests {
         }
         for r in [
             DiscardReason::BatchCallFailed,
+            DiscardReason::AnswerRefused,
+            DiscardReason::AnswerUnreadable,
             DiscardReason::ScopeCheckFailed,
             DiscardReason::ResponseNotArray,
             DiscardReason::UnattributableEntry,
@@ -1178,6 +1189,8 @@ mod tests {
         }
         for reason in [
             DiscardReason::BatchCallFailed,
+            DiscardReason::AnswerRefused,
+            DiscardReason::AnswerUnreadable,
             DiscardReason::ScopeCheckFailed,
         ] {
             let summary = summarize(vec![interpret_failed_batch(&batch, reason)]);

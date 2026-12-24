@@ -23,6 +23,15 @@ use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture as fixture;
 
+#[derive(Clone, Copy)]
+enum Fault {
+    Refused,
+    NotJson,
+    /// An empty list.
+    Nothing,
+}
+
+#[derive(Default)]
 struct Recorder {
     name: String,
     prompts: Mutex<Vec<String>>,
@@ -30,6 +39,8 @@ struct Recorder {
     retire_on_first_call: Option<(PgPool, Uuid)>,
     /// Answer the first this many calls with a rate limit instead.
     rate_limited_calls: usize,
+    /// What every later call gets in place of an answer.
+    fault: Option<Fault>,
 }
 
 #[async_trait::async_trait]
@@ -57,6 +68,20 @@ impl LlmProvider for Recorder {
                 retry_after_secs: 0,
             });
         }
+        match self.fault {
+            Some(Fault::Refused) => {
+                return Err(LlmError::Refusal {
+                    message: "declined".into(),
+                })
+            }
+            Some(Fault::NotJson) => {
+                return Err(LlmError::MalformedResponse {
+                    message: "prose".into(),
+                })
+            }
+            Some(Fault::Nothing) => return Ok(serde_json::json!([])),
+            None => {}
+        }
         Ok(serde_json::json!([{
             "pair_index": 0, "valid": true, "relationship": "supports",
             "strength": 0.7, "rationale": "recorded answer"
@@ -73,12 +98,17 @@ impl Recorder {
         retire_on_first_call: Option<(PgPool, Uuid)>,
         rate_limited_calls: usize,
     ) -> Arc<Self> {
-        let recorder = Arc::new(Self {
-            name: format!("recorder-{}", Uuid::new_v4()),
-            prompts: Mutex::default(),
+        Self {
             retire_on_first_call,
             rate_limited_calls,
-        });
+            ..Self::default()
+        }
+        .start()
+    }
+
+    fn start(mut self) -> Arc<Self> {
+        self.name = format!("recorder-{}", Uuid::new_v4());
+        let recorder = Arc::new(self);
         register_llm_provider(recorder.clone());
         recorder
     }
@@ -285,6 +315,40 @@ async fn the_verifier_reports_a_failed_call(pool: PgPool) {
     // The verifier names a pair smaller id first.
     let (a, b) = c.open;
     assert_eq!(report.unanswered, vec![(a.min(b), a.max(b))]);
+}
+
+/// A refusal, an answer that is not JSON and an empty list are not failed
+/// calls. Only the empty list says nothing about the pair.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_verifier_tells_a_refusal_from_a_failed_call_and_from_silence(pool: PgPool) {
+    let c = corpus(&pool).await;
+    table_of(&pool, &[c.open]).await;
+    for (fault, silent, reason) in [
+        (Fault::Refused, 0, Some(DiscardReason::AnswerRefused)),
+        (Fault::NotJson, 0, Some(DiscardReason::AnswerUnreadable)),
+        (Fault::Nothing, 1, None),
+    ] {
+        let model = Recorder {
+            fault: Some(fault),
+            ..Recorder::default()
+        }
+        .start();
+        let config = model.config();
+        let report = RerankBridgesClient::with_config(pool.clone(), config.clone())
+            .verify_reporting(&[c.open])
+            .await
+            .unwrap();
+        assert!(!report.call_failed, "{reason:?}");
+        assert_eq!(report.unanswered.len(), 1, "{reason:?}");
+        assert_eq!(report.silent.len(), silent, "{reason:?}");
+
+        let summary = rerank_candidates_table(&pool, "scope_pairs", &config)
+            .await
+            .unwrap();
+        let reasons: Vec<_> = summary.per_pair_discards.iter().map(|d| d.reason).collect();
+        assert_eq!(reasons, Vec::from_iter(reason));
+        assert_eq!(summary.batches_lost, 1, "{reason:?}");
+    }
 }
 
 /// The claims are read again before the call: a pair whose end was retired

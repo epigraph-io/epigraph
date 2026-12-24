@@ -66,7 +66,8 @@ pub const VALID_RELATIONSHIPS: &[&str] = &[
 ///   [`Self::RelationshipOutOfVocabulary`], [`Self::StrengthOutOfRange`],
 ///   [`Self::ContradictoryEntries`]) — the discarded entry named an in-range
 ///   `pair_index`, so we know whose entry it was.
-/// - **Batch-scoped** ([`Self::BatchCallFailed`], [`Self::ResponseNotArray`],
+/// - **Batch-scoped** ([`Self::BatchCallFailed`], [`Self::AnswerRefused`],
+///   [`Self::AnswerUnreadable`], [`Self::ResponseNotArray`],
 ///   [`Self::UnattributableEntry`], [`Self::PairIndexOutOfBounds`],
 ///   [`Self::ScopeCheckFailed`]) — we know
 ///   the batch was damaged but not which pair paid for it. Their [`Self::as_str`]
@@ -81,6 +82,11 @@ pub enum DiscardReason {
     /// The batch's claims could not be read again just before its model call,
     /// so the call was not made. Batch-scoped.
     ScopeCheckFailed,
+    /// The model declined to answer this batch. Batch-scoped.
+    AnswerRefused,
+    /// The model's answer to this batch could not be read as JSON.
+    /// Batch-scoped.
+    AnswerUnreadable,
     /// The whole response was not a JSON array. Batch-scoped.
     ResponseNotArray,
     /// An entry failed to deserialize and carried a usable `pair_index`.
@@ -130,6 +136,8 @@ impl DiscardReason {
             Self::ScopeCheckFailed => {
                 "the claims of this batch could not be checked before its call"
             }
+            Self::AnswerRefused => "the model declined to answer this batch",
+            Self::AnswerUnreadable => "the answer to this batch could not be read as JSON",
             Self::ResponseNotArray => "the batch response was not a JSON array",
             Self::EntrySchemaMismatch => "this pair's entry did not match the verdict schema",
             Self::UnattributableEntry => {

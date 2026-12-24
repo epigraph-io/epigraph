@@ -132,8 +132,8 @@ fn ordered(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
 /// of writing, are these five — and none of them is a finding about the pair:
 ///
 /// 1. the model answered the batch but omitted this pair,
-/// 2. the batch's LLM call failed outright — `rerank::core::rerank_inner`'s
-///    failed-answer arm bumps `summary.errors` and `continue`s, so
+/// 2. the batch's LLM call failed outright, was refused, or its answer was not
+///    JSON — `rerank::core::rerank_inner`'s failed-answer arm bumps `summary.errors` and `continue`s, so
 ///    every pair in that batch is absent,
 /// 3. the pair never reached the model at all —
 ///    `rerank::core::find_candidates_from_table` filters out pairs already
@@ -142,10 +142,12 @@ fn ordered(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
 ///    re-run the highest-scoring pairs are systematically absent,
 /// 4. [`crate::rerank::RerankConfig::limit`] truncated the candidate set before
 ///    the batch loop,
-/// 5. [`crate::rerank::prompt::parse_validation_response`] dropped the model's
-///    answer — an unparseable item, a `pair_index` out of bounds, or a
-///    `valid: true` answer whose `relationship` is outside `VALID_RELATIONSHIPS`
-///    or whose `strength` is outside `[0.3, 1.0]`.
+/// 5. the model's entry was dropped, by
+///    [`crate::rerank::prompt::parse_validation_response`] or
+///    `rerank::core::interpret_batch_response` — an unparseable item, a
+///    `pair_index` out of bounds in the batch, entries that contradict each
+///    other, or a `valid: true` answer whose `relationship` is outside
+///    `VALID_RELATIONSHIPS` or whose `strength` is outside `[0.3, 1.0]`.
 ///
 /// The list is deliberately *not* load-bearing: this function keys on the
 /// absence of a row, so a sixth path added tomorrow lands on `None` too. That
@@ -250,8 +252,19 @@ impl VerifierClient for RerankBridgesClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
+        let unanswered = unanswered_pairs(&sent, &summary.per_pair_verdicts);
+        let explained: HashSet<(Uuid, Uuid)> = summary
+            .per_pair_discards
+            .iter()
+            .map(|d| ordered(d.source_id, d.target_id))
+            .collect();
         Ok(VerifyReport {
-            unanswered: unanswered_pairs(&sent, &summary.per_pair_verdicts),
+            silent: unanswered
+                .iter()
+                .copied()
+                .filter(|&(a, b)| !explained.contains(&ordered(a, b)))
+                .collect(),
+            unanswered,
             model_calls: summary.model_calls,
             call_failed: summary
                 .per_pair_discards

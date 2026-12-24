@@ -22,7 +22,7 @@ use epigraph_db::repos::match_candidate::MatchCandidateRepo;
 use epigraph_db::MaintenanceSession;
 use epigraph_embeddings::EmbeddingService;
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -241,6 +241,7 @@ pub async fn run_pipeline(
     let mut unasked_pairs = Vec::new();
     let mut model_calls = 0usize;
     let mut answered = 0usize;
+    let mut silent: HashSet<(Uuid, Uuid)> = HashSet::new();
     let mut call_failed = false;
     let batches = if mid_pairs.is_empty() {
         Vec::new()
@@ -258,11 +259,13 @@ pub async fn run_pipeline(
         let VerifyReport {
             slots: verdicts,
             unanswered,
+            silent: passed_over,
             model_calls: calls,
             call_failed: failed,
         } = inputs.verifier.verify_reporting(&batch_pairs).await?;
         model_calls += calls;
         call_failed |= failed;
+        silent.extend(passed_over.into_iter().map(ordered));
         unanswered_pairs.extend(unanswered);
         if verdicts.len() != batch_pairs.len() {
             anyhow::bail!(
@@ -303,7 +306,7 @@ pub async fn run_pipeline(
             }
         }
     }
-    if is_verifier_outage(answered, unanswered_pairs.len(), call_failed) {
+    if is_verifier_outage(answered, silent.len(), call_failed) {
         anyhow::bail!(
             "verifier outage: the reranker sent {} candidate pair(s) to the model and got \
              a usable answer for none of them. Refusing to report this as \"no matches\": \

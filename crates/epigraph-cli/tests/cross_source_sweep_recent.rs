@@ -580,6 +580,7 @@ impl VerifierClient for PartlyFailingVerifier {
         Ok(VerifyReport {
             slots: self.verify(pairs).await?,
             unanswered,
+            silent: vec![],
             model_calls: 1,
             call_failed: false,
         })

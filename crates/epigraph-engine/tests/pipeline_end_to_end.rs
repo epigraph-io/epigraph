@@ -965,8 +965,10 @@ async fn a_decided_pair_is_not_sent_to_the_verifier(pool: PgPool) {
 #[derive(Clone, Copy)]
 enum Answer {
     Same,
-    /// Asked, and no usable answer came back.
+    /// Asked, and the reply says nothing about the pair.
     Silent,
+    /// Asked, and the model declined.
+    Refused,
     /// Asked, and no answer came back at all.
     CallFailed,
     /// The verifier itself fails.
@@ -996,11 +998,15 @@ impl VerifierClient for Scripted {
         let answer = self.script.get(call).unwrap_or(&Answer::Same);
         let (slots, unanswered) = match answer {
             Answer::Same => (AlwaysSameVerifier.verify(pairs).await?, vec![]),
-            Answer::Silent | Answer::CallFailed => (vec![None], pairs.to_vec()),
+            Answer::Silent | Answer::Refused | Answer::CallFailed => (vec![None], pairs.to_vec()),
             Answer::Error => anyhow::bail!("scripted error"),
         };
         Ok(VerifyReport {
             slots,
+            silent: match answer {
+                Answer::Silent => unanswered.clone(),
+                _ => vec![],
+            },
             unanswered,
             model_calls: 1,
             call_failed: matches!(answer, Answer::CallFailed),
@@ -1150,4 +1156,17 @@ async fn one_unanswered_pair_does_not_fail_the_run_unless_its_call_failed(pool: 
     let (outcome, _) = run_scripted(&pool, &pairs, &[Answer::CallFailed], usize::MAX).await;
     let err = outcome.expect_err("the call failed").to_string();
     assert!(err.contains("verifier outage"), "{err}");
+}
+
+/// A refusal is an answer about the pairs it was given: they are reported
+/// without a verdict, and a run of refusals succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_of_refusals_is_not_an_outage(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 3).await;
+    let (outcome, asked) = run_scripted(&pool, &pairs, &[Answer::Refused; 3], usize::MAX).await;
+    let report = outcome.expect("the model was reached");
+    assert_eq!(asked.len(), 3);
+    assert_eq!(report.unanswered_pairs.len(), 3, "{report:?}");
+    assert_eq!(report.skipped_no_verdict, 3, "{report:?}");
+    assert!(stored(&pool, &pairs).await.is_empty());
 }

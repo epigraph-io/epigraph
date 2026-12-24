@@ -244,37 +244,39 @@ pub struct VerifyReport {
     /// pair is absent here was never asked, for a lasting reason such as an
     /// edge that already joins the two; asking again soon would not help.
     pub unanswered: Vec<(Uuid, Uuid)>,
+    /// The pairs among those that the model's reply says nothing about. A
+    /// refusal, and an answer that could not be used, do say something.
+    pub silent: Vec<(Uuid, Uuid)>,
     /// Model calls made, a repeated one included.
     pub model_calls: usize,
     /// Whether pairs went unanswered because no answer arrived at all, rather
-    /// than because the answer left them out or could not be used.
+    /// than because the model declined, or its answer left them out or could
+    /// not be used.
     pub call_failed: bool,
 }
 
 /// Did the verifier fail this run as a whole? It did when the model was asked,
-/// gave a usable answer for **no** pair, and either a call failed or more than
-/// one pair went unanswered. A lone pair that the model answered about without
-/// a usable verdict says something about that pair, not about the model: the run
-/// succeeds, and the seeds of the pair stay due.
+/// gave a usable answer for **no** pair, and either a call failed or the replies
+/// said nothing about more than one pair. A lone pair that the model left out
+/// says something about that pair, not about the model.
 ///
 /// An outage is not a finding: read as "no matches" it would skip every
 /// pair, write nothing, and still let the sweep stamp every seed as scanned.
 /// `run_pipeline` returns an error instead, so the seeds stay due.
 ///
-/// `unanswered` counts pairs that were sent ([`VerifyReport::unanswered`]).
-/// Pairs dropped before the model (already joined by an edge, no embedding) are
-/// not in it, so a corpus with nothing left to ask about is not an outage and
-/// its seeds are stamped. A partial failure is not one either: the answers that
-/// arrived are findings, and the seeds of the unanswered pairs stay due. An
-/// explicit rejection is an answer, so "the model said no to everything" is a
-/// result.
+/// `silent` counts the pairs of [`VerifyReport::silent`]. Pairs dropped before
+/// the model (already joined by an edge, no embedding) are not in it, so a
+/// corpus with nothing left to ask about is not an outage and its seeds are
+/// stamped. A partial failure is not one either: the answers that arrived are
+/// findings. An explicit rejection is an answer, so "the model said no to
+/// everything" is a result.
 ///
-/// A model that gives several pairs only unusable answers counts as an outage
-/// too: it is malfunctioning, and loud-and-stuck is the deliberate choice over
-/// silent-and-advancing.
+/// A refusal, or an answer that cannot be used, is about the pairs it was given:
+/// they have no verdict and are reported ([`VerifyReport::unanswered`]), and the
+/// run succeeds.
 #[must_use]
-pub fn is_verifier_outage(answered: usize, unanswered: usize, call_failed: bool) -> bool {
-    answered == 0 && (unanswered > 1 || (unanswered == 1 && call_failed))
+pub fn is_verifier_outage(answered: usize, silent: usize, call_failed: bool) -> bool {
+    answered == 0 && (call_failed || silent > 1)
 }
 
 /// Pluggable LLM verifier. The production impl wraps
@@ -313,6 +315,7 @@ pub trait VerifierClient: Send + Sync {
         Ok(VerifyReport {
             slots: self.verify(pairs).await?,
             unanswered: Vec::new(),
+            silent: Vec::new(),
             model_calls: 0,
             call_failed: false,
         })
@@ -357,24 +360,26 @@ mod tests {
         }
     }
 
-    /// (answered, sent and unanswered, a call failed) -> outage. Nothing sent is
-    /// a corpus with nothing left to ask about; a partial failure is a result
-    /// plus a shortfall; one pair is too few to tell unless its call failed.
+    /// (answered, passed over in silence, a call failed) -> outage. Nothing
+    /// sent is a corpus with nothing left to ask about; a partial failure is a
+    /// result plus a shortfall; one pair is too few to tell unless its call
+    /// failed.
     #[test]
     fn a_run_without_an_answer_is_an_outage_unless_one_pair_was_left_out() {
-        for (answered, unanswered, call_failed, outage) in [
+        for (answered, silent, call_failed, outage) in [
             (0, 10, false, true),
             (0, 2, false, true),
             (0, 1, true, true),
+            (0, 0, true, true),
             (0, 1, false, false),
             (0, 0, false, false),
             (1, 9, true, false),
             (10, 0, false, false),
         ] {
             assert_eq!(
-                is_verifier_outage(answered, unanswered, call_failed),
+                is_verifier_outage(answered, silent, call_failed),
                 outage,
-                "{answered} {unanswered} {call_failed}"
+                "{answered} {silent} {call_failed}"
             );
         }
     }
