@@ -46,10 +46,8 @@
 --
 -- Nothing another group keeps private decides an outcome or shows in the
 -- answer or in the event, which the acting person reads: only edges of the
--- groups the claims left, of the target and of the session's groups count.
--- Three tests look further, so as never to move what they protect: whether a
--- node is a `principal`, a mark that keeps two nodes apart, and 470's
--- declarations.
+-- groups the claims left, of the target and of the session's groups count,
+-- except where section 3 protects a row.
 --
 -- ===================================================================
 -- 2. THREE RULES, ONE PLACE EACH
