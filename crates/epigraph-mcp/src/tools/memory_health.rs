@@ -93,7 +93,7 @@ struct MemoryHealthStats {
 /// `numerator / denominator`, `None` when the denominator is zero.
 #[allow(clippy::cast_precision_loss)]
 fn rate(numerator: i64, denominator: i64) -> Option<f64> {
-    (denominator > 0).then(|| numerator as f64 / denominator as f64)
+    (denominator > 0).then_some(numerator as f64 / denominator as f64)
 }
 
 /// The window the caller asked for, refused outside `1..=MAX_WINDOW_DAYS`.
