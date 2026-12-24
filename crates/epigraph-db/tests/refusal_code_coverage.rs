@@ -352,6 +352,12 @@ const REDACTED: &[(&[&str], &str)] = &[
          reaches it, as its 42501",
     ),
     (
+        &["AGN01", "AGN02"],
+        "migration 475's agents narrowing guard; the application role holds no UPDATE \
+         on the two columns, so only a maintenance session (`scope-authors`, which reads \
+         the same two rules first) or a definer reaches it, as its 42501",
+    ),
+    (
         &["PTW01", "PTW02"],
         "migration 406's paper step of the publicize / share acts; PTW01 is a shape \
          check the two acts never fail (they pass a fixed act), PTW02 (40001) a paper \

@@ -143,6 +143,54 @@ impl Identity {
     }
 }
 
+/// An author as a group keeps its own node for it, for a caller that gives a
+/// group a node written elsewhere (`epigraph-operator scope-authors`): the key
+/// the group's next ingest looks under first, and what already answers there.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupAuthor {
+    identity: Identity,
+    name: String,
+}
+
+impl GroupAuthor {
+    /// The author known by the canonical `orcid`, else by `name`.
+    #[must_use]
+    pub fn new(name: &str, orcid: Option<&str>) -> Self {
+        Self {
+            identity: Identity::of(name, orcid),
+            name: name.to_string(),
+        }
+    }
+
+    /// The `scoped_name_key` of the group's node.
+    #[must_use]
+    pub fn key(&self) -> [u8; 32] {
+        self.identity.group_key()
+    }
+
+    /// The locks an ingest takes before it creates this author's node, in
+    /// `group` and in public (`IngestAuthorRepository::lock_identities_conn`).
+    #[must_use]
+    pub fn locks(&self, group: Uuid) -> [String; 2] {
+        [
+            self.identity.lock_name(Some(group)),
+            self.identity.lock_name(None),
+        ]
+    }
+
+    /// `group`'s own node for this author, if it has one.
+    ///
+    /// # Errors
+    /// The read fails.
+    pub async fn node_in(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        group: Uuid,
+    ) -> Result<Option<Uuid>, ServiceError> {
+        group_node(conn, group, &self.identity, &self.name).await
+    }
+}
+
 /// The node an entry already has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Found {

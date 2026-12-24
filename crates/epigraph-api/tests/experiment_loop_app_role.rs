@@ -682,6 +682,66 @@ async fn a_forged_concludes_edge_does_not_clear_the_scope_criterion(pool: PgPool
     );
 }
 
+/// An analysis of private claims of two groups is owned by its agent's own
+/// group, so its row policy asks nothing about theirs: the route does. A reader
+/// of both groups who writes neither gets 403 and leaves no row, and so does a
+/// writer of only one; a writer of both files it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_analysis_of_two_groups_claims_needs_both_groups_writer(pool: PgPool) {
+    let (one, group_one) = viewer_fixture::seed_agent_with_group(&pool, "75d6dd3c-one").await;
+    let (two, group_two) = viewer_fixture::seed_agent_with_group(&pool, "75d6dd3c-two").await;
+    let (caller, own) = viewer_fixture::seed_agent_with_group(&pool, "75d6dd3c-caller").await;
+    for group in [group_one, group_two] {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, ''::bytea, 0, 'reader')",
+        )
+        .bind(group)
+        .bind(caller)
+        .execute(&pool)
+        .await
+        .expect("reader membership");
+    }
+    let claims = [
+        viewer_fixture::seed_group_claim(&pool, one, group_one, "75d6dd3c of one").await,
+        viewer_fixture::seed_group_claim(&pool, two, group_two, "75d6dd3c of two").await,
+    ];
+    let (addr, _shutdown) = spawn_app_role(&pool).await;
+    let body = json!({
+        "analysis_type": "statistical",
+        "method_description": "75d6dd3c two groups",
+        "inference_path": "a -> b",
+        "agent_id": caller,
+        "input_evidence_ids": [],
+        "claim_ids": claims,
+    });
+    for (writes, want) in [(None, 403), (Some(group_one), 403), (Some(group_two), 201)] {
+        if let Some(group) = writes {
+            sqlx::query(
+                "UPDATE group_memberships SET role = 'writer' WHERE group_id = $1 AND agent_id = $2",
+            )
+            .bind(group)
+            .bind(caller)
+            .execute(&pool)
+            .await
+            .expect("writer membership");
+        }
+        let (status, answer) = post(addr, caller, "/api/v1/analyses", body.clone()).await;
+        assert_eq!(status, want, "writes {writes:?} too: {answer}");
+        let rows: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT owner_group_id, visibility::text FROM analyses")
+                .fetch_all(&pool)
+                .await
+                .expect("analyses");
+        let expected = if want == 201 {
+            vec![(own, "group".to_string())]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(rows, expected, "writes {writes:?} too");
+    }
+}
+
 /// `POST /api/v1/analyses` on the application role, concluding on a
 /// group-private claim. A caller who cannot read the claim gets the 404 of a
 /// missing one; a reader of the group who may not write it gets 403; neither

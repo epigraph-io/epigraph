@@ -113,6 +113,38 @@ impl IngestAuthorRepository {
         Ok(q.fetch_all(&mut *conn).await?)
     }
 
+    /// Whether the ingest recorded `agent` as an author it created on an edge
+    /// that is PUBLIC, whatever else `viewer` may read: a caller whose groups
+    /// hold a private record is answered as one who cannot see it.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn publicly_recorded_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        agent: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM edges e \
+                  WHERE e.source_id = $1 AND e.source_type = 'agent' \
+                    AND e.target_type = 'paper' AND e.relationship = 'authored' \
+                    AND (e.properties -> '{INGEST_WRITTEN_PROPERTY}') \
+                        ?| $2::text[] \
+                    AND e.visibility = 'public' \
+                    /* {{EDGE_VISIBILITY:e}} */)"
+            ),
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql)
+            .bind(agent)
+            .bind([AUTHOR_ORCID_FIELD, AUTHOR_NAME_FIELD]);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(&mut *conn).await?)
+    }
+
     /// Whether the ingest created `agent`, for a node older than
     /// [`AuthorRecord`]: on an ingest-written, name-path `authored` edge of
     /// it, either of two marks of ONE transaction, the walk's, having made both

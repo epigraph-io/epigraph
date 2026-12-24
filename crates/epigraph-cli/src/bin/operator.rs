@@ -36,6 +36,7 @@
 //!   `split-paper` / `reverse-split-paper`,
 //!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
 //!   `merge-authors` (reversed by `epigraph_revert_agent_merge`),
+//!   `scope-authors` / `reverse-scope-authors`,
 //!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`;
 //! * a licence repair with no reverse (the source is read again):
@@ -73,10 +74,12 @@
 //! stop included): the list is not fully done, though the claims moved are
 //! committed and recorded. Their dry run exits 0 and prints what it holds.
 //! `reverse-ingest-markers`, `reverse-retirement-types`,
-//! `reverse-evidence-edges`, `reverse-reciprocal-edges` and
-//! `reverse-merge-papers` exit 3, dry run or not, when a recorded row was held,
-//! kept or no longer matched. A row an earlier reversal of the same manifest
+//! `reverse-evidence-edges`, `reverse-reciprocal-edges`,
+//! `reverse-merge-papers` and `reverse-scope-authors` exit 3, dry run or not,
+//! when a recorded row was held, kept or no longer matched. A row an earlier reversal of the same manifest
 //! put back no longer matches either, so a repeated reversal exits 3.
+//! `scope-authors --apply` and `reverse-scope-authors` also exit 3 when an edge
+//! joins a node of the run to a row outside the group (an ingest in flight).
 //! `arm-operator-binding --apply` exits 1 when the census of unbound
 //! recent writers refused it. `verify-confirmations` exits 2 when at least one
 //! stored confirmation does not verify (each is recorded).
@@ -288,6 +291,10 @@
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
 //!     epigraph-operator merge-authors --canonical <uuid> --duplicate <uuid> --reason TEXT \
 //!         [--apply]
+//!     epigraph-operator scope-authors --group <uuid> [--limit N] \
+//!         [--apply --confirm-count N --confirm-digest HEX --manifest-out authors-1.jsonl \
+//!          --reason TEXT]
+//!     epigraph-operator reverse-scope-authors --manifest authors-1.jsonl [--apply]
 //!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
 //!         --reason TEXT [--apply]
 //!     epigraph-operator clear-belief-cache --claims claims.txt [--expect-vacuous] \
@@ -309,8 +316,9 @@ use epigraph_cli::operator::{
     hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_authors,
     merge_papers, paper_correct, passkey, privatization, reciprocal_edges, regroup, reown,
     reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent,
-    role_restore, split_paper, split_plans, system_agent, team_authority_reader, team_group,
-    type_retirements, withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
+    role_restore, scope_authors, split_paper, split_plans, system_agent, team_authority_reader,
+    team_group, type_retirements, withdraw_claims, workflow_edges, workflow_submitter,
+    write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -2359,6 +2367,66 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Give a group the older PUBLIC author nodes that only its own papers and
+    /// workflows name (backlog 34864fb5; needs migration 475). The dry run
+    /// (default) is read-only: it lists the nodes to narrow, and the ones LEFT
+    /// public with the reason (a principal, an organization, a node that
+    /// something outside the group names, an author the group already has).
+    /// `--apply` does it in one transaction, only for the plan whose count and
+    /// digest are repeated, with an `author.scope` audit row and a manifest
+    /// that is PRIVATE to the group. EVERY EDGE WRITE WAITS WHILE IT RUNS
+    /// (`edges` is locked against writers; `--limit` bounds how long). Run it
+    /// while no ingest is in flight: one that had found a node public still
+    /// credits it, and then only the group reads that author on the document,
+    /// a public one too. Such edges that are committed when the run ends are
+    /// listed as LATE and the exit code is 3; the dry run of the reversal lists
+    /// them again later. What stays public: each node's `agent.registered`
+    /// event, with its name. Reversed by `reverse-scope-authors --manifest`.
+    ScopeAuthors {
+        /// The group that gets the nodes.
+        #[arg(long)]
+        group: Uuid,
+        /// The most nodes one run narrows; run again for the rest. Edge writes
+        /// wait for the whole run.
+        #[arg(long, default_value_t = 10)]
+        limit: u32,
+        /// Narrow. Without it, the plan only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_narrow`.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Under `--apply`, the dry run's `digest`: it names the nodes.
+        #[arg(long)]
+        confirm_digest: Option<String>,
+        /// Where to write the undo manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest, audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for the run's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Reverse a `scope-authors` run from its manifest: each recorded node is
+    /// public again under its old key, only while it is as the run left it and
+    /// no other row holds that key. The edges stay as they are: one the run
+    /// narrowed stays narrow, and so does the author record on it, so a later
+    /// public ingest finds the node by its key and not by that record. An edge
+    /// that an ingest wrote late (see `scope-authors`) is listed, not repaired
+    /// (exit 3). A manifest that is cut off is refused. Dry run rolls back.
+    ReverseScopeAuthors {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, the reversal is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for the reversal's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
     /// Correct a paper's title or journal through migration 376's audited
     /// definer `epigraph_correct_paper_metadata` (backlog 75b37199).
     /// MAINTENANCE-ONLY: it connects on EPIGRAPH_OPERATOR_MAINTENANCE_DSN
@@ -3831,6 +3899,33 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply: *apply,
         };
         merge_authors::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // scope-authors' options, likewise.
+    let scope_authors_opts = if let Command::ScopeAuthors {
+        group,
+        limit,
+        apply,
+        confirm_count,
+        confirm_digest,
+        manifest_out,
+        reason,
+        lock_timeout,
+    } = &cli.command
+    {
+        let o = scope_authors::Options {
+            confirm_digest: confirm_digest.clone(),
+            group: *group,
+            limit: *limit,
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            lock_timeout: lock_timeout.clone(),
+        };
+        scope_authors::validate(&o)?;
         Some(o)
     } else {
         None
@@ -5771,6 +5866,27 @@ async fn main_inner() -> anyhow::Result<i32> {
             let opts = merge_authors_opts.expect("built above");
             merge_authors::run(&mut conn, &opts, &mut stdout).await?;
             Ok(0)
+        }
+        Command::ScopeAuthors { .. } => {
+            let opts = scope_authors_opts.expect("built above");
+            let r = scope_authors::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(r.exit_code())
+        }
+        Command::ReverseScopeAuthors {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            let r = scope_authors::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(r.exit_code())
         }
         Command::PaperCorrect { .. } => {
             let opts = paper_correct_opts.expect("built above");

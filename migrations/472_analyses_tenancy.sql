@@ -71,6 +71,11 @@
 --      ledger rows follow it; existing ledger rows are re-stamped and existing
 --      edges with a group-visible analysis endpoint are met again (426
 --      section 8's statement: never widened).
+--      `analyses_declared_edges_follow` is 470's trigger for this table: an
+--      edge DECLARED private is settled when its analysis changes hands. One
+--      whose declaration leaves no room for the group its analysis has now is
+--      counted by the backfill as held, keeps its tuple, and is settled at the
+--      next change, as 470 left the edges it found.
 --   8. `entity_types.tenancy_tier` = 'columns' for `analysis`.
 --
 -- NOT changed:
@@ -100,7 +105,8 @@
 -- analyses, because its census does not expect the follow's updates.
 -- `docs/deploy.md` has the statement that repairs a row recorded in between.
 --
--- Undo (roll the binary back first): `docs/runbooks/472-undo.sql`.
+-- Undo (roll the binary back first): `docs/runbooks/472-undo.sql`, before
+-- 470's (whose function a trigger here calls), 426's and 421's.
 
 SET LOCAL lock_timeout = '3s';
 
@@ -494,6 +500,16 @@ CREATE TRIGGER analyses_provenance_log_inherit_tenancy
     WHEN ((OLD.owner_group_id, OLD.visibility)
           IS DISTINCT FROM (NEW.owner_group_id, NEW.visibility))
     EXECUTE FUNCTION public.epigraph_provenance_log_follow('analysis');
+
+-- 470: an edge declared private ends or starts its hold when an endpoint
+-- changes hands. One such trigger is on every table `epigraph_node_tenancy`
+-- reads, and `analyses` is one from here on.
+CREATE TRIGGER analyses_declared_edges_follow
+    AFTER UPDATE OF owner_group_id, visibility ON public.analyses
+    FOR EACH ROW
+    WHEN ((OLD.owner_group_id, OLD.visibility)
+          IS DISTINCT FROM (NEW.owner_group_id, NEW.visibility))
+    EXECUTE FUNCTION public.epigraph_declared_edges_follow('analysis');
 
 -- ===================================================================
 -- 7. THE ONE-TIME RE-MEET OF EDGES WITH A GROUP-VISIBLE ANALYSIS ENDPOINT

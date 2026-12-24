@@ -4,7 +4,8 @@
 -- transaction, on the migration (superuser) DSN. No order against the binaries.
 --
 -- WHAT IT DOES:
---   * drops the eleven `<table>_declared_edges_follow` triggers and their function;
+--   * drops 470's eleven `<table>_declared_edges_follow` triggers and their
+--     function; refused (55000) while 472's trigger on `analyses` calls it;
 --   * puts 450's `epigraph_edges_declared_guard()` body and trigger back (TEN09
 --     and TEN10 go); refused (55000) over any body but 470's or 450's own;
 --   * puts 450's comment on `edges.declared_owner_group_id` back.
@@ -16,15 +17,32 @@
 -- WHAT IT LEAVES: every `edges` row. An edge held now STAYS held (readable by
 -- maintenance only) until a re-meet writes it; the NOTICE counts them. 470's
 -- `_sqlx_migrations` row. Re-introducing any of it is a NEW migration, never a
--- re-run of 470. Run this BEFORE `450-undo.sql`, `426-undo.sql` and
--- `405-undo.sql`. Idempotent.
+-- re-run of 470. Run this AFTER `475-undo.sql` and `472-undo.sql` where those are
+-- applied (it REFUSES while either stands), and BEFORE `450-undo.sql`,
+-- `426-undo.sql` and `405-undo.sql`. Idempotent.
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 
 DO $$
+BEGIN
+    IF to_regprocedure('public.epigraph_agents_narrowing_guard()') IS NOT NULL THEN
+        RAISE EXCEPTION '470-undo: migration 475 is in place. Run 475-undo.sql first; nothing '
+                        'was changed'
+              USING ERRCODE = '55000';
+    END IF;
+END $$;
+
+DO $$
 DECLARE v_src text;
 BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_trigger
+                WHERE tgname = 'analyses_declared_edges_follow'
+                  AND tgrelid = 'public.analyses'::regclass) THEN
+        RAISE EXCEPTION '470-undo: migration 472 is in place, and its trigger on analyses calls '
+                        'the function this file drops. Run 472-undo.sql first; nothing was changed'
+              USING ERRCODE = '55000';
+    END IF;
     SELECT p.prosrc INTO v_src
       FROM pg_catalog.pg_proc p
      WHERE p.oid = pg_catalog.to_regprocedure('public.epigraph_edges_declared_guard()');

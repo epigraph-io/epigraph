@@ -112,6 +112,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          with the agent's key (`Holder::gives`), never printed, stored or returned",
     ),
     (
+        "epigraph-cli/src/operator/scope_authors.rs",
+        "classify",
+        "operator scope-authors CLI on the maintenance DSN: the name of an author node is only \
+         hashed into the key its group's next ingest looks under (`GroupAuthor`), never printed, \
+         recorded or returned; the run hides the node from everybody else",
+    ),
+    (
         "epigraph-cli/src/operator/system_agent.rs",
         "identity",
         "operator system-agent CLI on the maintenance DSN (spec 7.J): prints a SYSTEM identity's \

@@ -7795,9 +7795,9 @@ the commit that closes it. No block is open.
   and a role projection edge behave as under 450. **No backfill** (the header has the measuring
   queries, one of them for rows narrowed before 470 without a declaration).
   Pinned by `epigraph-db/tests/declared_edge_hold_470.rs`. **Deploy order:** none against the
-  binaries; after 450. Undo: `docs/runbooks/470-undo.sql`, before 450's, 426's and 405's (the last
-  two refuse, 55000, while 470 stands); an edge held then stays
-  held. **Applied to throwaway databases only, NOT to any deployed database.**
+  binaries; after 450. Undo: `docs/runbooks/470-undo.sql`, after 472's (it refuses, 55000, while
+  472 stands) and before 450's, 426's and 405's (the last two refuse, 55000, while 470 stands); an
+  edge held then stays held. **Applied to throwaway databases only, NOT to any deployed database.**
 
 - **471**: `resolutions_are_claims` (backlog 915dc064; design
   `docs/architecture/resolutions-are-claims.md`). Accepting or rejecting a challenge, or resolving a
@@ -7843,14 +7843,16 @@ the commit that closes it. No block is open.
   (ANL03); 115's owner guard is installed. Row security is 426's policy set.
   `epigraph_node_tenancy` (426's body) and `epigraph_provenance_record_tenancy` (421's), both
   md5-guarded, gain the arm, the ledger rows about an analysis follow it, and a one-time re-meet
-  narrows the existing edges onto group-visible analyses. `entity_types` marks `analysis`
+  narrows the existing edges onto group-visible analyses. `analyses_declared_edges_follow` is 470's
+  trigger for this table, so an edge declared private is settled when its analysis changes hands.
+  `entity_types` marks `analysis`
   `columns`. `epigraph_propagate_tenancy` is NOT changed, and an analysis's non-claim edges are not
   re-met when a conclusion is later re-tenanted (426's residual). Registered in `state.rs`
   (`FORCE_PROTECTED_SET` and the marker-gated `TENANCY_TRIGGERS_472` boot check),
   `docs/runbooks/079-undo.sql`, the tenancy ratchets, the tenancy backfill CLI and the operator
   CLI's `tables::RunsFollow` census. Pinned by `epigraph-db/tests/analyses_tenancy.rs`. Undo:
-  `docs/runbooks/472-undo.sql` (roll the binary back FIRST; run it before 426's and 421's undos,
-  since it restores their bodies). **Deploy order:** migrate, then restart on the binary without a
+  `docs/runbooks/472-undo.sql` (roll the binary back FIRST; run it before 470's undo, whose
+  function a trigger of 472 calls, and before 426's and 421's, since it restores their bodies). **Deploy order:** migrate, then restart on the binary without a
   pause (`docs/deploy.md`, row 472, has the repair of an analysis recorded in between). **Validated
   on a throwaway database when written.**
 - **476**: `author_widening_and_merge` (backlog 34864fb5, the author half of 406's widening). At
@@ -7883,6 +7885,31 @@ the commit that closes it. No block is open.
   kept distinct; before the undos of 475, 470, 456, 455 and 406). **Deploy order:** migrate before
   the binary, whose `get_agent` calls `epigraph_agent_merged_into`. **Validated on a throwaway
   database when written.**
+
+- **475**: `author_node_narrowing` (backlog 34864fb5, PR D). States when an `agents` row may be given
+  a group (405's `scope_group_id`), and has its edges follow. NEW trigger `agents_narrowing_guard`,
+  both refusals 42501: `AGN01`, the row is a principal, whatever its key kind (NEW
+  `epigraph_agent_principal_reason`: an identity, key, membership, role or act of any kind, in every column the
+  header does not list as not counted);
+  `AGN02`, something outside the new group names it (NEW `epigraph_agent_foreign_references`: 406's
+  rule for papers, plus an edge declared to another group, a live identity link and a child agent),
+  or it is moved from one group to another without `epigraph.author_widening_act` =
+  `<transaction id>:<agent id>`. That setting does not touch AGN01 or a public node's count; making
+  a node public passes. NEW `epigraph_agent_edges_follow()`, trigger `agents_edges_follow_tenancy`,
+  re-meets the node's edges in the same statement, after 470's `agents_declared_edges_follow`, and
+  never makes one public; an edge whose other end no longer exists is left as it is, as in 470.
+  `epigraph_paper_edges_follow()` (406) and
+  `epigraph_workflow_edges_follow()` (368), md5-guarded, are re-stated to read
+  `epigraph_node_tenancy`, so the group of an author node, an experiment, a result or an analysis
+  stays on the edge when a paper or a workflow moves. Six partial indexes, on `mass_functions` (2),
+  `claims` (2), `edges` and `privatization_audit`, keep the principal question off full scans of those; an INVALID or different index under one of their names is
+  refused (55000). No row is changed: `epigraph-operator
+  scope-authors --group <id>` (dry run by default) gives a group the older public author nodes that
+  only its rows name. Pinned by `epigraph-db/tests/author_narrowing_475.rs` and
+  `epigraph-cli/tests/operator_scope_authors.rs`. **Deploy order:** none against the binaries;
+  `scope-authors` needs it. On large tables build the indexes first with `CREATE INDEX CONCURRENTLY`
+  (section 0 has the definitions). Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
+  368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 
