@@ -123,7 +123,6 @@ url = { workspace = true }  # Safe redirect-URL construction (percent-encodes at
 [dev-dependencies]
 # Atlas W10 route tests: check_level_body, check_not_found and the worst-case fixtures.
 epigraph-atlas-contract = { workspace = true, features = ["check"] }
-axum-test = "14"  # Testing utilities for Axum
 tokio-test = "0.4"  # Async test utilities
 # futures moved to [dependencies] (used in handler, not just tests)
 hex = { workspace = true }  # Hex decoding for signature tests
