@@ -1108,6 +1108,45 @@ pub struct EdgeTenancy {
     pub visibility: String,
     /// Its `co_owner_group_id` before the re-point.
     pub co_owner_group_id: Option<Uuid>,
+    /// Its declaration then: the owner. `None` when nobody declared it.
+    #[serde(default)]
+    pub declared_owner_group_id: Option<Uuid>,
+    /// Its declaration then: the co-owner.
+    #[serde(default)]
+    pub declared_co_owner_group_id: Option<Uuid>,
+    /// The groups of its private endpoints then: why the tuple named a group
+    /// the declaration does not. `None` for an edge nobody declared, and in a
+    /// record written before it was kept.
+    #[serde(default)]
+    pub endpoint_group_ids: Option<Vec<Uuid>>,
+}
+
+impl EdgeTenancy {
+    /// The groups the recorded tuple was private to; none when it was public.
+    fn groups(&self) -> Vec<Uuid> {
+        if self.visibility == "group" {
+            self.owner_group_id
+                .into_iter()
+                .chain(self.co_owner_group_id)
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Where those groups came from, when the record says.
+    fn origin(&self) -> Option<crate::EdgeOrigin> {
+        self.endpoint_group_ids
+            .as_ref()
+            .map(|endpoints| crate::EdgeOrigin {
+                declared: self
+                    .declared_owner_group_id
+                    .into_iter()
+                    .chain(self.declared_co_owner_group_id)
+                    .collect(),
+                endpoints: endpoints.clone(),
+            })
+    }
 }
 
 /// The revert record of one dedup repair: every row it changed, and enough of
@@ -1721,10 +1760,11 @@ pub(crate) const STEP_LINEAGE_FROZEN_RELATIONSHIPS: &[&str] =
     &["executes", "step_follows", "phase_follows", "revises"];
 
 /// Entity types whose edges to or from a claim record an EXECUTION of that
-/// claim (a run, a task, a traced span, a measured result): every supersession
-/// ([`migrate_superseded_edges`]) leaves such an edge on the retired claim, in
-/// either direction, whatever its relationship (backlog
-/// 4cca5b35).
+/// claim (a run, a traced span, a measured result): every replacement of a
+/// claim, a supersession ([`migrate_superseded_edges`]), a dedup
+/// ([`repair_marked_duplicate`]) or a merge ([`migrate_consolidated_edges`]),
+/// leaves such an edge on the retired claim, in either direction, whatever its
+/// relationship (backlog 4cca5b35).
 ///
 /// An execution happened against the claim version that existed when it ran.
 /// Re-pointed onto the replacement, the record would say a step version ran
@@ -1756,23 +1796,115 @@ pub(crate) const EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] =
 
 /// Labels that mark a CLAIM as the record of one execution: what was actually
 /// done (`actual`) and what was seen (`observation`). When the retired claim is
-/// a workflow STEP, [`migrate_superseded_edges`] leaves every edge between it
-/// and a claim carrying one of these labels on the retired step, in either
-/// direction and whatever the relationship (backlog 4cca5b35).
+/// a workflow STEP, a supersession, a dedup and a merge all leave every edge
+/// between it and a claim carrying one of these labels on the retired step, in
+/// either direction and whatever the relationship (backlog 4cca5b35).
 ///
 /// The rule is limited to steps, unlike [`EXECUTION_RECORD_ENDPOINT_TYPES`]:
 /// an observation also supports ordinary claims, and that support follows a
-/// restated hypothesis. A step is a claim with a `step_lineage_id`, or one a
-/// workflow `executes` (tested on the retired claim and its replacements,
-/// because a plain supersede moves that edge and a replay must classify the
-/// pair the same way). Superseding the record claim itself is not covered: its
-/// edges follow its revision, still pointing at the step that ran.
+/// restated hypothesis. [`retired_steps`] says which claims are steps.
+/// Replacing the record claim itself is not covered: its edges follow its
+/// replacement, still pointing at the step that ran.
 pub(crate) const EXECUTION_RECORD_CLAIM_LABELS: &[&str] = &["actual", "observation"];
 
 /// Relationships that state how an execution differed from the step it ran.
 /// Left on a retired workflow step in either direction, whatever the other
 /// endpoint; the same step test as [`EXECUTION_RECORD_CLAIM_LABELS`].
 pub(crate) const STEP_EXECUTION_RECORD_RELATIONSHIPS: &[&str] = &["deviates_from"];
+
+/// Whether claim `c` is a workflow step by its own row and edges: it has a
+/// `step_lineage_id`, or a workflow `executes` it.
+const OWN_STEP_SQL: &str = "(c.step_lineage_id IS NOT NULL \
+      OR EXISTS (SELECT 1 FROM edges x \
+                  WHERE x.source_type = 'workflow' AND x.target_type = 'claim' \
+                    AND x.relationship = 'executes' AND x.target_id = c.id))";
+
+/// Which of the `retired` claims are workflow STEPS, for
+/// [`EXECUTION_RECORD_CLAIM_LABELS`] and
+/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`]: a claim that is one by itself
+/// ([`OWN_STEP_SQL`]), or one an earlier run of the same replacement found to
+/// be one ([`record_moved_steps`]). A replacement that is a step says nothing
+/// about the claim it replaces: a dedup's canonical, or a merged claim holding
+/// another source's `executes`, can be one while the retired claim is not.
+///
+/// Call it before the re-points it classifies for, which can move the
+/// `executes` edge, and [`record_moved_steps`] after them.
+pub(crate) async fn retired_steps(
+    conn: &mut sqlx::PgConnection,
+    retired: &[Uuid],
+    replacements: &[Uuid],
+) -> Result<Vec<Uuid>, DbError> {
+    let text = |ids: &[Uuid]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+    Ok(sqlx::query_scalar(&format!(
+        "-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read classifies the retired claims for the edge migration that follows.\n\
+         SELECT c.id FROM claims c \
+          WHERE c.id = ANY($1) \
+            AND ({OWN_STEP_SQL} \
+                 OR c.id::text IN (SELECT r.details->>'subject_id' FROM security_events r \
+                                    WHERE r.event_type = $2 AND r.agent_id IS NULL \
+                                      AND r.details->>'subject_id' = ANY($3) \
+                                      AND r.details->>'replacement_id' = ANY($4)))"
+    ))
+    .bind(retired)
+    .bind(crate::repos::admin_cascade::EVENT_MOVED_STEP)
+    .bind(text(retired))
+    .bind(text(replacements))
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// Record, for a later replay's [`retired_steps`], each of `steps` that the
+/// re-points just run left without its own mark of being one: its `executes`
+/// edge moved onto `replacement`, and nothing on the edge says whose it was.
+/// Written in the re-points' transaction, so it exists exactly when they
+/// happened; a step that keeps a mark of its own needs none.
+///
+/// Privileged session only, like the re-points (117 refuses a `cascade.*` row
+/// from any other).
+pub(crate) async fn record_moved_steps(
+    conn: &mut sqlx::PgConnection,
+    steps: &[Uuid],
+    replacement: Uuid,
+) -> Result<(), DbError> {
+    if steps.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(&format!(
+        "INSERT INTO security_events (event_type, agent_id, success, details) \
+         SELECT $1, NULL, true, \
+                jsonb_build_object('cause', 'step_replaced', 'subject_id', c.id::text, \
+                                   'replacement_id', $3::text) \
+           FROM claims c \
+          WHERE c.id = ANY($2) AND NOT {OWN_STEP_SQL} \
+            AND NOT EXISTS (SELECT 1 FROM security_events r \
+                             WHERE r.event_type = $1 AND r.agent_id IS NULL \
+                               AND r.details->>'subject_id' = c.id::text \
+                               AND r.details->>'replacement_id' = $3::text)"
+    ))
+    .bind(crate::repos::admin_cascade::EVENT_MOVED_STEP)
+    .bind(steps)
+    .bind(replacement)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The labels and relationships that keep an execution record on a retired
+/// claim ([`EXECUTION_RECORD_CLAIM_LABELS`],
+/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`]), as bind values when that claim is a
+/// step, else two empty sets, which match no edge.
+pub(crate) fn step_record_sets(is_step: bool) -> (Vec<String>, Vec<String>) {
+    let when_step = |set: &[&str]| -> Vec<String> {
+        set.iter()
+            .filter(|_| is_step)
+            .map(|s| (*s).to_string())
+            .collect()
+    };
+    (
+        when_step(EXECUTION_RECORD_CLAIM_LABELS),
+        when_step(STEP_EXECUTION_RECORD_RELATIONSHIPS),
+    )
+}
 
 /// Relationships every replacement of a NON-PUBLIC claim leaves on the retired
 /// claim, in either direction: a supersession ([`migrate_superseded_edges`]),
@@ -5578,6 +5710,132 @@ impl ClaimRepository {
 
         let rows = query.fetch_all(executor).await?;
 
+        rows.into_iter().map(ClaimRow::into_claim).collect()
+    }
+
+    /// The newest claims `viewer` can read that have at least one evidence row
+    /// of `evidence_type` it can also read, retired claims included.
+    ///
+    /// `evidence_type` is a stored `evidence.evidence_type`
+    /// (`epigraph_core::STORED_EVIDENCE_TYPES`). With `min_strength`, that
+    /// evidence row must also hold an edge onto the claim, readable to
+    /// `viewer`, whose numeric `properties.strength` is at least that value;
+    /// evidence with no recorded strength then does not match.
+    ///
+    /// The filter runs in the statement, over every readable claim: `limit`
+    /// caps the matches, never the claims examined.
+    ///
+    /// Under a gate (`min_truth > 0`) a compound (`claim_role::IS_COMPOUND_SQL`)
+    /// is excluded, as every truth-gated claim read excludes it: its own
+    /// `truth_value` is not its belief. At `min_truth <= 0` it is included.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn list_by_evidence_type<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        evidence_type: &str,
+        min_strength: Option<f64>,
+        min_truth: f64,
+        limit: i64,
+    ) -> Result<Vec<Claim>, DbError> {
+        // The strength is compared as numeric, and only when the stored JSON
+        // value is a number: a string, or a number beyond f64, cannot fail the
+        // whole read.
+        let compound = is_compound_sql("claims");
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            SELECT {columns}
+            FROM claims
+            WHERE ($2 <= 0 OR (claims.truth_value >= $2 AND NOT {compound}))
+              /* {{VISIBILITY:claims}} */
+              AND EXISTS (
+                SELECT 1 FROM evidence ev
+                WHERE ev.claim_id = claims.id
+                  AND ev.evidence_type = $1
+                  /* {{VISIBILITY:ev}} */
+                  AND ($3::float8 IS NULL OR EXISTS (
+                    SELECT 1 FROM edges ed
+                    WHERE ed.source_id = ev.id AND ed.source_type = 'evidence'
+                      AND ed.target_id = claims.id AND ed.target_type = 'claim'
+                      /* {{EDGE_VISIBILITY:ed}} */
+                      AND CASE WHEN jsonb_typeof(ed.properties->'strength') = 'number'
+                               THEN (ed.properties->>'strength')::numeric >= $3::float8::numeric
+                               ELSE false END
+                  ))
+              )
+            ORDER BY claims.created_at DESC, claims.id DESC
+            LIMIT $4
+            "#,
+                columns = claim_row_columns!("claims"),
+            ),
+            5,
+        );
+        let mut q = sqlx::query_as::<_, ClaimRow>(&sql)
+            .bind(evidence_type)
+            .bind(min_truth)
+            .bind(min_strength)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let rows = q.fetch_all(executor).await?;
+        rows.into_iter().map(ClaimRow::into_claim).collect()
+    }
+
+    /// The newest claims `viewer` can read whose reasoning trace
+    /// (`claims.trace_id`) it can also read and is stored under one of
+    /// `reasoning_types` (`ReasoningTraceRepository::REASONING_TYPES`),
+    /// retired claims included.
+    ///
+    /// The filter runs in the statement, over every readable claim: `limit`
+    /// caps the matches, never the claims examined.
+    ///
+    /// Under a gate (`min_truth > 0`) a compound (`claim_role::IS_COMPOUND_SQL`)
+    /// is excluded, as every truth-gated claim read excludes it: its own
+    /// `truth_value` is not its belief. At `min_truth <= 0` it is included.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn list_by_reasoning_type<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        reasoning_types: &[&str],
+        min_truth: f64,
+        limit: i64,
+    ) -> Result<Vec<Claim>, DbError> {
+        let compound = is_compound_sql("claims");
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            SELECT {columns}
+            FROM claims
+            WHERE ($2 <= 0 OR (claims.truth_value >= $2 AND NOT {compound}))
+              /* {{VISIBILITY:claims}} */
+              AND EXISTS (
+                SELECT 1 FROM reasoning_traces rt
+                WHERE rt.id = claims.trace_id
+                  AND rt.reasoning_type = ANY($1)
+                  /* {{VISIBILITY:rt}} */
+              )
+            ORDER BY claims.created_at DESC, claims.id DESC
+            LIMIT $3
+            "#,
+                columns = claim_row_columns!("claims"),
+            ),
+            4,
+        );
+        let mut q = sqlx::query_as::<_, ClaimRow>(&sql)
+            .bind(reasoning_types)
+            .bind(min_truth)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let rows = q.fetch_all(executor).await?;
         rows.into_iter().map(ClaimRow::into_claim).collect()
     }
 
@@ -10804,6 +11062,19 @@ async fn migrate_consolidated_edges(
     // Nor is an edge carrying the document ingest's marker
     // (`INGEST_WRITTEN_FROZEN`): neither moved nor retracted as a redundant
     // copy, it stays on the source its ingest created or found.
+    //
+    // Nor is an execution record: an edge to a run, span or measured result
+    // (`EXECUTION_RECORD_ENDPOINT_TYPES`), and, on a source that is a workflow
+    // step, an edge to an `actual` / `observation` claim or a `deviates_from`.
+    // The execution ran against that source, not the merged claim. The label is
+    // read at the end OPPOSITE the step, so a record claim that is itself a
+    // source still carries its edges onto the merged claim.
+    let steps = retired_steps(&mut *tx, source_ids, &[merged_id]).await?;
+    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
+    let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     let frozen: Vec<String> = NON_PUBLIC_FROZEN_RELATIONSHIPS
         .iter()
         .map(|s| (*s).to_string())
@@ -10835,6 +11106,17 @@ async fn migrate_consolidated_edges(
                OR (e.target_id = ANY($1) AND e.target_type = 'claim'
                    AND NOT EXISTS (SELECT 1 FROM claims c
                                     WHERE c.id = e.target_id AND c.visibility::text = 'public')) ) )
+          AND NOT (e.source_type = ANY($8) OR e.target_type = ANY($8))
+          AND NOT (e.source_id = ANY($9) AND e.source_type = 'claim'
+                   AND (e.relationship = ANY($11)
+                        OR (e.target_type = 'claim'
+                            AND EXISTS (SELECT 1 FROM claims r
+                                         WHERE r.id = e.target_id AND r.labels && $10))))
+          AND NOT (e.target_id = ANY($9) AND e.target_type = 'claim'
+                   AND (e.relationship = ANY($11)
+                        OR (e.source_type = 'claim'
+                            AND EXISTS (SELECT 1 FROM claims r
+                                         WHERE r.id = e.source_id AND r.labels && $10))))
         ORDER BY e.created_at, e.id"#,
     )
     .bind(source_ids)
@@ -10844,6 +11126,10 @@ async fn migrate_consolidated_edges(
     .bind(SUPERSEDE_ACT_PROPERTY)
     .bind(INGEST_WRITTEN_FROZEN)
     .bind(INGEST_WRITTEN_FROZEN_LABEL)
+    .bind(&execution_records)
+    .bind(&steps)
+    .bind(&record_labels)
+    .bind(&record_relationships)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -10942,6 +11228,7 @@ async fn migrate_consolidated_edges(
         out.migrated = resourced;
         out.migrated.extend(retargeted);
     }
+    record_moved_steps(&mut *tx, &steps, merged_id).await?;
     Ok(out)
 }
 

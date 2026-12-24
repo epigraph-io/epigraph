@@ -33,6 +33,9 @@
 --     table that is not FORCEd is a no-op.
 --
 -- ORDER: run it before 405's undo (this file restores 405's oracle body).
+-- Run 470's undo before it: 470's `_declared_edges_follow` triggers on both
+-- tables name the columns this file drops, and while they stand it REFUSES
+-- (55000, nothing changed).
 -- It REFUSES (55000, nothing changed) unless `epigraph_node_tenancy` is
 -- 426's body or the 405 body it restores: a later migration that re-stated
 -- the oracle (another arm) must be undone first, or restoring 405's body here
@@ -42,6 +45,15 @@
 
 BEGIN;
 SET LOCAL lock_timeout = '3s';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.epigraph_declared_edges_follow()') IS NOT NULL THEN
+        RAISE EXCEPTION '426-undo: migration 470 is in place, and its triggers name columns '
+                        'this file drops. Run 470-undo.sql first; nothing was changed'
+              USING ERRCODE = '55000';
+    END IF;
+END $$;
 
 DO $$
 DECLARE v_node text;

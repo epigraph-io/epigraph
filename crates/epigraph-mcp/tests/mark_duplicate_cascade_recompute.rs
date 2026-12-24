@@ -613,3 +613,68 @@ async fn bba_free_dedup_leaves_the_survivors_derived_columns_alone(pool: PgPool)
         "a BBA-free dedup is a healthy no-op, not a failure; got {cascade}"
     );
 }
+
+/// Migration 470: the dedup's repair would re-point an edge declared private
+/// to two groups onto a canonical private to a third. The repair is refused
+/// and rolls back whole; the tool's cascade status names the code.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_edge_re_point_is_refused_by_code(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_scoped_test_server(
+        pool.clone(),
+        fixture::scoped_pool(&pool)
+            .await
+            .with_maintenance_pool(pool.clone()),
+    );
+
+    let (_, h) = fixture::seed_agent_with_group(&pool, "ten09-h").await;
+    let (_, k) = fixture::seed_agent_with_group(&pool, "ten09-k").await;
+    let (_, g) = fixture::seed_agent_with_group(&pool, "ten09-g").await;
+    let dup = seed_claim(&pool, "ten09 duplicate", 0.5).await;
+    let other = seed_claim(&pool, "ten09 other end", 0.5).await;
+    let canonical = seed_claim(&pool, "ten09 canonical", 0.5).await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id, co_owner_group_id) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports', 'group', $3, $4) RETURNING id",
+    )
+    .bind(dup)
+    .bind(other)
+    .bind(h)
+    .bind(k)
+    .fetch_one(&pool)
+    .await
+    .expect("a declared edge");
+    let (admin, _) = common::server_admin(&server).await;
+    // The caller reads the canonical's group.
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'reader')",
+    )
+    .bind(g)
+    .bind(admin.agent_id.expect("the caller's agent"))
+    .execute(&pool)
+    .await
+    .expect("join the canonical's group");
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(canonical)
+        .bind(g)
+        .execute(&pool)
+        .await
+        .expect("a private canonical");
+
+    let out = dedup(&pool, &server, &viewer, dup, canonical).await;
+    let text = out.to_string();
+    assert!(text.contains("(TEN09)"), "{text}");
+    for hidden in [edge, h, k] {
+        assert!(!text.contains(&hidden.to_string()), "{text}");
+    }
+    let row: (Uuid, Uuid, Uuid, Option<Uuid>) = sqlx::query_as(
+        "SELECT source_id, target_id, owner_group_id, co_owner_group_id FROM edges WHERE id = $1",
+    )
+    .bind(edge)
+    .fetch_one(&pool)
+    .await
+    .expect("the edge");
+    assert_eq!(row, (dup, other, h, Some(k)), "nothing moved");
+}

@@ -57,6 +57,7 @@ pub mod context;
 pub mod corpus_stats;
 pub mod counterfactual;
 pub mod countersign;
+pub mod declared_edge;
 pub mod decomposition_priority;
 pub mod derivation_scope;
 pub mod divergence;
@@ -82,6 +83,7 @@ pub mod group;
 pub mod group_key_epoch;
 pub mod group_membership;
 pub mod hypothesis;
+pub mod ingest_author;
 pub mod ingest_written;
 pub mod instance_admin;
 pub mod job;
@@ -105,6 +107,7 @@ pub mod provenance;
 pub mod provenance_chain;
 pub mod recall_event;
 pub mod refresh_token;
+pub mod resolution;
 pub mod revoked_access_token;
 pub mod role_assignment;
 pub mod rulings_docket;
@@ -295,12 +298,13 @@ pub use graph_view::{
     SubgraphEvidenceRow, SubgraphTraceRow,
 };
 pub use hypothesis::HypothesisRepository;
+pub use ingest_author::IngestAuthorRepository;
 pub use ingest_written::{
-    create_ingest_written_edge_if_absent_conn, ingest_written_by_sql, ingest_written_edge_sql,
-    record_author_replacement_signed_conn, same_ingest_sql, without_ingest_marker,
-    AUTHOR_REPLACEMENT_RELATIONSHIP, INGEST_AUTHORSHIP_SETTING, INGEST_WRITTEN_BY_FIELD,
-    INGEST_WRITTEN_KEY_RESERVED, INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING,
-    INGEST_WRITTEN_SHAPES,
+    create_ingest_author_edge_if_absent_conn, create_ingest_written_edge_if_absent_conn,
+    ingest_written_by_sql, ingest_written_edge_sql, record_author_replacement_signed_conn,
+    same_ingest_sql, without_ingest_marker, AuthorRecord, AUTHOR_REPLACEMENT_RELATIONSHIP,
+    INGEST_AUTHORSHIP_SETTING, INGEST_WRITTEN_BY_FIELD, INGEST_WRITTEN_KEY_RESERVED,
+    INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING, INGEST_WRITTEN_SHAPES,
 };
 pub use learning_event::{LearningEventRepository, LearningEventRow};
 pub use lineage::LineageRepository;
@@ -328,6 +332,7 @@ pub use recall_event::{
     NewRecallEvent, OwnRecallFilter, RecallEventRepository, RecallEventRow, DEFAULT_RETENTION_DAYS,
     PRUNABLE_EVENT_TYPES,
 };
+pub use resolution::{ResolutionPlan, ResolutionRepository, ResolutionSubject, ResolutionView};
 pub use scoped_belief::{CommunityFoldsCleared, ScopedBeliefRepository};
 pub use semantic_link::SemanticLinkRepository;
 pub use sheaf::{ClaimNeighborBetpRow, EpistemicEdgePairRow, SheafRepository};

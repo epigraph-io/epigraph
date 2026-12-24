@@ -34,6 +34,20 @@
 //!    `security_events` row with this `correlation_id` is attributed to that
 //!    same agent.
 //!
+//! 7. the dispatcher is STILL a live platform custodian and a live
+//!    `role='admin'` of `target_group_id`: the two standing halves of the
+//!    route's gate, read through the same `privatization_authority` probe.
+//!    Re-read at the start of every batch that writes, so a run stops where
+//!    the dispatcher's authority did. The route's third half, the
+//!    `instance:admin` scope, belongs to the request's token; no job can
+//!    re-read it.
+//!
+//! An APPLY has an eighth, from §6.5.2's `on_conflict`: no pending item is
+//! private to another group under `abort`, and the dispatcher is a live admin
+//! of every group that owns one under `reassign`
+//! (`PrivatizationRepository::judge_conflicts_conn`). Under `skip` those items
+//! stay with their owner.
+//!
 //! **Every refusal writes `privatization_audit(action='plan.abort')` and sets
 //! `state='failed'`**, commits that, and only then returns
 //! [`JobError::PermanentFailure`] — a refusal is not a transient fault and must
@@ -110,8 +124,8 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use epigraph_db::repos::privatization::{
-    ItemAuditBatch, ItemAuditDirection, PlanAuditEntry, PlanRow, PlanTransition,
-    PrivatizationRepository, SelectionError,
+    ConflictPolicy, ConflictVerdict, ItemAuditBatch, ItemAuditDirection, PlanAuditEntry, PlanRow,
+    PlanTransition, PrivatizationRepository, SelectionError, SkipReason, DRIFT_UNKNOWN_ACTION,
 };
 use epigraph_db::repos::security_event::SecurityEventRepository;
 use epigraph_db::visibility::SystemReason;
@@ -167,8 +181,8 @@ pub const MAX_BATCH: i64 = 500;
 /// The rescan is one hop along the restatement tier plus the hull, so it is
 /// bounded by the applied set's own neighbourhood rather than by the corpus. The
 /// cap is here so that a pathological fan-out REFUSES — surfacing as a plan left
-/// `applied` with the drift unrecorded and an error in the log — rather than
-/// walking the whole graph inside a batch transaction.
+/// `applied` whose drift is recorded as UNKNOWN ([`DRIFT_UNKNOWN_ACTION`]) —
+/// rather than walking the whole graph inside a batch transaction.
 pub const DRIFT_NODE_CAP: i32 = 50_000;
 
 /// Which direction a run walks.
@@ -210,23 +224,6 @@ impl Direction {
         }
     }
 
-    /// The `privatization_audit.action` for a per-item row.
-    const fn item_action(self) -> &'static str {
-        match self {
-            Direction::Apply => "item.apply",
-            Direction::Revert => "item.revert",
-        }
-    }
-
-    /// Which projection the per-item audit row takes, and therefore which side
-    /// of the tenancy write it is written on.
-    const fn item_audit_direction(self) -> ItemAuditDirection {
-        match self {
-            Direction::Apply => ItemAuditDirection::Apply,
-            Direction::Revert => ItemAuditDirection::Revert,
-        }
-    }
-
     /// Deepest-first on apply, shallowest-first on revert.
     const fn deepest_first(self) -> bool {
         matches!(self, Direction::Apply)
@@ -255,7 +252,7 @@ const REFUSABLE_PLAN_STATES: [&str; 6] = [
     "reverting",
 ];
 
-/// Why a run was refused. Each variant is one of §6.5.5's six conditions.
+/// Why a run was refused. Each variant is one of [`check`]'s conditions.
 ///
 /// The `Display` text is what lands in `privatization_audit` and in the job's
 /// failure message. It names the condition and NOT the values that failed it: a
@@ -263,6 +260,11 @@ const REFUSABLE_PLAN_STATES: [&str; 6] = [
 /// into a job row, which is not a `FORCE`-protected table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
+    /// The plan was dispatched again after the dispatch this job carries. The
+    /// one refusal that leaves the plan as it is: its state belongs to the
+    /// newer dispatch.
+    #[error("the plan was dispatched again after this job's dispatch; the newer job runs it")]
+    DispatchSuperseded,
     /// Condition 1.
     #[error("the plan is not in the state a dispatched job must find")]
     WrongState,
@@ -281,6 +283,18 @@ pub enum Refusal {
     /// Condition 6.
     #[error("the dispatch is not attributed to an audited request")]
     DispatchUnattributed,
+    /// Condition 7, at the start of the run or of a later batch.
+    #[error(
+        "the dispatcher is no longer both a platform custodian and a live admin of the target \
+         group"
+    )]
+    DispatcherNotAuthorized,
+    /// Condition 8, `on_conflict = 'abort'`.
+    #[error("the plan holds items another group privately owns and on_conflict is 'abort'")]
+    ConflictsUnresolved,
+    /// Condition 8, `on_conflict = 'reassign'`.
+    #[error("the dispatcher does not administer every group that owns a conflicting item")]
+    ReassignNotAuthorized,
 }
 
 /// Apply a frozen privatization plan.
@@ -464,6 +478,7 @@ async fn run(
     };
 
     let mut processed = 0u64;
+    let mut skipped = SkippedItems::default();
     let mut aborted = false;
     loop {
         match run_batch(
@@ -477,8 +492,22 @@ async fn run(
         .await
         .map_err(processing_failed)?
         {
-            BatchOutcome::Moved(moved) => processed += moved,
+            BatchOutcome::Decided {
+                items,
+                skipped: passed_over,
+            } => {
+                processed += items;
+                skipped.add(passed_over);
+            }
             BatchOutcome::Drained => break,
+            BatchOutcome::Refused(refusal) => {
+                return Err(JobError::PermanentFailure {
+                    message: format!(
+                        "privatization plan stopped by the handler after {processed} items: \
+                         {refusal}"
+                    ),
+                })
+            }
             BatchOutcome::Aborted => {
                 aborted = true;
                 break;
@@ -511,15 +540,18 @@ async fn run(
         });
     }
 
+    // `None` is "the rescan did not answer", which is neither zero nor a count.
     let drift = if direction == Direction::Apply {
         rescan_for_drift(pool, &plan, dispatched_by, correlation_id).await
     } else {
-        0
+        Some(0)
     };
 
+    // An unknown drift does not change the STATE: the rows are private and
+    // `applied` says so. What it changes is the record beside the state.
     let terminal = match (direction, drift) {
-        (Direction::Apply, 0) => "applied",
-        (Direction::Apply, _) => "applied_with_drift",
+        (Direction::Apply, Some(0) | None) => "applied",
+        (Direction::Apply, Some(_)) => "applied_with_drift",
         (Direction::Revert, _) => "reverted",
     };
     // THE TERMINAL WRITE IS CONDITIONAL, AND IT IS CONDITIONAL FOR A RACE THAT
@@ -535,8 +567,14 @@ async fn run(
             .unscoped_for_maintenance(reason(direction))
             .await
             .map_err(processing_failed)?;
-        PrivatizationRepository::transition_plan_conn(
-            &mut conn,
+        // ONE TRANSACTION for the state and the "drift unknown" row, so no
+        // reader sees `applied` with a zero count and no word that the count
+        // was never taken.
+        let mut tx = sqlx::Connection::begin(&mut *conn)
+            .await
+            .map_err(processing_failed)?;
+        let finished = PrivatizationRepository::transition_plan_conn(
+            &mut tx,
             plan_id,
             PlanTransition::Finish {
                 state: terminal,
@@ -544,7 +582,25 @@ async fn run(
             },
         )
         .await
-        .map_err(processing_failed)?
+        .map_err(processing_failed)?;
+        if finished == 1 && drift.is_none() {
+            PrivatizationRepository::record_plan_audit_conn(
+                &mut tx,
+                PlanAuditEntry {
+                    plan_id,
+                    actor_agent_id: dispatched_by,
+                    action: DRIFT_UNKNOWN_ACTION,
+                    kind: None,
+                    entity_id: None,
+                    plan_digest: plan.plan_digest.as_deref(),
+                    correlation_id: Some(correlation_id),
+                },
+            )
+            .await
+            .map_err(processing_failed)?;
+        }
+        tx.commit().await.map_err(processing_failed)?;
+        finished
     };
     let terminal = if finished == 1 {
         terminal
@@ -562,8 +618,14 @@ async fn run(
     extra.insert("plan_id".to_string(), serde_json::json!(plan_id));
     extra.insert("state".to_string(), serde_json::json!(terminal));
     extra.insert("drift".to_string(), serde_json::json!(drift));
+    extra.insert("skipped".to_string(), serde_json::json!(skipped));
     Ok(JobResult {
-        output: serde_json::json!({ "plan_id": plan_id, "state": terminal, "drift": drift }),
+        output: serde_json::json!({
+            "plan_id": plan_id,
+            "state": terminal,
+            "drift": drift,
+            "skipped": skipped,
+        }),
         execution_duration: started.elapsed(),
         metadata: JobResultMetadata {
             worker_id: Some("privatization".to_string()),
@@ -589,7 +651,8 @@ const fn reason(direction: Direction) -> SystemReason {
 ///
 /// Returns `Ok(Ok(plan))` when the run may proceed and `Ok(Err(refusal))` when
 /// it may not — the refusal having already been audited and the plan already
-/// moved to `failed`, in the same transaction as the re-read. The outer `Err`
+/// moved to `failed`, in the same transaction as the re-read
+/// ([`Refusal::DispatchSuperseded`] alone does neither). The outer `Err`
 /// is a database fault, which is a different thing from a refusal and must not
 /// be recorded as one.
 async fn validate(
@@ -625,55 +688,27 @@ async fn validate(
         });
     };
 
+    if PrivatizationRepository::dispatch_superseded_conn(&mut tx, plan.id, correlation_id)
+        .await
+        .map_err(processing_failed)?
+    {
+        tracing::warn!(
+            target: "tenancy.privatization",
+            plan_id = %plan.id,
+            "a privatization job from an earlier dispatch was refused; the plan is unchanged"
+        );
+        return Ok(Err(Refusal::DispatchSuperseded));
+    }
+
     let refusal = check(&mut tx, direction, &plan, dispatched_by, correlation_id).await?;
 
     if let Some(refusal) = refusal {
-        // §6.5.5: "Every refusal writes privatization_audit(action='plan.abort')
-        // and sets state='failed'." Both, in this transaction, before the
-        // connection goes back to the pool.
-        PrivatizationRepository::record_plan_audit_conn(
-            &mut tx,
-            PlanAuditEntry {
-                plan_id,
-                // The plan's AUTHOR, not the payload's `dispatched_by`. The
-                // payload is the thing under suspicion here; attributing the
-                // abort to it would let a forged enqueue choose whose name
-                // appears in the audit trail.
-                actor_agent_id: plan.created_by,
-                action: "plan.abort",
-                kind: None,
-                entity_id: None,
-                plan_digest: plan.plan_digest.as_deref(),
-                correlation_id: Some(correlation_id),
-            },
-        )
-        .await
-        .map_err(processing_failed)?;
-        let failed = PrivatizationRepository::transition_plan_conn(
-            &mut tx,
-            plan_id,
-            PlanTransition::Finish {
-                state: "failed",
-                // EVERY PRE-TERMINAL STATE, and not the empty list. See
-                // `REFUSABLE_PLAN_STATES` for why the difference matters.
-                from_states: &REFUSABLE_PLAN_STATES
-                    .iter()
-                    .map(|s| (*s).to_string())
-                    .collect::<Vec<_>>(),
-            },
-        )
-        .await
-        .map_err(processing_failed)?;
+        fail_plan_conn(&mut tx, &plan, &refusal, correlation_id)
+            .await
+            .map_err(processing_failed)?;
         tx.commit().await.map_err(|e| JobError::ProcessingFailed {
             message: format!("privatization: could not commit the refusal: {e}"),
         })?;
-        tracing::warn!(
-            target: "tenancy.privatization",
-            plan_id = %plan_id,
-            refusal = %refusal,
-            plan_failed = failed == 1,
-            "a dispatched privatization job was refused by the handler"
-        );
         return Ok(Err(refusal));
     }
 
@@ -683,7 +718,78 @@ async fn validate(
     Ok(Ok(plan))
 }
 
-/// The six conditions themselves, in §6.5.5's order.
+/// §6.5.5: "Every refusal writes `privatization_audit(action='plan.abort')`
+/// and sets `state='failed'`." Both, on the caller's transaction, which it
+/// commits before the connection goes back to the pool.
+async fn fail_plan_conn(
+    conn: &mut sqlx::PgConnection,
+    plan: &PlanRow,
+    refusal: &Refusal,
+    correlation_id: &str,
+) -> Result<(), epigraph_db::DbError> {
+    PrivatizationRepository::record_plan_audit_conn(
+        conn,
+        PlanAuditEntry {
+            plan_id: plan.id,
+            // The plan's AUTHOR, not the payload's `dispatched_by`. The
+            // payload is the thing under suspicion here; attributing the
+            // abort to it would let a forged enqueue choose whose name
+            // appears in the audit trail.
+            actor_agent_id: plan.created_by,
+            action: "plan.abort",
+            kind: None,
+            entity_id: None,
+            plan_digest: plan.plan_digest.as_deref(),
+            correlation_id: Some(correlation_id),
+        },
+    )
+    .await?;
+    let failed = PrivatizationRepository::transition_plan_conn(
+        conn,
+        plan.id,
+        PlanTransition::Finish {
+            state: "failed",
+            // EVERY PRE-TERMINAL STATE, and not the empty list. See
+            // `REFUSABLE_PLAN_STATES` for why the difference matters.
+            from_states: &REFUSABLE_PLAN_STATES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+        },
+    )
+    .await?;
+    tracing::warn!(
+        target: "tenancy.privatization",
+        plan_id = %plan.id,
+        refusal = %refusal,
+        plan_failed = failed == 1,
+        "a dispatched privatization job was refused by the handler"
+    );
+    Ok(())
+}
+
+/// Condition 7: does the dispatcher still hold what the route asked of them?
+///
+/// The same probe the route and the operator CLI use, so the three agree on who
+/// is an admin. It reads live DIRECT admin rows, and that is all of them: a
+/// role binding confers `reader` or `writer` only (migration 165's
+/// `group_role_bindings_member_role`), so no admin is role-derived.
+async fn dispatcher_holds_authority_conn(
+    conn: &mut sqlx::PgConnection,
+    plan: &PlanRow,
+    dispatched_by: Uuid,
+) -> Result<bool, epigraph_db::DbError> {
+    let authority = epigraph_db::InstanceAdminRepository::privatization_authority(
+        conn,
+        dispatched_by,
+        plan.target_group_id,
+    )
+    .await?;
+    Ok(authority.is_instance_admin && authority.is_target_group_admin)
+}
+
+/// The conditions themselves: §6.5.5's six in its order, then the dispatcher's
+/// own authority, then the apply's `on_conflict`.
 ///
 /// Every arm returns `Some(_)` for "no". There is no arm that returns `None`
 /// because a check could not be performed: a database fault propagates as the
@@ -768,16 +874,89 @@ async fn check(
         return Ok(Some(Refusal::DispatchUnattributed));
     }
 
+    // 7.
+    if !dispatcher_holds_authority_conn(conn, plan, dispatched_by)
+        .await
+        .map_err(processing_failed)?
+    {
+        return Ok(Some(Refusal::DispatcherNotAuthorized));
+    }
+
+    // 8. Apply only: a revert restores rows this plan moved and takes nothing
+    //    from anybody.
+    if direction == Direction::Apply {
+        match PrivatizationRepository::judge_conflicts_conn(conn, plan, dispatched_by)
+            .await
+            .map_err(processing_failed)?
+        {
+            ConflictVerdict::Resolved => {}
+            ConflictVerdict::Abort(_) => return Ok(Some(Refusal::ConflictsUnresolved)),
+            ConflictVerdict::NotAdministered(_) => return Ok(Some(Refusal::ReassignNotAuthorized)),
+        }
+    }
+
     Ok(None)
 }
+
+/// Why a run left items where they were, as counts, in the job's output.
+///
+/// COUNTS THIS RUN DECIDED. A run resumed after a crash reports its own
+/// batches; the whole plan's answer is the item states and their `error` text.
+/// Never ids: a job row is not a `FORCE`-protected table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+struct SkippedItems {
+    /// [`SkipReason::AlreadyInTarget`].
+    already_in_target: u64,
+    /// [`SkipReason::ChangedSincePreview`].
+    changed_since_preview: u64,
+    /// [`SkipReason::OwnedByAnotherGroup`].
+    owned_by_another_group: u64,
+    /// [`SkipReason::DecidedLater`].
+    decided_later: u64,
+    /// [`SkipReason::LeftTarget`].
+    left_target: u64,
+}
+
+impl SkippedItems {
+    fn count(&mut self, reason: SkipReason, items: u64) {
+        *match reason {
+            SkipReason::AlreadyInTarget => &mut self.already_in_target,
+            SkipReason::ChangedSincePreview => &mut self.changed_since_preview,
+            SkipReason::OwnedByAnotherGroup => &mut self.owned_by_another_group,
+            SkipReason::DecidedLater => &mut self.decided_later,
+            SkipReason::LeftTarget => &mut self.left_target,
+        } += items;
+    }
+
+    fn add(&mut self, other: Self) {
+        self.already_in_target += other.already_in_target;
+        self.changed_since_preview += other.changed_since_preview;
+        self.owned_by_another_group += other.owned_by_another_group;
+        self.decided_later += other.decided_later;
+        self.left_target += other.left_target;
+    }
+}
+
+/// The `security_events.event_type` of a row an apply took out of another
+/// group's private set (`on_conflict = 'reassign'`): one per item, in the
+/// batch's own transaction.
+pub const REASSIGN_EVENT_TYPE: &str = "privatization_reassign";
 
 /// What one batch transaction concluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatchOutcome {
-    /// This many items moved; there may be more.
-    Moved(u64),
+    /// This many items reached a terminal item state; there may be more.
+    Decided {
+        /// Every item the batch decided, moved or not.
+        items: u64,
+        /// The ones it passed over, by reason.
+        skipped: SkippedItems,
+    },
     /// No item remains in the source state; the run is complete.
     Drained,
+    /// The dispatcher's authority ended between batches (condition 7). The plan
+    /// is `failed`, and what earlier batches did stands.
+    Refused(Refusal),
     /// The plan left its running state between batches — `POST …/abort`, or a
     /// second dispatcher. The run stops and writes no terminal state.
     Aborted,
@@ -810,7 +989,12 @@ async fn run_batch(
     let still_running = PrivatizationRepository::load_plan_for_update_conn(&mut tx, plan.id)
         .await?
         .is_some_and(|p| p.state == direction.running_state());
-    if !still_running {
+    // An abort and a second dispatch can both land between two batches. The
+    // plan is running again then, and the run it belongs to is the newer one.
+    if !still_running
+        || PrivatizationRepository::dispatch_superseded_conn(&mut tx, plan.id, correlation_id)
+            .await?
+    {
         tx.commit()
             .await
             .map_err(|source| epigraph_db::DbError::QueryFailed { source })?;
@@ -825,11 +1009,26 @@ async fn run_batch(
         batch_size,
     )
     .await?;
+    // Condition 7 again, before anything this transaction writes. An apply with
+    // no item left writes nothing here, so there is nothing left to authorize;
+    // a revert still has the plan's `workflows` rows to put back.
+    if (direction == Direction::Revert || !items.is_empty())
+        && !dispatcher_holds_authority_conn(&mut tx, plan, dispatched_by).await?
+    {
+        let refusal = Refusal::DispatcherNotAuthorized;
+        fail_plan_conn(&mut tx, plan, &refusal, correlation_id).await?;
+        tx.commit()
+            .await
+            .map_err(|source| epigraph_db::DbError::QueryFailed { source })?;
+        return Ok(BatchOutcome::Refused(refusal));
+    }
     if items.is_empty() {
         // The plan's `workflows` rows go back LAST, in the transaction that
         // finds every claim restored (ruling R-98 Q8(a)): an interrupted or
         // aborted revert leaves a moved row private, never public over private
-        // claims. A no-op on apply, and on a re-run of this drain.
+        // claims. Rows an earlier plan's revert had to leave go back here too,
+        // if this one brought their last claim back. A no-op on apply, and on a
+        // re-run of this drain.
         if direction == Direction::Revert {
             PrivatizationRepository::restore_plan_workflows_conn(
                 &mut tx,
@@ -847,13 +1046,13 @@ async fn run_batch(
     }
 
     let ids: Vec<Uuid> = items.iter().map(|i| i.entity_id).collect();
-    let audit = ItemAuditBatch {
+    let audit = |entity_ids, action, direction| ItemAuditBatch {
         plan_id: plan.id,
         actor_agent_id: dispatched_by,
-        action: direction.item_action(),
-        entity_ids: &ids,
+        action,
+        entity_ids,
         correlation_id: Some(correlation_id),
-        direction: direction.item_audit_direction(),
+        direction,
         target_group_id: plan.target_group_id,
     };
 
@@ -867,12 +1066,51 @@ async fn run_batch(
     // `changed` is the subset of the batch this direction ACTUALLY MOVED, and
     // the rest of the function turns on the difference. See the `skipped` write
     // below for why "looked at" and "changed" must not be the same item state.
-    let (changed, moved_workflows) = match direction {
+    let (changed, passed_over, moved_workflows) = match direction {
         Direction::Apply => {
-            let changed =
-                PrivatizationRepository::restrict_claims_conn(&mut tx, &ids, plan.target_group_id)
-                    .await?;
-            PrivatizationRepository::record_item_audit_conn(&mut tx, audit).await?;
+            let moves = PrivatizationRepository::restrict_plan_items_conn(
+                &mut tx,
+                plan.id,
+                &ids,
+                plan.target_group_id,
+                ConflictPolicy::of(&plan.on_conflict, dispatched_by),
+            )
+            .await?;
+            let moved = moves.moved;
+            let reassigned: Vec<Uuid> = moves.reassigned.iter().map(|c| c.claim_id).collect();
+            let passed_over = vec![
+                (moves.already_in_target, SkipReason::AlreadyInTarget),
+                (moves.changed_since_preview, SkipReason::ChangedSincePreview),
+                (moves.conflicts_left, SkipReason::OwnedByAnotherGroup),
+            ];
+            PrivatizationRepository::record_item_audit_conn(
+                &mut tx,
+                audit(&moved, "item.apply", ItemAuditDirection::Apply),
+            )
+            .await?;
+            PrivatizationRepository::record_item_audit_conn(
+                &mut tx,
+                audit(&reassigned, "item.reassign", ItemAuditDirection::Apply),
+            )
+            .await?;
+            for conflict in &moves.reassigned {
+                record_reassignment_conn(
+                    &mut tx,
+                    plan,
+                    dispatched_by,
+                    correlation_id,
+                    conflict.owner_group_id,
+                )
+                .await?;
+            }
+            let changed: Vec<Uuid> = moved.iter().chain(&reassigned).copied().collect();
+            for (skipped, _) in &passed_over {
+                PrivatizationRepository::record_item_audit_conn(
+                    &mut tx,
+                    audit(skipped, "item.skip", ItemAuditDirection::Skip),
+                )
+                .await?;
+            }
             // The plan goes with its claims (ruling R-98 Q8(a)): a public
             // `workflows` row whose every level 0..2 claim is now in the
             // target group, one of them moved by THIS batch, moves too, and
@@ -896,21 +1134,40 @@ async fn run_batch(
             )
             .await?;
             let moved_workflows: Vec<Uuid> = workflows.iter().map(|w| w.workflow_id).collect();
-            (changed, moved_workflows)
+            (changed, passed_over, moved_workflows)
         }
         Direction::Revert => {
-            PrivatizationRepository::record_item_audit_conn(&mut tx, audit).await?;
-            PrivatizationRepository::restore_claims_conn(
+            let found = PrivatizationRepository::revertible_plan_items_conn(
                 &mut tx,
                 plan.id,
                 &ids,
                 plan.target_group_id,
             )
             .await?;
-            // A revert's terminal per-item state ends the item's life in this
-            // plan, and nothing reads it back to decide a later write, so the
-            // apply direction's distinction buys nothing here.
-            (ids.clone(), Vec::new())
+            let passed_over = vec![
+                (found.decided_later, SkipReason::DecidedLater),
+                (found.left_target, SkipReason::LeftTarget),
+            ];
+            for (skipped, _) in &passed_over {
+                PrivatizationRepository::record_item_audit_conn(
+                    &mut tx,
+                    audit(skipped, "item.skip", ItemAuditDirection::Skip),
+                )
+                .await?;
+            }
+            PrivatizationRepository::record_item_audit_conn(
+                &mut tx,
+                audit(&found.revertible, "item.revert", ItemAuditDirection::Revert),
+            )
+            .await?;
+            PrivatizationRepository::restore_claims_conn(
+                &mut tx,
+                plan.id,
+                &found.revertible,
+                plan.target_group_id,
+            )
+            .await?;
+            (found.revertible, passed_over, Vec::new())
         }
     };
 
@@ -933,20 +1190,16 @@ async fn run_batch(
     .await?;
 
     // AN ITEM STATE MUST MEAN "THIS PLAN CHANGED THIS ROW", NOT "THIS PLAN
-    // LOOKED AT IT". `restrict_claims_conn` is a no-op on a row already sitting
-    // in the target group, which a plan frozen while that row was public will
-    // meet as an ordinary matter — `privatization_one_active_per_group` excludes
-    // only CONCURRENT running plans, so two plans against the same group with
-    // overlapping frozen sets need no race to occur. `Direction::Revert`
-    // consumes items in `applied`, so an item marked `applied` on the strength
-    // of having been read would put this plan's selection-time pre-image, and
-    // `epigraph.allow_declassify`, over a row this plan never touched. `skipped`
-    // is migration 080's own vocabulary for the difference.
-    let skipped: Vec<Uuid> = ids
-        .iter()
-        .copied()
-        .filter(|id| !changed.contains(id))
-        .collect();
+    // LOOKED AT IT". An apply leaves a row alone when it already sits in the
+    // target group (an ordinary thing for a plan frozen while that row was
+    // public to meet: `privatization_one_active_per_group` excludes only
+    // CONCURRENT running plans) and when its tenancy is no longer the one the
+    // preview froze. `Direction::Revert` consumes items in `applied`, so an
+    // item marked `applied` on the strength of having been read would put this
+    // plan's selection-time pre-image, and `epigraph.allow_declassify`, over a
+    // row this plan never touched. `skipped` is migration 080's own vocabulary
+    // for the difference, and the item's `error` says which case it was. A
+    // revert says the same of the rows it left: `reverted` is a row it put back.
     let moved = PrivatizationRepository::mark_items_conn(
         &mut tx,
         plan.id,
@@ -956,22 +1209,26 @@ async fn run_batch(
         None,
     )
     .await?;
-    let passed_over = PrivatizationRepository::mark_items_conn(
-        &mut tx,
-        plan.id,
-        "claim",
-        &skipped,
-        "skipped",
-        Some("the row already carried this plan's tenancy; this plan changed nothing about it"),
-    )
-    .await?;
+    let mut decided = moved;
+    let mut skipped = SkippedItems::default();
+    for (ids, why) in &passed_over {
+        decided += PrivatizationRepository::mark_items_conn(
+            &mut tx,
+            plan.id,
+            "claim",
+            ids,
+            "skipped",
+            Some(why.text()),
+        )
+        .await?;
+        skipped.count(*why, ids.len() as u64);
+    }
     // A batch that selected items and decided none of them is a non-terminating
     // loop, not a quiet no-op: `run` would re-select the same rows forever while
     // holding the global privatization lock. `next_batch_conn` and
     // `mark_items_conn` agree on `kind = 'claim'` today, so this cannot fire; it
     // is here so that a future slice which breaks that agreement gets a
     // diagnosable failure instead of a wedge.
-    let decided = moved + passed_over;
     if decided != ids.len() as u64 {
         return Err(epigraph_db::DbError::InvalidData {
             reason: format!(
@@ -1000,10 +1257,50 @@ async fn run_batch(
     tx.commit()
         .await
         .map_err(|source| epigraph_db::DbError::QueryFailed { source })?;
-    Ok(BatchOutcome::Moved(decided))
+    Ok(BatchOutcome::Decided {
+        items: decided,
+        skipped,
+    })
 }
 
-/// The post-apply drift rescan (sec F9). Returns how many drifted ids it found.
+/// One [`REASSIGN_EVENT_TYPE`] row, naming the two groups and not the item.
+///
+/// `security_events` is read by any instance admin, and an entity id is only
+/// for an admin of the plan's target group (migration 083's split); the item is
+/// on the `item.reassign` audit row with the same correlation id.
+async fn record_reassignment_conn(
+    conn: &mut sqlx::PgConnection,
+    plan: &PlanRow,
+    dispatched_by: Uuid,
+    correlation_id: &str,
+    from_group_id: Uuid,
+) -> Result<(), epigraph_db::DbError> {
+    use epigraph_db::repos::security_event::SecurityEventRow;
+
+    SecurityEventRepository::log_conn(
+        conn,
+        &SecurityEventRow {
+            id: Uuid::new_v4(),
+            event_type: REASSIGN_EVENT_TYPE.to_string(),
+            agent_id: Some(dispatched_by),
+            success: Some(true),
+            details: serde_json::json!({
+                DISPATCH_SUBJECT_KEY: plan.id,
+                "from_group_id": from_group_id,
+                "target_group_id": plan.target_group_id,
+            }),
+            ip_address: None,
+            user_agent: None,
+            correlation_id: Some(correlation_id.to_string()),
+            created_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+/// The post-apply drift rescan (sec F9). Returns how many drifted ids it found,
+/// or `None` when the rescan did not complete and the number is not known.
 ///
 /// §6.5.5's sec-F9 fix has two halves. This is the half that READS: after the
 /// apply it re-derives the restatement neighbourhood of the applied set and
@@ -1024,7 +1321,7 @@ async fn rescan_for_drift(
     plan: &PlanRow,
     dispatched_by: Uuid,
     correlation_id: &str,
-) -> usize {
+) -> Option<usize> {
     // A RESCAN FAULT IS NOT A FAILED APPLY, AND THAT DECISION IS MADE ONCE HERE
     // RATHER THAN PER ERROR ARM. By the time this runs every item is `applied`
     // and every claim has moved; `run` writes the terminal state only after this
@@ -1032,6 +1329,10 @@ async fn rescan_for_drift(
     // `applying` forever — and, with a one-attempt budget, the stale-job reaper
     // would re-dispatch it into the same fault indefinitely. The refusal arm
     // already made exactly this call; the database arms had not inherited it.
+    //
+    // NOR IS IT A ZERO. `None` travels back to `run`, which records it on the
+    // plan, so "nothing restates these rows" is only ever said by a rescan that
+    // looked.
     match rescan_for_drift_inner(pool, plan, dispatched_by, correlation_id).await {
         Ok(found) => found,
         Err(e) => {
@@ -1039,21 +1340,22 @@ async fn rescan_for_drift(
                 target: "tenancy.privatization",
                 plan_id = %plan.id,
                 error = %e,
-                "the post-apply drift rescan faulted; the plan is applied and the rescan is \
-                 not recorded"
+                "the post-apply drift rescan faulted; the plan is applied and its drift is \
+                 recorded as unknown"
             );
-            0
+            None
         }
     }
 }
 
-/// The rescan itself. Its caller decides what a fault means.
+/// The rescan itself. Its caller decides what a fault means. `Ok(None)` is a
+/// refused rescan: nothing failed, and nothing was measured.
 async fn rescan_for_drift_inner(
     pool: &ScopedPool,
     plan: &PlanRow,
     dispatched_by: Uuid,
     correlation_id: &str,
-) -> Result<usize, epigraph_db::DbError> {
+) -> Result<Option<usize>, epigraph_db::DbError> {
     // ONE VALUE, NOT TWO. This was the file's only site that paired a locally
     // minted bypass `Viewer` with a separately-owned `MaintenanceConn` — the
     // shape `D-PR17-maintenance-lease-coupling-is-a-convention` names. The other
@@ -1066,7 +1368,7 @@ async fn rescan_for_drift_inner(
 
     let applied = PrivatizationRepository::applied_entity_ids_conn(session.conn(), plan.id).await?;
     if applied.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
 
     // `split` rather than two accessors: `restatement_drift_conn` needs the
@@ -1084,22 +1386,22 @@ async fn rescan_for_drift_inner(
         Ok(drift) => drift,
         // A REFUSED rescan is not a failed apply. The rows are private; what
         // is missing is the report that something restates them. Surfaced as
-        // a log line and a zero, so the plan lands `applied` rather than
-        // `failed` and an operator can re-run the selection by hand.
+        // an UNKNOWN, so the plan lands `applied` rather than `failed` and an
+        // operator can see that the selection has to be re-run by hand.
         Err(SelectionError::Refused(refusal)) => {
             tracing::warn!(
                 target: "tenancy.privatization",
                 plan_id = %plan.id,
                 refusal = %refusal,
-                "the post-apply drift rescan was refused; the plan is applied and the \
-                 rescan is not recorded"
+                "the post-apply drift rescan was refused; the plan is applied and its \
+                 drift is recorded as unknown"
             );
-            return Ok(0);
+            return Ok(None);
         }
         Err(SelectionError::Db(e)) => return Err(e),
     };
     if drift.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
 
     let drift_ids: Vec<Uuid> = drift.iter().map(|c| c.claim_id).collect();
@@ -1140,7 +1442,7 @@ async fn rescan_for_drift_inner(
         .await
         .map_err(|source| epigraph_db::DbError::QueryFailed { source })?;
 
-    Ok(drift_ids.len())
+    Ok(Some(drift_ids.len()))
 }
 
 /// A database fault is a transient job failure, not a refusal.

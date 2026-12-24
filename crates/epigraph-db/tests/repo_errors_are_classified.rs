@@ -52,10 +52,10 @@ fn analysis(agent_id: Uuid) -> AnalysisRecord {
 async fn a_duplicate_from_a_converted_repo_is_a_duplicate_key_naming_its_constraint(pool: PgPool) {
     let agent = seed_agent(&pool).await;
     let record = analysis(agent);
-    AnalysisRepository::insert(&pool, &record)
+    AnalysisRepository::insert(&pool, &record, &[])
         .await
         .expect("the first insert lands");
-    match AnalysisRepository::insert(&pool, &record).await {
+    match AnalysisRepository::insert(&pool, &record, &[]).await {
         Err(DbError::DuplicateKey { constraint, .. }) => {
             assert_eq!(constraint.as_deref(), Some("analyses_pkey"));
         }
@@ -67,7 +67,7 @@ async fn a_duplicate_from_a_converted_repo_is_a_duplicate_key_naming_its_constra
 /// the classification every `DbError` repository already got.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_missing_parent_from_a_converted_repo_is_a_foreign_key_violation(pool: PgPool) {
-    match AnalysisRepository::insert(&pool, &analysis(Uuid::new_v4())).await {
+    match AnalysisRepository::insert(&pool, &analysis(Uuid::new_v4()), &[]).await {
         Err(DbError::ForeignKeyViolation { constraint }) => {
             assert_eq!(constraint, "analyses_agent_id_fkey");
         }

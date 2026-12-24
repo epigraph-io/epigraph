@@ -32,6 +32,8 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 const WORLD: Uuid = Uuid::nil();
+/// The reserved memberless group (062) a held edge names (470).
+const NOBODY: Uuid = Uuid::from_u128(0xdead);
 
 /// `(owner_group_id, visibility, co_owner_group_id)`.
 type Tuple = (Uuid, String, Option<Uuid>);
@@ -434,10 +436,10 @@ async fn a_declared_claim_edge_is_narrowed_on_apply_and_restored_exactly_on_reve
 }
 
 /// A declared co-owned edge `(H, co K)` whose apply adds a THIRD group G
-/// cannot be expressed in one owner plus one co-owner. The endpoints' meet
-/// bounds it: it becomes `(H, co G)` (owner and visibility kept, K dropped),
-/// so a session that cannot read G (A is now private to G) never reads it,
-/// and it is reported `unmet`. The revert puts back exactly `(H, co K)`.
+/// cannot be expressed in one owner plus one co-owner. The edge is HELD
+/// (migration 470: owner H, co-owner the reserved memberless group), so
+/// nobody reads it, and it is reported `unmet`. The revert puts back exactly
+/// `(H, co K)`. (284 gave it `(H, co G)`, dropping K.)
 ///
 /// Before the fix the edge was HELD on `(H, co K)`: a reader of H and K who
 /// is not in G read an edge naming a claim private to G.
@@ -480,10 +482,10 @@ async fn a_meet_inexpressible_next_to_the_declaration_is_bounded_by_the_meet(poo
     }
     assert_eq!(
         tuple(&pool, edge).await,
-        t(h, "group", Some(g)),
-        "bounded by the meet, keeping the declared owner: (H, co G)"
+        t(h, "group", Some(NOBODY)),
+        "held: no declared group is dropped"
     );
-    assert!(reads(&pool, &[h, g], edge).await);
+    assert!(!reads(&pool, &[h, g, k], edge).await);
     assert_eq!(held(&applied), vec![(edge, "group".to_string(), true)]);
 
     let reverted = unrestrict(&pool, &[a]).await;
@@ -498,10 +500,10 @@ async fn a_meet_inexpressible_next_to_the_declaration_is_bounded_by_the_meet(poo
 
 /// Two stacked plans: a declared `('group', H)` edge A -> B; plan 1 moves A
 /// into G (the edge narrows to `(H, co G)`), plan 2 moves B into G2. The meet
-/// is now `(G, co G2)`, which cannot sit next to H in one tuple: the meet
-/// wins, so a session reading only H (or H and G) reads nothing of an edge
-/// whose endpoints are private to G and G2. Reverting plan 2 and then plan 1
-/// walks it back to EXACTLY its declaration.
+/// is now `(G, co G2)`, which cannot sit next to H in one tuple: the edge is
+/// HELD (migration 470), so nobody reads it, the readers of G and G2 the edge
+/// was declared private from included. Reverting plan 2 and then plan 1 walks
+/// it back to EXACTLY its declaration.
 ///
 /// Before the fix plan 2 wrote `('group', H)`: an H-only reader read an edge
 /// between a claim private to G and one private to G2.
@@ -527,10 +529,10 @@ async fn two_stacked_plans_never_let_the_declaration_outread_the_meet(pool: PgPo
         );
     }
     assert!(
-        reads(&pool, &[g, g2], edge).await,
-        "the meet's readers read it (the declaration is reported unmet, not enforced)"
+        !reads(&pool, &[h, g, g2], edge).await,
+        "held: the endpoints' readers do not read past the declaration"
     );
-    assert_eq!(tuple(&pool, edge).await, t(g, "group", Some(g2)));
+    assert_eq!(tuple(&pool, edge).await, t(h, "group", Some(NOBODY)));
     assert_eq!(held(&plan2), vec![(edge, "group".to_string(), true)]);
     assert_eq!(declaration(&pool, edge).await, (Some(h), None));
 
@@ -585,7 +587,8 @@ async fn a_declaration_re_owned_by_a_sibling_path_is_still_bounded_by_the_meet(p
         "the stale declaration must not widen the edge to an H-only reader"
     );
     assert!(!reads(&pool, &[h, g], edge).await);
-    assert_eq!(tuple(&pool, edge).await, t(g, "group", Some(g2)));
+    assert!(!reads(&pool, &[h, g, g2], edge).await, "held (470)");
+    assert_eq!(tuple(&pool, edge).await, t(h, "group", Some(NOBODY)));
     assert_eq!(held(&meet), vec![(edge, "group".to_string(), true)]);
 }
 

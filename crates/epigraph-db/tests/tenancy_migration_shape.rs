@@ -943,6 +943,26 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 430 undo applies next");
+    // 472 re-states 426's `epigraph_node_tenancy` and 421's record oracle (the
+    // analysis arms), whose bodies their undos check, so its undo runs first.
+    let undo_472 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/472-undo.sql"),
+    )
+    .expect("472-undo.sql");
+    sqlx::raw_sql(&undo_472)
+        .execute(&pool)
+        .await
+        .expect("the 472 undo applies at head");
+    // 470's follow triggers name columns that 426's and 405's undos drop, so
+    // 470's undo runs before theirs.
+    let undo_470 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/470-undo.sql"),
+    )
+    .expect("470-undo.sql");
+    sqlx::raw_sql(&undo_470)
+        .execute(&pool)
+        .await
+        .expect("the 470 undo applies at head");
     // 426 re-states 405's `epigraph_node_tenancy` (the experiment arms),
     // whose body 405's undo checks, so its undo runs before 405's.
     let undo_426 = std::fs::read_to_string(
@@ -1389,6 +1409,13 @@ async fn every_tier_a_table_has_both_columns(pool: PgPool) {
         // table is created empty and each row takes its evidence row's pair at
         // INSERT, so there is nothing to back-fill and no ledger row.
         .chain(std::iter::once("evidence_embeddings"))
+        // Plus migration 471's `claim_resolutions` (backlog 915dc064): the
+        // table is created empty and each row takes its resolution claim's
+        // pair at INSERT, so there is nothing to back-fill and no ledger row.
+        .chain(std::iter::once("claim_resolutions"))
+        // Plus migration 472's `analyses` (backlog 75d6dd3c): that migration
+        // derives every row itself, so it has no ledger row either.
+        .chain(std::iter::once("analyses"))
         .collect();
     assert_eq!(
         observed, expected,

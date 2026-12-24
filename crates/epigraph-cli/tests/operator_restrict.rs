@@ -22,6 +22,8 @@
 //! tool can put it back). `security_events` is compared on its own: an applied
 //! run and an applied reversal each add exactly one row there.
 
+#[path = "fixtures/declared_edges.rs"]
+mod declared_edges;
 mod follower_fixture;
 mod viewer_fixture;
 
@@ -706,6 +708,57 @@ async fn a_restricted_hypothesis_takes_its_experiments_with_it_and_reverse_resto
     assert_eq!(rv.code, 0, "{}", rv.show());
     assert_eq!(row(&pool, "experiments", x).await, publ(WORLD));
     assert_eq!(row(&pool, "experiment_results", res).await, publ(WORLD));
+}
+
+/// Migration 472: an analysis carries the pair its concluded claim decides, so
+/// restricting that claim takes the analysis into the target group and the
+/// reversal makes it public again. The batch's census accounts for the
+/// follow's UPDATE (`tables::RunsFollow`); unpredicted, it would roll the
+/// batch back. (The reversed row stays owned by the target: a public row's
+/// owner is who may write it, and the derivation keeps the one it has.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_restricted_conclusion_takes_its_analysis_with_it_and_reverse_restores_it(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let a: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, \
+                               concluded_claim_ids) \
+         VALUES ('statistical', 'method on A', 'a -> b', $1, ARRAY[$2]) RETURNING id",
+    )
+    .bind(fx.operator)
+    .bind(fx.a)
+    .fetch_one(&pool)
+    .await
+    .expect("seed analysis");
+    let visibility = || async {
+        sqlx::query_scalar::<_, String>("SELECT visibility::text FROM analyses WHERE id = $1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .expect("analysis visibility")
+    };
+    assert_eq!(visibility().await, "public", "calibration");
+
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(row(&pool, "analyses", a).await, grp(fx.target));
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(visibility().await, "public", "reversed");
 }
 
 /// Backlog e7a58564: a run that crashed mid-append leaves its manifest ending
@@ -2929,4 +2982,187 @@ async fn restrict_and_its_reversal_account_for_every_evidence_vector(pool: PgPoo
 #[sqlx::test(migrations = "../../migrations")]
 async fn restrict_and_its_reversal_account_for_every_provenance_row(pool: PgPool) {
     followers_survive_restrict_and_reverse(pool, Follower::Provenance).await;
+}
+
+/// A declared edge goes back by its declaration, and its tuple is settled from
+/// that and its endpoints as they are at the reversal. The group of an endpoint
+/// that has left it is not put back; a recorded declared group is; a recorded
+/// group nothing explains holds the claim, names the edge and changes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_edge_goes_back_by_its_declaration(pool: PgPool) {
+    use declared_edges as de;
+    let fx = seed(&pool).await;
+    let left = de::declare(&pool, fx.b, fx.a, fx.target, None).await;
+    let narrowed = de::declare(&pool, fx.a, fx.b, fx.target, None).await;
+    let (alone, both) = ([fx.target], [fx.target, fx.k_group]);
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+
+    // An edge narrowed since by its tuple alone: the reversal would lose it.
+    de::narrow_unrecorded(&pool, left, fx.other_group).await;
+    let narrowed_since = snapshot(&pool, false).await;
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 3, "{}", rv.show());
+    assert!(de::names_the_edge(&rv.stdout, left), "{}", rv.show());
+    assert_same(
+        &narrowed_since,
+        &snapshot(&pool, false).await,
+        "a held reversal",
+    );
+    de::drop_declared_co_owner(&pool, left).await;
+    let before = snapshot(&pool, false).await;
+
+    let third = (fx.target, Some(fx.k_group));
+    let old = de::with_record(&mf, "old.jsonl", narrowed, third, None);
+    let rv = reverse(&pool, &[&old], &[], true).await;
+    assert_eq!(rv.code, 3, "{}", rv.show());
+    assert!(de::names_the_edge(&rv.stdout, narrowed), "{}", rv.show());
+    assert_same(&before, &snapshot(&pool, false).await, "a held reversal");
+
+    // The public neighbour was K's when the record was made; the other edge
+    // was declared to K too.
+    let m = de::with_record(&mf, "a.jsonl", left, third, Some((&alone, &[fx.k_group])));
+    let m = de::with_record(&m, "b.jsonl", narrowed, third, Some((&both, &[])));
+    // A settling write that matches no row rolls the reversal back.
+    de::skip_settling(&pool, true).await;
+    let rv = reverse(&pool, &[&m], &[], true).await;
+    assert_eq!(rv.code, 2, "{}", rv.show());
+    assert!(de::not_settled(&rv.stdout, narrowed), "{}", rv.show());
+    assert_same(&before, &snapshot(&pool, false).await, "rolled back");
+    de::skip_settling(&pool, false).await;
+    let rv = reverse(&pool, &[&m], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(row(&pool, "claims", fx.a).await, publ(WORLD));
+    assert_eq!(de::groups_of(&pool, left).await, de::want(&alone, &alone));
+    assert_eq!(de::groups_of(&pool, narrowed).await, de::want(&both, &both));
+}
+
+/// The applied reversal of `manifest`, as a command to spawn.
+async fn reverse_command(pool: &PgPool, manifest: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.args([
+        "reown-reverse",
+        "--lock-timeout",
+        "120s",
+        "--apply",
+        "--manifest",
+    ])
+    .arg(manifest)
+    .env("RUST_LOG", "warn")
+    .env_remove("DATABASE_URL")
+    .env_remove("MAINTENANCE_DATABASE_URL")
+    .env(DSN_ENV, fixture::database_url_for(pool).await);
+    cmd
+}
+
+/// A narrowing another session declares while the reversal runs is waited for
+/// and kept: the edge is read under its lock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_keeps_a_narrowing_declared_meanwhile(pool: PgPool) {
+    use declared_edges as de;
+    let fx = seed(&pool).await;
+    let edge = de::declare(&pool, fx.b, fx.a, fx.target, None).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let other = de::narrow_open(&pool, edge, fx.k_group).await;
+    let cmd = reverse_command(&pool, &mf).await;
+    let (code, out, err) = de::reverse_behind(&pool, other, cmd).await;
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(row(&pool, "claims", fx.a).await, publ(WORLD));
+    let both = [fx.target, fx.k_group];
+    assert_eq!(de::groups_of(&pool, edge).await, de::want(&both, &both));
+}
+
+/// The other end of a declared edge, a frame, leaves its group in a session
+/// the reversal waits behind: the edge is settled from the frame as it is then.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_counts_an_endpoints_change_it_waited_for(pool: PgPool) {
+    use declared_edges as de;
+    let fx = seed(&pool).await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id) \
+         VALUES ($1, 'claim', $2, 'frame', 'supports', 'group', $3) RETURNING id",
+    )
+    .bind(fx.a)
+    .bind(fx.frame)
+    .bind(fx.target)
+    .fetch_one(&pool)
+    .await
+    .expect("declare an edge to the frame");
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let set = "UPDATE frames SET visibility = $2, owner_group_id = $3 WHERE id = $1";
+    sqlx::query(set)
+        .bind(fx.frame)
+        .bind("group")
+        .bind(fx.k_group)
+        .execute(&pool)
+        .await
+        .expect("the frame joins a group");
+    let both = [fx.target, fx.k_group];
+    assert_eq!(
+        de::groups_of(&pool, edge).await,
+        de::want(&both, &[fx.target])
+    );
+    let mut other = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL epigraph.allow_declassify = 'yes'")
+        .execute(&mut *other)
+        .await
+        .expect("allow declassify");
+    sqlx::query(set)
+        .bind(fx.frame)
+        .bind("public")
+        .bind(WORLD)
+        .execute(&mut *other)
+        .await
+        .expect("the frame leaves it");
+    let cmd = reverse_command(&pool, &mf).await;
+    let (code, out, err) = de::reverse_behind(&pool, other, cmd).await;
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(row(&pool, "claims", fx.a).await, publ(WORLD));
+    let alone = [fx.target];
+    assert_eq!(de::groups_of(&pool, edge).await, de::want(&alone, &alone));
 }

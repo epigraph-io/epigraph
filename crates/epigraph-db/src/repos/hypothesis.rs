@@ -122,11 +122,11 @@ impl HypothesisRepository {
     /// in the edge route's allow-list: only the gated experiment loop (and the
     /// operator CLI) writes it.
     ///
-    /// Takes no viewer. `analyses` has no tenancy columns and no row security,
-    /// so there is nothing on it to filter by; `edges` is under forced row
-    /// security, so the caller's stamped connection decides which it sees
-    /// (`F-SHARD6-A1` in `docs/tenancy/progress.json`). It returns one bool
-    /// about a hypothesis the caller must have read through the viewer.
+    /// Takes no viewer. `analyses` (migration 472) and `edges` are under forced
+    /// row security, so the caller's stamped connection decides which it sees:
+    /// a reader of the hypothesis reads every analysis that concludes on it
+    /// alone. It returns one bool about a hypothesis the caller must have read
+    /// through the viewer.
     ///
     /// # Errors
     /// Returns `DbError` if the query fails.

@@ -220,26 +220,30 @@ impl CommunityRepository {
     /// admins' precondition is unsatisfiable by construction."*
     ///
     /// This closes it for communities created **through this function with a
-    /// known creator**. It does NOT close it for the ~existing projected groups
-    /// (068 left `communities` with no creator column to derive one from), and
-    /// `POST /api/v1/communities` currently passes `None` because that handler
-    /// extracts no `AuthContext` at all — wiring one is a route-authentication
-    /// change owned by PR-16, and `viewer_route_table_lint.rs` ratchets that
-    /// set exactly. The residual is recorded in the PR body rather than papered
-    /// over by inventing an admin.
+    /// known creator**, which `POST /api/v1/communities` always passes. It does
+    /// NOT close it for the ~existing projected groups (068 left `communities`
+    /// with no creator column to derive one from).
+    ///
+    /// # Executor
+    ///
+    /// Everything runs in one transaction begun on `conn`: a savepoint when
+    /// `conn` is already in one. On the application role `groups`,
+    /// `group_key_epochs` and `group_memberships` admit these INSERTs only for
+    /// the group's stamped creator, so such a caller passes a transaction
+    /// stamped as `created_by_agent_id`.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if any statement fails.
-    #[instrument(skip(pool))]
-    pub async fn create(
-        pool: &PgPool,
+    #[instrument(skip(conn))]
+    pub async fn create<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
         name: &str,
         description: Option<&str>,
         governance_type: Option<&str>,
         ownership_type: Option<&str>,
         created_by_agent_id: Option<Uuid>,
     ) -> Result<CommunityRow, DbError> {
-        let mut tx = pool.begin().await?;
+        let mut tx = conn.begin().await?;
 
         let row: CommunityRow = sqlx::query_as(
             r#"

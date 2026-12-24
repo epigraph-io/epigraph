@@ -264,10 +264,24 @@ pub async fn list_challenges(
     } else {
         Vec::new()
     };
+    let ids: Vec<uuid::Uuid> = challenges
+        .iter()
+        .chain(parent_challenges.iter().map(|(c, _)| c))
+        .map(|c| c.id)
+        .collect();
+    let resolutions = epigraph_db::ResolutionRepository::for_challenges(&mut read, viewer, &ids)
+        .await
+        .map_err(internal_error)?;
     read.commit().await.map_err(internal_error)?;
 
     let entry = |c: epigraph_db::ChallengeRow| {
-        serde_json::json!({
+        // The resolution claims that settled this challenge, and the one that
+        // filed it. Absent when there is none the caller can read.
+        let about: Vec<_> = resolutions
+            .iter()
+            .filter(|r| r.challenge_id == c.id || r.filed_challenge_ids.contains(&c.id))
+            .collect();
+        let mut e = serde_json::json!({
             "id": c.id,
             "claim_id": c.claim_id,
             "challenger_id": c.challenger_id,
@@ -275,7 +289,11 @@ pub async fn list_challenges(
             "explanation": c.explanation,
             "state": c.state,
             "created_at": c.created_at.to_rfc3339(),
-        })
+        });
+        if !about.is_empty() {
+            e["resolutions"] = serde_json::json!(about);
+        }
+        e
     };
     let results: Vec<serde_json::Value> = challenges
         .into_iter()
@@ -356,8 +374,10 @@ fn challenge_withdrawn(challenge_id: uuid::Uuid) -> McpError {
 /// * `resolved_by` is the session principal: [`ResolveChallengeParams`] has
 ///   no resolver field and refuses unknown ones (R-13), and migration 170
 ///   refuses every plain-SQL change of the resolution columns;
-/// * `pending` -> `accepted` / `rejected` directly, and re-resolving a settled
-///   challenge, are allowed (R-14); every change appends one
+/// * `pending` -> `accepted` / `rejected` directly, and resolving a settled
+///   challenge again, are allowed (R-14); each writes a resolution claim by the
+///   caller, a later one challenging the resolution in force instead of
+///   replacing it (`epigraph_service::resolutions`), and appends a
 ///   `security_events` row naming the resolver;
 /// * a withdrawn challenge is refused ([`challenge_withdrawn`]);
 /// * a challenge whose claim the caller cannot read is "not found", in exactly
@@ -386,18 +406,41 @@ pub async fn resolve_challenge(
     }
 
     let resolver = server.write_identity(auth, viewer).await?;
+    let signer = server.edge_signing_key().await?;
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, resolver, "resolve_challenge").await?;
 
     let not_found = || invalid_params(format!("challenge {challenge_id} not found"));
-    ChallengeRepository::resolve_as_claim_owner(
-        &mut *tx,
+    let resolved = epigraph_service::resolutions::set_challenge_status(
+        &mut tx,
+        viewer,
+        Some(signer),
+        resolver.agent_id(),
         challenge_id,
-        &params.state,
-        params.resolution_details.as_ref(),
+        epigraph_service::resolutions::Decision {
+            verdict: &params.state,
+            reasoning: params.reasoning.as_deref(),
+            evidence: params.evidence.as_deref(),
+            details: params.resolution_details.as_ref(),
+        },
     )
     .await
     .map_err(|e| {
+        // Migration 471's refusals, in their own words.
+        if let epigraph_db::DbError::Refused { message, .. } = &e {
+            return McpError {
+                code: ErrorCode::INVALID_REQUEST,
+                message: std::borrow::Cow::from(message.clone()),
+                data: Some(serde_json::json!({
+                    "error": "resolution_refused",
+                    "challenge_id": challenge_id,
+                    "retryable": false,
+                })),
+            };
+        }
+        if e.is_deadlock() {
+            return challenge_deadlock(challenge_id);
+        }
         match e
             .unclassified_database_error()
             .and_then(sqlx::error::DatabaseError::code)
@@ -421,22 +464,42 @@ pub async fn resolve_challenge(
         .ok_or_else(not_found)?;
     tx.commit().await.map_err(internal_error)?;
 
+    let mut answer = serde_json::json!({
+        "challenge_id": row.id,
+        "claim_id": row.claim_id,
+        "state": row.state,
+        "resolved_by": row.resolved_by,
+        "resolved_at": row.resolved_at.map(|t| t.to_rfc3339()),
+        "resolution_details": row.resolution_details,
+    });
+    if let Some(r) = resolved {
+        answer["resolution_claim_id"] = serde_json::json!(r.resolution_claim_id);
+        if !r.challenges_resolution_ids.is_empty() {
+            answer["challenges_resolution_ids"] = serde_json::json!(r.challenges_resolution_ids);
+            answer["filed_challenge_ids"] = serde_json::json!(r.filed_challenge_ids);
+        }
+    }
     Ok(CallToolResult::success(vec![ContentBlock::text(
-        serde_json::json!({
-            "challenge_id": row.id,
-            "claim_id": row.claim_id,
-            "state": row.state,
-            "resolved_by": row.resolved_by,
-            "resolved_at": row.resolved_at.map(|t| t.to_rfc3339()),
-            "resolution_details": row.resolution_details,
-        })
-        .to_string(),
+        answer.to_string(),
     )]))
 }
 
 /// The `data.rule` of [`challenge_not_challenger`] and
 /// [`challenge_settled`].
 pub const CHALLENGE_WITHDRAWAL_RULE: &str = "challenge_withdrawal_is_the_challengers_own_act";
+
+/// The one answer here that is worth sending again.
+fn challenge_deadlock(challenge_id: uuid::Uuid) -> McpError {
+    McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: std::borrow::Cow::from(epigraph_db::DEADLOCK_RETRY),
+        data: Some(serde_json::json!({
+            "error": "deadlock",
+            "challenge_id": challenge_id,
+            "retryable": true,
+        })),
+    }
+}
 
 /// The named refusal for a caller that did not file the challenge (migration
 /// 170's withdrawal rule: only the challenger withdraws). `INVALID_REQUEST`,
@@ -541,10 +604,12 @@ pub async fn withdraw_challenge(
         ChallengeWithdrawal::AlreadyWithdrawn => {}
         ChallengeWithdrawal::Withdraw => {
             let withdrawn =
-                ChallengeRepository::withdraw_as_challenger(&mut *tx, viewer, challenge_id)
+                ChallengeRepository::withdraw_as_challenger(&mut tx, viewer, challenge_id)
                     .await
                     .map_err(|e| {
-                        if is_insufficient_privilege(&e) {
+                        if e.is_deadlock() {
+                            challenge_deadlock(challenge_id)
+                        } else if is_insufficient_privilege(&e) {
                             // 170's guard (CR07): the session principal is not
                             // the challenger.
                             challenge_not_challenger(challenge_id)

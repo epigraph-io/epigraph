@@ -66,12 +66,13 @@
 //!   (`CO-OWNED-EDGE` lines and a count).
 //! * an edge whose other end is a NODE with its own tenancy (at head: a
 //!   workflow, frame, context, perspective, community, reasoning trace,
-//!   experiment or experiment result; every entity type whose table has
+//!   experiment, experiment result or analysis; every entity type whose table has
 //!   `owner_group_id` and `visibility`, read from the schema at start and
 //!   printed as `NODE-TYPES`) is met with the node's OWN tuple (a reasoning
 //!   trace that follows a moved claim counts as moved, and so do an
 //!   experiment of a moved hypothesis and its result, which follow it through
-//!   migration 426's triggers). An edge to such a trace (or experiment, or
+//!   migration 426's triggers, and an analysis that concludes on a moved
+//!   claim, which follows it through migration 472's). An edge to such a trace (or experiment, or
 //!   result) is read through it as well as through its other end, as an
 //!   evidence edge is read through the evidence: the batch that moves the
 //!   trace re-meets it whichever batch moved its other end, and an edge from a claim outside the run to a moving trace
@@ -197,6 +198,7 @@
 //! rolled back; 3 under `--apply`, any listed claim was held or the moved count
 //! differs from `--confirm-count` (the list is not fully regrouped).
 
+use super::declared;
 use super::manifest::{self, Record, Sink, Writer};
 use super::reown::{counter_delta, counter_violations, BatchError};
 use super::restrict::{
@@ -210,6 +212,7 @@ use super::tables::{
 };
 use super::{SEED, WORLD};
 use anyhow::{anyhow, bail, Context};
+use epigraph_db::visibility::Viewer;
 use serde_json::{json, Value};
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
@@ -336,6 +339,10 @@ pub enum Hold {
     Irreversible {
         edges: Vec<String>,
     },
+    /// A resolution claim ties it to something that does not move with it.
+    Resolution {
+        why: String,
+    },
 }
 
 impl Hold {
@@ -355,6 +362,7 @@ impl Hold {
             Self::EdgeWouldWiden { .. } => "edge-would-widen",
             Self::ChangedSinceRecorded { .. } => "changed",
             Self::Irreversible { .. } => "irreversible",
+            Self::Resolution { .. } => "resolution",
         }
     }
 }
@@ -418,6 +426,7 @@ impl fmt::Display for Hold {
                  would hold this claim), so it is not moved",
                 edges.join(",")
             ),
+            Self::Resolution { why } => write!(f, "{why}"),
         }
     }
 }
@@ -559,9 +568,15 @@ type Followers = BTreeMap<(String, Uuid), Uuid>;
 /// experiment or result `ids` name, each mapped to its hypothesis. Empty
 /// below 426 (neither type is in `nodes`).
 ///
+/// Migration 472: an analysis carries the pair its concluded claims decide, so
+/// it is a follower too, mapped to the lowest id among its group-visible
+/// conclusions (all of its conclusions when none is). For an analysis with
+/// several, a batch that moves some of them only can predict another pair than
+/// the follow writes; its checks then refuse the batch and nothing is written.
+///
 /// # Errors
 /// The read fails.
-async fn experiment_followers(
+async fn claim_followers(
     conn: &mut PgConnection,
     nodes: &NodeTypes,
     claims: &[Uuid],
@@ -583,6 +598,13 @@ async fn experiment_followers(
                JOIN public.experiments x ON x.id = r.experiment_id \
               WHERE x.hypothesis_id = ANY($1) OR r.id = ANY($2)",
         ),
+        (
+            "analysis",
+            "SELECT DISTINCT ON (a.id) a.id, c.id FROM public.analyses a \
+               JOIN public.claims c ON c.id = ANY(a.concluded_claim_ids) \
+              WHERE a.concluded_claim_ids && $1 OR a.id = ANY($2) \
+              ORDER BY a.id, (c.visibility = 'public'), c.id",
+        ),
     ] {
         if !nodes.contains_key(ty) {
             continue;
@@ -600,11 +622,11 @@ async fn experiment_followers(
     Ok(out)
 }
 
-/// The experiment and result endpoints of `ends` ([`experiment_followers`]).
+/// The experiment, result and analysis endpoints of `ends` ([`claim_followers`]).
 fn follower_endpoints(ends: &BTreeMap<String, EdgeEnds>) -> Vec<Uuid> {
     ends.values()
         .flat_map(|e| [&e.source, &e.target])
-        .filter(|(_, ty)| ty == "experiment" || ty == "experiment_result")
+        .filter(|(_, ty)| matches!(ty.as_str(), "experiment" | "experiment_result" | "analysis"))
         .map(|(id, _)| *id)
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -682,7 +704,7 @@ type NodeEdgeRow = (
 /// (node or evidence) and each endpoint that is a claim in `in_set`; a claim
 /// endpoint outside `in_set` is a neighbour. Keys in `skip` (already read
 /// through a claim or evidence endpoint) are left out. Every `followers` node
-/// (an experiment or result, migration 426) whose claim is in `in_set` is
+/// (an experiment, a result or an analysis) whose claim is in `in_set` is
 /// read like an attached node row: an edge between an experiment and its
 /// result has no claim end and is reached only through them.
 ///
@@ -1142,7 +1164,7 @@ async fn classify_rows(
     let ev_edges = fetch_evidence_edges(conn, &ev_claim, cands, &claim_edge_keys).await?;
     attached.extend(ev_edges);
     let seen: BTreeSet<RowKey> = attached.keys().cloned().collect();
-    let followers = experiment_followers(conn, ctx.nodes, &cand_ids, &[]).await?;
+    let followers = claim_followers(conn, ctx.nodes, &cand_ids, &[]).await?;
     let node_edges = fetch_node_edges(conn, ctx.nodes, &attached, &followers, cands, &seen).await?;
     attached.extend(node_edges);
     let keys: BTreeSet<RowKey> = attached.keys().cloned().collect();
@@ -1165,7 +1187,7 @@ async fn classify_rows(
                     && !cl.pinned.contains(&pk)
             }
             // A node row that follows a candidate (a reasoning trace, or an
-            // experiment or result of one, migration 426).
+            // experiment, result or analysis of one).
             other => {
                 ctx.nodes
                     .get(other)
@@ -1437,12 +1459,27 @@ async fn run_batch(
         .collect();
     out.held
         .extend(cl.hold.iter().map(|(c, h)| (*c, h.clone())));
+    let to = (ctx.target, GROUP.to_string());
+    let left_behind = super::resolutions::held(
+        conn,
+        &super::resolutions::all_to(eligible.iter().map(|c| c.id), &to),
+    )
+    .await?;
+    let eligible: Vec<ClaimRow> = eligible
+        .into_iter()
+        .filter(|c| !left_behind.contains_key(&c.id))
+        .collect();
+    out.held.extend(
+        left_behind
+            .into_iter()
+            .map(|(id, why)| (id, Hold::Resolution { why })),
+    );
     if eligible.is_empty() {
         return Ok(out);
     }
     let claim_ids: Vec<Uuid> = eligible.iter().map(|c| c.id).collect();
     let moving: BTreeSet<Uuid> = claim_ids.iter().copied().collect();
-    let followers = experiment_followers(conn, ctx.nodes, &claim_ids, &[]).await?;
+    let followers = claim_followers(conn, ctx.nodes, &claim_ids, &[]).await?;
     let s0: Snapshot = cl
         .attached
         .iter()
@@ -1465,6 +1502,7 @@ async fn run_batch(
             false,
         ));
     }
+    declared::record_origins(conn, &mut prior).await?;
     sink.record(&prior)?;
 
     let views_before = three_views(conn, ctx, &claim_ids, &keys).await?;
@@ -2098,7 +2136,26 @@ pub async fn run(
         lock_timeout: &opts.lock_timeout,
         sample: if opts.apply { 0 } else { opts.sample },
     };
-    let (eligible, already, held) = pre_pass(conn, &ctx, requested).await?;
+    let (mut eligible, already, mut held) = pre_pass(conn, &ctx, requested).await?;
+    // The resolutions that follow a listed claim move as claims of this run.
+    let to = (opts.target, GROUP.to_string());
+    let links = super::resolutions::Links::load(conn, &eligible).await?;
+    let listed = super::resolutions::all_to(eligible.iter().copied(), &to);
+    let mut with = links.settle(&listed, &BTreeMap::new(), Some(&to));
+    if !with.added.is_empty() {
+        let (_, _, refused) = pre_pass(conn, &ctx, &with.added).await?;
+        let refused: BTreeMap<Uuid, String> =
+            refused.iter().map(|(id, h)| (*id, h.to_string())).collect();
+        with = links.settle(&listed, &refused, Some(&to));
+        eligible.extend(&with.added);
+    }
+    eligible.retain(|id| !with.held.contains_key(id));
+    let resolutions_added = with.added.len();
+    held.extend(
+        with.held
+            .into_iter()
+            .map(|(id, why)| (id, Hold::Resolution { why })),
+    );
     report.eligible = eligible.len();
     report.already = already.len();
     report.held_at_plan.clone_from(&held);
@@ -2129,6 +2186,7 @@ pub async fn run(
     for (id, h) in &held {
         writeln!(out, "HELD\t{id}\t{}\t{h}", h.code())?;
     }
+    write!(out, "{}", super::resolutions::plan_line(resolutions_added))?;
     writeln!(
         out,
         "LOCKED-PER-BATCH\t{}\t(each batch holds SHARE ROW EXCLUSIVE on them: no concurrent \
@@ -2226,7 +2284,7 @@ pub async fn run(
     });
 
     let mut known = Known::default();
-    let batches: Vec<&[Uuid]> = eligible.chunks(opts.batch_size).collect();
+    let batches: Vec<Vec<Uuid>> = links.batches(&eligible, |id| *id, opts.batch_size);
     let total = batches.len();
     let mut sampled = 0usize;
     let mut co_owned: Vec<String> = Vec::new();
@@ -2486,6 +2544,8 @@ struct RevCtx<'a> {
     unkeyed: &'a [String],
     nodes: &'a NodeTypes,
     res: &'a super::reverse::Resolved,
+    /// The maintenance session's.
+    viewer: &'a Viewer,
     source: Uuid,
     lock_timeout: &'a str,
 }
@@ -2591,18 +2651,17 @@ async fn reverse_batch(
     // trace): the later batch of a run settles an edge between a claim of an
     // earlier batch and its trace.
     let seen: BTreeSet<RowKey> = attached.keys().cloned().collect();
-    let reach = experiment_followers(conn, rc.nodes, &cand_vec, &[]).await?;
+    let reach = claim_followers(conn, rc.nodes, &cand_vec, &[]).await?;
     let node_edges = fetch_node_edges(conn, rc.nodes, &attached, &reach, &cand_ids, &seen).await?;
     attached.extend(node_edges);
     let all_keys: BTreeSet<RowKey> = attached.keys().cloned().collect();
     lock_rows(conn, "evidence", &evidence_ids(&attached)).await?;
     lock_rows(conn, "edges", &edge_ids(&all_keys)).await?;
     let ends_now = ends_of(conn, rc.nodes, &edge_ids(&all_keys)).await?;
-    // Every experiment or result endpoint, with the claim it follows: its
-    // prior is that claim's (426 stamps it from the claim, and nothing else
-    // moves it), whichever batch of the manifest moved the claim.
-    let followers =
-        experiment_followers(conn, rc.nodes, &[], &follower_endpoints(&ends_now)).await?;
+    // Every experiment, result or analysis endpoint, with the claim it
+    // follows: its prior is that claim's (426 and 472 derive it from the claim,
+    // and nothing else moves it), whichever batch of the manifest moved the claim.
+    let followers = claim_followers(conn, rc.nodes, &[], &follower_endpoints(&ends_now)).await?;
     let follower_claim = |(id, ty): &Pair| followers.get(&(ty.clone(), *id)).copied();
 
     // The manifest's recorded prior of an edge endpoint it moved: a claim its
@@ -2632,10 +2691,13 @@ async fn reverse_batch(
         |node: &Pair, state: &Pair| -> bool { recorded_prior(node).is_some_and(|r| r != *state) };
 
     // ---- rows: the CAS; an unrecorded row would be carried into the source ----
+    // A declared edge goes back by its declaration (see `declared`).
+    let decl = declared::Restore::read(conn, attached.keys(), |k| res.prior_of(k).cloned()).await?;
     let mut drift: BTreeMap<Uuid, String> = BTreeMap::new();
     for (k, a) in &attached {
         let cur = RowState::of(a);
         let why = match res.rows.get(k) {
+            Some(_) if decl.contains(k) => decl.refusal(k),
             Some(prior) => {
                 let p = RowState::of_record(prior);
                 let q = res.row_posts.get(k).map(RowState::of_record);
@@ -2789,7 +2851,11 @@ async fn reverse_batch(
         .collect();
     loop {
         let mut newly: Vec<(Uuid, String)> = Vec::new();
-        for (k, a) in attached.iter().filter(|(k, _)| k.0 == "edges") {
+        // A declared edge is settled from its endpoints, never on the record.
+        for (k, a) in attached
+            .iter()
+            .filter(|(k, _)| k.0 == "edges" && !decl.contains(k))
+        {
             let Some(rec) = res.rows.get(k) else {
                 continue;
             };
@@ -2871,6 +2937,18 @@ async fn reverse_batch(
         .filter(|(id, _)| !drift.contains_key(id))
         .collect();
     out.held.extend(drift);
+    // A resolution written since that would follow one of these claims holds
+    // it (`resolutions`).
+    let to: BTreeMap<Uuid, super::resolutions::Pair> = work
+        .iter()
+        .map(|(id, r)| (*id, (r.owner_group_id, r.visibility.clone())))
+        .collect();
+    let left_behind = super::resolutions::held(conn, &to).await?;
+    let work: Vec<(Uuid, &Record)> = work
+        .into_iter()
+        .filter(|(id, _)| !left_behind.contains_key(id))
+        .collect();
+    out.held.extend(left_behind);
     if work.is_empty() {
         return Ok(out);
     }
@@ -2948,8 +3026,14 @@ async fn reverse_batch(
         let (Some(rec), Some(cur), Some(e)) = (res.rows.get(k), s1.get(k), ends.get(&k.1)) else {
             continue;
         };
-        let want = if pending(&e.source, &e.source_state) || pending(&e.target, &e.target_state) {
+        let waits = pending(&e.source, &e.source_state) || pending(&e.target, &e.target_state);
+        if waits {
             deferred.insert(k.1.clone());
+        }
+        if decl.contains(k) {
+            continue;
+        }
+        let want = if waits {
             match meet(&e.source_state, &e.target_state) {
                 Some(m) => RowState {
                     tenancy: m,
@@ -2970,13 +3054,19 @@ async fn reverse_batch(
         *restored.entry("edges".into()).or_default() += i64::try_from(n).unwrap_or(i64::MAX);
     }
 
+    let n = decl.settle(conn, rc.viewer, keys.iter()).await?;
+    if n > 0 {
+        *restored.entry("edges".into()).or_default() += n;
+    }
+    let decl_violations = decl.violations(conn, keys.iter()).await?;
+
     let s2 = states_of(conn, specs, &claim_ids, &keys).await?;
     let after = fetch_claims(conn, &claim_ids, false).await?;
     let counters_after = xact_counters(conn).await?;
     let views_after = three_views(conn, &ctx, &claim_ids, &keys).await?;
 
     // ---- invariants ----
-    let mut v = Vec::new();
+    let mut v = decl_violations;
     let recs: BTreeMap<Uuid, &Record> = work.iter().map(|(id, r)| (*id, *r)).collect();
     for c in &after {
         let r = recs[&c.id];
@@ -2996,6 +3086,10 @@ async fn reverse_batch(
             continue;
         };
         rows_after.insert(k.clone(), (got.tenancy.clone(), a.claim));
+        // A declared edge's own check is `decl_violations`.
+        if decl.contains(k) {
+            continue;
+        }
         let want = match edge_want.get(k) {
             Some(w) => w.clone(),
             None => match res.rows.get(k) {
@@ -3128,6 +3222,7 @@ async fn reverse_batch(
 #[allow(clippy::too_many_arguments)]
 pub async fn reverse_manifest(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     path: &Path,
     m: &manifest::Manifest,
     specs: &[TableSpec],
@@ -3185,10 +3280,14 @@ pub async fn reverse_manifest(
         unkeyed: &locks,
         nodes: &nodes,
         res: &res,
+        viewer,
         source,
         lock_timeout: &opts.lock_timeout,
     };
-    let batches: Vec<&[(Uuid, Record)]> = res.claims.chunks(opts.batch_size).collect();
+    let ids: Vec<Uuid> = res.claims.iter().map(|(id, _)| *id).collect();
+    let links = super::resolutions::Links::load(conn, &ids).await?;
+    let batches: Vec<Vec<(Uuid, Record)>> =
+        links.batches(&res.claims, |(id, _)| *id, opts.batch_size);
     let total = batches.len();
     let mut audited = false;
     let mut still_deferred: BTreeSet<String> = BTreeSet::new();

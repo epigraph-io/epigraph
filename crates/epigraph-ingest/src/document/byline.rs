@@ -77,6 +77,7 @@ fn parse_byline_line(line: &str) -> Option<Vec<AuthorEntry>> {
             affiliations: Vec::new(),
             roles: Vec::new(),
             agent_id: None,
+            orcid: None,
         });
     }
     Some(authors)

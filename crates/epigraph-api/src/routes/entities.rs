@@ -464,12 +464,16 @@ pub async fn batch_create_triples(
 /// When a named entity does not exist the response is empty and names the side in
 /// `unresolved` (rather than an error), so that callers can distinguish "no entity found"
 /// from "entity found but no triples". It never drops the filter and matches everything.
+/// A `min_confidence` outside `[0.0, 1.0]` is a 400 (backlog 98e15bc3).
 #[cfg(feature = "db")]
 pub async fn query_triples(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Json(req): Json<QueryTriplesRequest>,
 ) -> Result<Json<QueryTriplesResponse>, ApiError> {
+    let min_confidence =
+        epigraph_core::validate_unit_interval("min_confidence", req.min_confidence.unwrap_or(0.0))?;
+
     // Entities are keyed by `(canonical_name, type_top)`. A name without a type
     // was silently dropped from the filter, which matched everything.
     if req.subject_name.is_some() && req.subject_type.is_none() {
@@ -540,7 +544,6 @@ pub async fn query_triples(
         }));
     }
 
-    let min_confidence = req.min_confidence.unwrap_or(0.0);
     let limit = req.limit.unwrap_or(50).min(500);
 
     let rows = TripleRepository::query(

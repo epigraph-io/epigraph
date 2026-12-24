@@ -460,3 +460,73 @@ async fn http_supersede_deferred_replay_leaves_retracted_edges_on_the_predecesso
 
     assert_retracted_stayed(&pool, &r, &before, n).await;
 }
+
+/// Migration 470: the dedup's repair would re-point an edge declared private
+/// to two groups onto a canonical private to a third. The repair is refused
+/// and rolls back whole, inline and on the replay; the caller's status names
+/// the code and nothing else of the refusal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn http_dedup_names_the_refusal_of_a_declared_edge_re_point(pool: PgPool) {
+    for inline in [true, false] {
+        let state = app_role_state(&pool, inline).await;
+        let (author, group) = seed_agent_with_group(&pool, "ten09-http").await;
+        let (_, h) = seed_agent_with_group(&pool, "ten09-http-h").await;
+        let (_, k) = seed_agent_with_group(&pool, "ten09-http-k").await;
+        let dup = claim_of(&pool, author, group, "ten09 http duplicate").await;
+        let other = claim_of(&pool, author, group, "ten09 http other end").await;
+        let canonical = claim_of(&pool, author, group, "ten09 http canonical").await;
+        sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+            .bind(canonical)
+            .execute(&pool)
+            .await
+            .expect("a private canonical");
+        let edge: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                visibility, owner_group_id, co_owner_group_id) \
+             VALUES ($1, 'claim', $2, 'claim', 'supports', 'group', $3, $4) RETURNING id",
+        )
+        .bind(dup)
+        .bind(other)
+        .bind(h)
+        .bind(k)
+        .fetch_one(&pool)
+        .await
+        .expect("a declared edge");
+
+        let Json(resp) = mark_duplicate(
+            ViewerExtractor(viewer(&pool, author).await),
+            State(state),
+            human(author),
+            Path(dup),
+            Json(DedupRequest {
+                canonical_id: canonical,
+                reason: None,
+            }),
+        )
+        .await
+        .expect("the author's own act commits");
+        let cascade = serde_json::to_value(&resp.cascade).expect("cascade");
+        if inline {
+            assert_eq!(cascade["status"], "failed", "{cascade}");
+            let reason = cascade["reason"].as_str().expect("a reason");
+            assert!(reason.contains("(TEN09)"), "{reason}");
+            for hidden in [edge, h, k] {
+                assert!(!cascade.to_string().contains(&hidden.to_string()));
+            }
+            assert!(!reason.contains("epigraph tenancy"), "{reason}");
+        } else {
+            assert_eq!(cascade["status"], "deferred", "{cascade}");
+            let report = replay_now(&pool).await;
+            assert_eq!(report.applied, 0, "{report:?}");
+            assert!(report.failed >= 1, "{report:?}");
+        }
+        assert_eq!(ends(&pool, &[edge]).await, [(dup, other, true)]);
+        let tuple: (Uuid, Option<Uuid>) =
+            sqlx::query_as("SELECT owner_group_id, co_owner_group_id FROM edges WHERE id = $1")
+                .bind(edge)
+                .fetch_one(&pool)
+                .await
+                .expect("tuple");
+        assert_eq!(tuple, (h, Some(k)), "the declaration is intact");
+    }
+}

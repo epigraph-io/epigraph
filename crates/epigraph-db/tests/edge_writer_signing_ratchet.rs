@@ -446,12 +446,6 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     site(
-        "crates/epigraph-api/src/routes/perspective.rs",
-        "create_perspective",
-        1,
-        Signed,
-    ),
-    site(
         "crates/epigraph-api/src/routes/provenance.rs",
         "set_provenance",
         4,
@@ -638,10 +632,11 @@ const REGISTER: &[Site] = &[
     // The document ingest's writer of the edges a provenance read trusts
     // (`authored`, paper and agent `asserts`): the walks call it with their
     // `edge_signing_key()`, so their counts above are the edges they write
-    // directly.
+    // directly. The one body behind `create_ingest_written_edge_if_absent_conn`
+    // and `create_ingest_author_edge_if_absent_conn`.
     site(
         "crates/epigraph-db/src/repos/ingest_written.rs",
-        "create_ingest_written_edge_if_absent_conn",
+        "write_ingest_edge_conn",
         1,
         Signed,
     ),
@@ -714,8 +709,9 @@ const REGISTER: &[Site] = &[
     // 3716a30b; in the service crate since 15f37caf): its two unmarked edge writes (an unmapped plan edge and the
     // processed_by stamp), plus the ingest record after the paper's asserts
     // edge on the created and on the converged branch, and the operator's
-    // author replacement record. The marked edges go
-    // through `create_ingest_written_edge_if_absent_conn`.
+    // author replacement record. The marked edges go through
+    // `create_ingest_written_edge_if_absent_conn`, an author's through
+    // `create_ingest_author_edge_if_absent_conn`.
     site(
         "crates/epigraph-service/src/ingest_walk.rs",
         "walk_document",
@@ -785,6 +781,14 @@ const REGISTER: &[Site] = &[
     site(
         "crates/epigraph-service/src/rulings_docket/record.rs",
         "write_item",
+        1,
+        Signed,
+    ),
+    // The AUTHORED edge of a resolution claim (backlog 915dc064), on the act's
+    // transaction; signed with the front end's key at INSERT.
+    site(
+        "crates/epigraph-service/src/resolutions.rs",
+        "write_claim",
         1,
         Signed,
     ),
