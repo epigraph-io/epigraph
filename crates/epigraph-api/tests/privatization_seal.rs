@@ -4251,6 +4251,18 @@ async fn a_claim_a_reseal_left_open_keeps_the_groups_flag(pool: PgPool) {
     assert!(!flag_after_check(&pool, &world).await, "opened for good");
 }
 
+/// How many re-seal checks are queued for the plan's group.
+async fn queued_checks(pool: &PgPool, world: &fx::World) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE job_type = 'privatization_reseal' \
+            AND payload->'PrivatizationReseal'->>'group_id' = $1",
+    )
+    .bind(world.target_group.to_string())
+    .fetch_one(pool)
+    .await
+    .expect("count the checks")
+}
+
 async fn set_flag(pool: &PgPool, group: Uuid) {
     sqlx::query("UPDATE groups SET reseal_required_at = now() WHERE id = $1")
         .bind(group)
@@ -4266,6 +4278,68 @@ async fn open_for_reseal(pool: &PgPool, world: &fx::World, plan: Uuid) {
     post_unseal_commit(pool, world, plan, unseal_body(&manifest, true))
         .await
         .expect("the re-seal's first half");
+}
+
+/// A claim a re-seal left open counts for the group that owns it. When it moves
+/// to another group it stops holding the first group's flag, and the next read of
+/// the unseal manifest queues the check that clears it. The new owner is not
+/// flagged: nothing of its own is sealed under a retired key. Back with the first
+/// group, the claim is that group's to seal again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_left_open_stops_holding_the_flag_when_it_changes_owner(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "opened, then moved").await;
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    seal_through_routes(&pool, &world, plan, 1).await;
+    let base = queued_checks(&pool, &world).await;
+    fetch_unseal_manifest(&pool, &world, plan).await;
+    assert_eq!(queued_checks(&pool, &world).await, base, "no flag to clear");
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    set_flag(&pool, world.target_group).await;
+    rotate_to(&mut conn, world.target_group, 1).await;
+    fetch_unseal_manifest(&pool, &world, plan).await;
+    assert_eq!(
+        queued_checks(&pool, &world).await,
+        base,
+        "a ciphertext of the retired epoch is left"
+    );
+    open_for_reseal(&pool, &world, plan).await;
+    let base = queued_checks(&pool, &world).await;
+    assert_eq!(
+        fetch_unseal_manifest(&pool, &world, plan).await.left_open,
+        [claim]
+    );
+    assert_eq!(queued_checks(&pool, &world).await, base, "a claim is open");
+    assert!(flag_after_check(&pool, &world).await, "CALIBRATION");
+
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "open-other").await;
+    re_own(&mut conn, &[claim], other_group).await;
+    let manifest = fetch_unseal_manifest(&pool, &world, plan).await;
+    assert!(manifest.left_open.is_empty(), "{:?}", manifest.left_open);
+    assert_eq!(
+        queued_checks(&pool, &world).await,
+        base + 1,
+        "nothing is left to do, so the check that clears the flag is queued"
+    );
+    assert!(!flag_after_check(&pool, &world).await, "and clears it");
+    let theirs: bool =
+        sqlx::query_scalar("SELECT reseal_required_at IS NOT NULL FROM groups WHERE id = $1")
+            .bind(other_group)
+            .fetch_one(&pool)
+            .await
+            .expect("read the new owner's flag");
+    assert!(!theirs, "the new owner has nothing to re-seal");
+    fetch_unseal_manifest(&pool, &world, plan).await;
+    assert_eq!(queued_checks(&pool, &world).await, base + 1);
+
+    re_own(&mut conn, &[claim], world.target_group).await;
+    assert_eq!(
+        fetch_unseal_manifest(&pool, &world, plan).await.left_open,
+        [claim],
+        "the group owns it again, and it is still open"
+    );
 }
 
 /// A plan's manifest names the claims that plan opened, not those another plan of

@@ -2846,10 +2846,16 @@ group; no more than one page is ever in that state.
   things again under the claim locks and refuses the whole request (`409`). A plain
   `unseal` sends `reseal: false` and is not checked this way: it is the way back.
 - **A claim left open is reported.** The client exits non-zero and lists the claims,
-  the unseal manifest names them in `left_open` until they are sealed or the plan is
-  reverted, and the re-seal check does not clear `groups.reseal_required_at`
-  meanwhile. Their audit action is `item.reseal_open`, where a plain unseal writes
-  `item.unseal`.
+  the unseal manifest names them in `left_open` until they are sealed, the plan is
+  reverted or the claim changes owner, and the re-seal check does not clear
+  `groups.reseal_required_at` meanwhile. Their audit action is `item.reseal_open`,
+  where a plain unseal writes `item.unseal`. To keep one open on purpose, seal it and
+  then unseal it.
+- **A claim left open that changes owner is its new group's.** It stops counting for
+  the old group, and the next unseal manifest that group reads (every `reseal` starts
+  with one) queues the check that clears the flag. The new group is not flagged: to it
+  the claim is an ordinary private one, which it seals with a plan of its own. If the
+  claim comes back unsealed it counts for the old group again.
 - **A run that stopped is finished by the next one.** It first seals what a re-seal
   of this plan opened and nothing sealed since
   (`seal-manifest?reseal_opened_only=true`), and passes over claims already bound to

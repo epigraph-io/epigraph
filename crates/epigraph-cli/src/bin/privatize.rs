@@ -653,8 +653,9 @@ async fn reseal_plan(
             if !left.is_empty() {
                 return Err(format!(
                     "{} of the {opened} claim(s) just opened were not sealed again and are in \
-                     plaintext on the server: {}. The server no longer serves them to this plan; \
-                     check who owns them",
+                     plaintext on the server: {}. The server no longer serves them to this plan. A \
+                     claim another group owns now is that group's to seal; run the re-seal again \
+                     for the others",
                     left.len(),
                     listed(left)
                 ));
@@ -674,8 +675,7 @@ async fn reseal_plan(
     if !end.left_open.is_empty() {
         return Err(format!(
             "re-sealed {} claim(s), but {} that an earlier re-seal of this plan opened are still \
-             in plaintext on the server: {}. The server no longer serves them to this plan; check \
-             who owns them",
+             in plaintext on the server and the group still owns them: {}. Run the re-seal again",
             done.resealed,
             end.left_open.len(),
             listed(&end.left_open)

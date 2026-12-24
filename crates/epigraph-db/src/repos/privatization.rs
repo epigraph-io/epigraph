@@ -6143,9 +6143,11 @@ impl PrivatizationRepository {
     /// in id order; with `plan_id`, only those that plan opened.
     ///
     /// Read from the audit: a claim whose latest seal, unseal or re-seal row
-    /// under a plan of this group is [`RESEAL_OPEN_ACTION`] and that carries no
-    /// ciphertext, whoever owns it now. A plain unseal writes another action, and
-    /// a reverted plan has released its claims, so neither is counted.
+    /// under a plan of this group is [`RESEAL_OPEN_ACTION`], that carries no
+    /// ciphertext and that the group still owns. A claim that changed owner is
+    /// its new group's to seal, and counts here again only if it comes back. A
+    /// plain unseal writes another action, and a reverted plan has released its
+    /// claims, so neither is counted.
     ///
     /// # Errors
     ///
@@ -6167,6 +6169,7 @@ impl PrivatizationRepository {
                      ORDER BY a.entity_id, a.id DESC) o
               JOIN public.claims c ON c.id = o.entity_id
              WHERE o.action = $3
+               AND c.owner_group_id = $1
                AND o.state <> 'reverted'
                AND ($2::uuid IS NULL OR o.plan_id = $2)
                AND NOT EXISTS (SELECT 1 FROM public.claim_encryption ce
@@ -6180,6 +6183,35 @@ impl PrivatizationRepository {
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// Is `group_id` flagged for a re-seal that nothing holds up any more?
+    ///
+    /// The re-seal check is queued by a seal or an unseal. A claim left open can
+    /// also stop counting without either, by changing owner, so the unseal
+    /// manifest asks this and queues the check itself. It decides nothing: the
+    /// check measures again before it clears the flag.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn reseal_check_due_conn(
+        conn: &mut PgConnection,
+        group_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let flagged = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM public.groups g
+                             WHERE g.id = $1 AND g.reseal_required_at IS NOT NULL)",
+        )
+        .bind(group_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        Ok(flagged
+            && Self::stale_epoch_seal_count_conn(conn, group_id).await? == 0
+            && Self::left_open_by_reseal_conn(conn, group_id, None)
+                .await?
+                .is_empty())
     }
 
     /// Clear `groups.reseal_required_at`.

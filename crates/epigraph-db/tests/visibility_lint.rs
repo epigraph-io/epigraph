@@ -2038,9 +2038,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "privatization.rs",
         "left_open_by_reseal_conn",
         "READ of `privatization_audit`, `privatization_plans`, `claims` and `claim_encryption`, \
-         projecting ids the group's own plans opened for a re-seal. Its callers are the re-seal \
-         job, which only counts them, and the unseal manifest, for a plan its caller is \
-         authorised for under §6.6. A filtered read would hide a claim that changed owner.",
+         projecting ids the group's own plans opened for a re-seal and the group still owns. Its \
+         callers are the re-seal job, which only counts them, and the manifests, for a plan their \
+         caller is authorised for under §6.6. A filtered read would hide a claim still open.",
+    ),
+    (
+        "privatization.rs",
+        "reseal_check_due_conn",
+        "READ of `groups.reseal_required_at` with `stale_epoch_seal_count_conn` and \
+         `left_open_by_reseal_conn`, returning a BOOLEAN: whether to queue the re-seal check, \
+         which measures again. A filtered count would call an unfinished re-seal finished.",
     ),
     (
         "privatization.rs",

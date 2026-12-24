@@ -2677,25 +2677,7 @@ pub async fn seal_commit(
     // `PrivatizationResealHandler` be the only writer that clears
     // `groups.reseal_required_at` without polling for it.
     if !sealed.is_empty() {
-        let job = epigraph_jobs::EpiGraphJob::PrivatizationReseal {
-            group_id: plan.target_group_id,
-            dispatched_by: actor,
-            correlation_id: correlation_id.clone(),
-        };
-        let payload = serde_json::to_value(&job).map_err(|e| {
-            tracing::error!(target: "tenancy.privatization", error = %e, "reseal job payload");
-            ApiError::InternalError {
-                message: "Failed to encode the reseal check job".to_string(),
-            }
-        })?;
-        PrivatizationRepository::enqueue_job_conn(
-            &mut tx,
-            job.job_type(),
-            &payload,
-            epigraph_db::repos::privatization::PRIVATIZATION_JOB_ATTEMPTS,
-        )
-        .await
-        .map_err(plan_write_error)?;
+        enqueue_reseal_check(&mut tx, plan.target_group_id, actor, &correlation_id).await?;
     }
 
     tx.commit()
@@ -2718,6 +2700,9 @@ pub async fn seal_commit(
 /// Ciphertext only, so unlike its seal counterpart it discloses no plaintext.
 /// It is still §6.6-gated and still audited: which claims are sealed is itself
 /// information about a group's private region.
+///
+/// It queues the re-seal check when the group is flagged and nothing holds the
+/// flag any more (`reseal_check_due_conn`).
 ///
 /// # Errors
 ///
@@ -2773,6 +2758,17 @@ pub async fn unseal_manifest(
         Some(plan_id),
     )
     .await?;
+    // A claim a re-seal left open stops counting when it changes owner, and no
+    // seal or unseal of this group queues the check then.
+    if PrivatizationRepository::reseal_check_due_conn(&mut *maint, plan.target_group_id).await? {
+        enqueue_reseal_check(
+            &mut *maint,
+            plan.target_group_id,
+            actor,
+            &new_correlation_id(),
+        )
+        .await?;
+    }
     let key_check = match active_epoch {
         Some(epoch) => {
             PrivatizationRepository::key_check_row_conn(&mut *maint, plan.target_group_id, epoch)
@@ -3145,25 +3141,7 @@ pub async fn unseal_commit(
     // stale count reached zero. The handler is idempotent and does no
     // cryptography, so enqueueing it is cheap and re-enqueueing it is harmless.
     if !restored.is_empty() {
-        let job = epigraph_jobs::EpiGraphJob::PrivatizationReseal {
-            group_id: plan.target_group_id,
-            dispatched_by: actor,
-            correlation_id: correlation_id.clone(),
-        };
-        let payload = serde_json::to_value(&job).map_err(|e| {
-            tracing::error!(target: "tenancy.privatization", error = %e, "reseal job payload");
-            ApiError::InternalError {
-                message: "Failed to encode the reseal check job".to_string(),
-            }
-        })?;
-        PrivatizationRepository::enqueue_job_conn(
-            &mut tx,
-            job.job_type(),
-            &payload,
-            epigraph_db::repos::privatization::PRIVATIZATION_JOB_ATTEMPTS,
-        )
-        .await
-        .map_err(plan_write_error)?;
+        enqueue_reseal_check(&mut tx, plan.target_group_id, actor, &correlation_id).await?;
     }
 
     PrivatizationRepository::record_seal_audit_conn(
@@ -3850,6 +3828,38 @@ fn refuse_sealed_with_plaintext_evidence(count: i64) -> Result<(), ApiError> {
         ),
         serde_json::json!({ "sealed_claim_count": count }),
     ))
+}
+
+/// Queue the re-seal check for `group_id` on the caller's connection: the one
+/// writer that clears `groups.reseal_required_at`. It measures before it writes,
+/// so a repeated one changes nothing.
+#[cfg(feature = "db")]
+async fn enqueue_reseal_check(
+    conn: &mut sqlx::PgConnection,
+    group_id: Uuid,
+    actor: Uuid,
+    correlation_id: &str,
+) -> Result<(), ApiError> {
+    let job = epigraph_jobs::EpiGraphJob::PrivatizationReseal {
+        group_id,
+        dispatched_by: actor,
+        correlation_id: correlation_id.to_string(),
+    };
+    let payload = serde_json::to_value(&job).map_err(|e| {
+        tracing::error!(target: "tenancy.privatization", error = %e, "reseal job payload");
+        ApiError::InternalError {
+            message: "Failed to encode the reseal check job".to_string(),
+        }
+    })?;
+    epigraph_db::repos::privatization::PrivatizationRepository::enqueue_job_conn(
+        conn,
+        job.job_type(),
+        &payload,
+        epigraph_db::repos::privatization::PRIVATIZATION_JOB_ATTEMPTS,
+    )
+    .await
+    .map_err(plan_write_error)?;
+    Ok(())
 }
 
 /// Which job a dispatch enqueues.
