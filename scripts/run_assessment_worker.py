@@ -97,6 +97,10 @@ class DatabaseError(RuntimeError):
     """A queue or claim statement failed; says nothing about what the rows hold."""
 
 
+class StatusWriteError(RuntimeError):
+    """A queue entry's status could not be written; the entry keeps the old one."""
+
+
 def psql_query(sql: str, params: tuple = (), database_url: str = DATABASE_RO_URL) -> list:
     """Run a parameterized SELECT, return rows as tuples of strings (psql-compatible shape).
 
@@ -124,7 +128,7 @@ def psql_query(sql: str, params: tuple = (), database_url: str = DATABASE_RO_URL
 
 
 def psql_exec(sql: str, params: tuple = ()) -> bool:
-    """Execute a parameterized write via epigraph_admin. Returns True on success."""
+    """Execute a parameterized write via epigraph_admin. True when it changed a row."""
     try:
         conn = psycopg2.connect(DATABASE_ADMIN_URL)
     except psycopg2.Error as e:
@@ -133,8 +137,11 @@ def psql_exec(sql: str, params: tuple = ()) -> bool:
     try:
         with conn.cursor() as cur:
             cur.execute(sql, params)
+            changed = cur.rowcount > 0
         conn.commit()
-        return True
+        if not changed:
+            log.error("the write matched no row (deleted, or hidden from this login)")
+        return changed
     except psycopg2.Error as e:
         log.error("psycopg2 exec error: %s", e)
         conn.rollback()
@@ -271,14 +278,18 @@ def get_ds_belief_state(claim_id: str) -> dict:
 
 # -- Queue status transitions --------------------------------------------------
 
-def set_assessment_status(queue_id: str, status: str) -> bool:
-    """Update assessment_queue status. Uses epigraph_admin role."""
+def set_assessment_status(queue_id: str, status: str) -> None:
+    """Update assessment_queue status. Uses epigraph_admin role.
+
+    Raises StatusWriteError when the status did not change.
+    """
     sql = """
     UPDATE assessment_queue
     SET status = %s
     WHERE id = %s::uuid
     """
-    return psql_exec(sql, (status, queue_id))
+    if not psql_exec(sql, (status, queue_id)):
+        raise StatusWriteError(f"could not set status={status}")
 
 
 # -- API interaction -----------------------------------------------------------
@@ -334,7 +345,9 @@ async def process_entry(entry: dict, dry_run: bool, token) -> bool:
     """Process a single assessment_queue entry. Returns True on success.
 
     Every read happens before the first status change, so a DatabaseError from
-    one leaves the entry's status as it was and the next run retries it.
+    one leaves the entry's status as it was and the next run retries it. A failed
+    status write raises StatusWriteError. After the entry is 'assessing' no run
+    selects it again, so main() reports it by id.
     """
     claim_id = entry["claim_id"]
     queue_id = entry["id"]
@@ -379,9 +392,7 @@ async def process_entry(entry: dict, dry_run: bool, token) -> bool:
         return True
 
     # Mark as 'assessing' before LLM call
-    if not set_assessment_status(queue_id, "assessing"):
-        log.error("Failed to set status=assessing for queue entry %s", queue_id[:8])
-        return False
+    set_assessment_status(queue_id, "assessing")
 
     # Run auto_tier with full context
     has_conflict = conflict_k >= CONFLICT_THRESHOLD
@@ -410,15 +421,12 @@ async def process_entry(entry: dict, dry_run: bool, token) -> bool:
         log.warning("Label add failed for %s -- still marking completed", claim_id[:8])
 
     # Mark queue entry as 'completed'
-    if not set_assessment_status(queue_id, "completed"):
-        log.error("Failed to set status=completed for queue entry %s", queue_id[:8])
-        return False
-
+    set_assessment_status(queue_id, "completed")
     return True
 
 
 async def main() -> int:
-    """Run one batch. Returns the exit code: 1 when a database read failed."""
+    """Run one batch. Returns the exit code: 1 when a database read or a status write failed."""
     parser = argparse.ArgumentParser(description="Assessment queue worker with tiered enrichment")
     parser.add_argument("--limit", type=int, default=10, help="Max assessments to process per run")
     parser.add_argument("--dry-run", action="store_true", help="Show pending entries without processing")
@@ -462,6 +470,7 @@ async def main() -> int:
     processed = 0
     failed = 0
     unread = 0
+    unwritten = []
     for entry in entries:
         try:
             success = await process_entry(entry, args.dry_run, token)
@@ -469,6 +478,10 @@ async def main() -> int:
             log.error("Could not read claim %s, entry left as it was: %s",
                       entry["claim_id"][:8], e)
             unread += 1
+            continue
+        except StatusWriteError as e:
+            log.error("Queue entry %s: %s", entry["id"], e)
+            unwritten.append(entry["id"])
             continue
         if success:
             processed += 1
@@ -482,8 +495,13 @@ async def main() -> int:
 
     if unread:
         log.error("%d entries not processed: their claims could not be read", unread)
-        return 1
-    return 0
+    if unwritten:
+        log.error(
+            "%d entries have a status that could not be written. No run picks up one "
+            "left at 'assessing'; set it to 'pending' to retry it. Entry ids: %s",
+            len(unwritten), ", ".join(unwritten),
+        )
+    return 1 if unread or unwritten else 0
 
 
 if __name__ == "__main__":
