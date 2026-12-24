@@ -50,6 +50,10 @@ fn each_verbs_help_opens_with_its_own_description() {
             "withdraw-claims-reverse",
             "Reverse one applied `withdraw-claims` manifest",
         ),
+        (
+            "reown-oauth-clients",
+            "Name another owner for listed ACTIVE agent OAuth clients",
+        ),
     ] {
         let out = Command::new(BIN)
             .args([verb, "--help"])

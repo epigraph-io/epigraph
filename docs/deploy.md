@@ -2343,6 +2343,29 @@ Already-minted access tokens stay valid until they expire, and both verbs
 print when that is. Both are idempotent. `suspend-client` refuses a revoked
 client.
 
+**Changing the owner of an active agent client.** `approve-client` names the
+owner of a pending agent. For an agent client that is already active:
+
+1. `epigraph-operator reown-oauth-clients --clients-file <file> --owner <oauth_clients.id> --reason <text>`
+   (dry run). The file holds `oauth_clients.id`s, one per line. The new owner
+   follows approval's rule: another, existing, `active` client. Every changed
+   client is printed with its old and new owner. An id that is unknown, not an
+   agent, not active or the owner itself is `REFUSED`, and the run then writes
+   nothing (exit 3).
+2. The same with `--apply --confirm-count <N from step 1> --manifest-out <new file>`.
+   It is one transaction with one `oauth.client_owners_changed` audit row.
+   Keep the manifest: it is the undo.
+3. Wait out the agents' access-token lifetime (15 minutes). An access token
+   carries the owner it was minted with, and the verb revokes nothing, so a
+   token minted before step 2 names the old owner until it expires. Every
+   later mint or refresh names the new one. To end one token sooner, POST it to
+   `/oauth/revoke`; `suspend-client` does not end an access token already
+   minted. Records already written keep the owner they were written with.
+
+To undo it: `reown-oauth-clients --reverse --manifest <file> --reason <text> [--apply]`.
+A client whose owner changed again since, or whose old owner is no longer
+active, is `HELD` (exit 3) and the others are restored.
+
 `epigraph-operator list-dcr-clients [--older-than-hours 24]` lists every
 dynamically registered (RFC 7591) client with its authorization-code count.
 `sweep-dcr-clients [--older-than-hours 24] [--reason <text>] --apply` revokes
@@ -4022,6 +4045,9 @@ node of the run to a row outside the group. Each line says whether the applied
 reversal takes the group off that edge or no run changes it. A repeated reversal exits 3
 too: the rows the first one put back no longer match the manifest.
 
+`reown-oauth-clients` exits 3, dry run or not, when it refuses a listed id, and
+nothing is written then. `reown-oauth-clients --reverse` exits 3 when it held a client.
+
 | Area | Verbs |
 |---|---|
 | Humans and links | `register-human-operator`, `revoke-human-operator`, `link`, `retire-link`, `link-retired`, `link-legacy-authors`, `arm-operator-binding`, `register-system-agent`, `allow-author-binding-client`, `revoke-author-binding-client` |
@@ -4029,7 +4055,7 @@ too: the rows the first one put back no longer match the manifest.
 | Roles and custodians | `grant-role`, `end-role-assignment`, `list-role-assignments`, `custodial-supersede`, `role-attach`, `role-detach` |
 | Groups | `create-group`, `group-member add\|remove\|set-role`, `define-group-role`, `bind-group-role`, `end-group-role-binding`, `group-roster` |
 | Passkeys and elevation | `passkey-enroll`, `list-passkeys`, `revoke-passkey`, `end-elevation`, `list-elevations`, `verify-confirmations` |
-| OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes` |
+| OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes`, `reown-oauth-clients` (and its `--reverse`) |
 | Data hygiene | `delete-frames` |
 
 **`grant-role`: measure, then pick the variant.** The database decides which

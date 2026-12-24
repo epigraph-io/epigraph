@@ -19,7 +19,7 @@
 //!   `revoke-team-authority-reader`, `grant-client-scope`,
 //!   `revoke-client-scope`, `grant-authority-scope`,
 //!   `revoke-authority-scope`, `list-dcr-clients`, `sweep-dcr-clients`,
-//!   `reprovision-write-scopes`;
+//!   `reprovision-write-scopes`, `reown-oauth-clients` (and its `--reverse`);
 //! * custody, ownership and restriction: `custodial-supersede`,
 //!   `reown-claims`, `reown-linked`, `restrict-claims`, `regroup-claims`,
 //!   `reown-workflows`, `hide-evidence`, `set-workflow-submitter`,
@@ -97,6 +97,8 @@
 //! to retire, usually a mistyped id); a link already retired exits 0.
 //! `reprovision-write-scopes --reverse` exits 3 when it held at least one
 //! client or chain (changed since the run) or a client no longer exists.
+//! `reown-oauth-clients` exits 3 when it refused a listed id (nothing is
+//! written then, even under `--apply`), and `--reverse` when it held a client.
 //! `set-default-group` exits 1 when `--operator` is not a registered live
 //! human operator, or the definer refused an agent (REFUSED: not the
 //! operator's live-linked agent, or a team the agent may not write); nothing
@@ -252,6 +254,10 @@
 //!         [--apply --confirm-count N --manifest-out rws-1.jsonl]
 //!     epigraph-operator reprovision-write-scopes --reverse --manifest rws-1.jsonl --reason TEXT \
 //!         [--apply]
+//!     epigraph-operator reown-oauth-clients --clients-file clients.txt --owner <uuid> \
+//!         --reason TEXT [--apply --confirm-count N --manifest-out owners-1.jsonl]
+//!     epigraph-operator reown-oauth-clients --reverse --manifest owners-1.jsonl --reason TEXT \
+//!         [--apply]
 //!     epigraph-operator approve-client (--client <uuid> | --client-id <string>) \
 //!         --scope S [--scope S ...] [--approved-by <uuid>] [--owner <uuid>] --reason TEXT [--apply]
 //!         (--owner is required for an agent client and refused otherwise: migration 348)
@@ -305,6 +311,7 @@
 
 use clap::{Parser, Subcommand};
 use epigraph_cli::operator::agent_scopes;
+use epigraph_cli::operator::reown_oauth_clients;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, author_orcid_report, authority_scope,
     backfill_markers, bind, binding_client, clear_belief_cache, client_scope, client_status,
@@ -2073,6 +2080,39 @@ enum Command {
         #[arg(long, requires = "reverse")]
         manifest: Option<PathBuf>,
     },
+    /// Name another owner for listed ACTIVE agent OAuth clients.
+    /// The owner must be another, active client, as at approval. One listed id
+    /// that breaks a rule stops the whole run (exit 3). Dry run (default) rolls
+    /// back and prints old and new owner. Nothing is revoked: an access token
+    /// already minted names the old owner until it expires (at most 15 minutes
+    /// for an agent client). `--reverse --manifest F` restores the recorded
+    /// owners (exit 3: a client changed since and was held).
+    ReownOauthClients {
+        /// `oauth_clients.id`s, one per line (`#` comments allowed).
+        #[arg(long, required_unless_present = "reverse", conflicts_with = "reverse")]
+        clients_file: Option<PathBuf>,
+        /// The `oauth_clients.id` that answers for the listed agents.
+        #[arg(long, required_unless_present = "reverse", conflicts_with = "reverse")]
+        owner: Option<Uuid>,
+        /// Recorded in the audit row and the manifest.
+        #[arg(long)]
+        reason: String,
+        /// Commit. A forward run needs `--confirm-count` and `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under a forward `--apply`, the dry run's count, repeated back.
+        #[arg(long, conflicts_with = "reverse")]
+        confirm_count: Option<usize>,
+        /// Under a forward `--apply`, the undo manifest to write (must not exist).
+        #[arg(long, conflicts_with = "reverse")]
+        manifest_out: Option<PathBuf>,
+        /// Undo a run from its manifest instead (`--manifest`).
+        #[arg(long, requires = "manifest")]
+        reverse: bool,
+        /// The run's manifest, for `--reverse`.
+        #[arg(long, requires = "reverse")]
+        manifest: Option<PathBuf>,
+    },
     /// Arm migration 128's admin-scope switch: from then on every mint strips
     /// the admin-only scopes and every path that hands scopes out refuses
     /// them. Audited. Without `--apply`, the change is rolled back.
@@ -3331,6 +3371,29 @@ async fn main_inner() -> anyhow::Result<i32> {
             reason: reason.clone(),
         };
         write_scopes::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    let reown_clients_opts = if let Command::ReownOauthClients {
+        clients_file: Some(file),
+        owner: Some(owner),
+        reason,
+        apply,
+        confirm_count,
+        manifest_out,
+        ..
+    } = &cli.command
+    {
+        let o = reown_oauth_clients::Options {
+            clients: operator::read_ids_file(file)?,
+            owner: *owner,
+            reason: reason.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+        };
+        reown_oauth_clients::validate(&o)?;
         Some(o)
     } else {
         None
@@ -5599,6 +5662,31 @@ async fn main_inner() -> anyhow::Result<i32> {
                 println!("{line}");
             }
             Ok(0)
+        }
+        Command::ReownOauthClients {
+            reverse: true,
+            manifest,
+            reason,
+            apply,
+            ..
+        } => {
+            let manifest = manifest.expect("clap: --reverse requires --manifest");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let o =
+                reown_oauth_clients::reverse(&mut conn, &manifest, &reason, apply, &who).await?;
+            for line in reown_oauth_clients::describe_reverse(&o) {
+                println!("{line}");
+            }
+            Ok(o.exit_code())
+        }
+        Command::ReownOauthClients { .. } => {
+            let opts = reown_clients_opts.expect("built above");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let o = reown_oauth_clients::run(&mut conn, &opts, &who).await?;
+            for line in reown_oauth_clients::describe(&o) {
+                println!("{line}");
+            }
+            Ok(o.exit_code())
         }
         Command::ListDcrClients { older_than_hours } => {
             let rows = dcr_sweep::census(&mut conn, older_than_hours).await?;
