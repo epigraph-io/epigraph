@@ -15,7 +15,7 @@ use epigraph_cli::matching_client::RerankBridgesClient;
 use epigraph_cli::rerank::candidates::CandidatePair;
 use epigraph_cli::rerank::{
     find_candidates_from_table, rerank_candidates, rerank_candidates_table, rerank_global_join,
-    ClaimScope, RerankConfig,
+    ClaimScope, DiscardReason, RerankConfig,
 };
 use epigraph_engine::matching::verifier::VerifierClient;
 use epigraph_interfaces::{register_llm_provider, LlmError, LlmProvider};
@@ -351,6 +351,48 @@ async fn a_batch_emptied_during_a_rate_limit_is_not_sent_again(pool: PgPool) {
     assert_eq!((summary.candidates_evaluated, summary.out_of_scope), (0, 1));
     assert_eq!(summary.errors, 0);
     assert!(summary.is_complete());
+}
+
+/// When the claims cannot be read again nothing is sent, and the batch is
+/// recorded as lost with its reason.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_whose_claims_cannot_be_checked_is_not_sent(pool: PgPool) {
+    let c = corpus(&pool).await;
+    table_of(&pool, &[c.open]).await;
+    let model = Recorder::register(None);
+    let config = model.config();
+    let found = read_candidates(&pool, &config).await;
+    sqlx::query("ALTER TABLE claims RENAME TO claims_away")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let summary = rerank_candidates(&pool, found, &config).await.unwrap();
+    assert!(model.prompts().is_empty(), "{:?}", model.prompts());
+    assert_eq!(summary.per_pair_discards.len(), 1);
+    assert_eq!(
+        summary.per_pair_discards[0].reason,
+        DiscardReason::ScopeCheckFailed
+    );
+    assert_eq!(summary.errors, 1);
+    assert!(!summary.is_complete());
+}
+
+/// An accepted pair whose existing edges cannot be looked up is a failed edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_edge_lookup_makes_the_run_incomplete(pool: PgPool) {
+    let c = corpus(&pool).await;
+    table_of(&pool, &[c.open]).await;
+    let model = Recorder::register(None);
+    let config = model.config();
+    let found = read_candidates(&pool, &config).await;
+    sqlx::query("ALTER TABLE edges RENAME TO edges_away")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let summary = rerank_candidates(&pool, found, &config).await.unwrap();
+    assert_eq!((summary.llm_accepted, summary.edges_created), (1, 0));
+    assert_eq!((summary.edge_failures, summary.errors), (1, 1));
+    assert!(!summary.is_complete());
 }
 
 /// An accepted edge the database refuses is counted on its own, and makes the
