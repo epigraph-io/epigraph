@@ -172,7 +172,7 @@ fn epoch_from_api(value: i32) -> Result<u32, String> {
 }
 
 fn parse_key32(label: &str, hex_str: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(hex_str.trim()).map_err(|e| format!("{label} is not hex: {e}"))?;
+    let bytes = hex::decode(hex_str.trim()).map_err(|_| format!("{label} is not hex"))?;
     <[u8; 32]>::try_from(bytes.as_slice())
         .map_err(|_| format!("{label} must be 32 bytes, got {}", hex_str.trim().len() / 2))
 }
@@ -188,11 +188,10 @@ fn parse_verifying_key(label: &str, hex_str: &str) -> Result<VerifyingKey, Strin
 
 fn parse_role(value: &str) -> Result<GroupRole, String> {
     GroupRole::from_db_str(value).ok_or_else(|| {
-        format!(
-            "invalid role '{value}'; the stored vocabulary is reader, writer, admin. \
-             A role outside it is refused here rather than at INSERT time, after a \
-             key share has already been produced for it."
-        )
+        "invalid role; the stored vocabulary is reader, writer, admin. \
+         A role outside it is refused here rather than at INSERT time, after a \
+         key share has already been produced for it."
+            .to_string()
     })
 }
 
@@ -321,7 +320,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    match run(epigraph_cli::quiet_args::parse_or_exit()) {
         Ok(output) => {
             println!("{output}");
             ExitCode::SUCCESS
@@ -495,8 +494,7 @@ fn run(cli: Cli) -> Result<String, String> {
 const WRAPPED_KEY_SHARE_BYTES: usize = 12 + 32 + 16;
 
 fn parse_payload(hex_str: &str) -> Result<EncryptedPayload, String> {
-    let bytes =
-        hex::decode(hex_str.trim()).map_err(|e| format!("wrapped share is not hex: {e}"))?;
+    let bytes = hex::decode(hex_str.trim()).map_err(|_| "wrapped share is not hex".to_string())?;
     if bytes.len() != WRAPPED_KEY_SHARE_BYTES {
         return Err(format!(
             "wrapped share must be {WRAPPED_KEY_SHARE_BYTES} bytes, got {}",

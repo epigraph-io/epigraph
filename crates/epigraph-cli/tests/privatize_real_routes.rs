@@ -361,7 +361,7 @@ async fn a_mistyped_key_seals_nothing(pool: PgPool) {
     let typo = |epoch: usize| at(epoch, &MISTYPED);
 
     // The first seal of the group: no ciphertext to try a key on.
-    rig.run_err("seal", &[("--base-key-hex", key(0))], &name(0))
+    rig.run_err("seal", &[("--base-key-hex", key(0))], "--first-use")
         .await;
     rig.run_err(
         "seal",

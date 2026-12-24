@@ -2829,7 +2829,8 @@ group; no more than one page is ever in that state.
   ciphertext the group holds at the active epoch, and `seal` and `reseal` decrypt it
   before they seal. At the first seal of an epoch there is none, and the client
   wants `--first-use` with the key's fingerprint, which `epigraph-group` prints when
-  it makes or unwraps a key.
+  it makes or unwraps a key. The client does not print the fingerprint of the key it
+  was given, so the two are compared and not copied from one to the other.
 - **An unseal restores only over the ciphertext it was made from.** Each manifest item
   has a `ciphertext_digest`; the commit echoes it with the item's epoch, and the
   server compares both, and that every version and evidence row is covered, under the

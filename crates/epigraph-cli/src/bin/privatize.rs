@@ -324,7 +324,7 @@ struct CommitResponse {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli: Cli = epigraph_cli::quiet_args::parse_or_exit();
     match run(cli).await {
         Ok(report) => {
             println!("{report}");
@@ -415,8 +415,8 @@ impl Ctx {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| format!("GET {url}: {e}"))?;
-        decode(resp, &url).await
+            .map_err(|e| format!("GET {path} on the --api server: {}", e.without_url()))?;
+        decode(resp, path).await
     }
 
     async fn post<B: Serialize, T: serde::de::DeserializeOwned>(
@@ -432,8 +432,8 @@ impl Ctx {
             .json(body)
             .send()
             .await
-            .map_err(|e| format!("POST {url}: {e}"))?;
-        decode(resp, &url).await
+            .map_err(|e| format!("POST {path} on the --api server: {}", e.without_url()))?;
+        decode(resp, path).await
     }
 }
 
@@ -441,20 +441,23 @@ impl Ctx {
 ///
 /// The server's refusals are the interesting output of this tool — a `409` on a
 /// stale manifest digest and a `400` on a missing TCB member are both things the
-/// operator must read, not a generic "request failed".
+/// operator must read, not a generic "request failed". It names the path and not the
+/// address, which is an argument.
 async fn decode<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
-    url: &str,
+    path: &str,
 ) -> Result<T, String> {
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("{url}: could not read the response body: {e}"))?;
+    let body = resp.text().await.map_err(|e| {
+        format!(
+            "{path}: could not read the response body: {}",
+            e.without_url()
+        )
+    })?;
     if !status.is_success() {
-        return Err(format!("{url}: HTTP {status}: {body}"));
+        return Err(format!("{path}: HTTP {status}: {body}"));
     }
-    serde_json::from_str(&body).map_err(|e| format!("{url}: unexpected response shape: {e}"))
+    serde_json::from_str(&body).map_err(|e| format!("{path}: unexpected response shape: {e}"))
 }
 
 /// How many claims a re-seal opens at once. Smaller than a manifest page can be,
@@ -525,8 +528,9 @@ async fn check_sealing_key(
     let fingerprint = base_key_fingerprint(&key.base_key, key.epoch);
     if first_use.is_some_and(|given| !given.trim().eq_ignore_ascii_case(&fingerprint)) {
         return Err(format!(
-            "the key given for epoch {} has the fingerprint {fingerprint}, not the one --first-use \
-             names; nothing was sealed{waiting}",
+            "the key given for epoch {} does not have the fingerprint --first-use names. Give the \
+             fingerprint `epigraph-group` printed when it made or unwrapped the key; nothing was \
+             sealed{waiting}",
             key.epoch
         ));
     }
@@ -549,9 +553,9 @@ async fn check_sealing_key(
         None if first_use.is_some() => Ok(()),
         None => Err(format!(
             "nothing is sealed at epoch {} yet, so there is no ciphertext to try this key on, and \
-             text sealed under a mistyped key cannot be read again. The key given has the \
-             fingerprint {fingerprint}: if `epigraph-group` printed the same one when it made or \
-             unwrapped the key, add `--first-use {fingerprint}`. Nothing was sealed{waiting}",
+             text sealed under a mistyped key cannot be read again. Add `--first-use` with the \
+             fingerprint `epigraph-group` printed when it made or unwrapped the key, copied from \
+             there. Nothing was sealed{waiting}",
             key.epoch
         )),
     }
@@ -1160,17 +1164,19 @@ fn key_from_hex(flag: &str, arg: &str) -> Result<EpochKey, String> {
     let (epoch, hex_str) = split_epoch(&format!("--{flag}-hex"), "HEX", arg)?;
     Ok(EpochKey {
         epoch,
-        base_key: parse_base_key(hex_str)?,
+        base_key: parse_base_key(&format!("--{flag}-hex"), hex_str)?,
     })
 }
 
 fn key_from_file(flag: &str, arg: &str) -> Result<EpochKey, String> {
-    let (epoch, path) = split_epoch(&format!("--{flag}-file"), "PATH", arg)?;
+    let flag = format!("--{flag}-file");
+    let (epoch, path) = split_epoch(&flag, "PATH", arg)?;
+    // The path is not repeated: a key given to the wrong flag arrives here as one.
     let contents = std::fs::read_to_string(path)
-        .map_err(|e| format!("reading the base key from {path}: {e}"))?;
+        .map_err(|e| format!("the file {flag} names could not be read: {e}"))?;
     Ok(EpochKey {
         epoch,
-        base_key: parse_base_key(&contents)?,
+        base_key: parse_base_key(&flag, &contents)?,
     })
 }
 
@@ -1187,11 +1193,13 @@ fn split_epoch<'a>(flag: &str, rest: &str, arg: &'a str) -> Result<(u32, &'a str
         })
 }
 
-fn parse_base_key(hex_str: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(hex_str.trim()).map_err(|e| format!("the base key is not hex: {e}"))?;
+/// The hex error is dropped: it quotes a character of what may be a key.
+fn parse_base_key(flag: &str, hex_str: &str) -> Result<[u8; 32], String> {
+    let bytes =
+        hex::decode(hex_str.trim()).map_err(|_| format!("the base key {flag} gives is not hex"))?;
     <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
         format!(
-            "the base key must be 32 bytes (64 hex chars), got {}",
+            "the base key {flag} gives must be 32 bytes (64 hex chars), got {}",
             bytes.len()
         )
     })
@@ -1250,9 +1258,14 @@ mod tests {
 
     #[test]
     fn the_base_key_must_be_thirty_two_bytes() {
-        assert!(parse_base_key("00").is_err());
-        assert!(parse_base_key("zz").is_err());
-        assert_eq!(parse_base_key(&"ab".repeat(32)).unwrap().len(), 32);
+        assert!(parse_base_key("--base-key-hex", "00").is_err());
+        assert!(parse_base_key("--base-key-hex", "zz").is_err());
+        assert_eq!(
+            parse_base_key("--base-key-hex", &"ab".repeat(32))
+                .unwrap()
+                .len(),
+            32
+        );
     }
 
     #[test]
@@ -1301,6 +1314,38 @@ mod tests {
             let err = sealing_key("base-key", Some(&arg), None).err().unwrap();
             assert!(err.contains("EPOCH=HEX"), "{err}");
             assert!(!err.contains("abab"), "{err}");
+        }
+    }
+
+    /// Whatever is given where a key or its file belongs, the message names the
+    /// flag and repeats nothing of it.
+    #[test]
+    fn a_key_argument_that_cannot_be_read_is_not_repeated() {
+        let key = "ab".repeat(32);
+        let path = std::env::temp_dir().join(format!("privatize-bad-{}", Uuid::new_v4()));
+        std::fs::write(&path, format!("{key}\nQ")).unwrap();
+        let in_file = sealing_key("base-key", None, Some(&format!("3={}", path.display())));
+        std::fs::remove_file(&path).unwrap();
+        for (flag, err) in [
+            ("--base-key-file", in_file),
+            (
+                "--base-key-file",
+                sealing_key("base-key", None, Some(&format!("3={key}"))),
+            ),
+            (
+                "--base-key-hex",
+                sealing_key("base-key", Some(&format!("3={key}Q")), None),
+            ),
+            (
+                "--base-key-hex",
+                sealing_key("base-key", Some(&format!("3={key}ab")), None),
+            ),
+        ] {
+            let err = err.err().expect("not a key");
+            assert!(err.contains(flag), "{err}");
+            for part in ["abab", "'Q'", "privatize-bad"] {
+                assert!(!err.contains(part), "{err}");
+            }
         }
     }
 
@@ -1739,6 +1784,27 @@ mod tests {
         assert!(err.contains("plaintext"), "{err}");
         let again = reseal(&ctx).await.expect("nothing of this group is open");
         assert_eq!((again.resealed, again.already_current), (0, 2));
+    }
+
+    /// Without a ciphertext to try a key on, the refusal asks for the fingerprint
+    /// from where the key was made. It does not print the one of the key it was
+    /// given: pasting that back would confirm nothing.
+    #[tokio::test]
+    async fn a_first_use_refusal_does_not_print_the_given_keys_fingerprint() {
+        let (ctx, shared) = serve(1).await;
+        let typed = base_key_fingerprint(&NEW, 1);
+        for first_use in [None, Some("0000-not-it"), Some("")] {
+            let err = check_sealing_key(&ctx, Uuid::nil(), &new_key(), first_use)
+                .await
+                .unwrap_err();
+            assert!(!err.to_lowercase().contains(&typed.to_lowercase()), "{err}");
+            assert!(err.contains("--first-use"), "{err}");
+            assert!(err.contains("epigraph-group"), "{err}");
+        }
+        assert_eq!(shared.lock().unwrap().unseal_commits, 0);
+        check_sealing_key(&ctx, Uuid::nil(), &new_key(), Some(&typed))
+            .await
+            .unwrap();
     }
 
     /// A rotation between a page's unseal and its seal stops the run before the
