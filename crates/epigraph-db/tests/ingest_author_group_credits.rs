@@ -1,4 +1,6 @@
-//! `IngestAuthorRepository::asserted_in_group_conn`: which of a plan's claims a
+//! `IngestAuthorRepository` on a group's author nodes.
+//!
+//! `asserted_in_group_conn`: which of a plan's claims a
 //! group itself credits to an author node (backlog 34864fb5). A workflow
 //! ingest keeps a public node as the author of exactly these. Each test holds
 //! one condition of the read; the claims it must not return differ from the
@@ -112,4 +114,47 @@ async fn a_retracted_edge_counts(pool: PgPool) {
         .await
         .expect("retract");
     assert_eq!(s.asked(&pool, &[s.credited]).await, [s.credited]);
+}
+
+/// A group node stored under a key that several names derive is the node of
+/// the name it stores only; another of those names gets a node of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_node_under_a_shared_name_key_is_its_stored_names_only(pool: PgPool) {
+    let s = seed(&pool).await;
+    // The third name is plain ASCII, so the shared key is its own.
+    let [stored, other, plain] = ["Eva M\u{fc}ller", "Eva M\u{f6}ller", "Eva Mller"];
+    let shared = epigraph_crypto::did_key::did_key_for_author(None, stored).1;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let node =
+        epigraph_db::AgentRepository::create_group_author_conn(&mut conn, s.group, &shared, stored)
+            .await
+            .expect("a node under the shared key");
+
+    let mut nodes = vec![node];
+    for name in [other, plain] {
+        assert_eq!(
+            IngestAuthorRepository::group_name_node_conn(&mut conn, s.group, name)
+                .await
+                .expect("read"),
+            None,
+            "{name}"
+        );
+        nodes.push(
+            IngestAuthorRepository::create_group_name_node_conn(&mut conn, s.group, name)
+                .await
+                .expect("create"),
+        );
+    }
+    for (name, node) in [stored, other, plain].into_iter().zip(&nodes) {
+        assert_eq!(
+            IngestAuthorRepository::group_name_node_conn(&mut conn, s.group, name)
+                .await
+                .expect("read"),
+            Some(*node),
+            "{name}"
+        );
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    assert_eq!(nodes.len(), 3, "three names, three nodes");
 }
