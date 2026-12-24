@@ -85,8 +85,8 @@ use uuid::Uuid;
 
 use epigraph_auth::claim_act::ClaimActRefusal;
 use epigraph_db::repos::admin_cascade::{
-    self as audit, EVENT_APPLIED, EVENT_APPLIED_IDS, EVENT_BELIEF, EVENT_BELIEF_IDS, EVENT_FAILED,
-    EVENT_RETIRED,
+    self as audit, WideningProgress, EVENT_APPLIED, EVENT_APPLIED_IDS, EVENT_BELIEF,
+    EVENT_BELIEF_IDS, EVENT_CONTINUED, EVENT_FAILED, EVENT_RETIRED,
 };
 use epigraph_db::repos::match_candidate::RetirementOutcome;
 use epigraph_db::visibility::Viewer;
@@ -94,7 +94,7 @@ use epigraph_db::{ClaimRepository, DbError, MatchCandidateRepo, RefusalKind};
 
 use crate::retraction_cascade::{
     cascade_after_dedup, cascade_after_retraction, cascade_after_supersede, replay_widening,
-    CascadeReport,
+    CascadeReport, ReplayPass,
 };
 
 /// The reason a request path reports when it holds no maintenance connection,
@@ -349,6 +349,9 @@ pub enum CascadeState {
     /// the [`EVENT_RETIRED`] row it writes answers the pending cascade, so the
     /// replay does not retry it.
     Obsolete,
+    /// A part of it ran and committed, and the replay goes on with the rest
+    /// ([`apply_after_widening`]). Not a failure.
+    Continued,
 }
 
 /// The `cascade` object a tool or route returns next to the caller's result.
@@ -358,8 +361,8 @@ pub enum CascadeState {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CascadeStatus {
-    /// Applied, deferred, failed, or (a match-candidate retirement only)
-    /// obsolete.
+    /// Applied, deferred, failed, (a match-candidate retirement only)
+    /// obsolete, or (a widening act only) continued.
     pub status: CascadeState,
     /// Why it was deferred, failed or closed as obsolete.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1149,32 +1152,55 @@ pub async fn apply_after_retraction(
 /// `trigger.subject_id` names. Run by [`replay_deferred`] on the maintenance
 /// connection; the act's caller is told nothing of it.
 ///
-/// The walk commits before its applied row: it takes only what is older than
-/// the act, so running it again changes nothing. A walk that `limit`
-/// ([`crate::retraction_cascade::MAX_REPLAY_DOWNSTREAM`]) stopped keeps what
-/// it repaired and is recorded as failed, so the next replay goes on from
-/// there, and one that never gets through is reported as stuck.
+/// It runs in passes of up to `limit` claims
+/// ([`crate::retraction_cascade::MAX_REPLAY_DOWNSTREAM`]), one per call. A pass
+/// that leaves something commits with an [`EVENT_CONTINUED`] row that says where
+/// the next one starts, and answers [`CascadeState::Continued`]. The last one
+/// commits before its applied row: should that row fail, its walk is repeated,
+/// which derives the same values again.
 pub async fn apply_after_widening(
     admin: &mut sqlx::PgConnection,
     admin_viewer: &Viewer,
     trigger: &CascadeTrigger,
     limit: usize,
 ) -> CascadeStatus {
-    let walked: Result<(CascadeReport, bool), DbError> = async {
+    let walked: Result<(CascadeReport, Option<Uuid>), DbError> = async {
+        let act = trigger.subject_id;
         let mut tx = sqlx::Acquire::begin(&mut *admin).await?;
-        let walked = replay_widening(&mut tx, admin_viewer, trigger.subject_id, limit).await?;
+        let so_far = audit::widening_progress(&mut *tx, act)
+            .await?
+            .unwrap_or_default();
+        let ReplayPass {
+            report,
+            next,
+            walked,
+        } = replay_widening(&mut tx, admin_viewer, act, &so_far, limit).await?;
+        let continued = if next.is_empty() {
+            None
+        } else {
+            let progress = WideningProgress {
+                pass: so_far.pass + 1,
+                next,
+                walked,
+            };
+            Some(record_progress(&mut tx, trigger, &progress, Some(&report)).await?)
+        };
         tx.commit().await?;
-        Ok(walked)
+        Ok((report, continued))
     }
     .await;
     let report = match walked {
-        Ok((report, false)) => report,
-        Ok((report, true)) => {
-            let done = format!(
-                "stopped at {limit} claims beyond the first step, {} refolded",
-                report.recomputed.len()
-            );
-            return failed(admin, trigger, "the widening repair past its limit", done).await;
+        Ok((report, None)) => report,
+        Ok((report, Some(event))) => {
+            return CascadeStatus {
+                status: CascadeState::Continued,
+                reason: Some(
+                    "a part of the repair committed; the next replay goes on from it".to_string(),
+                ),
+                audit_event_id: Some(event),
+                touched: Some(widening_counts(&report)),
+                ..CascadeStatus::default()
+            };
         }
         Err(e) => return failed(admin, trigger, "the widening repair", e).await,
     };
@@ -1182,10 +1208,7 @@ pub async fn apply_after_widening(
         admin,
         trigger,
         |tx| async { Ok::<_, DbError>(report) },
-        |r| serde_json::json!({
-            "bbas_invalidated": r.invalidated_bbas,
-            "claims_refolded": r.recomputed.len(),
-        })
+        |r| widening_counts(&r)
     );
     let (report, applied_id, touched) = match recorded {
         Ok(r) => r,
@@ -1193,6 +1216,31 @@ pub async fn apply_after_widening(
     };
     let belief = record_belief(admin, trigger, applied_id, &report).await;
     applied(applied_id, &touched, Some((&report, belief)))
+}
+
+/// What a pass of the widening repair touched, in counts.
+fn widening_counts(report: &CascadeReport) -> serde_json::Value {
+    serde_json::json!({
+        "bbas_invalidated": report.invalidated_bbas,
+        "claims_refolded": report.recomputed.len(),
+    })
+}
+
+/// Write the [`EVENT_CONTINUED`] row of `trigger`'s act: how far its repair
+/// has come, and what the pass it belongs to touched.
+async fn record_progress(
+    tx: &mut sqlx::PgConnection,
+    trigger: &CascadeTrigger,
+    progress: &WideningProgress,
+    pass: Option<&CascadeReport>,
+) -> Result<Uuid, DbError> {
+    let mut details = trigger.audit_details();
+    details["outcome"] = serde_json::json!("continued");
+    details["progress"] = serde_json::json!(progress);
+    if let Some(report) = pass {
+        details["touched"] = widening_counts(report);
+    }
+    audit::record(tx, EVENT_CONTINUED, None, true, &details).await
 }
 
 /// The dedup cascade: repair the edge and derived-record layers
@@ -1963,6 +2011,9 @@ pub struct ReplayReport {
     pub applied: usize,
     /// Cascades whose repair failed again (still pending).
     pub failed: usize,
+    /// Widening acts this run repaired in part ([`CascadeState::Continued`]);
+    /// the next run goes on. Not a failure of the run.
+    pub continued: usize,
     /// Cascades closed as obsolete by this run ([`CascadeState::Obsolete`]):
     /// they can never apply, so they are answered rather than retried. Not a
     /// failure of the run.
@@ -1998,8 +2049,8 @@ pub struct ReplayReport {
 /// that refusal is permanent, so retrying it could only fail again.
 ///
 /// Within the same `limit`, after those, it follows up each publicize and
-/// share since [`audit::WIDENING_ACTS_FROM`] once ([`apply_after_widening`]).
-/// One that fails is pending from then on.
+/// share since [`audit::WIDENING_ACTS_FROM`], one pass a run until it is
+/// finished ([`apply_after_widening`]). One that fails is pending from then on.
 ///
 /// # Errors
 /// Only the pending-row query's error; each cascade's own failure is reported
@@ -2128,6 +2179,7 @@ pub async fn replay_deferred(
         match status.status {
             CascadeState::Applied => report.applied += 1,
             CascadeState::Obsolete => report.obsolete += 1,
+            CascadeState::Continued => report.continued += 1,
             CascadeState::Deferred | CascadeState::Failed => report.failed += 1,
         }
         report.items.push(ReplayItem {

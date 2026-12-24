@@ -179,13 +179,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_belief",
         ],
     ),
-    // maintenance: the widening replay's failure and belief audit rows. The
-    // walk itself (`replay_widening`) is handed the viewer, and the act's
-    // caller is told nothing of it.
+    // maintenance: the widening replay's failure, progress and belief audit
+    // rows. The walk itself (`replay_widening`) is handed the viewer, and the
+    // act's caller is told nothing of it.
     (
         "admin_cascade.rs",
         "apply_after_widening",
-        &["failed", "failed", "failed", "record_belief"],
+        &[
+            "audit::widening_progress",
+            "failed",
+            "failed",
+            "record_belief",
+            "record_progress",
+        ],
     ),
     // maintenance: the un-mark's revert record and open
     // cascades, and the caller's precondition (`UnmarkPrecondition::check`,
@@ -458,11 +464,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "delete_exact_edge_rows",
         ],
     ),
-    // keyed: locks an edge whose BBA the fn just read through its viewer. The
-    // answer (in force or not) is not used.
+    // keyed: locks edges whose BBA its callers (`lock_downstream`,
+    // `lock_replay_pass`) just read through their viewer. The answer (in force
+    // or not) is not used.
     (
         "retraction_cascade.rs",
-        "lock_downstream",
+        "lock_claims_then_edges",
         &["EdgeRepository::lock_in_force"],
     ),
     (

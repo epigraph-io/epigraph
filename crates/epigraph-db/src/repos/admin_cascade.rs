@@ -24,6 +24,8 @@
 //! * [`EVENT_FAILED`]: the repair started on the maintenance connection and
 //!   failed; nothing of it committed. Replayable like a deferral.
 //! * [`EVENT_BELIEF`]: the belief re-derivation after an applied repair.
+//! * [`EVENT_CONTINUED`]: a widening act's repair that committed a part of its
+//!   work; it answers nothing, and the next replay goes on from it.
 //! * [`EVENT_RETIRED`]: an operator retired a pending cascade that will not
 //!   replay ([`retire_pending`]), or the maintenance connection closed one that
 //!   can never apply (outcome `obsolete`); it answers the pending rows like an
@@ -83,6 +85,13 @@ pub const EVENT_BELIEF_IDS: &str = "cascade.belief_rederived_ids";
 /// candidate was decided again, `epigraph_engine::admin_cascade`). Written on
 /// the maintenance connection only.
 pub const EVENT_RETIRED: &str = "cascade.retired";
+
+/// `security_events.event_type` of a widening act's repair that is not
+/// finished: what the passes so far leave to the next one
+/// ([`WideningProgress`]). Written in the transaction of the pass, on the
+/// maintenance connection only. It names claims the act's caller may not read,
+/// so its `agent_id` is NULL, and it answers no pending cascade.
+pub const EVENT_CONTINUED: &str = "cascade.widening_continued";
 
 /// Record a deferred cascade on the CALLER's session, through 117's
 /// `epigraph_record_cascade_deferral` definer, and return the row's id.
@@ -300,7 +309,7 @@ pub struct PendingSummary {
     /// `cascade.admin_failed` row of any pending cascade, stuck ones included;
     /// `None` when nothing is pending.
     pub oldest_age_s: Option<i64>,
-    /// Widening acts no replay has followed up yet
+    /// Widening acts whose follow-up has not finished
     /// ([`unwalked_widening_acts`]). They are not among `pending`.
     pub unwalked: i64,
     /// Seconds since the oldest of them; `None` when there is none.
@@ -377,8 +386,10 @@ fn unwalked_from() -> String {
 
 /// The audit rows of the two widening acts (publicize, share with a team) that
 /// no cascade of cause `widening` has answered or failed yet, `(id, agent)`,
-/// oldest first, from [`WIDENING_ACTS_FROM`] on. A failed one is a pending
-/// cascade like any other ([`pending_replays`]).
+/// from [`WIDENING_ACTS_FROM`] on: those with the fewest passes behind them
+/// ([`EVENT_CONTINUED`]) first, then oldest first, so a long repair holds no
+/// newer act out of the window. A failed one is a pending cascade like any
+/// other ([`pending_replays`]).
 ///
 /// Only the acts' own definers and a privileged session write these rows
 /// (migration 396). Runs on the maintenance connection.
@@ -390,7 +401,12 @@ pub async fn unwalked_widening_acts<'e, E: sqlx::PgExecutor<'e>>(
     limit: i64,
 ) -> Result<Vec<(Uuid, Option<Uuid>)>, DbError> {
     let sql = format!(
-        "SELECT e.id, e.agent_id {} ORDER BY e.created_at, e.id LIMIT $1",
+        "SELECT e.id, e.agent_id {} \
+          ORDER BY (SELECT count(*) FROM security_events p \
+                     WHERE p.event_type = '{EVENT_CONTINUED}' \
+                       AND p.details->'trigger'->>'subject_id' = e.id::text), \
+                   e.created_at, e.id \
+          LIMIT $1",
         unwalked_from()
     );
     Ok(sqlx::query_as(&sql).bind(limit).fetch_all(executor).await?)
@@ -419,6 +435,47 @@ pub async fn widening_act<'e, E: sqlx::PgExecutor<'e>>(
     .bind(event_id)
     .fetch_optional(executor)
     .await?)
+}
+
+/// How far the repair of a widening act has come: the part of an
+/// [`EVENT_CONTINUED`] row's `details` the next pass reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WideningProgress {
+    /// The passes so far.
+    pub pass: i64,
+    /// The claims whose edges are still to be derived anew: the next pass
+    /// starts from them, and from the moved claims when there is none.
+    pub next: Vec<Uuid>,
+    /// Claims whose edges were derived anew already and that `next` leads back
+    /// to over a cycle: the next pass does not follow them again.
+    pub walked: Vec<Uuid>,
+}
+
+/// What the latest [`EVENT_CONTINUED`] row of widening act `event_id` holds;
+/// `None` when no pass has left one. Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query, `DbError::InvalidData` on a row
+/// that cannot be read.
+pub async fn widening_progress<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    event_id: Uuid,
+) -> Result<Option<WideningProgress>, DbError> {
+    let row: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT details->'progress' FROM security_events \
+          WHERE event_type = $1 AND details->'trigger'->>'subject_id' = $2 \
+          ORDER BY (details->'progress'->>'pass')::bigint DESC, created_at DESC, id LIMIT 1",
+    )
+    .bind(EVENT_CONTINUED)
+    .bind(event_id.to_string())
+    .fetch_optional(executor)
+    .await?;
+    row.map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| DbError::InvalidData {
+            reason: format!("the progress of widening act {event_id} is unreadable: {e}"),
+        })
 }
 
 /// The claims every OPEN `edge_retract` row of `edge` recorded as its

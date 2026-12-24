@@ -3197,61 +3197,165 @@ async fn publicize_leaves_what_its_caller_cannot_repair_to_the_replay(pool: PgPo
     assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
 }
 
-/// A replay stopped by its limit with an old BBA left keeps what it repaired
-/// and stays pending; the next one goes on.
+/// The audit rows of the publicize acts so far, oldest first.
+async fn publicized(pool: &PgPool) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM security_events WHERE event_type = 'claim.publicized' ORDER BY created_at",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("the acts")
+}
+
+/// One pass of the replay of `act`, over at most `limit` claims.
+async fn replay_pass(
+    pool: &PgPool,
+    act: Uuid,
+    limit: usize,
+) -> epigraph_engine::admin_cascade::CascadeStatus {
+    use epigraph_engine::admin_cascade::{apply_after_widening, CascadeCause, CascadeTrigger};
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    let trigger = CascadeTrigger::new(CascadeCause::Widening, None, None, act, None);
+    let mut conn = pool.acquire().await.expect("acquire");
+    apply_after_widening(&mut conn, &bypass, &trigger, limit).await
+}
+
+/// Run passes of `limit` claims until the repair of `act` is applied; how many
+/// there were.
+async fn replay_in_passes(pool: &PgPool, act: Uuid, limit: usize) -> usize {
+    use epigraph_engine::admin_cascade::CascadeState;
+    for pass in 1..=40 {
+        let status = replay_pass(pool, act, limit).await;
+        match status.status {
+            CascadeState::Applied => return pass,
+            CascadeState::Continued => {}
+            _ => panic!("pass {pass}: {status:?}"),
+        }
+    }
+    panic!("the repair does not end");
+}
+
+/// Publicize a private claim of `eve` that has an input of mass `mass` and
+/// feeds `claims` public claims of `dora` over `arcs` (0 is the moved claim);
+/// all of them, the moved one first.
+async fn publicize_onto(
+    pool: &PgPool,
+    s: &AppRole,
+    (eve, dora): (Uuid, Uuid),
+    mass: f64,
+    claims: usize,
+    arcs: &[(usize, usize)],
+) -> Vec<Uuid> {
+    let tag = Uuid::new_v4();
+    let mut ids = vec![write(pool, s, eve, &format!("moved {tag}"), "private", None).await];
+    hide_input(pool, s, eve, ids[0], mass).await;
+    for i in 1..=claims {
+        ids.push(write(pool, s, dora, &format!("{i} {tag}"), "public", None).await);
+    }
+    for (source, target) in arcs {
+        wire_refutation(pool, ids[*source], dora, ids[*target]).await;
+    }
+    publicize(pool, s, eve, &ids[..1])
+        .await
+        .expect("publicized");
+    ids
+}
+
+/// The claims of two worlds that read differently, by their place.
+async fn differing(pool: &PgPool, s: &AppRole, reader: Uuid, a: &[Uuid], b: &[Uuid]) -> Vec<usize> {
+    let mut places = Vec::new();
+    for (i, (one, other)) in a.iter().zip(b).enumerate().skip(1) {
+        let one = numbers(pool, s, reader, *one, true).await;
+        if one != numbers(pool, s, reader, *other, true).await {
+            places.push(i);
+        }
+    }
+    places
+}
+
+/// A replay that meets more claims than one pass takes keeps what it repaired
+/// and goes on from there: a chain, and a graph whose last claims have a short
+/// and a long way from the moved one, end as they do in one pass. That is no
+/// failure, and the act counts as open until the last pass.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_replay_stopped_downstream_at_its_limit_stays_pending(pool: PgPool) {
-    use epigraph_engine::admin_cascade::{
-        apply_after_widening, CascadeCause, CascadeState, CascadeTrigger,
-    };
+async fn a_replay_past_its_limit_goes_on_in_passes_until_all_is_repaired(pool: PgPool) {
+    use epigraph_engine::admin_cascade::CascadeState;
     let s = app_role(&pool).await;
     let (eve, _) = fixture::seed_human_operator(&pool, "limit-author").await;
     let (dora, _) = fixture::seed_human_operator(&pool, "limit-owner").await;
-    let mut worlds = Vec::new();
-    for mass in [0.9, 0.1] {
-        let from = write(&pool, &s, eve, &format!("moved {mass}"), "private", None).await;
-        hide_input(&pool, &s, eve, from, mass).await;
-        let mut chain = vec![from];
-        for i in 0..3 {
-            let next = write(&pool, &s, dora, &format!("{i} {mass}"), "public", None).await;
-            wire_refutation(&pool, chain[i], dora, next).await;
-            chain.push(next);
+    let chain: Vec<(usize, usize)> = (0..7).map(|i| (i, i + 1)).collect();
+    let two_ways = vec![
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (0, 5),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+    ];
+    for arcs in [chain, two_ways] {
+        let mut worlds = Vec::new();
+        for (mass, limit) in [(0.9, 2), (0.1, 2), (0.9, 0), (0.5, 1_000)] {
+            let ids = publicize_onto(&pool, &s, (eve, dora), mass, 7, &arcs).await;
+            worlds.push((ids, limit));
         }
-        publicize(&pool, &s, eve, &[from])
+        assert!(
+            !differing(&pool, &s, dora, &worlds[0].0, &worlds[1].0)
+                .await
+                .is_empty(),
+            "PREMISE: the act could not repair them"
+        );
+        let acts = publicized(&pool).await;
+        let acts = &acts[acts.len() - worlds.len()..];
+
+        let first = replay_pass(&pool, acts[0], 2).await;
+        assert_eq!(first.status, CascadeState::Continued, "{first:?}");
+        let open = epigraph_db::repos::admin_cascade::pending_summary(&pool, 5)
             .await
-            .expect("publicized");
-        worlds.push(chain);
-    }
-    let differing = || async {
-        let mut n = 0;
-        for i in 1..4 {
-            let h = numbers(&pool, &s, dora, worlds[0][i], true).await;
-            n += usize::from(h != numbers(&pool, &s, dora, worlds[1][i], true).await);
+            .expect("summary");
+        assert_eq!(
+            (open.pending, open.stuck, open.unwalked),
+            (0, 0, 4),
+            "{open:?}"
+        );
+
+        for (act, (_, limit)) in acts.iter().zip(&worlds) {
+            let passes = replay_in_passes(&pool, *act, *limit).await;
+            assert!(*limit > 7 || passes > 2, "limit {limit}: {passes} passes");
         }
-        n
-    };
-    assert!(
-        differing().await > 0,
-        "PREMISE: the act could not repair them"
-    );
-    let acts: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM security_events WHERE event_type = 'claim.publicized' ORDER BY created_at",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("the acts");
-    assert_eq!(acts.len(), 2, "PREMISE");
-    let (_scoped, bypass) = fixture::bypass(&pool).await;
-    for act in acts {
-        let trigger = CascadeTrigger::new(CascadeCause::Widening, Some(eve), None, act, None);
-        let mut conn = pool.acquire().await.expect("acquire");
-        let status = apply_after_widening(&mut conn, &bypass, &trigger, 0).await;
-        assert_eq!(status.status, CascadeState::Failed, "{status:?}");
+        let (whole, in_passes) = worlds.split_last().expect("four worlds");
+        for (ids, limit) in in_passes {
+            let differ = differing(&pool, &s, dora, ids, &whole.0).await;
+            assert!(differ.is_empty(), "limit {limit}, {arcs:?}: {differ:?}");
+        }
+        assert_eq!(replay(&pool).await.pending, 0);
     }
-    let report = replay(&pool).await;
-    assert_eq!((report.pending, report.applied), (2, 2), "{report:?}");
-    assert_eq!(differing().await, 0);
-    assert_eq!(replay(&pool).await.pending, 0);
+}
+
+/// The passes over a cycle longer than one of them end too, and so do those
+/// over claims behind it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replay_in_passes_over_a_cycle_ends(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "cycle-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "cycle-owner").await;
+    let ring = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (5, 1),
+        (3, 6),
+        (6, 7),
+    ];
+    for limit in [0, 2, 1_000] {
+        publicize_onto(&pool, &s, (eve, dora), 0.9, 7, &ring).await;
+        let act = publicized(&pool).await.pop().expect("the act");
+        replay_in_passes(&pool, act, limit).await;
+        assert_eq!(replay(&pool).await.pending, 0, "limit {limit}");
+    }
 }
 
 /// An act repairs up to its limit of claims downstream; the replay finishes the

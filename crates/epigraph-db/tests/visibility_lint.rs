@@ -4753,6 +4753,13 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "admin_cascade.rs",
+        "widening_progress",
+        "READ of `security_events`: how far the replay of one publicize or share act has come, as \
+         its last pass recorded it. Maintenance connection only, like `pending_replays`; claim ids, \
+         no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
         "widening_act",
         "READ of `security_events`: the claim ids one publicize or share act recorded, and when, \
          for the replay of that act. Maintenance connection only, like `pending_replays`; no \

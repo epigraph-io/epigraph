@@ -477,10 +477,7 @@ async fn reach_of(
     if claim_ids.len() > MAX_ACT_CLAIMS {
         return Ok(Downstream::default());
     }
-    Ok(
-        retraction_cascade::lock_downstream(&mut *conn, viewer, claim_ids, WideningWalk::Act)
-            .await?,
-    )
+    Ok(retraction_cascade::lock_downstream(&mut *conn, viewer, claim_ids).await?)
 }
 
 /// Refold the cached belief of every claim the act reported `moved_outcome`

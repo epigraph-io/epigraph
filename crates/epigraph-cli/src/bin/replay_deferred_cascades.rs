@@ -57,9 +57,13 @@
 //! `{"locked": true}` and exits 0 without touching anything.
 //! `--report-only` prints `{"pending", "stuck", "oldest_age_s"}` from the same
 //! pending set, and `{"unwalked", "oldest_unwalked_age_s"}` for the publicize
-//! and share acts not followed up yet, in one object, in a READ ONLY
-//! transaction. It takes no lock, so the staleness check can run beside a
+//! and share acts whose follow-up has not finished, in one object, in a READ
+//! ONLY transaction. It takes no lock, so the staleness check can run beside a
 //! replay.
+//!
+//! The follow-up of a publicize or share repairs a bounded number of claims per
+//! run. An act that reaches more is counted under `continued`, not as a
+//! failure, and the next run goes on from where this one stopped.
 //!
 //! # `edge_retract` (migration 120) and the one-shot legacy sweep
 //!
