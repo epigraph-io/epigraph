@@ -93,24 +93,27 @@ MAX_CROSS_SOURCE = 10
 
 # -- Database helpers ----------------------------------------------------------
 
+class DatabaseError(RuntimeError):
+    """A queue or claim statement failed; says nothing about what the rows hold."""
+
+
 def psql_query(sql: str, params: tuple = (), database_url: str = DATABASE_RO_URL) -> list:
     """Run a parameterized SELECT, return rows as tuples of strings (psql-compatible shape).
 
     Values are coerced to str (or None) to preserve the legacy psql `-t -A` text output
-    contract the rest of this script was written against.
+    contract the rest of this script was written against. Raises DatabaseError when
+    the read fails: an empty list means the query ran and matched nothing.
     """
     try:
         conn = psycopg2.connect(database_url)
     except psycopg2.Error as e:
-        log.error("psycopg2 connect error: %s", e)
-        return []
+        raise DatabaseError(f"connect failed: {e}") from e
     try:
         with conn.cursor() as cur:
             cur.execute(sql, params)
             raw_rows = cur.fetchall()
     except psycopg2.Error as e:
-        log.error("psycopg2 query error: %s", e)
-        return []
+        raise DatabaseError(f"query failed: {e}") from e
     finally:
         conn.close()
 
@@ -326,7 +329,11 @@ def add_claim_label(claim_id: str, tier: int, token: str) -> bool:
 # -- Core processing -----------------------------------------------------------
 
 async def process_entry(entry: dict, dry_run: bool, token) -> bool:
-    """Process a single assessment_queue entry. Returns True on success."""
+    """Process a single assessment_queue entry. Returns True on success.
+
+    Every read happens before the first status change, so a DatabaseError from
+    one leaves the entry's status as it was and the next run retries it.
+    """
     claim_id = entry["claim_id"]
     queue_id = entry["id"]
     conflict_k = entry["conflict_k"]
@@ -408,7 +415,8 @@ async def process_entry(entry: dict, dry_run: bool, token) -> bool:
     return True
 
 
-async def main():
+async def main() -> int:
+    """Run one batch. Returns the exit code: 1 when a database read failed."""
     parser = argparse.ArgumentParser(description="Assessment queue worker with tiered enrichment")
     parser.add_argument("--limit", type=int, default=10, help="Max assessments to process per run")
     parser.add_argument("--dry-run", action="store_true", help="Show pending entries without processing")
@@ -427,11 +435,15 @@ async def main():
     # would otherwise fail the whole batch one claim at a time.
     routing_quantiles()
 
-    entries = get_pending_assessments(args.limit, include_failed=args.retry_failed)
+    try:
+        entries = get_pending_assessments(args.limit, include_failed=args.retry_failed)
+    except DatabaseError as e:
+        log.error("Could not read assessment_queue: %s", e)
+        return 1
 
     if not entries:
         print("TASK_SILENT")
-        return
+        return 0
 
     log.info(
         "Found %d assessment queue entries to process (retry_failed=%s)",
@@ -447,8 +459,15 @@ async def main():
 
     processed = 0
     failed = 0
+    unread = 0
     for entry in entries:
-        success = await process_entry(entry, args.dry_run, token)
+        try:
+            success = await process_entry(entry, args.dry_run, token)
+        except DatabaseError as e:
+            log.error("Could not read claim %s, entry left as it was: %s",
+                      entry["claim_id"][:8], e)
+            unread += 1
+            continue
         if success:
             processed += 1
         else:
@@ -459,9 +478,11 @@ async def main():
     else:
         log.info("Assessment worker complete: %d succeeded, %d failed", processed, failed)
 
-    if processed == 0 and failed == 0:
-        print("TASK_SILENT")
+    if unread:
+        log.error("%d entries not processed: their claims could not be read", unread)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))
