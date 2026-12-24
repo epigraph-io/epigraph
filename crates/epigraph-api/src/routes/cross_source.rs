@@ -659,8 +659,7 @@ pub async fn decide_candidate(
             .map_err(|e| {
                 // A pair with a group-private side, and a caller who reads both
                 // claims but does not write for the group that owns the edge:
-                // row security refuses the edge, and the flip goes with it. An
-                // edge between two public claims is owned by its writer.
+                // row security refuses the edge, and the flip goes with it.
                 if crate::errors::db_is_insufficient_privilege(&e) {
                     return crate::errors::write_refused("candidate's edge");
                 }
