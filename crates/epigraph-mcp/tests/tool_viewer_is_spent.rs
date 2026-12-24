@@ -1526,10 +1526,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // ingesting agent's `AUTHORED` edge onto each claim this walk created, on the same stamped
     // transaction, by the id `persist_planned_claim` returned; it returns a count, no rows.
     //
-    // write: `write_decomposition_edge` (backlog bf139ec8): the plan's claim-to-claim
-    // `decomposes_to` edge, between ids this walk wrote or converged on, on the same stamped
-    // transaction under a savepoint, so migration 407's root-attach refusal (DCR01) skips that
-    // one edge; it returns the edge row it wrote or found, or `None` when refused.
+    // write: `write_claim_link` (backlog bf139ec8, 63018764): a claim-to-claim
+    // edge of the plan, between ids this walk wrote or converged on, on the same stamped
+    // transaction under a savepoint, so migration 407's root-attach refusal (DCR01) or
+    // 482's source-claim refusal (LNK01) skips that one edge; it returns the edge row it wrote
+    // or found, or which refusal it met.
     //
     // stamped: `PaperRepository::find_in_scope` (backlog 1b1e16a5): the `papers` row of the
     // ingest's own declared scope, on the walk's stamped transaction before the row is written,
@@ -1566,7 +1567,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "persist_planned_claim",
             "record_source_digest",
             "resolve_ingest_visibility",
-            "write_decomposition_edge",
+            "write_claim_link",
         ],
     ),
     // control check on the walk's own stamped transaction:

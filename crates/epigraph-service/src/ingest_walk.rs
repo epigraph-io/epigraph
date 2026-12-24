@@ -827,11 +827,12 @@ fn spawn_ingest_embeds<H: IngestHost>(
 /// * `owner_group_control_conn`: whether the caller's `labels` merge onto a
 ///   claim the ingest converges onto ([`labels_for_resolved_claim`]). Without a
 ///   principal it answers no one (backlog b5061e27).
-/// * the edges trigger (migration 413's `epigraph_edges_tenancy`):
-///   `writer_group_id` records the agent's home group instead of NULL, and an
-///   edge between two PUBLIC claims or evidence rows is owned by that group
-///   instead of the world, as on every service ingest ("Edges between public
-///   claims are their writer's (120)", docs/tenancy.md).
+/// * the edges trigger (migration 482's `epigraph_edges_tenancy`):
+///   `writer_group_id` records the agent's home group instead of NULL, and a
+///   public edge with an evidence end, or from a world-owned public claim, is
+///   owned by that group instead of the world, as on every service ingest
+///   ("Who owns an edge between public nodes (120, 413, 482)",
+///   docs/tenancy.md).
 ///
 /// # Why it narrows nothing
 ///
@@ -942,17 +943,26 @@ fn is_rls_refusal(e: &epigraph_db::DbError) -> bool {
     )
 }
 
-/// Whether a plan edge is a claim-to-claim `decomposes_to`, the one edge the
-/// database's root-attach guard judges (migration 407, `DCR01`).
-fn is_claim_decomposition(relationship: &str, source_type: &str, target_type: &str) -> bool {
-    relationship.eq_ignore_ascii_case("decomposes_to")
-        && source_type == "claim"
-        && target_type == "claim"
+/// What became of one claim-to-claim plan edge ([`write_claim_link`]).
+enum ClaimLink {
+    /// Written now, or already there (`false`).
+    Written(epigraph_db::EdgeRow, bool),
+    /// Refused as an attach above another group's ROOT (migration 407,
+    /// `DCR01`; a `decomposes_to` only).
+    RootAttachRefused,
+    /// Refused because the SOURCE claim is another group's public claim
+    /// (migration 482, `LNK01`).
+    SourceRefused,
 }
 
-/// Write one plan `decomposes_to` edge, or answer `None` when the database
-/// refuses it as an attach above another group's ROOT (migration 407,
-/// `DCR01`).
+/// Write one claim-to-claim plan edge, or answer which of the database's two
+/// refusals of such an edge it met.
+///
+/// `LNK01` is met the same way as the `DCR01` case below, from the other end:
+/// the document's atom converged on a public claim of a group this agent does
+/// not write, and the document states a link FROM it. That link would be the
+/// other group's, so it is left out and named in the response; the claim is
+/// still the paper's (`asserts`), and the rest of the document is written.
 ///
 /// # Why the walk skips it instead of failing
 ///
@@ -973,15 +983,16 @@ fn is_claim_decomposition(relationship: &str, source_type: &str, target_type: &s
 ///
 /// As [`label_resolved_claim`]: without its own savepoint the refused INSERT
 /// would abort the walk's transaction and its COMMIT would roll everything
-/// back. Only DCR01 is swallowed; every other error fails the document.
-async fn write_decomposition_edge(
+/// back. Only DCR01 and LNK01 are swallowed; every other error fails the
+/// document.
+async fn write_claim_link(
     conn: &mut sqlx::PgConnection,
     key: Option<epigraph_db::repos::EdgeSigningKey<'_>>,
     source_id: Uuid,
     target_id: Uuid,
     relationship: &str,
     properties: serde_json::Value,
-) -> Result<Option<(epigraph_db::EdgeRow, bool)>, ServiceError> {
+) -> Result<ClaimLink, ServiceError> {
     use sqlx::Acquire;
     let mut sp = conn.begin().await.map_err(internal_error)?;
     match EdgeRepository::create_if_absent_including_retracted_signed_conn(
@@ -998,13 +1009,17 @@ async fn write_decomposition_edge(
     )
     .await
     {
-        Ok(written) => {
+        Ok((row, was_created)) => {
             sp.commit().await.map_err(internal_error)?;
-            Ok(Some(written))
+            Ok(ClaimLink::Written(row, was_created))
         }
         Err(e) if e.is_decomposes_to_root_attach_refusal() => {
             sp.rollback().await.map_err(internal_error)?;
-            Ok(None)
+            Ok(ClaimLink::RootAttachRefused)
+        }
+        Err(e) if e.is_source_claim_link_refusal() => {
+            sp.rollback().await.map_err(internal_error)?;
+            Ok(ClaimLink::SourceRefused)
         }
         Err(e) => Err(internal_error(e)),
     }
@@ -1211,6 +1226,7 @@ async fn ingest_document_walk_reporting<H: IngestHost>(
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
         refused_root_attach: walk.refused_root_attach,
+        refused_source_links: walk.refused_source_links,
         other_scope_copies: walk.other_scope_copies,
         other_scope_warning: walk.other_scope_warning,
     };
@@ -1332,8 +1348,11 @@ struct DocumentWalk {
     /// ([`record_source_digest`]).
     source_digest_mismatch: Option<SourceDigestMismatch>,
     /// Plan `decomposes_to` edges the database refused and the walk skipped
-    /// ([`write_decomposition_edge`]).
+    /// ([`write_claim_link`]).
     refused_root_attach: Vec<RefusedRootAttach>,
+    /// Plan links from another group's public claim, refused and skipped
+    /// ([`write_claim_link`]).
+    refused_source_links: Vec<RefusedSourceLink>,
 }
 
 /// The BLAKE3 (plain, unkeyed, lowercase hex) of a Tier-1 extraction's exact
@@ -2049,6 +2068,9 @@ async fn walk_document(
     // `decomposes_to` edges the database refused onto a converged claim that
     // is another group's root (DCR01); skipped, the rest is written.
     let mut refused_root_attach: Vec<RefusedRootAttach> = Vec::new();
+    // Links the database refused because their source is another group's
+    // public claim (LNK01); skipped likewise.
+    let mut refused_source_links: Vec<RefusedSourceLink> = Vec::new();
     for edge in &plan.edges {
         // An edge to or from a claim this walk does not write (a spine walk's
         // atoms) is not written either.
@@ -2103,8 +2125,8 @@ async fn walk_document(
                 )
                 .await
                 .map_err(internal_error)?
-            } else if is_claim_decomposition(&edge.relationship, &src_type, &edge.target_type) {
-                match write_decomposition_edge(
+            } else if src_type == "claim" && edge.target_type == "claim" {
+                match write_claim_link(
                     &mut tx,
                     edge_key,
                     src,
@@ -2114,8 +2136,25 @@ async fn walk_document(
                 )
                 .await?
                 {
-                    Some(written) => written,
-                    None => {
+                    ClaimLink::Written(row, was_created) => (row, was_created),
+                    ClaimLink::SourceRefused => {
+                        tracing::warn!(
+                            target: "tenancy.scoped_write",
+                            source_id = %src,
+                            target_id = %tgt,
+                            relationship = %edge.relationship,
+                            "ingest converged on a public claim of a group this agent does not \
+                             write, and the document links from it; that link was refused (LNK01) \
+                             and skipped, the rest of the document was written"
+                        );
+                        refused_source_links.push(RefusedSourceLink {
+                            source_id: src.to_string(),
+                            target_id: tgt.to_string(),
+                            relationship: edge.relationship.clone(),
+                        });
+                        continue;
+                    }
+                    ClaimLink::RootAttachRefused => {
                         tracing::warn!(
                             target: "tenancy.scoped_write",
                             source_id = %src,
@@ -2318,6 +2357,7 @@ async fn walk_document(
         atom_bbas_backfilled,
         source_digest_mismatch,
         refused_root_attach,
+        refused_source_links,
     })
 }
 
@@ -2992,6 +3032,7 @@ pub async fn spine_walk<H: IngestHost>(
         already_ingested: walk.paragraphs_new == 0 && walk.paragraphs_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
         refused_root_attach: walk.refused_root_attach,
+        refused_source_links: walk.refused_source_links,
         other_scope_copies: walk.other_scope_copies,
         other_scope_warning: walk.other_scope_warning,
     })
@@ -3183,6 +3224,9 @@ pub struct IngestDocumentSpineResponse {
     /// converged on is another group's root.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_root_attach: Vec<RefusedRootAttach>,
+    /// See `IngestDocumentResponse::refused_source_links`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused_source_links: Vec<RefusedSourceLink>,
     /// See `IngestDocumentResponse::other_scope_copies`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub other_scope_copies: Vec<DocumentCopy>,
@@ -3304,6 +3348,16 @@ pub struct IngestDocumentResponse {
     /// per refused edge (target `tenancy.scoped_write`) instead.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_root_attach: Vec<RefusedRootAttach>,
+    /// Links the document states that this ingest did NOT write because the
+    /// database refused them (`LNK01`, migration 482): the link's SOURCE is a
+    /// public claim this ingest converged on, owned by a group the ingesting
+    /// agent does not write, and a link from a public claim is written by the
+    /// team or person that owns it. The paper still `asserts` that claim.
+    /// Everything else the document holds was written. Absent when nothing was
+    /// refused. A `wait: false` walk logs one WARN per refused link (target
+    /// `tenancy.scoped_write`) instead.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused_source_links: Vec<RefusedSourceLink>,
     /// Readable `papers` rows of the same document in a scope other than
     /// this ingest's (backlog 1b1e16a5): this ingest did not write to them,
     /// so the document now has several copies. Each names its `paper_id` and
@@ -3324,6 +3378,17 @@ pub struct RefusedRootAttach {
     pub source_id: String,
     /// The existing claim it would have attached above.
     pub target_id: String,
+}
+
+/// One link a document ingest skipped because its source is another group's
+/// public claim (`LNK01`; see
+/// [`IngestDocumentResponse::refused_source_links`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusedSourceLink {
+    /// The existing claim the link would have come from.
+    pub source_id: String,
+    pub target_id: String,
+    pub relationship: String,
 }
 
 #[cfg(test)]

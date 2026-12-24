@@ -649,9 +649,8 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     // Was `promote_if_pending`; the body moved into its connection form in the
-    // raw-pool residual review (the pool form now acquires and delegates), so
-    // the MCP promote can write the matcher edge on its author-stamped
-    // transaction. Same INSERT, same count. Signs with the deciding
+    // raw-pool residual review, so a promote writes the matcher edge on the
+    // decider's stamped transaction (the pool form is gone since migration 482). Same INSERT, same count. Signs with the deciding
     // transport's key (the MCP server's, the API's), passed in.
     site(
         "crates/epigraph-db/src/repos/match_candidate.rs",
@@ -723,7 +722,7 @@ const REGISTER: &[Site] = &[
     // with the walk's key at INSERT.
     site(
         "crates/epigraph-service/src/ingest_walk.rs",
-        "write_decomposition_edge",
+        "write_claim_link",
         1,
         Signed,
     ),
