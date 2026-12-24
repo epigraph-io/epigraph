@@ -999,3 +999,62 @@ async fn a_narrowing_that_lost_a_deadlock_answers_409_retry(pool: PgPool) {
     assert_eq!(status, 200, "{body}");
     assert_eq!(tenancy(&pool, b).await, ("group".to_string(), home));
 }
+
+/// An author record that changed while a publicize ran (migration 476) is a 409
+/// that says to retry, not a 500; nothing moved, and the retry goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_whose_author_changed_meanwhile_answers_409_retry(pool: PgPool) {
+    let (addr, _stop) = spawn_app(&pool).await;
+    let t = team(&pool, "http-author").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "http-author-alice").await;
+    add_member(&pool, t, alice, "admin").await;
+    let claim = fixture::seed_group_claim(&pool, alice, t, "one").await;
+    sqlx::query(
+        "WITH n AS (INSERT INTO agents (public_key, display_name, key_kind, scope_group_id, \
+                                        scoped_name_key) \
+                    VALUES (sha256('http-author'), 'Ada Invented', 'seed-derived', $1, \
+                            sha256('ada')) RETURNING id) \
+         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         SELECT n.id, 'agent', $2, 'claim', 'asserts' FROM n",
+    )
+    .bind(t)
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("an author of the claim");
+    // The unique violation a node of the same key raises when it was created
+    // after the act had looked.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.test_taken() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'taken' USING ERRCODE = '23505', \
+             CONSTRAINT = 'agents_scope_group_name_key'; END $$; \
+         CREATE TRIGGER aaa_test_taken BEFORE UPDATE OF scope_group_id ON public.agents \
+             FOR EACH ROW EXECUTE FUNCTION public.test_taken()",
+    )
+    .execute(&pool)
+    .await
+    .expect("the other node");
+    let publicize = || {
+        send(
+            addr,
+            reqwest::Method::POST,
+            "/api/v1/claims/publicize",
+            alice,
+            json!({"claim_ids": [claim], "dry_run": false, "reason": "test"}),
+        )
+    };
+    let (status, body) = publicize().await;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body.to_string().contains("AGM12") && body.to_string().contains("retry"),
+        "{body}"
+    );
+    assert_eq!(tenancy(&pool, claim).await, ("group".to_string(), t));
+    sqlx::query("DROP TRIGGER aaa_test_taken ON public.agents")
+        .execute(&pool)
+        .await
+        .expect("drop");
+    let (status, body) = publicize().await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(tenancy(&pool, claim).await.0, "public");
+}

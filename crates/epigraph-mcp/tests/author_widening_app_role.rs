@@ -525,3 +525,64 @@ async fn publishing_a_document_publishes_its_authors_organization(pool: PgPool) 
         assert_eq!(card(&pool, &server, person, org).await, Ok(org));
     }
 }
+
+/// An author record that changed while the act ran is a conflict that says to
+/// retry; nothing moved, and the retry goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_record_that_changed_meanwhile_answers_retry(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    let team = VisibilityChoice::Team(Some(p.team));
+    let node = ingest(
+        &pool,
+        &server,
+        p.admin,
+        "retry",
+        ("Ada Retried", None),
+        team,
+    )
+    .await;
+    // The unique violation a node of the same key raises when it was created
+    // after the act had looked.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.test_taken() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'taken' USING ERRCODE = '23505', \
+             CONSTRAINT = 'agents_scope_group_name_key'; END $$; \
+         CREATE TRIGGER aaa_test_taken BEFORE UPDATE OF scope_group_id ON public.agents \
+             FOR EACH ROW EXECUTE FUNCTION public.test_taken()",
+    )
+    .execute(&pool)
+    .await
+    .expect("the other node");
+    let ids: Vec<String> = claims_of(&pool, "retry")
+        .await
+        .iter()
+        .map(Uuid::to_string)
+        .collect();
+    let e = tools::visibility::publicize_claims(
+        &server,
+        &viewer(&pool, p.admin).await,
+        PublicizeClaimsParams {
+            claim_ids: ids,
+            reason: "ready to publish".to_string(),
+            dry_run: Some(false),
+            ..Default::default()
+        },
+        Some(&token(p.admin)),
+    )
+    .await
+    .expect_err("the act is refused");
+    assert!(
+        e.message.starts_with("AGM12: ") && e.message.contains("retry"),
+        "{e:?}"
+    );
+    assert!(!e.message.contains(&node.to_string()), "{e:?}");
+    let data = serde_json::to_value(&e.data).expect("data");
+    assert_eq!(data["kind"], "conflict", "{e:?}");
+    sqlx::query("DROP TRIGGER aaa_test_taken ON public.agents")
+        .execute(&pool)
+        .await
+        .expect("drop");
+    let done = publicize(&pool, &server, p.admin, "retry", false).await;
+    assert_eq!(done["authors"][0]["outcome"], "widened", "{done}");
+}

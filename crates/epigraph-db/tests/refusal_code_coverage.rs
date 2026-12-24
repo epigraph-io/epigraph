@@ -374,10 +374,9 @@ const REDACTED: &[(&[&str], &str)] = &[
          maintenance SESSION over SQL (`merge-authors` prints the message as it is); no Rust arm",
     ),
     (
-        &["AGM11", "AGM12"],
-        "migration 476's author step of the publicize / share acts; AGM11 is a shape check \
-         the acts never fail (they pass a fixed act), AGM12 (40001) an author record that \
-         changed while the act ran, answered as QueryFailed like PTW02",
+        &["AGM11"],
+        "migration 476's author step of the publicize / share acts: a shape check the acts \
+         never fail (they pass a fixed act)",
     ),
 ];
 
