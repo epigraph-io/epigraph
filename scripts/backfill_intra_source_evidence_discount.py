@@ -65,14 +65,20 @@ By default `--scope 0.85` targets the largest tier (≈74 711 BBAs in prod
 as of 2026-05-27). Pass `--scope 1.0`, `--scope 0.75`, `--scope 0.5`,
 `--scope 0.3`, or `--scope all` to widen.
 
-Idempotency: the predicate only matches BBAs whose `source_strength`
-sits at an UNCOMPOSED tier value. The set of post-composition values
-({0.255, 0.225, 0.30, 0.18, 0.09} for the standard tiers at intra=0.3)
-is disjoint from the set of pre-composition tier values
-({0.85, 0.75, 1.0, 0.6, 0.3}) for any intra factor strictly less than 1.0,
-so a second run sees no candidates. The forward write path (post-#185)
-ALSO emits composed values directly, so newly-written BBAs are also
-naturally excluded from re-discounting.
+Idempotency: a discounted strength can itself be a tier value (1.0 * 0.3 = 0.3
+and 0.6 * 0.5 = 0.3), and the row stores no marker saying it was discounted. So
+a row whose strength equals tier * factor, for any known tier and either the
+frame's factor or the global one, is NOT multiplied: it may already carry the
+discount. The run counts these rows as "may already be discounted"; an
+undiscounted row that happens to sit at such a value is left alone with them.
+Limit: this knows only the factors in force now. If a factor was changed since
+an earlier run, a value that run produced may look undiscounted.
+
+Retracted rows are skipped and counted: they are kept for audit, and migration
+184 refuses a rewrite of their strength.
+
+The affected-claims file is written before the UPDATE commits, and an existing
+file is refused: it may be an earlier run's list that was never recomputed.
 
 Why is the recompute a separate step?
 
@@ -96,6 +102,7 @@ is now just to emit the claim list for it to consume.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -120,9 +127,8 @@ DEFAULT_CALIBRATION = Path(__file__).resolve().parent.parent / "calibration.toml
 # "every BBA at a known uncomposed tier value". The pre-composition tier
 # set is {0.85, 0.75, 1.0, 0.6, 0.3, 0.5, 0.9, 0.95, 0.98, 0.99, 0.97, 0.93,
 # 0.92, 0.96, 0.8} — the 15 largest source_strength buckets in prod today.
-# Composed values (input * 0.3) won't appear in this set for any intra
-# factor strictly less than 1.0, which gives us natural idempotency
-# without a schema-level marker.
+# A composed value (tier * factor) can also be in this set; see
+# `maybe_discounted_sql`.
 KNOWN_TIERS = (
     1.0, 0.99, 0.98, 0.97, 0.96, 0.95, 0.93, 0.92, 0.9, 0.85, 0.8, 0.75, 0.6, 0.5, 0.3,
 )
@@ -158,8 +164,12 @@ def in_clause(values: tuple[float, ...]) -> str:
 
 # Numeric-literal regex for parsing per-frame property values. Mirrors the
 # Rust `f64::parse` behaviour the engine uses, so the SQL and the engine
-# agree on which property values are "valid" overrides.
-_FACTOR_REGEX = r"^-?[0-9]+(\\.[0-9]+)?$"
+# agree on which property values are "valid" overrides. Not matched: `inf` and
+# `nan`, which Rust parses and no strength can be multiplied by.
+_FACTOR_REGEX = r"^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$"
+
+# Two strengths closer than this are the same value.
+_STRENGTH_TOLERANCE = 1e-9
 
 
 def effective_factor_sql(global_default_placeholder: str = "%s") -> str:
@@ -183,16 +193,33 @@ def effective_factor_sql(global_default_placeholder: str = "%s") -> str:
     )
 
 
+def maybe_discounted_sql(global_default_placeholder: str = "%s") -> str:
+    """SQL boolean: `mf.source_strength` is a value this discount produces.
+
+    True when it equals tier * factor for a known tier and a factor below 1:
+    the frame's effective factor, or the global one (which an earlier run may
+    have applied to a frame that has an override). Binds the global default
+    twice.
+    """
+    tiers = ", ".join(f"({t})" for t in KNOWN_TIERS)
+    return (
+        "EXISTS (SELECT 1 "
+        f"FROM (VALUES {tiers}) AS t(tier), "
+        f"(VALUES (({effective_factor_sql(global_default_placeholder)})::float8), "
+        f"({global_default_placeholder}::float8)) AS k(factor) "
+        "WHERE k.factor < 1 "
+        f"AND abs(t.tier::float8 * k.factor - mf.source_strength) < {_STRENGTH_TOLERANCE})"
+    )
+
+
 def candidate_query(scope_tiers: tuple[float, ...]) -> str:
     """SELECT for in-scope BBAs. `scope_tiers` filters `mf.source_strength`.
 
     Match criterion: BBA's claim has at least one evidence row whose
     `properties->>'doi'` equals the doi of the paper that asserts the
-    claim. The set of post-composition tier values is disjoint from
-    `scope_tiers` for any intra factor < 1.0, giving natural idempotency
-    (with the additional caveat that a per-frame override at the global
-    default value won't move BBAs at that tier — operators setting
-    overrides at non-default values get clean re-runs as well).
+    claim. Returns the rows `execute_backfill` leaves alone too, flagged in
+    `retracted` and `maybe_discounted`, so the caller can report them. Binds
+    the global default three times.
 
     The JOIN to `frames` lets us pull the per-frame
     `intra_evidence_locality_factor` override when set; the
@@ -203,7 +230,9 @@ def candidate_query(scope_tiers: tuple[float, ...]) -> str:
     factor_expr = effective_factor_sql()
     return f"""
         SELECT mf.id, mf.claim_id, mf.source_strength,
-               {factor_expr} AS effective_factor
+               {factor_expr} AS effective_factor,
+               mf.retracted_at IS NOT NULL AS retracted,
+               {maybe_discounted_sql()} AS maybe_discounted
           FROM mass_functions mf
           JOIN frames f ON f.id = mf.frame_id
          WHERE {tier_filter}
@@ -223,8 +252,25 @@ def candidate_query(scope_tiers: tuple[float, ...]) -> str:
     """
 
 
+def split_candidates(rows: list) -> tuple[list, int, int]:
+    """(rows to discount, retracted count, may-already-be-discounted count)."""
+    todo = [r for r in rows if not r[4] and not r[5]]
+    n_retracted = sum(1 for r in rows if r[4])
+    return todo, n_retracted, len(rows) - len(todo) - n_retracted
+
+
+def print_skipped(n_retracted: int, n_maybe: int) -> None:
+    if n_retracted:
+        print(f"  skipped {n_retracted} retracted BBAs (kept for audit, never rewritten)")
+    if n_maybe:
+        print(
+            f"  skipped {n_maybe} BBAs that may already be discounted "
+            "(strength = tier * factor)"
+        )
+
+
 def count_out_of_scope_candidates(
-    conn, scope_tiers: tuple[float, ...]
+    conn, scope_tiers: tuple[float, ...], intra_factor: float
 ) -> tuple[int, int, list[tuple[float, int]]]:
     """Count intra-source candidates at tiers OUTSIDE the current scope.
 
@@ -234,43 +280,27 @@ def count_out_of_scope_candidates(
     may still hold thousands of unprocessed intra-source BBAs.
 
     Returns ``(total_rows, distinct_claims, [(tier, rows), ...])`` for the
-    complementary tier set. Returns empty / zero when current scope is
-    already `all`.
+    complementary tier set, leaving out the rows a run would skip. Returns
+    empty / zero when current scope is already `all`.
     """
     out_of_scope = tuple(t for t in KNOWN_TIERS if t not in scope_tiers)
     if not out_of_scope:
         return 0, 0, []
-    sql = f"""
-        SELECT mf.source_strength, mf.claim_id
-          FROM mass_functions mf
-         WHERE mf.source_strength IN {in_clause(out_of_scope)}
-           AND EXISTS (
-               SELECT 1
-                 FROM evidence e
-                 JOIN edges ed
-                   ON ed.target_id = e.claim_id
-                  AND ed.relationship = 'asserts'
-                  AND ed.source_type = 'paper'
-                 JOIN papers p
-                   ON p.id = ed.source_id
-                  AND p.doi = e.properties->>'doi'
-                WHERE e.claim_id = mf.claim_id
-                  AND e.properties ? 'doi'
-           );
-    """
     with conn.cursor() as cur:
-        cur.execute(sql)
-        rows = cur.fetchall()
+        cur.execute(candidate_query(out_of_scope), (intra_factor,) * 3)
+        rows, _, _ = split_candidates(cur.fetchall())
     by_tier: dict[float, int] = {}
     claims: set = set()
-    for ss, cid in rows:
+    for _, cid, ss, *_ in rows:
         by_tier[float(ss)] = by_tier.get(float(ss), 0) + 1
         claims.add(cid)
     breakdown = sorted(by_tier.items(), key=lambda kv: kv[1], reverse=True)
     return len(rows), len(claims), breakdown
 
 
-def report_out_of_scope(scope_tiers: tuple[float, ...], conn) -> None:
+def report_out_of_scope(
+    scope_tiers: tuple[float, ...], conn, intra_factor: float
+) -> None:
     """Print a footer showing intra-source candidates at OTHER tiers, if any.
 
     Always runs (except when scope is already `all`) — the goal is to
@@ -278,7 +308,9 @@ def report_out_of_scope(scope_tiers: tuple[float, ...], conn) -> None:
     """
     if set(scope_tiers) >= set(KNOWN_TIERS):
         return
-    n_rows, n_claims, breakdown = count_out_of_scope_candidates(conn, scope_tiers)
+    n_rows, n_claims, breakdown = count_out_of_scope_candidates(
+        conn, scope_tiers, intra_factor
+    )
     if n_rows == 0:
         return
     print()
@@ -307,18 +339,19 @@ def preview_distribution(
     """
     sql = candidate_query(scope_tiers)
     with conn.cursor() as cur:
-        cur.execute(sql, (intra_factor,))
-        rows = cur.fetchall()
+        cur.execute(sql, (intra_factor,) * 3)
+        rows, n_retracted, n_maybe = split_candidates(cur.fetchall())
     n_rows = len(rows)
     n_claims = len({r[1] for r in rows})
 
     print(f"matched {n_rows} BBAs across {n_claims} target claims in --scope")
+    print_skipped(n_retracted, n_maybe)
 
     if n_rows > 0:
         # Group by (source_strength, effective_factor) so per-frame
         # overrides show up as distinct buckets.
         by_bucket: dict[tuple[float, float], int] = {}
-        for _, _, ss, factor in rows:
+        for _, _, ss, factor, *_ in rows:
             key = (float(ss), float(factor))
             by_bucket[key] = by_bucket.get(key, 0) + 1
 
@@ -338,18 +371,23 @@ def preview_distribution(
     # in-scope count is 0 (catch the "looks idempotent, isn't done" trap)
     # and when it's non-zero (catch "this scope is partial, here's the
     # rest").
-    report_out_of_scope(scope_tiers, conn)
+    report_out_of_scope(scope_tiers, conn, intra_factor)
     return n_rows, n_claims
 
 
 def execute_backfill(
-    conn, scope_tiers: tuple[float, ...], intra_factor: float
+    conn, scope_tiers: tuple[float, ...], intra_factor: float, affected_out: Path
 ) -> tuple[int, list]:
     """Multiply source_strength by the resolved per-frame factor for in-scope BBAs.
 
     Effective factor per row = per-frame override if set, else `intra_factor`
     (the global default from calibration.toml). Mirrors the resolution
-    order in `edge_factor::wire_evidential_edge_factor`.
+    order in `edge_factor::wire_evidential_edge_factor`. Retracted rows and
+    rows that may already be discounted are left alone.
+
+    The affected claim ids are written to `affected_out` BEFORE the commit: if
+    that fails the UPDATE is rolled back, so no discount lands without the list
+    of claims to recompute.
 
     Returns (n_rows_updated, sorted_unique_affected_claim_ids).
     """
@@ -361,6 +399,8 @@ def execute_backfill(
           FROM frames f
          WHERE f.id = mf.frame_id
            AND {tier_filter}
+           AND mf.retracted_at IS NULL
+           AND NOT {maybe_discounted_sql()}
            AND EXISTS (
                SELECT 1
                  FROM evidence e
@@ -377,11 +417,17 @@ def execute_backfill(
          RETURNING mf.claim_id;
     """
     with conn.cursor() as cur:
-        cur.execute(sql, (intra_factor,))
+        cur.execute(sql, (intra_factor,) * 3)
         claim_ids = [row[0] for row in cur.fetchall()]
     n_rows = len(claim_ids)
+    affected = sorted(set(claim_ids))
+    try:
+        write_affected_claims(affected_out, affected)
+    except OSError:
+        conn.rollback()
+        raise
     conn.commit()
-    return n_rows, sorted(set(claim_ids))
+    return n_rows, affected
 
 
 def write_affected_claims(path: Path, claim_ids: list) -> None:
@@ -389,14 +435,16 @@ def write_affected_claims(path: Path, claim_ids: list) -> None:
 
     Consumed by `epigraph-recompute-belief --input <path>` to refresh
     the cached `claims.{belief, plausibility, pignistic_prob, ...}`
-    that this script's UPDATE invalidates.
+    that this script's UPDATE invalidates. Refuses an existing file.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w") as f:
+    with path.open("x") as f:
         f.write("# affected claim_ids from backfill_intra_source_evidence_discount.py\n")
         f.write(f"# {len(claim_ids)} unique claims\n")
         for cid in claim_ids:
             f.write(f"{cid}\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def main() -> int:
@@ -430,7 +478,8 @@ def main() -> int:
         type=Path,
         default=Path("/tmp/locality-backfill-affected-claims.txt"),
         help=(
-            "Where to write the list of affected claim_ids on --execute. "
+            "Where to write the list of affected claim_ids on --execute; a file "
+            "that already exists is refused. "
             "Feed this file to `epigraph-recompute-belief --input <path>` "
             "(plus its disk-gate flags) to refresh the cached BetP on the "
             "affected claims."
@@ -449,6 +498,15 @@ def main() -> int:
     print(f"intra_evidence_locality_factor = {intra_factor}")
     print(f"scope = {args.scope} (tier filter: source_strength IN {in_clause(scope_tiers)})")
     print()
+
+    if args.execute and args.affected_claims_out.exists():
+        print(
+            f"ERROR: {args.affected_claims_out} already exists. It may list claims an earlier "
+            "run changed and nobody recomputed; move it or pass another "
+            "--affected-claims-out.",
+            file=sys.stderr,
+        )
+        return 1
 
     conn = psycopg2.connect(args.database_url)
     conn.autocommit = False
@@ -472,12 +530,13 @@ def main() -> int:
         return 0
 
     print()
-    print(f"executing UPDATE (source_strength * {intra_factor})...")
-    written, claim_ids = execute_backfill(conn, scope_tiers, intra_factor)
+    print("executing UPDATE (source_strength * the factor shown per row above)...")
+    written, claim_ids = execute_backfill(
+        conn, scope_tiers, intra_factor, args.affected_claims_out
+    )
     print(f"  updated {written} BBAs across {len(claim_ids)} claims")
     conn.close()
 
-    write_affected_claims(args.affected_claims_out, claim_ids)
     print()
     print(f"affected claim_ids → {args.affected_claims_out}")
     print()
