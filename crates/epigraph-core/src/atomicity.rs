@@ -284,9 +284,10 @@ pub struct ConjunctScreen {
     /// (`Ada B. Clarke`) end one. [`sentence_count`] itself, and so
     /// [`looks_atomic`], still cut there.
     ///
-    /// 0 for a text that is only a heading: Markdown heading lines and a
-    /// leading `⟦document/section⟧` breadcrumb assert nothing, and no
-    /// component counts them.
+    /// 0 for a text that is only a title: a Markdown heading line that reads as
+    /// a title, and a leading `⟦document/section⟧` breadcrumb, assert nothing
+    /// and no component counts them. A heading line that may assert something
+    /// (`# Yield rose, but cost doubled.`) counts like any other text.
     pub sentences: usize,
     /// Joins inside a sentence that start another independent clause: a `;`,
     /// or a comma followed by `and`, `but`, `yet`, `so`, `while`, `whereas`,
@@ -413,9 +414,30 @@ fn coordinates_predicates(text: &str) -> bool {
     })
 }
 
+/// Longest heading, in words, that [`is_title`] takes for a title.
+const TITLE_MAX_WORDS: usize = 8;
+
+/// Whether the text of a heading line only names what follows it (`SETUP`,
+/// `Materials and methods`). Anything that may assert something is not a
+/// title: a lower-case start (`# of failures rose`), a closing `.`, `!` or `?`,
+/// a sentence boundary, a clause join, a colon with text after it, a quantity,
+/// a known finite verb, or more than [`TITLE_MAX_WORDS`] words.
+fn is_title(heading: &str) -> bool {
+    let words = tokenize(heading);
+    words.len() <= TITLE_MAX_WORDS
+        && !heading.starts_with(char::is_lowercase)
+        && !heading.ends_with(['.', '!', '?'])
+        && !heading.trim_end_matches(':').contains(':')
+        && sentence_count(heading) <= 1
+        && clause_join_count(heading) == 0
+        && quantity_count(heading) == 0
+        && !(0..words.len()).any(|i| is_finite_verb(&words, i, true))
+}
+
 /// `text` without what only names a place in a document: a leading
-/// `⟦document/section⟧` breadcrumb and Markdown heading lines (one to six
-/// `#` and a space).
+/// `⟦document/section⟧` breadcrumb, and each Markdown heading line (one to six
+/// `#` and a space) that [`is_title`]. Any other heading line keeps its text
+/// and loses only the `#` marks.
 fn without_headings(text: &str) -> String {
     let mut body = text.trim();
     if let Some((_, rest)) = body
@@ -424,13 +446,16 @@ fn without_headings(text: &str) -> String {
     {
         body = rest;
     }
-    let heading = |line: &str| {
-        let line = line.trim_start();
-        let marks = line.chars().take_while(|c| *c == '#').count();
-        (1..=6).contains(&marks) && line[marks..].starts_with(char::is_whitespace)
-    };
     body.lines()
-        .filter(|line| !heading(line))
+        .filter_map(|line| {
+            let unmarked = line.trim_start().trim_start_matches('#');
+            let marks = line.trim_start().len() - unmarked.len();
+            if !(1..=6).contains(&marks) || !unmarked.starts_with(char::is_whitespace) {
+                return Some(line);
+            }
+            let heading = unmarked.trim();
+            (!is_title(heading)).then_some(heading)
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -438,8 +463,8 @@ fn without_headings(text: &str) -> String {
 /// Estimate how many logically independent assertions `text` makes.
 ///
 /// A heuristic with no parser and no database, so the MCP server and the CLI
-/// share it. Headings are dropped first (a text that is only a heading makes
-/// no assertion and counts 0). Three signals, each documented on
+/// share it. Title-like headings are dropped first (a text that is only a title
+/// makes no assertion and counts 0). Three signals, each documented on
 /// [`ConjunctScreen`]:
 ///
 /// * sentences ([`sentence_count`]'s boundaries, but not right after a common
@@ -1482,6 +1507,33 @@ mod tests {
             2
         );
         assert_eq!(screen("\u{27e6}Dough rests. Salt is last.").sentences, 2);
+    }
+
+    #[test]
+    fn a_heading_line_that_asserts_something_still_counts() {
+        for (t, count) in [
+            ("# Yield rose, but cost doubled. The plant closed.", 3),
+            ("## Result: the valve fails at 90 C; the pump survives.", 2),
+            ("# The licence ends in May. The deposit is forfeited.", 2),
+            ("Intro line.\n# Finding: A failed. B passed.", 3),
+            ("# Summary: rents climb\nThe plant closed.", 2),
+            // `#` for "number" opens no heading.
+            ("# of failures rose from 3 to 9, but throughput held.", 2),
+            (
+                "# of defects fell from 40 to 12 and # of returns rose from 3 to 9.",
+                2,
+            ),
+        ] {
+            let s = screen(t);
+            assert_eq!(s.conjunct_count, count, "{t:?}: {s:?}");
+        }
+        // A title says nothing, with or without a coordinator in it.
+        for t in [
+            "# Materials and methods\nDough rests.",
+            "## Results:\nDough rests.",
+        ] {
+            assert_eq!(screen(t).conjunct_count, 1, "{t:?}: {:?}", screen(t));
+        }
     }
 
     #[test]
