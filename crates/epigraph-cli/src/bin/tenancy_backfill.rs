@@ -3356,6 +3356,14 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_analysis_conclusion_tenancy", 472),
     ("epigraph_analysis_inherit_tenancy", 472),
     ("epigraph_claim_analyses_follow", 472),
+    // 479, the claim lock an attach on a claim of the session's own groups
+    // takes, and the claims a share locks. Both read the FORCEd `claims`
+    // through `epigraph_definer_bypass()` (the owner). Under a non-member owner
+    // the first still finds and locks what the session may read and write; the
+    // second does not name (and so the share does not lock) the claims of other
+    // groups at the far end of an edge: fail OPEN (quiet).
+    ("epigraph_lock_writable_claim_for_attach", 479),
+    ("epigraph_share_lock_set", 479),
     // 449 (backlog 770e32e0), the per-space evidence vector store's row guard,
     // its commit-time seal check, its stamp and its follow. Each reads or
     // writes the FORCEd `evidence`, `evidence_encryption` and
@@ -4425,6 +4433,19 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_share_claims_with_team",
         "public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)",
         true,
+    ),
+    // 479: the attach trigger runs as the writing session, so without the grant
+    // every attach a member makes is 42501. The share's lock set names claims
+    // of any group, so only the share itself calls it.
+    (
+        "epigraph_lock_writable_claim_for_attach",
+        "public.epigraph_lock_writable_claim_for_attach(uuid)",
+        true,
+    ),
+    (
+        "epigraph_share_lock_set",
+        "public.epigraph_share_lock_set(uuid[], uuid, boolean)",
+        false,
     ),
     // 209: the private-default read runs on every claim write that names
     // no visibility (a missing grant is 42501 on every default write); the
@@ -6098,6 +6119,9 @@ mod definer_register_tests {
         "epigraph_session_is_privileged_writer",
         // 114: the writer-owned attach trigger and the writer-owner guard.
         "epigraph_attach_writer_owner",
+        // 479: the frame assignment's lock trigger. It calls the attach lock as
+        // the writing session and returns the row unchanged.
+        "epigraph_claim_frame_attach_lock",
         "epigraph_writer_owner_guard",
         // 115: the owner-immutability guard.
         "epigraph_owner_immutable_guard",

@@ -1510,7 +1510,15 @@ async fn attach_body(pool: &PgPool) -> (String, String, String, bool, String) {
 async fn the_469_undo_restores_the_writer_owned_row(pool: PgPool) {
     let w = world(&pool).await;
     publish(&pool, &w).await;
+    // 479 re-states 469's body, so its undo runs first.
+    pool.execute(repo_text("docs/runbooks/479-undo.sql").as_str())
+        .await
+        .expect("the 479 undo applies at head");
     let with_469 = attach_body(&pool).await;
+    assert_eq!(
+        with_469.0, "9c3d9eea0cef6a2cf580ca30518064aa",
+        "469's body, as migration 479's own precondition names it"
+    );
     assert_teams(&pool, &w, &[Write::Evidence], "before the undo").await;
 
     let undo = repo_text("docs/runbooks/469-undo.sql");

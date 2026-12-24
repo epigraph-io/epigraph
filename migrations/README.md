@@ -7894,6 +7894,20 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
+- **479**: `claim_lock_for_attach_and_share` (backlog burndown M1222-140). An attach by a member of
+  the claim's group, and a share, take the claim row lock `epigraph_narrow_claims` and
+  `epigraph_publicize_claims` take, first and in id order. `epigraph_attach_writer_owner()` (469)
+  and the four-argument `epigraph_share_claims_with_team` (456), both md5-guarded (55000), are
+  re-stated. The attach trigger's arm (d) is decided on the claim row NEW
+  `epigraph_lock_writable_claim_for_attach(uuid)` has locked (a public claim, or one of a group the
+  session writes); NEW trigger `claim_frames_attach_lock` takes the same lock before a frame
+  assignment. The share first locks what it moves and the claims at the other end of the edges it
+  recomputes (NEW `epigraph_share_lock_set`, not callable by the application). Publicize and narrow are
+  untouched, and so is what a share admits, moves and answers. No row is changed. Pinned by
+  `epigraph-db/tests/claim_lock_order_479.rs`. **Deploy order:** none against the binaries. Undo:
+  `docs/runbooks/479-undo.sql` (md5-guarded, idempotent), BEFORE `469-undo.sql` and
+  `456-undo.sql`. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

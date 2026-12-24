@@ -1519,6 +1519,15 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
         "447's path; the undo files state the older one"
     );
 
+    let undo_479 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/479-undo.sql"
+    ))
+    .expect("read 479's undo");
+    sqlx::raw_sql(&undo_479)
+        .execute(&pool)
+        .await
+        .expect("479's undo applies first");
     let undo_456 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/456-undo.sql"
@@ -1527,7 +1536,7 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
     sqlx::raw_sql(&undo_456)
         .execute(&pool)
         .await
-        .expect("456's undo applies first");
+        .expect("456's undo applies next");
     let undo_455 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/455-undo.sql"
