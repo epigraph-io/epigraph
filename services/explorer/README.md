@@ -191,9 +191,8 @@ the claim actions (below) are the only writes the Explorer can make:
    Write authority therefore lasts one access token (1 h upstream), is never
    refreshed, and is revoked at sign-out. A restart makes the Explorer forget
    it (sessions are in memory); the token itself then expires upstream within
-   the hour. A session that ends any other way (a refused refresh, a new
-   page-mode sign-in in the same browser, the 30-day limit) has its grant
-   revoked too.
+   the hour. A session that ends any other way (a refused refresh, a
+   sign-in that replaces it, the 30-day limit) has its grant revoked too.
 3. With the grant, the form lists the current dossier's options (a radio per
    option key, plus `moot`, the API's literal for "no longer needs a
    decision") and a note (at most 20 000 bytes, checked on the server; the
@@ -818,8 +817,8 @@ Then sign in through the browser and open a claim.
   stops working at once, its refresh token, read access token and write grant
   are revoked upstream, and only then is it forgotten; a revocation the API did
   not answer is repeated once a minute for up to 24 hours. Every other way a
-  session ends (a refused refresh, a second 401, the 30-day limit, a new
-  page-mode sign-in in the same browser) does the same. A restart forgets the tokens still waiting.
+  session ends (a refused refresh, a second 401, the 30-day limit, a sign-in
+  that replaces it) does the same. A restart forgets the tokens still waiting.
 - **Headers.** Every response carries:
 
   ```
@@ -855,7 +854,9 @@ Then sign in through the browser and open a claim.
      Explorer's own origin.
   3. The iframe `POST`s the code to `/auth/redeem`, which sets the session
      cookie with `SameSite=None; Secure; Partitioned` (CHIPS). That cookie
-     lives in the iframe's partitioned jar.
+     lives in the iframe's partitioned jar. A session the iframe already had
+     is ended, like the one a page-mode sign-in replaces. The popup leaves its
+     own browser session alone, because another tab may be using it.
 
   The embedding origins must be listed in `EPIGRAPH_EXPLORER_FRAME_ANCESTORS`,
   which defaults to Notion's.

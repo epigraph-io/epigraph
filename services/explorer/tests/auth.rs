@@ -1719,6 +1719,80 @@ async fn a_new_sign_in_revokes_the_tokens_of_the_session_it_replaces() {
     assert_eq!(revoked(&app).await, expected, "nothing else is revoked");
 }
 
+/// A sign-in in an embed replaces the session the iframe held, once the code
+/// is redeemed: not while the popup signs in (its cookie may be another tab's),
+/// not on a redeem that fails, and never the session just handed over.
+#[tokio::test]
+async fn a_redeemed_sign_in_ends_the_session_it_replaces() {
+    let app = app().await;
+    mount_revoke(&app, ResponseTemplate::new(200)).await;
+    any_token_call()
+        .respond_with(ResponseTemplate::new(200).set_body_json(token_json("a-new", "r-new")))
+        .mount(&app.upstream)
+        .await;
+    let hour = Utc::now() + Duration::hours(1);
+    let old = app.state.sessions.create("a1".into(), "r1".into(), hour);
+    grant_write(&app, &old, "w1");
+    let redeem = |origin: &'static str, cookie: Option<&SessionId>, code: String| {
+        let (app, cookie) = (&app, cookie.map(TestApp::cookie));
+        async move {
+            let mut h = vec![("origin", origin)];
+            if let Some(c) = cookie.as_deref() {
+                h.push(("cookie", c));
+            }
+            let body = format!("code={code}");
+            send_with(app, Method::POST, "/explorer/auth/redeem", &h, &body).await
+        }
+    };
+    let hand_over = |sid: &SessionId| {
+        let code = epigraph_explorer::auth::random_token(32);
+        let handoff = Handoff {
+            session_id: sid.clone(),
+        };
+        let minute = StdDuration::from_secs(60);
+        app.state
+            .auth_flow
+            .handoffs
+            .insert(code.clone(), handoff, minute);
+        code
+    };
+
+    let started = start_login(&app, "?mode=popup").await;
+    let uri = format!("/explorer/auth/callback?code=c&state={}", started.state);
+    let cookies = format!("epx_login={}; {}", started.binding, TestApp::cookie(&old));
+    let res = app.get_with(&uri, &[("cookie", &cookies)]).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let code = attr(&res.body, "data-handoff").unwrap().to_string();
+
+    let evil = "https://evil.example.net";
+    let res = redeem(evil, Some(&old), code.clone()).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    let res = redeem(ORIGIN, Some(&old), "nope".into()).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert!(app.state.sessions.get(&old).is_some(), "not replaced yet");
+
+    let res = redeem(ORIGIN, Some(&old), code).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.body);
+    let (new, _) = set_cookie(&res, "epx_session").expect("embed cookie");
+    let new = SessionId::parse(&new).unwrap();
+    assert!(app.state.sessions.get(&old).is_none(), "replaced");
+    let expected = pairs(&[
+        ("w1", "access_token"),
+        ("r1", "refresh_token"),
+        ("a1", "access_token"),
+    ]);
+    assert_eq!(revoked_until(&app, 3).await, expected);
+
+    // The session that is handed over, and no session at all.
+    for presented in [Some(&new), None] {
+        let res = redeem(ORIGIN, presented, hand_over(&new)).await;
+        assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.body);
+        assert_eq!(app.state.sessions.get(&new).unwrap().refresh_token, "r-new");
+    }
+    settle_sessions(&app.state).await;
+    assert_eq!(revoked(&app).await, expected, "nothing else is revoked");
+}
+
 // ---- housekeeping -----------------------------------------------------------------
 
 /// Upstream spends `r1` and its answer comes after the Explorer stopped
