@@ -120,6 +120,15 @@ fn db_error(e: impl std::fmt::Display) -> ApiError {
     }
 }
 
+/// A failed write of a `what`: 403 when the database refused it.
+fn refused_or_failed(e: epigraph_db::DbError, what: &str) -> ApiError {
+    if crate::errors::db_is_insufficient_privilege(&e) {
+        crate::errors::write_refused(what)
+    } else {
+        db_error(e)
+    }
+}
+
 /// Attach author/source provenance to a claim.
 ///
 /// `POST /api/v1/claims/:id/provenance`
@@ -258,13 +267,7 @@ pub async fn set_provenance(
         }
     }
 
-    let refused = |e: epigraph_db::DbError| {
-        if crate::errors::db_is_insufficient_privilege(&e) {
-            crate::errors::write_refused("provenance edge")
-        } else {
-            db_error(e)
-        }
-    };
+    let refused = |e: epigraph_db::DbError| refused_or_failed(e, "provenance edge");
     let mut author_results: Vec<AuthorAgentResult> = Vec::new();
     let mut edges_created: usize = 0;
     // Track (affiliation_name → Vec<agent_uuid>) for AFFILIATED_WITH edges
@@ -444,10 +447,11 @@ async fn find_or_create_org_agent(
     claim_scope: Option<Uuid>,
     org_name: &str,
 ) -> Result<(Uuid, bool), ApiError> {
+    let refused = |e: epigraph_db::DbError| refused_or_failed(e, "organization");
     if let Some(group) = claim_scope {
         return AgentRepository::find_or_create_group_organization_conn(conn, group, org_name)
             .await
-            .map_err(db_error);
+            .map_err(refused);
     }
     let canonical = format!("org:{}", normalize_author_name(org_name));
 
@@ -478,6 +482,6 @@ async fn find_or_create_org_agent(
     agent.labels = vec!["organization".to_string()];
     let created = AgentRepository::create_seed_derived_conn(conn, &agent)
         .await
-        .map_err(db_error)?;
+        .map_err(refused)?;
     Ok((created.id.into(), true))
 }
