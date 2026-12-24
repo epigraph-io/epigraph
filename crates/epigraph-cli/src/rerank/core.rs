@@ -24,13 +24,14 @@ use crate::rerank::prompt::{build_validation_prompt, parse_validation_response};
 // CONFIG / SUMMARY
 // =============================================================================
 
-/// Which claims a run may take its candidates from.
+/// Which claims a run may take its candidates from. In either scope the claims
+/// are read again just before each model call, whose prompt is written from that
+/// read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClaimScope {
     /// Both ends public and current, checked when the candidates are read and
     /// again just before each model call, because a run can outlast a change.
-    /// The prompt is written from that second read, and an edge is written only
-    /// while both ends are still in the scope.
+    /// An edge is written only while both ends are still in the scope.
     #[default]
     PublicCurrent,
     /// Every claim the connection reads. For a caller that has already chosen
@@ -642,10 +643,11 @@ pub async fn find_candidates_from_table(
         .collect())
 }
 
-/// The pairs of `batch` whose two claims are public and current now, with the
-/// text and DOI read by this query.
-async fn read_public_current(
+/// The pairs of `batch` whose two claims are in `scope` now, with the text and
+/// DOI read by this query.
+async fn read_again(
     pool: &PgPool,
+    scope: ClaimScope,
     batch: &[CandidatePair],
 ) -> Result<Vec<CandidatePair>, sqlx::Error> {
     let ids: Vec<Uuid> = batch
@@ -655,8 +657,11 @@ async fn read_public_current(
     let claims: std::collections::HashMap<Uuid, (String, Option<String>)> =
         sqlx::query_as::<_, (Uuid, String, Option<String>)>(&format!(
             "SELECT c.id, c.content, c.properties->>'paper_doi' \
-               FROM claims c WHERE c.id = ANY($1) AND {}",
-            public_current("c")
+               FROM claims c WHERE c.id = ANY($1) {}",
+            match scope {
+                ClaimScope::PublicCurrent => format!("AND {}", public_current("c")),
+                ClaimScope::Corpus => String::new(),
+            }
         ))
         .bind(&ids)
         .fetch_all(pool)
@@ -941,10 +946,9 @@ pub(crate) async fn create_edge(
 
 /// Ask the model about `batch`, with one more try after a rate limit.
 ///
-/// Under [`ClaimScope::PublicCurrent`] the claims are read just before each
-/// send, the second one included, and the prompt is written from that read.
-/// Pairs that have left the scope are dropped and counted in
-/// [`RerankSummary::out_of_scope`].
+/// The claims are read just before each send, the second one included, and the
+/// prompt is written from that read. Pairs that have left the scope are dropped
+/// and counted in [`RerankSummary::out_of_scope`].
 ///
 /// Returns the pairs the last prompt described with the model's answer, or with
 /// the reason there is none. When no pair was left to ask about, the list is
@@ -959,18 +963,16 @@ async fn ask(
     let mut pairs = batch.to_vec();
     let mut may_wait = true;
     loop {
-        if scope == ClaimScope::PublicCurrent {
-            match read_public_current(pool, &pairs).await {
-                Ok(read) => {
-                    let dropped = pairs.len() - read.len();
-                    summary.out_of_scope += dropped;
-                    summary.candidates_evaluated -= dropped;
-                    pairs = read;
-                }
-                Err(e) => {
-                    eprintln!("  ERROR checking the batch's claims: {e}");
-                    return (pairs, Err(DiscardReason::ScopeCheckFailed));
-                }
+        match read_again(pool, scope, &pairs).await {
+            Ok(read) => {
+                let dropped = pairs.len() - read.len();
+                summary.out_of_scope += dropped;
+                summary.candidates_evaluated -= dropped;
+                pairs = read;
+            }
+            Err(e) => {
+                eprintln!("  ERROR checking the batch's claims: {e}");
+                return (pairs, Err(DiscardReason::ScopeCheckFailed));
             }
         }
         if pairs.is_empty() {

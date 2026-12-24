@@ -37,6 +37,8 @@ struct Recorder {
     prompts: Mutex<Vec<String>>,
     /// Claim retired while the first call is being answered.
     retire_on_first_call: Option<(PgPool, Uuid)>,
+    /// Claims reworded while the first call is being answered.
+    reword_on_first_call: Option<(PgPool, (Uuid, Uuid))>,
     /// Answer the first this many calls with a rate limit instead.
     rate_limited_calls: usize,
     /// What every later call gets in place of an answer.
@@ -62,6 +64,9 @@ impl LlmProvider for Recorder {
         };
         if let (true, Some((pool, claim))) = (call == 1, &self.retire_on_first_call) {
             retire(pool, *claim).await;
+        }
+        if let (true, Some((pool, claims))) = (call == 1, &self.reword_on_first_call) {
+            reword(pool, *claims).await;
         }
         if call <= self.rate_limited_calls {
             return Err(LlmError::RateLimited {
@@ -123,6 +128,29 @@ impl Recorder {
     fn prompts(&self) -> Vec<String> {
         self.prompts.lock().unwrap().clone()
     }
+}
+
+async fn reword(pool: &PgPool, claims: (Uuid, Uuid)) {
+    for (claim, end) in [(claims.0, "left"), (claims.1, "right")] {
+        sqlx::query(
+            "UPDATE claims SET content = $2, \
+                    properties = COALESCE(properties, '{}'::jsonb) || $3 WHERE id = $1",
+        )
+        .bind(claim)
+        .bind(format!("reworded {end}"))
+        .bind(serde_json::json!({ "paper_doi": format!("10.1/{end}") }))
+        .execute(pool)
+        .await
+        .expect("reword claim");
+    }
+}
+
+fn assert_reworded(prompt: &str) {
+    for (end, label) in [("left", "Source"), ("right", "Target")] {
+        let line = format!("{label} [10.1/{end}]: \"reworded {end}\"");
+        assert!(prompt.contains(&line), "{line} is not in {prompt}");
+    }
+    assert!(!prompt.contains("open pair"), "{prompt}");
 }
 
 async fn retire(pool: &PgPool, claim: Uuid) {
@@ -401,28 +429,58 @@ async fn read_candidates(pool: &PgPool, config: &RerankConfig) -> Vec<CandidateP
 async fn the_prompt_holds_the_text_of_the_second_read(pool: PgPool) {
     let c = corpus(&pool).await;
     table_of(&pool, &[c.open]).await;
-    let model = Recorder::register(None);
-    let config = model.config();
-    let found = read_candidates(&pool, &config).await;
-    for (claim, end) in [(c.open.0, "left"), (c.open.1, "right")] {
-        sqlx::query(
-            "UPDATE claims SET content = $2, \
-                    properties = COALESCE(properties, '{}'::jsonb) || $3 WHERE id = $1",
-        )
-        .bind(claim)
-        .bind(format!("reworded {end}"))
-        .bind(serde_json::json!({ "paper_doi": format!("10.1/{end}") }))
-        .execute(&pool)
-        .await
-        .unwrap();
+    for scope in [ClaimScope::PublicCurrent, ClaimScope::Corpus] {
+        let model = Recorder::register(None);
+        let config = RerankConfig {
+            scope,
+            dry_run: true,
+            ..model.config()
+        };
+        let found = read_candidates(&pool, &config).await;
+        // As read before, whatever the previous round left in the claims.
+        let found = found
+            .into_iter()
+            .map(|p| CandidatePair {
+                source_content: "open pair left".into(),
+                target_content: "open pair right".into(),
+                ..p
+            })
+            .collect();
+        reword(&pool, c.open).await;
+        rerank_candidates(&pool, found, &config).await.unwrap();
+        assert_reworded(&model.prompts()[0]);
     }
-    rerank_candidates(&pool, found, &config).await.unwrap();
-    let prompt = &model.prompts()[0];
-    for (end, label) in [("left", "Source"), ("right", "Target")] {
-        let line = format!("{label} [10.1/{end}]: \"reworded {end}\"");
-        assert!(prompt.contains(&line), "{line} is not in {prompt}");
+}
+
+/// So does the prompt of a call repeated after a rate limit, in either scope.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_repeated_call_holds_the_text_of_its_own_read(pool: PgPool) {
+    for scope in [ClaimScope::PublicCurrent, ClaimScope::Corpus] {
+        let c = corpus(&pool).await;
+        sqlx::query("DROP TABLE IF EXISTS scope_pairs")
+            .execute(&pool)
+            .await
+            .unwrap();
+        table_of(&pool, &[c.open]).await;
+        let model = Recorder {
+            reword_on_first_call: Some((pool.clone(), c.open)),
+            rate_limited_calls: 1,
+            ..Recorder::default()
+        }
+        .start();
+        let config = RerankConfig {
+            scope,
+            dry_run: true,
+            ..model.config()
+        };
+        rerank_candidates_table(&pool, "scope_pairs", &config)
+            .await
+            .unwrap();
+        let prompts = model.prompts();
+        assert_eq!(prompts.len(), 2, "{scope:?}");
+        assert!(prompts[0].contains("open pair left"), "{}", prompts[0]);
+        assert_reworded(&prompts[1]);
     }
-    assert!(!prompt.contains("open pair"), "{prompt}");
 }
 
 /// The claims are read again before the second send as well, and the answer is
