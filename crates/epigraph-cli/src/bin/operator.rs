@@ -20,6 +20,7 @@
 //!   `revoke-client-scope`, `grant-authority-scope`,
 //!   `revoke-authority-scope`, `list-dcr-clients`, `sweep-dcr-clients`,
 //!   `reprovision-write-scopes`, `reown-oauth-clients` (and its `--reverse`);
+//! * prompt history, set once with no reverse: `backfill-snapshot-groups`;
 //! * custody, ownership and restriction: `custodial-supersede`,
 //!   `reown-claims`, `reown-linked`, `restrict-claims`, `regroup-claims`,
 //!   `reown-workflows`, `hide-evidence`, `set-workflow-submitter`,
@@ -97,8 +98,9 @@
 //! to retire, usually a mistyped id); a link already retired exits 0.
 //! `reprovision-write-scopes --reverse` exits 3 when it held at least one
 //! client or chain (changed since the run) or a client no longer exists.
-//! `reown-oauth-clients` exits 3 when it refused a listed id (nothing is
-//! written then, even under `--apply`), and `--reverse` when it held a client.
+//! `reown-oauth-clients` and `backfill-snapshot-groups` exit 3 when they refused
+//! a listed line (nothing is written then, even under `--apply`), and
+//! `reown-oauth-clients --reverse` when it held a client.
 //! `set-default-group` exits 1 when `--operator` is not a registered live
 //! human operator, or the definer refused an agent (REFUSED: not the
 //! operator's live-linked agent, or a team the agent may not write); nothing
@@ -258,6 +260,8 @@
 //!         --reason TEXT [--apply --confirm-count N --manifest-out owners-1.jsonl]
 //!     epigraph-operator reown-oauth-clients --reverse --manifest owners-1.jsonl --reason TEXT \
 //!         [--apply]
+//!     epigraph-operator backfill-snapshot-groups --list snapshots.tsv --reason TEXT \
+//!         [--apply --confirm-count N --manifest-out snapshots-1.jsonl]
 //!     epigraph-operator approve-client (--client <uuid> | --client-id <string>) \
 //!         --scope S [--scope S ...] [--approved-by <uuid>] [--owner <uuid>] --reason TEXT [--apply]
 //!         (--owner is required for an agent client and refused otherwise: migration 348)
@@ -311,7 +315,6 @@
 
 use clap::{Parser, Subcommand};
 use epigraph_cli::operator::agent_scopes;
-use epigraph_cli::operator::reown_oauth_clients;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, author_orcid_report, authority_scope,
     backfill_markers, bind, binding_client, clear_belief_cache, client_scope, client_status,
@@ -323,6 +326,7 @@ use epigraph_cli::operator::{
     scope_authors, split_paper, split_plans, system_agent, team_authority_reader, team_group,
     type_retirements, withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
 };
+use epigraph_cli::operator::{backfill_snapshot_groups, reown_oauth_clients};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -2113,6 +2117,33 @@ enum Command {
         #[arg(long, requires = "reverse")]
         manifest: Option<PathBuf>,
     },
+    /// Record the group of listed prompt snapshots that name none. THIS CANNOT
+    /// BE UNDONE: a recorded group can never be changed or cleared (migration
+    /// 388), and no reverse verb exists. The agent's operator can read the
+    /// snapshot from then on if that person writes the group. A snapshot that
+    /// already has a group is reported and never changed; one the list does
+    /// not cover stays readable by admins only and is listed. One line that
+    /// cannot be applied stops the whole run (exit 3). Dry run (default) rolls
+    /// back.
+    BackfillSnapshotGroups {
+        /// Tab-separated lines `agent<TAB>folder<TAB>group` (two uuids and the
+        /// snapshot's exact folder name; `#` comments allowed).
+        #[arg(long)]
+        list: PathBuf,
+        /// Recorded in the audit row and the manifest.
+        #[arg(long)]
+        reason: String,
+        /// Commit; needs `--confirm-count` and `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's snapshot count, repeated back.
+        #[arg(long)]
+        confirm_count: Option<usize>,
+        /// Under `--apply`, where to write the record of what was set (must
+        /// not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+    },
     /// Arm migration 128's admin-scope switch: from then on every mint strips
     /// the admin-only scopes and every path that hands scopes out refuses
     /// them. Audited. Without `--apply`, the change is rolled back.
@@ -3395,6 +3426,24 @@ async fn main_inner() -> anyhow::Result<i32> {
         };
         reown_oauth_clients::validate(&o)?;
         Some(o)
+    } else {
+        None
+    };
+    let snapshot_groups_opts = if let Command::BackfillSnapshotGroups {
+        list,
+        reason,
+        apply,
+        confirm_count,
+        manifest_out,
+    } = &cli.command
+    {
+        Some(backfill_snapshot_groups::Options::load(
+            list,
+            reason.clone(),
+            *apply,
+            *confirm_count,
+            manifest_out.clone(),
+        )?)
     } else {
         None
     };
@@ -5684,6 +5733,15 @@ async fn main_inner() -> anyhow::Result<i32> {
             let who = client_scope::Operator::of_this_process(db.session_user.clone());
             let o = reown_oauth_clients::run(&mut conn, &opts, &who).await?;
             for line in reown_oauth_clients::describe(&o) {
+                println!("{line}");
+            }
+            Ok(o.exit_code())
+        }
+        Command::BackfillSnapshotGroups { .. } => {
+            let opts = snapshot_groups_opts.expect("built above");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let o = backfill_snapshot_groups::run(&mut conn, &opts, &who).await?;
+            for line in backfill_snapshot_groups::describe(&o) {
                 println!("{line}");
             }
             Ok(o.exit_code())

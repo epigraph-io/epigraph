@@ -4045,8 +4045,9 @@ node of the run to a row outside the group. Each line says whether the applied
 reversal takes the group off that edge or no run changes it. A repeated reversal exits 3
 too: the rows the first one put back no longer match the manifest.
 
-`reown-oauth-clients` exits 3, dry run or not, when it refuses a listed id, and
-nothing is written then. `reown-oauth-clients --reverse` exits 3 when it held a client.
+`reown-oauth-clients` and `backfill-snapshot-groups` exit 3, dry run or not,
+when they refuse a listed line, and nothing is written then.
+`reown-oauth-clients --reverse` exits 3 when it held a client.
 
 | Area | Verbs |
 |---|---|
@@ -4056,6 +4057,7 @@ nothing is written then. `reown-oauth-clients --reverse` exits 3 when it held a 
 | Groups | `create-group`, `group-member add\|remove\|set-role`, `define-group-role`, `bind-group-role`, `end-group-role-binding`, `group-roster` |
 | Passkeys and elevation | `passkey-enroll`, `list-passkeys`, `revoke-passkey`, `end-elevation`, `list-elevations`, `verify-confirmations` |
 | OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes`, `reown-oauth-clients` (and its `--reverse`) |
+| Prompt history | `backfill-snapshot-groups` (no reversal) |
 | Data hygiene | `delete-frames` |
 
 **`grant-role`: measure, then pick the variant.** The database decides which
@@ -4085,6 +4087,26 @@ audit row. It is required even when the row already holds an owner (a pending
 agent `POST /api/v1/agents` created holds its creator; name it again).
 `--owner` is refused for any other client type, which keeps the owner it was
 created with.
+
+**`backfill-snapshot-groups`: this cannot be undone.** A prompt snapshot with
+no recorded group is readable by admins only (migration 388). This verb
+records the group of listed past snapshots, and 388 then refuses to change or
+clear it, for every role. The list is a tab-separated file of
+`agent<TAB>folder<TAB>group` lines; the folder is matched exactly, and a line
+covers every group-less snapshot of that agent in that folder.
+
+1. `epigraph-operator backfill-snapshot-groups --list <file> --reason <text>`
+   (dry run). Check every `LINE`: `operator_will_read=yes` means the agent's
+   human operator writes the group, and will read the snapshots once they are
+   recorded. `ALREADY-SET` snapshots are never changed. A line with an
+   unknown or inactive group, the world or seed group, or no matching
+   snapshot is `REFUSED`, and the run then writes nothing (exit 3).
+2. Read the `ADMIN-ONLY` lines: the snapshots the list does not cover. 388 has
+   no place to record that one is admin-only on purpose, so note the decision
+   where the run is recorded.
+3. The same with `--apply --confirm-count <N> --manifest-out <new file>`. One
+   transaction, one `operator.snapshot_groups_recorded` audit row. The
+   manifest is a record, not an undo.
 
 ## 10. Elevation (migrations 124–132)
 

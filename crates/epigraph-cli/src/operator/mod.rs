@@ -325,6 +325,7 @@ pub mod arm;
 pub mod author_orcid_report;
 pub mod authority_scope;
 pub mod backfill_markers;
+pub mod backfill_snapshot_groups;
 pub mod bind;
 pub mod binding_client;
 pub mod clear_belief_cache;
