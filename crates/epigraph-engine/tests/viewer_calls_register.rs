@@ -185,7 +185,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "admin_cascade.rs",
         "apply_after_widening",
-        &["failed", "record_belief"],
+        &["failed", "failed", "failed", "record_belief"],
     ),
     // maintenance: the un-mark's revert record and open
     // cascades, and the caller's precondition (`UnmarkPrecondition::check`,
