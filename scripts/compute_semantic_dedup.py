@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Regenerate semantic-dedup.json from current claim embeddings.
 
-Pairs every embedded claim with its top-k nearest neighbours via the
+The snapshot holds public claims only. It is a file, read without a viewer, so
+every id, label and count in it comes from claims every viewer may read
+(`theme_lib.public_label_source`, the rule for stored labels). Other claims are
+neither listed, counted, nor used to link two public ones.
+
+Pairs every embedded public claim with its top-k nearest neighbours via the
 existing HNSW index on `claims.embedding`, filters to cosine similarity
 ≥ threshold, builds connected components via union-find, and writes a
 JSON snapshot in the shape epigraph-gui consumes.
@@ -48,6 +53,7 @@ import psycopg2
 import psycopg2.extras
 
 from maintenance_dsn import maintenance_dsn
+from theme_lib import not_intake_owned, public_label_source
 
 
 class UnionFind:
@@ -90,12 +96,16 @@ def collect_pairs(
     limit: int | None,
     progress_every: int,
 ) -> tuple[UnionFind, int]:
-    """Walk every embedded claim, pull its top-k nearest, union pairs above threshold."""
+    """Walk every embedded public claim, pull its top-k nearest public ones,
+    union pairs above threshold."""
     distance_cap = 1.0 - threshold
 
     # Count first, both for progress and for n_claims in the snapshot.
     with conn.cursor() as cur:
-        cur.execute("SELECT count(*) FROM claims WHERE embedding IS NOT NULL")
+        cur.execute(
+            "SELECT count(*) FROM claims c "
+            f"WHERE c.embedding IS NOT NULL AND {public_label_source('c')}"
+        )
         n_claims = cur.fetchone()[0]
     if limit is not None:
         n_claims = min(n_claims, limit)
@@ -106,7 +116,8 @@ def collect_pairs(
     with conn.cursor(name="claim_walk") as walker:
         walker.itersize = 500
         walker.execute(
-            "SELECT id::text FROM claims WHERE embedding IS NOT NULL ORDER BY id"
+            "SELECT c.id::text FROM claims c "
+            f"WHERE c.embedding IS NOT NULL AND {public_label_source('c')} ORDER BY c.id"
         )
 
         with conn.cursor() as q:
@@ -116,19 +127,27 @@ def collect_pairs(
                 # CTE materialises the target embedding once, then the ORDER BY
                 # can use the HNSW index on `claims.embedding`. The earlier JOIN
                 # form looked like a cross-join to the planner and scanned all
-                # 391k rows per claim.
+                # 391k rows per claim. For the same reason only the plain column
+                # test of `public_label_source` is inside the LIMIT, where rows
+                # it drops take no top-k slot; its intake lookups run on the
+                # rows that come out.
                 q.execute(
-                    """
+                    f"""
                     WITH t AS (
                         SELECT embedding FROM claims WHERE id = %s::uuid
                     )
-                    SELECT n.id::text,
-                           n.embedding <=> (SELECT embedding FROM t) AS dist
-                      FROM claims n
-                     WHERE n.embedding IS NOT NULL
-                       AND n.id != %s::uuid
-                  ORDER BY n.embedding <=> (SELECT embedding FROM t)
-                     LIMIT %s
+                    SELECT n.id::text, n.dist
+                      FROM (
+                        SELECT c.id, c.owner_group_id,
+                               c.embedding <=> (SELECT embedding FROM t) AS dist
+                          FROM claims c
+                         WHERE c.embedding IS NOT NULL
+                           AND c.visibility = 'public'
+                           AND c.id != %s::uuid
+                      ORDER BY c.embedding <=> (SELECT embedding FROM t)
+                         LIMIT %s
+                      ) n
+                     WHERE {not_intake_owned('n')}
                     """,
                     (claim_id, claim_id, top_k),
                 )
@@ -155,11 +174,13 @@ def collect_pairs(
 def materialize_groups(
     conn, uf: UnionFind, min_members: int = 2
 ) -> tuple[list[dict], int, int]:
-    """Promote each multi-member component to a group dict (rep + label + members)."""
+    """Promote each multi-member component to a group dict (rep + label + members).
+
+    Returns (groups, number of groups, claims in them), counted over the groups
+    returned: a claim no longer public by the time its text is read is left out.
+    """
     components = uf.components()
     multi = {root: members for root, members in components.items() if len(members) >= min_members}
-    n_groups = len(multi)
-    n_dup_claims = sum(len(m) for m in multi.values())
 
     if not multi:
         return [], 0, 0
@@ -171,7 +192,7 @@ def materialize_groups(
 
     with conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT c.id::text,
                    substring(c.content for 200) AS label,
                    c.created_at,
@@ -180,6 +201,7 @@ def materialize_groups(
                    COALESCE((SELECT count(*) FROM edges WHERE source_id = c.id OR target_id = c.id), 0) AS edge_count
               FROM claims c
              WHERE c.id = ANY(%s::uuid[])
+               AND {public_label_source('c')}
             """,
             (all_ids,),
         )
@@ -220,7 +242,7 @@ def materialize_groups(
 
     # Largest-first matches the layout of the existing snapshot.
     groups.sort(key=lambda g: -len(g["members"]))
-    return groups, n_groups, n_dup_claims
+    return groups, len(groups), sum(len(g["members"]) for g in groups)
 
 
 def main() -> int:

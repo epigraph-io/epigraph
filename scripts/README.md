@@ -179,7 +179,10 @@ embedding-similarity snapshot the GUI uses to collapse semantically
 equivalent claims at viz time, and that `fuzzy_dedup_claims.py`
 consumes for backend dedup.
 
-Walks every embedded claim, pulls its top-k nearest neighbours via the
+The snapshot holds public claims only, so `fuzzy_dedup_claims.py` marks no
+others from it.
+
+Walks every embedded public claim, pulls its top-k nearest public neighbours via the
 `idx_claims_embedding_hnsw_cosine` HNSW index, filters to cosine
 similarity ≥ threshold, builds connected components via union-find,
 and writes the snapshot atomically.
