@@ -7,11 +7,13 @@
 # step 10). Replace ExecStart with your alert command, one that sends the unit
 # name and its last journal lines (journalctl -u %i -n 50) through a mail or
 # chat path whose delivery you have verified end to end. An alert nobody
-# receives is no alert.
+# receives is no alert. It runs as root, so only root may write the command.
 #
 # It fires on every failed run, and the jobs that use it run as often as every
-# five minutes and keep failing until someone acts: let the command hold back
-# repeats for one unit, not the unit's OnFailure=.
+# five minutes and keep failing until someone acts. Let the command, not the
+# unit's OnFailure=, hold back repeats: send a unit's first failure at once, then
+# at most one alert for that unit every 6 hours. Never hold back
+# epigraph-verify-confirmations.service: every failed run of it is sent.
 
 [Unit]
 Description=Alert: %i failed

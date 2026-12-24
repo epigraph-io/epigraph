@@ -1009,12 +1009,18 @@ fn deploy_md_points_at_the_units() {
         "epigraph-hallucination-orphans",
         "epigraph-backup-status",
         "epigraph-backup-check",
+        SWEEP_LOCK,
     ] {
         assert!(
             flat.contains(&format!("`{name}.example`")),
             "docs/deploy.md never names the template {name}.example"
         );
     }
+    // The script refuses without this file, so the runbook must create it.
+    assert!(
+        flat.contains(&format!("/dev/null {SWEEP_LOCK_FILE} ```")),
+        "docs/deploy.md does not create {SWEEP_LOCK_FILE}"
+    );
 }
 
 #[test]

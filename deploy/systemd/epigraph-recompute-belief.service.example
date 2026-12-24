@@ -25,9 +25,10 @@
 # either fails. epigraph-backup-check (shipped beside this file) reads the
 # status file that epigraph-backup-status.timer keeps as root, so this user
 # needs no access to the backup tool: install and enable that timer first, or
-# every run is refused. Do not replace it with --no-backup-check. Each run with work writes its wave file to the state directory
-# (`restore_belief_cache --from <file>` undoes that run); nothing prunes those
-# files, so add a retention (systemd-tmpfiles, say).
+# every run is refused. Do not replace it with --no-backup-check. Each run with
+# work writes its wave file to the state directory (`restore_belief_cache --from
+# <file>` undoes that run); nothing prunes those files, so add a retention
+# (systemd-tmpfiles, say).
 
 [Unit]
 Description=EpiGraph belief recompute queue drain
