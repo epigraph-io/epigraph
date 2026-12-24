@@ -28,7 +28,8 @@
 //! Each secret key is read from the file named by its `--<name>-file` option,
 //! or from standard input when that is `-`. A process's arguments are readable
 //! by other local users, so the options that carry a key itself still work but
-//! print a warning on stderr.
+//! print a warning on stderr. So does a key file that the group or every local
+//! user may read.
 
 use std::fmt;
 use std::io::Read;
@@ -202,6 +203,25 @@ fn shown_path(path: &Path) -> String {
     text.into_owned()
 }
 
+/// Warn, without refusing, when the group or every local user may read a
+/// secret's file.
+#[cfg(unix)]
+fn warn_if_others_can_read(flag: &str, path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).map_or(0, |m| m.permissions().mode());
+    if mode & 0o044 != 0 {
+        eprintln!(
+            "epigraph-group: warning: the {flag}-file {} can be read by other local users \
+             (mode {:03o}). Restrict it with chmod 600.",
+            shown_path(path),
+            mode & 0o777
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_others_can_read(_flag: &str, _path: &Path) {}
+
 /// The hex text of one secret, from its file (or standard input) or from the
 /// deprecated argument, which is warned about. `flag` is the argument's name;
 /// no message carries the value.
@@ -222,8 +242,12 @@ fn read_secret(flag: &str, arg: Option<String>, file: Option<PathBuf>) -> Result
                 .map_err(|e| format!("reading {flag}-file from standard input: {e}"))?;
             Ok(text)
         }
-        (None, Some(path)) => std::fs::read_to_string(&path)
-            .map_err(|e| format!("reading {flag}-file {}: {e}", shown_path(&path))),
+        (None, Some(path)) => {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("reading {flag}-file {}: {e}", shown_path(&path)))?;
+            warn_if_others_can_read(flag, &path);
+            Ok(text)
+        }
         // clap refuses both of these before `run` is reached.
         (None, None) => Err(format!("supply {flag}-file")),
         (Some(_), Some(_)) => Err(format!("give {flag} or {flag}-file, not both")),

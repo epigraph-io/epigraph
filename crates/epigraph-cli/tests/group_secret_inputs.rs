@@ -71,11 +71,20 @@ fn run(args: &[&str], stdin: &str) -> Out {
     }
 }
 
-/// `hex` in a file of its own, with the trailing newline an editor leaves.
+/// `hex` in a file of its own that only its owner may read, with the trailing
+/// newline an editor leaves.
 fn key_file(dir: &Path, name: &str, hex: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, format!("{hex}\n")).expect("write key file");
+    #[cfg(unix)]
+    set_mode(&path, 0o600);
     path
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
 }
 
 fn public_of(secret: [u8; 32]) -> String {
@@ -343,6 +352,33 @@ fn a_key_given_as_the_file_name_is_not_echoed() {
             );
             let said = format!("{}{}", out.stdout, out.stderr).to_lowercase();
             assert!(!said.contains("abababab"), "{option} {given:?}: {said}");
+        }
+    }
+}
+
+/// A key file the group or every local user may read still works, with a
+/// warning that names the file and not the key.
+#[cfg(unix)]
+#[test]
+fn a_key_file_others_can_read_is_warned_about_and_still_read() {
+    let dir = Scratch::new();
+    let key = hex::encode([7u8; 32]);
+    let file = key_file(dir.path(), "base", &key);
+    let path = file.to_str().expect("UTF-8 path");
+    for (mode, warned) in [(0o600, false), (0o400, false), (0o640, true), (0o604, true)] {
+        set_mode(&file, mode);
+        let out = run(&["epoch-key", "--epoch", "3", "--base-key-file", path], "");
+        assert!(out.ok, "mode {mode:o}: {}", out.stderr);
+        if warned {
+            assert!(
+                out.stderr.contains("warning: the --base-key-file")
+                    && out.stderr.contains(path)
+                    && !out.stderr.contains(&key),
+                "mode {mode:o}: {}",
+                out.stderr
+            );
+        } else {
+            assert_eq!(out.stderr, "", "mode {mode:o}");
         }
     }
 }
