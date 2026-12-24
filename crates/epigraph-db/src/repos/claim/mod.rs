@@ -1045,6 +1045,13 @@ pub struct DedupRepair {
     /// The canonical has an in-force `decomposes_to` out-edge, so nothing was
     /// pooled onto it.
     pub canonical_is_compound: bool,
+    /// The duplicate, when it was a COMPOUND before the repair moved or
+    /// retracted its `decomposes_to` edges. The repair leaves it none, so its
+    /// role cannot be read afterwards; the belief cascade keeps its cache as
+    /// it keeps every compound's (backlog 34ce3bac), for the un-mark.
+    pub compound_duplicate: Option<Uuid>,
+    /// This is the reversal of a repair ([`DedupReversal::as_repair`]).
+    pub is_reversal: bool,
     /// What the repair changed, with the before-state an un-mark needs. It
     /// names other writers' rows, so it is persisted only where a privileged
     /// session reads it (the administrative cascade's applied audit row),
@@ -1229,6 +1236,7 @@ impl DedupReversal {
         DedupRepair {
             stale_claims: self.stale_claims.clone(),
             resourced_edges: self.resourced_back.clone(),
+            is_reversal: true,
             ..DedupRepair::default()
         }
     }

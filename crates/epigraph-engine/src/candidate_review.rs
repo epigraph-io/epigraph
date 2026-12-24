@@ -218,6 +218,7 @@ async fn wire_and_refold(
             &edge.relationship,
             agent_id,
             TargetRefold::Deferred,
+            None,
         )
         .await;
         if let Some(w) = wire {

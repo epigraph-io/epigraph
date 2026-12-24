@@ -1615,6 +1615,10 @@ async fn repair_marked_duplicate(
     // That incoming retarget can move a workflow's `executes` edge onto the
     // canonical's step lineage: serialize with an `evolve_step` of it first.
     lock_repoint_destination(&mut *conn, canon_uuid).await?;
+    // The duplicate's role, before any edge below moves or is retracted.
+    let compound_duplicate = crate::repos::claim_role::is_compound_by_definer(&mut *conn, dup_uuid)
+        .await?
+        .then_some(dup_uuid);
     let frozen = non_public_frozen_relationships(&mut *conn, dup_uuid).await?;
     // Agents' authorship of the duplicate and act-marked edges stay on it
     // (ruling R-133, as in `migrate_superseded_edges`), and so do the
@@ -2406,6 +2410,8 @@ async fn repair_marked_duplicate(
         rekeyed_bbas,
         live_rows_left_on_duplicate,
         canonical_is_compound,
+        compound_duplicate,
+        is_reversal: false,
         revert: DedupRevert {
             identity_edge,
             retracted_edges: deleted_edge_ids_for_revert,
