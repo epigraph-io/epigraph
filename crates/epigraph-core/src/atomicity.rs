@@ -130,7 +130,9 @@ fn ends_screen_abbreviation(chars: &[char], dot: usize) -> bool {
 }
 
 /// Capitalised words whose following single letter is a name of its own
-/// (`Group B.`, `Vitamin D.`), so a `.` after that letter ends a sentence.
+/// (`Group B.`, `Vitamin D.`), so a `.` after that letter ends a sentence. Only
+/// a second guard: [`ends_middle_initial`] already asks for evidence that a
+/// person is named.
 const LETTER_LABEL_WORDS: [&str; 16] = [
     "appendix",
     "arm",
@@ -150,39 +152,72 @@ const LETTER_LABEL_WORDS: [&str; 16] = [
     "vitamin",
 ];
 
+/// Titles that say a person follows.
+const PERSON_TITLES: [&str; 6] = ["dr", "prof", "professor", "mr", "mrs", "ms"];
+
+/// Most initials [`ends_middle_initial`] walks back over. A longer run is not
+/// a name.
+const MAX_INITIALS: usize = 4;
+
 /// Words that open a sentence far more often than they are a surname.
 const SENTENCE_OPENERS: [&str; 16] = [
     "a", "after", "all", "an", "both", "but", "for", "however", "in", "it", "no", "the", "these",
     "they", "this", "we",
 ];
 
-/// Whether the `.` at `chars[dot]` ends a MIDDLE initial (`Ada B. Clarke`,
+/// Whether the `.` at `chars[dot]` ends a MIDDLE initial (`Dr. Ada B. Clarke`,
 /// `Ada B. C. Dunne`): one capital letter between a capitalised name and a
-/// capitalised word or another initial.
+/// capitalised word or another initial, WITH evidence that a person is named.
+/// The evidence is a [`PERSON_TITLES`] word right before the name, or a second
+/// initial.
 ///
-/// It errs toward keeping the boundary. A unit or symbol (`300 K. The`), an
-/// initial after a lower-case word (`by J. Smith`), a [`LETTER_LABEL_WORDS`]
-/// name, a [`SENTENCE_OPENERS`] word after it, and a name that is the first
-/// word of the text (`Compound B. Yields fell`) all still cut.
+/// Without it the boundary stays, because `Plan B. Costs doubled` has the same
+/// shape as a name: so `the Batch B.`, `heated by Kiln A.`, and also `by Ada B.
+/// Clarke`, all cut. So do a unit or symbol (`300 K. The`), an initial after a
+/// lower-case word, a [`LETTER_LABEL_WORDS`] name, a [`SENTENCE_OPENERS`] word
+/// after it, a name that opens the text, and a run of more than
+/// [`MAX_INITIALS`] initials.
 fn ends_middle_initial(chars: &[char], dot: usize) -> bool {
-    if dot < 3 || !chars[dot - 1].is_uppercase() || chars[dot - 2] != ' ' {
+    let is_initial = |dot: usize| {
+        dot >= 3
+            && chars[dot] == '.'
+            && chars[dot - 1].is_uppercase()
+            && chars[dot - 2] == ' '
+            && chars[dot - 3] != ' '
+    };
+    // Where the word that ends before `end` starts.
+    let word_start = |end: usize| {
+        chars[..end]
+            .iter()
+            .rposition(|c| !c.is_alphabetic())
+            .map_or(0, |p| p + 1)
+    };
+    let text = |from: usize, to: usize| chars[from..to].iter().collect::<String>().to_lowercase();
+
+    // Back over the initials before this one, to the end of the name.
+    let mut first = dot;
+    let mut initials = 0;
+    while is_initial(first) {
+        initials += 1;
+        if initials > MAX_INITIALS {
+            return false;
+        }
+        first -= 3;
+        if chars[first] != '.' {
+            break;
+        }
+    }
+    let name_end = first + 1;
+    if initials == 0 || chars[first] == '.' {
         return false;
     }
-    let word_end = dot - 2;
-    // An initial before this one: the name is the word before that.
-    if chars[word_end - 1] == '.' {
-        return ends_middle_initial(chars, word_end - 1);
-    }
-    let mut start = word_end;
-    while start > 0 && chars[start - 1].is_alphabetic() {
-        start -= 1;
-    }
-    let name = &chars[start..word_end];
+    let start = word_start(name_end);
+    let name = &chars[start..name_end];
     if start == 0
         || name.len() < 2
         || !name[0].is_uppercase()
         || !name[1..].iter().all(|c| c.is_lowercase())
-        || LETTER_LABEL_WORDS.contains(&name.iter().collect::<String>().to_lowercase().as_str())
+        || LETTER_LABEL_WORDS.contains(&text(start, name_end).as_str())
     {
         return false;
     }
@@ -191,8 +226,25 @@ fn ends_middle_initial(chars: &[char], dot: usize) -> bool {
         .skip_while(|c| c.is_whitespace())
         .take_while(|c| c.is_alphabetic())
         .collect();
-    next.chars().next().is_some_and(char::is_uppercase)
-        && !SENTENCE_OPENERS.contains(&next.to_lowercase().as_str())
+    if !next.starts_with(char::is_uppercase)
+        || SENTENCE_OPENERS.contains(&next.to_lowercase().as_str())
+    {
+        return false;
+    }
+    // Another initial right after this one counts as the second.
+    let another_follows = next.chars().count() == 1
+        && chars[dot + 1..]
+            .iter()
+            .skip_while(|c| c.is_whitespace())
+            .nth(1)
+            == Some(&'.');
+    let mut lead_end = start - 1;
+    if chars[start - 1] == ' ' && lead_end > 0 && chars[lead_end - 1] == '.' {
+        lead_end -= 1; // `Dr. Ada B. Clarke`
+    }
+    initials > 1
+        || another_follows
+        || PERSON_TITLES.contains(&text(word_start(lead_end), lead_end).as_str())
 }
 
 /// [`sentence_count`], or with `skip_abbreviations` the screen's count, which
@@ -280,8 +332,9 @@ pub struct ConjunctScreen {
     /// Sentences, by [`sentence_count`]'s boundaries except one right after
     /// a common abbreviation (`Sec.`, `Fig.`, `Eq.`, `Ref.`, `e.g.`, `i.e.`,
     /// `et al.`, `vs.`, `approx.` and a few more): `"As shown in Sec. III, X
-    /// holds."` is one sentence here. Neither does a middle initial
-    /// (`Ada B. Clarke`) end one. [`sentence_count`] itself, and so
+    /// holds."` is one sentence here. Neither does a middle initial end one
+    /// where a person is clearly named (`Dr. Ada B. Clarke`,
+    /// `Ada B. C. Dunne`). [`sentence_count`] itself, and so
     /// [`looks_atomic`], still cut there.
     ///
     /// 0 for a text that is only a title: a Markdown heading line that reads as
@@ -1539,8 +1592,10 @@ mod tests {
     #[test]
     fn a_middle_initial_does_not_end_a_sentence() {
         for t in [
-            "The letter from Ada B. Clarke is from the late 1970s.",
+            "The letter from Prof. Ada B. Clarke is from the late 1970s.",
             "The kiln was designed by Ada B. C. Dunne in Leeds.",
+            "The kiln of Ada B. C. Dunne stands in Leeds.",
+            "The panel heard Dr. Ada B. Clarke at noon.",
         ] {
             assert_eq!(screen(t).conjunct_count, 1, "{t:?}: {:?}", screen(t));
             assert!(sentence_count(t) > 1, "`looks_atomic`'s count is unchanged");
@@ -1557,6 +1612,67 @@ mod tests {
         ] {
             assert_eq!(screen(t).sentences, 2, "{t:?}");
         }
+    }
+
+    #[test]
+    fn a_label_letter_ends_its_sentence() {
+        for t in [
+            "The trial used the Batch B. Yields fell.",
+            "We ran Reactor A. Pressure stayed flat.",
+            "The buyer chose Option C. Delivery slipped.",
+            "Tenants moved into Building D. Rents rose.",
+            "The parties signed Schedule B. Payment is due in May.",
+            "The court admitted Exhibit C. Counsel objected.",
+            "Subjects joined Cohort B. Mortality doubled.",
+            "The board adopted Plan B. Costs doubled.",
+            "The error came from Module C. Restarting cleared it.",
+            "Losses rose in Zone A. Workers left.",
+            "The film was grown on Substrate A. Dewetting followed.",
+            "The defendant is Company X. Damages were denied.",
+            // Labels no list holds: nothing says a person is named.
+            "Guests moved to Pavilion B. Musicians followed.",
+            "The crew sealed Hatch C. Flooding stopped.",
+            // Where a name could stand, but nothing says so.
+            "The gas was heated by Kiln A. Pressure stayed flat.",
+            "The deed was signed by Ada B. Rents rose.",
+        ] {
+            assert_eq!(screen(t).sentences, 2, "{t:?}");
+        }
+    }
+
+    /// `see Ada B. B. … Clarke`, `bytes` long.
+    fn run_of_initials(bytes: usize) -> String {
+        format!("see Ada {}Clarke", "B. ".repeat(bytes / 3))
+    }
+
+    #[test]
+    fn a_long_run_of_initials_needs_little_stack() {
+        let sentences = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| screen(&run_of_initials(64 * 1024)).sentences)
+            .expect("spawn")
+            .join()
+            .expect("the screen must not exhaust the stack");
+        assert!(sentences > 1, "a run this long is not a name");
+    }
+
+    #[test]
+    fn time_grows_linearly_with_a_run_of_initials() {
+        let best = |bytes: usize| {
+            let text = run_of_initials(bytes);
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(count_sentences(&text, true));
+                    start.elapsed()
+                })
+                .min()
+                .expect("five runs")
+        };
+        // 8 times the text: about 8 times the work, 64 times if each initial
+        // walked back over all the others.
+        let (short, long) = (best(32 * 1024), best(256 * 1024));
+        assert!(long < short * 24, "{short:?} -> {long:?}");
     }
 
     /// Single assertions in the shapes that made up most of a 50-atom sample
