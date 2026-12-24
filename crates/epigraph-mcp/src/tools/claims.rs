@@ -1502,6 +1502,19 @@ pub async fn update_with_evidence(
     params: UpdateWithEvidenceParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
+    // The claim ROW (its labels, its truth_value) is written under
+    // `claims:write`, as on REST (PATCH /api/v1/claims/:id and .../labels),
+    // over and above the tool's own `evidence:write`. Stdio carries no token
+    // and has no scope gate. Labels are refused here, before any write
+    // (`write_identity` below may provision the caller's group); the
+    // truth_value write is left out and reported.
+    let may_write_claim = auth.is_none_or(|a| a.has_scope("claims:write"));
+    if !params.labels.is_empty() && !may_write_claim {
+        return Err(crate::errors::denied(
+            "Forbidden: tool 'update_with_evidence' requires scope 'claims:write' to add labels; \
+             nothing was written. Resubmit without `labels`, or with a token that has the scope.",
+        ));
+    }
     // Refused, not clamped, before the claim is resolved or anything written.
     let strength = crate::errors::unit_interval("strength", params.strength)?;
     // Two addressing modes, exactly one required: id-mode (`claim_id`) or
@@ -1772,12 +1785,14 @@ pub async fn update_with_evidence(
     // MIGRATION 114: on a public claim the caller does not own, neither update
     // runs (labels were refused above) and `truth_after` reports the unchanged
     // value. The recombined DS belief is still returned below.
-    let after_truth = if foreign_claim {
-        claim.truth_value
-    } else {
+    // A token without `claims:write` leaves the claim row alone the same way.
+    let truth_written = !foreign_claim && may_write_claim;
+    let after_truth = if truth_written {
         TruthValue::clamped(ds.pignistic_prob)
+    } else {
+        claim.truth_value
     };
-    if foreign_claim {
+    if !truth_written {
         tx.commit().await.map_err(internal_error)?;
     } else {
         ClaimRepository::update_truth_value_conn(
@@ -1857,6 +1872,14 @@ pub async fn update_with_evidence(
             after_truth.value()
         ));
     }
+    if !foreign_claim && !truth_written {
+        warnings.push(
+            "truth_value was not written: that needs scope claims:write, which this token does \
+             not have. The evidence and its BBA are stored, and belief, plausibility and \
+             pignistic_prob in this response include them."
+                .to_string(),
+        );
+    }
     // Migration 114: a non-owner refreshes a claim's cached belief only on the
     // frame the cache already carries, and seeds one only on `binary_truth`
     // when the claim has no cache at all. When that refused the write, the
@@ -1927,7 +1950,7 @@ pub async fn update_with_evidence(
         truth_before: before,
         pignistic_before: pre_pignistic,
         truth_after: after_truth.value(),
-        truth_written: !foreign_claim,
+        truth_written,
         evidence_owner: if foreign_claim {
             "writer"
         } else {

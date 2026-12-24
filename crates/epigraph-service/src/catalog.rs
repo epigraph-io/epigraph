@@ -278,6 +278,8 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // Makes ONE retracted BBA live again (ruling R-103), under the same
     // per-row rule as retract_bba (migration 184's un-retract definer).
     ("unretract_bba", "evidence:write"),
+    // Its writes to the claim row itself (labels, truth_value) also need
+    // `claims:write`, checked inside the tool (`tools/claims.rs`).
     ("update_with_evidence", "evidence:write"),
     // ─── claims:admin ──────────────────────────────────────────────────
     // Retirement withdraws an assertion another principal made (the matcher's,

@@ -165,6 +165,11 @@ pub const TWINS: &[Twin] = &[
     same("link_epistemic", "POST /api/v1/edges", EDGES),
     same("link_hierarchical", "POST /api/v1/edges/hierarchical", EDGES),
     same("patch_edge", "PATCH /api/v1/edges/:id", EDGES),
+    // The route stores the evidence and its edges and never writes the claim
+    // row. The tool also recombines the cached belief, and it writes the
+    // claim row (labels, truth_value) only with claims:write as well, the
+    // scope of PATCH /api/v1/claims/:id and .../labels
+    // (`epigraph-mcp/tests/update_with_evidence_claim_row_scope.rs`).
     same("update_with_evidence", "POST /api/v1/evidence", EVIDENCE),
     same("accept_group_invitation", "POST /api/v1/group-invitations/:id/accept", GROUPS),
     same("create_team_group", "POST /api/v1/groups/team", GROUPS),
