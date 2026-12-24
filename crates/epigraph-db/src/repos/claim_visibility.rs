@@ -1326,6 +1326,31 @@ impl ClaimRepository {
         .await?)
     }
 
+    /// Of `claim_ids`, the private ones whose owner group this SESSION does not
+    /// write (`epigraph_writable_groups()`). A public claim is never listed, nor
+    /// is one the session cannot read: the caller answers for that first.
+    ///
+    /// `POST /api/v1/analyses` asks it: an analysis that concludes on private
+    /// claims of several groups is owned by its agent's personal group
+    /// (migration 472), so its own row policy does not ask who writes theirs.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn private_claims_not_writable_on_session(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        Ok(sqlx::query_scalar::<_, Uuid>(
+            "SELECT c.id FROM claims c \
+              WHERE c.id = ANY($1) AND c.visibility <> 'public' \
+                AND (c.owner_group_id = ANY(public.epigraph_writable_groups())) IS NOT TRUE \
+              ORDER BY c.id",
+        )
+        .bind(claim_ids)
+        .fetch_all(&mut *conn)
+        .await?)
+    }
+
     /// After a widening act refolded `claim_id`'s cached belief for its new
     /// audience (`epigraph_engine::visibility_act`), set its `truth_value` to
     /// that refolded BetP (`pignistic_prob`, clamped to `[0, 1]`; NaN reads as

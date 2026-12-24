@@ -245,6 +245,11 @@ async fn a_revert_leaves_a_claim_another_decision_now_owns_alone(pool: PgPool) {
             .is_empty(),
         "and it must not claim in the audit trail to have moved a row it did not move"
     );
+    assert_eq!(
+        fx::items(&pool, plan).await[0].2,
+        "skipped",
+        "nor in the item's state"
+    );
 }
 
 /// A revert un-applies only the items this plan actually MOVED, not every item
@@ -331,6 +336,437 @@ async fn a_revert_unapplies_only_the_items_this_plan_actually_moved(pool: PgPool
             .is_empty(),
         "and no revert audit row may claim otherwise"
     );
+}
+
+/// A revert restores a row only while this plan's own move is the newest
+/// decision about it.
+///
+/// The claim is moved by one plan, published by its owner through the shipped
+/// publicize, and moved again by a second plan against the same group. It then
+/// stands exactly where the first plan put it, and it stands there by the
+/// second plan's decision. Reverting the first plan must leave it and say so;
+/// reverting the second puts it back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_leaves_a_claim_a_later_plan_moved(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "twice private").await;
+    let here = ("group".to_string(), world.target_group);
+
+    let (first, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    fx::run_plan(&pool, &world, &scoped, first, "applying").await;
+    fx::publicize(&pool, &world, claim).await;
+    let (second, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    fx::run_plan(&pool, &world, &scoped, second, "applying").await;
+    assert_eq!(fx::items(&pool, second).await[0].2, "applied");
+    assert_eq!(fx::tenancy(&pool, claim).await, here, "CALIBRATION");
+
+    let output = fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(
+        fx::tenancy(&pool, claim).await,
+        here,
+        "the second plan's decision stands"
+    );
+    assert_eq!(fx::plan_state(&pool, first).await, "reverted");
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(fx::items(&pool, first).await[0].2, "skipped");
+    assert!(fx::audit_pairs(&pool, first, claim, "item.revert")
+        .await
+        .is_empty());
+    assert_eq!(
+        fx::audit_pairs(&pool, first, claim, "item.skip")
+            .await
+            .len(),
+        1
+    );
+
+    let output = fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 0, "{output}");
+    assert_eq!(
+        fx::tenancy(&pool, claim).await.0,
+        "public",
+        "the plan that made the newest move can still be reverted"
+    );
+}
+
+/// The newest decision need not be a plan's. The owner publishes the claim and
+/// takes it back with the shipped acts, so it stands in the target group by the
+/// owner's choice, and the revert leaves it there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_leaves_a_claim_its_owner_took_back(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "taken back").await;
+    let control = viewer_fixture::seed_public_claim(&pool, world.actor, "untouched").await;
+    let here = ("group".to_string(), world.target_group);
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim, control]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    fx::publicize(&pool, &world, claim).await;
+    let outcome = fx::visibility_act(
+        &pool,
+        &world,
+        "SELECT outcome FROM public.epigraph_narrow_claims($1::uuid[], 'group', 'test')",
+        claim,
+    )
+    .await;
+    assert_eq!(outcome, "narrowed", "CALIBRATION");
+    assert_eq!(fx::tenancy(&pool, claim).await, here, "CALIBRATION");
+
+    let output = fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, claim).await, here);
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(
+        fx::tenancy(&pool, control).await.0,
+        "public",
+        "the claim nobody else decided about goes back"
+    );
+}
+
+/// A later plan that finds a claim already in the group covers it without
+/// moving it, and that is a decision too: while that plan stands, an older
+/// plan's revert leaves the claim. Reverting the covering plan first lifts it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_leaves_a_claim_a_later_plan_covers(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+
+    // Two rounds of the same history, reverted in the two possible orders.
+    let mut rounds = Vec::new();
+    for tag in ["older plan first", "covering plan first"] {
+        let shared = viewer_fixture::seed_public_claim(&pool, world.actor, tag).await;
+        let own = viewer_fixture::seed_public_claim(&pool, world.actor, &format!("{tag}, y")).await;
+        let (first, _) = fx::create_plan(&pool, &world, &[shared]).await;
+        fx::run_plan(&pool, &world, &scoped, first, "applying").await;
+        let (second, _) = fx::create_plan(&pool, &world, &[shared, own]).await;
+        let output = fx::run_plan(&pool, &world, &scoped, second, "applying").await;
+        assert_eq!(output["skipped"]["already_in_target"], 1, "CALIBRATION");
+        rounds.push((shared, own, first, second));
+    }
+
+    let (shared, own, first, second) = rounds[0];
+    let output = fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(fx::tenancy(&pool, shared).await, here);
+    fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, own).await.0, "public");
+    assert_eq!(
+        fx::tenancy(&pool, shared).await,
+        here,
+        "a plan gives back only what it moved"
+    );
+    fx::publicize(&pool, &world, shared).await;
+
+    let (shared, _, first, second) = rounds[1];
+    fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, shared).await, here, "CALIBRATION");
+    let output = fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 0, "{output}");
+    assert_eq!(fx::tenancy(&pool, shared).await.0, "public");
+}
+
+/// A covering plan counts until it is `reverted`, not only while it is
+/// `applied`: a run that failed after it reached the claim, or one that ended
+/// with drift, still covers it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_covering_plan_counts_until_it_is_reverted(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+
+    for state in ["failed", "applied_with_drift"] {
+        let claim = viewer_fixture::seed_public_claim(&pool, world.actor, state).await;
+        let (first, _) = fx::create_plan(&pool, &world, &[claim]).await;
+        fx::run_plan(&pool, &world, &scoped, first, "applying").await;
+        let (second, _) = fx::create_plan(&pool, &world, &[claim]).await;
+        let output = fx::run_plan(&pool, &world, &scoped, second, "applying").await;
+        assert_eq!(output["skipped"]["already_in_target"], 1, "CALIBRATION");
+        sqlx::query("UPDATE privatization_plans SET state = $2 WHERE id = $1")
+            .bind(second)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .expect("end the covering plan in the other state");
+
+        let output = fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+        assert_eq!(output["skipped"]["decided_later"], 1, "{state}: {output}");
+        assert_eq!(fx::tenancy(&pool, claim).await, here, "{state}");
+    }
+}
+
+/// A share is a decision of its own. The claim is moved into a team by a plan,
+/// set back into its author's own group with no record, as an operator's bulk
+/// tool does, and shared with the team by its author through the shipped act.
+/// The share is then the only record later than the plan's move.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_leaves_a_claim_its_owner_shared_with_the_team(pool: PgPool) {
+    let home = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let team = Uuid::new_v4();
+    let key: Vec<u8> = team.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind, created_at) \
+         VALUES ($1, 'team', 'did:epigraph:test-team:' || $1::text, $2, 'team', \
+                 now() - interval '48 hours')",
+    )
+    .bind(team)
+    .bind(&key)
+    .execute(&pool)
+    .await
+    .expect("seed the team");
+    // The home group's members too, so the share costs nobody their access.
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         SELECT $1, m.agent_id, ''::bytea, 0, 'admin' FROM group_memberships m \
+          WHERE m.group_id = $2",
+    )
+    .bind(team)
+    .bind(home.target_group)
+    .execute(&pool)
+    .await
+    .expect("seed the team's members");
+    let world = fx::World {
+        actor: home.actor,
+        target_group: team,
+    };
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "shared").await;
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    assert_eq!(fx::tenancy(&pool, claim).await.1, team, "CALIBRATION");
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(home.target_group)
+        .execute(&pool)
+        .await
+        .expect("re-own without a record");
+    let share = format!(
+        "SELECT outcome FROM public.epigraph_share_claims_with_team($1::uuid[], '{team}', 'test')"
+    );
+    let outcome = fx::visibility_act(&pool, &home, &share, claim).await;
+    assert_eq!(outcome, "shared", "CALIBRATION");
+    assert_eq!(fx::tenancy(&pool, claim).await.1, team, "CALIBRATION");
+
+    let output = fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(fx::tenancy(&pool, claim).await, ("group".to_string(), team));
+}
+
+/// An act whose transaction overlaps the apply batch counts as later than the
+/// batch's move.
+///
+/// The batch waits for the claim's row. The owner's transaction starts during
+/// that wait, queues behind the batch, and publishes the claim and takes it
+/// back once the batch has committed. Its events carry the time it STARTED,
+/// which is before the batch wrote its record, so a record stamped with the
+/// moment it was written would look like the newer of the two.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_that_overlaps_the_apply_counts_as_later(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "overlap").await;
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    let correlation = fx::dispatch(&pool, &world, plan, "applying").await;
+    let job = fx::apply_job(plan, world.actor, &correlation);
+
+    let mut hold = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(claim)
+        .execute(&mut *hold)
+        .await
+        .expect("hold the row");
+    let waiting = |n: i64| {
+        let pool = pool.clone();
+        async move {
+            for _ in 0..100 {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                      WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("read the waits");
+                if blocked >= n {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("CALIBRATION: {n} session(s) must be waiting for the row");
+        }
+    };
+    let owner = async {
+        waiting(1).await;
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query(
+            "SELECT set_config('epigraph.principal_id', $1, true), \
+                    set_config('epigraph.group_ids', $2, true), \
+                    set_config('epigraph.writable_group_ids', $2, true)",
+        )
+        .bind(world.actor.to_string())
+        .bind(world.target_group.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("stamp the session");
+        // Queue behind the batch, as an act on the same row does.
+        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(claim)
+            .execute(&mut *tx)
+            .await
+            .expect("wait for the row");
+        for (act, expected) in [
+            (
+                "epigraph_publicize_claims($1::uuid[], 'test')",
+                "publicized",
+            ),
+            (
+                "epigraph_narrow_claims($1::uuid[], 'group', 'test')",
+                "narrowed",
+            ),
+        ] {
+            let outcome: String = sqlx::query_scalar(&format!("SELECT outcome FROM public.{act}"))
+                .bind(vec![claim])
+                .fetch_one(&mut *tx)
+                .await
+                .expect("the act");
+            assert_eq!(outcome, expected, "CALIBRATION: the plan's move came first");
+        }
+        tx.commit().await.expect("commit the acts");
+    };
+    let release = async {
+        waiting(2).await;
+        hold.commit().await.expect("release the row");
+    };
+    let (applied, (), ()) = tokio::join!(fx::run_apply(&scoped, &job, 50), owner, release);
+    applied.expect("the apply must run to its end");
+    assert_eq!(fx::items(&pool, plan).await[0].2, "applied", "CALIBRATION");
+
+    let output = fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(
+        fx::tenancy(&pool, claim).await,
+        ("group".to_string(), world.target_group)
+    );
+}
+
+/// An apply moves only the rows that still stand where the preview froze them,
+/// so the pre-image of every row it moved is where the row came from. Whether a
+/// revert may still use that pre-image is a second question, which
+/// `a_revert_leaves_a_claim_a_later_plan_moved` asks.
+///
+/// Two rows are frozen `public`. Between the preview and the apply another
+/// decision takes one over (it is now private to another group) and re-owns the
+/// other while it stays public. Neither pre-image describes its row any more, so
+/// the apply must leave both alone and mark them `skipped`, and the revert,
+/// which consumes `applied` items, must leave them alone too. The third row is
+/// the control: it did not move, so the same plan applies and restores it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_leaves_a_row_that_changed_since_the_preview_alone(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+
+    let taken = viewer_fixture::seed_public_claim(&pool, world.actor, "taken over").await;
+    let reowned = viewer_fixture::seed_public_claim(&pool, world.actor, "re-owned public").await;
+    let control = viewer_fixture::seed_public_claim(&pool, world.actor, "unchanged").await;
+    let control_before = fx::tenancy(&pool, control).await;
+    let (plan, _) = fx::create_plan(&pool, &world, &[taken, reowned, control]).await;
+
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "h2-other").await;
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(taken)
+        .bind(other_group)
+        .execute(&pool)
+        .await
+        .expect("hand one claim to another group");
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(reowned)
+        .bind(other_group)
+        .execute(&pool)
+        .await
+        .expect("re-own the other while it stays public");
+    let taken_now = ("group".to_string(), other_group);
+    let reowned_now = ("public".to_string(), other_group);
+    assert_eq!(fx::tenancy(&pool, taken).await, taken_now, "CALIBRATION");
+    assert_eq!(
+        fx::tenancy(&pool, reowned).await,
+        reowned_now,
+        "CALIBRATION"
+    );
+
+    let correlation = fx::dispatch(&pool, &world, plan, "applying").await;
+    let result = fx::run_apply(&scoped, &fx::apply_job(plan, world.actor, &correlation), 50)
+        .await
+        .expect("apply");
+    assert_eq!(fx::tenancy(&pool, taken).await, taken_now);
+    assert_eq!(fx::tenancy(&pool, reowned).await, reowned_now);
+    assert_eq!(
+        fx::tenancy(&pool, control).await,
+        ("group".to_string(), world.target_group),
+        "CALIBRATION: the unchanged row must move, or the apply did nothing at all"
+    );
+    assert_eq!(
+        result.output["skipped"]["changed_since_preview"], 2,
+        "the job must report how many rows it left behind and why: {}",
+        result.output
+    );
+    // The plan itself says so too, to whoever reads it: `applied` alone would
+    // hide that one of its claims is still public.
+    let axum::Json(summary) = epigraph_api::routes::privatization::get_plan(
+        epigraph_api::middleware::bearer::ViewerExtractor(
+            epigraph_db::visibility::Viewer::resolve(&pool, world.actor)
+                .await
+                .expect("resolve the actor's viewer"),
+        ),
+        axum::extract::State(fx::split_state(&pool).await),
+        Some(axum::Extension(fx::auth_for(world.actor))),
+        axum::extract::Path(plan),
+    )
+    .await
+    .expect("read the plan");
+    assert_eq!(summary.state, "applied");
+    assert_eq!(
+        summary.skipped_by_reason,
+        Some([("changed_since_preview".to_string(), 2)].into())
+    );
+    assert_eq!(
+        summary.skipped_still_public,
+        Some(1),
+        "the re-owned claim is public; the taken one is private to another group"
+    );
+
+    let states: std::collections::BTreeMap<Uuid, String> = fx::items(&pool, plan)
+        .await
+        .into_iter()
+        .map(|(id, _, state)| (id, state))
+        .collect();
+    assert_eq!(states[&taken], "skipped");
+    assert_eq!(states[&reowned], "skipped");
+    assert_eq!(states[&control], "applied");
+    for id in [taken, reowned] {
+        assert!(
+            fx::audit_pairs(&pool, plan, id, "item.apply")
+                .await
+                .is_empty(),
+            "a row the plan did not move has no `item.apply` row"
+        );
+        assert_eq!(
+            fx::audit_pairs(&pool, plan, id, "item.skip").await.len(),
+            1,
+            "and one `item.skip` row"
+        );
+    }
+
+    let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
+    fx::run_revert(
+        &scoped,
+        &fx::revert_job(plan, world.actor, &correlation),
+        50,
+    )
+    .await
+    .expect("revert");
+    assert_eq!(fx::tenancy(&pool, taken).await, taken_now);
+    assert_eq!(fx::tenancy(&pool, reowned).await, reowned_now);
+    assert_eq!(fx::tenancy(&pool, control).await, control_before);
 }
 
 /// A `restrict` plan whose frozen set contains an already-encrypted claim is

@@ -1752,6 +1752,45 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "restrict_plan_items_conn",
+        "READ of `privatization_plan_items` joined to `claims`, then `restrict_claims_conn` over \
+         the rows that still carry their frozen pre-image. No `Viewer`, for \
+         `restrict_claims_conn`'s reason: a viewer predicate would report a row it hid as one that \
+         changed since the preview and leave it public. Runs in the apply batch's maintenance \
+         transaction; the ids it returns go to item states and audit rows, never to a response.",
+    ),
+    (
+        "privatization.rs",
+        "plan_conflicts_conn",
+        "READ of `privatization_plan_items` joined to `claims`: the plan's items another group \
+         privately owns. Unfiltered because a conflict the actor cannot read must still refuse or \
+         be counted; a filtered answer would let an `abort` plan proceed over exactly those rows. \
+         Its ids reach a response only through `visible_conflicts`, under the actor's `Viewer`.",
+    ),
+    (
+        "privatization.rs",
+        "public_items_of_other_groups_conn",
+        "READ of `privatization_plan_items` joined to `claims`: the plan's PUBLIC items another \
+         group owns, for the preview. Same connection as `plan_conflicts_conn`, in the plan's own \
+         transaction, and it returns public rows only. The response names them through \
+         `visible_conflicts`, under the actor's `Viewer`.",
+    ),
+    (
+        "privatization.rs",
+        "conflicts_not_administered_conn",
+        "READ of the group roster through `is_live_group_admin_conn`, and the same argument: it \
+         asks about the DISPATCHER on the maintenance connection. Returns a subset of its input.",
+    ),
+    (
+        "privatization.rs",
+        "judge_conflicts_conn",
+        "Composes `plan_conflicts_conn` and `conflicts_not_administered_conn` into the plan's \
+         apply verdict, for the apply route and the job handler's re-validation. Same connection \
+         and the same reason: a filtered verdict would clear a plan because its conflicts are \
+         hidden.",
+    ),
+    (
+        "privatization.rs",
         "restrict_plan_workflows_conn",
         "WRITE of `workflows.visibility` and `workflows.owner_group_id`: the plan half of \
          `restrict` (ruling R-98 Q8(a)), moving a PUBLIC row into the target group only when \
@@ -1780,11 +1819,29 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "privatization.rs",
         "restore_plan_workflows_conn",
-        "WRITE of `workflows` tenancy back to the pre-image the plan's own `item.apply` audit \
-         rows recorded, plus an `item.revert` audit row each. Only rows still carrying the \
-         plan's stamp are restored, the rule `restore_claims_conn` follows; a viewer predicate \
+        "WRITE of `workflows` tenancy back to the pre-image an `item.apply` audit row recorded: \
+         this plan's own, or an earlier plan's whose revert had to leave the row private over a \
+         claim this run put back. Plus an `item.revert` audit row each. Only rows still carrying \
+         the target group's stamp are restored, the rule `restore_claims_conn` follows; a viewer predicate \
          would narrow a revert to what somebody can already see. Runs in the revert handler's \
          maintenance transaction once every claim is back.",
+    ),
+    (
+        "privatization.rs",
+        "dispatch_superseded_conn",
+        "READ of one plan's `plan.dispatch` audit rows, for the job handler's maintenance \
+         transaction: was the plan dispatched again after the dispatch this job carries. Returns \
+         one boolean and no ids. A viewer predicate would hide the newer dispatch and let the \
+         older job decide the plan's state.",
+    ),
+    (
+        "privatization.rs",
+        "revertible_plan_items_conn",
+        "Row LOCK and a sort of the plan's own done items, for the revert's maintenance \
+         transaction. It decides which claims `restore_claims_conn` may write back, from the \
+         append-only audit and not from a value anybody can see, and returns ids only. A viewer \
+         predicate would drop a claim from every one of its three lists, so the revert would \
+         neither restore it nor report that it was left.",
     ),
     (
         "privatization.rs",
@@ -1813,6 +1870,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          number the 409 carries. Maintenance connection, because a filtered count would report \
          zero sealed items to a caller who cannot read them and permit a revert that then fails \
          `42501` mid-batch.",
+    ),
+    (
+        "privatization.rs",
+        "skipped_item_counts_conn",
+        "READ of `privatization_plan_items`, GROUPed by skip reason, with a count of the ones whose \
+         claim is public now. `item_state_counts_conn`'s argument: it serves the same block of \
+         `GET /plans/:id` on the actor's STAMPED app connection, whose 087 policy scopes the items, \
+         and it returns counts and no ids. The `claims` half counts public rows only, which every \
+         session reads.",
     ),
     (
         "privatization.rs",
@@ -2513,6 +2579,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          read filter and `epigraph_writable_groups()` the write test, so the question is what \
          the stamp may do, not what a viewer may see. Returns only ids the caller passed; its \
          one caller (`epigraph_engine::visibility_act`) refuses the act on any id it returns.",
+    ),
+    (
+        "claim_visibility.rs",
+        "private_claims_not_writable_on_session",
+        "READ, on the caller-STAMPED transaction that files an analysis, of which of the claims \
+         it concludes on are private to a group the SESSION does not write: row security on the \
+         stamped connection is the read filter and `epigraph_writable_groups()` the write test. \
+         Returns only ids the caller passed, each already read through its viewer; its one caller \
+         (`routes/crud.rs::create_analysis`) refuses on any id it returns.",
     ),
     (
         "security_event.rs",

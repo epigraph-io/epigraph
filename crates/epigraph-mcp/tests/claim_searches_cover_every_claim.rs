@@ -228,3 +228,95 @@ async fn a_truth_gate_leaves_out_a_compound(pool: PgPool) {
         assert_eq!(by_methodology(&server, &v, q).await, want, "method, {gate}");
     }
 }
+
+/// Make one row private to `group`, leaving its claim public.
+async fn narrow(pool: &PgPool, table: &str, id: Uuid, group: Uuid) {
+    let done = sqlx::query(&format!(
+        "UPDATE {table} SET visibility = 'group', owner_group_id = $2 WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("narrow the row");
+    assert_eq!(done.rows_affected(), 1);
+    let stands: bool = sqlx::query_scalar(&format!(
+        "SELECT visibility = 'group' AND owner_group_id = $2 FROM {table} WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("the row's tenancy");
+    assert!(stands, "{table}: the row is private to the group");
+}
+
+/// A public claim matches only by evidence, an evidence link and a trace the
+/// caller can read. One claim for each: its member finds it, a stranger to the
+/// group does not, and an untouched public claim is found by both.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_does_not_match_by_a_row_the_caller_cannot_read(pool: PgPool) {
+    let (member, group) = fixture::seed_agent_with_group(&pool, "filter-member").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "filter-stranger").await;
+    let mut made = Vec::new();
+    for (i, private) in [
+        None,
+        Some("evidence"),
+        Some("edges"),
+        Some("reasoning_traces"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = claim(&pool, member, &format!("filter {i}"), 0.5, 10 - i as i32).await;
+        let ev = evidence(&pool, id, "testimony").await;
+        link(&pool, ev, id, serde_json::json!(0.9)).await;
+        trace(&pool, id, "statistical").await;
+        if let Some(table) = private {
+            let row: Uuid = match table {
+                "evidence" => ev,
+                "edges" => sqlx::query_scalar("SELECT id FROM edges WHERE source_id = $1")
+                    .bind(ev)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("the link"),
+                _ => sqlx::query_scalar("SELECT trace_id FROM claims WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("the trace"),
+            };
+            narrow(&pool, table, row, group).await;
+        }
+        made.push(id);
+    }
+    let [open, by_evidence_row, by_link, by_trace] = made[..] else {
+        panic!("four claims");
+    };
+    let server = build_test_server(pool.clone());
+    let v = Viewer::resolve(&pool, stranger).await.expect("viewer");
+    let m = Viewer::resolve(&pool, member).await.expect("viewer");
+    let every = [by_trace, by_link, by_evidence_row, open];
+
+    let q = serde_json::json!({"evidence_type": "testimony"});
+    assert_eq!(by_evidence(&server, &m, q.clone()).await, every);
+    assert_eq!(
+        by_evidence(&server, &v, q).await,
+        [by_trace, by_link, open],
+        "private evidence matches nothing for a stranger"
+    );
+    let q = serde_json::json!({"evidence_type": "testimony", "min_strength": 0.5});
+    assert_eq!(by_evidence(&server, &m, q.clone()).await, every);
+    assert_eq!(
+        by_evidence(&server, &v, q).await,
+        [by_trace, open],
+        "nor does a private link's strength"
+    );
+    let q = serde_json::json!({"methodology": "statistical"});
+    assert_eq!(by_methodology(&server, &m, q.clone()).await, every);
+    assert_eq!(
+        by_methodology(&server, &v, q).await,
+        [by_link, by_evidence_row, open],
+        "nor a private trace"
+    );
+}
