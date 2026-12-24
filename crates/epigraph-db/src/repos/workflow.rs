@@ -4214,6 +4214,39 @@ impl WorkflowRepository {
         let follows = step_follows_among(&mut *conn, viewer, &steps).await?;
         Ok(Self::order_by_step_follows(&steps, &follows))
     }
+
+    /// The `(source, target, relationship)` of every `decomposes_to`,
+    /// `step_follows` and `phase_follows` edge between two of `members` that
+    /// `viewer` can see. `members` are the plan's targets the viewer can read,
+    /// so no unreadable claim's id goes in or comes out.
+    ///
+    /// Only edges in force: this read ESTABLISHES an order for a plan with no
+    /// stored one, and a retracted edge is a withdrawn statement. That differs
+    /// from the plan-order readers' walk, which also reads retracted
+    /// `step_follows` pairs.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn plan_structure_edges(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        members: &[Uuid],
+    ) -> Result<Vec<(Uuid, Uuid, String)>, DbError> {
+        let sql = viewer.splice(
+            "SELECT e.source_id, e.target_id, e.relationship FROM edges e \
+             WHERE e.relationship IN ('decomposes_to', 'step_follows', 'phase_follows') \
+               AND e.source_type = 'claim' AND e.target_type = 'claim' \
+               AND e.source_id = ANY($1) AND e.target_id = ANY($1) \
+               AND (e.valid_to IS NULL OR e.valid_to > now()) \
+               /* {EDGE_VISIBILITY:e} */",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid, String)>(&sql).bind(members);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        q.fetch_all(&mut *conn).await.map_err(DbError::from)
+    }
 }
 
 /// The lineage head of each `canonical_name` in `rows`: its highest
