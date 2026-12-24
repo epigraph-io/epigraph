@@ -57,7 +57,9 @@ impl StructureKind {
     }
 }
 
-/// One structure edge in force between two readable members of the plan.
+/// One structure edge in force between two readable members of the plan. The
+/// repository read names the member for a `decomposes_to` edge that an
+/// `evolve_step` moved onto a later version of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StructureEdge {
     pub source: Uuid,

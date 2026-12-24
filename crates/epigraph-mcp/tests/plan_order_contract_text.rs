@@ -166,7 +166,8 @@ fn get_workflow_plan_names_chain_order_outside_the_digest() {
 fn a_reconstructed_order_is_described_as_no_frozen_plan() {
     let d = description("get_workflow_plan");
     for needle in [
-        "When no executes edge you see has a plan_index, items is empty and reconstructed holds",
+        "When no executes edge you see has a plan_index and you can read a live target, items is \
+         empty and reconstructed holds",
         "unresolved_reasons and no items when those edges do not fix one order",
         "It is not the frozen plan, has no digest",
         "start_workflow_run on it starts a run with wfd1 null",

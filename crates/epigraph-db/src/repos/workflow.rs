@@ -4225,27 +4225,73 @@ impl WorkflowRepository {
     /// from the plan-order readers' walk, which also reads retracted
     /// `step_follows` pairs.
     ///
+    /// # An evolved step
+    ///
+    /// `evolve_step(supersedes)` leaves `executes` and the two chain
+    /// relationships on the frozen step but moves its `decomposes_to` edges
+    /// onto the new version (`STEP_LINEAGE_FROZEN_RELATIONSHIPS`). So a
+    /// `decomposes_to` end on another claim of a member's step lineage, which
+    /// the viewer must be able to read, is returned as that member. A lineage
+    /// with two members in the plan is not mapped: which one the edge belonged
+    /// to is not recorded. The chain relationships are read on members only.
+    ///
     /// # Errors
-    /// Returns `DbError` if the query fails.
+    /// Returns `DbError` if a query fails.
     pub async fn plan_structure_edges(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         members: &[Uuid],
     ) -> Result<Vec<(Uuid, Uuid, String)>, DbError> {
         let sql = viewer.splice(
-            "SELECT e.source_id, e.target_id, e.relationship FROM edges e \
-             WHERE e.relationship IN ('decomposes_to', 'step_follows', 'phase_follows') \
-               AND e.source_type = 'claim' AND e.target_type = 'claim' \
-               AND e.source_id = ANY($1) AND e.target_id = ANY($1) \
-               AND (e.valid_to IS NULL OR e.valid_to > now()) \
-               /* {EDGE_VISIBILITY:e} */",
+            "SELECT h.id, c.id FROM claims c \
+             JOIN claims h ON h.step_lineage_id = c.step_lineage_id \
+             WHERE c.id = ANY($1) AND h.id <> c.id \
+               /* {VISIBILITY:c} */ /* {VISIBILITY:h} */",
             2,
         );
-        let mut q = sqlx::query_as::<_, (Uuid, Uuid, String)>(&sql).bind(members);
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid)>(&sql).bind(members);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        q.fetch_all(&mut *conn).await.map_err(DbError::from)
+        let versions: Vec<(Uuid, Uuid)> = q.fetch_all(&mut *conn).await?;
+
+        let mut member_of: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+        for (version, member) in versions {
+            member_of
+                .entry(version)
+                .and_modify(|m| *m = None)
+                .or_insert(Some(member));
+        }
+        // Last, so a member is always itself.
+        member_of.extend(members.iter().map(|m| (*m, Some(*m))));
+        let ends: Vec<Uuid> = member_of
+            .iter()
+            .filter_map(|(id, member)| member.map(|_| *id))
+            .collect();
+
+        let sql = viewer.splice(
+            "SELECT e.source_id, e.target_id, e.relationship FROM edges e \
+             WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
+               AND ((e.relationship = 'decomposes_to' \
+                     AND e.source_id = ANY($1) AND e.target_id = ANY($1)) \
+                 OR (e.relationship IN ('step_follows', 'phase_follows') \
+                     AND e.source_id = ANY($2) AND e.target_id = ANY($2))) \
+               AND (e.valid_to IS NULL OR e.valid_to > now()) \
+               /* {EDGE_VISIBILITY:e} */",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid, String)>(&sql)
+            .bind(&ends)
+            .bind(members);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let member = |id: &Uuid| member_of.get(id).copied().flatten();
+        Ok(q.fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .filter_map(|(source, target, rel)| Some((member(&source)?, member(&target)?, rel)))
+            .collect())
     }
 }
 

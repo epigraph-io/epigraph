@@ -1994,12 +1994,16 @@ executes edges (e.g. a plan whose items are all private to a group you are not
 in; a mixed public/private plan reads with gaps).
 
 **A plan with no `plan_index` at all.** When no `executes` edge the caller sees
-carries a `plan_index` (a workflow stored without them), `items` is empty,
-every live edge is counted in `unindexed_edges` and `digest_echo` is null. The
+carries a `plan_index` (a workflow stored without them) and at least one live
+target is readable, `items` is empty, every live readable edge is counted in
+`unindexed_edges` and `digest_echo` is null. The
 body then has one more field, `reconstructed`: an order read from the plan's
 own structure edges. `phase_follows` orders the phases, `step_follows` the
 steps of a phase, and `decomposes_to` puts steps under phases and operations
-under steps. A plan with even one indexed edge has no such field.
+under steps. `evolve_step` moves a step's `decomposes_to` edges onto its new
+version; they are read as the frozen step's when the caller can read that
+version, and the item keeps the frozen text with `heads_diverged` set. A plan
+with even one indexed edge has no such field.
 
 | Field | Meaning |
 |---|---|
