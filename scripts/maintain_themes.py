@@ -364,16 +364,14 @@ def main():
     else:
         print("  -> No new theme candidates detected", file=sys.stderr)
 
-    # Output structured results
+    # Output structured results. No centroid or theme count here: this script
+    # recomputes neither (step 3), recompute_theme_centroids reports them.
     result = {
         "assigned": assigned,
         "phase_1_5_misplaced": misplaced_stats,
         "splits": total_splits,
         "split_candidates": splits[:10] if splits else [],
-        "centroids_updated": updated,
-        "total_themes": len(themes) if themes else 0,
         "new_theme_candidates": new_themes[:10] if new_themes else [],
-        "top_themes": [{"id": t["id"], "label": t["label"], "count": t["claim_count"]} for t in (themes or [])[:10]],
     }
     print(json.dumps(result, indent=2))
     return 0
