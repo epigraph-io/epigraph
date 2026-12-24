@@ -510,6 +510,12 @@ const LINK_ENDPOINT_LOCK: &str = "epigraph.link_endpoint";
 ///
 /// In a transaction only; the probe that follows must be a statement of its
 /// own, whose snapshot is taken after the wait.
+///
+/// The order a caller keeps: LINK FIRST, then write the endpoints' claim rows
+/// (belief, labels, retirement). A cascade onto a chain's head holds the
+/// exclusive lock while it waits for the chain's rows, so a transaction that
+/// updated an existing head's row and then links that head deadlocks with it.
+/// A claim the transaction itself inserted is exempt: no cascade can name it.
 async fn lock_link_endpoints(
     conn: &mut sqlx::PgConnection,
     source: (Uuid, &str),
