@@ -162,7 +162,7 @@ async fn a_viewer_who_sees_both_claims_retrieves_each_from_the_other(pool: PgPoo
     let (_scoped, bypass) = fixture::bypass(&pool).await;
     let member = Viewer::resolve(&pool, c.member).await.expect("resolve");
 
-    for (who, viewer) in [("bypass", &bypass), ("member", &member)] {
+    for (who, viewer) in [("bypass", &*bypass), ("member", &member)] {
         for (from, to) in [(c.public, c.private), (c.private, c.public)] {
             for (statement, got) in mates(&pool, viewer, from).await {
                 assert_eq!(got, vec![to], "{who}: {statement}");
