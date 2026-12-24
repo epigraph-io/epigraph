@@ -623,7 +623,7 @@ pub async fn do_link_hierarchical(
             properties.unwrap_or_else(|| serde_json::json!({})),
         )
         .await
-        .map_err(internal_error)?
+        .map_err(crate::errors::db_caller_error)?
     } else {
         let (edge_row, was_created) = EdgeRepository::create_if_not_exists_signed_conn(
             &mut tx,
@@ -638,7 +638,7 @@ pub async fn do_link_hierarchical(
             None,
         )
         .await
-        .map_err(internal_error)?;
+        .map_err(crate::errors::db_caller_error)?;
         (edge_row.id, was_created)
     };
     for (workflow_id, grant) in grants {
