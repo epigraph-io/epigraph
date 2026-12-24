@@ -56,6 +56,10 @@
 //! (`earlier_row_stops_ingest_sql`, epigraph-db), so this verb withholds no
 //! later ingest's row.
 //!
+//! **Before the first `--apply`, every binary that writes edges (API, MCP,
+//! ingest) must run a build with that rule.** An older one counts the retired
+//! row and does not record the fact for a later ingest.
+//!
 //! # Run shape
 //!
 //! Maintenance DSN only. The dry run (default) is read-only: it prints each
@@ -1005,7 +1009,7 @@ mod tests {
     fn a_row_with_other_readers_state_window_labels_or_signer_is_left() {
         let kept = row(1, json!({}));
         type Change = (&'static str, fn(&mut Row));
-        let change: [Change; 9] = [
+        let change: [Change; 10] = [
             ("owner", |r| r.tenancy.owner_group_id = Uuid::from_u128(7)),
             ("visibility", |r| r.tenancy.visibility = "group".into()),
             ("co-owner", |r| {

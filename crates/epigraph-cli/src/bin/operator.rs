@@ -2239,7 +2239,10 @@ enum Command {
     /// position, pipeline, rationale, reader or signer) stays in force and is
     /// listed with the reason; a repeat that keys a live BBA is held. Dry run
     /// (default) is read-only and writes the repeats' ids to `--list-out`;
-    /// `--apply` retires the ids of `--list`. Nothing is deleted. Reversed by
+    /// `--apply` retires the ids of `--list`. Nothing is deleted. Before the
+    /// first `--apply`, every binary that writes edges (API, MCP, ingest) must
+    /// run this build or a later one: an older one does not record a fact again
+    /// once a row of it is retired. Reversed by
     /// `reverse-repeated-edges --manifest`.
     RetireRepeatedEdges {
         /// A relationship, exactly as stored (repeatable): authored, AUTHORED,

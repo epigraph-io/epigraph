@@ -4032,6 +4032,12 @@ too: the rows the first one put back no longer match the manifest.
 | OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes` |
 | Data hygiene | `delete-frames`, `retire-repeated-edges` (reversed by `reverse-repeated-edges`) |
 
+**`retire-repeated-edges`: deploy first.** Before the first `--apply`, the API,
+the MCP server and every ingest binary must run a build that contains this verb.
+Such a build reads a retired repeat as history while its copy is in force; an
+older one counts the retired row, and a later ingest of that fact records
+nothing and reports no error. The dry run is safe at any time.
+
 **`grant-role`: measure, then pick the variant.** The database decides which
 flags a grant needs, and a runbook cannot know in advance:
 

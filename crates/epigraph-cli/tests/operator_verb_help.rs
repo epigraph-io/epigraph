@@ -108,3 +108,22 @@ fn scope_authors_help_says_when_to_run_it_and_what_it_leaves_out() {
         assert!(words.contains(said), "{said:?}\n{help}");
     }
 }
+
+/// The operator must read, before an apply, which binaries go live first.
+#[test]
+fn retire_repeated_edges_help_names_the_deploy_order() {
+    let out = Command::new(BIN)
+        .args(["retire-repeated-edges", "--help"])
+        .env_remove("DATABASE_URL")
+        .output()
+        .expect("spawn epigraph-operator");
+    let help = String::from_utf8_lossy(&out.stdout);
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains(
+            "Before the first `--apply`, every binary that writes edges (API, MCP, ingest) must \
+             run this build or a later one"
+        ),
+        "{help}"
+    );
+}
