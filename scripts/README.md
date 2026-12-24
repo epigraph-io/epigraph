@@ -204,9 +204,11 @@ python3 scripts/compute_semantic_dedup.py --threshold 0.92 --top-k 10 --output s
 python3 scripts/compute_semantic_dedup.py --limit 5000 --output /tmp/quick.json
 ```
 
-Reproduces the exact JSON shape (`threshold`, `top_k`, `computed_at`,
-`n_claims`, `n_groups_with_dupes`, `n_dup_claims`, `groups[]`) so
-nothing on the consumer side needs to change.
+Reproduces the JSON shape consumers read (`threshold`, `top_k`, `computed_at`,
+`n_claims`, `n_groups_with_dupes`, `n_dup_claims`, `groups[]`) and adds
+`n_short_walks`: the claims whose neighbour search ended at its bound. That
+count is a hint, not a measure of what was missed: most of those claims may have
+no duplicate, and a search that is not counted can still have passed over one.
 
 Throughput is ~20 claims/sec at HNSW defaults — full 389k corpus runs
 in 5–6 h. Read-only against the database.

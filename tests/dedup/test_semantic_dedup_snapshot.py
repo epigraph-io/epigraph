@@ -216,6 +216,23 @@ def test_reports_between_two_public_claims_do_not_hide_the_pair(corpus, tmp_path
         assert groups_of(snap, pair) == [set(pair)]
 
 
+def test_the_snapshot_counts_the_searches_that_ended_early(corpus, tmp_path, monkeypatch, capsys):
+    pair = [corpus.claim(710), corpus.claim(710)]
+    out = tmp_path / "semantic-dedup.json"
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--output", str(out), "--top-k", "1",
+        "--database-url", db_roles.script_dsn(TEST_DSN),
+    ])
+    for ended_early in (True, False):
+        monkeypatch.setattr(
+            csd, "neighbours", lambda _cur, cid, *_: ([], ended_early and cid in pair)
+        )
+        assert csd.main() == 0
+        counted = 2 if ended_early else 0
+        assert json.loads(out.read_text())["n_short_walks"] == counted
+        assert (f"{counted} claims: the neighbour search ended" in capsys.readouterr().err) == ended_early
+
+
 def test_two_public_claims_are_not_linked_through_a_filed_report(corpus, tmp_path):
     ends = [corpus.claim(710, 0), corpus.claim(710, 30)]
     corpus.mark_as_report(corpus.claim(710, 15))

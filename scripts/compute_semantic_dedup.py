@@ -20,6 +20,7 @@ Output format (matches existing public/semantic-dedup.json):
       "n_claims": <int>,
       "n_groups_with_dupes": <int>,
       "n_dup_claims": <int>,
+      "n_short_walks": <int>,
       "groups": [
         {
           "rep": "<canonical claim uuid>",
@@ -29,6 +30,11 @@ Output format (matches existing public/semantic-dedup.json):
         ...
       ]
     }
+
+`n_short_walks` is a hint, not a measure of what was missed. It counts the claims
+whose neighbour search ended at its bound before it had top_k neighbours or
+reached the threshold. Most of them may have no duplicate, and a search that is
+not counted can still have passed over a near one.
 
 Canonical-rep choice mirrors fuzzy_dedup_claims.py:
 (reasoning_trace count, mass_function count, edge count) descending,
@@ -161,9 +167,9 @@ def collect_pairs(
     top_k: int,
     limit: int | None,
     progress_every: int,
-) -> tuple[UnionFind, int]:
+) -> tuple[UnionFind, int, int]:
     """Walk every embedded public claim, pull its top-k nearest public ones,
-    union pairs above threshold."""
+    union pairs above threshold. Returns (components, claims walked, short walks)."""
     distance_cap = 1.0 - threshold
 
     # Count first, both for progress and for n_claims in the snapshot.
@@ -218,10 +224,10 @@ def collect_pairs(
     if n_short:
         print(
             f"  {n_short} claims: the neighbour search ended before {top_k} neighbours or the "
-            "similarity threshold; some of their duplicates may be missing",
+            "similarity threshold (a hint: it does not measure which duplicates were missed)",
             file=sys.stderr,
         )
-    return uf, n_claims
+    return uf, n_claims, n_short
 
 
 def materialize_groups(
@@ -346,7 +352,7 @@ def main() -> int:
         f"{f', limit={args.limit}' if args.limit else ''})",
         file=sys.stderr,
     )
-    uf, n_claims = collect_pairs(
+    uf, n_claims, n_short = collect_pairs(
         conn,
         threshold=args.threshold,
         top_k=args.top_k,
@@ -363,6 +369,7 @@ def main() -> int:
         "n_claims": n_claims,
         "n_groups_with_dupes": n_groups_with_dupes,
         "n_dup_claims": n_dup_claims,
+        "n_short_walks": n_short,
         "groups": groups,
     }
     tmp = args.output + ".tmp"
