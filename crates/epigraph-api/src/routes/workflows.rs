@@ -2306,26 +2306,40 @@ pub async fn evolve_step(
     // step lineage, checked for the SAME principal the step is authored as,
     // on the act's own transaction and before it, so a refusal writes nothing.
     //
-    // AUTHORITY, THEN THE LOCK, THEN AUTHORITY AGAIN (backlog bf2e9aa6), as
+    // AUTHORITY, THEN THE LOCKS, THEN AUTHORITY AGAIN (backlog bf2e9aa6), as
     // `deprecate_workflow` orders it. The first pass refuses a caller with no
-    // authority before it takes or queues for any lock. The lock (the parent's
+    // authority before it takes or queues for any lock. The plan locks are the
+    // ones `add_step` and `delete_step` take, and come first because those two
+    // take them first (`lock_plans_for_evolve`). The lineage lock (the parent's
     // row, then its lineage's advisory lock, which every `executes` writer
     // takes in share mode) serializes the evolve against an `executes` edge
     // into the lineage that is in flight: the set read before it could miss
     // such an edge, and the evolve would then change what that workflow runs
     // without authority over it. Only the second pass's grants, decided with
     // the set re-read under the lock, admit the act and drive its records.
-    require_api_lineage_authority(&mut tx, &auth, &viewer, agent, parent_id).await?;
+    let first = require_api_lineage_authority(&mut tx, &auth, &viewer, agent, parent_id).await?;
+    let plans: Vec<Uuid> = first.iter().map(|(w, _)| *w).collect();
+    epigraph_db::WorkflowRepository::lock_plans_for_evolve(&mut tx, &plans)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("evolve_step: could not lock the step's plans: {e}"),
+        })?;
     epigraph_db::WorkflowRepository::lock_step_lineage_for_evolve(&mut tx, parent_id)
         .await
         .map_err(|e| ApiError::InternalError {
             message: format!("evolve_step: could not lock the step's lineage: {e}"),
         })?;
     let grants = require_api_lineage_authority(&mut tx, &auth, &viewer, agent, parent_id).await?;
+    let executing: Vec<Uuid> = grants.iter().map(|(w, _)| *w).collect();
+    // A plan that attached since the first pass is locked too.
+    epigraph_db::WorkflowRepository::lock_plans_for_evolve(&mut tx, &executing)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("evolve_step: could not lock the step's plans: {e}"),
+        })?;
     // The embed opt-out (migration 382) of every workflow executing the
     // lineage, the set the locked pass above decided on: any one of them opted
     // out, or one this stamp cannot read, and the new step is not embedded.
-    let executing: Vec<Uuid> = grants.iter().map(|(w, _)| *w).collect();
     let embed_opt_out = epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *tx, &executing)
         .await
         .map_err(|e| ApiError::InternalError {

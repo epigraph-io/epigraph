@@ -842,7 +842,8 @@ impl WorkflowRepository {
     /// `add_step` takes it before it reads the plan it is about to extend, so
     /// two concurrent `add_step`s on one workflow cannot both compute the same
     /// next `plan_index`; `delete_step` takes it for the same reason, before it
-    /// reads the chain it bridges. It runs on `add_step`'s caller-stamped transaction
+    /// reads the chain it bridges, and `evolve_step` takes it for every plan
+    /// that executes the lineage ([`Self::lock_plans_for_evolve`]). It runs on `add_step`'s caller-stamped transaction
     /// and locks a row that stamp READS (183's `workflows_read`).
     ///
     /// Through migration 237's `epigraph_workflow_lock_readable`, not a
@@ -863,6 +864,36 @@ impl WorkflowRepository {
             .fetch_one(executor)
             .await
             .map_err(DbError::from)
+    }
+
+    /// [`Self::lock_for_plan_edit`] on every plan an `evolve_step` changes, in
+    /// id order, held to the end of the caller's transaction.
+    ///
+    /// # Order against the lineage lock
+    ///
+    /// `add_step` and `delete_step` lock their plan FIRST and touch the step
+    /// (its row, its lineage's advisory lock) after. An evolve therefore calls
+    /// this BEFORE [`Self::lock_step_lineage_for_evolve`]; the other order
+    /// would hold the step while waiting for the plan and deadlock with them.
+    /// Two evolves whose lineages share plans take them in the same order.
+    ///
+    /// A plan that attached to the lineage after the evolve first read the
+    /// set is only seen once the lineage is locked, so the evolve calls this a
+    /// second time then; the rows it already holds cost nothing. If that late
+    /// plan is being edited at that moment by a call that waits for the
+    /// lineage, PostgreSQL ends one of the two and it writes nothing.
+    ///
+    /// # Errors
+    /// Returns `DbError` if a query fails.
+    pub async fn lock_plans_for_evolve(
+        conn: &mut sqlx::PgConnection,
+        workflow_ids: &[Uuid],
+    ) -> Result<(), DbError> {
+        let ordered: std::collections::BTreeSet<Uuid> = workflow_ids.iter().copied().collect();
+        for id in ordered {
+            Self::lock_for_plan_edit(&mut *conn, id).await?;
+        }
+        Ok(())
     }
 
     /// Every LIVE (`valid_to IS NULL`) `executes` edge of `workflow_id` this

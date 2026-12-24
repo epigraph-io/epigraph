@@ -1217,3 +1217,114 @@ async fn an_app_role_executes_writer_keys_on_the_lineage_or_is_refused(pool: PgP
         "the writer's edge landed"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The plan lock `add_step` and `delete_step` take
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Whether a backend of this test's database waits for a lock while it runs a
+/// statement that contains `statement`, polled until one does or `task`
+/// finishes (deadline 30 s).
+async fn waits_in<T>(pool: &PgPool, statement: &str, task: &tokio::task::JoinHandle<T>) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND strpos(query, $1) > 0)",
+        )
+        .bind(statement)
+        .fetch_one(pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waiting {
+            return true;
+        }
+        if task.is_finished() {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// The statement `WorkflowRepository::lock_for_plan_edit` runs.
+const PLAN_LOCK: &str = "epigraph_workflow_lock_readable";
+
+/// The REST evolve takes the plan lock `delete_step` takes, in both orders
+/// against a delete of ANOTHER step of the plan on a second connection. The
+/// MCP twin is `step_rewire_app_role.rs`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evolve_and_a_delete_in_one_plan_wait_for_each_other(pool: PgPool) {
+    let (curator, g) = fixture::seed_agent_with_group(&pool, "evolve-plan-lock").await;
+    let api = Api::prod_shaped(&pool).await;
+    let name = "acme-evolve-plan-lock";
+    let wf = api
+        .ingest(&token(curator), &public_in(extraction(name, 4), g))
+        .await;
+    let mut conn = pool.acquire().await.expect("conn");
+    let steps = epigraph_ingest_executor::workflow_steps::ordered_steps(&mut conn, wf)
+        .await
+        .expect("order");
+    drop(conn);
+    assert_eq!(steps.len(), 4);
+    let mut lineages = Vec::new();
+    for s in &steps {
+        let l: Uuid = sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE id = $1")
+            .bind(s)
+            .fetch_one(&pool)
+            .await
+            .expect("the step's lineage");
+        lineages.push(l);
+    }
+    let evolve = |parent: Uuid, content: &'static str| {
+        let (api, token) = (api.clone(), token(curator));
+        tokio::spawn(async move { api.evolve(&token, parent, content, "supersedes").await })
+    };
+
+    // The delete first, not yet committed: the evolve waits on the plan.
+    let mut delete = pool.begin().await.expect("the delete's transaction");
+    epigraph_ingest_executor::delete_step(&mut delete, None, name, lineages[1])
+        .await
+        .expect("delete the second step");
+    let task = evolve(steps[3], "the last step, revised");
+    let waited = waits_in(&pool, PLAN_LOCK, &task).await;
+    delete.commit().await.expect("commit the delete");
+    let (status, body) = task.await.expect("the evolve task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(waited, "the evolve did not wait on the plan");
+
+    // The evolve first, stopped at the parent's row by a third connection: it
+    // already holds the plan, so the delete waits.
+    let mut hold = pool.begin().await.expect("the holder's transaction");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(steps[0])
+        .execute(&mut *hold)
+        .await
+        .expect("hold the parent's row");
+    let evolving = evolve(steps[0], "the first step, revised");
+    assert!(
+        waits_in(&pool, "COALESCE(c.step_lineage_id, c.id)", &evolving).await,
+        "the evolve never reached the parent's row"
+    );
+    let (deleter, lineage) = (pool.clone(), lineages[2]);
+    let deleting = tokio::spawn(async move {
+        let mut tx = deleter.begin().await.expect("the delete's transaction");
+        epigraph_ingest_executor::delete_step(&mut tx, None, name, lineage)
+            .await
+            .expect("delete the third step");
+        tx.commit().await.expect("commit the delete");
+    });
+    let waited = waits_in(&pool, PLAN_LOCK, &deleting).await;
+    hold.commit().await.expect("release the parent's row");
+    let (status, body) = evolving.await.expect("the evolve task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    deleting.await.expect("the delete task");
+    assert!(waited, "the delete did not wait on the plan");
+
+    let mut conn = pool.acquire().await.expect("conn");
+    let left = epigraph_ingest_executor::workflow_steps::ordered_steps(&mut conn, wf)
+        .await
+        .expect("order");
+    assert_eq!(left.len(), 2, "both deletes landed: {left:?}");
+}
