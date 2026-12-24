@@ -1,8 +1,10 @@
 //! Source ratchet: every function of `epigraph-api` that can reach the RAW
 //! (unstamped) pool is registered here by `(file, function)`, with an exact
-//! count, a class and a reason. A mutating route handler may not use the raw
-//! pool unless an entry of a class that allows it names the handler, or the
-//! helper through which it gets there.
+//! count, a class and a reason. A function that names the pool without an
+//! entry, or with another count, fails, and a routed mutating handler may not
+//! itself hold a [`ReadOnly`] entry. The class and the reason are what the
+//! author and the reviewer state; the scan checks where the pool is named and
+//! how often.
 //!
 //! # Why
 //!
@@ -27,7 +29,8 @@
 //!
 //! 1. the identifier `db_pool`: a field access, a destructured field, a
 //!    parameter or a local of that name;
-//! 2. `.inner()`, which hands out a `ScopedPool`'s raw pool;
+//! 2. `.inner()` or `ScopedPool::inner`, which hands out a `ScopedPool`'s raw
+//!    pool;
 //! 3. each use of a local bound from a site: `let pool = &state.db_pool;`,
 //!    `let mut conn = pool.acquire()..`, `let repo = Repo::new(pool.clone())`,
 //!    followed through further `let`s.
@@ -433,6 +436,26 @@ fn enclosing(spans: &[FnSpan], at: usize) -> Option<&FnSpan> {
         .min_by_key(|s| s.extent.1 - s.extent.0)
 }
 
+/// The end of the call whose argument list opens at `at`; `at` itself when no
+/// list opens there (the function named as a value).
+fn call_end(b: &[char], at: usize) -> usize {
+    if b.get(at) != Some(&'(') {
+        return at;
+    }
+    let mut depth = 0usize;
+    for (k, c) in b.iter().enumerate().skip(at) {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return k + 1;
+        }
+    }
+    b.len()
+}
+
 /// Whether the identifier `word` starts at `at`.
 fn ident_at(b: &[char], at: usize, word: &[char]) -> bool {
     b.len() >= at + word.len()
@@ -471,7 +494,7 @@ fn alias_bound(b: &[char], at: usize, end: usize) -> Option<(Vec<char>, usize)> 
     };
     let is_path = receiver
         .chars()
-        .all(|c| is_ident(c) || c == '.' || c.is_whitespace());
+        .all(|c| is_ident(c) || c == '.' || c == ':' || c.is_whitespace());
     let after = b[end..].iter().find(|c| !c.is_whitespace())?;
     if !is_path || !matches!(after, ';' | '.' | ')') {
         return None;
@@ -495,6 +518,7 @@ fn scan_text(rel: &str, src: &str, found: &mut BTreeMap<(String, String), usize>
     let spans = fn_spans(&b);
     let field: Vec<char> = "db_pool".chars().collect();
     let inner: Vec<char> = ".inner()".chars().collect();
+    let inner_path: Vec<char> = "ScopedPool::inner".chars().collect();
     let mut sites: BTreeSet<usize> = BTreeSet::new();
     let mut work: Vec<(usize, usize)> = Vec::new();
     for at in 0..b.len() {
@@ -502,6 +526,8 @@ fn scan_text(rel: &str, src: &str, found: &mut BTreeMap<(String, String), usize>
             work.push((at, at + field.len()));
         } else if b[at..].starts_with(&inner) {
             work.push((at, at + inner.len()));
+        } else if ident_at(&b, at, &inner_path) {
+            work.push((at, call_end(&b, at + inner_path.len())));
         }
     }
     while let Some((at, end)) = work.pop() {
@@ -745,6 +771,16 @@ fn a_planted_violation_is_reported() {
         ),
         ["NEW planted_helpers.rs::store_it = 2"],
         "through the scoped pool's raw pool"
+    );
+    assert_eq!(
+        report(
+            "planted_helpers.rs",
+            "pub async fn store_it(s: &S) {\n\
+                 let p = epigraph_db::ScopedPool::inner(&s.scoped);\n\
+                 write(p).await\n}\n",
+        ),
+        ["NEW planted_helpers.rs::store_it = 2"],
+        "through the scoped pool's raw pool, the accessor named by path"
     );
     let changed = {
         let mut tree = clean.clone();
