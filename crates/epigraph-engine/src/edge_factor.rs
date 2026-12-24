@@ -181,6 +181,12 @@ pub async fn auto_wire_ds_for_edge_with(
     {
         return Ok(EdgeWire::done(EdgeFactorOutcome::Candidate));
     }
+    // The target's row before anything this wire locks: the edge's row next,
+    // then the frame assignment and the BBA, both upserts that lock a row
+    // (`lock_claim_for_refold` states the order).
+    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, target_id)
+        .await
+        .map_err(|e| format!("lock claim: {e}"))?;
     // A retracted edge contributes no mass either. Decided on the edge row,
     // held until this transaction ends, so a concurrent retraction either is
     // seen here or waits and then deletes what this stores.
@@ -225,12 +231,6 @@ pub async fn auto_wire_ds_for_edge_with(
         locality_tag,
     } = finish_edge_bba(&restricted, relationship, is_intra, intra_factor, profile)?;
 
-    // The target's row first, then its frame assignment and its BBA, as every
-    // evidence writer takes them: both upserts below lock a row, so taking the
-    // claim after them can deadlock with an overlapping submission.
-    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, target_id)
-        .await
-        .map_err(|e| format!("lock claim: {e}"))?;
     FrameRepository::assign_claim(&mut *conn, target_id, frame_id, Some(0))
         .await
         .map_err(|e| format!("assign_claim: {e}"))?;

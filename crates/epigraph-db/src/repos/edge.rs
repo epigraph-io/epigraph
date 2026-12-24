@@ -3156,6 +3156,9 @@ impl EdgeRepository {
     /// after the caller's transaction did closes the edge at a time `now()`
     /// there is still short of.
     ///
+    /// Lock order: the edge's target claim first
+    /// (`MassFunctionRepository::lock_claim_for_refold`, which states it).
+    ///
     /// A session that may read the edge but not update it gets no row from a
     /// locking read (the UPDATE policy filters it). For that session the answer
     /// is a plain read in a second statement, without the lock.

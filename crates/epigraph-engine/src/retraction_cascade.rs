@@ -735,6 +735,14 @@ async fn invalidate_and_rewire(
         }
     };
 
+    let mut edges: Vec<&(Uuid, Uuid, String)> = edges.iter().collect();
+    edges.sort_unstable_by_key(|(edge, target, _)| (*target, *edge));
+    let targets: Vec<Uuid> = edges.iter().map(|(_, target, _)| *target).collect();
+    if let Err(e) = lock_all_holders(&mut *conn, viewer, &targets).await {
+        report.note_error("lock the targets of the re-wired edges", e);
+        return queued;
+    }
+
     for (edge_id, target_id, relationship) in edges {
         // ONE SAVEPOINT PER EDGE (batch H-b). The cascade now runs on a
         // transaction stamped from the retracting caller, and inside a
@@ -751,10 +759,12 @@ async fn invalidate_and_rewire(
                 return queued;
             }
         };
-        // The edge's row, then its target's: the re-wire below takes both, and
+        // The target's row, then the edge's: the re-wire below takes both, and
         // a plain edge wire takes them in this order.
-        let locked = match EdgeRepository::lock_in_force(&mut sp, *edge_id).await {
-            Ok(_) => lock_holders(&mut sp, viewer, &[*target_id]).await,
+        let locked = match lock_holders(&mut sp, viewer, &[*target_id]).await {
+            Ok(()) => EdgeRepository::lock_in_force(&mut sp, *edge_id)
+                .await
+                .map(|_| ()),
             Err(e) => Err(e),
         };
         if let Err(e) = locked {
@@ -960,6 +970,11 @@ async fn invalidate_only(
             }
             _ => edges.push((row.edge_id, vec![row.holder_id], vec![row.mass_function_id])),
         }
+    }
+    let all: Vec<Uuid> = rows.iter().map(|r| r.holder_id).collect();
+    if let Err(e) = lock_all_holders(&mut *conn, viewer, &all).await {
+        report.note_error("lock the holders of the stayed edges", e);
+        return queued;
     }
     'edges: for (edge_id, holders, ids) in &edges {
         let mut sp = match conn.begin().await {
@@ -1210,6 +1225,27 @@ async fn repair_one(
     outcome
 }
 
+/// Lock every claim a walk will repair before its first edge, in id order.
+/// Inside the caller's transaction the locks last as long as it does; on a
+/// maintenance connection outside one they do not, and each edge's own
+/// transaction takes its claims before its edge.
+async fn lock_all_holders(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    holders: &[Uuid],
+) -> Result<(), epigraph_db::DbError> {
+    // A savepoint, so a refused lock leaves the caller's transaction usable;
+    // releasing it keeps the locks.
+    let mut sp = conn.begin().await?;
+    match lock_holders(&mut sp, viewer, holders).await {
+        Ok(()) => Ok(sp.commit().await?),
+        Err(e) => {
+            sp.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
 /// Lock `holders`' claim rows, in ascending id order, before BBAs they hold
 /// are deleted (the module doc's lock order).
 async fn lock_holders(
@@ -1219,6 +1255,7 @@ async fn lock_holders(
 ) -> Result<(), epigraph_db::DbError> {
     let mut ids = holders.to_vec();
     ids.sort_unstable();
+    ids.dedup();
     for id in ids {
         MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, id).await?;
     }

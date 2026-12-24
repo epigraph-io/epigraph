@@ -22,9 +22,10 @@
 //! [`the_route_holds_no_bba_row_while_it_waits_for_the_claim`] is the lock-order
 //! half: a writer that takes the claim row first and its BBAs after it (a seal,
 //! a visibility change) must not deadlock with a resubmission, which updates an
-//! existing BBA row. [`an_assessment_holds_no_bba_row_while_it_waits_for_the_claim`]
-//! and [`an_unretraction_holds_no_bba_row_while_it_waits_for_the_claim`] hold the
-//! two other HTTP writers to it.
+//! existing BBA row. [`an_assessment_holds_no_bba_row_while_it_waits_for_the_claim`],
+//! [`a_retraction_holds_no_bba_row_while_it_waits_for_the_claim`] and
+//! [`an_unretraction_holds_no_bba_row_while_it_waits_for_the_claim`] hold the
+//! other HTTP writers to it.
 //!
 //! [`a_non_owner_reads_its_own_row_after_the_wait`] and
 //! [`a_claim_narrowed_during_the_wait_is_not_found`] show that what the route
@@ -550,6 +551,38 @@ async fn an_unretraction_holds_no_bba_row_while_it_waits_for_the_claim(
             &format!("mass-functions/{}/unretract", row_of[&claim]),
             agent,
             serde_json::json!({"reason": "restored"}),
+        )
+    })
+    .await;
+}
+
+/// As above for `POST /mass-functions/:id/retract`, which marks the row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retraction_holds_no_bba_row_while_it_waits_for_the_claim(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let agent = w.writers[1];
+    let mut row_of = std::collections::HashMap::new();
+    for id in [w.claim, w.twin] {
+        submit(&w, id, agent, 0.6).await;
+        let row: Uuid = sqlx::query_scalar(
+            "SELECT id FROM mass_functions WHERE claim_id = $1 AND source_agent_id = $2",
+        )
+        .bind(id)
+        .bind(agent)
+        .fetch_one(&w.pool)
+        .await
+        .expect("the row to retract");
+        row_of.insert(id, row);
+    }
+    overlap_a_visibility_change(&w, |claim| {
+        post(
+            &w,
+            &format!("mass-functions/{}/retract", row_of[&claim]),
+            agent,
+            serde_json::json!({"reason": "withdrawn"}),
         )
     })
     .await;
