@@ -1956,6 +1956,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "epoch_is_active_for_share_conn",
+        "READ, with a share lock, of one `group_key_epochs` row, returning ONE boolean. Like \
+         `active_epoch_conn` above: the table has no `visibility` and no owner column to spend a \
+         Viewer on, and the group is the plan's own `target_group_id`, which the caller is \
+         authorised against under §6.6.",
+    ),
+    (
+        "privatization.rs",
         "plan_contains_conn",
         "READ of `privatization_plan_items`, projecting the INTERSECTION of a caller-supplied id \
          list with a plan's frozen set — so it returns only ids the caller already named, and can \
@@ -1975,14 +1983,63 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
-        "seal_tcb_shape_conn",
-        "READ of `claim_versions` and `evidence`, projecting IDS ONLY and no content. It answers \
-         the completeness question for FINAL-PLAN §6.5.6 — which rows a seal-commit must cover — \
-         and a viewer-filtered answer is the failure it exists to prevent: a shape narrowed to what \
-         the actor can read would declare a commit complete while a version row the actor cannot \
-         see keeps its plaintext. Its only caller has already been authorised under §6.6 for the \
-         plan whose frozen item set bounds the id list, and the ids reach a refusal message, never \
-         a content projection.",
+        "seal_commit_rows_conn",
+        "READ of `claims`, `claim_versions` and `evidence` for the ids of one seal-commit, inside \
+         its transaction and under its row locks. It feeds the digest comparison and the \
+         completeness check of FINAL-PLAN §6.5.6 and is never returned to the caller. A \
+         viewer-filtered answer is the failure it exists to prevent: rows narrowed to what the \
+         actor can read would declare a commit complete while a version row the actor cannot see \
+         keeps its plaintext. Its only caller is authorised under §6.6 for the plan whose frozen \
+         item set bounds the id list.",
+    ),
+    (
+        "privatization.rs",
+        "seal_manifest_items_conn",
+        "READ of `claim_versions` and `evidence` for claim rows its two callers already read: \
+         `seal_manifest_page_conn`, which carries the bypass witness, and \
+         `seal_commit_rows_conn`, above. Private to the repo.",
+    ),
+    (
+        "privatization.rs",
+        "unseal_manifest_items_conn",
+        "READ of `claim_version_encryption` and `evidence_encryption`, ciphertext only, for claim \
+         rows its two callers already read: `unseal_manifest_page_conn` and \
+         `unseal_commit_rows_conn`, below. Private to the repo.",
+    ),
+    (
+        "privatization.rs",
+        "lock_claims_for_seal_conn",
+        "LOCK of `claims` rows by id, projecting nothing. A viewer-filtered lock would leave a row \
+         the seal is about to replace unlocked. The ids were checked against the plan's frozen \
+         set by the caller, authorised under §6.6.",
+    ),
+    (
+        "privatization.rs",
+        "not_resealable_conn",
+        "READ of `claims` and `claim_encryption`, projecting back ids the caller passed in, which \
+         are items of a plan it is authorised for under §6.6. A viewer-filtered read would drop \
+         exactly the claims it looks for: the ones another group owns now.",
+    ),
+    (
+        "privatization.rs",
+        "left_open_by_reseal_conn",
+        "READ of `privatization_audit`, `privatization_plans`, `claims` and `claim_encryption`, \
+         projecting ids the group's own plans opened for a re-seal. Its callers are the re-seal \
+         job, which only counts them, and the unseal manifest, for a plan its caller is \
+         authorised for under §6.6. A filtered read would hide a claim that changed owner.",
+    ),
+    (
+        "privatization.rs",
+        "previously_sealed_conn",
+        "READ of `privatization_plan_items` and `privatization_audit`, projecting ids of the \
+         plan's OWN frozen set. Neither table has a `visibility` column; both are gated on the \
+         connection, and the caller is authorised for this plan under §6.6.",
+    ),
+    (
+        "privatization.rs",
+        "all_sealed_at_conn",
+        "READ of `claim_encryption`, projecting one boolean about claims of a commit whose plan \
+         the caller is authorised for under §6.6. It recognises a re-delivered commit.",
     ),
     (
         "privatization.rs",
@@ -2042,14 +2099,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
-        "unseal_tcb_shape_conn",
-        "READ of `claim_encryption`, `claim_version_encryption` and `evidence_encryption`, \
-         projecting IDS ONLY and no ciphertext, for claim ids the caller already named and only \
-         where the row is bound to the plan's target group. It answers the unseal-side cover \
-         question — which ciphertext rows a commit must account for — for a caller that has \
-         already passed §6.6 and plan membership. A scoped viewer has no predicate to contribute: \
-         there is no plaintext here and the group binding is an explicit argument rather than a \
-         viewer-derived one.",
+        "unseal_commit_rows_conn",
+        "READ of `claim_encryption`, `claim_version_encryption` and `evidence_encryption`: \
+         ciphertext only, for claim ids the caller already named and only where the row is bound \
+         to the plan's target group. The unseal-commit digests it and compares the digest, and \
+         returns none of it. Its caller has already passed §6.6 and plan membership; there is no \
+         plaintext here for a viewer predicate to narrow, and the group binding is an explicit \
+         argument.",
+    ),
+    (
+        "privatization.rs",
+        "key_check_row_conn",
+        "READ of `claim_encryption` joined to `claims`, `privatization_audit` and \
+         `privatization_plans`: one claim id and its content CIPHERTEXT, sealed for the plan's \
+         target group and still owned by it. Served by the unseal manifest to an admin of that \
+         group (§6.6), who may read the group's claims; the server cannot decrypt it.",
     ),
     (
         "privatization.rs",
@@ -7102,10 +7166,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "privatization.rs",
         "seal_manifest_page_conn",
-        &[
-            "sqlx::query_as(SELECT).fetch_all",
-            "sqlx::query_as(SELECT).fetch_all",
-        ],
+        &["Self::seal_manifest_items_conn"],
     ),
     // session: the statement-timeout save, set and restore around the spliced selection.
     (

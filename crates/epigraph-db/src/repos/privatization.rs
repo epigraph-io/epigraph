@@ -1134,6 +1134,11 @@ const SEAL_VERSION_SENTINEL: &str = "'[sealed:x' || replace(v.claim_id::text, '-
 /// rewrite a row holding it.
 pub(crate) const SEAL_EVIDENCE_SENTINEL: &str = "[sealed]";
 
+/// The `privatization_audit.action` of a claim opened by the first half of a
+/// re-seal. A plain unseal writes `item.unseal`; the two differ because only
+/// this one still owes a seal.
+pub const RESEAL_OPEN_ACTION: &str = "item.reseal_open";
+
 /// The `evidence.content_hash` a sealed row carries: SHA-256 of an id-derived
 /// token, computed per row by the seal UPDATE (backlog 12b68201).
 ///
@@ -1231,7 +1236,7 @@ pub const PRIVATIZATION_LOCK_KEY: &str = "epigraph.privatization";
 /// with a de-duplicated evidence node linked through the generic edges table.
 ///
 /// The manifest ([`PrivatizationRepository::seal_manifest_page_conn`]), the
-/// commit's TCB shape ([`PrivatizationRepository::seal_tcb_shape_conn`]) and the
+/// commit's TCB shape ([`PrivatizationRepository::seal_commit_rows_conn`]) and the
 /// mutation ([`PrivatizationRepository::seal_claims_conn`]) all apply it, so the
 /// set served, the set the commit must cover and the set sealed are one set.
 const SEAL_EVIDENCE_OWNER_PREDICATE: &str = "e.owner_group_id = c.owner_group_id";
@@ -1432,6 +1437,9 @@ pub struct SealManifestItem {
     pub evidence: Vec<SealManifestEvidence>,
 }
 
+/// `(id, content, labels, properties)`: the claim half of a seal manifest item.
+type SealManifestHead = (Uuid, String, Vec<String>, serde_json::Value);
+
 /// One `claim_versions` row in a seal manifest.
 #[derive(Debug, Clone)]
 pub struct SealManifestVersion {
@@ -1459,7 +1467,7 @@ pub struct SealManifestEvidence {
 /// half-sealed claim reports success while the plaintext is one `pg_dump`
 /// away. The `Option`s that would let a caller omit a field are therefore
 /// absent from the type, and the version/evidence completeness check that the
-/// type cannot express is [`PrivatizationRepository::seal_tcb_shape_conn`]'s.
+/// type cannot express is [`PrivatizationRepository::seal_commit_rows_conn`]'s.
 #[derive(Debug, Clone)]
 pub struct SealCommitItem {
     /// The claim.
@@ -1499,22 +1507,9 @@ pub struct SealCommitEvidence {
     pub properties_ct: Vec<u8>,
 }
 
-/// The version and evidence rows a seal-commit must cover for one claim.
-///
-/// Read from the database at commit time, never from the manifest the client
-/// was served: a row inserted between the manifest and the commit would
-/// otherwise survive the seal in plaintext, which is the shape of the defect
-/// §6.5.4 was written to close.
-#[derive(Debug, Clone)]
-pub struct SealTcbShape {
-    /// The claim.
-    pub claim_id: Uuid,
-    /// Every live `claim_versions.id` for it.
-    pub version_ids: Vec<Uuid>,
-    /// Every live `evidence.id` for it that the claim's owner holds
-    /// ([`SEAL_EVIDENCE_OWNER_PREDICATE`]).
-    pub evidence_ids: Vec<Uuid>,
-}
+/// `(claim id, epoch, content, labels, properties)`: the claim half of an unseal
+/// manifest item.
+type UnsealManifestHead = (Uuid, i32, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 /// One claim's ciphertext, as the unseal manifest serves it.
 #[derive(Debug, Clone)]
@@ -4315,6 +4310,130 @@ impl PrivatizationRepository {
         .map_err(|source| DbError::QueryFailed { source })
     }
 
+    /// Whether `epoch` is the group's ACTIVE key epoch, holding its row
+    /// `FOR SHARE` until the caller's transaction ends.
+    ///
+    /// The seal commit asks this about the epoch the CLIENT encrypted under,
+    /// after its claim locks. A rotation retires the row with an UPDATE, so it
+    /// either committed first (the locking read re-checks `status` on the newest
+    /// version and answers `false`) or waits until the ciphertext is stored under
+    /// the epoch it was made with. A rotation takes no claim lock, so the order
+    /// claims, then epoch, cannot form a cycle with it.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault, a lock timeout included.
+    pub async fn epoch_is_active_for_share_conn(
+        conn: &mut PgConnection,
+        group_id: Uuid,
+        epoch: i32,
+    ) -> Result<bool, DbError> {
+        sqlx::query_scalar::<_, i32>(
+            r"
+            SELECT e.epoch
+              FROM public.group_key_epochs e
+             WHERE e.group_id = $1 AND e.epoch = $2 AND e.status = 'active'
+               FOR SHARE OF e
+            ",
+        )
+        .bind(group_id)
+        .bind(epoch)
+        .fetch_optional(&mut *conn)
+        .await
+        .map(|row| row.is_some())
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// Lock the claims of a seal-commit `FOR UPDATE`, in ascending id order.
+    ///
+    /// Stronger than [`Self::lock_claims_in_id_order_conn`] on purpose: an
+    /// INSERT into `evidence` takes `FOR KEY SHARE` on its claim (the foreign
+    /// key), which only `FOR UPDATE` waits for. So once this returns, every
+    /// evidence row another session was adding is committed and visible to the
+    /// next statement, and no session can add one until the seal ends.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault, a lock timeout included.
+    pub async fn lock_claims_for_seal_conn(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "SELECT 1 FROM public.claims c WHERE c.id = ANY($1) \
+              ORDER BY c.id FOR UPDATE OF c",
+        )
+        .bind(claim_ids)
+        .execute(&mut *conn)
+        .await
+        .map(|_| ())
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// The plan's claims that were sealed under an approved plan of the same
+    /// target group, ordered.
+    ///
+    /// Read off `privatization_audit`, which is append-only, rather than off
+    /// `claim_encryption`: a re-seal opens a claim before it seals it again, and
+    /// in between the audit row is the only record that the claim's seal was
+    /// ever approved. The plan's expiry applies to acting on a preview; for
+    /// these claims the act already happened.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn previously_sealed_conn(
+        conn: &mut PgConnection,
+        plan_id: Uuid,
+    ) -> Result<Vec<Uuid>, DbError> {
+        sqlx::query_scalar::<_, Uuid>(
+            r"
+            SELECT i.entity_id
+              FROM public.privatization_plan_items i
+              JOIN public.privatization_plans p ON p.id = i.plan_id
+             WHERE i.plan_id = $1 AND i.kind = 'claim'
+               AND EXISTS (SELECT 1
+                             FROM public.privatization_audit a
+                             JOIN public.privatization_plans s ON s.id = a.plan_id
+                            WHERE a.entity_id = i.entity_id
+                              AND a.action = 'item.seal'
+                              AND s.target_group_id = p.target_group_id)
+             ORDER BY i.entity_id
+            ",
+        )
+        .bind(plan_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// Whether every one of `claim_ids` is already sealed for this group at
+    /// this epoch, which is what a re-delivered seal-commit finds.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn all_sealed_at_conn(
+        conn: &mut PgConnection,
+        group_id: Uuid,
+        epoch: i32,
+        claim_ids: &[Uuid],
+    ) -> Result<bool, DbError> {
+        sqlx::query_scalar::<_, bool>(
+            r"
+            SELECT count(*) = cardinality($3::uuid[])
+              FROM public.claim_encryption ce
+             WHERE ce.group_id = $1 AND ce.epoch = $2 AND ce.claim_id = ANY($3)
+            ",
+        )
+        .bind(group_id)
+        .bind(epoch)
+        .bind(claim_ids)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
     /// One page of a plan's SEAL MANIFEST: the plaintext §6.5.4 TCB.
     ///
     /// # This is the one response in the system that discloses plaintext the
@@ -4349,6 +4468,8 @@ impl PrivatizationRepository {
     ///
     /// # Paging is keyset, on `claims.id`
     ///
+    /// `only`, when given, serves those of the plan's claims and no others.
+    ///
     /// `after` is exclusive. An OFFSET page over a set that a concurrent seal is
     /// mutating skips rows; a keyset page over an immutable frozen item set does
     /// not.
@@ -4362,6 +4483,7 @@ impl PrivatizationRepository {
         plan_id: Uuid,
         after: Option<Uuid>,
         limit: i64,
+        only: Option<&[Uuid]>,
     ) -> Result<Vec<SealManifestItem>, DbError> {
         let sql = viewer.splice(
             r"
@@ -4373,16 +4495,18 @@ impl PrivatizationRepository {
              WHERE i.plan_id = $1
                AND ($2::uuid IS NULL OR c.id > $2)
                AND c.owner_group_id = p.target_group_id
+               AND ($4::uuid[] IS NULL OR c.id = ANY($4))
                /* {VISIBILITY:c} */
              ORDER BY c.id
              LIMIT $3
             ",
-            4,
+            5,
         );
-        let mut query = sqlx::query_as::<_, (Uuid, String, Vec<String>, serde_json::Value)>(&sql)
+        let mut query = sqlx::query_as::<_, SealManifestHead>(&sql)
             .bind(plan_id)
             .bind(after)
-            .bind(limit);
+            .bind(limit)
+            .bind(only);
         if let Some(groups) = viewer.group_bind() {
             query = query.bind(groups);
         }
@@ -4390,19 +4514,62 @@ impl PrivatizationRepository {
             .fetch_all(&mut *conn)
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
+        Self::seal_manifest_items_conn(conn, heads, "").await
+    }
+
+    /// The same rows a manifest page serves for `claim_ids`, read again by the
+    /// seal-commit, ordered by claim id.
+    ///
+    /// Call it after [`Self::lock_claims_for_seal_conn`]. The version and
+    /// evidence rows are locked `FOR NO KEY UPDATE` here, so what this returns is
+    /// what [`Self::seal_claims_conn`] then replaces: the commit compares it with
+    /// what the client encrypted, and nothing can change in between.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault, a lock timeout included.
+    pub async fn seal_commit_rows_conn(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+    ) -> Result<Vec<SealManifestItem>, DbError> {
+        let heads = sqlx::query_as::<_, SealManifestHead>(
+            "SELECT c.id, c.content, c.labels, c.properties \
+               FROM public.claims c WHERE c.id = ANY($1) ORDER BY c.id",
+        )
+        .bind(claim_ids)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        Self::seal_manifest_items_conn(conn, heads, "FOR NO KEY UPDATE").await
+    }
+
+    /// Add the version and evidence rows to `heads`. `lock` is a row-locking
+    /// clause, or empty; one body serves the manifest and the commit so the two
+    /// cannot come to describe different sets of columns.
+    async fn seal_manifest_items_conn(
+        conn: &mut PgConnection,
+        heads: Vec<SealManifestHead>,
+        lock: &'static str,
+    ) -> Result<Vec<SealManifestItem>, DbError> {
         if heads.is_empty() {
             return Ok(Vec::new());
         }
         let claim_ids: Vec<Uuid> = heads.iter().map(|(id, ..)| *id).collect();
+        let (lock_versions, lock_evidence) = if lock.is_empty() {
+            (String::new(), String::new())
+        } else {
+            (format!("{lock} OF v"), format!("{lock} OF e"))
+        };
 
-        let versions = sqlx::query_as::<_, (Uuid, Uuid, String)>(
+        let versions = sqlx::query_as::<_, (Uuid, Uuid, String)>(&format!(
             r"
             SELECT v.claim_id, v.id, v.content
               FROM public.claim_versions v
              WHERE v.claim_id = ANY($1)
              ORDER BY v.claim_id, v.id
-            ",
-        )
+             {lock_versions}
+            "
+        ))
         .bind(&claim_ids)
         .fetch_all(&mut *conn)
         .await
@@ -4427,6 +4594,7 @@ impl PrivatizationRepository {
                  WHERE e.claim_id = ANY($1)
                    AND {SEAL_EVIDENCE_OWNER_PREDICATE}
                  ORDER BY e.claim_id, e.id
+                 {lock_evidence}
                 "
         ))
         .bind(&claim_ids)
@@ -4469,54 +4637,6 @@ impl PrivatizationRepository {
                         },
                     )
                     .collect(),
-            })
-            .collect())
-    }
-
-    /// The `claim_versions` and `evidence` rows a seal-commit must cover.
-    ///
-    /// Read at COMMIT time, on the same transaction as the mutation, so a row
-    /// inserted between the manifest and the commit is caught rather than left
-    /// behind in plaintext. §6.5.4's whole indictment of the previous revision
-    /// is that it sealed a subset and reported success; comparing the commit
-    /// against the manifest it served would reproduce that, because both would
-    /// describe the same stale world.
-    ///
-    /// # Errors
-    ///
-    /// [`DbError`] for a query fault.
-    pub async fn seal_tcb_shape_conn(
-        conn: &mut PgConnection,
-        claim_ids: &[Uuid],
-    ) -> Result<Vec<SealTcbShape>, DbError> {
-        if claim_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rows = sqlx::query_as::<_, (Uuid, Vec<Uuid>, Vec<Uuid>)>(&format!(
-            r"
-            SELECT ids.claim_id,
-                   COALESCE(ARRAY(SELECT v.id FROM public.claim_versions v
-                                   WHERE v.claim_id = ids.claim_id
-                                   ORDER BY v.id), ARRAY[]::uuid[]) AS version_ids,
-                   COALESCE(ARRAY(SELECT e.id FROM public.evidence e
-                                   JOIN public.claims c ON c.id = e.claim_id
-                                   WHERE e.claim_id = ids.claim_id
-                                     AND {SEAL_EVIDENCE_OWNER_PREDICATE}
-                                   ORDER BY e.id), ARRAY[]::uuid[]) AS evidence_ids
-              FROM unnest($1::uuid[]) AS ids(claim_id)
-             ORDER BY ids.claim_id
-            "
-        ))
-        .bind(claim_ids)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|source| DbError::QueryFailed { source })?;
-        Ok(rows
-            .into_iter()
-            .map(|(claim_id, version_ids, evidence_ids)| SealTcbShape {
-                claim_id,
-                version_ids,
-                evidence_ids,
             })
             .collect())
     }
@@ -5241,8 +5361,7 @@ impl PrivatizationRepository {
         after: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<UnsealManifestItem>, DbError> {
-        type Head = (Uuid, i32, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
-        let heads = sqlx::query_as::<_, Head>(
+        let heads = sqlx::query_as::<_, UnsealManifestHead>(
             r"
             SELECT ce.claim_id, ce.epoch, ce.encrypted_content,
                    ce.encrypted_labels, ce.encrypted_properties
@@ -5261,6 +5380,60 @@ impl PrivatizationRepository {
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
+        Self::unseal_manifest_items_conn(conn, heads).await
+    }
+
+    /// The ciphertext of those of `claim_ids` that are sealed for `group_id`,
+    /// read again by the unseal-commit, ordered by claim id.
+    ///
+    /// Call it after [`Self::lock_claims_for_seal_conn`]: a seal and an unseal
+    /// both hold the claim while they change its ciphertext, so what this returns
+    /// is what [`Self::unseal_claims_conn`] then replaces and deletes. The commit
+    /// compares it with what the client decrypted, and takes from it the version
+    /// and evidence rows it must cover.
+    ///
+    /// The mirror of [`Self::seal_commit_rows_conn`], with one asymmetry: seal
+    /// covers every PLAINTEXT row that exists, unseal every CIPHERTEXT row. A
+    /// version row inserted after the seal has plaintext and no ciphertext;
+    /// unseal must neither demand it nor touch it, and reading the encryption
+    /// tables makes that true by construction.
+    ///
+    /// A claim with no ciphertext for this group is ABSENT from the result. The
+    /// caller uses that to tell "already unsealed, so a re-delivered commit for it
+    /// is a no-op" from "sealed with nothing to cover".
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn unseal_commit_rows_conn(
+        conn: &mut PgConnection,
+        group_id: Uuid,
+        claim_ids: &[Uuid],
+    ) -> Result<Vec<UnsealManifestItem>, DbError> {
+        let heads = sqlx::query_as::<_, UnsealManifestHead>(
+            r"
+            SELECT ce.claim_id, ce.epoch, ce.encrypted_content,
+                   ce.encrypted_labels, ce.encrypted_properties
+              FROM public.claim_encryption ce
+             WHERE ce.claim_id = ANY($1) AND ce.group_id = $2
+             ORDER BY ce.claim_id
+            ",
+        )
+        .bind(claim_ids)
+        .bind(group_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        Self::unseal_manifest_items_conn(conn, heads).await
+    }
+
+    /// Add the version and evidence ciphertexts to `heads`. One body serves the
+    /// manifest and the commit, so a digest of the one can be compared with a
+    /// digest of the other.
+    async fn unseal_manifest_items_conn(
+        conn: &mut PgConnection,
+        heads: Vec<UnsealManifestHead>,
+    ) -> Result<Vec<UnsealManifestItem>, DbError> {
         if heads.is_empty() {
             return Ok(Vec::new());
         }
@@ -5325,64 +5498,43 @@ impl PrivatizationRepository {
             .collect())
     }
 
-    /// The `claim_version_encryption` and `evidence_encryption` rows an
-    /// unseal-commit must cover, for the claims that are actually sealed.
+    /// One claim's content ciphertext at `epoch`, for a client to try its key on:
+    /// the lowest claim id among those a plan of this group sealed and the group
+    /// still owns. `None` when nothing is sealed at that epoch yet.
     ///
-    /// The mirror of [`Self::seal_tcb_shape_conn`], and the asymmetry between
-    /// the two is deliberate rather than an oversight: seal covers
-    /// `claim_versions` — every PLAINTEXT row that exists — while unseal covers
-    /// `claim_version_encryption` — every CIPHERTEXT row that exists. A version
-    /// row inserted after the seal has plaintext and no ciphertext; unseal must
-    /// neither demand it nor touch it, and reading the shape from the encryption
-    /// tables is what makes that true by construction.
-    ///
-    /// A claim with no `claim_encryption` row is ABSENT from the result rather
-    /// than present with empty arrays. The caller uses that to tell "already
-    /// unsealed, so a re-delivered commit for it is a no-op" from "sealed with
-    /// nothing to cover", which are the same shape and must not be the same
-    /// decision.
+    /// Any plan of the group will do, because the key belongs to the group. The
+    /// audit row is required because a ciphertext no seal ceremony wrote need not
+    /// be bound to the key the ceremony uses.
     ///
     /// # Errors
     ///
     /// [`DbError`] for a query fault.
-    pub async fn unseal_tcb_shape_conn(
+    pub async fn key_check_row_conn(
         conn: &mut PgConnection,
         group_id: Uuid,
-        claim_ids: &[Uuid],
-    ) -> Result<Vec<SealTcbShape>, DbError> {
-        if claim_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rows = sqlx::query_as::<_, (Uuid, Vec<Uuid>, Vec<Uuid>)>(
+        epoch: i32,
+    ) -> Result<Option<(Uuid, Vec<u8>)>, DbError> {
+        sqlx::query_as::<_, (Uuid, Vec<u8>)>(
             r"
-            SELECT ce.claim_id,
-                   COALESCE(ARRAY(SELECT cve.claim_version_id
-                                    FROM public.claim_version_encryption cve
-                                   WHERE cve.claim_id = ce.claim_id
-                                   ORDER BY cve.claim_version_id), ARRAY[]::uuid[]),
-                   COALESCE(ARRAY(SELECT ee.evidence_id
-                                    FROM public.evidence_encryption ee
-                                    JOIN public.evidence e ON e.id = ee.evidence_id
-                                   WHERE e.claim_id = ce.claim_id
-                                   ORDER BY ee.evidence_id), ARRAY[]::uuid[])
+            SELECT ce.claim_id, ce.encrypted_content
               FROM public.claim_encryption ce
-             WHERE ce.claim_id = ANY($1) AND ce.group_id = $2
+              JOIN public.claims c ON c.id = ce.claim_id
+             WHERE ce.group_id = $1 AND ce.epoch = $2 AND c.owner_group_id = $1
+               AND EXISTS (SELECT 1
+                             FROM public.privatization_audit a
+                             JOIN public.privatization_plans s ON s.id = a.plan_id
+                            WHERE a.entity_id = ce.claim_id
+                              AND a.action = 'item.seal'
+                              AND s.target_group_id = $1)
              ORDER BY ce.claim_id
+             LIMIT 1
             ",
         )
-        .bind(claim_ids)
         .bind(group_id)
-        .fetch_all(&mut *conn)
+        .bind(epoch)
+        .fetch_optional(&mut *conn)
         .await
-        .map_err(|source| DbError::QueryFailed { source })?;
-        Ok(rows
-            .into_iter()
-            .map(|(claim_id, version_ids, evidence_ids)| SealTcbShape {
-                claim_id,
-                version_ids,
-                evidence_ids,
-            })
-            .collect())
+        .map_err(|source| DbError::QueryFailed { source })
     }
 
     /// THE UNSEAL MUTATION. The mirror of [`Self::seal_claims_conn`].
@@ -5416,7 +5568,8 @@ impl PrivatizationRepository {
     ///
     /// It cannot be — the server has no embedder on this path and the vector was
     /// destroyed by the seal, not stashed. The caller enqueues an
-    /// `embedding_generation` job per restored claim (ops F14); until that job
+    /// `embedding_generation` job per restored claim (ops F14), except for a
+    /// re-seal, which seals the claim again; until that job
     /// runs, the claim is embedding-less, which the CLAUDE.md audit reports as a
     /// live gap rather than hiding.
     ///
@@ -5449,7 +5602,7 @@ impl PrivatizationRepository {
     /// ciphertext row — still decryptable by a key-holder, out of the unseal
     /// manifest's reach until re-linked — rather than a destroyed one. The
     /// caller additionally refuses an incomplete cover outright
-    /// ([`Self::unseal_tcb_shape_conn`]), so through the route this branch is
+    /// ([`Self::unseal_commit_rows_conn`]), so through the route this branch is
     /// unreachable; it is the repo function being correct on its own terms.
     ///
     /// # Errors
@@ -5866,6 +6019,82 @@ impl PrivatizationRepository {
         .map_err(|source| DbError::QueryFailed { source })
     }
 
+    /// Which of `claim_ids` a re-seal for `group_id` could not seal again: a
+    /// claim the group does not own, or one whose ciphertext is bound to another
+    /// group's key. In id order. An id that names no claim counts as one.
+    ///
+    /// Under [`Self::lock_claims_for_seal_conn`] the answer about ownership
+    /// holds until the transaction ends.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn not_resealable_conn(
+        conn: &mut PgConnection,
+        group_id: Uuid,
+        claim_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        sqlx::query_scalar::<_, Uuid>(
+            r"
+            SELECT t.id
+              FROM unnest($1::uuid[]) AS t(id)
+              LEFT JOIN public.claims c ON c.id = t.id
+              LEFT JOIN public.claim_encryption ce ON ce.claim_id = t.id
+             WHERE c.owner_group_id IS DISTINCT FROM $2
+                OR (ce.claim_id IS NOT NULL AND ce.group_id IS DISTINCT FROM $2)
+             ORDER BY t.id
+            ",
+        )
+        .bind(claim_ids)
+        .bind(group_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// The claims a re-seal for `group_id` opened and nothing has sealed since,
+    /// in id order; with `plan_id`, only those that plan opened.
+    ///
+    /// Read from the audit: a claim whose latest seal, unseal or re-seal row
+    /// under a plan of this group is [`RESEAL_OPEN_ACTION`] and that carries no
+    /// ciphertext, whoever owns it now. A plain unseal writes another action, and
+    /// a reverted plan has released its claims, so neither is counted.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn left_open_by_reseal_conn(
+        conn: &mut PgConnection,
+        group_id: Uuid,
+        plan_id: Option<Uuid>,
+    ) -> Result<Vec<Uuid>, DbError> {
+        sqlx::query_scalar::<_, Uuid>(
+            r"
+            SELECT o.entity_id
+              FROM (SELECT DISTINCT ON (a.entity_id)
+                           a.entity_id, a.action, a.plan_id, s.state
+                      FROM public.privatization_audit a
+                      JOIN public.privatization_plans s ON s.id = a.plan_id
+                     WHERE s.target_group_id = $1
+                       AND a.action IN ('item.seal', 'item.unseal', $3)
+                     ORDER BY a.entity_id, a.id DESC) o
+              JOIN public.claims c ON c.id = o.entity_id
+             WHERE o.action = $3
+               AND o.state <> 'reverted'
+               AND ($2::uuid IS NULL OR o.plan_id = $2)
+               AND NOT EXISTS (SELECT 1 FROM public.claim_encryption ce
+                                WHERE ce.claim_id = o.entity_id)
+             ORDER BY o.entity_id
+            ",
+        )
+        .bind(group_id)
+        .bind(plan_id)
+        .bind(RESEAL_OPEN_ACTION)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
     /// Clear `groups.reseal_required_at`.
     ///
     /// **The only writer of that column back to NULL.** PR-20's rotation sets
@@ -5873,7 +6102,8 @@ impl PrivatizationRepository {
     /// `claim_encryption` row; clearing it on rotation would report a re-seal
     /// that did not happen. Its one caller is
     /// `epigraph_jobs::privatization::PrivatizationResealHandler`, which calls
-    /// it only after [`Self::stale_epoch_seal_count_conn`] returns zero.
+    /// it only after [`Self::stale_epoch_seal_count_conn`] returns zero and
+    /// [`Self::left_open_by_reseal_conn`] returns nothing.
     ///
     /// # Errors
     ///

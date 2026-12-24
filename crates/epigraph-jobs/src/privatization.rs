@@ -1738,7 +1738,15 @@ impl JobHandler for PrivatizationResealHandler {
         // key ceremony. Failing the job would put a red row in the queue for a
         // condition only a human with a key can clear, which §6.7 names as the
         // thing not to build. The flag stays set; the gauge keeps counting.
-        let cleared = if stale == 0 {
+        //
+        // A claim a re-seal opened and has not sealed carries no ciphertext, so
+        // it is not in the stale count; it is still unfinished work.
+        let left_open = PrivatizationRepository::left_open_by_reseal_conn(&mut tx, group_id, None)
+            .await
+            .map_err(processing_failed)?
+            .len();
+
+        let cleared = if stale == 0 && left_open == 0 {
             PrivatizationRepository::clear_reseal_required_conn(&mut tx, group_id)
                 .await
                 .map_err(processing_failed)?
@@ -1753,6 +1761,7 @@ impl JobHandler for PrivatizationResealHandler {
         let mut extra = HashMap::new();
         extra.insert("group_id".to_string(), serde_json::json!(group_id));
         extra.insert("stale_epoch_rows".to_string(), serde_json::json!(stale));
+        extra.insert("left_open".to_string(), serde_json::json!(left_open));
         extra.insert("flag_cleared".to_string(), serde_json::json!(cleared == 1));
         extra.insert(
             "correlation_id".to_string(),
@@ -1767,6 +1776,7 @@ impl JobHandler for PrivatizationResealHandler {
             output: serde_json::json!({
                 "group_id": group_id,
                 "stale_epoch_rows": stale,
+                "left_open": left_open,
                 "flag_cleared": cleared == 1,
             }),
             execution_duration: started.elapsed(),

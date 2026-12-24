@@ -2798,9 +2798,77 @@ As the previous section says, rotating a group key does not re-encrypt anything.
 Every `claim_encryption` row stays bound to the epoch it was sealed under, and
 `groups.reseal_required_at` is set on member removal to say so. Clearing it
 requires a key holder to run `epigraph-privatize reseal`, which unseals under the
-retiring epoch's key and re-seals under the new one. The server marks and
+retired epochs' keys and re-seals under the active one. The server marks and
 measures; it cannot complete the ceremony, and a job that could only ever fail
 is deliberately not built.
+
+The re-seal works through a plan a page of 50 claims at a time. Between a page's
+unseal and its seal those claims are in plaintext on the server, readable by the
+group; no more than one page is ever in that state.
+
+- **Nothing is opened that could not be sealed again.** Every unseal-manifest
+  page carries `active_epoch` and `seal_refusal`, and the client stops on a
+  refusal before it opens the page. It also decrypts the whole page before it
+  posts anything, so a wrong or missing old key opens nothing.
+- **A ciphertext is labelled with the epoch of the key that made it.** Every key is
+  given with its epoch, and the client stops when the group's active epoch is another
+  one: a rotation in the middle of a run ends it. The server refuses a seal-commit
+  that states any epoch but the active one (`409`). Run the re-seal again with the
+  newest key as the new one and the others as old ones.
+- **A mistyped new key seals nothing.** The unseal manifest carries `key_check`, one
+  ciphertext the group holds at the active epoch, and `seal` and `reseal` decrypt it
+  before they seal. At the first seal of an epoch there is none, and the client
+  wants `--first-use` with the key's fingerprint, which `epigraph-group` prints when
+  it makes or unwraps a key.
+- **An unseal restores only over the ciphertext it was made from.** Each manifest item
+  has a `ciphertext_digest`; the commit echoes it with the item's epoch, and the
+  server compares both, and that every version and evidence row is covered, under the
+  claim's lock. A claim sealed again since is a `409` and keeps its newer text. This
+  holds for a plain `unseal` too.
+- **An opened page is not embedded.** The unseal half of a re-seal queues no
+  `embedding_generation` job, so the text does not go to the embedding provider in
+  between. A claim left open that way has no vector until it is sealed and then
+  unsealed for good, or a backfill reaches it.
+- **A claim that changed hands is not opened.** The refusal covers a page with a
+  claim the plan's target group no longer owns, or whose ciphertext is under
+  another group's key, and names those claims. The unseal-commit says whether it is
+  half of a re-seal (`reseal`, required); if it is, the server checks the same
+  things again under the claim locks and refuses the whole request (`409`). A plain
+  `unseal` sends `reseal: false` and is not checked this way: it is the way back.
+- **A claim left open is reported.** The client exits non-zero and lists the claims,
+  the unseal manifest names them in `left_open` until they are sealed or the plan is
+  reverted, and the re-seal check does not clear `groups.reseal_required_at`
+  meanwhile. Their audit action is `item.reseal_open`, where a plain unseal writes
+  `item.unseal`.
+- **A run that stopped is finished by the next one.** It first seals what a re-seal
+  of this plan opened and nothing sealed since
+  (`seal-manifest?reseal_opened_only=true`), and passes over claims already bound to
+  the active epoch. A claim an admin unsealed for good is not among them and stays
+  open; `epigraph-privatize seal` is how to seal it again.
+- **The plan's age does not matter for claims it sealed before.** A preview
+  expires after four hours, and a rotation usually comes later than that. For a
+  claim with an `item.seal` audit row under a plan of the same target group, both
+  seal routes keep answering; an expired plan none of whose claims was sealed is
+  still a `410`.
+- **The keys** come from `--old-base-key-file`, once for each retired epoch the plan's
+  claims are sealed under, and `--new-base-key-file`, each `EPOCH=PATH`, or the
+  `-hex` flags and their variables.
+
+#### What a seal-commit is checked against
+
+The client states the epoch it encrypted under and echoes the manifest's digest.
+The server reads everything it compares inside the seal's own transaction, after
+locking the claims, the epoch row and the version and evidence rows:
+
+- the stated epoch must be the group's active one, and stays so until the
+  ciphertext is stored (`409` otherwise);
+- the digest covers every value the seal blanks (content, labels, properties,
+  version text, evidence body and properties), so a value edited since the
+  manifest was served is a `409` and is kept;
+- an evidence row another session is adding is waited for and then counted.
+
+The digest is returned to the caller and stored nowhere: a digest of plaintext
+lets its holder test a guess. The audit rows record a digest of the row ids.
 
 After the seal, migration 477 refuses (`EVS01`) a plaintext evidence row that a
 statement would leave in the claim's own group: one inserted, re-pointed or
@@ -2812,7 +2880,7 @@ and seal it again.
 
 #### Three known gaps in what unseal restores, stated rather than left to be found
 
-Unseal enqueues one `embedding_generation` job per restored **claim**. Three
+A plain unseal enqueues one `embedding_generation` job per restored **claim**. Three
 things that does not amount to:
 
 - **The handler is registered CONDITIONALLY.**

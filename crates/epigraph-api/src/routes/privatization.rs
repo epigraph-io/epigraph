@@ -702,6 +702,11 @@ pub struct ManifestQuery {
     /// Page size, 1..=500.
     #[serde(default)]
     pub limit: Option<i64>,
+    /// Seal manifest only: just the claims a re-seal of this plan opened and
+    /// nothing has sealed since. What a re-seal reads to seal them again; a claim
+    /// an admin unsealed for good, or never sealed, is not among them.
+    #[serde(default)]
+    pub reseal_opened_only: bool,
 }
 
 /// `GET …/seal-manifest` response.
@@ -713,7 +718,8 @@ pub struct SealManifest {
     pub epoch: i32,
     /// The padding bucket the commit's ciphertexts must be a multiple of.
     pub pad_to: i32,
-    /// BLAKE3 over this page's TCB SHAPE, `b3:` + hex. The commit echoes it.
+    /// BLAKE3 over every value on this page, `b3:` + hex. The commit echoes it,
+    /// and is refused if any of those values has changed since.
     pub manifest_digest: String,
     /// The last `claim_id` on this page, or `None` at the end of the stream.
     pub next_cursor: Option<Uuid>,
@@ -762,8 +768,12 @@ pub struct ManifestEvidence {
 #[derive(Deserialize, Debug, Clone)]
 pub struct SealCommitRequest {
     /// The digest the manifest served. Recomputed server-side from the
-    /// DATABASE, so a TCB that grew since is a `409` rather than a partial seal.
+    /// DATABASE, under the row locks the seal writes with, so a row added,
+    /// removed or edited since is a `409` rather than a seal of older text.
     pub manifest_digest: String,
+    /// The key epoch the ciphertexts were made under, as the manifest gave it.
+    /// A `409` if it is no longer the target group's active epoch.
+    pub epoch: i32,
     /// The page's ciphertext.
     pub items: Vec<SealCommitEntry>,
 }
@@ -816,8 +826,30 @@ pub struct UnsealManifest {
     pub manifest_digest: String,
     /// The last `claim_id` on this page.
     pub next_cursor: Option<Uuid>,
+    /// The target group's active key epoch, if it has one. An item bound to
+    /// another epoch is one a re-seal still has to move.
+    pub active_epoch: Option<i32>,
+    /// Why the claims on this page could not be sealed again if they were
+    /// opened now, or `None` if they could. A client that means to re-seal
+    /// stops here, before it opens anything.
+    pub seal_refusal: Option<String>,
+    /// Claims of this plan that a re-seal opened and nothing has sealed since,
+    /// on any page. Empty when every re-seal of the plan finished.
+    pub left_open: Vec<Uuid>,
+    /// A ciphertext at `active_epoch`, for a client to try its key on before it
+    /// seals anything. `None` when this group has sealed nothing at that epoch.
+    pub key_check: Option<KeyCheck>,
     /// The page.
     pub items: Vec<UnsealManifestEntry>,
+}
+
+/// One claim's content ciphertext, served so a client can check a key.
+#[derive(Serialize, Debug)]
+pub struct KeyCheck {
+    /// The claim, which the ciphertext is bound to.
+    pub claim_id: Uuid,
+    /// Base64 `claim_encryption.encrypted_content`.
+    pub content_ct_b64: String,
 }
 
 /// One claim's ciphertext, as served for unsealing.
@@ -829,6 +861,9 @@ pub struct UnsealManifestEntry {
     /// not the group's active one, because a rotation retires an epoch without
     /// re-encrypting anything — see §6.7.
     pub epoch: i32,
+    /// BLAKE3 over this item's epoch and every ciphertext on it, `b3:` + hex. The
+    /// commit echoes it, and is refused if the claim holds another ciphertext.
+    pub ciphertext_digest: String,
     /// The padding bucket to strip after decrypting.
     pub pad_to: i32,
     /// Base64 `claim_encryption.encrypted_content`.
@@ -846,30 +881,39 @@ pub struct UnsealManifestEntry {
 /// `POST …/unseal-commit` body.
 #[derive(Deserialize, Debug, Clone)]
 pub struct UnsealCommitRequest {
+    /// Whether the caller will seal these claims again (`true`), or leaves them
+    /// open (`false`). Required: a request that does not say is a `400`, and
+    /// opens nothing. A re-seal is refused whole when any claim in it could not
+    /// be sealed again; a plain unseal is the way back and is not.
+    pub reseal: bool,
     /// The restored plaintext.
     pub items: Vec<UnsealCommitEntry>,
 }
 
-/// One claim's restored plaintext.
+/// One claim's restored plaintext. Every field is required: the restore writes
+/// each of them over the sealed row and then drops the ciphertext, so a field
+/// left out must be a `400` and not an empty value.
 #[derive(Deserialize, Debug, Clone)]
 pub struct UnsealCommitEntry {
     /// The claim.
     pub claim_id: Uuid,
+    /// The epoch of the ciphertext this plaintext was decrypted from.
+    pub epoch: i32,
+    /// The digest the manifest served with that ciphertext. Compared with the
+    /// ciphertext the claim holds NOW, under its lock: a claim that was sealed
+    /// again since is a `409`, and keeps the newer text.
+    pub ciphertext_digest: String,
     /// The restored `claims.content`.
     pub content: String,
     /// Base64 BLAKE3 over the restored plaintext, 32 bytes.
     pub content_hash_b64: String,
     /// The restored `claims.labels`.
-    #[serde(default)]
     pub labels: Vec<String>,
     /// The restored `claims.properties`.
-    #[serde(default)]
     pub properties: serde_json::Value,
     /// The restored `claim_versions` rows.
-    #[serde(default)]
     pub versions: Vec<UnsealCommitVersionEntry>,
     /// The restored `evidence` rows.
-    #[serde(default)]
     pub evidence: Vec<UnsealCommitEvidenceEntry>,
 }
 
@@ -887,11 +931,20 @@ pub struct UnsealCommitVersionEntry {
 pub struct UnsealCommitEvidenceEntry {
     /// `evidence.id`.
     pub id: Uuid,
-    /// The restored `raw_content`.
+    /// The restored `raw_content`. Nullable, and required: a NULL column is sent
+    /// as `null`.
+    #[serde(deserialize_with = "required_nullable")]
     pub raw_content: Option<String>,
     /// The restored `properties`.
-    #[serde(default)]
     pub properties: serde_json::Value,
+}
+
+/// An `Option` whose key must be present: serde reads a missing `Option` field as
+/// `None` unless the field names its own deserializer.
+fn required_nullable<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::deserialize(deserializer)
 }
 
 /// `POST …/seal-commit` and `POST …/unseal-commit` response.
@@ -2170,20 +2223,27 @@ pub async fn get_audit(
 /// every row is already `visibility='group'`), and a dual entry in
 /// `security_events` and `privatization_audit` for every page served.
 ///
-/// # `manifest_digest` binds the SHAPE, not the bytes
+/// # `manifest_digest` binds the values, and only the caller is given it
 ///
-/// It is BLAKE3 over the page's `(claim_id, version ids…, evidence ids…)` in
-/// order. Seal-commit recomputes it from the DATABASE at commit time, so a
-/// version or evidence row inserted between the manifest and the commit changes
-/// the digest and the commit is refused. A digest over the plaintext would
-/// prove only that the client echoed what it was sent, which is the property
-/// that matters least.
+/// It is BLAKE3 over every value on the page ([`seal_manifest_digest`]).
+/// Seal-commit recomputes it from the DATABASE under the locks the seal writes
+/// with, so the values the seal replaces are the values the client encrypted.
+/// A digest of plaintext lets whoever holds it test a guess, so the audit rows
+/// record a digest of the row ids instead ([`manifest_digest`]): they outlive
+/// the plaintext.
+///
+/// # An expired plan serves what was sealed before
+///
+/// The expiry is on acting on a preview. A claim an approved plan of this group
+/// already sealed may be sealed again at any age, which is what a re-seal after
+/// a key rotation does; an expired plan serves those claims and no others.
 ///
 /// # Errors
 ///
 /// `401` no auth context; `403` §6.6; `404` no such plan, or one the caller may
 /// not read; `409` a plan that is not `mode='seal'` or has not been applied;
-/// `410` an expired plan; `500` a database fault.
+/// `410` an expired plan none of whose claims was sealed before; `500` a
+/// database fault.
 #[cfg(feature = "db")]
 pub async fn seal_manifest(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -2204,12 +2264,36 @@ pub async fn seal_manifest(
     let plan = load_plan_for_actor(&state, &viewer, plan_id).await?;
     let authority = require_plan_authority(&state, auth, plan.target_group_id).await?;
     let actor = authority.agent_id;
-    refuse_if_expired(&plan)?;
     refuse_unless_sealable(&plan)?;
 
     let limit = manifest_limit(params.limit)?;
     let mut session = maintenance(&state).await?;
     let (maint, bypass) = session.split();
+    let resealable = match refuse_if_expired(&plan) {
+        Ok(()) => None,
+        Err(expired) => {
+            let sealed =
+                PrivatizationRepository::previously_sealed_conn(&mut *maint, plan_id).await?;
+            if sealed.is_empty() {
+                return Err(expired);
+            }
+            Some(sealed)
+        }
+    };
+    let only = if params.reseal_opened_only {
+        let mut opened = PrivatizationRepository::left_open_by_reseal_conn(
+            &mut *maint,
+            plan.target_group_id,
+            Some(plan_id),
+        )
+        .await?;
+        if let Some(sealed) = &resealable {
+            opened.retain(|id| sealed.binary_search(id).is_ok());
+        }
+        Some(opened)
+    } else {
+        resealable
+    };
 
     let epoch = PrivatizationRepository::active_epoch_conn(&mut *maint, plan.target_group_id)
         .await?
@@ -2225,10 +2309,13 @@ pub async fn seal_manifest(
         plan_id,
         params.cursor,
         limit,
+        only.as_deref(),
     )
     .await?;
 
-    let digest = manifest_digest(items.iter().map(|i| {
+    let digest = seal_manifest_digest(&items)?;
+    // What the audit rows record. See the doc: never the digest above.
+    let audited_digest = manifest_digest(items.iter().map(|i| {
         (
             i.claim_id,
             i.versions.iter().map(|v| v.id).collect::<Vec<_>>(),
@@ -2268,7 +2355,7 @@ pub async fn seal_manifest(
         actor,
         "plan.seal_manifest",
         items.len(),
-        &digest,
+        &audited_digest,
     )
     .await?;
 
@@ -2320,8 +2407,9 @@ pub async fn seal_manifest(
 ///
 /// `400` a malformed ciphertext, a wrong hash, a padding violation, or a
 /// missing TCB member; `401` no auth context; `403` §6.6; `404` no such plan;
-/// `409` a plan that is not sealable or a stale manifest digest; `410` an
-/// expired plan; `500` a database fault.
+/// `409` a plan that is not sealable, a stale manifest digest, or an epoch that
+/// is no longer active; `410` an expired plan, for a claim that was not sealed
+/// before; `500` a database fault.
 #[cfg(feature = "db")]
 #[allow(clippy::too_many_lines)]
 pub async fn seal_commit(
@@ -2345,7 +2433,6 @@ pub async fn seal_commit(
     let plan = load_plan_for_actor(&state, &viewer, plan_id).await?;
     let authority = require_plan_authority(&state, auth, plan.target_group_id).await?;
     let actor = authority.agent_id;
-    refuse_if_expired(&plan)?;
     refuse_unless_sealable(&plan)?;
 
     if body.items.is_empty() {
@@ -2356,14 +2443,6 @@ pub async fn seal_commit(
 
     let mut session = maintenance(&state).await?;
     let (maint, _bypass) = session.split();
-
-    let epoch = PrivatizationRepository::active_epoch_conn(&mut *maint, plan.target_group_id)
-        .await?
-        .ok_or_else(|| ApiError::Conflict {
-            reason: "the target group has no active key epoch; rotate a key into it before \
-                     sealing"
-                .to_string(),
-        })?;
 
     // 1. Every claim_id is in the plan's FROZEN item set. Not "exists" — in the
     //    plan. A commit naming a claim outside the plan would seal a row nobody
@@ -2381,38 +2460,18 @@ pub async fn seal_commit(
         });
     }
 
-    // 2. The TCB shape, read from the DATABASE and not from the manifest this
-    //    server served. That is the whole point of re-reading it: a version row
-    //    inserted since would otherwise keep its plaintext.
-    let shape = PrivatizationRepository::seal_tcb_shape_conn(&mut *maint, &claim_ids).await?;
-
-    // 3. The manifest digest, recomputed over that shape in the same order the
-    //    manifest served it.
-    let expected = manifest_digest(
-        shape
-            .iter()
-            .map(|s| (s.claim_id, s.version_ids.clone(), s.evidence_ids.clone())),
-    );
-    if expected != body.manifest_digest {
-        return Err(ApiError::Conflict {
-            reason: "the manifest digest does not describe this plan's current TCB; a version or \
-                     evidence row changed since the manifest was served. Re-read the manifest and \
-                     re-commit"
-                .to_string(),
-        });
+    // An expired plan may still re-seal what an approved plan sealed before.
+    if let Err(expired) = refuse_if_expired(&plan) {
+        let sealed = PrivatizationRepository::previously_sealed_conn(&mut *maint, plan_id).await?;
+        if !claim_ids.iter().all(|id| sealed.binary_search(id).is_ok()) {
+            return Err(expired);
+        }
     }
 
-    // 4. Every TCB member is covered, and every ciphertext parses, hashes and
-    //    pads correctly.
+    // 2. Every ciphertext parses, hashes and pads correctly. Before the
+    //    transaction: this needs no row, and the global lock is not held for it.
     let mut items: Vec<SealCommitItem> = Vec::with_capacity(body.items.len());
     for item in &body.items {
-        let s = shape
-            .iter()
-            .find(|s| s.claim_id == item.claim_id)
-            .ok_or_else(|| ApiError::BadRequest {
-                message: format!("claim {} has no rows to seal", item.claim_id),
-            })?;
-
         let content_ct = decode_ciphertext(&item.content_ct_b64, "content", plan.pad_to)?;
         let labels_ct = decode_ciphertext(&item.labels_ct_b64, "labels", plan.pad_to)?;
         let properties_ct = decode_ciphertext(&item.properties_ct_b64, "properties", plan.pad_to)?;
@@ -2434,13 +2493,6 @@ pub async fn seal_commit(
                 content_ct: decode_ciphertext(&v.ct_b64, "version content", plan.pad_to)?,
             });
         }
-        require_full_cover(
-            item.claim_id,
-            "claim_versions",
-            &s.version_ids,
-            &versions.iter().map(|v| v.id).collect::<Vec<_>>(),
-        )?;
-
         let mut evidence = Vec::with_capacity(item.evidence.len());
         for e in &item.evidence {
             evidence.push(SealCommitEvidence {
@@ -2453,13 +2505,6 @@ pub async fn seal_commit(
                 )?,
             });
         }
-        require_full_cover(
-            item.claim_id,
-            "evidence",
-            &s.evidence_ids,
-            &evidence.iter().map(|e| e.id).collect::<Vec<_>>(),
-        )?;
-
         items.push(SealCommitItem {
             claim_id: item.claim_id,
             content_ct,
@@ -2471,11 +2516,15 @@ pub async fn seal_commit(
         });
     }
 
-    // 5. The mutation. One transaction, under the global privatization advisory
-    //    lock, so a seal-commit and an apply batch cannot interleave over the
-    //    same rows. One correlation id for the whole request — see
-    //    `unseal_commit` — so the audit rows and the reseal job it dispatches
-    //    carry the same one rather than two unrelated ones.
+    // 3. One transaction, under the global privatization advisory lock, so a
+    //    seal-commit and an apply batch cannot interleave over the same rows.
+    //    One correlation id for the whole request — see `unseal_commit` — so
+    //    the audit rows and the reseal job it dispatches carry the same one
+    //    rather than two unrelated ones.
+    //
+    //    EVERYTHING READ FROM HERE ON IS READ UNDER THE LOCKS THE SEAL WRITES
+    //    WITH, in this order: the claims, the epoch, the claims' own rows. What
+    //    the checks see is therefore what the seal replaces.
     let correlation_id = new_correlation_id();
     let mut tx = sqlx::Connection::begin(&mut *maint)
         .await
@@ -2483,6 +2532,84 @@ pub async fn seal_commit(
     PrivatizationRepository::begin_batch_conn(&mut tx)
         .await
         .map_err(plan_write_error)?;
+    PrivatizationRepository::lock_claims_for_seal_conn(&mut tx, &claim_ids)
+        .await
+        .map_err(plan_write_error)?;
+
+    // 4. The epoch the CLIENT used is the active one. The server cannot read it
+    //    off a ciphertext, so the client says it, and the row stays locked until
+    //    the ciphertext is stored under it.
+    if !PrivatizationRepository::epoch_is_active_for_share_conn(
+        &mut tx,
+        plan.target_group_id,
+        body.epoch,
+    )
+    .await
+    .map_err(plan_write_error)?
+    {
+        return Err(ApiError::Conflict {
+            reason: format!(
+                "these ciphertexts were made under key epoch {}, which is not the target group's \
+                 active epoch. Re-read the manifest and encrypt under the epoch it gives",
+                body.epoch
+            ),
+        });
+    }
+
+    // 5. A re-delivered commit is a no-op, answered before the digest: the seal
+    //    it repeats replaced the very values that digest describes.
+    if PrivatizationRepository::all_sealed_at_conn(
+        &mut tx,
+        plan.target_group_id,
+        body.epoch,
+        &claim_ids,
+    )
+    .await
+    .map_err(plan_write_error)?
+    {
+        return Ok(Json(CommitResponse {
+            plan_id,
+            committed: 0,
+            already_done: body.items.len(),
+        }));
+    }
+
+    // 6. The values the client encrypted are the values these rows hold now.
+    let rows = PrivatizationRepository::seal_commit_rows_conn(&mut tx, &claim_ids)
+        .await
+        .map_err(plan_write_error)?;
+    if seal_manifest_digest(&rows)? != body.manifest_digest {
+        return Err(ApiError::Conflict {
+            reason: "the manifest digest does not describe these claims as they are now; a claim, \
+                     version or evidence row changed since the manifest was served. Re-read the \
+                     manifest and re-commit"
+                .to_string(),
+        });
+    }
+
+    // 7. Every version and evidence row is covered.
+    for item in &items {
+        let row = rows
+            .iter()
+            .find(|r| r.claim_id == item.claim_id)
+            .ok_or_else(|| ApiError::BadRequest {
+                message: format!("claim {} has no rows to seal", item.claim_id),
+            })?;
+        require_full_cover(
+            item.claim_id,
+            "claim_versions",
+            &row.versions.iter().map(|v| v.id).collect::<Vec<_>>(),
+            &item.versions.iter().map(|v| v.id).collect::<Vec<_>>(),
+        )?;
+        require_full_cover(
+            item.claim_id,
+            "evidence",
+            &row.evidence.iter().map(|e| e.id).collect::<Vec<_>>(),
+            &item.evidence.iter().map(|e| e.id).collect::<Vec<_>>(),
+        )?;
+    }
+
+    // 8. The mutation.
     // The sealed form is re-signed with the API's own signing key, the key
     // boot admitted (`edge_signer`), and the pre-seal signature moves into
     // the ciphertext row (backlog aa366aa6). With no key configured the
@@ -2491,7 +2618,7 @@ pub async fn seal_commit(
     let sealed = PrivatizationRepository::seal_claims_conn(
         &mut tx,
         plan.target_group_id,
-        epoch,
+        body.epoch,
         &items,
         state.edge_signing_key(),
     )
@@ -2602,6 +2729,23 @@ pub async fn unseal_manifest(
         limit,
     )
     .await?;
+    let active_epoch =
+        PrivatizationRepository::active_epoch_conn(&mut *maint, plan.target_group_id).await?;
+    let page_ids: Vec<Uuid> = items.iter().map(|i| i.claim_id).collect();
+    let seal_refusal = reseal_refusal(&mut *maint, &plan, active_epoch, &page_ids).await?;
+    let left_open = PrivatizationRepository::left_open_by_reseal_conn(
+        &mut *maint,
+        plan.target_group_id,
+        Some(plan_id),
+    )
+    .await?;
+    let key_check = match active_epoch {
+        Some(epoch) => {
+            PrivatizationRepository::key_check_row_conn(&mut *maint, plan.target_group_id, epoch)
+                .await?
+        }
+        None => None,
+    };
 
     let digest = manifest_digest(items.iter().map(|i| {
         (
@@ -2635,9 +2779,17 @@ pub async fn unseal_manifest(
         plan_id,
         manifest_digest: digest,
         next_cursor,
+        active_epoch,
+        seal_refusal,
+        left_open,
+        key_check: key_check.map(|(claim_id, ct)| KeyCheck {
+            claim_id,
+            content_ct_b64: b64.encode(ct),
+        }),
         items: items
             .into_iter()
             .map(|i| UnsealManifestEntry {
+                ciphertext_digest: ciphertext_digest(&i),
                 claim_id: i.claim_id,
                 epoch: i.epoch,
                 pad_to: plan.pad_to,
@@ -2678,6 +2830,16 @@ pub async fn unseal_manifest(
 /// policy is what stops anything else enqueueing privatization work and the
 /// restore and its follow-up must not be able to disagree.
 ///
+/// A `reseal` enqueues none: the claim is about to be sealed again, and its text
+/// is not for an embedding provider in between. The later plain unseal of such a
+/// claim enqueues it.
+///
+/// # It restores only over the ciphertext it was decrypted from
+///
+/// Each entry names the epoch and the digest of that ciphertext. Both are compared
+/// with what the claim holds under the claim's lock, so a commit that arrives
+/// after the claim was opened, edited and sealed again is a `409`.
+///
 /// # It is scoped to the plan, exactly as `seal-commit` is
 ///
 /// §6.6's authority is checked against `plan.target_group_id`, so the set of
@@ -2687,11 +2849,11 @@ pub async fn unseal_manifest(
 /// 1. `plan_contains_conn` — every `claim_id` in the body is a FROZEN item of
 ///    this plan. Without it the authorisation is evaluated against one object
 ///    and applied to another, caller-chosen one.
-/// 2. `unseal_tcb_shape_conn`, which reads only ciphertext rows bound to
+/// 2. `unseal_commit_rows_conn`, which reads only ciphertext rows bound to
 ///    `plan.target_group_id`, and a `ce.group_id` predicate inside the mutation.
 ///    A claim can be an item of one group's plan while its ciphertext belongs to
 ///    another group's key; plan membership alone does not answer that.
-/// 3. `require_full_cover` over that shape, so a commit that restores a claim's
+/// 3. `require_full_cover` over those rows, so a commit that restores a claim's
 ///    head while omitting one of its version or evidence rows is refused whole.
 ///    The seal destroyed the plaintext, so an uncovered ciphertext row deleted
 ///    here would be unrecoverable by anyone.
@@ -2714,8 +2876,9 @@ pub async fn unseal_manifest(
 ///
 /// `400` a hash mismatch, empty content, a claim outside the plan or an
 /// incomplete cover; `401` no auth context; `403` §6.6; `404` no such plan;
-/// `409` a plan that is not `mode='seal'` or is in a state no ceremony runs in;
-/// `500` a database fault.
+/// `409` a plan that is not `mode='seal'` or is in a state no ceremony runs in, a
+/// claim that holds another ciphertext than the one the entry names, or a
+/// `reseal` naming a claim that could not be sealed again; `500` a database fault.
 #[cfg(feature = "db")]
 pub async fn unseal_commit(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -2791,17 +2954,8 @@ pub async fn unseal_commit(
         });
     }
 
-    // 2. The ciphertext shape, read from the DATABASE and bound to this plan's
-    //    target group. A claim that is absent from it carries no ciphertext for
-    //    this group and is a no-op below, which is what makes a re-delivered
-    //    commit succeed rather than trip the cover check.
-    let shape = PrivatizationRepository::unseal_tcb_shape_conn(
-        &mut *maint,
-        plan.target_group_id,
-        &claim_ids,
-    )
-    .await?;
-
+    // 2. The restored text is whole and hashes as stated. Needs no row, so it is
+    //    checked before the transaction.
     let mut items: Vec<UnsealCommitItem> = Vec::with_capacity(body.items.len());
     for item in &body.items {
         // `claims_content_not_empty` would refuse this at the database with a
@@ -2825,25 +2979,6 @@ pub async fn unseal_commit(
                 ),
             });
         }
-        // 3. Cover. Only for a claim that IS sealed under this group: one that is
-        //    absent from `shape` has no ciphertext left to strand, and demanding
-        //    an empty cover from it would turn every re-delivered commit into a
-        //    400.
-        if let Some(s) = shape.iter().find(|s| s.claim_id == item.claim_id) {
-            require_full_cover(
-                item.claim_id,
-                "claim_version_encryption",
-                &s.version_ids,
-                &item.versions.iter().map(|v| v.id).collect::<Vec<_>>(),
-            )?;
-            require_full_cover(
-                item.claim_id,
-                "evidence_encryption",
-                &s.evidence_ids,
-                &item.evidence.iter().map(|e| e.id).collect::<Vec<_>>(),
-            )?;
-        }
-
         items.push(UnsealCommitItem {
             claim_id: item.claim_id,
             content: item.content.clone(),
@@ -2882,12 +3017,73 @@ pub async fn unseal_commit(
     PrivatizationRepository::begin_batch_conn(&mut tx)
         .await
         .map_err(plan_write_error)?;
+    // EVERYTHING READ FROM HERE ON IS READ UNDER THE CLAIMS' LOCKS, which a seal
+    // takes too: what the checks see is what the restore replaces.
+    PrivatizationRepository::lock_claims_for_seal_conn(&mut tx, &claim_ids)
+        .await
+        .map_err(plan_write_error)?;
+
+    // 3. Each claim still holds the ciphertext its entry was decrypted from, and
+    //    the entry covers every row of it. A claim that is absent carries no
+    //    ciphertext for this group: a no-op below, which is what makes a
+    //    re-delivered commit succeed.
+    let rows =
+        PrivatizationRepository::unseal_commit_rows_conn(&mut tx, plan.target_group_id, &claim_ids)
+            .await
+            .map_err(plan_write_error)?;
+    for row in &rows {
+        let Some(item) = body.items.iter().find(|i| i.claim_id == row.claim_id) else {
+            continue;
+        };
+        if item.epoch != row.epoch || item.ciphertext_digest != ciphertext_digest(row) {
+            return Err(ApiError::Conflict {
+                reason: format!(
+                    "claim {} was sealed again since this commit's manifest was served: it holds \
+                     another ciphertext, at epoch {}, than the one this text was decrypted from, \
+                     at epoch {}. Nothing was opened; re-read the manifest",
+                    row.claim_id, row.epoch, item.epoch
+                ),
+            });
+        }
+        require_full_cover(
+            row.claim_id,
+            "claim_version_encryption",
+            &row.versions.iter().map(|v| v.id).collect::<Vec<_>>(),
+            &item.versions.iter().map(|v| v.id).collect::<Vec<_>>(),
+        )?;
+        require_full_cover(
+            row.claim_id,
+            "evidence_encryption",
+            &row.evidence.iter().map(|e| e.id).collect::<Vec<_>>(),
+            &item.evidence.iter().map(|e| e.id).collect::<Vec<_>>(),
+        )?;
+    }
+
+    if body.reseal {
+        // 4. The first half of a re-seal opens nothing the second half would
+        //    leave open. Checked here and not only in the manifest, because an
+        //    owner can change in between.
+        let epoch = PrivatizationRepository::active_epoch_conn(&mut tx, plan.target_group_id)
+            .await
+            .map_err(plan_write_error)?;
+        if let Some(reason) = reseal_refusal(&mut tx, &plan, epoch, &claim_ids)
+            .await
+            .map_err(plan_write_error)?
+        {
+            return Err(ApiError::Conflict {
+                reason: format!("nothing was opened for this re-seal: {reason}"),
+            });
+        }
+    }
     let restored =
         PrivatizationRepository::unseal_claims_conn(&mut tx, plan.target_group_id, &items)
             .await
             .map_err(plan_write_error)?;
 
-    for claim_id in &restored {
+    // A re-seal seals these claims again next, so their text is not queued for the
+    // embedding provider.
+    let to_embed: &[Uuid] = if body.reseal { &[] } else { &restored };
+    for claim_id in to_embed {
         let job = epigraph_jobs::EpiGraphJob::EmbeddingGeneration {
             claim_id: *claim_id,
         };
@@ -2940,7 +3136,11 @@ pub async fn unseal_commit(
         &mut tx,
         plan_id,
         actor,
-        "item.unseal",
+        if body.reseal {
+            epigraph_db::repos::privatization::RESEAL_OPEN_ACTION
+        } else {
+            "item.unseal"
+        },
         &restored,
         false,
         Some(&correlation_id),
@@ -2962,6 +3162,45 @@ pub async fn unseal_commit(
 // =============================================================================
 // HELPERS (db feature)
 // =============================================================================
+
+/// Why `claim_ids` could not be sealed again under `plan` if they were opened
+/// now, or `None` if they could. The answer names the claims and never the group
+/// that holds one now.
+#[cfg(feature = "db")]
+async fn reseal_refusal(
+    conn: &mut sqlx::PgConnection,
+    plan: &epigraph_db::repos::privatization::PlanRow,
+    active_epoch: Option<i32>,
+    claim_ids: &[Uuid],
+) -> Result<Option<String>, epigraph_db::DbError> {
+    use epigraph_db::repos::privatization::PrivatizationRepository;
+
+    if let Err(e) = refuse_unless_sealable(plan) {
+        return Ok(Some(e.to_string()));
+    }
+    if active_epoch.is_none() {
+        return Ok(Some("the target group has no active key epoch".to_string()));
+    }
+    let lost =
+        PrivatizationRepository::not_resealable_conn(&mut *conn, plan.target_group_id, claim_ids)
+            .await?;
+    if !lost.is_empty() {
+        let ids: Vec<String> = lost.iter().map(Uuid::to_string).collect();
+        return Ok(Some(format!(
+            "{} claim(s) are no longer owned by the plan's target group or not sealed under its \
+             key: {}",
+            ids.len(),
+            ids.join(", ")
+        )));
+    }
+    if let Err(e) = refuse_if_expired(plan) {
+        let sealed = PrivatizationRepository::previously_sealed_conn(&mut *conn, plan.id).await?;
+        if !claim_ids.iter().all(|id| sealed.binary_search(id).is_ok()) {
+            return Ok(Some(e.to_string()));
+        }
+    }
+    Ok(None)
+}
 
 /// Refuse a plan that cannot be sealed yet.
 ///
@@ -3007,11 +3246,97 @@ fn manifest_limit(requested: Option<i64>) -> Result<i64, ApiError> {
     }
 }
 
+/// BLAKE3 over every value a seal manifest page serves, `b3:` + hex.
+///
+/// Every variable-length value is preceded by its length and every list by its
+/// count, so two different pages cannot feed the hasher the same bytes. `items`
+/// is in claim id order on both sides, with each claim's rows in id order.
+#[cfg(feature = "db")]
+fn seal_manifest_digest(
+    items: &[epigraph_db::repos::privatization::SealManifestItem],
+) -> Result<String, ApiError> {
+    fn put(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    fn put_json(hasher: &mut blake3::Hasher, value: &serde_json::Value) -> Result<(), ApiError> {
+        let bytes = serde_json::to_vec(value).map_err(|e| {
+            tracing::error!(target: "tenancy.privatization", error = %e, "manifest digest");
+            ApiError::InternalError {
+                message: "Failed to digest the manifest".to_string(),
+            }
+        })?;
+        put(hasher, &bytes);
+        Ok(())
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    for item in items {
+        hasher.update(item.claim_id.as_bytes());
+        put(&mut hasher, item.content.as_bytes());
+        hasher.update(&(item.labels.len() as u64).to_le_bytes());
+        for label in &item.labels {
+            put(&mut hasher, label.as_bytes());
+        }
+        put_json(&mut hasher, &item.properties)?;
+        hasher.update(&(item.versions.len() as u64).to_le_bytes());
+        for v in &item.versions {
+            hasher.update(v.id.as_bytes());
+            put(&mut hasher, v.content.as_bytes());
+        }
+        hasher.update(&(item.evidence.len() as u64).to_le_bytes());
+        for e in &item.evidence {
+            hasher.update(e.id.as_bytes());
+            // NULL and '' are different values and hash differently.
+            hasher.update(&[u8::from(e.raw_content.is_some())]);
+            put(
+                &mut hasher,
+                e.raw_content.as_deref().unwrap_or("").as_bytes(),
+            );
+            put_json(&mut hasher, &e.properties)?;
+        }
+    }
+    Ok(format!("b3:{}", hex::encode(hasher.finalize().as_bytes())))
+}
+
+/// BLAKE3 over one claim's ciphertext, `b3:` + hex: its epoch and every value the
+/// unseal manifest serves for it, framed as in [`seal_manifest_digest`].
+///
+/// Every seal encrypts under fresh nonces, so two seals of the same text have
+/// different digests: it names one seal, not one text.
+#[cfg(feature = "db")]
+fn ciphertext_digest(item: &epigraph_db::repos::privatization::UnsealManifestItem) -> String {
+    fn put(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(item.claim_id.as_bytes());
+    hasher.update(&item.epoch.to_le_bytes());
+    put(&mut hasher, &item.content_ct);
+    for ct in [&item.labels_ct, &item.properties_ct] {
+        hasher.update(&[u8::from(ct.is_some())]);
+        put(&mut hasher, ct.as_deref().unwrap_or_default());
+    }
+    hasher.update(&(item.versions.len() as u64).to_le_bytes());
+    for v in &item.versions {
+        hasher.update(v.id.as_bytes());
+        put(&mut hasher, &v.content_ct);
+    }
+    hasher.update(&(item.evidence.len() as u64).to_le_bytes());
+    for e in &item.evidence {
+        hasher.update(e.id.as_bytes());
+        put(&mut hasher, &e.content_ct);
+        put(&mut hasher, &e.properties_ct);
+    }
+    format!("b3:{}", hex::encode(hasher.finalize().as_bytes()))
+}
+
 /// BLAKE3 over a page's `(claim_id, version ids…, evidence ids…)`, `b3:` + hex.
 ///
-/// The SHAPE of the TCB, not its bytes. Recomputable from the database at
-/// commit time, which is what lets seal-commit notice a version or evidence row
-/// that appeared after the manifest was served.
+/// Which rows a manifest page named, and nothing about what they hold: the
+/// digest the audit rows keep, and the unseal manifest's own.
 #[cfg(feature = "db")]
 fn manifest_digest(items: impl Iterator<Item = (Uuid, Vec<Uuid>, Vec<Uuid>)>) -> String {
     let mut hasher = blake3::Hasher::new();
