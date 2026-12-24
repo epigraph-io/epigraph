@@ -1042,6 +1042,18 @@ async fn a_self_stated_orcid_causes_no_merge(pool: PgPool) {
     let d = doc(&pool, a, ga, "aw-self-doc", Some(ORCID), "Ada Invented").await;
     let r = publicize(&pool, a, &[d.claim]).await;
     assert_eq!(outcome(&r, d.node), ("widened".into(), None, None));
+
+    // Nor when it is the moving node that states one the target recorded.
+    public_author(&pool, "aw-self-pub2", Some(OTHER_ORCID), "Bo Invented").await;
+    let e = doc(&pool, a, ga, "aw-self-doc2", None, "Cy Invented").await;
+    sqlx::query("UPDATE agents SET orcid = $2 WHERE id = $1")
+        .bind(e.node)
+        .bind(OTHER_ORCID)
+        .execute(&pool)
+        .await
+        .expect("state an orcid");
+    let r = publicize(&pool, a, &[e.claim]).await;
+    assert_eq!(outcome(&r, e.node), ("widened".into(), None, None));
 }
 
 /// An edge declared private to a group the move leaves no room for keeps the
