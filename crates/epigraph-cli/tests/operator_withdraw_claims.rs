@@ -697,7 +697,19 @@ async fn the_reversal_puts_the_run_back_exactly(pool: PgPool) {
 
     let r = reverse(&dsn, &manifest, w.operator, true);
     assert!(r.ok(), "the reversal runs: {r}");
-    assert!(r.says("REEMBED"), "{r}");
+    // `embed_backfill` fills `claims.embedding`; `reembed` fills
+    // `embedding_3072` and would leave the claim out of recall.
+    let advice = r
+        .stdout
+        .lines()
+        .chain(r.stderr.lines())
+        .find(|l| l.starts_with("REEMBED"))
+        .unwrap_or_else(|| panic!("no REEMBED line: {r}"));
+    assert_eq!(
+        advice,
+        "REEMBED: 1 revived claim(s) have no embedding (the withdrawal nulled it); run \
+         embed_backfill for them."
+    );
     let (current, truth, _, supersedes) = claim_state(&pool, w.withdrawn).await;
     assert!(current && supersedes.is_none(), "revived");
     assert!(
