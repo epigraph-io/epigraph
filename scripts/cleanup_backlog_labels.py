@@ -4,8 +4,11 @@
 Walks every [backlog] claim, looks for a downstream resolution signal:
   - A [resolved] claim that states it resolves the backlog UUID (full or 8-char
     prefix), as reconcile_backlog_labels.match_resolutions reads it, OR
-  - is_current=false on the backlog claim itself, OR
-  - The backlog claim's UUID appearing as another claim's supersedes target.
+  - A backlog claim that is no longer current because a later claim replaced it,
+    read from the typed `retirement` record of `GET /api/v1/claims/:id`. The
+    row's own `supersedes` column cannot tell: a dedup mark points it at the
+    canonical, and a replaced original has it NULL. An item retired any other
+    way (a duplicate, a merge, a retraction, no record) goes to needs-review.
 
 Auto-patches unambiguous matches; buckets ambiguous ones (multiple resolution
 claims with conflicting narratives, prefix collisions among backlog UUIDs, or an
@@ -17,7 +20,9 @@ Usage:
     python3 scripts/cleanup_backlog_labels.py --apply    # also patch labels
     python3 scripts/cleanup_backlog_labels.py --base-url http://localhost:8080
 
-Output: docs/superpowers/reports/backlog-cleanup-YYYY-MM-DD.md
+Output: docs/superpowers/reports/backlog-cleanup-YYYY-MM-DD.md. Under --apply
+its patched sections list only the items whose PATCH succeeded; a failed one is
+listed under "Failed to patch" and the run exits 1.
 """
 import argparse
 import datetime
@@ -137,6 +142,21 @@ def patch_labels(base_url: str, claim_id: str, add: list[str]) -> dict:
     return r.json()
 
 
+# `retirement.kind` values (migration 398) that mean a later claim replaced this one.
+REPLACED_KINDS = {"revision", "replaced"}
+
+
+def fetch_retirement(base_url: str, claim_id: str) -> dict:
+    """The claim's typed retirement record, or {} when it has none."""
+    r = httpx.get(
+        f"{base_url}/api/v1/claims/{claim_id}",
+        headers=AUTH_HEADERS,
+        timeout=30,
+    )
+    r.raise_for_status()
+    return r.json().get("retirement") or {}
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--apply", action="store_true", help="Actually PATCH labels (default: dry-run)")
@@ -161,19 +181,23 @@ def main() -> int:
     auto_patch: list[tuple[dict, dict]] = []
     needs_review: list[tuple[dict, list[dict]]] = []
     still_open: list[dict] = []
-    superseded: list[dict] = []
+    superseded: list[tuple[dict, dict]] = []
+    retired_otherwise: list[tuple[dict, str]] = []
 
     for bc in open_backlog:
-        # Supersedes-based retirement per spec: is_current=false AND supersedes set.
-        # A pure is_current=false (without supersedes) could be dedup or maintenance
-        # marking — not a retirement signal — so route those to needs-review.
-        is_current = bc.get("is_current", True)
-        has_supersedes = bool(bc.get("supersedes"))
-        if not is_current and has_supersedes:
-            superseded.append(bc)
-            continue
-        if not is_current and not has_supersedes:
-            needs_review.append((bc, []))
+        if not bc.get("is_current", True):
+            try:
+                retirement = fetch_retirement(args.base_url, bc["id"])
+            except httpx.HTTPError as e:
+                retired_otherwise.append((bc, f"retirement record not read: {e}"))
+                continue
+            kind = retirement.get("kind")
+            if kind in REPLACED_KINDS:
+                superseded.append((bc, retirement))
+            else:
+                into = retirement.get("retired_into")
+                how = kind or "no retirement record"
+                retired_otherwise.append((bc, f"{how}, into `{into}`" if into else how))
             continue
         matches = matches_for_backlog.get(bc["id"], [])
         prefix_peers = backlog_by_prefix.get(bc["id"][:8].lower(), [])
@@ -186,19 +210,20 @@ def main() -> int:
             needs_review.append((bc, matches))
 
     # 3. Apply (or report)
+    failed: list[tuple[dict, str]] = []
     if args.apply:
-        for bc, _ in auto_patch:
+        for bc, note in [(bc, "") for bc, _ in auto_patch] + [
+            (bc, " (superseded)") for bc, _ in superseded
+        ]:
             try:
                 patch_labels(args.base_url, bc["id"], ["resolved"])
-                print(f"PATCHED resolved → {bc['id']}")
+                print(f"PATCHED resolved{note} → {bc['id']}")
             except httpx.HTTPError as e:
                 print(f"FAIL {bc['id']}: {e}", file=sys.stderr)
-        for bc in superseded:
-            try:
-                patch_labels(args.base_url, bc["id"], ["resolved"])
-                print(f"PATCHED resolved (supersedes-retired) → {bc['id']}")
-            except httpx.HTTPError as e:
-                print(f"FAIL {bc['id']}: {e}", file=sys.stderr)
+                failed.append((bc, str(e)))
+        failed_ids = {bc["id"] for bc, _ in failed}
+        auto_patch = [t for t in auto_patch if t[0]["id"] not in failed_ids]
+        superseded = [t for t in superseded if t[0]["id"] not in failed_ids]
 
     # 4. Write report
     today = datetime.date.today().isoformat()
@@ -213,9 +238,18 @@ def main() -> int:
             f.write(f"- `{bc['id']}` → resolved by `{rc['id']}`\n")
             f.write(f"  - backlog: {bc['content'][:120].strip()}…\n")
             f.write(f"  - resolution: {rc['content'][:120].strip()}…\n")
-        f.write(f"\n## Supersedes-retired auto-patched ({len(superseded)})\n\n")
-        for bc in superseded:
-            f.write(f"- `{bc['id']}` (is_current={bc['is_current']}, supersedes={bc.get('supersedes')})\n")
+        f.write(f"\n## Superseded, auto-patched ({len(superseded)})\n\n")
+        for bc, retirement in superseded:
+            f.write(
+                f"- `{bc['id']}` ({retirement['kind']}, "
+                f"replaced by `{retirement.get('retired_into')}`)\n"
+            )
+        f.write(f"\n## Failed to patch ({len(failed)})\n\n")
+        for bc, error in failed:
+            f.write(f"- `{bc['id']}`: {error}\n")
+        f.write(f"\n## Needs review — not current, not superseded ({len(retired_otherwise)})\n\n")
+        for bc, how in retired_otherwise:
+            f.write(f"- `{bc['id']}` ({how}): {bc['content'][:120].strip()}\n")
         f.write(f"\n## Needs review — no single clear resolution ({len(needs_review)})\n\n")
         for bc, matches in needs_review:
             f.write(f"### `{bc['id']}`\n")
@@ -227,7 +261,7 @@ def main() -> int:
         for bc in still_open:
             f.write(f"- `{bc['id']}`: {bc['content'][:120].strip()}…\n")
     print(f"Report: {report_path}")
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

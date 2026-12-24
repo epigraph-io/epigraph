@@ -118,6 +118,8 @@ class CleanupPageClaimsTests(unittest.TestCase):
 
 B1 = "11111111-aaaa-4aaa-8aaa-000000000001"
 B2 = "22222222-bbbb-4bbb-8bbb-000000000002"
+B3 = "33333333-cccc-4ccc-8ccc-000000000003"
+B4 = "44444444-dddd-4ddd-8ddd-000000000004"
 R1 = "aaaaaaaa-0000-4000-8000-0000000000a1"
 
 
@@ -149,17 +151,34 @@ class CleanupMainTests(unittest.TestCase):
         os.chdir(self._old_cwd)
         self._tmp.cleanup()
 
-    def _run(self, argv, backlog, resolved):
-        """Run main(); return (exit code, ids PATCHed, report sections)."""
+    def _run(self, argv, backlog, resolved, retirements=None, refuse=()):
+        """Run main(); return (exit code, ids PATCHed, report sections).
+
+        `retirements` maps a claim id to its typed retirement record (None: the
+        claim has none), or to an HTTP status its GET is refused with; `refuse`
+        names the ids whose PATCH answers 403."""
         patched = []
 
+        def refused(method, url, status):
+            req = cbl.httpx.Request(method, url)
+            return cbl.httpx.HTTPStatusError(
+                f"{status} refused", request=req, response=cbl.httpx.Response(status, request=req)
+            )
+
         def get(url, params=None, headers=None, timeout=None):
-            self.assertTrue(url.endswith("/claims/by-labels"), url)
+            if not url.endswith("/claims/by-labels"):
+                record = retirements[url.rsplit("/", 1)[1]]
+                if isinstance(record, int):
+                    raise refused("GET", url, record)
+                return _Resp({"retirement": record} if record else {})
             return _Resp({"backlog": backlog, "resolved": resolved}[params["labels"]])
 
         def patch(url, json=None, headers=None, timeout=None):
             self.assertEqual(json, {"add": ["resolved"], "remove": []})
-            patched.append(url.rsplit("/", 2)[-2])
+            claim_id = url.rsplit("/", 2)[-2]
+            if claim_id in refuse:
+                raise refused("PATCH", url, 403)
+            patched.append(claim_id)
             return _Resp({})
 
         with mock.patch.object(cbl.httpx, "get", side_effect=get), \
@@ -187,8 +206,68 @@ class CleanupMainTests(unittest.TestCase):
                     ["--apply"], [_item(B1), _item(B2)], [_item(R1, content=content)]
                 )
                 self.assertEqual((rc, patched), (0, closed))
-                review = next(v for k, v in sections.items() if k.startswith("Needs review"))
+                review = sections["Needs review — no single clear resolution"]
                 self.assertEqual(f"### `{B2}`" in review, B2[:8] in content)
+
+    def test_a_superseded_item_is_patched_and_a_dedup_mark_is_not(self):
+        # The row shapes the API returns: a replaced original carries no
+        # `supersedes` pointer, a dedup mark points at its canonical, and so
+        # does a middle version of a chain (at the version before it).
+        backlog = [
+            _item(B1, is_current=False),
+            _item(B2, is_current=False, supersedes=R1),
+            _item(B3, is_current=False, supersedes=B1),
+        ]
+        rc, patched, sections = self._run(["--apply"], backlog, [], {
+            B1: {"kind": "revision", "retired_into": B3},
+            B2: {"kind": "identity", "retired_into": R1},
+            B3: {"kind": "replaced", "retired_into": R1},
+        })
+        self.assertEqual((rc, patched), (0, [B1, B3]))
+        done = sections["Superseded, auto-patched"]
+        review = sections["Needs review — not current, not superseded"]
+        self.assertIn(f"`{B1}` (revision, replaced by `{B3}`)", done)
+        self.assertNotIn(f"- `{B2}`", done)
+        self.assertIn(f"- `{B2}` (identity, into `{R1}`)", review)
+
+    def test_any_other_retirement_goes_to_review(self):
+        backlog = [_item(b, is_current=False, supersedes=R1) for b in (B1, B2, B3, B4)]
+        rc, patched, sections = self._run(["--apply"], backlog, [], {
+            B1: {"kind": "merge", "retired_into": R1},
+            B2: {"kind": "retraction"},
+            B3: None,
+            B4: 404,
+        })
+        self.assertEqual((rc, patched), (0, []))
+        review = sections["Needs review — not current, not superseded"]
+        for line in (f"- `{B1}` (merge, into `{R1}`)", f"- `{B2}` (retraction)",
+                     f"- `{B3}` (no retirement record)", f"- `{B4}` (retirement record not read"):
+            self.assertIn(line, review)
+
+    def test_a_refused_patch_is_not_reported_as_patched_and_fails_the_run(self):
+        backlog = [_item(B1), _item(B2), _item(B3, is_current=False), _item(B4, is_current=False)]
+        resolved = [_item(R1, content=f"Resolves {B1}"),
+                    _item(R1.replace("a1", "a2"), content=f"Resolves {B2}")]
+        replaced = {b: {"kind": "revision", "retired_into": R1} for b in (B3, B4)}
+
+        rc, patched, sections = self._run(
+            ["--apply"], backlog, resolved, replaced, refuse=(B1, B3)
+        )
+
+        self.assertEqual((rc, patched), (1, [B2, B4]))
+        self.assertIn(B2, sections["Auto-patched"])
+        self.assertNotIn(B1, sections["Auto-patched"])
+        self.assertIn(B4, sections["Superseded, auto-patched"])
+        self.assertNotIn(B3, sections["Superseded, auto-patched"])
+        for b in (B1, B3):
+            self.assertIn(f"- `{b}`: 403", sections["Failed to patch"])
+
+    def test_a_dry_run_patches_nothing_and_exits_zero(self):
+        rc, patched, sections = self._run(
+            [], [_item(B1)], [_item(R1, content=f"Resolves {B1}")], refuse=(B1,)
+        )
+        self.assertEqual((rc, patched), (0, []))
+        self.assertIn(B1, sections["Auto-patched"])
 
 
 if __name__ == "__main__":
