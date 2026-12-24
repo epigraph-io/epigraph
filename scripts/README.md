@@ -154,6 +154,12 @@ chosen canonical's, at the snapshot's `threshold`; one that is not that close,
 or cannot be compared, stays current and is reported as
 `duplicates_skipped_not_similar`.
 
+Right before each mark the script reads both claims again and marks only when
+both are public and current, whatever the snapshot says. A pair that is not
+public is left alone and reported as `duplicates_skipped_not_public`. The
+snapshot must be built by this version of `compute_semantic_dedup.py` before
+`--execute`.
+
 This is the **S3 fuzzy** layer. It is *not* the S2 content-hash-keyed
 backfill that gates migration 107 (`UNIQUE (content_hash, agent_id)`).
 Different problems, different keys; both are needed eventually.

@@ -46,7 +46,16 @@ Skips:
   retire a claim that says something else. It is left current and counted as
   `duplicates_skipped_not_similar`; a snapshot computed after the run groups it
   with whatever it still resembles. A member or canonical with no embedding
-  cannot be compared and is skipped the same way.
+  cannot be compared and is skipped the same way. This holds within one run.
+  Across runs it is not transitive: X marked onto B, and B onto A in a later
+  run, leaves X a duplicate of A at a distance that was never compared.
+- A member that is not public, or whose canonical is not, checked in the database
+  right before each mark by the snapshot's own rule
+  (`theme_lib.public_label_source`), whatever the snapshot says: a claim may have
+  been narrowed since it was built. It is left as it is and counted as
+  `duplicates_skipped_not_public`. A public member is preferred as the canonical.
+  A canonical retired since it was picked is counted the same way, as
+  `duplicates_skipped_canonical_retired`.
 - A member that is not current, or already carries a `supersedes` pointer, is
   never picked as the canonical; as a duplicate it is skipped and counted as
   `duplicates_skipped_already_superseded` (the endpoint refuses that case too),
@@ -74,6 +83,7 @@ import psycopg2
 import psycopg2.extras
 
 from maintenance_dsn import maintenance_dsn
+from theme_lib import public_label_source
 
 DEFAULT_API_BASE = "http://127.0.0.1:8080"
 # compute_semantic_dedup.py's default; used for a snapshot that names none.
@@ -88,6 +98,8 @@ class ClusterStats:
     duplicates_refused: int = 0
     duplicates_skipped_already_superseded: int = 0
     duplicates_skipped_not_similar: int = 0
+    duplicates_skipped_not_public: int = 0
+    duplicates_skipped_canonical_retired: int = 0
     refusals: list[str] = field(default_factory=list)
 
 
@@ -101,6 +113,8 @@ class TotalStats:
     duplicates_refused: int = 0
     duplicates_skipped_already_superseded: int = 0
     duplicates_skipped_not_similar: int = 0
+    duplicates_skipped_not_public: int = 0
+    duplicates_skipped_canonical_retired: int = 0
     failures: list[str] = field(default_factory=list)
 
 
@@ -117,20 +131,23 @@ def pick_canonical(cur, member_ids: list[str], suggested_rep: str) -> str | None
     """Pick the canonical claim id for a cluster.
 
     Only a live member (exists, current) can be the canonical; the `deduped`
-    label of a pre-2026-10 mark counts only while the claim is retired. Prefers the rep id from the input snapshot when it is live;
-    otherwise picks by (trace_count, mf_count, edge_count) descending. Returns
+    label of a pre-2026-10 mark counts only while the claim is retired. A public
+    live member goes before any other. Prefers the rep id from the input snapshot;
+    otherwise picks by (trace_count, mf_count, edge_count) descending, then by
+    id, so a dry run and the run after it pick the same one. Returns
     None only when no member is live: a cluster with one live member is still
     handed to `merge_cluster`, which reports the members it skips (a member
     already superseded by another claim is counted, not hidden).
     """
     cur.execute(
-        """
+        f"""
         SELECT c.id::text,
                COALESCE('deduped' = ANY(c.labels), false) AS is_deduped,
                (SELECT count(*) FROM reasoning_traces WHERE claim_id = c.id) AS trace_count,
                (SELECT count(*) FROM mass_functions  WHERE claim_id = c.id) AS mf_count,
                (SELECT count(*) FROM edges WHERE source_id = c.id OR target_id = c.id) AS edge_count,
-               COALESCE(c.is_current, true) AS is_current
+               COALESCE(c.is_current, true) AS is_current,
+               ({public_label_source('c')}) AS is_public
         FROM claims c
         WHERE c.id = ANY(%s::uuid[])
         """,
@@ -144,6 +161,7 @@ def pick_canonical(cur, member_ids: list[str], suggested_rep: str) -> str | None
             "mf_count": r[3],
             "edge_count": r[4],
             "is_current": r[5],
+            "is_public": r[6],
         }
         for r in cur.fetchall()
     ]
@@ -153,10 +171,12 @@ def pick_canonical(cur, member_ids: list[str], suggested_rep: str) -> str | None
     live = [r for r in rows if r["is_current"]]
     if not live:
         return None  # no member can be the canonical
+    # With no public one, `merge_cluster` skips every pair and counts it.
+    live = [r for r in live if r["is_public"]] or live
     suggested = next((r for r in live if r["id"] == suggested_rep), None)
     if suggested is not None:
         return suggested["id"]
-    live.sort(key=lambda r: (-r["trace_count"], -r["mf_count"], -r["edge_count"]))
+    live.sort(key=lambda r: (-r["trace_count"], -r["mf_count"], -r["edge_count"], r["id"]))
     return live[0]["id"]
 
 
@@ -171,6 +191,17 @@ def is_similar(cur, dup_id: str, canonical_id: str, threshold: float) -> bool:
     )
     row = cur.fetchone()
     return row is not None and row[0] is not None and row[0] <= 1.0 - threshold
+
+
+def claim_state(cur, claim_id: str) -> tuple[bool, bool]:
+    """(current, public) of the claim now; both False when it is gone."""
+    cur.execute(
+        f"SELECT COALESCE(c.is_current, true) AS state_current, ({public_label_source('c')}) "
+        "FROM claims c WHERE c.id = %s::uuid",
+        (claim_id,),
+    )
+    row = cur.fetchone()
+    return (False, False) if row is None else (row[0], row[1])
 
 
 def post_dedup(
@@ -220,7 +251,9 @@ def merge_cluster(
     superseded by another claim, or otherwise not current, is skipped and
     counted in `duplicates_skipped_already_superseded`. A live member that is not
     itself within `threshold` of the canonical is counted in
-    `duplicates_skipped_not_similar`.
+    `duplicates_skipped_not_similar`. Both claims must be public and current at
+    that moment, or the pair is counted in `duplicates_skipped_not_public` or
+    `duplicates_skipped_canonical_retired`.
     """
     stats = ClusterStats(canonical_id=canonical_id)
     duplicates = [m for m in member_ids if m != canonical_id]
@@ -249,6 +282,18 @@ def merge_cluster(
         if not is_similar(cur, dup_id, canonical_id, threshold):
             # In the group only through other members: not this one's duplicate.
             stats.duplicates_skipped_not_similar += 1
+            continue
+        # Last, so nothing but the request stands between the reading and the mark.
+        dup_current, dup_public = claim_state(cur, dup_id)
+        canonical_current, canonical_public = claim_state(cur, canonical_id)
+        if not canonical_current:
+            stats.duplicates_skipped_canonical_retired += 1
+            continue
+        if not dup_current:
+            stats.duplicates_skipped_already_superseded += 1
+            continue
+        if not (dup_public and canonical_public):
+            stats.duplicates_skipped_not_public += 1
             continue
         stats.duplicate_count += 1
         if token is None:
@@ -356,6 +401,10 @@ def main() -> int:
                 stats.duplicates_skipped_already_superseded
             )
             totals.duplicates_skipped_not_similar += stats.duplicates_skipped_not_similar
+            totals.duplicates_skipped_not_public += stats.duplicates_skipped_not_public
+            totals.duplicates_skipped_canonical_retired += (
+                stats.duplicates_skipped_canonical_retired
+            )
             if stats.duplicate_count == 0:
                 totals.clusters_skipped_already_deduped += 1
                 continue
@@ -398,6 +447,11 @@ def main() -> int:
         f"{totals.duplicates_skipped_already_superseded}"
     )
     print(f"duplicates_skipped_not_similar:  {totals.duplicates_skipped_not_similar}")
+    print(f"duplicates_skipped_not_public:   {totals.duplicates_skipped_not_public}")
+    print(
+        "duplicates_skipped_canonical_retired: "
+        f"{totals.duplicates_skipped_canonical_retired}"
+    )
     if totals.failures:
         print(f"\n{len(totals.failures)} failures (first 10):")
         for f in totals.failures[:10]:

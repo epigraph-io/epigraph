@@ -91,7 +91,8 @@ class _Recorder(http.server.BaseHTTPRequestHandler):
 
 
 class _Cursor:
-    """Answers the script's three reads from `claims` and records every
+    """Answers the script's reads from `claims` (public unless `public` says
+    otherwise; `later` replaces a claim once its pair is compared) and records every
     statement. `distances` holds the cosine distance of a pair (None: one has no
     embedding); a pair not in it is identical."""
 
@@ -108,7 +109,7 @@ class _Cursor:
         self.rowcount = 1
         if "trace_count" in sql:
             ids = params[0]
-            # (id, is_deduped, trace_count, mf_count, edge_count, is_current)
+            # (id, is_deduped, trace_count, mf_count, edge_count, is_current, is_public)
             self._all = [
                 (
                     i,
@@ -117,12 +118,18 @@ class _Cursor:
                     0,
                     0,
                     self.claims[i]["is_current"],
+                    self.claims[i].get("public", True),
                 )
                 for i in ids
                 if i in self.claims
             ]
         elif "<=>" in sql:
-            self._one = (self.distances.get(frozenset(params), 0.0),)
+            self._one = (self.distances.get(frozenset(params[:2]), 0.0),)
+            for i in params[:2]:
+                self.claims[i] = self.claims[i].get("later", self.claims[i])
+        elif "state_current" in sql:
+            c = self.claims.get(params[0])
+            self._one = None if c is None else (c["is_current"], c.get("public", True))
         elif "supersedes" in sql and sql.lstrip().upper().startswith("SELECT"):
             c = self.claims.get(params[0])
             # (is_deduped, supersedes, is_current)
@@ -365,6 +372,60 @@ class FuzzyDedupThroughTheEndpointTests(unittest.TestCase):
                 self._snapshot([CANON, DUP_A], **fields)
                 _rc, out = self._run([], {})
                 self.assertRegex(out, rf"duplicates_would_mark:\s+{marked}\b")
+
+    def test_a_pair_exactly_at_the_threshold_is_similar(self):
+        # 0.75 and 0.25 are exact in binary: the cap is inclusive.
+        self._snapshot([CANON, DUP_A], threshold=0.75)
+        self.distances[frozenset((CANON, DUP_A))] = 0.25
+        _rc, out = self._run([], {})
+        self.assertRegex(out, r"duplicates_would_mark:\s+1\b")
+
+    def _executed(self, members):
+        self._snapshot(members, threshold=0.95)
+        rc, out = self._run(
+            ["--execute"], {"EPIGRAPH_TOKEN": "tok-123", "EPIGRAPH_API_BASE": self.base}
+        )
+        self.assertEqual(rc, 0, out)
+        return [(p["path"].split("/")[4], p["body"]["canonical_id"]) for p in self._posts()], out
+
+    def test_a_claim_that_is_not_public_is_neither_marked_nor_marked_onto(self):
+        # Whatever the snapshot says. The public members still pair up.
+        self.claims[CANON]["public"] = False
+        posts, out = self._executed([CANON, DUP_A, DUP_B])
+        self.assertEqual(posts, [(DUP_B, DUP_A)], out)
+        self.assertRegex(out, r"duplicates_skipped_not_public:\s+1\b")
+
+    def test_a_group_with_no_public_pair_is_counted_and_left_alone(self):
+        self.claims[CANON]["public"] = self.claims[DUP_A]["public"] = False
+        posts, out = self._executed([CANON, DUP_A])
+        self.assertEqual(posts, [], out)
+        self.assertRegex(out, r"duplicates_skipped_not_public:\s+1\b")
+
+    def test_both_claims_are_read_again_right_before_the_mark(self):
+        # The change lands while the pair is being compared.
+        live = {"is_current": True, "supersedes": None}
+        retired = {"is_current": False, "supersedes": ELSEWHERE}
+        for changed, later, counter in (
+            (DUP_A, {**live, "public": False}, "duplicates_skipped_not_public"),
+            (CANON, {**live, "public": False}, "duplicates_skipped_not_public"),
+            (DUP_A, retired, "duplicates_skipped_already_superseded"),
+            (CANON, retired, "duplicates_skipped_canonical_retired"),
+        ):
+            with self.subTest(changed=changed, counter=counter):
+                self.claims.update({CANON: dict(live), DUP_A: dict(live)})
+                self.claims[changed]["later"] = later
+                posts, out = self._executed([CANON, DUP_A])
+                self.assertEqual(posts, [], out)
+                self.assertRegex(out, rf"{counter}:\s+1\b")
+
+    def test_the_canonical_does_not_depend_on_the_order_rows_come_back(self):
+        # The snapshot's rep is retired and the live members tie on every count.
+        self.claims[CANON] = {"is_current": False, "supersedes": ELSEWHERE}
+        for members in ([CANON, DUP_A, DUP_B], [CANON, DUP_B, DUP_A]):
+            with self.subTest(members=members):
+                _Recorder.requests = []
+                posts, out = self._executed(members)
+                self.assertEqual(posts, [(DUP_B, DUP_A)], out)
 
     def test_a_pair_that_cannot_be_compared_is_not_marked(self):
         self._snapshot([CANON, DUP_A], threshold=0.95)
