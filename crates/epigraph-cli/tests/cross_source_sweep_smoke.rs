@@ -59,17 +59,30 @@ fn the_shipped_unit_passes_accepted_arguments() {
         .lines()
         .find_map(|l| l.strip_prefix("ExecStart="))
         .expect("ExecStart=");
-    let args: Vec<&str> = exec.split_whitespace().skip(1).collect();
+    // The lock script, the binary, then the binary's own arguments.
+    let args: Vec<&str> = exec.split_whitespace().skip(2).collect();
     assert!(args.contains(&"--recent"), "{args:?}");
-    let out = Command::new(bin_path())
-        .args(&args)
-        .env_remove("DATABASE_URL")
-        .env_remove("MAINTENANCE_DATABASE_URL")
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{err}");
+    // systemd replaces `${CALIBRATION_PATH}` with the variable's value, or
+    // with an empty argument when the environment file does not set it.
+    let run = |calibration: &str| {
+        let out = Command::new(bin_path())
+            .args(args.iter().map(|a| match *a {
+                "${CALIBRATION_PATH}" => calibration,
+                other => other,
+            }))
+            .env_remove("DATABASE_URL")
+            .env_remove("MAINTENANCE_DATABASE_URL")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        (out.status.code(), err)
+    };
+    let (code, err) = run("/etc/epigraph/calibration.toml");
+    assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("DATABASE_URL"), "{err}");
+    let (code, err) = run("");
+    assert_eq!(code, Some(2), "an unset path must stop the run: {err}");
+    assert!(err.contains("--calibration"), "{err}");
 }
 
 #[test]

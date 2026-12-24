@@ -25,6 +25,9 @@
 //!   checker: the checker refuses a missing, stale, unhealthy, future-dated,
 //!   malformed or wrongly owned file, and the recompute's own disk gate
 //!   refuses with it.
+//! * The `sweep_lock_*` tests run the shipped lock script: a second sweep is
+//!   skipped with exit 0 while the first runs, a missing lock file refuses,
+//!   and the sweep's own exit status comes through.
 //! * The `orphans_report_*` tests run the shipped screen script on a stub
 //!   operator: identical bytes on an unchanged corpus, and a failed run
 //!   leaves an earlier report alone.
@@ -65,6 +68,10 @@ const JOBS: &[(&str, &str)] = &[
 
 /// The alert the units below start when a run fails.
 const ALERT: &str = "epigraph-maintenance-alert@.service";
+
+/// The script every scheduled sweep runs through, and the lock file it takes.
+const SWEEP_LOCK: &str = "epigraph-sweep-lock";
+const SWEEP_LOCK_FILE: &str = "/var/lib/epigraph-sweep/lock";
 
 /// The jobs whose failure must reach a person.
 const ALERTED: &[&str] = &[
@@ -286,7 +293,13 @@ fn the_units_keep_the_binaries_contracts() {
             "oneshot",
             "{sname}"
         );
-        let (program, args) = exec(&service, &sname);
+        let (mut program, mut args) = exec(&service, &sname);
+        if *binary == "cross_source_sweep" {
+            // Under the shared lock, at its default path: --lock-file here
+            // would lock out no other sweep.
+            assert_eq!(program, format!("/usr/local/bin/{SWEEP_LOCK}"), "{sname}");
+            program = args.remove(0);
+        }
         assert!(
             program.ends_with(&format!("/{binary}")),
             "{sname}: ExecStart runs {program}, not {binary}"
@@ -429,6 +442,20 @@ fn the_units_keep_the_binaries_contracts() {
             "cross_source_sweep" => {
                 assert!(has_flag(&args, "--recent"), "{sname}");
                 assert!(has_flag(&args, "--apply"), "{sname}");
+                assert_eq!(flag_value(&args, "--limit"), Some("25"), "{sname}");
+                // The same thresholds as every other sweep, from the
+                // environment file. `${}` passes one argument even when the
+                // variable is unset, which the binary refuses.
+                assert_eq!(
+                    flag_value(&args, "--calibration"),
+                    Some("${CALIBRATION_PATH}"),
+                    "{sname}"
+                );
+                let lock = read(SWEEP_LOCK);
+                assert!(
+                    lock.lines().any(|l| l == format!("lock={SWEEP_LOCK_FILE}")),
+                    "{SWEEP_LOCK} does not default to {SWEEP_LOCK_FILE}"
+                );
                 // A dry run stamps its seeds, which hides them from every
                 // applying sweep for seven days.
                 for f in ["--dry-run", "--count-only"] {
@@ -590,6 +617,77 @@ fn stub_operator(dir: &Path, then: &str) -> PathBuf {
     std::fs::write(&path, format!("#!/bin/sh\necho \"$*\"\n{then}\n")).unwrap();
     chmod(&path, 0o755);
     path
+}
+
+/// Run the shipped lock script on `lock` with a shell command as the sweep.
+fn sweep_lock(lock: &Path, sweep: &str) -> Command {
+    let mut run = Command::new("sh");
+    run.arg(script(SWEEP_LOCK))
+        .arg("--lock-file")
+        .arg(lock)
+        .args(["sh", "-c", sweep]);
+    run
+}
+
+#[test]
+fn sweep_lock_skips_a_run_while_another_sweep_holds_it() {
+    use std::io::{BufRead, BufReader};
+    let dir = scratch("sweep-lock");
+    let lock = dir.join("lock");
+    std::fs::write(&lock, "").unwrap();
+    let ran = dir.join("ran");
+    let second = format!("touch '{}'", ran.display());
+
+    // Holds the lock until its stdin closes.
+    let mut first = sweep_lock(&lock, "echo started; read -r _")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(first.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "started\n");
+
+    let out = sweep_lock(&lock, &second).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    let second_ran = ran.exists();
+    drop(first.stdin.take());
+    first.wait().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(said.contains("this run was skipped"), "{out:?}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(!second_ran, "two sweeps ran at once");
+
+    // The first run's end frees the lock.
+    let out = sweep_lock(&lock, &second).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(ran.exists(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn sweep_lock_reports_failures() {
+    let dir = scratch("sweep-lock-fail");
+    let lock = dir.join("lock");
+    let ran = dir.join("ran");
+    // No lock file: refused, and none is made.
+    let out = sweep_lock(&lock, &format!("touch '{}'", ran.display()))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing"));
+    assert!(!ran.exists() && !lock.exists());
+    // A failed sweep fails the unit, 75 (the script's own conflict code)
+    // included.
+    std::fs::write(&lock, "").unwrap();
+    for code in [1, 75] {
+        let out = sweep_lock(&lock, &format!("exit {code}")).output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// The real screen labels its report with today's date unless told otherwise,
