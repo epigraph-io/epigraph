@@ -2340,11 +2340,14 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
-    /// Give a group the older PUBLIC author nodes that only its own papers and
-    /// workflows name (backlog 34864fb5; needs migration 475). The dry run
-    /// (default) is read-only: it lists the nodes to narrow, and the ones LEFT
-    /// public with the reason (a principal, an organization, a node that
-    /// something outside the group names, an author the group already has).
+    /// Give a group the older PUBLIC author nodes that only its own papers,
+    /// workflows and claims name (backlog 34864fb5; needs migration 475). The
+    /// dry run (default) is read-only: it lists the nodes to narrow, and the
+    /// ones LEFT public with the reason (a principal, a node that something
+    /// outside the group names, an author the group already has). ORGANIZATIONS
+    /// are left out: they stay public. RUN IT BEFORE THE GROUP'S WORKFLOWS ARE
+    /// INGESTED AGAIN: an ingest that finds no node of the group makes a new
+    /// one, and the older public node is then left as it is.
     /// `--apply` does it in one transaction, only for the plan whose count and
     /// digest are repeated, with an `author.scope` audit row and a manifest
     /// that is PRIVATE to the group. EVERY EDGE WRITE WAITS WHILE IT RUNS
