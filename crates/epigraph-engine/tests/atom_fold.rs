@@ -985,6 +985,21 @@ async fn atom_fold_never_reads_compound_rows(pool: PgPool) {
     let author = agent(&pool).await;
     let b = binary(&pool).await;
     let (member, group) = fixture::seed_agent_with_group(&pool, "aef-d1").await;
+    // `author` is a writer of `group`, so the private decomposition of its
+    // PUBLIC claim below (the edge is owned by `group`) is its own side's and
+    // counts toward the compound role: migration 446's author-membership arm,
+    // the case a public claim's owner is world/seed but the decomposition is
+    // the author's group's. An outsider's private decomposition would not
+    // count (pinned at the db layer and the HTTP route).
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(group)
+    .bind(author)
+    .execute(&pool)
+    .await
+    .expect("author joins the decomposing group");
 
     let visible = claim(&pool, author, "compound, visible decomposition").await;
     let leaf = claim(&pool, author, "visible leaf").await;

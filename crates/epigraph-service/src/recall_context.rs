@@ -2188,7 +2188,7 @@ pub async fn fetch_batched_context(
             r#"
             WITH neighbors AS (
                 SELECT e.source_id AS paragraph_id, e.target_id AS neighbor_id,
-                       COALESCE((e.properties->>'strength')::float8, 0.0) AS strength
+                       COALESCE(CASE WHEN jsonb_typeof(e.properties->'strength') = 'number' THEN (e.properties->>'strength')::float8 END, 0.0) AS strength
                 FROM edges e
                 WHERE e.source_id = ANY($1) AND e.relationship IN ('CORROBORATES', 'corroborates')
                   AND (e.valid_to IS NULL OR e.valid_to > now())
@@ -2198,7 +2198,7 @@ pub async fn fetch_batched_context(
                                 OR e.co_owner_group_id = ANY($4::uuid[]))))
                 UNION ALL
                 SELECT e.target_id AS paragraph_id, e.source_id AS neighbor_id,
-                       COALESCE((e.properties->>'strength')::float8, 0.0) AS strength
+                       COALESCE(CASE WHEN jsonb_typeof(e.properties->'strength') = 'number' THEN (e.properties->>'strength')::float8 END, 0.0) AS strength
                 FROM edges e
                 WHERE e.target_id = ANY($1) AND e.relationship IN ('CORROBORATES', 'corroborates')
                   AND (e.valid_to IS NULL OR e.valid_to > now())

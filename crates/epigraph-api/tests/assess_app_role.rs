@@ -249,11 +249,20 @@ async fn a_standalone_claim_assesses_on_the_application_role(pool: PgPool) {
     );
 }
 
-/// The compound guard on the HTTP route, under row security: the caller's
-/// public compound, whose only child (and the edge to it) is private to
-/// another group, is assessed but its sentinel cache is not refolded from its
-/// own BBA. CALIBRATION: a standalone twin with the same sentinel IS refolded
-/// by the same call shape, so the session can write a cache.
+/// The compound guard on the HTTP route, under row security: the claim's own
+/// group decomposed it (the edge is owned by `mine`) into a child that is
+/// private to another group, so a reader cannot see the child. The claim is
+/// assessed but its sentinel cache is not refolded from its own BBA, because
+/// the owner's own decomposition makes it compound even when a particular
+/// reader cannot see the child. CALIBRATION: a standalone twin with the same
+/// sentinel IS refolded by the same call shape, so the session can write a
+/// cache.
+///
+/// The compound role is scoped to the claim's own group (the owner clause in
+/// `epigraph_claim_is_compound`, migration 446): an OUTSIDER's decomposition
+/// no longer freezes the claim, which `assess_refolds_a_compound_whose_only_\
+/// decomposition_is_an_outsiders` below pins. The protection this test keeps
+/// is the owner's own hidden-child decomposition (backlog 0dc20fad).
 #[sqlx::test(migrations = "../../migrations")]
 async fn assess_leaves_a_compound_whose_decomposition_the_caller_cannot_see(pool: PgPool) {
     let (caller, mine) = fixture::seed_agent_with_group(&pool, "74feb76b-c-caller").await;
@@ -261,7 +270,7 @@ async fn assess_leaves_a_compound_whose_decomposition_the_caller_cannot_see(pool
     let frame = epigraph_engine::edge_factor::CLAIM_VALIDITY_FRAME_ID;
     let hidden = claim(&pool, caller, mine, "public", "compound").await;
     let child = claim(&pool, other, theirs, "group", "private only child").await;
-    decomposes_to(&pool, hidden, child, "group", theirs).await;
+    decomposes_to(&pool, hidden, child, "group", mine).await;
     let twin = claim(&pool, caller, mine, "public", "standalone twin").await;
     for c in [hidden, twin] {
         sentinel(&pool, c, frame).await;
@@ -285,6 +294,36 @@ async fn assess_leaves_a_compound_whose_decomposition_the_caller_cannot_see(pool
         "0dc20fad: assess refolded a compound's cache from its own BBA: {resp}"
     );
     assert_eq!(after.3, Some(frame), "the recorded owner is untouched");
+}
+
+/// Migration 446, under row security: an outsider's decomposition does NOT
+/// make the caller's claim compound, so assess refolds its cache from its own
+/// BBA. The only decomposition edge is owned by another group (`theirs`); the
+/// compound role counts only the claim's own group's (or a public) edge, so
+/// another group can no longer freeze a claim's belief by decomposing it into
+/// a child the caller cannot see. The twin of
+/// `assess_leaves_a_compound_whose_decomposition_the_caller_cannot_see`: same
+/// shape, opposite owner, opposite outcome.
+#[sqlx::test(migrations = "../../migrations")]
+async fn assess_refolds_a_compound_whose_only_decomposition_is_an_outsiders(pool: PgPool) {
+    let (caller, mine) = fixture::seed_agent_with_group(&pool, "74feb76b-o-caller").await;
+    let (other, theirs) = fixture::seed_agent_with_group(&pool, "74feb76b-o-other").await;
+    let frame = epigraph_engine::edge_factor::CLAIM_VALIDITY_FRAME_ID;
+    let target = claim(&pool, caller, mine, "public", "outsider-decomposed").await;
+    let child = claim(&pool, other, theirs, "group", "outsider child").await;
+    decomposes_to(&pool, target, child, "group", theirs).await;
+    sentinel(&pool, target, frame).await;
+    let (addr, _shutdown) = spawn_app(&pool).await;
+
+    let resp = assess(addr, caller, target).await;
+    assert_eq!(rows(&pool, target).await, vec![Some(caller)], "{resp}");
+    let after = cache(&pool, target).await;
+    assert_ne!(
+        (after.0, after.1, after.2),
+        SENTINEL,
+        "an outsider's decomposition must not freeze the claim; assess should \
+         refold its cache from its own BBA: {resp}"
+    );
 }
 
 /// Backlog 840bc5ed: an agent's assessment written while it was bound to no
