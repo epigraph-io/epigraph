@@ -283,6 +283,18 @@ async fn the_pair_guard_skips_a_changed_pair_and_writes_nothing(pool: PgPool) {
     let fx = seed(&pool).await;
     let (other, _) = fixture::seed_agent_with_group(&pool, "guard-other").await;
     let foreign = claim(&pool, other, "plain", 1).await;
+    // Alike in everything but the owner group.
+    let (_, other_group) = fixture::seed_agent_with_group(&pool, "guard-owner").await;
+    let owner_only = [
+        claim(&pool, fx.agent, "owner only", 7).await,
+        claim(&pool, fx.agent, "owner only", 6).await,
+    ];
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(owner_only[1])
+        .bind(other_group)
+        .execute(&pool)
+        .await
+        .expect("move one to the other group");
     let mut conn = pool.acquire().await.expect("conn");
     let guard = Some(PairGuard {
         same_agent: true,
@@ -290,6 +302,7 @@ async fn the_pair_guard_skips_a_changed_pair_and_writes_nothing(pool: PgPool) {
     });
     let cases = [
         (fx.cross[0], fx.cross[1], "different owner groups"),
+        (owner_only[1], owner_only[0], "different owner groups"),
         (foreign, fx.plain[0], "same agent"),
         (fx.two_successors[1], fx.two_successors[0], "supersedes"),
     ];

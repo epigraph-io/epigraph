@@ -1600,3 +1600,68 @@ async fn a_pair_re_owned_after_the_page_was_read_is_not_collapsed(pool: PgPool) 
         "{report:?}"
     );
 }
+
+/// Wait until some session of this database waits on a lock.
+async fn wait_for_lock_waiter(pool: &PgPool) {
+    for _ in 0..600 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND pid <> pg_backend_pid()",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no session waited on a lock within 30 s");
+}
+
+/// The guard reads the pair with both rows locked. Another session has moved
+/// one claim of the pair to another owner group and not committed: the page
+/// still reads one group, the act waits for that session, and after its commit
+/// the act sees the new owner and leaves the pair as it is. Once for the
+/// duplicate and once for the survivor.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_act_waits_for_another_sessions_owner_change_and_sees_it(pool: PgPool) {
+    let operator = acting_agent(&pool).await;
+    let (_, g1) = fixture::seed_agent_with_group(&pool, "sweep-lock-1").await;
+    let (_, g2) = fixture::seed_agent_with_group(&pool, "sweep-lock-2").await;
+    for (axis, survivor_moves) in [(0, false), (10, true)] {
+        let (survivor, dup) = seed_pair(&pool, axis, ("public", g1), ("public", g1)).await;
+        let mut other = pool.begin().await.expect("the other session");
+        sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+            .bind(if survivor_moves { survivor } else { dup })
+            .bind(g2)
+            .execute(&mut *other)
+            .await
+            .expect("move the claim");
+
+        let (report, ()) = tokio::join!(sweep_apply(&pool, operator), async {
+            wait_for_lock_waiter(&pool).await;
+            other.commit().await.expect("commit the move");
+        });
+        let case = format!("survivor_moves={survivor_moves}: {report:?}");
+        assert_eq!(
+            report.clusters.len(),
+            1,
+            "calibration: the page read the pair as one group's: {case}"
+        );
+        assert_eq!(report.pairs_marked, 0, "{case}");
+        assert_eq!(report.failures.len(), 1, "{case}");
+        assert!(
+            report.failures[0].contains("different owner groups"),
+            "{case}"
+        );
+        for id in [survivor, dup] {
+            assert_eq!(
+                state_of(&pool, id).await,
+                (Some(true), None, true),
+                "{case}"
+            );
+        }
+    }
+}
