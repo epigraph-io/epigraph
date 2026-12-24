@@ -927,6 +927,60 @@ async fn a_node_moves_between_groups_only_under_its_act(pool: PgPool) {
     assert_eq!(scope_of(&pool, node).await, None);
 }
 
+/// The setting is no permission: a login outside the maintenance role that
+/// writes it is refused, by privilege as the schema stands, and by the guard
+/// even where it has been given every privilege the UPDATE needs.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plain_login_gains_nothing_from_the_act_setting(pool: PgPool) {
+    let (_, g) = fixture::seed_agent_with_group(&pool, "plain-g").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "plain-h").await;
+    let node = author(&pool, "Plain Login Node").await;
+    re_scope(&pool, node, Some(g), false).await.expect("narrow");
+    let role = format!("plain_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE ROLE {role} LOGIN NOSUPERUSER"))
+        .execute(&pool)
+        .await
+        .expect("a plain login");
+    let attempt = || {
+        let (pool, role) = (pool.clone(), role.clone());
+        async move {
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query(&format!("SET LOCAL SESSION AUTHORIZATION {role}"))
+                .execute(&mut *tx)
+                .await
+                .expect("the plain login");
+            declare_act(&mut tx, node).await;
+            let r = set_scope(&mut tx, node, Some(h)).await;
+            tx.rollback().await.expect("rollback");
+            r
+        }
+    };
+    let (state, message) = attempt().await.expect_err("no privilege");
+    assert_eq!(state, "42501");
+    assert!(message.contains("permission denied"), "{message}");
+
+    for s in [
+        format!("GRANT USAGE ON SCHEMA public TO {role}"),
+        format!("GRANT SELECT, UPDATE ON agents TO {role}"),
+        format!("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO {role}"),
+        format!("CREATE POLICY probe_all ON agents TO {role} USING (true) WITH CHECK (true)"),
+    ] {
+        sqlx::query(&s).execute(&pool).await.expect("grant");
+    }
+    assert_refused(attempt().await.map(|_| ()), "AGN02");
+    assert_eq!(scope_of(&pool, node).await, Some(g));
+    re_scope(&pool, node, Some(h), true)
+        .await
+        .expect("CALIBRATION: the maintenance role moves it with the same setting");
+    for s in [
+        "DROP POLICY probe_all ON agents".to_string(),
+        format!("DROP OWNED BY {role}"),
+        format!("DROP ROLE {role}"),
+    ] {
+        sqlx::query(&s).execute(&pool).await.expect("clean up");
+    }
+}
+
 /// The guard holds, and the act passes, inside a maintenance-owned definer an
 /// application session calls (the shape of the widening acts).
 #[sqlx::test(migrations = "../../migrations")]

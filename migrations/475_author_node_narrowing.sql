@@ -16,7 +16,9 @@
 --            one group to another outside a widening act.
 --    Making a group's node public passes. A move between groups passes only
 --    while `epigraph.author_widening_act` is `<transaction id>:<agent id>`
---    (406's shape): the act that moves the node re-meets what names it. The
+--    (406's shape) AND the statement runs as the maintenance role, as inside a
+--    definer it owns: any login can write the setting, so alone it permits
+--    nothing. The act that moves the node re-meets what names it. The
 --    guard locks the row (FOR UPDATE) before it asks, so it waits for a
 --    transaction that is adding a row with a foreign key to the agent. That
 --    setting switches off AGN02 for a MOVE only, never AGN01, and never the
@@ -401,7 +403,8 @@ BEGIN
     IF OLD.scope_group_id IS NOT NULL THEN
         IF COALESCE(pg_catalog.current_setting('epigraph.author_widening_act', true)
                         = pg_catalog.pg_current_xact_id()::text || ':' || NEW.id::text,
-                    false) THEN
+                    false)
+           AND pg_catalog.pg_has_role(current_user, 'epigraph_maintenance', 'MEMBER') THEN
             RETURN NEW;
         END IF;
         RAISE EXCEPTION 'AGN02: author node % is another group''s; it moves to a group only '
