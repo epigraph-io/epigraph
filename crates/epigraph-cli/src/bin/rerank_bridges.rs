@@ -355,6 +355,12 @@ fn print_summary(summary: &RerankSummary, dry_run: bool) {
     if summary.edge_failures > 0 {
         println!("Edges failed:         {}", summary.edge_failures);
     }
+    if summary.edges_withheld > 0 {
+        println!(
+            "Edges not written, a claim no longer public and current: {}",
+            summary.edges_withheld
+        );
+    }
     if summary.batches_lost > 0 {
         println!("Batches lost:         {}", summary.batches_lost);
     }

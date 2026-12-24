@@ -29,7 +29,8 @@ use crate::rerank::prompt::{build_validation_prompt, parse_validation_response};
 pub enum ClaimScope {
     /// Both ends public and current, checked when the candidates are read and
     /// again just before each model call, because a run can outlast a change.
-    /// The prompt is written from that second read.
+    /// The prompt is written from that second read, and an edge is written only
+    /// while both ends are still in the scope.
     #[default]
     PublicCurrent,
     /// Every claim the connection reads. For a caller that has already chosen
@@ -99,6 +100,9 @@ pub struct RerankSummary {
     /// Accepted pairs whose edge could not be checked or written. Also counted
     /// in `errors`.
     pub edge_failures: usize,
+    /// Accepted pairs whose edge was not written because an end had left
+    /// [`RerankConfig::scope`] since the model call. Not an error.
+    pub edges_withheld: usize,
     /// Batches whose answers do not count as complete: no answer, no usable
     /// verdict in it, or an entry in it that names no pair of the batch.
     /// Usable verdicts of such a batch are still acted on.
@@ -172,6 +176,8 @@ pub struct RerankReport {
     pub llm_rejected: usize,
     pub edges_created: usize,
     pub edge_failures: usize,
+    /// [`RerankSummary::edges_withheld`].
+    pub edges_withheld: usize,
     /// [`RerankSummary::batches_lost`].
     pub batches_lost: usize,
     /// Pairs without a verdict, plus `edge_failures`.
@@ -194,6 +200,7 @@ impl From<&RerankSummary> for RerankReport {
             llm_rejected: s.llm_rejected,
             edges_created: s.edges_created,
             edge_failures: s.edge_failures,
+            edges_withheld: s.edges_withheld,
             batches_lost: s.batches_lost,
             errors: s.errors,
             no_verdict: s.discard_breakdown(),
@@ -776,19 +783,27 @@ async fn rerank_inner(
                                 println!("    (edge already exists, skipping)");
                             }
                         }
-                        Ok(false) => match create_edge(pool, pair, result, &model_name).await {
-                            Ok(edge_id) => {
-                                summary.edges_created += 1;
-                                if config.verbose {
-                                    println!("    Created edge {edge_id}");
+                        Ok(false) => {
+                            match create_edge(pool, config.scope, pair, result, &model_name).await {
+                                Ok(Some(edge_id)) => {
+                                    summary.edges_created += 1;
+                                    if config.verbose {
+                                        println!("    Created edge {edge_id}");
+                                    }
+                                }
+                                Ok(None) => {
+                                    summary.edges_withheld += 1;
+                                    if config.verbose {
+                                        println!("    (a claim has left the scope, skipping)");
+                                    }
+                                }
+                                Err(e) => {
+                                    summary.errors += 1;
+                                    summary.edge_failures += 1;
+                                    eprintln!("    ERROR creating edge: {e}");
                                 }
                             }
-                            Err(e) => {
-                                summary.errors += 1;
-                                summary.edge_failures += 1;
-                                eprintln!("    ERROR creating edge: {e}");
-                            }
-                        },
+                        }
                         Err(e) => {
                             summary.errors += 1;
                             summary.edge_failures += 1;
@@ -863,13 +878,15 @@ pub(crate) async fn edge_exists(pool: &PgPool, a: Uuid, b: Uuid) -> Result<bool,
     Ok(row > 0)
 }
 
-/// Create a validated edge in the edges table.
+/// Create a validated edge in the edges table. `None`: an end is no longer in
+/// `scope`, which the insert itself checks, and nothing was written.
 pub(crate) async fn create_edge(
     pool: &PgPool,
+    scope: ClaimScope,
     pair: &CandidatePair,
     result: &ValidationResult,
     model_name: &str,
-) -> Result<Uuid, sqlx::Error> {
+) -> Result<Option<Uuid>, sqlx::Error> {
     let properties = serde_json::json!({
         "strength": result.strength.unwrap_or(0.5),
         "cosine_similarity": pair.similarity,
@@ -883,18 +900,21 @@ pub(crate) async fn create_edge(
 
     let relationship = result.relationship.as_deref().unwrap_or("analogous");
 
-    sqlx::query_scalar::<_, Uuid>(
+    let scope_clause = scope.and_clause("c1", "c2");
+    sqlx::query_scalar::<_, Uuid>(&format!(
         r#"
         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties)
-        VALUES ($1, 'claim', $2, 'claim', $3, $4)
+        SELECT c1.id, 'claim', c2.id, 'claim', $3, $4
+        FROM claims c1, claims c2
+        WHERE c1.id = $1 AND c2.id = $2 {scope_clause}
         RETURNING id
-        "#,
-    )
+        "#
+    ))
     .bind(pair.source_id)
     .bind(pair.target_id)
     .bind(relationship)
     .bind(properties)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
 }
 

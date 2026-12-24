@@ -353,6 +353,28 @@ async fn a_batch_emptied_during_a_rate_limit_is_not_sent_again(pool: PgPool) {
     assert!(summary.is_complete());
 }
 
+/// The scope holds for the edge too: a pair whose end was retired while the
+/// model answered gets a verdict and no edge, which is not a failure.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_retired_during_the_answer_gets_no_edge(pool: PgPool) {
+    let c = corpus(&pool).await;
+    table_of(&pool, &[c.open]).await;
+    let model = Recorder::register(Some((pool.clone(), c.open.1)));
+    let summary = rerank_candidates_table(&pool, "scope_pairs", &model.config())
+        .await
+        .unwrap();
+    let edges: i64 = sqlx::query_scalar("SELECT count(*) FROM edges WHERE source_id = $1")
+        .bind(c.open.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(edges, 0);
+    assert_eq!((summary.llm_accepted, summary.edges_created), (1, 0));
+    assert_eq!(summary.edges_withheld, 1);
+    assert_eq!(summary.errors, 0);
+    assert!(summary.is_complete());
+}
+
 /// When the claims cannot be read again nothing is sent, and the batch is
 /// recorded as lost with its reason.
 #[sqlx::test(migrations = "../../migrations")]
