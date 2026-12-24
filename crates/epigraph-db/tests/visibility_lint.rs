@@ -3121,6 +3121,19 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "find_or_create_group_organization_conn",
+        "WRITE. `create_group_author_conn`'s row for an organization (backlog 34864fb5), under \
+         the organization's own scoped key: the same INSERT, the same row security.",
+    ),
+    (
+        "agent.rs",
+        "insert_group_node_conn",
+        "WRITE. The one INSERT behind `create_group_author_conn` and \
+         `find_or_create_group_organization_conn`, decided by 405's \
+         `agents_scoped_row_writable` on the stamped connection.",
+    ),
+    (
+        "agent.rs",
         "group_author_id_conn",
         "READ of one group's author node for a name (migration 405), by scope group and scoped \
          name key. Filtered by 405's `agents_identity` on the stamped connection (a group the \
@@ -3839,6 +3852,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "ingest_author.rs",
+        "group_name_node_conn",
+        "UNTENANTED. `key_holder_conn` twice (backlog 34864fb5): one group's own author node by \
+         its group key, then by its name key. The stored name is compared and never returned.",
+    ),
+    (
+        "ingest_author.rs",
+        "create_group_name_node_conn",
+        "WRITE. `create_group_author_conn` under the key `group_name_node_conn` looks for \
+         (backlog 34864fb5); row security on the stamped connection decides it.",
+    ),
+    (
+        "ingest_author.rs",
         "registered_name_conn",
         "UNTENANTED. The name an agent was registered under, from its `agent.registered` event \
          (backlog def105f5): `events` has no visibility column. Compared with the document's own \
@@ -4168,6 +4193,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          only a row the session reads; 377's trigger refuses moving a set value), then a \
          read-back of that one row's digest, which the caller compares with the one it \
          computed. A digest, never claim content.",
+    ),
+    (
+        "paper.rs",
+        "resolve_merged_conn",
+        "READ of one id through migration 406's SECURITY DEFINER `epigraph_paper_merged_into`, \
+         on the caller's stamped connection: the paper a merged paper's old id names now. The \
+         definer itself checks the session's read set against BOTH rows and answers NULL \
+         otherwise, which this fn returns as the id it was given, the same answer as for a \
+         paper never merged or an unknown id. No row or content.",
     ),
     (
         "agent.rs",

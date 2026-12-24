@@ -23,7 +23,10 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::errors::{internal_error, ServiceError};
-use epigraph_crypto::did_key::{did_key_for_author, normalize_author_name};
+pub(super) use epigraph_crypto::did_key::author_name_identity as name_identity;
+use epigraph_crypto::did_key::{
+    author_name_key_is_exact as key_is_exact, did_key_for_author, group_author_key,
+};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
     AgentRepository, AuthorRecord, DbError, IngestAuthorRepository, PaperAuthorEdge,
@@ -32,40 +35,6 @@ use epigraph_db::{
 /// The key the name path derives for `name`.
 pub(super) fn name_key(name: &str) -> [u8; 32] {
     did_key_for_author(None, name).1
-}
-
-/// The name an entry without an ORCID is known by: lower case, whitespace
-/// runs as one `_`, ASCII punctuation dropped, and every other character KEPT.
-/// For a name in plain ASCII it is what [`name_key`] hashes; two names that
-/// differ in any other letter are two identities.
-pub(super) fn name_identity(name: &str) -> String {
-    let lowered = name.to_lowercase();
-    let mut out = String::with_capacity(lowered.len());
-    let mut in_space = false;
-    for c in lowered.trim().chars() {
-        if c.is_whitespace() {
-            if !in_space {
-                out.push('_');
-            }
-            in_space = true;
-            continue;
-        }
-        in_space = false;
-        if !c.is_ascii() || c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-            out.push(c);
-        }
-    }
-    // Nothing but punctuation: known by exactly what was written.
-    if out.chars().any(char::is_alphanumeric) {
-        out
-    } else {
-        lowered.trim().to_string()
-    }
-}
-
-/// Whether [`name_key`] tells `name` apart from every other identity.
-fn key_is_exact(name: &str) -> bool {
-    normalize_author_name(name) == name_identity(name)
 }
 
 /// Whether a node that has the name `stored` is an author of `name`. The key it
@@ -124,22 +93,65 @@ impl Identity {
     }
 
     fn lock_name(&self, scope: Option<Uuid>) -> String {
-        let scope = scope.map_or_else(|| "public".to_string(), |g| g.to_string());
         match self {
-            Self::Orcid(o) => format!("{scope}:orcid:{o}"),
-            Self::Name(n) => format!("{scope}:name:{n}"),
+            Self::Orcid(o) => {
+                let scope = scope.map_or_else(|| "public".to_string(), |g| g.to_string());
+                format!("{scope}:orcid:{o}")
+            }
+            Self::Name(n) => IngestAuthorRepository::name_lock(scope, n),
+        }
+    }
+}
+
+/// An author as a group keeps its own node for it, for a caller that gives a
+/// group a node written elsewhere (`epigraph-operator scope-authors`): the key
+/// the group's next ingest looks under first, and what already answers there.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupAuthor {
+    identity: Identity,
+    name: String,
+}
+
+impl GroupAuthor {
+    /// The author known by the canonical `orcid`, else by `name`.
+    #[must_use]
+    pub fn new(name: &str, orcid: Option<&str>) -> Self {
+        Self {
+            identity: Identity::of(name, orcid),
+            name: name.to_string(),
         }
     }
 
-    /// The key a group's own node for this author has (migration 405), when
-    /// it is not [`name_key`].
-    fn group_key(&self) -> [u8; 32] {
-        match self {
-            Self::Orcid(o) => did_key_for_author(Some(o), "").1,
-            Self::Name(n) => {
-                *blake3::hash(format!("epigraph:author-name:{n}").as_bytes()).as_bytes()
-            }
-        }
+    /// The `scoped_name_key` of the group's node.
+    #[must_use]
+    pub fn key(&self) -> [u8; 32] {
+        let orcid = match &self.identity {
+            Identity::Orcid(orcid) => Some(orcid.as_str()),
+            Identity::Name(_) => None,
+        };
+        group_author_key(orcid, &self.name)
+    }
+
+    /// The locks an ingest takes before it creates this author's node, in
+    /// `group` and in public (`IngestAuthorRepository::lock_identities_conn`).
+    #[must_use]
+    pub fn locks(&self, group: Uuid) -> [String; 2] {
+        [
+            self.identity.lock_name(Some(group)),
+            self.identity.lock_name(None),
+        ]
+    }
+
+    /// `group`'s own node for this author, if it has one.
+    ///
+    /// # Errors
+    /// The read fails.
+    pub async fn node_in(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        group: Uuid,
+    ) -> Result<Option<Uuid>, ServiceError> {
+        group_node(conn, group, &self.identity, &self.name).await
     }
 }
 
@@ -209,23 +221,14 @@ async fn group_node(
     identity: &Identity,
     name: &str,
 ) -> Result<Option<Uuid>, ServiceError> {
-    if let Some((id, _)) =
-        IngestAuthorRepository::key_holder_conn(conn, Some(group), &identity.group_key())
-            .await
-            .map_err(internal_error)?
-    {
-        return Ok(Some(id));
+    match identity {
+        Identity::Orcid(orcid) => {
+            AgentRepository::group_author_id_conn(conn, group, &group_author_key(Some(orcid), name))
+                .await
+        }
+        Identity::Name(_) => IngestAuthorRepository::group_name_node_conn(conn, group, name).await,
     }
-    if matches!(identity, Identity::Orcid(_)) {
-        return Ok(None);
-    }
-    Ok(
-        IngestAuthorRepository::key_holder_conn(conn, Some(group), &name_key(name))
-            .await
-            .map_err(internal_error)?
-            .filter(|(_, stored)| same_name(stored.as_deref(), name))
-            .map(|(id, _)| id),
-    )
+    .map_err(internal_error)
 }
 
 /// The node `identity` (spelled `name`) already has, as `doc` stands; `None`
@@ -305,22 +308,24 @@ async fn create(
     name: &str,
 ) -> Result<Uuid, ServiceError> {
     use sqlx::Acquire;
+    if let Some(group) = scope {
+        return match identity {
+            Identity::Orcid(orcid) => {
+                let key = group_author_key(Some(orcid), name);
+                AgentRepository::create_group_author_conn(conn, group, &key, name).await
+            }
+            Identity::Name(_) => {
+                IngestAuthorRepository::create_group_name_node_conn(conn, group, name).await
+            }
+        }
+        .map_err(internal_error);
+    }
     let by_name_key = matches!(identity, Identity::Name(_))
         && key_is_exact(name)
-        && IngestAuthorRepository::key_holder_conn(conn, scope, &name_key(name))
+        && IngestAuthorRepository::key_holder_conn(conn, None, &name_key(name))
             .await
             .map_err(internal_error)?
             .is_none();
-    if let Some(group) = scope {
-        let key = if by_name_key {
-            name_key(name)
-        } else {
-            identity.group_key()
-        };
-        return AgentRepository::create_group_author_conn(conn, group, &key, name)
-            .await
-            .map_err(internal_error);
-    }
     if by_name_key {
         let mut sp = conn.begin().await.map_err(internal_error)?;
         let agent = epigraph_core::Agent::new(name_key(name), Some(name.to_string()));
@@ -420,6 +425,7 @@ pub(super) async fn listed_by_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epigraph_crypto::did_key::normalize_author_name;
 
     #[test]
     fn a_plain_ascii_name_is_known_by_what_its_key_hashes() {
@@ -458,5 +464,68 @@ mod tests {
         // Another name, even one a node's key does not rule out.
         assert!(!same_name(Some("Ada B. Quill"), "Ada Quill"));
         assert!(!same_name(None, "Ada Quill"));
+    }
+
+    /// Every key a node may be stored under, as literals: a change to any of
+    /// them orphans the author nodes already written.
+    #[test]
+    fn the_keys_of_existing_author_nodes_do_not_change() {
+        let hex = |key: [u8; 32]| key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        // (name, its identity, whether its key is exact, its name key, its group key)
+        for (name, identity, exact, by_name, by_group) in [
+            (
+                "Ada Quill",
+                "ada_quill",
+                true,
+                "59d97c946d26f2e637e64eef525d97891b324a9e15c8a0658c590b61c6d41648",
+                "25cfc213fde8604a3d717946feaf9a5ce1538fa85120e4eb0a37cd838f25788c",
+            ),
+            (
+                "  J. O'Neil-Ray  ",
+                "j_oneil-ray",
+                true,
+                "ea412d88824f69b0ce7517ee2e1e37a0bf7138e50769ee1ebe75bf39b210cf48",
+                "f7a40cdb3496f4bb5ebdacb43b2ee23e997632e20f7325870462973cf1d6e7b7",
+            ),
+            (
+                "Eva M\u{fc}ller",
+                "eva_m\u{fc}ller",
+                false,
+                "287b5a6b5cc4567774d590baa99e7e387eccc889c849f0846ebfc8912adcaf77",
+                "f945f0375d3982bc84c1de0226a69b3d774d11ed28f538efbba45a90bdf82915",
+            ),
+            (
+                "\u{738b}\u{4f1f}",
+                "\u{738b}\u{4f1f}",
+                false,
+                "52b6f2f25debaf47b8dc9af216258572ed6966a8978b9725882ef243f16497b0",
+                "0f203d0f2c1e9f0b8eceb2a3ff5353d39e251b94e4500072ccddb2c8b80a678c",
+            ),
+            (
+                "!! ??",
+                "!! ??",
+                false,
+                "6ff884f128b81eb23fd2bef6238d36b70444ac100947478c1b927feccf7a6fc5",
+                "81518d360270498f964b6d2c58ba29180e0efe837870b215999467c43f71ce5d",
+            ),
+            (
+                "a ! b",
+                "a__b",
+                true,
+                "1ba23b242c9a9f2941dd7d75330be5ebeb59372451b3f2a7b56f040093942c10",
+                "3a982ecd2782e2488ffabc5b4f295d69151904d6bbb7ba319dabb5404c9e70b0",
+            ),
+        ] {
+            let id = Identity::of(name, None);
+            assert_eq!(id, Identity::Name(identity.to_string()), "{name:?}");
+            assert_eq!(key_is_exact(name), exact, "{name:?}");
+            assert_eq!(hex(name_key(name)), by_name, "{name:?}");
+            assert_eq!(hex(group_author_key(None, name)), by_group, "{name:?}");
+        }
+        // Under an ORCID the name has no part in the group key.
+        assert_eq!(
+            hex(group_author_key(Some("0000-0002-1825-0097"), "Ada Quill")),
+            "22aff88f5349c4b148fc932a85e7ec97e2121247ec9352e9b05e279e44c9fa96"
+        );
     }
 }

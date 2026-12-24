@@ -7,6 +7,8 @@
 -- `agents.scope_group_id` and `agents.scoped_name_key` for a team or private
 -- ingest's authors and names 405's unique index in its `ON CONFLICT`; after
 -- this undo every such ingest it serves fails (42703).
+-- If 474 is applied, run `474-undo.sql` first: its narrowing estimate reads
+-- `scope_group_id`, and fails 42703 once this file drops it.
 --
 -- WHAT IT DOES:
 --   * REFUSES, changing nothing, unless both re-stated functions hold 405's
@@ -22,9 +24,9 @@
 --   * puts back 077's `agents_identity USING (true)`, drops 405's INSERT
 --     policy, index, constraints and columns.
 --
--- ORDER: run 470's undo before it: 470's trigger on `agents` names
--- `scope_group_id`, and while it stands this file REFUSES (55000, nothing
--- changed).
+-- ORDER: run 475's undo and then 470's before it: their triggers on `agents`
+-- name `scope_group_id`, and while either stands this file REFUSES (55000,
+-- nothing changed).
 --
 -- WHAT IT LEAVES: 405's `_sqlx_migrations` row, and every edge as it stands
 -- (all of them as before while no agent is scoped, which the refusal above
@@ -39,6 +41,15 @@ BEGIN
     IF to_regprocedure('public.epigraph_declared_edges_follow()') IS NOT NULL THEN
         RAISE EXCEPTION '405-undo: migration 470 is in place, and its triggers name a column '
                         'this file drops. Run 470-undo.sql first; nothing was changed'
+              USING ERRCODE = '55000';
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.epigraph_agents_narrowing_guard()') IS NOT NULL THEN
+        RAISE EXCEPTION '405-undo: migration 475 is in place. Run 475-undo.sql first; nothing '
+                        'was changed'
               USING ERRCODE = '55000';
     END IF;
 END $$;

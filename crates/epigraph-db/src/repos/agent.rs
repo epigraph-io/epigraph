@@ -825,11 +825,47 @@ impl AgentRepository {
         name_key: &[u8; 32],
         display_name: &str,
     ) -> Result<Uuid, DbError> {
+        Self::insert_group_node_conn(conn, owner_group_id, name_key, display_name, &[])
+            .await
+            .map(|(id, _)| id)
+    }
+
+    /// `owner_group_id`'s own node for the organization `org_name`, created
+    /// when the group has none, and whether this call created it: what a
+    /// non-public claim's affiliation names instead of the public node. The
+    /// row is [`Self::create_group_author_conn`]'s, labelled `organization`
+    /// and named `org:<name identity>` as the public one is, with no
+    /// `agent.registered` event.
+    ///
+    /// # Errors
+    /// As [`Self::create_group_author_conn`].
+    pub async fn find_or_create_group_organization_conn(
+        conn: &mut sqlx::PgConnection,
+        owner_group_id: Uuid,
+        org_name: &str,
+    ) -> Result<(Uuid, bool), DbError> {
+        let key = epigraph_crypto::did_key::group_organization_key(org_name);
+        let name = format!(
+            "org:{}",
+            epigraph_crypto::did_key::author_name_identity(org_name)
+        );
+        Self::insert_group_node_conn(conn, owner_group_id, &key, &name, &["organization"]).await
+    }
+
+    /// The one INSERT behind the two above: the node's id, and whether this
+    /// call inserted it.
+    async fn insert_group_node_conn(
+        conn: &mut sqlx::PgConnection,
+        owner_group_id: Uuid,
+        scoped_key: &[u8; 32],
+        display_name: &str,
+        labels: &[&str],
+    ) -> Result<(Uuid, bool), DbError> {
         let public_key = epigraph_crypto::AgentSigner::generate().public_key();
         let inserted: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO agents (id, public_key, display_name, key_kind, \
-                                 scope_group_id, scoped_name_key) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
+                                 scope_group_id, scoped_name_key, labels) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7::text[]) \
              ON CONFLICT (scope_group_id, scoped_name_key) \
                 WHERE scope_group_id IS NOT NULL DO NOTHING \
              RETURNING id",
@@ -839,17 +875,19 @@ impl AgentRepository {
         .bind(display_name)
         .bind(KEY_KIND_SEED_DERIVED)
         .bind(owner_group_id)
-        .bind(name_key.as_slice())
+        .bind(scoped_key.as_slice())
+        .bind(labels)
         .fetch_optional(&mut *conn)
         .await?;
         match inserted {
-            Some(id) => Ok(id),
-            None => Self::group_author_id_conn(conn, owner_group_id, name_key)
+            Some(id) => Ok((id, true)),
+            None => Self::group_author_id_conn(conn, owner_group_id, scoped_key)
                 .await?
+                .map(|id| (id, false))
                 .ok_or_else(|| DbError::InvalidData {
                     reason: format!(
-                        "group {owner_group_id}'s author node for this name was neither \
-                         inserted nor readable"
+                        "group {owner_group_id}'s node for this name was neither inserted nor \
+                         readable"
                     ),
                 }),
         }

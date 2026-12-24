@@ -75,7 +75,7 @@ impl ReviveOutcome {
 /// a claim is never current with a live record or revived without its record
 /// ended. Only a claim that is not current and that no claim supersedes is
 /// revived. The vectors were nulled at the withdrawal; the claim is current
-/// with no embedding until `reembed` runs. The claim's typed retirement
+/// with no embedding until `embed_backfill` runs. The claim's typed retirement
 /// record (`retired_*`) is cleared with the flip.
 ///
 /// The recorded prior truth value is restored when there is one; with none

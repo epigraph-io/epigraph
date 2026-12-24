@@ -1583,7 +1583,10 @@ impl IdentityLinks {
 }
 
 /// Is `public_key` the deterministic author key the document ingest derives
-/// (`did_key_for_author`) from this name, or from this (visible) ORCID?
+/// (`did_key_for_author`) from this name, or from this (visible) ORCID? A
+/// group's own node is asked by its scoped key, which may also be the group
+/// key of the name (`group_author_key`; an ORCID's is the same key) or, for an
+/// organization named `org:<name>`, `group_organization_key`.
 ///
 /// Also read by `AgentRepository::ensure_for_client`, which refuses to adopt
 /// such a row as an OAuth agent client's principal: its private half is
@@ -1595,19 +1598,16 @@ pub fn derived_key_evidence(
     name: Option<&str>,
     orcid: Option<&str>,
 ) -> (bool, bool) {
+    use epigraph_crypto::did_key::{did_key_for_author, group_author_key, group_organization_key};
     let by_name = name.is_some_and(|n| {
         !n.trim().is_empty()
-            && epigraph_crypto::did_key::did_key_for_author(None, n)
-                .1
-                .as_slice()
-                == public_key
+            && (did_key_for_author(None, n).1.as_slice() == public_key
+                || group_author_key(None, n).as_slice() == public_key
+                || n.strip_prefix("org:")
+                    .is_some_and(|org| group_organization_key(org).as_slice() == public_key))
     });
     let by_orcid = orcid.is_some_and(|o| {
-        !o.trim().is_empty()
-            && epigraph_crypto::did_key::did_key_for_author(Some(o), "")
-                .1
-                .as_slice()
-                == public_key
+        !o.trim().is_empty() && did_key_for_author(Some(o), "").1.as_slice() == public_key
     });
     (by_name, by_orcid)
 }
@@ -1695,6 +1695,34 @@ mod tests {
         assert_eq!(
             derived_key_evidence(&[7u8; 32], Some("Wren Halloway"), None),
             (false, false)
+        );
+    }
+
+    #[test]
+    fn a_group_nodes_key_is_recognised_by_its_name() {
+        use epigraph_crypto::did_key::{
+            author_name_identity, group_author_key, group_organization_key,
+        };
+        let name = "Eva M\u{fc}ller";
+        let key = group_author_key(None, name);
+        assert_eq!(derived_key_evidence(&key, Some(name), None), (true, false));
+        assert_eq!(
+            derived_key_evidence(&key, Some("Eva M\u{f6}ller"), None),
+            (false, false)
+        );
+        let org = "Institut f\u{fc}r  Gezeiten, e.V.";
+        let key = group_organization_key(org);
+        let stored = format!("org:{}", author_name_identity(org));
+        assert_eq!(
+            derived_key_evidence(&key, Some(&stored), None),
+            (true, false)
+        );
+        // An organization's key is not an author's, whatever the name.
+        assert_eq!(derived_key_evidence(&key, Some(org), None), (false, false));
+        let orcid = "0000-0002-1825-0097";
+        assert_eq!(
+            derived_key_evidence(&group_author_key(Some(orcid), ""), None, Some(orcid)),
+            (false, true)
         );
     }
 

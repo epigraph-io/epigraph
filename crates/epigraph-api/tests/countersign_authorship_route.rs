@@ -15,7 +15,10 @@
 //! * a live operator declines for its agent (`agent_id`): the naming is
 //!   retracted and audited as the operator's act;
 //! * no bearer is 401, a token without `claims:write` is 403, a bad decision
-//!   is 400, each with nothing written.
+//!   is 400, each with nothing written;
+//! * a paper id that was merged into another copy of the document acts on that
+//!   copy for a caller who may read both, and is an unknown id to anyone else
+//!   (backlog 34864fb5).
 //!
 //! Every request goes through the full router with a real bearer, on an
 //! `AppState` whose pools both run as the APPLICATION ROLE, so the definer's
@@ -452,5 +455,102 @@ async fn ingested_by_confirms_only_that_ingesters_naming(pool: PgPool) {
         rest["changed"],
         json!([{"edge_id": e2, "ingested_by": s2, "outcome": "confirmed"}]),
         "the remaining naming is s2's: {rest}"
+    );
+}
+
+/// A group's copy of a document is merged into the public one, which moves the
+/// pending namings with it. The old id then acts on the surviving paper for a
+/// member of that group, and says so; a named person outside the group gets
+/// the answer for an unknown id, and nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merged_papers_old_id_countersigns_on_the_surviving_paper(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (s, _) = viewer_fixture::seed_agent_with_group(&pool, "countersign-ingester").await;
+    let (member, home) = viewer_fixture::seed_human_operator(&pool, "countersign-member").await;
+    let outsider = human(&pool, "Perrin Oakes").await;
+    let doi = "10.9999/countersign-http-merged";
+    let survivor = paper(&pool, doi).await;
+    let old: Uuid = sqlx::query_scalar(
+        "INSERT INTO papers (doi, title, visibility, owner_group_id) \
+         VALUES ($1, 'A Private Copy', 'group', $2) RETURNING id",
+    )
+    .bind(doi)
+    .bind(home)
+    .fetch_one(&pool)
+    .await
+    .expect("the group's copy");
+    let claim = viewer_fixture::seed_group_claim(&pool, member, home, "a draft finding").await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'paper', $2, 'claim', 'asserts')",
+    )
+    .bind(old)
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("asserts");
+    let naming = pending_naming(&pool, s, member, old).await;
+    let other_naming = pending_naming(&pool, s, outsider, old).await;
+
+    let viewer = epigraph_db::visibility::Viewer::resolve(&pool, member)
+        .await
+        .expect("viewer");
+    let scoped = state.scoped.as_ref().expect("scoped pool");
+    let mut tx = scoped.begin_as(&viewer).await.expect("transaction");
+    sqlx::query("SELECT * FROM public.epigraph_publicize_claims($1, 'open it up')")
+        .bind(vec![claim])
+        .execute(&mut *tx)
+        .await
+        .expect("publicize");
+    tx.commit().await.expect("commit");
+    for e in [naming, other_naming] {
+        let target: Uuid = sqlx::query_scalar("SELECT target_id FROM edges WHERE id = $1")
+            .bind(e)
+            .fetch_one(&pool)
+            .await
+            .expect("edge");
+        assert_eq!(target, survivor, "CALIBRATION: the merge moved the naming");
+        let (labels, in_force, props) = edge_state(&pool, e).await;
+        assert!(labels.is_empty() && in_force, "CALIBRATION: {labels:?}");
+        assert_eq!(props["pending_countersign"], json!(true), "CALIBRATION");
+    }
+
+    let before = edge_state(&pool, other_naming).await;
+    let ghost = Uuid::new_v4();
+    let (status, hidden) = countersign_as(&state, outsider, old, "confirm", None).await;
+    assert_eq!(status, StatusCode::OK, "{hidden}");
+    let (_, unknown) = countersign_as(&state, outsider, ghost, "confirm", None).await;
+    assert_eq!(hidden["changed"], json!([]), "{hidden}");
+    assert_eq!(
+        hidden
+            .to_string()
+            .replace(&old.to_string(), &ghost.to_string()),
+        unknown.to_string(),
+        "a caller who cannot read the merged copy gets the unknown-id answer"
+    );
+    assert_eq!(edge_state(&pool, other_naming).await, before);
+
+    let (status, out) = countersign_as(&state, member, old, "confirm", None).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(
+        out,
+        json!({
+            "paper_id": survivor,
+            "resolved_from": old,
+            "decision": "confirm",
+            "changed": [{"edge_id": naming, "ingested_by": s, "outcome": "confirmed"}],
+        })
+    );
+    assert!(edge_state(&pool, naming)
+        .await
+        .0
+        .contains(&format!("epigraph:countersigned_by:{member}")));
+
+    let (status, out) = countersign_as(&state, outsider, survivor, "confirm", None).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["changed"][0]["edge_id"], json!(other_naming), "{out}");
+    assert!(
+        out.get("resolved_from").is_none(),
+        "only a merged id is resolved: {out}"
     );
 }
