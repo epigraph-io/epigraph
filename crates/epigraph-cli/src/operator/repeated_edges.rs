@@ -67,7 +67,8 @@
 //! compared with the census again (a changed one is skipped and counted),
 //! retired through `EdgeRepository::retract_by_id` (never deleted), the
 //! manifest lines are `fsync`ed before the commit, and each batch writes one
-//! `security_events` row. An edge the database refuses to update (an endpoint
+//! `security_events` row. The list, the manifest and the claims file are
+//! created owner-only. An edge the database refuses to update (an endpoint
 //! is gone) is counted and left. The claims at the ends of retired
 //! claim-to-claim edges go to `<manifest>.claims` for `recompute_claim_belief`.
 //!
@@ -87,7 +88,6 @@ use epigraph_db::{DbError, EdgeRepository};
 use serde_json::{json, Map, Value};
 use sqlx::{Connection, PgConnection, Row as _};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -593,11 +593,8 @@ pub async fn run(
         writeln!(out, "{line}")?;
     }
     if let Some(path) = &o.list_out {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .with_context(|| format!("creating {}", path.display()))?;
+        let mut f =
+            super::create_private(path).with_context(|| format!("creating {}", path.display()))?;
         for r in &c.repeats {
             writeln!(f, "{}", r.row.id)?;
         }
@@ -821,7 +818,6 @@ async fn apply_batch<'c>(
             "relationship": r.row.relationship,
             "retracted_at": at.to_rfc3339_opts(SecondsFormat::Micros, true),
             "kept_edge_id": r.kept.id,
-            "properties": r.row.properties,
         }));
         if r.row.source_type == "claim" && r.row.target_type == "claim" {
             touched.extend([r.row.source, r.row.target]);
@@ -994,7 +990,8 @@ mod tests {
     #[test]
     fn a_row_with_other_readers_state_window_labels_or_signer_is_left() {
         let kept = row(1, json!({}));
-        let change: [(&str, fn(&mut Row)); 9] = [
+        type Change = (&'static str, fn(&mut Row));
+        let change: [Change; 9] = [
             ("owner", |r| r.tenancy.owner_group_id = Uuid::from_u128(7)),
             ("visibility", |r| r.tenancy.visibility = "group".into()),
             ("co-owner", |r| {

@@ -161,6 +161,16 @@ async fn audits(pool: &PgPool, event: &str) -> Vec<Value> {
     .expect("audit rows")
 }
 
+/// The permission bits of a file the run wrote.
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .expect("output file")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
 fn read_ids(path: &Path) -> BTreeSet<Uuid> {
     std::fs::read_to_string(path)
         .expect("list")
@@ -439,6 +449,10 @@ async fn only_true_repeats_are_retired_and_the_reversal_is_exact(pool: PgPool) {
         "{}",
         apply.show()
     );
+    let claims = PathBuf::from(format!("{}.claims", manifest.display()));
+    for file in [&list, &manifest, &claims] {
+        assert_eq!(mode(file), 0o600, "{} is owner-only", file.display());
+    }
     assert_eq!(retired(&pool).await, want, "exactly the repeats");
     assert_eq!(
         rows(&pool, "edges").await.len(),

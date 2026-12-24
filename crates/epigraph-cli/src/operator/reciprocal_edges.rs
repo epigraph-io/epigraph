@@ -135,7 +135,7 @@ use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, Row};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -849,16 +849,12 @@ pub(super) struct ManifestWriter {
 
 impl ManifestWriter {
     pub(super) fn create_new(path: &Path, header: &Value) -> anyhow::Result<Self> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .with_context(|| {
-                format!(
-                    "creating manifest {} (it must not exist: a manifest is never overwritten)",
-                    path.display()
-                )
-            })?;
+        let file = super::create_private(path).with_context(|| {
+            format!(
+                "creating manifest {} (it must not exist: a manifest is never overwritten)",
+                path.display()
+            )
+        })?;
         let mut w = Self {
             file,
             path: path.to_path_buf(),
@@ -1087,11 +1083,8 @@ async fn apply_census_locked(
 }
 
 pub(super) fn write_claims(path: &Path, claims: &BTreeSet<Uuid>) -> anyhow::Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+    let mut f =
+        super::create_private(path).with_context(|| format!("creating {}", path.display()))?;
     for c in claims {
         writeln!(f, "{c}")?;
     }
