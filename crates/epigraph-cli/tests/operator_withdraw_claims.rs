@@ -682,6 +682,12 @@ async fn the_reversal_puts_the_run_back_exactly(pool: PgPool) {
     let holder_before = cache(&pool, w.holder).await;
     let (manifest, m) = applied(&w, &dir, &dsn).await;
 
+    // The jobs the seeds' inserts queued, so that the one below is the
+    // reversal's (migration 480).
+    sqlx::query("DELETE FROM jobs")
+        .execute(&pool)
+        .await
+        .expect("clear jobs");
     let after_apply = footprint(&pool).await;
     let r = reverse(&dsn, &manifest, w.operator, false);
     assert!(r.ok() && r.says("DRY RUN"), "{r}");
@@ -707,9 +713,15 @@ async fn the_reversal_puts_the_run_back_exactly(pool: PgPool) {
         .unwrap_or_else(|| panic!("no REEMBED line: {r}"));
     assert_eq!(
         advice,
-        "REEMBED: 1 revived claim(s) have no embedding (the withdrawal nulled it); run \
-         embed_backfill for them."
+        "REEMBED: 1 revived claim(s) have no embedding (the withdrawal nulled it); an embedding \
+         job is queued for each that is embeddable, and embed_backfill fills them at once."
     );
+    let queued: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT payload #>> '{EmbeddingGeneration,claim_id}' FROM jobs")
+            .fetch_all(&pool)
+            .await
+            .expect("queued jobs");
+    assert_eq!(queued, [Some(w.withdrawn.to_string())]);
     let (current, truth, _, supersedes) = claim_state(&pool, w.withdrawn).await;
     assert!(current && supersedes.is_none(), "revived");
     assert!(

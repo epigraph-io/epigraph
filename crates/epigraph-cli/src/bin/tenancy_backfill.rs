@@ -3467,6 +3467,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // 475: an author node's edges re-met on its re-tenant (406's rule); it
     // refuses (42501, loud) rather than run RLS-filtered.
     ("epigraph_agent_edges_follow", 475),
+    // 480: 375's outbox for a claim an UPDATE makes embeddable again. Under a
+    // non-superuser non-member owner the job insert is refused 42501 at COMMIT,
+    // so the write that brought the claim back fails (loud).
+    ("epigraph_enqueue_claim_embedding_on_return", 480),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -5146,6 +5150,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_enqueue_claim_embedding",
         "public.epigraph_enqueue_claim_embedding()",
+        false,
+    ),
+    // 480: the same, for a claim an UPDATE makes embeddable again. Fired by its
+    // trigger only.
+    (
+        "epigraph_enqueue_claim_embedding_on_return",
+        "public.epigraph_enqueue_claim_embedding_on_return()",
         false,
     ),
     // 376: correcting a paper's document key, or marking it unresolved, is a
