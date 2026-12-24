@@ -3113,6 +3113,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "create_or_get_declaring_conn",
+        "WRITE, with the find-by-key around it: the existing `agents` row holding the key, or \
+         the INSERT of `create_conn` / `create_seed_derived_conn` in a savepoint. `agents` is \
+         not tenant-partitioned (as `create_conn`), so there is no read predicate to splice; its \
+         caller (`create_agent`) redacts a found row through the disclosure before serializing.",
+    ),
+    (
+        "agent.rs",
         "create_group_author_conn",
         "WRITE. INSERT INTO `agents` of a group author node (migration 405, backlog 34864fb5): \
          its `scope_group_id`, its scoped name key, a fresh non-verifier key. Row security on \
@@ -3425,6 +3433,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "retract_candidate_edges",
         "WRITE. The cascade's statements, unchecked; called only on a privileged session, \
          after its caller verified the privilege.",
+    ),
+    (
+        "match_candidate.rs",
+        "get_conn",
+        "`get` on the caller's connection: one `match_candidates` row by id, a table with no \
+         tenancy columns to filter on. `decide_candidate` uses it for a `claims:admin` retire and \
+         for the read-back of a row it just decided; every other arm reads through \
+         `get_readable_conn`, which takes the viewer.",
+    ),
+    (
+        "match_candidate.rs",
+        "reject_if_pending_conn",
+        "WRITE. The conditional flip of one `match_candidates` row to `rejected`; the table has \
+         no tenancy columns to filter on. Its caller read the candidate through the viewer first \
+         (`get_readable_conn`).",
     ),
     (
         "match_candidate.rs",
@@ -5491,6 +5514,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE into `frames`, one of migration 077 section 2b's instance-wide REGISTRIES whose \
          WITH CHECK carries the static `TenancyDecl::instance_wide()` arm. Widened so \
          `ensure_binary_frame` can run inside the DS wiring's stamped transaction.",
+    ),
+    (
+        "context.rs",
+        "create",
+        "WRITE into `contexts`; same instance-wide REGISTRY argument as `frame.rs::create`. \
+         Widened so `create_context` writes on its caller's stamped transaction.",
     ),
     (
         "frame.rs",

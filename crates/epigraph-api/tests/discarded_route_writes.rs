@@ -80,12 +80,9 @@ const REGISTER: &[(&str, usize)] = &[
     // `challenge.rs` (1) is gone: `submit_challenge`'s `claim.challenged`
     // event moved into the challenge's stamped transaction through
     // `EventRepository::publish_or_log_conn` (backlog 2f2eeaea).
-    // 3 before the claim visibility controls folded `create_claim_core`'s
-    // AUTHORED / HAS_TRACE / DERIVED_FROM writes into one loop. A
-    // group-visible claim's edge errors are now logged (`tracing::warn!`);
-    // the public claim's pool call is the one `let _` left.
-    ("claims.rs", 1),
-    ("community.rs", 1),
+    // `claims.rs` (1) and `community.rs` (1) are gone (backlog 97ae5b9c):
+    // `create_claim_core`'s structural edges and `add_member`'s MEMBER_OF edge
+    // are written on stamped connections and a failure is logged.
     // `conflicts.rs` (2) is gone (backlog 30c84267): `resolve_conflict`'s
     // lesson propagates its error on the stamped transaction, and its event is
     // logged under a savepoint (`EventRepository::publish_or_log_conn`).
@@ -110,16 +107,15 @@ const REGISTER: &[(&str, usize)] = &[
     // gone.
     ("reasoning.rs", 3),
     // `spans.rs` (2) is gone: the span routes were deleted (backlog a9ef44ac).
-    // The two `events` INSERTs after `store_workflow` and `deprecate_workflow`
-    // commit. `events` has no row security; best-effort by design.
-    ("workflows.rs", 2),
+    // `workflows.rs` (2) is gone (backlog 97ae5b9c): both events are written on
+    // their workflow's transaction (`EventRepository::publish_or_log_conn`).
 ];
 
 /// Ceiling on the total, so growth fails structurally even if a row and the
 /// total were raised together.
 /// 46 until U024 removed four of `belief.rs`'s rows. 41 -> 8 (backlogs
-/// a9ef44ac, 30c84267): the sum of the rows above.
-const HIGH_WATER: usize = 8;
+/// a9ef44ac, 30c84267); 8 -> 3 (backlog 97ae5b9c): the sum of the rows above.
+const HIGH_WATER: usize = 3;
 
 fn routes_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes")

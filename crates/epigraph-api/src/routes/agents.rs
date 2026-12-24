@@ -355,8 +355,12 @@ pub async fn create_agent(
     // update path or direct DB write for properties. The field is accepted
     // here for forward-compatibility but not persisted until core model is extended.
     let _ = request.properties; // acknowledged but unused until core model supports it
+
+    // The agent and its optional login client are one transaction stamped from
+    // the caller's viewer.
+    let mut tx = state.write_as(&viewer, "create_agent").await?;
     let (created_agent, was_created) =
-        AgentRepository::create_or_get_declaring(&state.db_pool, &agent, seed_derived).await?;
+        AgentRepository::create_or_get_declaring_conn(&mut tx, &agent, seed_derived).await?;
     let new_agent_id = Uuid::from(created_agent.id);
 
     // A login is provisioned only on an explicit request (backlog 2f87eb08),
@@ -395,24 +399,32 @@ pub async fn create_agent(
         // ensure_for_client materialises a `derived` placeholder for a
         // keyless OAuth principal. Collapsing them would either lose the
         // real key or mark it derived.
-        if let Err(e) = OAuthClientRepository::create(
-            &state.db_pool,
-            &client_id_str,
-            None, // no client_secret_hash for agent clients
-            client_name,
-            "agent",
-            &scopes,  // allowed_scopes: what an approval may grant
-            &granted, // granted_scopes: all of them for an admin, else none
-            status,
-            Some(new_agent_id),   // agent_id
-            Some(auth.client_id), // owner_id = the creating user/service
-            None,                 // legal_entity_name
-            None,                 // legal_contact_email
-            None,                 // redirect_uris: agents use Ed25519 assertion auth, no redirect
-        )
-        .await
-        {
-            // Log but don't fail agent creation — the agent row already exists
+        // In a SAVEPOINT: a refused client must not take the agent with it.
+        let provisioned = async {
+            use sqlx::Acquire as _;
+            let mut sp = (*tx).begin().await?;
+            OAuthClientRepository::create_conn(
+                &mut sp,
+                &client_id_str,
+                None, // no client_secret_hash for agent clients
+                client_name,
+                "agent",
+                &scopes,  // allowed_scopes: what an approval may grant
+                &granted, // granted_scopes: all of them for an admin, else none
+                status,
+                Some(new_agent_id),   // agent_id
+                Some(auth.client_id), // owner_id = the creating user/service
+                None,                 // legal_entity_name
+                None,                 // legal_contact_email
+                None, // redirect_uris: agents use Ed25519 assertion auth, no redirect
+            )
+            .await?;
+            sp.commit().await?;
+            Ok::<(), epigraph_db::DbError>(())
+        }
+        .await;
+        if let Err(e) = provisioned {
+            // Log but don't fail agent creation
             tracing::warn!(
                 agent_id = %new_agent_id,
                 error = %e,
@@ -420,6 +432,8 @@ pub async fn create_agent(
             );
         }
     }
+
+    tx.commit().await?;
 
     // On a find-hit the response is an EXISTING agent's row, and `orcid` /
     // `ror_id` are its profile DETAILS (backlog 761c2b05): posting someone

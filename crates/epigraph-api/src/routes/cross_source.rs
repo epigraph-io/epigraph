@@ -447,13 +447,13 @@ pub async fn decide_candidate(
     // for authenticated identity in `routes/claims.rs`.
     let decided_by = auth.agent_id.or(Some(auth.client_id));
 
-    let repo = epigraph_db::MatchCandidateRepo::new(state.db_pool.clone());
     let not_found = || ApiError::NotFound {
         entity: "match_candidate".to_string(),
         id: id.to_string(),
     };
     let row = if req.verdict.eq_ignore_ascii_case("retire") {
-        match repo.get(id).await {
+        let mut read = state.read_as(&viewer).await?;
+        match epigraph_db::MatchCandidateRepo::get_conn(&mut read, id).await {
             Err(sqlx::Error::RowNotFound) => return Err(not_found()),
             r => map_sqlx(r)?,
         }
@@ -530,7 +530,8 @@ pub async fn decide_candidate(
             // the candidate is as it was, and the response says so rather than
             // reporting a retirement that did not happen.
             let Some(outcome) = outcome else {
-                let now = map_sqlx(repo.get(id).await)?;
+                let mut read = state.read_as(&viewer).await?;
+                let now = map_sqlx(epigraph_db::MatchCandidateRepo::get_conn(&mut read, id).await)?;
                 return Ok(Json(serde_json::json!({
                     "id": id.to_string(),
                     "status": now.status,
@@ -605,8 +606,14 @@ pub async fn decide_candidate(
                 });
             };
 
+            // The guard, the status flip and the edge run on ONE transaction
+            // stamped from the caller, as MCP `decide_match_candidate` runs
+            // them: an unstamped session reads no group-private claim, so a
+            // member's promote of its own private pair would be refused below
+            // as "not current".
+            let mut tx = state.write_as(&viewer, "decide_candidate").await?;
             let all_current = epigraph_db::ClaimRepository::are_all_current(
-                &state.db_pool,
+                &mut *tx,
                 &viewer,
                 &[row.claim_a, row.claim_b],
             )
@@ -623,15 +630,14 @@ pub async fn decide_candidate(
                 });
             }
 
-            // One transaction, conditional on the row still being `pending`
-            // with the verdict read above (`MatchCandidateRepo::promote_if_pending`):
+            // Conditional on the row still being `pending` with the verdict
+            // read above (`MatchCandidateRepo::promote_if_pending_conn`):
             // `reject_if_decided` above is a read-then-gate check that two
             // concurrent decides can both pass, and this write is what decides
             // the race. A reject that commits first is never overwritten, a
             // retirement cannot slip between the status flip and the edge
             // INSERT, and a matcher re-score of the verdict `relationship` was
-            // resolved from refuses the promote instead of inverting it. The edge write
-            // runs on the repo's pool, so this handler adds no `db_pool` site.
+            // resolved from refuses the promote instead of inverting it.
             let props = serde_json::json!({
                 "candidate_id": id,
                 "score": row.score,
@@ -640,29 +646,40 @@ pub async fn decide_candidate(
                 "decided_by": decided_by,
                 "source": "cross_source_matcher",
             });
-            let outcome = repo
-                .promote_if_pending(
-                    state.edge_signing_key(),
-                    id,
-                    decided_by,
-                    row.verifier_verdict.as_deref(),
-                    relationship,
-                    props,
-                )
-                .await
-                .map_err(|e| ApiError::DatabaseError {
-                    message: e.to_string(),
-                })?;
-            refuse_if_lost_race(id, outcome)?;
-        }
-        "reject" => {
-            reject_if_decided()?;
-            let outcome = repo.reject_if_pending(id, decided_by).await.map_err(|e| {
+            let outcome = epigraph_db::MatchCandidateRepo::promote_if_pending_conn(
+                &mut tx,
+                state.edge_signing_key(),
+                id,
+                decided_by,
+                row.verifier_verdict.as_deref(),
+                relationship,
+                props,
+            )
+            .await
+            .map_err(|e| {
+                // A reader of both claims who writes for neither owning group:
+                // row security refuses the edge, and the flip goes with it.
+                if crate::errors::db_is_insufficient_privilege(&e) {
+                    return crate::errors::write_refused("candidate's edge");
+                }
                 ApiError::DatabaseError {
                     message: e.to_string(),
                 }
             })?;
             refuse_if_lost_race(id, outcome)?;
+            tx.commit().await?;
+        }
+        "reject" => {
+            reject_if_decided()?;
+            let mut tx = state.write_as(&viewer, "decide_candidate").await?;
+            let outcome =
+                epigraph_db::MatchCandidateRepo::reject_if_pending_conn(&mut tx, id, decided_by)
+                    .await
+                    .map_err(|e| ApiError::DatabaseError {
+                        message: e.to_string(),
+                    })?;
+            refuse_if_lost_race(id, outcome)?;
+            tx.commit().await?;
         }
         other => {
             return Err(ApiError::BadRequest {
@@ -671,7 +688,8 @@ pub async fn decide_candidate(
         }
     }
 
-    let updated = map_sqlx(repo.get(id).await)?;
+    let mut read = state.read_as(&viewer).await?;
+    let updated = map_sqlx(epigraph_db::MatchCandidateRepo::get_conn(&mut read, id).await)?;
     Ok(Json(serde_json::json!({
         "id": updated.id.to_string(),
         "status": updated.status,

@@ -1340,54 +1340,18 @@ pub(crate) async fn create_claim_core(
                 ));
             }
         }
-        // A group-visible claim (the team / private default,
-        // docs/tenancy/claim-visibility-controls.md) is invisible to the
-        // unstamped pool, so the edge trigger's reference check refuses these
-        // inserts there and the `let _` below would drop them silently. Write
-        // them as the caller that just wrote the claim, one transaction per
-        // edge so one bad reference does not take the others with it (the
-        // same best-effort contract as the public path).
-        //
-        // A dedup hit's row is the one the author wrote EARLIER, whose
-        // visibility need not be the one this request asked for (a public
-        // resubmit can match the author's private claim), so that arm always
-        // writes as the caller: the author can see and reference its own row.
-        let group_visible =
-            resubmitted_by_author || resolved.decl.visibility_bind() == Some("group");
+        // Written as the caller that just wrote the claim: a group-visible
+        // claim (docs/tenancy/claim-visibility-controls.md) or evidence row is
+        // invisible to an unstamped session, whose edge trigger would refuse
+        // the reference. One transaction per edge, so one bad reference does
+        // not take the others with it; best-effort, and logged.
         for (source, source_type, target, target_type, relationship, properties) in structural {
-            if group_visible {
-                let written = async {
-                    let mut etx = state
-                        .begin_claim_write(viewer, "create_claim_edges")
-                        .await?;
-                    epigraph_db::EdgeRepository::create_signed_conn(
-                        &mut etx,
-                        state.edge_signing_key(),
-                        source,
-                        source_type,
-                        target,
-                        target_type,
-                        relationship,
-                        properties,
-                        None,
-                        None,
-                    )
+            let written = async {
+                let mut etx = state
+                    .begin_claim_write(viewer, "create_claim_edges")
                     .await?;
-                    etx.commit().await?;
-                    Ok::<(), ApiError>(())
-                }
-                .await;
-                if let Err(e) = written {
-                    tracing::warn!(
-                        claim_id = %claim_uuid,
-                        relationship,
-                        error = ?e,
-                        "could not write a group-visible claim's structural edge"
-                    );
-                }
-            } else {
-                let _ = epigraph_db::EdgeRepository::create_signed(
-                    &state.db_pool,
+                epigraph_db::EdgeRepository::create_signed_conn(
+                    &mut etx,
                     state.edge_signing_key(),
                     source,
                     source_type,
@@ -1398,7 +1362,18 @@ pub(crate) async fn create_claim_core(
                     None,
                     None,
                 )
-                .await;
+                .await?;
+                etx.commit().await?;
+                Ok::<(), ApiError>(())
+            }
+            .await;
+            if let Err(e) = written {
+                tracing::warn!(
+                    claim_id = %claim_uuid,
+                    relationship,
+                    error = ?e,
+                    "could not write a claim's structural edge"
+                );
             }
         }
     }
