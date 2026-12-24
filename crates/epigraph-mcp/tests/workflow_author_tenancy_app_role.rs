@@ -837,6 +837,147 @@ async fn another_edge_or_another_claim_does_not_keep_the_public_author(pool: PgP
     assert_eq!(credits(&pool, public).await, before);
 }
 
+/// A member through a role alone, with no membership row of its own: a writer
+/// credits, finds and keeps authors as any writer does, a reader reads them
+/// and writes nothing, and both stop when the role ends.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_member_by_role_has_the_groups_authors_while_the_role_lasts(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (admin, _) = fixture::seed_human_operator(&pool, "wf-author-role-admin").await;
+    let (writer, _) = fixture::seed_human_operator(&pool, "wf-author-role-writer").await;
+    let (reader, _) = fixture::seed_human_operator(&pool, "wf-author-role-reader").await;
+    let (stranger, _) = fixture::seed_human_operator(&pool, "wf-author-role-stranger").await;
+    let team = fixture::verb_team_group(&pool, "wf-author-role-team", admin).await;
+    let mut assignments = Vec::new();
+    for (role, member_role, holder) in [
+        ("role:wf-author-writer", "writer", writer),
+        ("role:wf-author-reader", "reader", reader),
+    ] {
+        fixture::bind_new_role_to_group(&pool, role, team, member_role, true).await;
+        assignments.push(fixture::grant_role_now(&pool, role, holder).await);
+        assert!(
+            !fixture::has_unrevoked_row(&pool, team, holder).await,
+            "CALIBRATION: {role} alone makes the member"
+        );
+    }
+
+    let name = "Percival Thrupp-Planner";
+    let plan = |generation| workflow("wf-author-role", generation, &[name], "Role step");
+    let team_only = || tenancy("group", team);
+    let node = only(&ingest_workflow_as(&pool, &server, writer, plan(0), team_only()).await);
+    for member in [admin, writer, reader] {
+        assert_eq!(found(&pool, &server, member, name).await, [node]);
+        assert!(card(&pool, &server, member, node).await.is_ok());
+    }
+    assert!(found(&pool, &server, stranger, name).await.is_empty());
+    assert!(card(&pool, &server, stranger, node).await.is_err());
+
+    // The credit an earlier ingest left is the role holder's to keep, too.
+    let public = only(
+        &ingest_workflow_as(
+            &pool,
+            &server,
+            admin,
+            workflow("wf-author-role-open", 0, &[name], "Role open step"),
+            tenancy("public", team),
+        )
+        .await,
+    );
+    credit_the_public_node_instead(&pool, node, public).await;
+    ingest_workflow_as(&pool, &server, writer, plan(1), team_only()).await;
+    let node = group_node(&pool, team, name).await.expect("a node");
+    assert_eq!(
+        credited(&pool, node).await,
+        ["Author tenancy workflow thesis wf-author-role 1"]
+    );
+    assert!(found(&pool, &server, reader, name).await.contains(&node));
+
+    let before = credits(&pool, node).await;
+    try_ingest_workflow_as(&pool, &server, reader, plan(2), team_only())
+        .await
+        .expect_err("a reader writes no plan");
+    assert_eq!(credits(&pool, node).await, before);
+
+    for assignment in assignments {
+        fixture::end_role_assignment(&pool, assignment).await;
+    }
+    for former in [writer, reader] {
+        assert!(!found(&pool, &server, former, name).await.contains(&node));
+        assert!(card(&pool, &server, former, node).await.is_err());
+    }
+}
+
+/// Ingests that are about to create one author's node take turns: a workflow
+/// and a document ingest wait for the holder of the author's lock, then agree
+/// on one node.
+#[sqlx::test(migrations = "../../migrations")]
+async fn concurrent_ingests_of_a_new_author_agree_on_one_node(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "wf-author-race").await;
+    let name = "Ottoline Brasher-Planner";
+    let nodes = "SELECT id FROM agents WHERE scope_group_id = $1";
+    let mut holder = pool.begin().await.expect("begin");
+    epigraph_db::IngestAuthorRepository::lock_identities_conn(
+        &mut holder,
+        &[epigraph_db::IngestAuthorRepository::name_lock(
+            Some(group),
+            &epigraph_crypto::did_key::author_name_identity(name),
+        )],
+    )
+    .await
+    .expect("lock");
+    let doc = extraction(
+        "10.9999/wf-author-race",
+        "Race Author Paper",
+        &[name],
+        "Race author atom",
+    );
+    let release = async {
+        let mut waiting = 0_i64;
+        for _ in 0..240 {
+            waiting = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks \
+                  WHERE locktype = 'advisory' AND NOT granted \
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .fetch_one(&mut *holder)
+            .await
+            .expect("locks");
+            if waiting >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let early: Vec<Uuid> = sqlx::query_scalar(nodes)
+            .bind(group)
+            .fetch_all(&mut *holder)
+            .await
+            .expect("nodes");
+        holder.commit().await.expect("release");
+        (waiting, early)
+    };
+    let (from_plan, from_doc, (waiting, early)) = tokio::join!(
+        ingest_workflow_as(
+            &pool,
+            &server,
+            member,
+            workflow("wf-author-race", 0, &[name], "Race author step"),
+            None,
+        ),
+        ingest_as(&pool, &server, member, &doc, VisibilityChoice::Private),
+        release,
+    );
+    assert_eq!(waiting, 2, "both wait for the lock");
+    assert!(early.is_empty(), "neither creates a node before it");
+    assert_eq!(only(&from_plan), from_doc);
+    let all: Vec<Uuid> = sqlx::query_scalar(nodes)
+        .bind(group)
+        .fetch_all(&pool)
+        .await
+        .expect("nodes");
+    assert_eq!(all, [from_doc]);
+}
+
 /// An operation is one claim for every plan that states it, so a new private
 /// plan can reuse a claim a public one wrote. The public author of that claim
 /// is not the private plan's author, though the name is the same.
