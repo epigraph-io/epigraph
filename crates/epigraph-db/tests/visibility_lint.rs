@@ -1512,7 +1512,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "claim.rs",
         "lock_new_content_hash_agents",
         "WRITE path, discloses nothing. As lock_content_hash_agents, skipping a pair whose \
-         content_hash has a row this session can see: that probe is create_conn's own unlocked \
+         content_hash has a row this session can see and a create of the same declaration may \
+         resolve to (a public one, for a public create): that probe is create_conn's own unlocked \
          VISIBILITY-EXEMPT dedup find, run on the caller's (ingest's) stamped transaction, and \
          it decides only which locks to take; the function returns a lock count, never a row.",
     ),

@@ -2838,6 +2838,12 @@ impl ClaimRepository {
     /// `persist_planned_claim`) decides from this, never from the row's
     /// author or trace.
     ///
+    /// Which existing row answers depends on `decl`
+    /// (`find_by_content_hash_legacy_conn`): a public create never resolves to
+    /// a private claim. The returned claim's id is `claim.id`, unless a row
+    /// this create may not resolve to holds that id for the same text; the
+    /// caller writes what belongs to the claim under the returned id.
+    ///
     /// # Errors
     /// As [`Self::create`].
     pub async fn create_signed_reporting_conn(
@@ -2857,7 +2863,8 @@ impl ClaimRepository {
         // This find decides nothing on a miss; the one under the lock does.
         let content_hash = ContentHasher::hash(claim.content.as_bytes());
         if let Some(existing) =
-            Self::find_by_content_hash_legacy_conn(&mut *conn, content_hash.as_slice()).await?
+            Self::find_by_content_hash_legacy_conn(&mut *conn, content_hash.as_slice(), decl)
+                .await?
         {
             return Ok((existing, false));
         }
@@ -2890,21 +2897,39 @@ impl ClaimRepository {
         }
     }
 
-    /// The legacy content-hash dedup probe of [`Self::create_conn`]: any row
-    /// with this `content_hash`, by any agent. Run twice by a create that
-    /// misses: unlocked first (a hit returns without taking the dedup lock),
-    /// then again under the lock, where its answer decides the insert.
+    /// The legacy content-hash dedup probe of [`Self::create_conn`]: a row
+    /// with this `content_hash`, by any agent, that a create declaring `decl`
+    /// may resolve to. Run twice by a create that misses: unlocked first (a
+    /// hit returns without taking the dedup lock), then again under the lock,
+    /// where its answer decides the insert.
+    ///
+    /// A PUBLIC create resolves to a public row only: what is written next
+    /// (a document's edges, a mass function) is public, and must not hang on
+    /// a private claim that merely holds the same text. Of several rows one is
+    /// taken in a fixed order: a current one before a retired one, then one of
+    /// the declared visibility and owner group (a non-public create), then a
+    /// public one, then the oldest. A retired row is still taken when it is
+    /// the only match.
     async fn find_by_content_hash_legacy_conn(
         conn: &mut sqlx::PgConnection,
         content_hash: &[u8],
+        decl: TenancyDecl,
     ) -> Result<Option<Claim>, DbError> {
         let existing = sqlx::query_as::<_, ClaimRow>(concat!(
             "-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.\n",
             "SELECT ",
             claim_row_columns!("claims"),
-            " FROM claims WHERE content_hash = $1 LIMIT 1"
+            " FROM claims WHERE content_hash = $1 \
+                AND ($2::text IS DISTINCT FROM 'public' OR visibility = 'public') \
+              ORDER BY COALESCE(is_current, true) DESC, \
+                       ($2 <> 'public' AND visibility = $2 AND owner_group_id = $3) IS TRUE DESC, \
+                       (visibility = 'public') DESC, \
+                       created_at, id \
+              LIMIT 1"
         ))
         .bind(content_hash)
+        .bind(decl.visibility_bind())
+        .bind(decl.owner_group_bind())
         .fetch_optional(&mut *conn)
         .await?;
 
@@ -2944,10 +2969,30 @@ impl ClaimRepository {
         // `create_conn`'s unlocked probe missed. If a claim with this content
         // now exists, return it instead of inserting a duplicate.
         if let Some(existing) =
-            Self::find_by_content_hash_legacy_conn(&mut *conn, content_hash.as_slice()).await?
+            Self::find_by_content_hash_legacy_conn(&mut *conn, content_hash.as_slice(), decl)
+                .await?
         {
             return Ok((existing, false));
         }
+
+        // The caller's id may be derived from the content (an ingest atom's),
+        // and a row this create may not resolve to can hold it: a private
+        // claim with this text. The new row then takes a fresh id, which the
+        // returned claim carries. An id held by OTHER content still fails the
+        // INSERT on the primary key.
+        let id_taken_by_this_content: bool = sqlx::query_scalar(
+            "-- VISIBILITY-EXEMPT: WRITE path. Decides only the id this INSERT uses; discloses nothing to a caller.\n\
+             SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1 AND content_hash = $2)",
+        )
+        .bind(id)
+        .bind(content_hash.as_slice())
+        .fetch_one(&mut *conn)
+        .await?;
+        let id = if id_taken_by_this_content {
+            Uuid::new_v4()
+        } else {
+            id
+        };
 
         let (signature, signer_id) = v1_claim_signature_to_store(
             &claim.public_key,
@@ -7413,28 +7458,32 @@ impl ClaimRepository {
         conn: &mut sqlx::PgConnection,
         pairs: &[(Vec<u8>, Uuid)],
     ) -> Result<usize, DbError> {
-        Self::lock_pairs_in_key_order(conn, pairs, false).await
+        Self::lock_pairs_in_key_order(conn, pairs, None).await
     }
 
     /// [`Self::lock_content_hash_agents`] for the pairs a run of legacy
-    /// creates ([`Self::create_conn`] and its siblings) would lock: only those
-    /// whose `content_hash` has no row this session can see, which is the
-    /// unlocked hit `create_conn` answers without a lock. An ingest therefore
-    /// pre-locks exactly its new atoms, as many as it held before.
+    /// creates ([`Self::create_conn`] and its siblings), each declaring
+    /// `decl`, would lock: only those whose `content_hash` has no row this
+    /// session can see and such a create may resolve to, which is the unlocked
+    /// hit `create_conn` answers without a lock. An ingest therefore pre-locks
+    /// exactly its new atoms, as many as it held before.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the lock statement fails.
     pub async fn lock_new_content_hash_agents(
         conn: &mut sqlx::PgConnection,
         pairs: &[(Vec<u8>, Uuid)],
+        decl: TenancyDecl,
     ) -> Result<usize, DbError> {
-        Self::lock_pairs_in_key_order(conn, pairs, true).await
+        Self::lock_pairs_in_key_order(conn, pairs, Some(decl)).await
     }
 
     async fn lock_pairs_in_key_order(
         conn: &mut sqlx::PgConnection,
         pairs: &[(Vec<u8>, Uuid)],
-        skip_existing_content: bool,
+        // `Some`: skip a pair whose content a create declaring this resolves
+        // to an existing row.
+        skip_existing_for: Option<TenancyDecl>,
     ) -> Result<usize, DbError> {
         if pairs.is_empty() {
             return Ok(0);
@@ -7453,12 +7502,15 @@ impl ClaimRepository {
               FROM (SELECT DISTINCT hashtext(encode(p.h, 'hex') || p.a::text) AS key
                       FROM unnest($1::bytea[], $2::uuid[]) AS p(h, a)
                      WHERE NOT ($3 AND EXISTS (SELECT 1 FROM claims c
-                                                WHERE c.content_hash = p.h))) k
+                                                WHERE c.content_hash = p.h
+                                                  AND ($4::text IS DISTINCT FROM 'public'
+                                                       OR c.visibility = 'public')))) k
              ORDER BY k.key"#,
         )
         .bind(&hashes)
         .bind(&agents)
-        .bind(skip_existing_content)
+        .bind(skip_existing_for.is_some())
+        .bind(skip_existing_for.and_then(|decl| decl.visibility_bind()))
         .fetch_all(&mut *conn)
         .await?;
         Ok(locked.len())

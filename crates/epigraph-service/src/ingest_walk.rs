@@ -1460,6 +1460,7 @@ async fn ingest_document_walk_reporting<H: IngestHost>(
         claims_missing_bba: walk.claims_missing_bba,
         atom_bbas_backfilled: walk.atom_bbas_backfilled,
         edges_missing_factor: walk.edges_missing_factor,
+        converged_atoms_retired: walk.converged_atoms_retired,
         converged_claims_unlabelled: walk.converged_unlabelled,
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
@@ -1585,6 +1586,8 @@ struct DocumentWalk {
     /// Edges that needed a DS factor and have none after the DS half; `None`
     /// for a spine walk, which has no DS half.
     edges_missing_factor: Option<usize>,
+    /// Atoms it converged on that are retired claims ([`count_retired`]).
+    converged_atoms_retired: usize,
     /// The paper already recorded another source digest
     /// ([`record_source_digest`]).
     source_digest_mismatch: Option<SourceDigestMismatch>,
@@ -2007,6 +2010,7 @@ async fn walk_document(
     // Level-3 atoms the walk converged on whose BBA it may repair
     // ([`atoms_missing_a_bba`]).
     let mut converged_atoms: Vec<ConvergedAtom> = Vec::new();
+    let mut converged_atom_ids: Vec<Uuid> = Vec::new();
 
     // `decl` was resolved above, before the paper row (see there).
     // Every NEW atom's `(content_hash, agent)` dedup lock, taken here at once
@@ -2032,7 +2036,7 @@ async fn walk_document(
             )
         })
         .collect();
-    ClaimRepository::lock_new_content_hash_agents(&mut tx, &atom_pairs)
+    ClaimRepository::lock_new_content_hash_agents(&mut tx, &atom_pairs, decl)
         .await
         .map_err(internal_error)?;
     for planned in &plan.claims {
@@ -2125,6 +2129,9 @@ async fn walk_document(
             if planned.level == 2 {
                 para_dedup_count += 1;
             }
+            if planned.level == 3 {
+                converged_atom_ids.push(persisted_id);
+            }
             // An atom this agent wrote earlier may have lost its BBA with an
             // earlier walk's DS half; it is checked after the loop
             // ([`atoms_missing_a_bba`]). An atom found by content hash reports
@@ -2149,6 +2156,9 @@ async fn walk_document(
             }
             continue;
         }
+        // The row may hold another id than the planned one (see
+        // `persist_planned_claim`); its trace and evidence belong to the row.
+        claim.id = ClaimId::from_uuid(persisted_id);
 
         // Persist hierarchy metadata (level, section, source_type, generality)
         // from the ingest plan onto the new claim's `properties` column.
@@ -2300,6 +2310,8 @@ async fn walk_document(
     )
     .await?;
     let atom_bbas_backfilled = backfill.len();
+    let converged_atoms_retired =
+        count_retired(&mut tx, viewer, paper_id, converged_atom_ids).await?;
     ds_entries.extend(backfill);
 
     // ── 5. Plan edges (decomposes_to / section_follows / supports / authored placeholders) ──
@@ -2568,6 +2580,7 @@ async fn walk_document(
         claims_missing_bba,
         atom_bbas_backfilled,
         edges_missing_factor,
+        converged_atoms_retired,
         source_digest_mismatch,
         refused_root_attach,
     })
@@ -2980,7 +2993,8 @@ async fn ingest_plan_for_scope(
 /// * **content-addressed (ATOM, level 3)** — `id = uuid_v5(ATOM_NAMESPACE,
 ///   hash(text))`. Convergence across papers IS the feature (it is how
 ///   cross-source corroboration finds agreement), so these stay on the
-///   content-hash path unchanged.
+///   content-hash path, among the public claims (this branch serves public
+///   ingests only).
 ///
 /// A non-public ingest's atoms are NOT in the second class (backlog
 /// 8f56a641): their ids fold in the owning group
@@ -3059,19 +3073,18 @@ async fn persist_planned_claim(
     // the document's literature. On a stamped transaction such writes onto
     // another author's row were also refused by `claims_tenancy`'s WITH CHECK,
     // which took the whole document down (measured before the author signal
-    // existed). `persisted_id != planned.id` still catches a hash collision
-    // against some other claim.
+    // existed).
+    //
+    // A public ingest resolves to a public claim only. When a private one
+    // holds the planned id for this text, the INSERT takes a fresh id: the
+    // returned id is the row's, `planned.id` only names it in the plan.
     let (persisted, inserted) =
         ClaimRepository::create_signed_reporting_conn(&mut *conn, claim, decl, Some(signer_id))
             .await
             .map_err(internal_error)?;
     let persisted_id: Uuid = persisted.id.into();
     let persisted_author: Uuid = persisted.agent_id.into();
-    Ok((
-        persisted_id,
-        !inserted || persisted_id != planned.id,
-        Some(persisted_author),
-    ))
+    Ok((persisted_id, !inserted, Some(persisted_author)))
 }
 
 /// A level-3 atom a walk converged on, queued for [`atoms_missing_a_bba`].
@@ -3163,6 +3176,44 @@ async fn atoms_missing_a_bba(
         .into_iter()
         .filter(|e| !wired.contains(&e.claim_id) && seen.insert(e.claim_id))
         .collect())
+}
+
+/// How many of `converged` (atoms a walk of `paper_id` converged on) are
+/// retired claims, with one WARN each: the document's text then rests on a
+/// claim that was superseded or marked a duplicate, because no current claim
+/// holds that text.
+///
+/// # Errors
+/// An internal error when a read fails.
+async fn count_retired(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    paper_id: Uuid,
+    mut converged: Vec<Uuid>,
+) -> Result<usize, ServiceError> {
+    converged.sort_unstable();
+    converged.dedup();
+    if ClaimRepository::are_all_current(&mut *conn, viewer, &converged)
+        .await
+        .map_err(internal_error)?
+    {
+        return Ok(0);
+    }
+    let mut retired = 0_usize;
+    for claim_id in converged {
+        let current = ClaimRepository::is_current_conn(&mut *conn, viewer, claim_id)
+            .await
+            .map_err(internal_error)?;
+        if current == Some(false) {
+            tracing::warn!(
+                %paper_id,
+                %claim_id,
+                "ingest converged on a retired claim: no current claim holds the atom's text"
+            );
+            retired += 1;
+        }
+    }
+    Ok(retired)
 }
 
 fn methodology_from_planned(planned: &PlannedClaim) -> Methodology {
@@ -3517,6 +3568,12 @@ pub struct IngestDocumentResponse {
     /// same agent, into the same scope, wires them after the atoms.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edges_missing_factor: Option<usize>,
+    /// Atoms whose text only a RETIRED claim holds (superseded, or marked a
+    /// duplicate): this ingest converged on it, so the paper asserts a claim
+    /// that is no longer current. A current claim with the text is always
+    /// taken before a retired one. A `wait: false` walk logs one WARN per
+    /// claim instead.
+    pub converged_atoms_retired: usize,
     /// Claims this ingest RESOLVED TO (content-addressed convergence onto a row
     /// that already existed) but could not tag with the document's labels (its
     /// `doi:` label and any caller `labels`), because they belong to a group the

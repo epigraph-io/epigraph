@@ -193,6 +193,7 @@ async fn an_ingest_and_a_multi_pair_create_or_get_do_not_deadlock(pool: PgPool) 
     ClaimRepository::lock_new_content_hash_agents(
         &mut ingest_tx,
         &[pair(&low_content, agent), pair(&high_content, agent)],
+        epigraph_core::TenancyDecl::Inherited,
     )
     .await
     .expect("the ingest's pre-lock");
@@ -283,6 +284,7 @@ async fn two_ingests_sharing_new_atoms_in_opposite_orders_do_not_deadlock(pool: 
     ClaimRepository::lock_new_content_hash_agents(
         &mut a_tx,
         &[pair(&low_content, agent), pair(&high_content, agent)],
+        epigraph_core::TenancyDecl::Inherited,
     )
     .await
     .expect("A's pre-lock");
@@ -299,7 +301,12 @@ async fn two_ingests_sharing_new_atoms_in_opposite_orders_do_not_deadlock(pool: 
     let (bh, bl) = (pair(&high_content, agent), pair(&low_content, agent));
     let b_task = tokio::spawn(async move {
         let mut tx = sqlx::Connection::begin(&mut *b).await.expect("B begin");
-        ClaimRepository::lock_new_content_hash_agents(&mut tx, &[bh, bl]).await?;
+        ClaimRepository::lock_new_content_hash_agents(
+            &mut tx,
+            &[bh, bl],
+            epigraph_core::TenancyDecl::Inherited,
+        )
+        .await?;
         let h = ClaimRepository::create_conn(
             &mut tx,
             &b_high_claim,
@@ -376,9 +383,13 @@ async fn a_large_prelock_holds_one_lock_table_entry_per_new_pair(pool: PgPool) {
     let mut conn = pool.acquire().await.expect("conn");
     let pid = backend_pid(&mut conn).await;
     let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-    let locked = ClaimRepository::lock_new_content_hash_agents(&mut tx, &pairs)
-        .await
-        .expect("pre-lock");
+    let locked = ClaimRepository::lock_new_content_hash_agents(
+        &mut tx,
+        &pairs,
+        epigraph_core::TenancyDecl::Inherited,
+    )
+    .await
+    .expect("pre-lock");
     let held = dedup_locks_of(&pool, pid).await;
     eprintln!(
         "lock-table measurement: {NEW} new pairs (+1 existing) -> {locked} locks taken, \
@@ -401,4 +412,67 @@ async fn a_large_prelock_holds_one_lock_table_entry_per_new_pair(pool: PgPool) {
         dedup_locks_of(&pool, pid).await.is_empty(),
         "released at commit"
     );
+}
+
+/// The pre-lock and the create agree on which existing row answers for a
+/// pair: a public create is not answered by a private claim, so its pair is
+/// locked and its row inserted; a create into the claim's own group is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_claim_answers_only_a_create_into_its_own_group(pool: PgPool) {
+    use epigraph_core::TenancyDecl;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "lock-scope").await;
+    let private = make_claim(&format!("private twin {}", Uuid::new_v4()), agent);
+    ClaimRepository::create(&pool, &private, TenancyDecl::group(group))
+        .await
+        .expect("the private claim");
+    let pairs = [pair(&private.content, agent)];
+
+    let mut conn = pool.acquire().await.expect("conn");
+    let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+    let into_the_group = TenancyDecl::group(group);
+    assert_eq!(
+        ClaimRepository::lock_new_content_hash_agents(&mut tx, &pairs, into_the_group)
+            .await
+            .expect("pre-lock"),
+        0,
+        "the group's own claim answers"
+    );
+    let again = make_claim(&private.content, agent);
+    let (row, inserted) =
+        ClaimRepository::create_signed_reporting_conn(&mut tx, &again, into_the_group, None)
+            .await
+            .expect("create into the group");
+    assert_eq!((row.id, inserted), (private.id, false));
+
+    let public = TenancyDecl::public(group);
+    assert_eq!(
+        ClaimRepository::lock_new_content_hash_agents(&mut tx, &pairs, public)
+            .await
+            .expect("pre-lock"),
+        1,
+        "the public create will insert, so its pair is locked"
+    );
+    let (public_row, inserted) =
+        ClaimRepository::create_signed_reporting_conn(&mut tx, &again, public, None)
+            .await
+            .expect("public create");
+    assert_eq!((public_row.id, inserted), (again.id, true));
+
+    // With both rows there, each declaration keeps its own.
+    for (decl, expected) in [(into_the_group, private.id), (public, public_row.id)] {
+        let third = make_claim(&private.content, agent);
+        let (row, inserted) =
+            ClaimRepository::create_signed_reporting_conn(&mut tx, &third, decl, None)
+                .await
+                .expect("create");
+        assert_eq!((row.id, inserted), (expected, false), "{decl:?}");
+    }
+
+    // The same id for other content is an error, never a silent new id.
+    let mut other = make_claim(&format!("other content {}", Uuid::new_v4()), agent);
+    other.id = private.id;
+    ClaimRepository::create_signed_reporting_conn(&mut tx, &other, public, None)
+        .await
+        .expect_err("the id belongs to another text");
+    tx.rollback().await.expect("rollback");
 }
