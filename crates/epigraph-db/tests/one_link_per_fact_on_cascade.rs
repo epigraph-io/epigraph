@@ -438,3 +438,27 @@ async fn a_replay_waiting_for_a_link_does_not_block_that_links_belief_write(pool
         vec![(a, b), (head, b)]
     );
 }
+
+/// The ingest's create-or-get counts a retired row as present. Beside a
+/// retired repeat it returns the row in force, whichever is older, so a caller
+/// that writes onto the row it got back never writes onto the retired one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn create_or_get_with_a_retired_repeat_returns_the_edge_in_force(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "any-state").await;
+    let a = claim_of(&pool, author, group, "A").await;
+    let b = claim_of(&pool, author, group, "B").await;
+    let retired = edge(&pool, a, b, "cites").await;
+    let kept = edge(&pool, a, b, "cites").await;
+    sqlx::query("UPDATE edges SET valid_to = now() - interval '1 hour' WHERE id = $1")
+        .bind(retired)
+        .execute(&pool)
+        .await
+        .expect("retire the repeat");
+    let mut conn = pool.acquire().await.unwrap();
+    let (row, created) = EdgeRepository::create_if_absent_including_retracted_conn(
+        &mut conn, a, "claim", b, "claim", "cites", None, None, None,
+    )
+    .await
+    .expect("create or get");
+    assert_eq!((row.id, created), (kept, false));
+}

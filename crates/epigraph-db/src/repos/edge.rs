@@ -1384,6 +1384,7 @@ impl EdgeRepository {
                         e.relationship, e.properties, e.valid_from, e.valid_to \
                    FROM edges e \
                   WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
+                  ORDER BY (e.valid_to IS NULL OR e.valid_to > now()) DESC, e.created_at, e.id \
                   LIMIT 1"
                 .to_string(),
             DedupProbe::IngestPrincipal(_) => {
