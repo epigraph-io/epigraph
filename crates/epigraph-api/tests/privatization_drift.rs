@@ -244,3 +244,109 @@ async fn a_plan_with_no_restatement_lands_applied_and_creates_no_follow_up(pool:
         .iter()
         .any(|a| a == "plan.drift"));
 }
+
+/// Apply a one-claim plan after `sabotage` has replaced the closure function the
+/// rescan calls, and return `(state, job drift, plan summary)`.
+///
+/// The plan is frozen BEFORE the function is replaced, so the selection is the
+/// real one and only the post-apply rescan meets the replacement.
+async fn apply_with_closure(
+    pool: &PgPool,
+    sabotage: Option<&str>,
+) -> (Uuid, String, serde_json::Value, serde_json::Value) {
+    let world = fx::World::seed(pool).await;
+    let scoped = fx::scoped(pool).await;
+    let parent = viewer_fixture::seed_public_claim(pool, world.actor, "rescanned parent").await;
+    let (plan, _) = fx::create_plan(pool, &world, &[parent]).await;
+    let correlation = fx::dispatch(pool, &world, plan, "applying").await;
+    if let Some(sql) = sabotage {
+        sqlx::raw_sql(sql)
+            .execute(pool)
+            .await
+            .expect("replace the closure function");
+    }
+
+    let result = fx::run_apply(&scoped, &fx::apply_job(plan, world.actor, &correlation), 50)
+        .await
+        .expect("a rescan that cannot answer must not fail the apply");
+    assert_eq!(
+        fx::tenancy(pool, parent).await.0,
+        "group",
+        "CALIBRATION: the apply itself must have moved the row"
+    );
+
+    let summary = epigraph_api::routes::privatization::get_plan(
+        epigraph_api::middleware::bearer::ViewerExtractor(
+            epigraph_db::visibility::Viewer::resolve(pool, world.actor)
+                .await
+                .expect("resolve the actor's viewer"),
+        ),
+        axum::extract::State(fx::split_state(pool).await),
+        Some(axum::Extension(fx::auth_for(world.actor))),
+        axum::extract::Path(plan),
+    )
+    .await
+    .expect("read the plan");
+    (
+        plan,
+        fx::plan_state(pool, plan).await,
+        result.output["drift"].clone(),
+        serde_json::to_value(&summary.0).expect("serialise the summary"),
+    )
+}
+
+/// A rescan that FAULTS leaves the plan applied and says its drift is unknown.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rescan_that_faults_records_the_drift_as_unknown(pool: PgPool) {
+    let (plan, state, drift, summary) = apply_with_closure(
+        &pool,
+        Some(
+            "DO $$ DECLARE f regprocedure; BEGIN \
+               SELECT p.oid::regprocedure INTO STRICT f FROM pg_proc p \
+                WHERE p.proname = 'epigraph_privatization_closure'; \
+               EXECUTE 'DROP FUNCTION ' || f; END $$",
+        ),
+    )
+    .await;
+
+    assert_eq!(state, "applied");
+    assert_eq!(drift, serde_json::Value::Null, "null is unknown; 0 is not");
+    assert_eq!(summary["drift_unknown"], true, "{summary}");
+    let unknown: Vec<String> = fx::audit_actions(&pool, plan)
+        .await
+        .into_iter()
+        .filter(|a| a.starts_with("plan.drift"))
+        .collect();
+    assert_eq!(unknown, vec!["plan.drift_unknown".to_string()]);
+}
+
+/// A rescan that is REFUSED for exceeding its node cap says the same.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rescan_over_its_node_cap_records_the_drift_as_unknown(pool: PgPool) {
+    let (_, state, drift, summary) = apply_with_closure(
+        &pool,
+        Some(
+            "CREATE OR REPLACE FUNCTION public.epigraph_privatization_closure( \
+                 p_seeds uuid[], p_edge_types text[], p_direction text, \
+                 p_max_depth int, p_node_cap int \
+             ) RETURNS TABLE (claim_id uuid, depth int, via text) LANGUAGE sql VOLATILE AS $$ \
+                 SELECT gen_random_uuid(), 1, 'closure:derived_from' \
+                   FROM generate_series(1, p_node_cap) $$",
+        ),
+    )
+    .await;
+
+    assert_eq!(state, "applied");
+    assert_eq!(drift, serde_json::Value::Null, "null is unknown; 0 is not");
+    assert_eq!(summary["drift_unknown"], true, "{summary}");
+}
+
+/// The other direction: a rescan that looked and found nothing says so.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rescan_that_found_nothing_does_not_claim_the_drift_is_unknown(pool: PgPool) {
+    let (_, state, drift, summary) = apply_with_closure(&pool, None).await;
+
+    assert_eq!(state, "applied");
+    assert_eq!(drift, 0);
+    assert_eq!(summary["drift_unknown"], false, "{summary}");
+}

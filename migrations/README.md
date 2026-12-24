@@ -7795,9 +7795,9 @@ the commit that closes it. No block is open.
   and a role projection edge behave as under 450. **No backfill** (the header has the measuring
   queries, one of them for rows narrowed before 470 without a declaration).
   Pinned by `epigraph-db/tests/declared_edge_hold_470.rs`. **Deploy order:** none against the
-  binaries; after 450. Undo: `docs/runbooks/470-undo.sql`, before 450's, 426's and 405's (the last
-  two refuse, 55000, while 470 stands); an edge held then stays
-  held. **Applied to throwaway databases only, NOT to any deployed database.**
+  binaries; after 450. Undo: `docs/runbooks/470-undo.sql`, after 472's (it refuses, 55000, while
+  472 stands) and before 450's, 426's and 405's (the last two refuse, 55000, while 470 stands); an
+  edge held then stays held. **Applied to throwaway databases only, NOT to any deployed database.**
 
 - **471**: `resolutions_are_claims` (backlog 915dc064; design
   `docs/architecture/resolutions-are-claims.md`). Accepting or rejecting a challenge, or resolving a
@@ -7843,14 +7843,16 @@ the commit that closes it. No block is open.
   (ANL03); 115's owner guard is installed. Row security is 426's policy set.
   `epigraph_node_tenancy` (426's body) and `epigraph_provenance_record_tenancy` (421's), both
   md5-guarded, gain the arm, the ledger rows about an analysis follow it, and a one-time re-meet
-  narrows the existing edges onto group-visible analyses. `entity_types` marks `analysis`
+  narrows the existing edges onto group-visible analyses. `analyses_declared_edges_follow` is 470's
+  trigger for this table, so an edge declared private is settled when its analysis changes hands.
+  `entity_types` marks `analysis`
   `columns`. `epigraph_propagate_tenancy` is NOT changed, and an analysis's non-claim edges are not
   re-met when a conclusion is later re-tenanted (426's residual). Registered in `state.rs`
   (`FORCE_PROTECTED_SET` and the marker-gated `TENANCY_TRIGGERS_472` boot check),
   `docs/runbooks/079-undo.sql`, the tenancy ratchets, the tenancy backfill CLI and the operator
   CLI's `tables::RunsFollow` census. Pinned by `epigraph-db/tests/analyses_tenancy.rs`. Undo:
-  `docs/runbooks/472-undo.sql` (roll the binary back FIRST; run it before 426's and 421's undos,
-  since it restores their bodies). **Deploy order:** migrate, then restart on the binary without a
+  `docs/runbooks/472-undo.sql` (roll the binary back FIRST; run it before 470's undo, whose
+  function a trigger of 472 calls, and before 426's and 421's, since it restores their bodies). **Deploy order:** migrate, then restart on the binary without a
   pause (`docs/deploy.md`, row 472, has the repair of an analysis recorded in between). **Validated
   on a throwaway database when written.**
 

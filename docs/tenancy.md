@@ -2624,6 +2624,115 @@ cover — `pg_dump`, physical and logical replicas, filesystem backups, anyone
 with the database role — is a **hosting** problem, and hosting has answers for
 it that apply uniformly and cost less than per-row application cryptography.
 
+#### What an apply does with a row that is not where the preview froze it
+
+An apply moves the rows that still stand where the preview froze them, so the
+captured pre-image is the state a revert restores. The rest stay as they are:
+
+- **Changed since the preview** (visibility or owner): left alone, item state
+  `skipped`, whatever the plan's `on_conflict`. A revert does not touch it.
+- **Privately owned by another group when the preview was taken.** This is a
+  conflict, and the plan's `on_conflict` decides. The preview lists the ones the
+  caller can read and counts the rest.
+  - `abort` (the default): the apply is refused with `409` and moves nothing.
+  - `skip`: those rows stay with their group; everything else moves.
+  - `reassign`: those rows move too, if the agent applying the plan administers
+    every group that owns one; otherwise `403`. Each move writes an
+    `item.reassign` audit row and a security event.
+
+  The job judges the same condition again before its first batch.
+- **Public, and owned by another group.** Not a conflict: every `on_conflict`
+  moves these rows, and the group that owned them no longer does. The preview
+  counts and lists them under `public_owned_by_other_groups`, apart from
+  `conflicts`, and warns when there are any.
+
+**The agent who dispatched the run must keep the authority it was dispatched
+with.** Before its first batch and again before each later one, an apply and a
+revert check that the agent is still a platform custodian and still a live admin
+of the target group. If not, the plan ends `failed` and what earlier batches did
+stands; another admin can revert it. A job cannot check the `instance:admin`
+scope, which belongs to the request's token. Under `reassign`, each batch also
+checks the admin role in every group it takes a row from, and leaves the rows of
+a group where it has ended.
+
+`GET /plans/:id` counts the skipped rows by reason (`skipped_by_reason`) and says
+how many of them are public claims now (`skipped_still_public`). Read it before
+relying on `applied`: that state means every item was decided, not that every
+claim is private. The job's output has the same reasons.
+
+#### What moves with a claim, and what a revert gives back
+
+Rows that inherit a claim's tenancy (its evidence, its edges' meet) follow it in
+both directions.
+
+**A plan's `workflows` row** moves only when it is public and every claim it
+executes at levels 0 to 2 now stands in the target group. A `workflows` row that
+is already private stays with the group that owns it, also under `reassign`: its
+claims can then belong to the target group while the row belongs to the other
+one. Move the row separately if the two should stay together.
+
+**A revert after `reassign` returns each row to the group it came from**, with
+everything that follows it. It needs the revert's own authority (a platform
+custodian who is an admin of the target group) and asks nothing of the group the
+rows go back to: the agent who reverts need not belong to it. Tell that group
+before you revert.
+
+**A revert restores a row only while the plan's own move is the newest decision
+about it.** The rest stay as they are, item state `skipped`:
+
+- `decided_later`: a later plan moved the row, or a later plan that still stands
+  found it already in the target group (`already_in_target` on that plan), or
+  somebody published, shared or narrowed it after this plan did.
+- `left_target`: the row is no longer in the target group.
+
+**Where two plans cover one claim, revert the newer plan first, then the older
+one.** A plan gives back only what it moved: reverting a plan that found the
+claim already in the group leaves the claim there, and reverting the plan that
+moved it then puts it back. If the older plan was reverted first, it is done and
+has left the claim private in the target group; no revert brings it back. The
+older plan's audit row for the move says how it stood before
+(`before_visibility`), and that decides what to do:
+
+- `public`: publish it with the publish act (`publicize_claims`).
+- `group`: it was private to another group, so do not publish it. No route names
+  that group; an operator reads `before_owner_group_id` on the older plan's item.
+  Preview a plan over the claim with that group as the target and `on_conflict`
+  `reassign`, and apply it. You must be an admin of both groups.
+
+A plan covers a claim it moved or found already in its target group. A claim it
+skipped for any other reason, for example because the claim stood in another
+group by then, or that it never reached, is not covered by it: a revert of the
+plan that moved the claim puts the claim back.
+
+**A `workflows` row** stays private while any claim it executes at levels 0 to 2 is
+private at the end of the revert, whoever keeps it private, also a claim that is
+in no plan. Only a claim that the plan which moved the row recorded as private at
+its preview does not count. An `item.skip` audit row under the plan records that
+the row stayed. It goes back to where it was when a later revert into the same
+group puts one of its claims back and no other claim holds it. Publishing the
+claims one by one does not move the row: to bring it back once no claim holds it,
+preview a plan over one of its claims in the same group, apply it and revert it.
+If a workflow executes a claim that was private before and is to stay so, name
+that claim in the plan as well; otherwise it holds the row until it is published.
+
+Before you revert a plan over claims that an operator re-owned in bulk since the
+apply, compare where those claims stand now with the plan's items, and settle
+any difference first.
+
+**A job belongs to one dispatch.** When a plan was aborted and dispatched again,
+a job of the earlier dispatch is refused, or stops at its next batch, and the
+plan's state stays with the newer one.
+
+After an apply, a rescan looks for claims that restate the applied rows and are
+not in the plan. If it finds some, the plan lands in `applied_with_drift` and a
+follow-up plan is previewed. If the rescan **cannot complete**, the plan is still
+`applied`, but `drift_unknown` is `true` on `GET /plans/:id` and a
+`plan.drift_unknown` audit row says so: run the selection again by hand.
+
+A `seal` plan that costs an author access to their own claims needs
+`acknowledge_author_loss: true` in the apply request. It is recorded on the plan
+with the dispatch.
+
 ### `seal` is for data whose confidentiality must survive the operator
 
 `seal` is `restrict` **plus** client-side encryption: regulatory holds, NDA
