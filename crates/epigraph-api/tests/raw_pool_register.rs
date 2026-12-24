@@ -69,8 +69,9 @@ enum Class {
 use Class::{NoRowSecurity, PreViewer, ReadOnly, ReadsBeforeTheStamp, ToConvert, Wiring};
 
 const OAUTH: &str = "an OAuth endpoint: the request carries a client credential, a code or a \
-     token to be exchanged, and no viewer exists until it answers. It reads and writes the \
-     OAuth and security-event tables, which carry no row security";
+     token to be exchanged, and no viewer exists until it answers. The OAuth tables carry no \
+     row security, `agents` is readable by every session, and `security_events` accepts an \
+     insert from a session without a principal";
 const CEREMONY: &str =
     "a passkey ceremony step: the browser holds a ticket, not a token, so there \
      is no viewer to stamp. Every statement is a SECURITY DEFINER function that takes the \
@@ -115,7 +116,8 @@ const REGISTER: &[(&str, &str, usize, Class, &str)] = &[
     ("oauth/token.rs", "handle_elevate_grant", 4, PreViewer, OAUTH),
     ("oauth/token.rs", "handle_external_grant", 1, PreViewer, OAUTH),
     ("oauth/token.rs", "handle_refresh_token", 6, PreViewer, OAUTH),
-    ("oauth/token.rs", "materialise_principal_agent", 3, PreViewer, OAUTH),
+    ("oauth/token.rs", "materialise_principal_agent", 3, PreViewer,
+        "resolves or mints the client's agent, its link and its personal group at token time, before any viewer exists; every one of those writes is a SECURITY DEFINER function, because row security refuses them to the session itself"),
     ("oauth/token.rs", "record_v1_assertion", 1, PreViewer, OAUTH),
     ("oauth/token.rs", "refuse_non_verifier_agent_key", 1, PreViewer, OAUTH),
     ("oauth/token.rs", "refuse_operated_agent", 1, PreViewer, OAUTH),
@@ -157,7 +159,7 @@ const REGISTER: &[(&str, &str, usize, Class, &str)] = &[
     ("routes/submit.rs", "persist_packet", 8, ReadsBeforeTheStamp,
         "reads the author's row, checks that the caller may name it, and resolves the write's visibility for it; the packet is written on `begin_claim_write`"),
     ("routes/submit.rs", "validate_packet", 2, ReadsBeforeTheStamp,
-        "reads the signing agent's public key to verify the packet, before anything is written; `agents` has no row security"),
+        "reads the signing agent's public key to verify the packet, before anything is written; `agents` is readable by every session"),
     ("routes/webhooks.rs", "delete_webhook", 2, NoRowSecurity,
         "`webhook_subscriptions` has no row security: the statement names the owning agent, and `no_unscoped_pool.rs` says why this file must not be converted"),
     ("routes/webhooks.rs", "register_webhook", 1, NoRowSecurity,
@@ -656,10 +658,10 @@ fn the_register_only_shrinks_and_every_row_says_why() {
         .filter(|(_, _, _, class, _)| *class == ToConvert)
         .map(|(_, func, _, _, _)| *func)
         .collect();
-    assert_eq!(
-        to_convert,
-        ["revoke_claim_signature"],
-        "convert a write to a table with row security; do not register it"
+    // Empty once that conversion lands.
+    assert!(
+        to_convert.iter().all(|f| *f == "revoke_claim_signature"),
+        "{to_convert:?}: convert a write to a table with row security; do not register it"
     );
 }
 
