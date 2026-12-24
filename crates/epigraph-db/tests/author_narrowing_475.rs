@@ -606,7 +606,8 @@ async fn a_seed_derived_principal_is_refused_whatever_shows_it(pool: PgPool) {
 }
 
 /// A member of a group and a role node are refused through the ordinary
-/// write paths, under the act setting too.
+/// write paths, under the act setting too, and whether the row has a group
+/// already or not.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_member_and_a_role_node_are_refused_under_the_act_too(pool: PgPool) {
     let (member, g) = fixture::seed_agent_with_group(&pool, "agn01-member").await;
@@ -638,6 +639,23 @@ async fn a_member_and_a_role_node_are_refused_under_the_act_too(pool: PgPool) {
             assert!(message.contains(why), "{message}");
         }
     }
+
+    // A node of g that became a member afterwards is not moved to h.
+    let (_, h) = fixture::seed_agent_with_group(&pool, "agn01-other").await;
+    let node = author(&pool, "Later Member").await;
+    re_scope(&pool, node, Some(g), false).await.expect("narrow");
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'reader')",
+    )
+    .bind(g)
+    .bind(node)
+    .execute(&pool)
+    .await
+    .expect("a membership");
+    let message = assert_refused(re_scope(&pool, node, Some(h), true).await, "AGN01");
+    assert!(message.contains("a member of a group"), "{message}");
+    assert_eq!(scope_of(&pool, node).await, Some(g));
 }
 
 // =====================================================================
@@ -910,10 +928,19 @@ async fn a_node_moves_between_groups_only_under_its_act(pool: PgPool) {
     edge(&pool, (other, "agent"), (claim, "claim"), "authored").await;
     assert_refused(re_scope(&pool, other, Some(h), true).await, "AGN02");
 
+    let doc = paper(&pool, "group", g).await;
+    let out = edge(&pool, (node, "agent"), (doc, "paper"), "authored").await;
+    let into = edge(&pool, (doc, "paper"), (node, "agent"), "mentions").await;
+    for e in [out, into] {
+        assert_eq!(tuple(&pool, e).await, t(g, None), "before");
+    }
     re_scope(&pool, node, Some(h), true)
         .await
         .expect("under its own act the node moves");
     assert_eq!(scope_of(&pool, node).await, Some(h));
+    // Its edges have both groups now, whichever end the node is.
+    assert_eq!(tuple(&pool, out).await, t(h, Some(g)));
+    assert_eq!(tuple(&pool, into).await, t(g, Some(h)));
 
     // The key alone may change, and the node may be made public again.
     sqlx::query("UPDATE agents SET scoped_name_key = sha256('retired') WHERE id = $1")
@@ -1412,6 +1439,7 @@ async fn the_475_undo_returns_the_catalog_and_475_re_applies(pool: PgPool) {
             .expect("475 applies again");
         assert_eq!(catalog(&pool).await, at_475);
     }
+    writer.rollback().await.expect("rollback");
     // Over a follower that is neither body, 475 and its undo change nothing.
     let body: String = sqlx::query_scalar(
         "SELECT pg_get_functiondef('public.epigraph_paper_edges_follow()'::regprocedure)",
