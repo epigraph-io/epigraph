@@ -485,6 +485,7 @@ fn clause_join_count(text: &str) -> usize {
         }
         (chars[i..j].iter().collect::<String>().to_lowercase(), j)
     };
+    let last_word_char = chars.iter().rposition(|c| c.is_alphanumeric());
     let mut joins = 0;
     // Commas since the last sentence or clause boundary: a `, and` after one
     // closes a list rather than joining a clause.
@@ -498,7 +499,7 @@ fn clause_join_count(text: &str) -> usize {
             '.' | '!' | '?' | '\n' => commas = 0,
             ';' => {
                 // A semicolon with more text after it joins two clauses.
-                if chars[i + 1..].iter().any(|c| c.is_alphanumeric()) {
+                if last_word_char.is_some_and(|last| last > i) {
                     joins += 1;
                 }
                 commas = 0;
@@ -1348,6 +1349,11 @@ mod tests {
     #[test]
     fn a_trailing_semicolon_joins_nothing() {
         assert_eq!(screen("The pump failed;").clause_joins, 0);
+        assert_eq!(screen("The pump failed; ; .").clause_joins, 0);
+        assert_eq!(
+            screen("The pump failed; the fan ran; (idle);").clause_joins,
+            2
+        );
     }
 
     #[test]
