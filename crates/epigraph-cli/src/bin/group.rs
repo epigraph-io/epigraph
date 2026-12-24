@@ -29,8 +29,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use epigraph_crypto::{
-    derive_epoch_key, ecdh_shared_secret, unwrap_group_key, wrap_group_key, DidKey,
-    EncryptedPayload,
+    base_key_fingerprint, derive_epoch_key, ecdh_shared_secret, unwrap_group_key, wrap_group_key,
+    DidKey, EncryptedPayload,
 };
 use epigraph_privacy::{rewrap_for_recipient, GroupRole, PrivacyError, ShareBinding};
 use rand::RngCore;
@@ -359,6 +359,7 @@ fn run(cli: Cli) -> Result<String, String> {
                 "did_key": DidKey::from_public_key(&group_public.to_bytes()).as_str(),
                 "group_secret_key": hex::encode(group_signing.to_bytes()),
                 "base_key": hex::encode(keys.base_key),
+                "base_key_fingerprint": base_key_fingerprint(&keys.base_key, keys.epoch),
                 "epoch": keys.epoch,
                 "epoch_key": hex::encode(keys.epoch_key),
             })))
@@ -413,6 +414,7 @@ fn run(cli: Cli) -> Result<String, String> {
 
             Ok(pretty(&serde_json::json!({
                 "base_key": hex::encode(base_key),
+                "base_key_fingerprint": base_key_fingerprint(&base_key, binding.epoch),
                 "epoch": binding.epoch,
                 "epoch_key": hex::encode(derive_epoch_key(&base_key, binding.epoch)),
             })))
@@ -429,6 +431,8 @@ fn run(cli: Cli) -> Result<String, String> {
             Ok(pretty(&serde_json::json!({
                 "new_epoch": rotated.new_epoch,
                 "new_base_key": hex::encode(rotated.new_base_key),
+                "new_base_key_fingerprint":
+                    base_key_fingerprint(&rotated.new_base_key, rotated.new_epoch),
                 "new_epoch_key": hex::encode(rotated.new_epoch_key),
             })))
         }

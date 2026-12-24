@@ -34,7 +34,7 @@ pub use domain::{
     SignedEntity, KEY_KIND_DECLARATION_V1, OAUTH_ASSERTION_TAG, SIGNING_DOMAIN_V1,
 };
 pub use encryption::{decrypt, encrypt, EncryptedPayload};
-pub use epoch::derive_epoch_key;
+pub use epoch::{base_key_fingerprint, derive_epoch_key};
 pub use errors::CryptoError;
 pub use hasher::ContentHasher;
 pub use key_exchange::{
