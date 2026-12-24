@@ -280,15 +280,22 @@ pub struct ConjunctScreen {
     /// Sentences, by [`sentence_count`]'s boundaries except one right after
     /// a common abbreviation (`Sec.`, `Fig.`, `Eq.`, `Ref.`, `e.g.`, `i.e.`,
     /// `et al.`, `vs.`, `approx.` and a few more): `"As shown in Sec. III, X
-    /// holds."` is one sentence here. [`sentence_count`] itself, and so
+    /// holds."` is one sentence here. Neither does a middle initial
+    /// (`Ada B. Clarke`) end one. [`sentence_count`] itself, and so
     /// [`looks_atomic`], still cut there.
+    ///
+    /// 0 for a text that is only a heading: Markdown heading lines and a
+    /// leading `⟦document/section⟧` breadcrumb assert nothing, and no
+    /// component counts them.
     pub sentences: usize,
     /// Joins inside a sentence that start another independent clause: a `;`,
     /// or a comma followed by `and`, `but`, `yet`, `so`, `while`, `whereas`,
     /// `although`, `though` or `which`, or `whereas` alone. A `, and` that
     /// closes a comma list (`A, B, and C`) is not a join.
     pub clause_joins: usize,
-    /// Distinct numeric quantities.
+    /// Distinct numeric quantities. They raise
+    /// [`ConjunctScreen::conjunct_count`] only under
+    /// [`VALUE_LIST_IS_ONE_ASSERTION`]'s rule.
     ///
     /// ONE quantity each: a range written with a dash (`3-5 nm`, `3−5 nm`), a
     /// product or dimension (`2×1`, `3 x 4 mm`), scientific notation
@@ -304,7 +311,9 @@ pub struct ConjunctScreen {
     /// that is none of these (`(1)`, `(12)`) still counts.
     pub quantities: usize,
     /// The estimated number of independent assertions:
-    /// `max(sentences + clause_joins, ceil(quantities / 2))`. Never below
+    /// `sentences + clause_joins`, or `ceil(quantities / 2)` when that is
+    /// larger and a sentence coordinates two predicates (see
+    /// [`VALUE_LIST_IS_ONE_ASSERTION`]). Never below
     /// [`ConjunctScreen::sentences`].
     pub conjunct_count: usize,
 }
@@ -320,6 +329,89 @@ impl ConjunctScreen {
 const CLAUSE_CONNECTORS: [&str; 9] = [
     "and", "but", "yet", "so", "while", "whereas", "although", "though", "which",
 ];
+
+/// Whether the numbers under ONE predicate make one assertion, however many
+/// there are: a list of values from one measurement (`"A scored 0.8, B 0.7 and
+/// C 0.4"`), an interval, a formula, a dimension.
+///
+/// This is the one place that decides it. `true`: quantities raise
+/// [`ConjunctScreen::conjunct_count`] only when a sentence coordinates two
+/// predicates ([`coordinates_predicates`]: `"costs 7 calls and yields 1.30x"`).
+/// `false`: every pair of distinct quantities counts as an assertion, whatever
+/// the sentence says about them.
+const VALUE_LIST_IS_ONE_ASSERTION: bool = true;
+
+/// The assertions that `quantities` numbers in `text` amount to: 0 when they
+/// add none of their own ([`VALUE_LIST_IS_ONE_ASSERTION`]).
+fn quantity_assertions(text: &str, quantities: usize) -> usize {
+    if VALUE_LIST_IS_ONE_ASSERTION && !coordinates_predicates(text) {
+        return 0;
+    }
+    // One fact often carries two numbers: a change from one value to another,
+    // a comparison, a range written in words.
+    quantities.div_ceil(2)
+}
+
+/// Irregular pasts the predicate gate reads as verbs besides [`FINITE_VERBS`].
+const GATE_PAST_FORMS: [&str; 14] = [
+    "gave", "took", "held", "made", "came", "lost", "won", "stood", "sank", "spent", "built",
+    "sent", "brought", "began",
+];
+
+/// Words that, right after an `-s` form that follows a coordinator, make it a
+/// verb with its object (`and improves the …`) rather than a plural noun.
+const OBJECT_LEADS: [&str; 9] = [
+    "the", "a", "an", "its", "their", "this", "all", "both", "no",
+];
+
+/// Whether a sentence of `text` coordinates two predicates (`"rose from 3 to 5
+/// and Y dropped to 2"`, `"costs 7 calls and yields 1.30x"`): two parts between
+/// [`COORDINATORS`] that each hold a verb, or a coordinator followed by a verb,
+/// with at most one `-ly` adverb between. The second form asks for no verb
+/// before the coordinator, where the closed lists may miss it: a verb that
+/// opens the second part implies one in the first.
+///
+/// It only decides whether quantities count, and a compound claim it misses is
+/// lost to every reader of the screen. So it reads verbs more freely than
+/// [`is_finite_verb`]: an `-ed` form counts before any preposition (`increased
+/// from`), and so do [`GATE_PAST_FORMS`] and, after a coordinator, an `-s` form
+/// with an object or a number after it.
+fn coordinates_predicates(text: &str) -> bool {
+    let verb = |t: &[String], i: usize, first_part: bool| {
+        is_finite_verb(t, i, first_part)
+            || is_past_form(t, i, first_part)
+            || GATE_PAST_FORMS.contains(&t[i].as_str())
+    };
+    let verb_after_coordinator = |t: &[String], i: usize| {
+        verb(t, i, false)
+            || (t[i].len() > 3
+                && t[i].ends_with('s')
+                && !t[i].ends_with("ss")
+                && t.get(i + 1).is_some_and(|next| {
+                    OBJECT_LEADS.contains(&next.as_str())
+                        || next.starts_with(|c: char| c.is_ascii_digit())
+                }))
+    };
+    split_sentences(text).iter().any(|sentence| {
+        strip_parenthesised(sentence).split(';').any(|piece| {
+            let tokens = tokenize(piece);
+            let parts: Vec<&[String]> = tokens
+                .split(|t| COORDINATORS.contains(&t.as_str()))
+                .collect();
+            let with_verb = parts
+                .iter()
+                .enumerate()
+                .filter(|(n, part)| (0..part.len()).any(|i| verb(part, i, *n == 0)))
+                .count();
+            with_verb > 1
+                || parts.iter().skip(1).any(|part| {
+                    let adverb = part.first().is_some_and(|w| w.ends_with("ly"));
+                    let i = usize::from(adverb);
+                    i < part.len() && verb_after_coordinator(part, i)
+                })
+        })
+    })
+}
 
 /// `text` without what only names a place in a document: a leading
 /// `⟦document/section⟧` breadcrumb and Markdown heading lines (one to six
@@ -346,15 +438,16 @@ fn without_headings(text: &str) -> String {
 /// Estimate how many logically independent assertions `text` makes.
 ///
 /// A heuristic with no parser and no database, so the MCP server and the CLI
-/// share it. Three signals, each documented on [`ConjunctScreen`]:
+/// share it. Headings are dropped first (a text that is only a heading makes
+/// no assertion and counts 0). Three signals, each documented on
+/// [`ConjunctScreen`]:
 ///
 /// * sentences ([`sentence_count`]'s boundaries, but not right after a common
-///   abbreviation);
+///   abbreviation or a middle initial);
 /// * clause joins inside a sentence;
-/// * distinct numeric quantities, halved and rounded up: one fact often
-///   carries two numbers (a change from one value to another, a value and its
-///   uncertainty, a range written in words), so two quantities alone do not
-///   make a claim compound, and three do.
+/// * distinct numeric quantities, halved and rounded up, but only when a
+///   sentence coordinates two predicates: numbers under one predicate are one
+///   assertion ([`VALUE_LIST_IS_ONE_ASSERTION`]).
 ///
 /// Its errors run in both directions. They are accepted because its one
 /// refusal is opt-in, off by default, and narrow (see the module doc): under
@@ -362,8 +455,10 @@ fn without_headings(text: &str) -> String {
 /// `contradicts` or `refutes` edge onto a target with no `decomposes_to`
 /// children, and decomposing that target first clears it. A noun-phrase `and`
 /// ("apples and pears are fruit") is not counted, so "X rose and Y fell"
-/// without a comma is missed; a comma list opened by an introductory phrase
-/// ("In May, X rose, and Y fell") reads as a list and its join is missed; a
+/// without a comma (and with fewer than three quantities) is missed; a comma
+/// list opened by an introductory phrase ("In May, X rose, and Y fell") reads
+/// as a list and its join is missed; unlike quantities under one predicate
+/// ("the sample held 12 mg iron at 7.4 pH for 3 days") are missed; a
 /// non-restrictive `, which` that only describes ("the lab, which is in Oslo")
 /// is counted.
 pub fn conjunct_screen(text: &str) -> ConjunctScreen {
@@ -375,7 +470,7 @@ pub fn conjunct_screen(text: &str) -> ConjunctScreen {
         sentences,
         clause_joins,
         quantities,
-        conjunct_count: (sentences + clause_joins).max(quantities.div_ceil(2)),
+        conjunct_count: (sentences + clause_joins).max(quantity_assertions(&text, quantities)),
     }
 }
 
@@ -1017,13 +1112,20 @@ fn is_finite_verb(tokens: &[String], i: usize, first_part: bool) -> bool {
     if AUXILIARIES.contains(&t) || FINITE_VERBS.contains(&t) {
         return true;
     }
-    if t.len() < 4 || !t.ends_with("ed") || t.ends_with("eed") || NOT_PAST_FORMS.contains(&t) {
-        return false;
-    }
     if tokens
         .get(i + 1)
         .is_some_and(|next| PARTICIPLE_TAILS.contains(&next.as_str()))
     {
+        return false;
+    }
+    is_past_form(tokens, i, first_part)
+}
+
+/// Whether `tokens[i]` is an `-ed` form that is not a modifier by the word
+/// before it. `first_part` is [`is_finite_verb`]'s.
+fn is_past_form(tokens: &[String], i: usize, first_part: bool) -> bool {
+    let t = tokens[i].as_str();
+    if t.len() < 4 || !t.ends_with("ed") || t.ends_with("eed") || NOT_PAST_FORMS.contains(&t) {
         return false;
     }
     if i == 0 {
@@ -1287,19 +1389,62 @@ mod tests {
     }
 
     #[test]
-    fn two_quantities_are_one_fact_three_are_several() {
+    fn quantities_count_only_across_coordinated_predicates() {
         let change = screen("Throughput rose from 40 to 55 requests per second.");
         assert_eq!(change.quantities, 2);
         assert_eq!(change.conjunct_count, 1);
         assert!(!change.is_compound(), "a change from one value to another");
-        let three = screen("The sample held 12 mg iron with 3 mg zinc at 7.4 pH");
-        assert_eq!(three.quantities, 3);
-        assert_eq!(three.sentences, 1);
-        assert_eq!(three.conjunct_count, 2);
-        assert!(
-            three.is_compound(),
-            "three numbers bound to different referents"
-        );
+        // Three numbers under one predicate are still one assertion...
+        let listed = screen("The sample held 12 mg iron with 3 mg zinc at 7.4 pH");
+        assert_eq!(listed.quantities, 3, "the component is still reported");
+        assert_eq!(listed.conjunct_count, 1);
+        // ...and under two coordinated predicates they are not.
+        for t in [
+            // The verb after `and` is known, the one before it is not.
+            "The new pump draws 12 W instead of 15 W and requires 3 L of coolant.",
+            // An adverb between the two.
+            "The new pump hums at 12 Hz or 15 Hz and rapidly exceeds 40 degrees.",
+            // Two full clauses.
+            "Flow increased from 12 to 15 L and pressure decreased by 3 bar.",
+            "Flow increased from 12 to 15 L and pressure dropped from 9 to 7 bar.",
+            // An irregular past, and an `-s` verb outside the closed list.
+            "The old oven used 9 kW or 11 kW and gave 40 loaves.",
+            "The new oven draws 9 kW or 11 kW and bakes 40 loaves.",
+        ] {
+            let s = screen(t);
+            assert_eq!((s.sentences, s.clause_joins), (1, 0), "{t:?}: {s:?}");
+            assert_eq!(s.conjunct_count, 2, "{t:?}: {s:?}");
+        }
+    }
+
+    /// One predicate with several numbers: a value list from one measurement,
+    /// an interval, a dimension, a formula, an example in passing. Each is one
+    /// assertion (`VALUE_LIST_IS_ONE_ASSERTION`).
+    const ONE_PREDICATE_MANY_NUMBERS: [&str; 12] = [
+        "On the harbour set, the tern model scored 0.81, the gull model 0.64 and the heron model 0.39.",
+        "Loaf height fell from 14 cm at 200 C to 11 cm at 220 C and 8 cm at 240 C.",
+        "Kiln glazing gave crack densities of 3.1, 2.2 and 0.7 per cm2 for thin, medium and thick coats.",
+        "The survey logged 31 nests from 12 observers across 5 islands.",
+        "We estimate with 95% confidence that the true share is between 41.2% and 47.9%.",
+        "The 90% confidence interval is (2.115, 3.402)",
+        "The bracket is a 6 mm plate, 40 x 60 cm, at 25 cm spacing.",
+        "The period of the pendulum is T = 6.283 / w_{1/3} for n = 1, 2, 3.",
+        "The product of the numbers 4, 7.5, and 9 is found by multiplying them.",
+        "At walking pace (for example 1.4 m/s or 1.9 m/s) drag is under 2 N.",
+        "The yield was 78 \u{b1} 14% at 300 K, 55 \u{b1} 9% at 350 K and 20 \u{b1} 4% at 400 K.",
+        "Yields were (10-20), (30-40) and (50-60) percent.",
+    ];
+
+    #[test]
+    fn numbers_under_one_predicate_are_one_assertion() {
+        for t in ONE_PREDICATE_MANY_NUMBERS {
+            let s = screen(t);
+            assert!(
+                s.quantities >= 3,
+                "fixture must carry 3 numbers: {t:?}: {s:?}"
+            );
+            assert_eq!(s.conjunct_count, 1, "{t:?}: {s:?}");
+        }
     }
 
     #[test]
@@ -1383,26 +1528,20 @@ mod tests {
     ];
 
     /// Genuinely compound controls in the same vocabulary: they must stay
-    /// compound after the notation rules. The last eight sit on the edges of
+    /// compound after the notation rules. The last five sit on the edge of
     /// those rules: an abbreviation that is also a unit, a symbol or a word
-    /// ending a real sentence; a parenthesised range or list; and a short
-    /// reference word used as a unit.
-    const COMPOUND_CONTROLS: [&str; 15] = [
+    /// ending a real sentence.
+    const COMPOUND_CONTROLS: [&str; 10] = [
         "The Si(100) surface reconstructs at 300 K. The Ge(001) surface does not.",
         "The barrier is 0.8 eV, but the prefactor is unknown.",
         "Dimers buckle below 120 K; adatoms hop above 400 K.",
-        "The sample held 12 mg iron with 3 mg zinc at 7.4 pH",
         "As shown in Sec. III, the barrier is 0.8 eV. The rate is 10 per second.",
-        "The yield was 78 \u{b1} 14% at 300 K, 55 \u{b1} 9% at 350 K and 20 \u{b1} 4% at 400 K.",
         "Group A improved whereas group B declined.",
         "The sample contained Ca. The Mg content was low.",
         "The pulse lasted 30 sec. The tip retracted by 2 nm.",
         "The mixture was 20% by vol. The remainder was water.",
         "We added 2 eq. The mixture turned red.",
         "The target was rich in Cf. The decay heat was high.",
-        "Yields were (10-20), (30-40) and (50-60) percent.",
-        "Sites were (1, 2), (3, 4) and (5, 6) apart.",
-        "Exposure lasted 10 sec 5 times then 20 sec 3 times.",
     ];
 
     #[test]
