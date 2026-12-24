@@ -104,8 +104,8 @@ pub struct RerankSummary {
     /// [`RerankConfig::scope`] since the model call. Not an error.
     pub edges_withheld: usize,
     /// Batches whose answers do not count as complete: no answer, no usable
-    /// verdict in it, or an entry in it that names no pair of the batch.
-    /// Usable verdicts of such a batch are still acted on.
+    /// verdict in it, or an entry in it that names no pair of the batch. No
+    /// verdict of such a batch is acted on.
     pub batches_lost: usize,
     /// Model calls made, the one repeated after a rate limit included.
     pub model_calls: usize,
@@ -303,7 +303,7 @@ pub(crate) fn interpret_batch_response(
     json: &serde_json::Value,
 ) -> BatchInterpretation {
     let parsed = parse_validation_response(json, batch.len());
-    let results = parsed.results;
+    let mut results = parsed.results;
 
     let mut attributed: std::collections::HashMap<usize, DiscardReason> =
         std::collections::HashMap::new();
@@ -334,6 +334,11 @@ pub(crate) fn interpret_batch_response(
                 batch_wide.get_or_insert(reason);
             }
         }
+    }
+    // An entry that names no pair of the batch leaves in doubt which pairs the
+    // other entries are about, so none of them is a verdict.
+    if batch_wide.is_some() {
+        results.clear();
     }
 
     let verdicts: Vec<PerPairVerdict> = results
@@ -369,9 +374,7 @@ pub(crate) fn interpret_batch_response(
         })
         .collect();
 
-    // An entry that names no pair of the batch leaves in doubt which pairs the
-    // other entries are about, so it counts even when every pair has a verdict.
-    let lost = results.is_empty() || batch_wide.is_some();
+    let lost = results.is_empty();
 
     BatchInterpretation {
         results,
@@ -1146,12 +1149,15 @@ mod tests {
             (false, 2, serde_json::json!([])),
             (false, 2, serde_json::json!([bad(0), bad(1)])),
             (false, 2, serde_json::json!([garbage])),
-            (false, 1, serde_json::json!([good(0), garbage])),
-            (false, 1, serde_json::json!([good(0), good(2)])),
-            (false, 0, serde_json::json!([good(0), good(1), garbage])),
-            (false, 0, serde_json::json!([good(0), good(1), good(2)])),
+            // An entry that names no pair of the batch voids the others.
+            (false, 2, serde_json::json!([good(0), garbage])),
+            (false, 2, serde_json::json!([good(0), good(2)])),
+            (false, 2, serde_json::json!([good(1), good(2)])),
+            (false, 2, serde_json::json!([good(0), good(1), garbage])),
+            (false, 2, serde_json::json!([good(0), good(1), good(2)])),
         ] {
             let summary = summarize(vec![interpret_batch_response(&batch, &json)]);
+            assert_eq!(summary.per_pair_verdicts.len(), 2 - errors, "{json}");
             assert_eq!(summary.errors, errors, "{json}");
             assert_eq!(summary.is_complete(), complete, "{json}");
         }
