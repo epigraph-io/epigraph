@@ -2367,7 +2367,7 @@ pub async fn submit_evidence(
     if cache_updated {
         record_event(
             pool,
-            "belief.updated",
+            epigraph_db::EventRepository::BELIEF_UPDATED_EVENT_TYPE,
             request.agent_id,
             serde_json::json!({
                 "claim_id": request.claim_id,
