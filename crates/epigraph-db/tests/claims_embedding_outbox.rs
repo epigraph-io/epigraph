@@ -801,11 +801,7 @@ async fn assert_body_rechecks_the_population(pool: &PgPool, function: &str) {
 /// (never edit 375), in the same change as the const.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_trigger_when_is_the_embeddable_population_less_the_seal(pool: PgPool) {
-    let Population {
-        columns,
-        kept,
-        sealed,
-    } = population(&pool).await;
+    let Population { columns, kept, .. } = population(&pool).await;
 
     let mut when = vec!["NEW.embedding IS NULL".to_string()];
     when.extend(kept.iter().map(|c| qualify(c, &columns, "NEW.")));
