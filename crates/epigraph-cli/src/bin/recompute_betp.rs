@@ -203,11 +203,12 @@ fn parse_cse(raw: &str) -> Result<CompoundSourceEdges, String> {
         .ok_or_else(|| format!("unknown setting {raw:?}; one of frozen, excluded"))
 }
 
-/// `f64` parses "nan", and a NaN floor compares as no floor at all.
+/// A finite number of GB, 0 or more. `f64` parses "nan" and "inf", and a NaN or
+/// negative floor would act as no floor at all; 0 says that explicitly.
 fn parse_min_free_gb(raw: &str) -> Result<f64, String> {
     let gb: f64 = raw.parse().map_err(|e| format!("{e}"))?;
-    if gb.is_nan() {
-        return Err("the free-space floor must be a number of GB, not NaN".to_string());
+    if !gb.is_finite() || gb < 0.0 {
+        return Err("the free-space floor must be a finite number of GB, 0 or more".to_string());
     }
     Ok(gb)
 }
@@ -603,7 +604,7 @@ async fn run_real(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let gate = DiskGate {
         path: cli.disk_path.clone().expect("validated"),
-        min_free_bytes: (cli.min_free_gb.max(0.0) * 1e9) as u64,
+        min_free_bytes: (cli.min_free_gb * 1e9) as u64,
         projected_bytes_per_claim: cli.projected_bytes_per_claim,
         check_cmd: cli.disk_check_cmd.clone(),
     };
@@ -840,14 +841,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_nan_free_space_floor_is_refused_at_the_command_line() {
+    fn a_free_space_floor_that_is_no_amount_is_refused_at_the_command_line() {
         let parse = |v: &str| {
             let floor = format!("--min-free-gb={v}");
             Cli::try_parse_from(["recompute_betp", "--dry-run", floor.as_str()])
         };
-        for nan in ["nan", "NaN", "-nan"] {
-            let err = parse(nan).err().map(|e| e.to_string()).unwrap_or_default();
-            assert!(err.contains("not NaN"), "`{nan}` gave: {err}");
+        for bad in ["nan", "NaN", "-nan", "inf", "-inf", "1e999", "-20", "-0.5"] {
+            let err = parse(bad).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains("0 or more"), "`{bad}` gave: {err}");
         }
         // CALIBRATION: the same line with a number parses, and is the floor.
         assert_eq!(parse("12.5").expect("a number parses").min_free_gb, 12.5);
