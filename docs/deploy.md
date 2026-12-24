@@ -4014,8 +4014,8 @@ committed and in the manifest; read the held lines, then run again for the
 rest. A script that runs them under `set -e` must expect it.
 
 `reverse-ingest-markers`, `reverse-retirement-types`,
-`reverse-evidence-edges`, `reverse-reciprocal-edges`, `reverse-merge-papers`
-and `reverse-scope-authors` exit 3, dry run or not, when they left a recorded row
+`reverse-evidence-edges`, `reverse-reciprocal-edges`, `reverse-repeated-edges`,
+`reverse-merge-papers` and `reverse-scope-authors` exit 3, dry run or not, when they left a recorded row
 as it is (it changed since the run, or is in use). `scope-authors --apply` and
 `reverse-scope-authors` also exit 3 when they list a late edge: one that joins a
 node of the run to a row outside the group. Each line says whether the applied
@@ -4030,7 +4030,7 @@ too: the rows the first one put back no longer match the manifest.
 | Groups | `create-group`, `group-member add\|remove\|set-role`, `define-group-role`, `bind-group-role`, `end-group-role-binding`, `group-roster` |
 | Passkeys and elevation | `passkey-enroll`, `list-passkeys`, `revoke-passkey`, `end-elevation`, `list-elevations`, `verify-confirmations` |
 | OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes` |
-| Data hygiene | `delete-frames` |
+| Data hygiene | `delete-frames`, `retire-repeated-edges` (reversed by `reverse-repeated-edges`) |
 
 **`grant-role`: measure, then pick the variant.** The database decides which
 flags a grant needs, and a runbook cannot know in advance:

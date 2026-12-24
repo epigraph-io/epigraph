@@ -47,6 +47,14 @@ fn each_verbs_help_opens_with_its_own_description() {
             "List the workflows whose row, claims and `executes` edges",
         ),
         (
+            "retire-repeated-edges",
+            "Retire every in-force edge that repeats another",
+        ),
+        (
+            "reverse-repeated-edges",
+            "Reverse a `retire-repeated-edges` run from its manifest",
+        ),
+        (
             "withdraw-claims-reverse",
             "Reverse one applied `withdraw-claims` manifest",
         ),

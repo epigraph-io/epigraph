@@ -236,6 +236,13 @@
 //!   the pair's factor is re-keyed to the kept edge ([`factor_rekey`]);
 //!   `reverse-reciprocal-edges` puts exactly those edges and keys back.
 //!
+//! And its twin for one direction (backlog 54ae8f50; see [`repeated_edges`]):
+//!
+//! * `retire-repeated-edges --relationship <name>...` — keep one in-force edge
+//!   of each fact and retire the rows that repeat it, from a reviewed list; a
+//!   row that says anything more is listed and left; `reverse-repeated-edges`
+//!   puts exactly those edges back.
+//!
 //! And a paper repair (backlog 4ef74e83; see [`split_paper`]):
 //!
 //! * `split-paper --paper <id>` — split a placeholder-keyed paper that merged
@@ -362,6 +369,7 @@ pub mod reown;
 pub mod reown_linked;
 pub mod reown_seed;
 pub mod reown_workflows;
+pub mod repeated_edges;
 pub mod resolutions;
 pub mod restrict;
 pub mod retire_link;
