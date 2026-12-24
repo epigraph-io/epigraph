@@ -118,7 +118,7 @@ pub struct CacheToJudge {
     pub open_world_mass: Option<f64>,
     pub classification: Option<String>,
     /// The frame the cache records. When it records none: for a current
-    /// non-compound, every frame its rows sit on; for a compound or a retired
+    /// non-compound, every frame a live row of it sits on; for a compound or a retired
     /// claim, none.
     pub frames: Vec<Uuid>,
 }
@@ -427,6 +427,7 @@ impl DerivationScopeRepository {
                                  THEN ARRAY(SELECT DISTINCT mf.frame_id \
                                               FROM mass_functions mf \
                                              WHERE mf.claim_id = c.id \
+                                               AND {not_retracted} \
                                              ORDER BY mf.frame_id) \
                              ELSE ARRAY[]::uuid[] END AS frames \
                    FROM claims c \
@@ -437,6 +438,7 @@ impl DerivationScopeRepository {
                 // Named in code, as in `claim_has_fold_cache`, so the
                 // role-blind belief-read lint sees the role dispatch.
                 is_compound = IS_COMPOUND_DEFINER_CALL,
+                not_retracted = not_retracted_predicate("mf."),
             ),
             2,
         );
