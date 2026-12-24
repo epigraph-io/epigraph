@@ -73,61 +73,19 @@
 //! is recorded in `docs/tenancy/progress.json`'s `prs.next` with an owner, and
 //! this shard does not close it.
 
+mod split_state;
 mod viewer_fixture;
 
 use axum::extract::{Query, State};
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::routes::claims_query::{list_claims_query, ClaimListResponse, ClaimQueryParams};
-use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_api::state::AppState;
+use split_state::split_state;
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
-    downgraded_pool, scoped_pool, seed_agent_with_group, seed_evidence, seed_group_claim,
-    seed_reasoning_trace,
+    seed_agent_with_group, seed_evidence, seed_group_claim, seed_reasoning_trace,
 };
-
-/// An `AppState` whose `scoped` pool is stamped-but-superuser and whose raw
-/// `db_pool` is filtered-but-unstamped.
-///
-/// The asymmetry is the instrument: a converted site reads through `scoped` and
-/// works; the same site reverted to `&state.db_pool` reads through a session the
-/// RLS policies filter, with no `epigraph.group_ids` to admit the viewer's own
-/// group, and loses the rows.
-async fn split_state(pool: &PgPool) -> AppState {
-    let raw = downgraded_pool(pool, "epigraph_app").await;
-    let scoped = scoped_pool(pool).await;
-
-    let mut state = AppState::with_db(raw, ApiConfig::default());
-    state.scoped = Some(scoped);
-
-    // CALIBRATION: the two arms must really be different sessions, or every
-    // assertion below is about one pool wearing two names.
-    assert!(
-        state.scoped.is_some(),
-        "CALIBRATION: AppState.scoped must be populated, or read_as refuses and \
-         the handler cannot serve at all"
-    );
-    let raw_user: String = sqlx::query_scalar("SELECT current_user")
-        .fetch_one(&state.db_pool)
-        .await
-        .expect("current_user on the raw pool");
-    assert_eq!(
-        raw_user, "epigraph_app",
-        "CALIBRATION: AppState.db_pool must be DOWNGRADED, or reverting a converted \
-         site to it is invisible and the mutation proof is vacuous"
-    );
-    let scoped_user: String = sqlx::query_scalar("SELECT current_user")
-        .fetch_one(state.scoped.as_ref().expect("scoped").inner())
-        .await
-        .expect("current_user on the scoped pool");
-    assert_ne!(
-        scoped_user, raw_user,
-        "CALIBRATION: the scoped and raw arms must not be the same session — that \
-         sameness is exactly what makes with_scoped_pool useless as a conversion fixture"
-    );
-
-    state
-}
 
 /// Every filter off: the shape that takes the FAST path and the no-search SQL.
 fn base_params() -> ClaimQueryParams {

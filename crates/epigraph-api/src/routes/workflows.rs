@@ -6595,7 +6595,7 @@ mod tests {
     /// spellings read the SAME pool here and reverting the handler to
     /// `&state.db_pool` changes not one observable row in the arm below. The
     /// instrument that DOES observe it is
-    /// `crates/epigraph-api/tests/shard7_routes_scoped_read.rs::split_state`,
+    /// `crates/epigraph-api/tests/split_state/mod.rs::split_state`,
     /// which gives `db_pool` a separate downgraded pool.
     ///
     /// `DATABASE_URL` is read again rather than taken from `state.db_pool` on

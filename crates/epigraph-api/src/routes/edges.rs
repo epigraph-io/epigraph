@@ -3689,10 +3689,10 @@ mod db_tests {
     /// makes the sameness structural rather than incidental, so it is recorded
     /// here rather than left to be rediscovered.
     ///
-    /// `crates/epigraph-api/tests/shard6_routes_scoped_read.rs::split_state` is
+    /// `crates/epigraph-api/tests/split_state/mod.rs::split_state` is
     /// the instrument that DOES observe it — it deliberately gives `db_pool` a
-    /// separate downgraded pool — and is the only control on this handler's
-    /// conversion.
+    /// separate downgraded pool — and `shard6_routes_scoped_read.rs`, which
+    /// runs on it, is the only control on this handler's conversion.
     ///
     /// `DATABASE_URL` is read again rather than taken from `state.db_pool` on
     /// purpose: `no_unscoped_pool.rs`'s scanner does not cut `#[cfg(test)]` and

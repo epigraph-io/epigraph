@@ -32,9 +32,7 @@
 //!
 //! # The instrument
 //!
-//! [`split_state`] is the seventh-or-so hand copy of the body
-//! `dense_routes_scoped_read.rs` and `shard7_routes_scoped_read.rs` carry, and
-//! it is copied rather than shared for the reason recorded there. It gives
+//! [`split_state`], the crate's one definition (`split_state/mod.rs`), gives
 //! `AppState.db_pool` a pool whose every connection is
 //! `SET SESSION AUTHORIZATION epigraph_app`, while `AppState.scoped` holds an
 //! ordinary `ScopedPool`. `#[sqlx::test]` hands out a `epigraph` superuser
@@ -49,6 +47,7 @@
 //! group-private claim IS served — the over-suppression direction, which is
 //! what a reversion to the raw unstamped pool actually produces.
 
+mod split_state;
 mod viewer_fixture;
 
 use axum::extract::{Path, Query, State};
@@ -58,57 +57,14 @@ use epigraph_api::routes::graph_neighborhood::{
     claim_compound_neighborhood, expand as neighborhood_expand, CompoundNeighborhoodParams,
     ExpandParams as NeighborhoodExpandParams, NeighborhoodExpandResponse,
 };
-use epigraph_api::state::{ApiConfig, AppState};
+use split_state::split_state;
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
-    downgraded_pool, scoped_pool, seed_agent_with_group, seed_edge_owned_by, seed_group_claim,
-    seed_public_claim, world_group,
+    seed_agent_with_group, seed_edge_owned_by, seed_group_claim, seed_public_claim, world_group,
 };
 
 // ── the instrument ──
-
-/// An `AppState` whose `scoped` pool is stamped-but-superuser and whose raw
-/// `db_pool` is filtered-but-unstamped.
-async fn split_state(pool: &PgPool) -> AppState {
-    let raw = downgraded_pool(pool, "epigraph_app").await;
-    let scoped = scoped_pool(pool).await;
-
-    let mut state = AppState::with_db(raw, ApiConfig::default());
-    state.scoped = Some(scoped);
-
-    assert!(
-        state.scoped.is_some(),
-        "CALIBRATION: AppState.scoped must be populated, or read_as refuses and the \
-         handler cannot serve at all"
-    );
-    let raw_user: String = sqlx::query_scalar("SELECT current_user")
-        .fetch_one(&state.db_pool)
-        .await
-        .expect("current_user on the raw pool");
-    assert_eq!(
-        raw_user, "epigraph_app",
-        "CALIBRATION: AppState.db_pool must be DOWNGRADED, or reverting a converted \
-         site to it is invisible and the mutation proof is vacuous"
-    );
-    // Role IDENTITY is not role PRIVILEGE, and only the second makes this
-    // instrument work: if `epigraph_app` were ever granted BYPASSRLS or
-    // superuser the raw arm would stop being filtered, every negative arm here
-    // would pass while proving nothing, and no other assertion would notice.
-    let raw_is_privileged: bool = sqlx::query_scalar(
-        "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
-    )
-    .fetch_one(&state.db_pool)
-    .await
-    .expect("role privileges on the raw pool");
-    assert!(
-        !raw_is_privileged,
-        "CALIBRATION: the raw pool's role must be subject to RLS — neither superuser \
-         nor BYPASSRLS"
-    );
-
-    state
-}
 
 /// Resolved on the SUPERUSER pool, which is the simpler of two arms that both
 /// work: `Viewer::resolve` reads through `public.epigraph_live_memberships`,
