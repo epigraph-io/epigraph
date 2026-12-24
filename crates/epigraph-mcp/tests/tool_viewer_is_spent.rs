@@ -1569,6 +1569,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "write_decomposition_edge",
         ],
     ),
+    // stamped: `EdgeRepository::is_in_force` on an edge the walk just wrote or
+    // found on its own stamped transaction (`edges` under its row security); a
+    // yes or no that decides only whether to wire the edge's factor. The read of
+    // the factor itself takes the viewer.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "edges_needing_a_factor",
+        &["EdgeRepository::is_in_force"],
+    ),
     // control check on the walk's own stamped transaction:
     // `GroupMembershipRepository::owner_group_control_conn` (does the ingesting
     // agent, the session principal, live-write the resolved claim's owning
