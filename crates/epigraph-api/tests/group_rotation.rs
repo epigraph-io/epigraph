@@ -461,6 +461,16 @@ async fn a_rotation_naming_a_non_member_is_refused(pool: PgPool) {
         StatusCode::BAD_REQUEST,
         "a share for a non-member must be refused: {body}"
     );
+    let text = body.to_string();
+    assert!(
+        text.contains("1 submitted share(s) name an agent with no live membership row")
+            && text.contains(&outsider.to_string()),
+        "the refusal names the agent and why: {body}"
+    );
+    assert!(
+        text.contains("A live member through a role holds no membership row to carry a share"),
+        "the refusal does not call a role-derived member a non-member: {body}"
+    );
     assert_eq!(
         epoch_statuses(&pool, group_id).await,
         vec![(0, "active".to_string())]

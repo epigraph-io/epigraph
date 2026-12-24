@@ -47,27 +47,52 @@ pub trait NliClassifier: Send + Sync {
     async fn classify(&self, premise: &str, hypothesis: &str) -> Result<NliScores, NliError>;
 }
 
-/// HTTP client for the FastAPI service behind Caddy.
-#[derive(Debug, Clone)]
+/// HTTP client for the FastAPI service in `services/nli`.
+#[derive(Clone)]
 pub struct NliClient {
     base_url: String,
+    token: Option<String>,
     http: reqwest::Client,
 }
 
+/// By hand, so the token is never printed.
+impl std::fmt::Debug for NliClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NliClient")
+            .field("base_url", &self.base_url)
+            .field("has_token", &self.token.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl NliClient {
-    /// Construct from an explicit base URL (e.g. `http://localhost/nli`).
+    /// Construct from an explicit base URL (e.g. `http://127.0.0.1:8000/nli`).
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
+            token: None,
             http: reqwest::Client::new(),
         }
     }
 
-    /// Construct from `NLI_SERVICE_URL`; `None` when unset/empty so callers
+    /// Send `token` as the bearer token the service requires. A blank one is
+    /// no token.
+    #[must_use]
+    pub fn with_token(mut self, token: &str) -> Self {
+        let token = token.trim();
+        self.token = (!token.is_empty()).then(|| token.to_string());
+        self
+    }
+
+    /// Construct from `NLI_SERVICE_URL`, with the token in
+    /// `NLI_SERVICE_TOKEN`; `None` when the URL is unset/empty so callers
     /// transparently fall back to the LLM probe path.
     pub fn from_env() -> Option<Self> {
         match std::env::var("NLI_SERVICE_URL") {
-            Ok(u) if !u.is_empty() => Some(Self::new(u)),
+            Ok(u) if !u.is_empty() => {
+                let token = std::env::var("NLI_SERVICE_TOKEN").unwrap_or_default();
+                Some(Self::new(u).with_token(&token))
+            }
             _ => None,
         }
     }
@@ -80,10 +105,14 @@ impl NliClassifier for NliClient {
     }
 
     async fn classify(&self, premise: &str, hypothesis: &str) -> Result<NliScores, NliError> {
-        let resp = self
+        let mut request = self
             .http
             .post(&self.base_url)
-            .json(&serde_json::json!({ "premise": premise, "hypothesis": hypothesis }))
+            .json(&serde_json::json!({ "premise": premise, "hypothesis": hypothesis }));
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let resp = request
             .send()
             .await
             .map_err(|e| NliError::RequestFailed(e.to_string()))?;
@@ -214,6 +243,47 @@ mod tests {
             neutral: n,
             contradiction: c,
         }
+    }
+
+    #[tokio::test]
+    async fn the_token_is_sent_as_a_bearer_header_and_never_printed() {
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Only a request carrying the token is scored; any other gets 401.
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "entailment": 0.8, "neutral": 0.15, "contradiction": 0.05,
+            "model": "stub", "stub": true,
+        });
+        Mock::given(method("POST"))
+            .and(header("authorization", "Bearer s3cret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let client = NliClient::new(server.uri()).with_token(" s3cret\n");
+        let got = client.classify("p", "h").await.expect("scored");
+        assert_eq!(got, scores(0.8, 0.15, 0.05));
+        assert!(!format!("{client:?}").contains("s3cret"));
+
+        for bare in [
+            NliClient::new(server.uri()),
+            NliClient::new(server.uri()).with_token("  "),
+        ] {
+            let err = bare.classify("p", "h").await.expect_err("refused");
+            assert!(err.to_string().contains("401"), "{err}");
+        }
+        // A blank token sends no header at all, not an empty one.
+        let requests = server.received_requests().await.expect("recorded");
+        assert_eq!(requests.len(), 3);
+        assert!(!requests[2].headers.contains_key("authorization"));
     }
 
     #[test]

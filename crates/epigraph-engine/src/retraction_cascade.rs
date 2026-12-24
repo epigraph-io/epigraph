@@ -63,6 +63,34 @@
 //! discard a live cross-frame result. They are reported under
 //! [`CascadeReport::unchanged`], so the caller can see the cache was kept.
 //!
+//! **A compound keeps its cache here** (backlog 34ce3bac). A compound's
+//! belief is a query over its leaves, and its cache has no cache-owner frame
+//! ([`MassFunctionRepository::cache_owner_frame_for_claim`]). One writer folds
+//! the compound's own BBAs into that cache, `update_with_evidence`; the edge
+//! wire, the BBA retraction and this cascade leave it as it is. The BBA the
+//! retracted source froze onto the compound still goes; the compound's cache is
+//! neither refolded from the BBAs that remain nor vacated when none does, and
+//! the compound is reported under [`CascadeReport::unchanged`]. So a cache
+//! `update_with_evidence` wrote can still hold the influence of a BBA that is
+//! gone, until `update_with_evidence` writes it again or an act widens the
+//! compound's audience
+//! ([`crate::edge_factor::recompute_widened_claim_cached_belief`]). Whether a
+//! claim is a compound is decided on the whole graph, whatever the session can
+//! see ([`crate::compound_write_guard::is_compound`]).
+//!
+//! A merge follows the same rule on both ends: a duplicate that was a compound
+//! keeps its cache while it is marked, and the edges a compound now sources are
+//! re-derived from the fold of its own BBAs, which is not written to its cache.
+//! One exception: an un-marked compound whose cache is full ignorance is
+//! refolded from the BBAs it holds again.
+//!
+//! **Lock order.** The edge's row where the edge is re-wired
+//! ([`EdgeRepository::lock_in_force`]), then its holders' `claims` rows in id
+//! order ([`MassFunctionRepository::lock_claim_for_refold`]), then their
+//! `claim_frames` and `mass_functions` rows. Each target is locked before it is
+//! refolded or vacated. It is the order the edge wire, the evidence writers, a
+//! BBA retraction and a seal take them.
+//!
 //! # Structural discipline
 //!
 //! Mirrors the in-repo precedent
@@ -131,10 +159,12 @@ use sqlx::Acquire;
 
 use uuid::Uuid;
 
+use epigraph_db::repos::claim::EdgeSourceInterval;
 use epigraph_db::{ClaimRepository, DedupRepair, EdgeRepository, MassFunctionRepository};
 
 use crate::edge_factor::{
-    auto_wire_edge_if_epistemic, ensure_binary_frame, recompute_claim_belief_on_frame,
+    auto_wire_edge_if_epistemic_with, ensure_binary_frame, recompute_claim_belief_on_frame,
+    TargetRefold,
 };
 
 /// What a cascade actually did, so the caller can report it instead of telling
@@ -173,8 +203,9 @@ pub struct CascadeReport {
     /// lie.
     pub unbacked: Vec<Uuid>,
     /// Repair candidates the cascade wrote NOTHING to although they hold BBAs
-    /// or a cache, so their cache is left as it was (backlog 541d7104): no BBA
-    /// on the repaired frame (the claim is backed only on another frame), a
+    /// or a cache, so their cache is left as it was (backlog 541d7104): a
+    /// compound, whose cache the cascade keeps (backlog 34ce3bac), no
+    /// BBA on the repaired frame (the claim is backed only on another frame), a
     /// fold that admitted none of them with nothing to vacate, a write the
     /// database declined because the session does not own the claim's cache
     /// (migration 114), or a vacate of a cache with no BBA behind it that
@@ -263,6 +294,7 @@ pub async fn cascade_after_supersede(
         viewer,
         frame_id,
         new_claim_id,
+        None,
         &edges,
         &mut visited,
         &mut report,
@@ -439,9 +471,14 @@ pub async fn cascade_after_dedup(
     // decision) belongs to phase 3, once every row-level mutation is done;
     // deciding `canonical` is unbacked here would also vacate the very
     // interval phase 2 is about to read.
+    //
+    // A COMPOUND's cache is not written (module docs), so its interval is
+    // computed and handed to phase 2 instead (`compound_source_interval`).
+    let mut source_interval = None;
     match conn.begin().await {
-        Ok(mut sp) => match refold_repair_target(&mut sp, viewer, frame_id, canonical_id).await {
-            Ok(_) => {
+        Ok(mut sp) => match refresh_edge_source(&mut sp, viewer, frame_id, canonical_id).await {
+            Ok(interval) => {
+                source_interval = interval;
                 if let Err(e) = sp.commit().await {
                     report.note_error(
                         &format!("release savepoint for canonical {canonical_id}"),
@@ -475,6 +512,7 @@ pub async fn cascade_after_dedup(
         viewer,
         frame_id,
         canonical_id,
+        source_interval,
         &repair.resourced_edges,
         &mut visited,
         &mut report,
@@ -485,7 +523,20 @@ pub async fn cascade_after_dedup(
     // strictly after all row-level mutation: both dedup endpoints, every third
     // claim that lost a BBA to a collision pre-delete, and every target whose
     // edge factor phase 2 just rewrote.
+    //
+    // A duplicate that was a compound before the merge keeps its cache, as
+    // every compound does. Its own `decomposes_to` edges are gone by now, so
+    // `repair_targets` would take it for an atom: it is left out here.
     let mut seen: HashSet<Uuid> = HashSet::new();
+    if let Some(dup_id) = repair.compound_duplicate {
+        seen.insert(dup_id);
+        report_kept(&mut *conn, viewer, dup_id, &mut report).await;
+    }
+    if repair.is_reversal
+        && restore_unmarked_compound(&mut *conn, viewer, frame_id, canonical_id, &mut report).await
+    {
+        seen.insert(canonical_id);
+    }
     let to_repair: Vec<Uuid> = repair
         .stale_claims
         .iter()
@@ -505,9 +556,119 @@ pub async fn cascade_after_dedup(
     report
 }
 
+/// Bring the interval `source_id`'s edges are re-derived from up to date with
+/// its BBAs. A non-compound's cache is refolded, and `None` says "read the
+/// cache"; a compound's cache is left as it is, and the interval is returned
+/// ([`compound_source_interval`]).
+async fn refresh_edge_source(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    source_id: Uuid,
+) -> Result<Option<EdgeSourceInterval>, String> {
+    if is_compound_target(&mut *conn, source_id).await? {
+        return compound_source_interval(conn, viewer, frame_id, source_id).await;
+    }
+    refold_on_repair_frames(conn, viewer, frame_id, source_id).await?;
+    Ok(None)
+}
+
+/// The interval compound `source_id` gives the edges it now sources: the fold
+/// of its own BBAs, or its cache when they fold to nothing. The fold runs in a
+/// savepoint that is always rolled back, so it is the value a refold writes
+/// and the compound's cache is untouched.
+async fn compound_source_interval(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    source_id: Uuid,
+) -> Result<Option<EdgeSourceInterval>, String> {
+    let mut trial = conn
+        .begin()
+        .await
+        .map_err(|e| format!("savepoint for the interval of {source_id}: {e}"))?;
+    let interval = match refold_on_repair_frames(&mut trial, viewer, frame_id, source_id).await {
+        Ok(_) => ClaimRepository::edge_source_interval(&mut trial, viewer, source_id)
+            .await
+            .map_err(|e| format!("interval of {source_id}: {e}")),
+        Err(e) => Err(e),
+    };
+    let _ = trial.rollback().await;
+    interval
+}
+
+/// List `claim_id`, whose cache the cascade keeps, under
+/// [`CascadeReport::unchanged`] while it holds a BBA or a cache.
+async fn report_kept(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+    report: &mut CascadeReport,
+) {
+    let held = match bbas_left_for_cache(&mut *conn, viewer, claim_id).await {
+        Ok(true) => Ok(true),
+        Ok(false) => claim_holds_belief_cache(&mut *conn, claim_id)
+            .await
+            .map_err(epigraph_db::DbError::from),
+        Err(e) => Err(e),
+    };
+    match held {
+        Ok(true) => report.unchanged.push(claim_id),
+        Ok(false) => {}
+        Err(e) => {
+            report.targets.push(claim_id);
+            report.note_error(&format!("read what {claim_id} still holds"), e);
+        }
+    }
+}
+
+/// An un-marked compound whose cache is full ignorance (a mark vacated it
+/// before marks kept a compound's cache) while it holds BBAs again: refold it
+/// from them. The one refold of a compound here; the cache it replaces says
+/// nothing. Returns whether the claim was handled (written, or failed and
+/// reported).
+async fn restore_unmarked_compound(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    claim_id: Uuid,
+    report: &mut CascadeReport,
+) -> bool {
+    let restored = async {
+        let mut sp = conn.begin().await.map_err(|e| format!("savepoint: {e}"))?;
+        lock_holders(&mut sp, viewer, &[claim_id])
+            .await
+            .map_err(|e| format!("lock: {e}"))?;
+        let cache = ClaimRepository::edge_source_interval(&mut sp, viewer, claim_id)
+            .await
+            .map_err(|e| format!("read its cache: {e}"))?;
+        let vacuous = matches!(cache, Some((Some(bel), Some(pl), _)) if bel == 0.0 && pl == 1.0);
+        let wrote = vacuous
+            && is_compound_target(&mut sp, claim_id).await?
+            && refold_on_repair_frames(&mut sp, viewer, frame_id, claim_id).await?;
+        sp.commit().await.map_err(|e| format!("savepoint: {e}"))?;
+        Ok::<bool, String>(wrote)
+    }
+    .await;
+    match restored {
+        Ok(true) => {
+            report.targets.push(claim_id);
+            report.recomputed.push(claim_id);
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            report.targets.push(claim_id);
+            report.note_error(&format!("restore un-marked compound {claim_id}"), e);
+            true
+        }
+    }
+}
+
 /// For each `(edge_id, target_id, relationship)`: delete the BBA frozen from
 /// the retracted source, then attempt a re-wire from whatever now sources the
-/// edge, and queue the target for recomputation.
+/// edge, and queue the target for recomputation. `source_interval` is the
+/// source's interval when it is not the one its cache holds.
 ///
 /// Returns the newly queued targets (deduplicated against `visited`).
 ///
@@ -534,6 +695,7 @@ async fn invalidate_and_rewire(
     viewer: &epigraph_db::visibility::Viewer,
     frame_id: Uuid,
     source_id: Uuid,
+    source_interval: Option<EdgeSourceInterval>,
     edges: &[(Uuid, Uuid, String)],
     visited: &mut HashSet<Uuid>,
     report: &mut CascadeReport,
@@ -589,6 +751,17 @@ async fn invalidate_and_rewire(
                 return queued;
             }
         };
+        // The edge's row, then its target's: the re-wire below takes both, and
+        // a plain edge wire takes them in this order.
+        let locked = match EdgeRepository::lock_in_force(&mut sp, *edge_id).await {
+            Ok(_) => lock_holders(&mut sp, viewer, &[*target_id]).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = locked {
+            report.note_error(&format!("lock claim {target_id} for edge {edge_id}"), e);
+            let _ = sp.rollback().await;
+            continue;
+        }
         let deleted = match MassFunctionRepository::delete_for_edge(&mut *sp, *edge_id).await {
             Ok(n) => n,
             Err(e) => {
@@ -671,7 +844,7 @@ async fn invalidate_and_rewire(
             }
         };
         if !key_held
-            && auto_wire_edge_if_epistemic(
+            && auto_wire_edge_if_epistemic_with(
                 &mut sp,
                 viewer,
                 // Past the wake-up gate when retracted rows of OTHER keys remain
@@ -686,6 +859,8 @@ async fn invalidate_and_rewire(
                 "claim",
                 relationship,
                 source_agent_id,
+                TargetRefold::Immediate,
+                source_interval,
             )
             .await
             .is_none()
@@ -794,6 +969,11 @@ async fn invalidate_only(
                 return queued;
             }
         };
+        if let Err(e) = lock_holders(&mut sp, viewer, holders).await {
+            report.note_error(&format!("lock the holders of stayed edge {edge_id}"), e);
+            let _ = sp.rollback().await;
+            continue;
+        }
         let mut images = Vec::new();
         let removed = match &delete {
             InertDelete::EdgePerspective => {
@@ -996,6 +1176,11 @@ pub async fn sweep_retired_source_bbas(
 /// invalidation may commit; see [`invalidate_and_rewire`]. Rolled back rather
 /// than kept so that `repair_targets` still makes (and reports) the one final
 /// write strictly last, and a vacated cache is still reported as `unbacked`.
+///
+/// A compound is probed with the same writes ([`refold_on_repair_frames`],
+/// past [`refold_repair_target`]'s compound guard) although `repair_targets`
+/// leaves its cache alone: the probe asks what the caller may write, and that
+/// answer does not depend on the claim's role.
 async fn repair_one(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1006,7 +1191,7 @@ async fn repair_one(
         .begin()
         .await
         .map_err(|e| format!("savepoint for the repair probe: {e}"))?;
-    let outcome = match refold_repair_target(&mut probe, viewer, frame_id, target_id).await {
+    let outcome = match refold_on_repair_frames(&mut probe, viewer, frame_id, target_id).await {
         Ok(true) => Ok(()),
         Ok(false) => match bbas_left_for_cache(&mut probe, viewer, target_id).await {
             Ok(false) => match claim_holds_belief_cache(&mut probe, target_id).await {
@@ -1025,7 +1210,53 @@ async fn repair_one(
     outcome
 }
 
-/// Refold `target_id`'s cache for a repair, on the frame its edge BBAs sit on.
+/// Lock `holders`' claim rows, in ascending id order, before BBAs they hold
+/// are deleted (the module doc's lock order).
+async fn lock_holders(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    holders: &[Uuid],
+) -> Result<(), epigraph_db::DbError> {
+    let mut ids = holders.to_vec();
+    ids.sort_unstable();
+    for id in ids {
+        MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, id).await?;
+    }
+    Ok(())
+}
+
+/// Refold `target_id`'s cache for a repair ([`refold_on_repair_frames`]),
+/// unless it is a compound: the cascade keeps a compound's cache, so nothing
+/// is written (`Ok(false)`; backlog 34ce3bac, the module doc).
+///
+/// The guard is the compound predicate and not "the handed frame owns the
+/// cache": a claim left with only ingest-template rows has no owner frame
+/// either, and its cache must still be refolded, or it would keep the retired
+/// supporter's influence.
+///
+/// Returns whether a cache was written.
+async fn refold_repair_target(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    target_id: Uuid,
+) -> Result<bool, String> {
+    if is_compound_target(&mut *conn, target_id).await? {
+        return Ok(false);
+    }
+    refold_on_repair_frames(conn, viewer, frame_id, target_id).await
+}
+
+async fn is_compound_target(
+    conn: &mut sqlx::PgConnection,
+    target_id: Uuid,
+) -> Result<bool, String> {
+    crate::compound_write_guard::is_compound(conn, target_id)
+        .await
+        .map_err(|e| format!("compound check of {target_id}: {e}"))
+}
+
+/// Refold `target_id`'s cache on the frame its edge BBAs sit on.
 ///
 /// A HYPOTHESIS files its edge BBAs on its status frame (backlog 4146768d,
 /// [`crate::promotion::hypothesis_filing_frame`]), so that is the frame its
@@ -1040,7 +1271,7 @@ async fn repair_one(
 /// agree on the frame.
 ///
 /// Returns whether a cache was written (as [`recompute_claim_belief_on_frame`]).
-async fn refold_repair_target(
+async fn refold_on_repair_frames(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     frame_id: Uuid,
@@ -1075,6 +1306,9 @@ async fn refold_repair_target(
 /// nothing to repair, and listing it under `targets` would assert a repair
 /// that did not happen.
 ///
+/// A compound is never written: it is listed under
+/// [`CascadeReport::unchanged`] while it holds a BBA or a cache.
+///
 /// A candidate that keeps BBAs but whose refold wrote nothing
 /// (`recompute_claim_belief_on_frame` answers `Ok(false)`, and
 /// [`mark_unbacked_if_evidence_free`] finds BBAs left) is listed under
@@ -1106,6 +1340,12 @@ async fn repair_targets(
                 return;
             }
         };
+        if let Err(e) = lock_holders(&mut sp, viewer, &[target_id]).await {
+            report.targets.push(target_id);
+            report.note_error(&format!("lock claim {target_id}"), e);
+            let _ = sp.rollback().await;
+            continue;
+        }
         let ok = match refold_repair_target(&mut sp, viewer, frame_id, target_id).await {
             Ok(true) => {
                 report.targets.push(target_id);
@@ -1123,7 +1363,9 @@ async fn repair_targets(
                         report.targets.push(target_id);
                         false
                     }
-                    UnbackedOutcome::BbasLeft | UnbackedOutcome::VacateDeclined => {
+                    UnbackedOutcome::BbasLeft
+                    | UnbackedOutcome::VacateDeclined
+                    | UnbackedOutcome::KeptCompound => {
                         report.unchanged.push(target_id);
                         true
                     }
@@ -1166,17 +1408,24 @@ async fn mark_unbacked_if_evidence_free(
         Ok(true) => UnbackedOutcome::BbasLeft,
         Ok(false) => match claim_holds_belief_cache(&mut *conn, claim_id).await {
             Ok(false) => UnbackedOutcome::NothingToClear,
-            Ok(true) => match vacate_unbacked(&mut *conn, viewer, claim_id).await {
-                Ok(true) => UnbackedOutcome::Vacated,
-                // The database declined the write: migration 114's non-owner
-                // rule (a cache recorded on another frame, or on none, is not
-                // re-pointed to `binary_truth` by a non-owner). Backlog
-                // 541d7104: reported, not silently dropped.
-                Ok(false) => UnbackedOutcome::VacateDeclined,
+            Ok(true) => match is_compound_target(&mut *conn, claim_id).await {
+                Ok(true) => UnbackedOutcome::KeptCompound,
                 Err(e) => {
                     report.note_error(&format!("vacate unbacked belief on {claim_id}"), e);
                     UnbackedOutcome::Failed
                 }
+                Ok(false) => match vacate_unbacked(&mut *conn, viewer, claim_id).await {
+                    Ok(true) => UnbackedOutcome::Vacated,
+                    // The database declined the write: migration 114's non-owner
+                    // rule (a cache recorded on another frame, or on none, is not
+                    // re-pointed to `binary_truth` by a non-owner). Backlog
+                    // 541d7104: reported, not silently dropped.
+                    Ok(false) => UnbackedOutcome::VacateDeclined,
+                    Err(e) => {
+                        report.note_error(&format!("vacate unbacked belief on {claim_id}"), e);
+                        UnbackedOutcome::Failed
+                    }
+                },
             },
             Err(e) => {
                 report.note_error(&format!("read the cache of {claim_id}"), e);
@@ -1265,6 +1514,10 @@ enum UnbackedOutcome {
     /// none, to `binary_truth`). The cache is left as it was; reported as
     /// [`CascadeReport::unchanged`].
     VacateDeclined,
+    /// The claim is a compound with no BBA left and a cache. The cascade keeps
+    /// a compound's cache (backlog 34ce3bac), so it is left as it was;
+    /// reported as [`CascadeReport::unchanged`].
+    KeptCompound,
     /// The claim has no BBA (as this session sees it) and no derived cache
     /// this session can read. Nothing was written and nothing is reported.
     NothingToClear,

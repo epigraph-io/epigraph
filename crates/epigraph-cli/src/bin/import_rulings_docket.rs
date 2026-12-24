@@ -63,12 +63,17 @@
 //! are private); a message names the row, the field and the problem only. The
 //! token is never printed and never taken from argv.
 //!
+//! The server takes a RULING only from a registered human operator's own token
+//! and answers 403 to any other, so a file with rulings needs that token; an
+//! agent's token can write the dossiers.
+//!
 //! A refused row (any 4xx but 401) is counted and the run goes on, 403
 //! included: the server refuses one item with 403 when the caller may read it
 //! but may not write the edge to it (an item private to a group the caller only
 //! reads). A 401 (the token itself is refused) stops the run, and so does a
 //! streak of 403s on `--max-403-streak` distinct items in a row, which is what a
-//! wrong `--group-id` (a group the caller does not write to) looks like.
+//! wrong `--group-id` (a group the caller does not write to) looks like, or,
+//! on rulings, a token that is not the operator's own.
 //!
 //! `--check-items` writes nothing. It reads the token's agent once (`GET
 //! /api/v1/agents/me`) and each row's item once (`GET
@@ -145,9 +150,11 @@ const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 /// (4xx, 403 included: one item can be private to a group the caller only
 /// reads) is counted and the run goes on. A 401 stops the run (the token is
 /// refused), and so do 403s on --max-403-streak distinct items in a row (a
-/// wrong --group-id is refused 403 on every row).
+/// wrong --group-id is refused 403 on every row, and so is every ruling on a
+/// token that is not a registered operator's own).
 ///
-/// AUTHORSHIP: run it with YOUR OWN operator token. The server records the
+/// AUTHORSHIP: run it with YOUR OWN operator token. The server takes a ruling
+/// from no other kind: a registered human operator's, not an agent's. It records the
 /// token's principal as the author of every dossier and ruling it writes; the
 /// owner is the team group given by --group-id. The server recognises a
 /// re-submit by (content, author), so a re-run under a DIFFERENT operator's

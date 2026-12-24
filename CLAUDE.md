@@ -273,19 +273,15 @@ instead. Recurring reports are templated (only numbers and dates move), so
 each run used to collapse into the prior run's claim and the time series was
 lost (backlog `a3e63a12`, `0a97ba24`).
 
-A claim carrying any label in `novelty_gate::STATUS_CLAIM_LABELS` (the generic
-`status` and `telemetry`, then the legacy product labels kept until their
-reporters relabel to `status`: the scheduled writers' `norcal-rfp-*-status` /
-`grant-*-status` labels, `journal-status` for the daily journal's dated
-summary, and the older bare `gen-status`, `generator-summary`,
-`review-status`, `revise-status`, `research-scan`) is exempt: `novelty_gate::decide` pins its
-effective threshold to 0.0. Suppression only; the fixed 0.15 `near-duplicate`
-soft-flag still applies.
+A claim carrying any label in `novelty_gate::STATUS_CLAIM_LABELS` (`status` or
+`telemetry`) is exempt: `novelty_gate::decide` pins its effective threshold to
+0.0. Suppression only; the fixed 0.15 `near-duplicate` soft-flag still applies.
 
 - Writing a recurring reporter? **Label its per-run summary claim** `status`
-  (or `telemetry` for per-run observations); do not add a product label to
-  `STATUS_CLAIM_LABELS` (exact match).
-  Do not rely on passing `novelty_threshold=0` on every call.
+  (or `telemetry` for per-run observations). The match is exact and the list is
+  product-neutral: a reporter's own label exempts nothing, and never goes into
+  `STATUS_CLAIM_LABELS`. Do not rely on passing `novelty_threshold=0` on every
+  call.
 - Keep the list to *shape* labels. Topic labels (`graph-integrity`,
   `maintenance`, `rfp`, `daily-journal`) stay out: exempting a topic disables dedup for genuine
   content on that topic.
@@ -335,7 +331,8 @@ migrate to head (it used to skip silently).
   session does the same on `staging/<YYYYMMDD>-<tag>`. Use one of those two
   prefixes: CI runs only the affected shards on other PR heads, only lint and
   a fixed set of cross-crate ratchets on the burndown's `fix/triage-*` heads
-  (the light plan, `.github/scripts/test-shard.py` `LIGHT_TARGETS`; the
+  (the light plan, `.github/scripts/test-shard.py` `LIGHT_TARGETS`; it
+  reports as `test (light plan)`, never as the required check `test`, and the
   `ci:full` label overrides it), and the full plan on `integration/**` and
   `staging/**`, which is what makes the staging PR the full-suite gate on the
   combined tree:

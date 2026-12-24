@@ -44,6 +44,7 @@ pub mod claim_ingest;
 pub mod claim_retraction;
 pub mod claim_role;
 pub mod claim_shift;
+pub mod claim_signature_revocation;
 pub mod claim_theme;
 pub mod claim_version;
 pub mod claim_visibility;
@@ -203,8 +204,8 @@ pub use claim::{
     ClaimSortField, ClaimSortOrder, ConsolidateEdgeMigration, ConsolidateMode, ConsolidateResult,
     CreatedWindow, DedupRepair, DedupReversal, DedupRevert, DuplicateProvenance, EdgeTenancy,
     EmbeddingSeedScope, EvolveStepResult, FlatPage, FlatRanking, FrameClaimBeliefHit,
-    GraphExpansionHit, GroundedNeighbor, HybridCandidates, HybridHit, HybridPage, LabelFamilyRow,
-    LabelQuery, LevelAndSourceType, LineageHead, MarkedDuplicateRow, MarkedDuplicates, MovedBba,
+    GraphExpansionHit, GroundedNeighbor, HybridCandidates, HybridHit, HybridPage, LabelQuery,
+    LevelAndSourceType, LineageHead, MarkedDuplicateRow, MarkedDuplicates, MovedBba,
     NearestClaimHit, PatchClaimDiff, PatchClaimInput, PromotionStanding, SemanticFlatPage,
     SemanticSelectedClaim, SortDirection, SupersedeActor, SupersedeEdgeMigration, SupersedeTool,
     SweepCandidate, UnmarkedDuplicate, CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES,
@@ -236,6 +237,9 @@ pub use claim_retraction::{
     Retraction, RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
 };
 pub use claim_shift::ShiftedPair;
+pub use claim_signature_revocation::{
+    ClaimSignatureRevocationRepository, PriorRevocation, RevokeSignature, SignatureRevocation,
+};
 pub use claim_theme::{
     centroid_columns_for_dim, BoundaryClaimRow, ClaimThemeRepository, ClaimThemeRow,
     DistantClaimsRow, NeighbourhoodThemeCoverage, RecomputedThemeRow, SealEmptiedThemes,
@@ -275,7 +279,9 @@ pub use embedding_space::{
 };
 pub use entity::{EntityRepository, EntityRow};
 pub use entity_type::{EntityTypeEntry, EntityTypeRepository, TenancyPrecondition};
-pub use event::{EventCursor, EventQuery, EventRepository, EventRow};
+pub use event::{
+    EventAfter, EventCursor, EventLogCursor, EventPage, EventQuery, EventRepository, EventRow,
+};
 pub use evidence::{
     DatasetEvidence, DerivationEvidence, EmbeddingSpace, EvidenceAtTimeRow, EvidenceClaimLink,
     EvidenceDetailRow, EvidenceDirection, EvidenceEdge, EvidenceEdgeRow, EvidenceListFilter,

@@ -50,9 +50,9 @@ jobs:
   # in `workspace-rest`, which is selected by exclusion.
   #
   # `test` (below) is the single required check. It fails unless every shard
-  # and every feature-gated check the plan asked for succeeded, and the commit
-  # message lint passed, so branch protection keeps one stable name however
-  # the shards are re-cut.
+  # and every feature-gated check the plan asked for succeeded, and the lint,
+  # kanban, python, secret scan and commit message lint jobs passed, so branch
+  # protection keeps one stable name however the shards are re-cut.
   #
   # ON A PULL REQUEST ONLY THE AFFECTED SHARDS RUN. The org's GitHub-hosted
   # runners are capped at 20 concurrent jobs for every PR together, and the
@@ -85,14 +85,15 @@ jobs:
   #     no-db check, SQLite graph), ONE source-scans shard over
   #     test-shard.py LIGHT_TARGETS (the cross-crate ratchets and registers
   #     parallel PRs break, on a database migrated from empty, so a broken
-  #     migration still fails), the `test` gate, secrets and
+  #     migration still fails), the gate job, secrets and
   #     commit-message-lint;
   #   * skipped: every other shard, test-extra, lint-features, kanban,
   #     python, audit and layout-digest-arm64 (and the MSRV and cargo-deny
   #     workflows, msrv.yml and deny.yml).
-  # The `ci:full` label still runs everything on such a head. A skipped job
-  # reports `skipped`, which no branch rule requires and the staging
-  # selector reads as passing.
+  # The gate job of a light run reports as `test (light plan)`, never as
+  # `test`, so a light run cannot satisfy the required check: such a PR
+  # reaches main through a staging PR, or on its own full run. The `ci:full`
+  # label gives it one (add the label, then "Re-run all jobs").
   #
   # SELF-HOSTED SHARD RUNNERS (off unless the operator turns them on). Self-
   # hosted runners do not count against the 20-job cap. Set the repository
@@ -605,10 +606,24 @@ jobs:
   # `python` is in `needs` too (backlog 4ea6edba): a red Python suite blocks
   # the merge through this check. Its run flag (test-shard.py NON_LIGHT_JOBS)
   # is on for every plan but a light one, where the job is skipped.
+  #
+  # `lint`, `secrets` and `kanban` are in `needs` too (backlog 360374dc): a
+  # clippy, format or no-db failure, a finding of the secret scan or a red
+  # kanban suite blocks the merge through this check. `lint` and `secrets` run
+  # on every event and have no run flag; `kanban` has one, as `python` does.
+  # The advisory jobs (`audit`, `layout-digest-arm64`) stay out.
+  #
+  # THE NAME DEPENDS ON THE PLAN. The branch rule on main requires the check
+  # named `test`. A light plan (fix/triage-* heads, see LIGHT PLAN above) runs
+  # a fraction of the suite, so its gate reports under another name and the
+  # required check stays absent. The name does not look at the PR's base: a
+  # check belongs to the head commit, and retargeting a PR to main starts no
+  # new run, so a light `test` earned against another base would count there.
+  # If `plan` fails, `mode` is empty, the name is `test` and the gate is red.
   test:
-    name: test
+    name: ${{ needs.plan.outputs.mode == 'light' && 'test (light plan)' || 'test' }}
     if: ${{ !cancelled() }}
-    needs: [plan, test-shard, test-extra, lint-features, commit-message-lint, python]
+    needs: [plan, test-shard, test-extra, lint-features, lint, kanban, secrets, commit-message-lint, python]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -935,12 +950,14 @@ jobs:
   # reaches GitHub, the EpiGraph API or a real `claude`, so it needs no secrets,
   # no service container and no toolchain beyond the runner's own python3 --
   # hence no extra (unpinned-by-SHA) setup action either.
+  #
+  # A GATE (backlog 360374dc): the `test` check needs this job.
   kanban:
     name: Kanban board tests
     needs: plan
-    # Off in a light plan (fix/triage-* heads, see LIGHT PLAN above). Not
-    # `success()`: if `plan` fails, `mode` is empty and the job still runs.
-    if: ${{ !cancelled() && needs.plan.outputs.mode != 'light' }}
+    # Its run flag (test-shard.py NON_LIGHT_JOBS), as for `python` below: off
+    # only in a light plan, and the `test` gate reads the same flag.
+    if: ${{ fromJSON(needs.plan.outputs.run)['kanban'] }}
     runs-on: ubuntu-latest
     # The suite takes well under a minute; 15 cuts off a hung stub or agent.
     timeout-minutes: 15
@@ -1253,7 +1270,8 @@ jobs:
             atlas_layout::force::tests::the_layout_output_is_pinned_to_the_algorithm_tag \
             -- --exact --nocapture
 
-  # Secret scan, a HARD gate (no continue-on-error). epigraph is a public repo,
+  # Secret scan, a HARD gate (no continue-on-error, and the `test` check needs
+  # it). epigraph is a public repo,
   # so a credential committed on a PR branch is published the moment it is
   # pushed; this job catches it before it reaches main. It scans ONLY the
   # commits the PR (or the push to main) adds — .github/scripts/gitleaks-scan.sh

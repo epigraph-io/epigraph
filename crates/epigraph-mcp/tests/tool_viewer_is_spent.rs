@@ -814,7 +814,8 @@ fn call_spends_viewer(region: &str) -> bool {
 /// a tool hands its viewer to (`claim_helper.rs`, `maintenance.rs`, ..; see
 /// [`root_files`]), that takes a `Viewer` or binds one (`request_viewer`,
 /// `Viewer::resolve`, a `unwrap_or(viewer)` fallback, or a field destructured
-/// from a viewer-carrier struct such as `label_dedup.rs::UnitContext`; see
+/// from a viewer-carrier struct such as
+/// `workflow_authority.rs::ReporterAuthority`; see
 /// [`viewer_carrier_structs_are_reviewed`]). The `#[tool]` methods
 /// in `server.rs` are not in it: each resolves the viewer and hands it to a fn
 /// here, and none touches a pool, a connection or a repository itself
@@ -871,8 +872,8 @@ fn call_spends_viewer(region: &str) -> bool {
 /// * **resolves** — `Viewer::resolve` (or its connection form,
 ///   `Viewer::resolve_conn`), the membership read that builds the viewer itself.
 /// * **no SQL** — handed the server for something that is not a tenancy read:
-///   an embedding stored on the author's stamp, the label-dedup profile and
-///   its limits, the evidence-type vocabulary.
+///   an embedding stored on the author's stamp, the evidence-type
+///   vocabulary.
 ///
 /// No entry reads content into a response without the viewer: the review
 /// found nothing to fix. Do not add an entry to make the build pass. Read the
@@ -1170,11 +1171,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // personal group is recognised) and asks `resolve_visibility_choice`, the
     // caller's OWN write authority (definers bound to the caller as
     // principal, migration 346); `gate` reads the item through the viewer
-    // first (404).
+    // first (404). authority: for a ruling, `require_human_operator`
+    // (migration 122's `epigraph_is_human_operator` on the caller's id: a
+    // boolean, on the caller's viewer-stamped read).
     (
         "epigraph-service/src/rulings_docket/record.rs",
         "gate",
-        &["team_gate"],
+        &["require_human_operator", "team_gate"],
     ),
     // stamped: the tenancy of the ruling claim this request just read through
     // the viewer, on the same write transaction.
@@ -1186,11 +1189,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: the ruling's `derived_from` edges to the legacy claims it
     // restates (backlog e1223f7a), on the transaction stamped from the caller
     // after `require_readable_legacy` read each legacy claim through the
-    // viewer; the edge trigger and WITH CHECK decide them.
+    // viewer; the edge trigger and WITH CHECK decide them. authority:
+    // `require_human_operator`, as in `gate`, asked again on that transaction.
     (
         "epigraph-service/src/rulings_docket/record.rs",
         "record_ruling_on",
-        &["link_legacy"],
+        &["link_legacy", "require_human_operator"],
     ),
     // untenanted: the caller's own agent row (its key, when no API signer
     // attests). write: the new item's labels and the caller's `AUTHORED`
@@ -1244,16 +1248,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "docket_put_dossier",
         &["claim_helper::begin_author_stamped_tx_for"],
     ),
-    // opener: `claim_helper::begin_author_stamped_tx_for`; authority:
-    // `record::require_human_operator` (migration 122's `epigraph_is_human_operator` on the
-    // caller's id: a boolean, on the caller's viewer-stamped read).
+    // opener: `claim_helper::begin_author_stamped_tx_for` (the operator check
+    // is the core's: `gate` and `record_ruling_on`).
     (
         "docket.rs",
         "docket_record_ruling",
-        &[
-            "claim_helper::begin_author_stamped_tx_for",
-            "record::require_human_operator",
-        ],
+        &["claim_helper::begin_author_stamped_tx_for"],
     ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`,
     // `ds_divergence::record_divergence`; opener: `claim_helper::begin_author_stamped_tx`;
@@ -1611,33 +1611,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the clock the
     // neighbourhood's live-edge cut is taken at; it reads no row).
     ("graph.rs", "get_neighborhood", &["EdgeRepository::db_now"]),
-    // The viewer arrives inside `UnitContext` and is destructured. write:
-    // `ClaimRepository::mark_duplicate_act_attributed_conn`, on the
-    // author-stamped transaction, after `cross_owner`, `member_not_owned` and
-    // `canonical_refusal` read every member and canonical through the viewer;
-    // it returns the identity edge's id. opener:
-    // `claim_helper::begin_author_stamped_tx`. maintenance:
-    // `maintenance::admin_cascade_session`; audit:
-    // `admin_cascade::record_deferral` (the deferral row on the act's own
-    // transaction). The cascade itself (`apply_after_dedup`) is handed the
-    // viewer and filters its report to the caller.
-    (
-        "label_dedup.rs",
-        "apply_unit",
-        &[
-            "ClaimRepository::mark_duplicate_act_attributed_conn",
-            "admin_cascade::record_deferral",
-            "claim_helper::begin_author_stamped_tx",
-            "maintenance::admin_cascade_session",
-        ],
-    ),
-    // authority: `claims::require_owner_or_admin`, each member's owner-group
-    // gate on the caller's stamped transaction (ownership P1).
-    (
-        "label_dedup.rs",
-        "claim_control",
-        &["claims::require_owner_or_admin"],
-    ),
     // authority: flat `deprecate_workflow`'s retirement gate over the target and each cascaded
     // descendant, on the deprecation's own transaction (`begin_author_stamped_tx`, stamped from
     // the caller; ownership P1): `admins_group` (twice), whether the caller is a live admin of a
@@ -1652,23 +1625,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "workflows.rs",
         "flat_workflow_admin",
         &["admins_group", "admins_group", "live_row_group_other_than"],
-    ),
-    // opener: `claim_helper::begin_author_stamped_tx`; maintenance:
-    // `maintenance::admin_cascade_session`.
-    (
-        "label_dedup.rs",
-        "revert_label_dedup",
-        &[
-            "claim_helper::begin_author_stamped_tx",
-            "maintenance::admin_cascade_session",
-        ],
-    ),
-    // opener: `claim_helper::begin_author_stamped_tx` (the gates it then runs
-    // take the viewer, through `claim_control`).
-    (
-        "label_dedup.rs",
-        "write_check",
-        &["claim_helper::begin_author_stamped_tx"],
     ),
     // write: `EdgeRepository::create_symmetric_if_absent_returning_signed_conn`; opener:
     // `claim_helper::begin_author_stamped_tx`; audit: `workflow_authority::record_workflow_write`
@@ -2128,7 +2084,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::embed_claim_author_stamped`.
     (
         "supersede.rs",
-        "unmark_duplicate_expecting",
+        "unmark_duplicate",
         &[
             "claim_helper::embed_claim_author_stamped",
             "maintenance::admin_cascade_session",
@@ -2641,9 +2597,8 @@ fn the_per_call_scanner_sees_the_whole_tool_viewer_surface() {
         // A viewer resolved in the body (`Viewer::resolve`), not a parameter.
         ("epigraph-service/src/recall.rs", "recall_audit_owner_group"),
         ("workflow_authority.rs", "stdio_workflow_authority"),
-        // A viewer destructured from a struct (`let UnitContext { server,
-        // viewer, .. } = *ctx;`), not a parameter.
-        ("label_dedup.rs", "apply_unit"),
+        // A viewer destructured from a struct (`let ReporterAuthority {
+        // viewer, .. } = *self;`), not a parameter.
         ("workflow_authority.rs", "standing"),
     ] {
         assert!(
@@ -2653,15 +2608,12 @@ fn the_per_call_scanner_sees_the_whole_tool_viewer_surface() {
     }
     // A maintenance session (`admin_cascade_session`) and a raw-pool write are
     // database handles the scanner must see.
-    let key = (
-        "label_dedup.rs".to_string(),
-        "revert_label_dedup".to_string(),
-    );
+    let key = ("supersede.rs".to_string(), "unmark_duplicate".to_string());
     assert!(
         measured
             .get(&key)
             .is_some_and(|l| l.iter().any(|x| x == "maintenance::admin_cascade_session")),
-        "the maintenance-session open in revert_label_dedup must be measured: {:?}",
+        "the maintenance-session open in unmark_duplicate must be measured: {:?}",
         measured.get(&key)
     );
     // Floors about 2% under the measurement: a scanner regression that drops
@@ -2792,8 +2744,7 @@ pub async fn holds_no_viewer(server: &EpiGraphMcpFull, id: Uuid) -> R {
 
 /// A viewer that arrives inside a struct and is destructured (`let Ctx {
 /// server, viewer, .. } = *ctx;`) is held: the fn is in the population and the
-/// destructured server's pool is a database handle. `label_dedup.rs::apply_unit`
-/// has this shape.
+/// destructured server's pool is a database handle.
 #[test]
 fn the_per_call_scanner_reads_a_viewer_destructured_from_a_struct() {
     let src = r##"
@@ -2948,7 +2899,6 @@ fn viewer_carrier_structs_are_reviewed() {
     assert_eq!(
         carriers,
         vec![
-            ("label_dedup.rs".to_string(), "UnitContext".to_string()),
             // Migration 363: a hierarchical outcome report's standing probe;
             // `ReporterStandingProbe::standing` destructures it.
             (
@@ -2961,16 +2911,18 @@ fn viewer_carrier_structs_are_reviewed() {
          shape), then update this list"
     );
     let (_, _, _, pop) = measure_tools();
+    let takes_carrier = |h: &viewer_calls::FnHeader| {
+        h.params.iter().any(|(_, ty)| {
+            carriers
+                .iter()
+                .any(|(_, c)| ty.trim_start_matches('&').starts_with(c.as_str()))
+        })
+    };
     let mut takers = Vec::new();
     for (file, src) in &files {
         let (code, sql) = viewer_calls::views(src);
         for h in viewer_calls::fn_headers(&code, &sql) {
-            let takes = h.params.iter().any(|(_, ty)| {
-                carriers
-                    .iter()
-                    .any(|(_, c)| ty.trim_start_matches('&').starts_with(c.as_str()))
-            });
-            if takes {
+            if takes_carrier(&h) {
                 takers.push((file.clone(), h.name.clone()));
                 assert!(
                     pop.contains(&(file.clone(), h.name.clone())),
@@ -2981,9 +2933,28 @@ fn viewer_carrier_structs_are_reviewed() {
             }
         }
     }
+    // No tool fn takes a carrier as a PARAMETER today: the one carrier is
+    // `&self` of its own trait impl, which the header scan does not type. So
+    // the scan is calibrated on a fixture (it still recognises a taker), and
+    // the real carrier's destructuring fn is pinned in the population by name.
+    assert_eq!(takers, Vec::<(String, String)>::new());
+    let (code, sql) = viewer_calls::views(
+        "async fn takes_one(ctx: &ReporterAuthority<'_>, n: i32) -> R { Ok(n) }\n\
+         async fn takes_none(n: i32) -> R { Ok(n) }\n",
+    );
+    let seen: Vec<String> = viewer_calls::fn_headers(&code, &sql)
+        .iter()
+        .filter(|h| takes_carrier(h))
+        .map(|h| h.name.clone())
+        .collect();
+    assert_eq!(
+        seen,
+        vec!["takes_one".to_string()],
+        "the taker scan is blind"
+    );
     assert!(
-        takers.contains(&("label_dedup.rs".to_string(), "apply_unit".to_string())),
-        "the carrier check found no taker: {takers:?}"
+        pop.contains(&("workflow_authority.rs".to_string(), "standing".to_string())),
+        "ReporterAuthority's destructuring fn must be in the measured population"
     );
 }
 

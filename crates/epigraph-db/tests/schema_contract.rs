@@ -1548,6 +1548,40 @@ async fn migration_111_admin_write_definer_is_owned_and_granted(pool: PgPool) {
     }
 }
 
+/// Migration 477 (backlog 02962931): the signature revocation's definer, same
+/// template as 111. The owner is pinned here and not behaviourally for 111's
+/// reason.
+#[sqlx::test(migrations = "../../migrations")]
+async fn migration_477_revoke_signature_definer_is_owned_and_granted(pool: PgPool) {
+    let signature = "public.epigraph_revoke_claim_signature(uuid, uuid, uuid, text, uuid, bytea)";
+    let meta: Option<(bool, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT p.prosecdef, r.rolname::text, p.provolatile::text, p.proacl::text \
+           FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner \
+          WHERE p.oid = to_regprocedure($1)",
+    )
+    .bind(signature)
+    .fetch_optional(&pool)
+    .await
+    .expect("pg_proc lookup");
+    let (secdef, owner, vol, acl) = meta.expect("migration 477's definer must exist");
+    assert!(secdef, "it must stay SECURITY DEFINER");
+    assert_eq!(owner, "epigraph_maintenance", "its owner");
+    assert_eq!(vol, "v", "it writes: VOLATILE");
+    assert!(
+        acl.is_some(),
+        "an explicit ACL, never the default (PUBLIC EXECUTE)"
+    );
+    for (role, expected) in [("public", false), ("epigraph_app", true)] {
+        let can: bool = sqlx::query_scalar("SELECT has_function_privilege($1, $2, 'EXECUTE')")
+            .bind(role)
+            .bind(signature)
+            .fetch_one(&pool)
+            .await
+            .expect("privilege");
+        assert_eq!(can, expected, "{role} EXECUTE");
+    }
+}
+
 /// Migration 112 (batch H-b review): the workflow admin arm's audit definer,
 /// same template as 111.
 #[sqlx::test(migrations = "../../migrations")]

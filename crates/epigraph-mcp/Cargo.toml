@@ -33,8 +33,8 @@ epigraph-ingest-executor = { workspace = true }
 # move there from this crate and are re-exported here.
 epigraph-service = { workspace = true }
 
-# `O_NOFOLLOW | O_NONBLOCK` for the label-dedup profile file open (a symlink
-# or a FIFO at the profile path must be refused, never followed or waited on).
+# `O_NOFOLLOW | O_NONBLOCK` for the `EPIGRAPH_AGENT_SIGNING_KEY_FILE` open (a
+# symlink or a FIFO at the path must be refused, never followed or waited on).
 # Already in the lock through tokio; no new crate.
 libc = "0.2"
 

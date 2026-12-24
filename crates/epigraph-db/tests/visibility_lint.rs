@@ -1569,6 +1569,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "event.rs",
+        "log_bounds",
+        "READ of positions in the event log (migration 478): the snapshot horizon, the highest \
+         `events.written_xact` below it, and the transaction and `graph_version` where the page's \
+         scan budget ends. The horizon moves with every write \
+         transaction in the cluster. By replaying cursors, a caller can learn how many hidden \
+         events there are, their `graph_version` numbers, and which share a transaction with \
+         each other or with an event the caller can read. No event id, type, actor, payload or \
+         claim is returned. The events themselves are read by `EventRepository::fetch`, which \
+         splices the viewer.",
+    ),
+    (
+        "event.rs",
         "publish_or_log_conn",
         "WRITE, append-only. Publishes an event row inside the caller's transaction and returns \
          only the new id. The read side of `events` is where tenancy is enforced \
@@ -2998,6 +3010,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `bba_retract.rs`.",
     ),
     (
+        "claim_signature_revocation.rs",
+        "revoke_conn",
+        "WRITE through migration 477's SECURITY DEFINER `epigraph_revoke_claim_signature` \
+         (backlog 02962931). The function takes the revoker from the session's \
+         `epigraph.principal_id`, re-checks the token's `oauth_clients` grant and applies the \
+         read control itself, from the same session GUCs a Viewer is stamped from: a claim that \
+         is neither public nor in `epigraph_session_groups()` is `not_found`, the answer a \
+         random id gets. No FROM is left for a viewer splice. Pinned by \
+         `revoke_signature_app_role.rs`.",
+    ),
+    (
         "claim.rs",
         "admin_patch_claim_conn",
         "WRITE through migration 111's SECURITY DEFINER `epigraph_admin_patch_claim` (batch H-b, \
@@ -3340,12 +3363,6 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "READ of the session's own write authority (`epigraph_session_writes_node`) over two \
          claims the caller already read through its viewer, plus the canonical's visibility; \
          projects one boolean, no tenant content.",
-    ),
-    (
-        "claim.rs",
-        "session_may_mark_conn",
-        "READ. session_may_unmark_conn's predicate (the mark act's own authority), asked by a \
-         planner predicting which marks apply; projects one boolean, no tenant content.",
     ),
     (
         "claim.rs",
@@ -6959,6 +6976,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_scalar(SELECT).fetch_one",
         ],
     ),
+    // untenanted: `events` has no tenancy columns, and `log_bounds` returns log positions (the
+    // horizon, the newest `written_xact` below it, the end of the scan budget), never an event's
+    // id, type, actor or payload. What a caller can still learn about hidden events from them is
+    // in its CONN_WITHOUT_VIEWER entry. The page's events come from `fetch`, which splices the
+    // viewer.
+    ("event.rs", "list_after", &["Self::log_bounds"]),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     ("evidence.rs", "delete", &["sqlx::query!(WITH).fetch_one"]),
     // write: the evidence insert, its tenancy dedup probe and its link edge, all for a parent

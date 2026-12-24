@@ -317,13 +317,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "MassFunctionRepository::update_claim_classification",
         ],
     ),
-    // narrows: the cache admissibility of the combine inputs the fn read
-    // through its viewer (`combine_input_ids_for_claim`), on a widening act.
-    (
-        "edge_factor.rs",
-        "recompute_widened_compound_cache",
-        &["DerivationScopeRepository::cache_admissible"],
-    ),
     // write
     (
         "edge_factor.rs",
@@ -442,7 +435,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "retraction_cascade.rs",
         "invalidate_and_rewire",
-        &["MassFunctionRepository::delete_for_edge"],
+        &[
+            "EdgeRepository::lock_in_force",
+            "MassFunctionRepository::delete_for_edge",
+        ],
     ),
     (
         "retraction_cascade.rs",
@@ -458,16 +454,41 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["ClaimRepository::mark_duplicate_with_repair_conn"],
     ),
     // keyed: whether the claim (whose BBAs the fn just read through its
-    // viewer) holds a cache to vacate; the vacate itself is handed the viewer.
+    // viewer) holds a cache to vacate, and the write guard's whole-graph
+    // compound check (migration 193); the vacate itself is handed the viewer.
     (
         "retraction_cascade.rs",
         "mark_unbacked_if_evidence_free",
-        &["claim_holds_belief_cache"],
+        &["claim_holds_belief_cache", "is_compound_target"],
+    ),
+    // keyed: the write guard's whole-graph compound check (migration 193).
+    (
+        "retraction_cascade.rs",
+        "refold_repair_target",
+        &["is_compound_target"],
+    ),
+    // keyed: the same check of the claim whose edges the dedup re-derives.
+    (
+        "retraction_cascade.rs",
+        "refresh_edge_source",
+        &["is_compound_target"],
     ),
     (
         "retraction_cascade.rs",
         "repair_one",
         &["claim_holds_belief_cache"],
+    ),
+    // keyed: whether a kept claim holds a cache, for the report.
+    (
+        "retraction_cascade.rs",
+        "report_kept",
+        &["claim_holds_belief_cache"],
+    ),
+    // keyed: the compound check of an un-marked duplicate.
+    (
+        "retraction_cascade.rs",
+        "restore_unmarked_compound",
+        &["is_compound_target"],
     ),
     // narrows
     (
@@ -498,11 +519,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "bba_sources_for_rows",
         &["AgentRepository::humans_of"],
     ),
-    // privileged: the supersede dry-run delta and its K10/R-131/R-173 blocks.
+    // privileged: the supersede dry-run delta and its K10/R-131/R-173 blocks,
+    // with the cascade's own compound check.
     (
         "supersede_delta.rs",
         "delta_block",
-        &["SupersedeDeltaRepository::claim_cache_rows"],
+        &[
+            "SupersedeDeltaRepository::claim_cache_rows",
+            "compound_write_guard::is_compound",
+        ],
     ),
     (
         "supersede_delta.rs",

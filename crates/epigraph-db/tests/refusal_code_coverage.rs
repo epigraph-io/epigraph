@@ -314,6 +314,11 @@ const REDACTED: &[(&[&str], &str)] = &[
          retract/unretract and its guard (RT01-RT06); only RT07 is mapped",
     ),
     (
+        &["SGR01"],
+        "477's signature revocation on a session with no principal, or an elevated one, \
+         which the route's own scope check excludes; only SGR02 is mapped",
+    ),
+    (
         &[
             "WFO01", "WFO02", "WFO03", "WFO04", "WFO05", "WFO06", "WFO07", "WFO08", "WFO09",
         ],

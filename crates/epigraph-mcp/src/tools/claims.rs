@@ -1286,6 +1286,7 @@ const DS_UPDATE_STEPS: &[&str] = &[
     "get_by_name",
     "get_for_claim_binary_frames",
     "intra_evidence_locality_factor",
+    "lock claim",
     "parse stored BBA",
     "serialize BBA",
     "store BBA",
@@ -1613,6 +1614,13 @@ pub async fn update_with_evidence(
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, author, "update_with_evidence")
             .await?;
+
+    // One writer of this claim's belief at a time, from before the first read
+    // (`before`, the prior belief) to the commit: an overlapping submission
+    // waits here and then folds this one's BBA too (backlog a9fb90d0).
+    epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, claim_id)
+        .await
+        .map_err(internal_error)?;
 
     // Read the claim through the caller's viewer on THIS stamped transaction,
     // before anything is written, as `submit_ds_evidence` does. Not on
@@ -2680,9 +2688,8 @@ fn evidence_insert_error(e: epigraph_db::DbError, claim_id: Uuid, foreign_claim:
 /// The `data.rule` of [`label_not_writer`].
 pub const LABEL_NOT_WRITER_RULE: &str = "label_requires_claim_group_writer";
 
-/// The named refusal for a label write (`update_labels`, `patch_claim`, an
-/// `apply_label_dedup` unit) onto a claim whose owning group the write's stamp
-/// cannot write (backlog 3e7bfee3).
+/// The named refusal for a label write (`update_labels`, `patch_claim`) onto a
+/// claim whose owning group the write's stamp cannot write (backlog 3e7bfee3).
 ///
 /// Migration 077's `claims_tenancy` `WITH CHECK` refuses the `UPDATE claims`
 /// with `42501` when the claim's `owner_group_id` is not in the stamp's
@@ -2780,7 +2787,7 @@ pub async fn update_labels(
 
 /// What one label write through [`relabel_claim`] left on the claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RelabelOutcome {
+struct RelabelOutcome {
     /// The claim's labels after the write, as the statement returned them.
     pub labels: Vec<String>,
     /// Whether the write went through the audited admin path.
@@ -2791,12 +2798,9 @@ pub(crate) struct RelabelOutcome {
 /// itself, on a transaction the CALLER opened (stamped from `caller` by
 /// `begin_author_stamped_tx`) and commits.
 ///
-/// Shared so a tool that writes several claims in ONE transaction
-/// (`apply_label_dedup`'s write units) takes exactly `update_labels`' path per
-/// claim and adds no ungated label path of its own. A refusal returns before
-/// the write; the caller drops `tx`, which rolls back everything the
-/// transaction wrote, earlier claims included.
-pub(crate) async fn relabel_claim(
+/// A refusal returns before the write; the caller drops `tx`, which rolls back
+/// everything the transaction wrote.
+async fn relabel_claim(
     tx: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     auth: Option<&epigraph_auth::AuthContext>,

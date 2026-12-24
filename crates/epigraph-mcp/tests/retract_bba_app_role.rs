@@ -731,8 +731,10 @@ async fn unretracting_a_claims_only_bba_over_mcp_restores_its_cache(pool: PgPool
 }
 
 /// Backlog 0dc20fad over MCP, on the application role: a compound (owned by
-/// the caller's group) whose only child, and the edge to it, are private to a
-/// group the caller is not in. Its cache is a query over its leaves, never a
+/// the caller's group) whose only child is private to a group the caller is
+/// not in, decomposed by the caller's OWN group so the role counts (migration
+/// 442; an outsider's edge would be ignored, pinned in the db layer and
+/// `assess_app_role`). Its cache is a query over its leaves, never a
 /// fold of the BBAs on it, so retracting its only BBA must not VACATE it
 /// (ruling R-80's vacate is for a claim that lost its last cache-owning
 /// input, and a compound has no owner), and un-retracting it must not refold
@@ -784,10 +786,12 @@ async fn retract_and_unretract_leave_a_compound_whose_decomposition_is_hidden_un
          WHERE id = $1",
     )
     .bind(edge)
-    .bind(other_group)
+    // The caller's OWN group owns the decomposition edge (the child stays
+    // private to the other group), so it counts toward the compound role.
+    .bind(group)
     .execute(&pool)
     .await
-    .expect("make the edge private");
+    .expect("make the edge the owner's own, into a child hidden in another group");
     let twin = owned_public_claim(&pool, owner, group, "standalone twin").await;
     let masses = serde_json::json!({"0": 0.8, "0,1": 0.2});
     let only = seed_bba(&pool, owner, compound, frame, masses.clone()).await;

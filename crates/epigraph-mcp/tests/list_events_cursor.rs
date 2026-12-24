@@ -10,11 +10,13 @@
 //! * paging with `since` / `after_id` and the returned `next_cursor` serves
 //!   every committed event once, in order, through a block of events that
 //!   share one `created_at` and pages smaller than the total;
-//! * the cursor's documented limit under concurrent writes: an event committed
-//!   AFTER a later-started one is behind a cursor that moved past it, and the
-//!   documented overlap re-read (`since - SINCE_OVERLAP_SECS`, deduped by id)
-//!   delivers it once. This is the half of 5dbfa597 still open: a
-//!   commit-ordered cursor needs a schema change;
+//! * an event committed AFTER a later-started one is behind a `since` cursor
+//!   that moved past it (the documented overlap re-read recovers it), and the
+//!   `after` cursor (migration 478) serves it once with no re-read;
+//! * `after` serves every committed event exactly once while writers of mixed
+//!   length, some of which roll back, run beside the poller;
+//! * an `after` page that ends on events the caller may not read moves past
+//!   them and names none of them; a cursor the server did not issue is refused;
 //! * `group_id` narrows to the caller's group and refuses a stranger's.
 
 mod common;
@@ -152,10 +154,10 @@ async fn paging_with_the_cursor_serves_every_event_once_in_order(pool: PgPool) {
     );
 }
 
-/// The cursor is NOT commit-ordered, and this arm pins what that means and
-/// the documented recovery, with a deterministic two-connection interleave.
+/// The two cursors under one deterministic two-connection interleave: `since`
+/// is not commit-ordered and misses the late commit; `after` serves it once.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_late_commit_is_recovered_by_the_documented_overlap_reread(pool: PgPool) {
+async fn a_late_commit_is_missed_by_since_and_served_once_by_after(pool: PgPool) {
     let server = build_test_server(pool.clone());
     let (agent, _g) = fixture::seed_agent_with_group(&pool, "evcur-race").await;
     let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
@@ -174,15 +176,33 @@ async fn a_late_commit_is_recovered_by_the_documented_overlap_reread(pool: PgPoo
     let (first, cursor) = drain(&server, &viewer, agent, start, 10).await;
     assert_eq!(first, vec![later], "only B is committed at the first poll");
 
+    // `after` withholds B while the older A is open: serving it would move the
+    // cursor past A.
+    let mut follower = Follower::new(agent, 10);
+    follower.poll(&server, &viewer).await;
+    assert!(
+        follower.served.is_empty(),
+        "A is open, so B must wait. Got {:?}",
+        follower.served
+    );
+
     a.commit().await.expect("commit A");
 
-    // The strict cursor has moved past A's `created_at`: A is behind it.
+    // `after`, with no re-read: A, then B, once each.
+    follower.poll_until(&server, &viewer, 2).await;
+    follower.poll(&server, &viewer).await;
+    assert_eq!(
+        follower.served,
+        vec![early, later],
+        "after must serve the late commit and the event it held back, once each"
+    );
+
+    // The strict `since` cursor has moved past A's `created_at`.
     let (strict, _) = drain(&server, &viewer, agent, cursor.clone(), 10).await;
     assert!(
         strict.is_empty(),
-        "the strict cursor is not commit-ordered and does not see A (the open half of \
-         5dbfa597); if this now serves A, the cursor became commit-ordered and this arm \
-         and the docs should say so. Got {strict:?}"
+        "the since cursor is not commit-ordered and does not see A; if this now serves A, \
+         its docs should say so. Got {strict:?}"
     );
 
     // The documented recovery: re-read SINCE_OVERLAP_SECS behind the cursor
@@ -210,6 +230,289 @@ async fn a_late_commit_is_recovered_by_the_documented_overlap_reread(pool: PgPoo
         .filter(|id| delivered.insert(*id))
         .collect();
     assert_eq!(fresh, vec![early], "the overlap re-read delivers A once");
+}
+
+/// A consumer of the `after` cursor: it keeps only the last `next_cursor`.
+struct Follower {
+    actor: Uuid,
+    limit: usize,
+    cursor: Value,
+    served: Vec<Uuid>,
+}
+
+impl Follower {
+    fn new(actor: Uuid, limit: usize) -> Self {
+        Self {
+            actor,
+            limit,
+            cursor: json!("start"),
+            served: Vec::new(),
+        }
+    }
+
+    /// One page; how many events it held.
+    async fn poll(&mut self, server: &EpiGraphMcpFull, viewer: &Viewer) -> usize {
+        let body = page(
+            server,
+            viewer,
+            json!({ "actor_id": self.actor, "limit": self.limit, "after": self.cursor }),
+        )
+        .await;
+        let got = ids(&body);
+        self.cursor = body["next_cursor"].clone();
+        assert!(
+            self.cursor.is_string(),
+            "an after request must return an opaque string next_cursor. Got {body}"
+        );
+        self.served.extend(&got);
+        got.len()
+    }
+
+    /// Poll until `n` events were served. The horizon is cluster-wide, so a
+    /// write transaction of a test running beside this one in another database
+    /// can hold the feed back: wait for it, bounded.
+    async fn poll_until(&mut self, server: &EpiGraphMcpFull, viewer: &Viewer, n: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while self.served.len() < n {
+            if self.poll(server, viewer).await == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "served {} of {n} events after 60 s: {:?}",
+                    self.served.len(),
+                    self.served
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+/// The item's acceptance line: "a consumer can page all events after a cursor
+/// exactly once under concurrent writes".
+#[sqlx::test(migrations = "../../migrations")]
+async fn after_serves_every_event_exactly_once_under_concurrent_writes(pool: PgPool) {
+    const WRITERS: u64 = 4;
+    const TXS: u64 = 12;
+
+    let server = build_test_server(pool.clone());
+    let (agent, _g) = fixture::seed_agent_with_group(&pool, "evcur-storm").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+
+    let mut writers = tokio::task::JoinSet::new();
+    for w in 0..WRITERS {
+        let pool = pool.clone();
+        writers.spawn(async move {
+            let mut committed = Vec::new();
+            for t in 0..TXS {
+                let mut tx = pool.begin().await.expect("begin");
+                let mut mine = Vec::new();
+                for n in 0..=(w + t) % 3 {
+                    mine.push(
+                        EventRepository::insert_on(
+                            &mut *tx,
+                            "evcur.storm",
+                            Some(agent),
+                            &json!({ "w": w, "t": t, "n": n }),
+                        )
+                        .await
+                        .expect("insert"),
+                    );
+                    // Writer 0 holds its transactions open longest, so the
+                    // others start later and commit first.
+                    let ms = if w == 0 { 25 } else { 1 + (w * 5 + t * 3) % 7 };
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                if (w + t) % 5 == 4 {
+                    tx.rollback().await.expect("rollback");
+                } else {
+                    tx.commit().await.expect("commit");
+                    committed.extend(mine);
+                }
+            }
+            committed
+        });
+    }
+
+    let mut follower = Follower::new(agent, 3);
+    let mut committed = HashSet::new();
+    let mut polls_beside_writers = 0;
+    while !writers.is_empty() {
+        follower.poll(&server, &viewer).await;
+        polls_beside_writers += 1;
+        while let Some(done) = writers.try_join_next() {
+            committed.extend(done.expect("writer"));
+        }
+    }
+    let served_beside_writers = follower.served.len();
+    follower.poll_until(&server, &viewer, committed.len()).await;
+    // Anything extra would be a duplicate or a rolled-back event.
+    follower.poll(&server, &viewer).await;
+
+    assert!(
+        polls_beside_writers > 5,
+        "CALIBRATION: the poller must run beside the writers, polled {polls_beside_writers}"
+    );
+    let distinct: HashSet<Uuid> = follower.served.iter().copied().collect();
+    assert_eq!(
+        distinct.len(),
+        follower.served.len(),
+        "an event was served twice ({served_beside_writers} served beside the writers)"
+    );
+    assert_eq!(distinct, committed, "served must equal committed");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_after_page_moves_past_hidden_events_and_names_none_of_them(pool: PgPool) {
+    let server = build_test_server(pool.clone());
+    let (member, g) = fixture::seed_agent_with_group(&pool, "evcur-member").await;
+    let (other, h) = fixture::seed_agent_with_group(&pool, "evcur-other").await;
+    let in_g = fixture::seed_group_claim(&pool, member, g, "evcur after claim of G").await;
+    let in_h = fixture::seed_group_claim(&pool, other, h, "evcur after claim of H").await;
+
+    let mut seeded = Vec::new();
+    for payload in [
+        json!({ "claim_id": in_g }),
+        json!({ "claim_id": in_g, "related": [in_h] }),
+        json!({ "claim_id": in_h }),
+    ] {
+        seeded.push(
+            EventRepository::insert(&pool, "evcur.after", Some(other), &payload)
+                .await
+                .expect("insert"),
+        );
+    }
+
+    // Read once the horizon has passed all three: H's own member sees the last.
+    let other_viewer = Viewer::resolve(&pool, other).await.expect("resolve other");
+    Follower::new(other, 10)
+        .poll_until(&server, &other_viewer, 1)
+        .await;
+
+    let member_viewer = Viewer::resolve(&pool, member).await.expect("resolve");
+    for filter in [json!({}), json!({ "group_id": g })] {
+        let ask = |after: Value| {
+            let mut req = json!({ "event_type": "evcur.after", "limit": 10, "after": after });
+            req.as_object_mut()
+                .expect("object")
+                .extend(filter.as_object().expect("object").clone());
+            req
+        };
+        let body = page(&server, &member_viewer, ask(json!("start"))).await;
+        assert_eq!(
+            ids(&body),
+            vec![seeded[0]],
+            "{filter}: only the event naming G's claim alone"
+        );
+        let text = body.to_string();
+        for hidden in [in_h, seeded[1], seeded[2]] {
+            assert!(
+                !text.contains(&hidden.to_string()) && !text.contains(&hidden.simple().to_string()),
+                "{filter}: the page or its cursor names a hidden id {hidden}: {text}"
+            );
+        }
+        assert_eq!(body["caught_up"], true, "{filter}: {body}");
+        // The short page moved to the end of the log, where `now` also points,
+        // so the hidden events are not scanned again.
+        let now = page(&server, &member_viewer, ask(json!("now"))).await;
+        assert!(ids(&now).is_empty(), "now serves nothing: {now}");
+        assert_eq!(body["next_cursor"], now["next_cursor"], "{filter}");
+        assert_eq!(now["caught_up"], true, "{filter}: {now}");
+    }
+
+    // What comes after `now` is served from it.
+    let now = page(&server, &member_viewer, json!({ "after": "now" })).await;
+    let next = EventRepository::insert(&pool, "evcur.after", Some(member), &json!({ "n": 4 }))
+        .await
+        .expect("insert");
+    let mut follower = Follower::new(member, 10);
+    follower.cursor = now["next_cursor"].clone();
+    follower.poll_until(&server, &member_viewer, 1).await;
+    assert_eq!(follower.served, vec![next]);
+}
+
+/// A page that spent its scan budget on events the filter drops is empty, says
+/// it has not caught up, and its cursor leads to the event behind them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_empty_after_page_that_is_not_caught_up_leads_to_the_next_event(pool: PgPool) {
+    let server = build_test_server(pool.clone());
+    let (agent, _g) = fixture::seed_agent_with_group(&pool, "evcur-budget").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    // One transaction, so all of it is released together.
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(
+        "INSERT INTO events (event_type, actor_id, payload, graph_version) \
+         SELECT 'evcur.noise', $1, '{}', nextval('events_graph_version_seq') \
+         FROM generate_series(1, $2::bigint)",
+    )
+    .bind(agent)
+    .bind(EventRepository::LOG_SCAN_BUDGET)
+    .execute(&mut *tx)
+    .await
+    .expect("noise");
+    let wanted = EventRepository::insert_on(&mut *tx, "evcur.wanted", Some(agent), &json!({}))
+        .await
+        .expect("insert");
+    tx.commit().await.expect("commit");
+    Follower::new(agent, 1)
+        .poll_until(&server, &viewer, 1)
+        .await;
+
+    let ask = |after: Value| json!({ "event_type": "evcur.wanted", "limit": 5, "after": after });
+    let first = page(&server, &viewer, ask(json!("start"))).await;
+    assert!(ids(&first).is_empty(), "{first}");
+    assert_eq!(first["caught_up"], false, "{first}");
+    let second = page(&server, &viewer, ask(first["next_cursor"].clone())).await;
+    assert_eq!(ids(&second), vec![wanted], "{second}");
+    assert_eq!(second["caught_up"], true, "{second}");
+
+    // The other views have no such answer, and do not pretend to.
+    for other in [json!({}), json!({ "since": "1970-01-01T00:00:00Z" })] {
+        let body = page(&server, &viewer, other).await;
+        assert!(body.get("caught_up").is_none(), "{body}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_after_cursor_the_server_did_not_issue_is_refused(pool: PgPool) {
+    let server = build_test_server(pool.clone());
+    let (agent, g) = fixture::seed_agent_with_group(&pool, "evcur-refuse").await;
+    let (_, strangers) = fixture::seed_agent_with_group(&pool, "evcur-refuse-other").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    let ahead = format!("e1.{}.1.{}", u64::MAX, Uuid::nil().simple());
+
+    for (request, says) in [
+        (json!({ "after": "" }), "after must be"),
+        (json!({ "after": "START" }), "after must be"),
+        (json!({ "after": "e1.1.1" }), "after must be"),
+        (
+            json!({ "after": format!("e1.+1.1.{}", Uuid::nil().simple()) }),
+            "after must be",
+        ),
+        (
+            json!({ "after": format!("e2.1.1.{}", Uuid::nil().simple()) }),
+            "after must be",
+        ),
+        (json!({ "after": ahead }), "did not issue it"),
+        (
+            json!({ "after": "start", "since": "1970-01-01T00:00:00Z" }),
+            "cannot be combined",
+        ),
+        (
+            json!({ "after": "start", "group_id": strangers }),
+            "is not one of your groups",
+        ),
+        (
+            json!({ "after": "now", "group_id": strangers }),
+            "is not one of your groups",
+        ),
+    ] {
+        let err = tools::events::list_events(&server, &viewer, params(request.clone()))
+            .await
+            .expect_err(&format!("{request} must be refused"));
+        assert!(err.message.contains(says), "{request}: got {err:?}");
+    }
+    // CALIBRATION: the same shapes, valid, are served.
+    page(&server, &viewer, json!({ "after": "start", "group_id": g })).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]

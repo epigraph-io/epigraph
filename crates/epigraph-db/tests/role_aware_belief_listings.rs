@@ -12,10 +12,13 @@
 //!   on a compound: under a non-vacuous truth gate a compound is excluded,
 //!   whatever its cached value; under a vacuous one (`min_truth <= 0`,
 //!   `truth_max >= 1`) it is listed and counted, as before. A compound must
-//!   never pass a gate ungated, because "compound" is `decomposes_to`
-//!   structure that any `edges:write` caller can add between two public
-//!   claims: passing it would let that caller push a refuted claim, or a
-//!   policy an admin drove below the gate, past the gate;
+//!   never pass a gate ungated, because its cached value is a fold of its own
+//!   BBAs and not derived from its leaves: passing it would let a refuted
+//!   claim, or a policy an admin drove below the gate, slip past the gate on a
+//!   stale fold. Since migration 476 only the claim owner's own group (or a
+//!   co-owner) can make a claim a compound; a `decomposes_to` edge an outside
+//!   `edges:write` caller adds is inert, so an outsider can no longer flip a
+//!   claim's role, in either direction, by decomposing it;
 //! * the **ordering** readers (`list_filtered`'s truth sort,
 //!   `rag_hybrid_context`'s score,
 //!   `get_claims_for_analysis`) rank non-compounds by truth and put every
@@ -150,13 +153,18 @@ async fn list_by_labels_gate_fails_closed_on_compounds(pool: PgPool) {
 }
 
 /// The role is decided on the caller's stamped application connection. A
-/// public, labelled claim whose only decomposition (edge and child) is private
-/// to a group is a compound to a member of that group, so a gate excludes it;
-/// to an outsider, whose row security hides the decomposition, it is a plain
-/// claim and its own value decides, so the outsider gets no signal that a
-/// private decomposition exists. Deciding the role with migration 193's
-/// whole-graph definer here instead would drop it for the outsider too, and
-/// that absence would disclose the hidden decomposition.
+/// public, labelled claim whose decomposition is the claim owner's own (the
+/// edge is public, owned by the claim's group, so migration 476 counts it) but
+/// whose only child is private to a group is a compound to a member of that
+/// group, so a gate excludes it; to an outsider, whose row security hides the
+/// child, it is a plain claim and its own value decides, so the outsider gets
+/// no signal that a private child exists. Deciding the role with migration
+/// 193's whole-graph definer here instead would drop it for the outsider too,
+/// and that absence would disclose the hidden child.
+///
+/// (A decomposition owned by ANOTHER group would be inert under 476, and the
+/// claim would be plain to everyone; that case is
+/// `claim_is_compound_definer.rs::an_outside_group_decomposition_does_not_make_a_claim_compound`.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn list_by_labels_decides_the_role_on_the_callers_row_security(pool: PgPool) {
     let (member, group) = fixture::seed_agent_with_group(&pool, "ef58c6ad-member").await;
@@ -175,15 +183,20 @@ async fn list_by_labels_decides_the_role_on_the_callers_row_security(pool: PgPoo
     .fetch_one(&pool)
     .await
     .expect("seed decomposes_to");
+    // The decomposition is the claim owner's own (public, owned by the world
+    // group that owns the public claim), so migration 476 counts it; only the
+    // child stays private to `group`. A group-owned edge here would be foreign
+    // to the public claim under 476 and inert for every viewer.
+    let world = fixture::world_group(&pool).await;
     sqlx::query(
-        "UPDATE edges SET visibility = 'group', owner_group_id = $2, co_owner_group_id = NULL \
+        "UPDATE edges SET visibility = 'public', owner_group_id = $2, co_owner_group_id = NULL \
          WHERE id = $1",
     )
     .bind(edge)
-    .bind(group)
+    .bind(world)
     .execute(&pool)
     .await
-    .expect("make the decomposition private");
+    .expect("set the decomposition to the claim owner's own group");
 
     let url = fixture::database_url_for(&pool).await;
     let scoped = epigraph_db::ScopedPool::connect_downgraded_for_tests(

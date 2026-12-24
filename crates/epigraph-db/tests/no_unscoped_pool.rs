@@ -1009,7 +1009,10 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 38 -> 36 (backlog 75d6dd3c): `create_analysis` writes on the caller's
 /// stamped transactions (`routes/crud.rs` 2 -> 0, key DELETED:
 /// `HIGH_WATER_FILES` falls by one with it).
-const HIGH_WATER: usize = 36;
+/// 36 -> 35 (backlog 02962931): `revoke_claim_signature` runs on the caller's
+/// `AppState::write_as` transaction (`routes/revoke_signature.rs` 1 -> 0, key
+/// DELETED: `HIGH_WATER_FILES` falls by one with it).
+const HIGH_WATER: usize = 35;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1099,7 +1102,8 @@ const HIGH_WATER: usize = 36;
 /// 19 -> 18 when `routes/timeline.rs` reached zero (backlog 02b9337d).
 /// 18 -> 17 when `routes/perspective.rs` reached zero.
 /// 17 -> 16 when `routes/crud.rs` reached zero (backlog 75d6dd3c).
-const HIGH_WATER_FILES: usize = 16;
+/// 16 -> 15 when `routes/revoke_signature.rs` reached zero (backlog 02962931).
+const HIGH_WATER_FILES: usize = 15;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1392,7 +1396,9 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `EdgeRepository::claim_edges_for_reasoning` ({EDGE_VISIBILITY:e}), and the
     // handler took a `ViewerExtractor`. Pinned by
     // `epigraph-api/tests/reasoning_analyze_scoped_read.rs`.
-    ("routes/revoke_signature.rs", 1),
+    // `routes/revoke_signature.rs` was 1 and is GONE, not zeroed (backlog
+    // 02962931): the revocation runs on `AppState::write_as` through migration
+    // 477's `epigraph_revoke_claim_signature`.
     // `routes/search.rs` was 6 and is GONE, not zeroed: PR-29, conversion shard
     // 3. Two of the six were inline `sqlx::query*` statements in the handler
     // rather than repo calls; both kept their SQL where it was and changed only

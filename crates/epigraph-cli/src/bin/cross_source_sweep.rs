@@ -69,10 +69,9 @@ struct Args {
 
     /// Post-write drain mode: scan only current claims that have never been
     /// scanned (`last_match_scan_at IS NULL`), were created within `--window`,
-    /// have an embedding, carry no status label (`status`, `telemetry` and the
-    /// novelty gate's status-claim labels) and pass the matcher's eligibility
-    /// gate (`[matcher.eligibility]`), oldest first. Same matcher, verifier, policy and
-    /// stamping as the default sweep.
+    /// have an embedding, carry no status label (`status` or `telemetry`) and
+    /// pass the matcher's eligibility gate (`[matcher.eligibility]`), oldest
+    /// first. Same matcher, verifier, policy and stamping as the default sweep.
     #[arg(long)]
     recent: bool,
 

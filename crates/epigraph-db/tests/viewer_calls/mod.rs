@@ -539,7 +539,7 @@ fn classify(ty: &str, surface: &Surface, exec: &[String]) -> Kind {
 
 /// `struct name -> [(field, flattened type)]` for every braced struct in
 /// `code` (the code view). A fn can receive its viewer inside one of these and
-/// destructure it (`let UnitContext { server, viewer, .. } = *ctx;`), which a
+/// destructure it (`let ReporterAuthority { server, viewer, .. } = *self;`), which a
 /// scan of parameter types alone does not see.
 pub type Structs = BTreeMap<String, Vec<(String, String)>>;
 

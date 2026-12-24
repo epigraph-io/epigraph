@@ -529,7 +529,8 @@ class LightPlan(unittest.TestCase):
         self.assertFalse(entry["save"])
         self.assertEqual(json.loads(entry["targets"]), {p: sorted(t) for p, t in ts.LIGHT_TARGETS.items()})
         self.assertEqual(
-            d["run"], {"test-shard": True, "test-extra": False, "lint-features": False, "python": False}
+            d["run"],
+            {"test-shard": True, "test-extra": False, "lint-features": False, "python": False, "kanban": False},
         )
 
     def test_a_light_head_is_light_whatever_it_changes(self):
@@ -570,8 +571,9 @@ class LightPlan(unittest.TestCase):
 
     def test_the_gate_passes_a_light_run_and_fails_a_red_ratchet(self):
         # The run flags the planner gives a light head, and the results a
-        # light run reports: the `python` job is skipped there (LIGHT PLAN in
-        # ci.yml) and the gate, which needs it, must accept that skip.
+        # light run reports: the `python` and `kanban` jobs are skipped there
+        # (LIGHT PLAN in ci.yml) and the gate, which needs them, must accept
+        # that skip.
         run = json.dumps(pr_plan(["docs/x.md"], GITHUB_HEAD_REF=self.LIGHT_HEAD)["run"])
 
         def needs(shard):
@@ -581,6 +583,7 @@ class LightPlan(unittest.TestCase):
                 "test-extra": {"result": "skipped"},
                 "lint-features": {"result": "skipped"},
                 "python": {"result": "skipped"},
+                "kanban": {"result": "skipped"},
             }
 
         self.assertEqual(ts.gate(needs("success")), [])
@@ -815,16 +818,59 @@ class Workflow(unittest.TestCase):
         # commit-message-lint is in it so that the required `test` check
         # blocks a merge on an error-class message finding (backlog ad3001f9),
         # and `python` so that it blocks one on a red Python suite (backlog
-        # 4ea6edba).
-        self.assertEqual(set(gate["needs"]),
-                         {"plan", "test-shard", "test-extra", "lint-features", "commit-message-lint", "python"})
-        # It runs on every event (no `if:`), so the gate's "a job the plan
-        # does not gate must succeed" rule applies to it.
-        self.assertNotIn("if", self.jobs["commit-message-lint"])
+        # 4ea6edba); `lint`, `secrets` and `kanban` likewise (backlog
+        # 360374dc). Everything but the advisory jobs is in it, so a new
+        # blocking job cannot be left out unnoticed.
+        advisory = {n for n, j in self.jobs.items() if j.get("continue-on-error") is True}
+        self.assertEqual(advisory, {"audit", "layout-digest-arm64"})
+        self.assertEqual(set(gate["needs"]), set(self.jobs) - advisory - {"test"})
+        # These run on every event (no `if:`), so the gate's "a job the plan
+        # does not gate must succeed" rule applies to them.
+        for job in ("commit-message-lint", "lint", "secrets"):
+            self.assertNotIn("if", self.jobs[job], job)
+            self.assertNotIn("needs", self.jobs[job], job)
         run = " ".join(s.get("run", "") for s in gate["steps"])
         self.assertIn("test-shard.py gate", run)
         env = [s for s in gate["steps"] if "run" in s][0]["env"]
         self.assertEqual(env["NEEDS"], "${{ toJSON(needs) }}")
+
+    def test_any_blocking_job_that_fails_fails_the_gate(self):
+        # ci.yml's job graph run through the gate, on a full, an affected and
+        # a light plan: green when every job did what the plan asked, red when
+        # any single blocking one (a secret scan finding, a clippy error)
+        # failed. The gate sees only the jobs in its `needs`, as on GitHub.
+        blocking = [n for n, j in self.jobs.items() if n != "test" and j.get("continue-on-error") is not True]
+        self.assertIn("secrets", blocking)
+
+        def verdict(results):
+            return ts.gate({n: results[n] for n in self.jobs["test"]["needs"]})
+
+        light = {"GITHUB_HEAD_REF": LightPlan.LIGHT_HEAD}
+        for env in ({"GITHUB_EVENT_NAME": "push"}, {}, light):
+            d = pr_plan(["crates/epigraph-api/src/lib.rs"], **env)
+            green = {n: {"result": "success" if d["run"].get(n, True) else "skipped"} for n in blocking}
+            green["plan"]["outputs"] = {"run": json.dumps(d["run"])}
+            self.assertEqual(verdict(green), [], d["mode"])
+            for job in blocking:
+                for result in ("failure", "cancelled"):
+                    red = {**green, job: {**green[job], "result": result}}
+                    self.assertTrue(verdict(red), (d["mode"], job, result))
+
+    def test_a_light_run_never_reports_as_the_required_check(self):
+        # Main's branch rule requires the check named `test`. Only the gate
+        # job may carry that name, and in a light run it carries another one.
+        self.assertEqual(
+            self.jobs["test"]["name"],
+            "${{ needs.plan.outputs.mode == 'light' && 'test (light plan)' || 'test' }}",
+        )
+        for name, job in self.jobs.items():
+            if name != "test":
+                self.assertNotEqual(job.get("name", name).strip().lower(), "test", name)
+        # The name reads the plan's `mode` output, which is `light` for these
+        # heads whatever the pull request's base is.
+        for base in ("main", "integration/x", ""):
+            d = pr_plan(["docs/x.md"], GITHUB_HEAD_REF=LightPlan.LIGHT_HEAD, GITHUB_BASE_REF=base)
+            self.assertEqual(d["mode"], "light", base)
 
     def test_the_python_job_is_a_gate_not_advisory(self):
         # Promoted from advisory once it was green on main (backlog 4ea6edba):

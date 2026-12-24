@@ -121,7 +121,10 @@ SQLX_OFFLINE=true cargo build --release --locked \
 
 Add `--features epigraph-api/tls` to that command if the API terminates TLS
 itself (step 8). The build needs Rust 1.88 or newer, `pkg-config` and the
-OpenSSL headers; see the quickstart's prerequisites. Build every binary you
+OpenSSL headers; see the quickstart's prerequisites. `rust-toolchain.toml`
+makes rustup use the stable toolchain here. Check that `rustc --version`, run in
+the checkout, prints no `-nightly`: a nightly build compiles code affected by
+RUSTSEC-2026-0620 (`docs/audits/curve25519-dalek-5.md`). Build every binary you
 deploy from the same commit. Several deploy orders below depend on it.
 
 **Check:** the newest file in `migrations/` is embedded in the build. See
@@ -670,7 +673,6 @@ For the others, anything else is off.
 | `EPIGRAPH_MCP_RECONNECT_SECS` | `30` | Period of the federation health timer: an unhealthy extension is re-dialled, a healthy one has its tool list re-read (and is demoted if it no longer answers). |
 | `EPIGRAPH_MCP_EXTENSION_CALL_TIMEOUT_SECS` | `300` | Longest a proxied federated `tools/call` may take before the gateway abandons it and answers the caller with a timeout. |
 | `EPIGRAPH_MCP_TOKEN_EXCHANGE_URL` | unset | The kernel's absolute `/oauth/token` URL (https, or http to a loopback host; anything else is a boot error). An http URL naming `localhost` is dialled as `127.0.0.1`, never resolved. A loopback URL is dialled directly, whatever proxy the environment names; a remote https URL keeps the environment's proxy settings. Every federated `tools/call` exchanges the caller's bearer there for a token of at most five minutes whose audience is the extension's name, and forwards only that; the caller's own bearer never reaches an extension. Unset with extensions mounted: every federated call is refused (warned at boot). The extension must accept `aud = <its name>`. |
-| `EPIGRAPH_MCP_PROFILE_ROOT`, `EPIGRAPH_MCP_PROFILE_PIN`, `EPIGRAPH_LABEL_DEDUP_INDEX_FAMILIES` | unset | Label-dedup tool configuration (`crates/epigraph-mcp/src/tools/label_dedup.rs`). |
 | `EPIGRAPH_MCP_STDIO_DRAIN_SECS` | `120` | stdio, the HTTP listener, and the operator `ingest-document` CLI. After the client disconnects (or, for the CLI, after its walk returns), how long the process waits for work its tools detached (a `queued` document ingest, post-commit embedding) before exiting. On the HTTP listener it bounds the whole stop after SIGTERM or SIGINT, from the signal: the listener stops accepting, gives open requests up to 10 s, ends the MCP sessions still open (which closes a client's open SSE stream), then waits for that work. A connected client's stream therefore holds every restart for about 10 s, during which new connections are refused. Keep the unit's `TimeoutStopSec` above it (plus a few seconds), or systemd kills the process mid-drain. `0` exits at once and abandons that work. |
 | `EPIGRAPH_MCP_SIGNING_KEY_RECHECK_SECS` | `30` | How often, in seconds, the running server re-checks that the claim and edge verifiers still admit its signing key (clamped to 1..=300), on every transport. A key no longer admitted (revoked, rotated out, window closed), or whose recorded window ends within 5 s, logs the reason and exits 1 at once, without draining detached work. In the separate-signing-key mode the key is watched from boot (boot already refused an inadmissible one). With `--agent-key` there is no boot check: a key not admitted at startup is logged (WARN, "do not admit this signing key") and the server keeps serving, and the watch stops it only once a key it saw admitted loses admission, so after such a stop a restart on the same key serves again. To rotate, register the new key and restart onto it before retiring the old one, as for the API. |
 | `EPIGRAPH_MCP_LOG_PAYLOADS` | off | Lifts the INFO cap on `rmcp` logging, which then writes request and result bodies to the log. Local debugging only. |
@@ -744,6 +746,7 @@ at a time.
 | `EPIGRAPH_ORCHESTRATOR_KEY_FILE` | `ingest_git --pr-ingest` (when `--orchestrator-key-file` is not given) | unset | A file holding the orchestrator agent's own Ed25519 seed as 64 hex characters (mode 0600). It is read before any network call and signs the PR node when the PR's orchestrator is that key's agent, as `EPIGRAPH_REQUIRE_SIGNATURES` needs. Unset, or a key whose agent is not the PR's orchestrator, leaves the PR node unsigned with a warning; it is then refused where `EPIGRAPH_REQUIRE_SIGNATURES` is on. |
 | `API_ENDPOINT` | `embed_bridge` | `http://localhost:8080` | The API's base URL for that CLI. |
 | `NLI_SERVICE_URL` | `NliClient::from_env` (`epigraph-cli`, `enrichment::nli_client`) | unset | The URL of an NLI classification service, which is POSTed `{premise, hypothesis}`. Read by `atom_faithfulness_audit`, which refuses to run without it (step 10's maintenance jobs). Point it at `services/nli` running the real model, not `NLI_STUB=1`. The client sets no request timeout, so bound the run with the unit's `TimeoutStartSec=`. |
+| `NLI_SERVICE_TOKEN` | `NliClient::from_env` (`epigraph-cli`) and `scripts/lib/nli_stance.py`; also the `services/nli` service itself | unset | The bearer token of that service: the same random value in the service's environment and in each client's (`openssl rand -hex 32`). The service scores nothing without it: it answers 503 when it has none and 401 to a request that does not carry it. The clients send it when it is set, so keep `NLI_SERVICE_URL` on the loopback or on `https://`. |
 
 ## 4. Database migrations
 
@@ -1082,9 +1085,8 @@ the `unmark_duplicate` CLI and `backfill_evidence_type` require
 work.
 
 - An un-mark has no deferred form. The `unmark_duplicate` CLI is the only
-  process that completes one: MCP `unmark_duplicate`, HTTP
-  `POST /api/v1/claims/:id/undedup` and `revert_label_dedup` with marks refuse
-  on a request server.
+  process that completes one: MCP `unmark_duplicate` and HTTP
+  `POST /api/v1/claims/:id/undedup` refuse on a request server.
 - `drain_jobs` also refuses a connection that does not satisfy
   `epigraph_bypass()`, whether or not row security is active yet.
 - Each timer and the sweep take their own session advisory lock, so a
@@ -1516,6 +1518,7 @@ undocumented, not anonymous.
 | `POST /api/v1/ingest/paper`, `POST /api/v1/ingest/paper-url` | `claims:admin` | **403**. With the scope, a `source` that is not an arXiv id or arXiv DOI is **400** and an unknown body field (such as the removed `output_dir`) is **422**, before any file is written. |
 | `POST /api/v1/analyze/unconstrained` | `claims:admin` | **403**, checked before the body is parsed, so no provider call is made. |
 | `POST /api/v1/groups`, `POST /api/v1/communities` | `groups:write` | 403 |
+| `POST /api/v1/rulings/docket/:item_id/ruling` | `claims:write` **and** a registered human operator's own token | **403** for an agent client's token (even one naming the operator), a delegated run token, and a person not registered with `epigraph-operator register-human-operator`. The dossier route asks for `claims:write` only. |
 | `POST`/`DELETE /api/v1/groups/:id/members`, `POST /api/v1/communities/:id/members` | `groups:admin` **and** live membership | 403 |
 | `DELETE /api/v1/communities/:id/members/:perspective_id` | `groups:admin` **and** live membership, or the caller's own perspective | 403 |
 
@@ -1761,14 +1764,43 @@ separate feed, and an event in one is not implied to be in the other. A
 subscriber that must not miss claims should reconcile against the API
 rather than rely on webhooks alone.
 
-To reconcile, page with the `(since, after_id)` cursor: both surfaces take it
-and return `next_cursor` to pass back, and both take `group_id` (one of the
-caller's own groups) to narrow to events naming that group's readable claims.
-The cursor is not commit-ordered: an event that commits after a later-started
-one can land behind a cursor that has already moved past it. A consumer that
-must not miss events re-reads 300 seconds (`EVENTS_SINCE_OVERLAP_SECS`) behind
-its cursor and dedupes by event id. A write transaction longer than that
-window can still be missed.
+To reconcile, page with the `after` cursor: start with `after=start` (the
+whole log) or `after=now` (only what comes next), then pass each response's
+`next_cursor`, an opaque string, back as `after`. Each event the caller may
+read is served exactly once, even while others write, and the cursor can be
+stored across a consumer's restart (not across a database restore, below).
+Both surfaces also take `group_id` (one of the caller's own groups) to narrow to
+events naming that group's readable claims.
+
+* **`caught_up` says when to wait, not the page's length.** One page examines at
+  most 2,000 events (`EventRepository::LOG_SCAN_BUDGET`), so with a filter that
+  matches little a page can be short or empty long before the end. While
+  `caught_up` is `false`, page again at once from `next_cursor`. When it is
+  `true`, everything released so far has been read; newer events may still be
+  waiting behind an open write transaction (next point).
+* **An event passed over while hidden is not served later.** If the claim or
+  edge it names becomes readable to the consumer after the cursor has passed,
+  only a new pass from `after=start` delivers it.
+* **A long write transaction delays the feed.** An event is served only once
+  every older write transaction in the database CLUSTER (any database) has
+  ended. If the feed stands still while events are written, look for the
+  oldest one: `SELECT pid, datname, state, xact_start, backend_xid FROM
+  pg_stat_activity WHERE backend_xid IS NOT NULL ORDER BY age(backend_xid)
+  DESC LIMIT 5`, and `SELECT * FROM pg_prepared_xacts`.
+* **A restore that loses commits voids every cursor.** After point-in-time
+  recovery, an older backup, or failover to a standby that was behind, restart
+  every consumer from `after=start` and drop repeats by event id. Do this even
+  if no consumer reports an error: a cursor ahead of the log is refused only
+  until the transaction counter catches up with it, and from then on it skips
+  events silently. After a `pg_dump` is restored into a different cluster, also
+  repair the rows as the header of `migrations/478_events_written_xact.sql`
+  says.
+
+The older `(since, after_id)` cursor is not commit-ordered: an event that
+commits after a later-started one can land behind a cursor that has already
+moved past it. A consumer that stays on it re-reads 300 seconds
+(`EVENTS_SINCE_OVERLAP_SECS`) behind its cursor and dedupes by event id. A
+write transaction longer than that window can still be missed.
 
 ### Webhook egress guard
 

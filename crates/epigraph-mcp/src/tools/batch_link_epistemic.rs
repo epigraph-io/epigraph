@@ -24,8 +24,12 @@
 //!   one exception keeps that equality: a sequential call reads its source's
 //!   cache as the earlier calls left it, so a row whose source is a target an
 //!   earlier row wired has that source refolded first.
+//! - **Rows are written in target-id order** ([`write_order`]), since every
+//!   wire locks its target until the batch commits: two batches over the same
+//!   targets take them in one order. The results are reported by input index.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use rmcp::model::*;
 use sqlx::Acquire as _;
@@ -99,6 +103,58 @@ struct ValidRow {
     index: usize,
     link: CheckedLink,
     risk: Option<PartialContradictionRisk>,
+}
+
+/// The order the valid rows are written in, as positions in `rows`: by target
+/// id, except that two rows keep their input order when one reads the claim
+/// the other writes (the source of one is the target of the other), because a
+/// sequential caller's wire reads its source's belief as the rows before it
+/// left it. A symmetric edge may be wired in either direction, so both its
+/// ends count as read and as written.
+///
+/// A chain can therefore still put a higher target before a lower one.
+fn write_order(links: &[&CheckedLink]) -> Vec<usize> {
+    fn ends(link: &CheckedLink) -> [(Uuid, Uuid); 2] {
+        let forward = (link.source_id, link.target_id);
+        if is_symmetric_link(&link.relationship) {
+            [forward, (link.target_id, link.source_id)]
+        } else {
+            [forward, forward]
+        }
+    }
+    let depends = |a: &CheckedLink, b: &CheckedLink| {
+        ends(a).iter().any(|(source, target)| {
+            ends(b).iter().any(|(other_source, other_target)| {
+                source == other_target || target == other_source
+            })
+        })
+    };
+    let mut waits_for = vec![0_usize; links.len()];
+    let mut releases: Vec<Vec<usize>> = vec![Vec::new(); links.len()];
+    for (later, b) in links.iter().enumerate() {
+        for (earlier, a) in links[..later].iter().enumerate() {
+            if depends(a, b) {
+                waits_for[later] += 1;
+                releases[earlier].push(later);
+            }
+        }
+    }
+    let key = |i: usize| Reverse((links[i].target_id, i));
+    let mut ready: BinaryHeap<_> = (0..links.len())
+        .filter(|&i| waits_for[i] == 0)
+        .map(key)
+        .collect();
+    let mut order = Vec::with_capacity(links.len());
+    while let Some(Reverse((_, i))) = ready.pop() {
+        order.push(i);
+        for &next in &releases[i] {
+            waits_for[next] -= 1;
+            if waits_for[next] == 0 {
+                ready.push(key(next));
+            }
+        }
+    }
+    order
 }
 
 /// The touched targets whose refold is still due, in first-touched order.
@@ -367,9 +423,11 @@ pub async fn batch_link_epistemic(
     let key = server.edge_signing_key().await?;
     let mut due = DueRefolds::default();
     let mut refolds = 0_usize;
-    let mut touched: Vec<Uuid> = Vec::new();
+    // Each touched target with the first input row that touched it.
+    let mut touched: HashMap<Uuid, usize> = HashMap::new();
     let mut warned: Vec<PartialContradictionRisk> = Vec::new();
-    for v in &valid {
+    let links: Vec<&CheckedLink> = valid.iter().map(|v| &v.link).collect();
+    for v in write_order(&links).into_iter().map(|i| &valid[i]) {
         // `per_edge` writes each row in its own SAVEPOINT so a refused row
         // rolls back alone. `all_or_nothing` writes on the transaction itself:
         // any failure there drops the whole transaction, so a per-row
@@ -394,9 +452,8 @@ pub async fn batch_link_epistemic(
                 }
                 if let Some(id) = written.due {
                     due.mark(id);
-                    if !touched.contains(&id) {
-                        touched.push(id);
-                    }
+                    let first = touched.entry(id).or_insert(v.index);
+                    *first = v.index.min(*first);
                 }
                 if let Some(risk) = &v.risk {
                     warned.push(risk.clone());
@@ -438,8 +495,10 @@ pub async fn batch_link_epistemic(
         }
     }
 
+    let mut touched: Vec<(usize, Uuid)> = touched.into_iter().map(|(id, i)| (i, id)).collect();
+    touched.sort_unstable();
     let mut targets = Vec::with_capacity(touched.len());
-    for id in touched {
+    for (_, id) in touched {
         targets.push(BatchLinkEpistemicTarget {
             claim_id: id.to_string(),
             belief: read_target_belief(&mut tx, viewer, id).await?,
@@ -485,4 +544,60 @@ pub async fn batch_link_epistemic(
         results,
         targets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(rows: &[(u128, u128, &str)]) -> Vec<usize> {
+        let links: Vec<CheckedLink> = rows
+            .iter()
+            .map(|(source, target, relationship)| CheckedLink {
+                source_id: Uuid::from_u128(*source),
+                target_id: Uuid::from_u128(*target),
+                relationship: (*relationship).to_string(),
+                properties: None,
+            })
+            .collect();
+        write_order(&links.iter().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn independent_rows_are_written_by_target_id_then_input_order() {
+        let rows = [
+            (101, 3, "supports"),
+            (102, 1, "supports"),
+            (103, 3, "refutes"),
+            (104, 2, "supports"),
+        ];
+        assert_eq!(order(&rows), [1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn a_row_that_reads_an_earlier_rows_target_comes_after_it() {
+        // Row 1 reads claim 9, which row 0 writes; row 2 is free to go first.
+        let rows = [
+            (101, 9, "supports"),
+            (9, 1, "supports"),
+            (102, 2, "supports"),
+        ];
+        assert_eq!(order(&rows), [2, 0, 1]);
+    }
+
+    #[test]
+    fn a_row_that_reads_a_claim_a_later_row_writes_stays_before_it() {
+        let rows = [(1, 9, "supports"), (101, 1, "supports")];
+        assert_eq!(order(&rows), [0, 1]);
+    }
+
+    #[test]
+    fn a_symmetric_row_counts_both_its_ends_as_written() {
+        // `contradicts` may be wired into either end, so row 1, which reads
+        // the first row's SOURCE, waits for it too.
+        let rows = [(8, 9, "contradicts"), (8, 1, "supports")];
+        assert_eq!(order(&rows), [0, 1]);
+        let directed = [(8, 9, "supports"), (8, 1, "supports")];
+        assert_eq!(order(&directed), [1, 0]);
+    }
 }

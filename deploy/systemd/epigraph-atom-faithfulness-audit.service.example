@@ -14,10 +14,11 @@
 # `epigraph::telemetry` target).
 #
 # The environment file (0600, owned by root) holds MAINTENANCE_DATABASE_URL,
-# DATABASE_URL (the same database) and NLI_SERVICE_URL, the `POST /nli`
+# DATABASE_URL (the same database), NLI_SERVICE_URL, the `POST /nli`
 # endpoint of services/nli running the real model (never an NLI_STUB=1
-# service: its verdicts mean nothing here). Without NLI_SERVICE_URL the run
-# refuses and exits 1.
+# service: its verdicts mean nothing here), and NLI_SERVICE_TOKEN, that
+# service's bearer token. Without NLI_SERVICE_URL the run refuses and exits 1;
+# with a missing or wrong token every request errors, which also exits 1.
 #
 # As shipped this is a DRY RUN: it reports and writes nothing. Calibrate
 # first: run it for some days, compare the contradicted and unsupported

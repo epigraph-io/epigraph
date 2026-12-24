@@ -28,12 +28,8 @@ macro_rules! novelty_threshold_doc {
              corroboration.refused says why. A match in [threshold, 0.15) still inserts but \
              is labeled 'near-duplicate'. Set to 0.0 to always insert (escape hatch) — the \
              0.15 near-duplicate label still applies. Not needed for recurring status \
-             reports: a claim labelled status or telemetry, the generic status labels, or \
-             with one of the legacy product labels gen-status, generator-summary, \
-             review-status, revise-status, research-scan, norcal-rfp-gen-status, \
-             norcal-rfp-review-status, norcal-rfp-revise-status, norcal-rfp-dedup-status, \
-             grant-gen-status, grant-run-status, grant-dedup-status or journal-status (kept \
-             until their reporters relabel to status) is never deduplicated by this gate \
+             reports: a claim labelled status or telemetry (exact match, any other labels \
+             alongside) is never deduplicated by this gate \
              (as if 0.0 were passed), so successive runs that differ only in numbers and \
              dates each persist as their own claim."
         )
@@ -2533,7 +2529,7 @@ impl BatchLinkMode {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BatchLinkEpistemicParams {
     #[schemars(
-        description = "The edges, 1 to 1000, each {source_claim_id, target_claim_id, relationship, properties?} exactly as link_epistemic takes them, written in input order on one transaction. Before any write every row is checked; a row is rejected, with link_epistemic's text for the same request, for a missing or unreadable claim, an invalid relationship or spelling, a self-loop, a reserved property key, a refused compound contradiction target, a repeat of an earlier row (contradicts / corroborates in both directions is one edge) or a shifted_to pair in both directions. The response is {mode, dry_run, committed, totals {requested, created, existing, rejected, failed, belief_wired, refolds}, results (one per edge in input order: status created / existing / rejected / failed, and link_epistemic's edge_id, owned_by_caller, belief_wired, belief_wired_reason, belief_target_claim_id, partial_contradiction_risk, or error), targets (each recomputed claim's belief after the batch)}. Each touched target's belief is recomputed once, after its last edge (earlier only when a later edge reads it as its source), so the result equals the same link_epistemic calls made one by one."
+        description = "The edges, 1 to 1000, each {source_claim_id, target_claim_id, relationship, properties?} exactly as link_epistemic takes them, written on one transaction in target-id order (a row that reads another row's target keeps its input order with it). Before any write every row is checked; a row is rejected, with link_epistemic's text for the same request, for a missing or unreadable claim, an invalid relationship or spelling, a self-loop, a reserved property key, a refused compound contradiction target, a repeat of an earlier row (contradicts / corroborates in both directions is one edge) or a shifted_to pair in both directions. The response is {mode, dry_run, committed, totals {requested, created, existing, rejected, failed, belief_wired, refolds}, results (one per edge in input order: status created / existing / rejected / failed, and link_epistemic's edge_id, owned_by_caller, belief_wired, belief_wired_reason, belief_target_claim_id, partial_contradiction_risk, or error), targets (each recomputed claim's belief after the batch)}. Each touched target's belief is recomputed once, after its last edge (earlier only when a later edge reads it as its source), so the result equals the same link_epistemic calls made one by one."
     )]
     pub edges: Vec<BatchLinkEpistemicEdge>,
 
@@ -3462,7 +3458,12 @@ pub struct ListEventsParams {
     pub group_id: Option<String>,
 
     #[schemars(
-        description = "Cursor (RFC 3339 timestamp): return the OLDEST events at or after it, oldest first, instead of the newest. To resume, pass back the response's next_cursor (since and after_id). The cursor is not commit-ordered: a consumer that must not miss events re-reads an overlap window (5 minutes) behind since and dedupes by event id."
+        description = "Resumable cursor that serves each event you may read exactly once, oldest first, even while others are writing. Pass 'start' (from the oldest event) or 'now' (no events, only a cursor for what comes next), then each response's next_cursor (an opaque string) unchanged; it survives a restart. While the response's caught_up is false, page again at once, even if the page is short or empty; when it is true, poll again later. Newer events may still be waiting: each is released once every older write transaction in the database cluster has ended. After a database restore, start again from 'start' and drop repeats by event id. An event hidden from you when the cursor passes it is not served later, even if what it names becomes readable: start again from 'start' to get it. Each call logs one event you can read, so without an `event_type` filter use a limit well above 1. Order is by writing transaction, not created_at. Cannot be combined with since or after_id."
+    )]
+    pub after: Option<String>,
+
+    #[schemars(
+        description = "Time cursor (RFC 3339 timestamp): return the OLDEST events at or after it, oldest first, instead of the newest. To resume, pass back the response's next_cursor (since and after_id). It is not commit-ordered and can miss an event that commits late: use after to follow the log, or re-read an overlap window (5 minutes) behind since and dedupe by event id."
     )]
     pub since: Option<String>,
 
@@ -4382,155 +4383,6 @@ pub struct RecomputeBeliefsParams {
     )]
     #[serde(default)]
     pub offset: Option<i64>,
-}
-
-// ── Label-family dedup (plan / apply / probe) ──
-
-/// One would-be claim a writer asks `probe_label_dedup` about.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct LabelDedupCandidateParam {
-    #[schemars(description = "Caller-chosen key, echoed back with the verdict")]
-    pub key: String,
-    #[schemars(description = "The content the writer is about to file")]
-    pub content: String,
-    #[schemars(description = "The labels the writer is about to file it with")]
-    #[serde(default)]
-    pub labels: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct PlanLabelDedupParams {
-    #[schemars(
-        description = "STDIO ONLY. Path of the dedup profile file: absolute under, or relative to, the profile root this server was started with (EPIGRAPH_MCP_PROFILE_ROOT). Refused over HTTP, when no root is set, outside the root, through a symlink, or when it is not a regular file. Exactly one of profile_path / profile_json / profile_claim_id."
-    )]
-    pub profile_path: Option<String>,
-    #[schemars(
-        description = "HTTP ONLY. The dedup profile as inline JSON text (schema label-dedup-profile/v2). Refused on stdio. Exactly one of profile_path / profile_json / profile_claim_id."
-    )]
-    pub profile_json: Option<String>,
-    #[schemars(
-        description = "Id of a claim whose content is the dedup profile's exact bytes (a profile stored in the graph). Read as you: a claim you cannot read is PROFILE_NOT_FOUND, like a missing one. Its bytes must hash to profile_hash. Over HTTP always accepted; on stdio only when this server was started with a pin (EPIGRAPH_MCP_PROFILE_PIN), else PROFILE_CLAIM_REFUSED. The plan reports it in profile_source. Exactly one of profile_path / profile_json / profile_claim_id."
-    )]
-    pub profile_claim_id: Option<String>,
-    #[schemars(
-        description = "REQUIRED. BLAKE3 (hex) of the exact profile bytes; a profile that hashes differently is refused (PROFILE_HASH_MISMATCH). On stdio it must also equal the pin this server was started with (EPIGRAPH_MCP_PROFILE_PIN) when one is set."
-    )]
-    pub profile_hash: String,
-    #[schemars(description = "Run tag substituted into {run_tag}; must be a valid label")]
-    pub run_tag: String,
-    #[schemars(
-        description = "YYYY-MM-DD. Required by the closeout and lifecycle sections; never defaulted to today"
-    )]
-    pub as_of: Option<String>,
-    #[schemars(
-        description = "Sections to plan: any of hygiene, dedup, closeout, lifecycle, signal_dedup. Default [hygiene, dedup]"
-    )]
-    #[serde(default)]
-    pub sections: Vec<String>,
-    #[schemars(
-        description = "Most claims read per family (default and server cap 5000; a larger value is clamped and the clamp reported). A family larger than this is reported truncated, and apply refuses a truncated plan."
-    )]
-    pub max_claims: Option<i64>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct ApplyLabelDedupParams {
-    #[schemars(description = "As plan_label_dedup (stdio only)")]
-    pub profile_path: Option<String>,
-    #[schemars(description = "As plan_label_dedup (HTTP only)")]
-    pub profile_json: Option<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    pub profile_claim_id: Option<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    pub profile_hash: String,
-    #[schemars(description = "As plan_label_dedup")]
-    pub run_tag: String,
-    #[schemars(description = "As plan_label_dedup")]
-    pub as_of: Option<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    #[serde(default)]
-    pub sections: Vec<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    pub max_claims: Option<i64>,
-    #[schemars(
-        description = "REQUIRED. The plan_hash of the plan you reviewed. Apply re-plans from live state with the same arguments and refuses with PLAN_DRIFT, writing nothing, when the hash differs."
-    )]
-    pub plan_hash: String,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct ProbeLabelDedupParams {
-    #[schemars(description = "As plan_label_dedup (stdio only)")]
-    pub profile_path: Option<String>,
-    #[schemars(description = "As plan_label_dedup (HTTP only)")]
-    pub profile_json: Option<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    pub profile_claim_id: Option<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    pub profile_hash: String,
-    #[schemars(description = "At most 100 would-be claims to classify")]
-    pub candidates: Vec<LabelDedupCandidateParam>,
-    #[schemars(
-        description = "Also match against closed lifecycle signals (verdict match_only). Default false"
-    )]
-    #[serde(default)]
-    pub include_closed_signals: bool,
-    #[schemars(description = "As plan_label_dedup")]
-    pub max_claims: Option<i64>,
-}
-
-/// One label change an apply committed, as `apply_label_dedup` returned it.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct AppliedLabelChangeParam {
-    pub unit: String,
-    pub claim_id: String,
-    #[serde(default)]
-    pub labels_added: Vec<String>,
-    #[serde(default)]
-    pub labels_removed: Vec<String>,
-}
-
-/// One duplicate an apply marked, as `apply_label_dedup` returned it.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct AppliedMarkParam {
-    pub unit: String,
-    #[schemars(description = "The marked duplicate")]
-    pub dup: String,
-    #[schemars(description = "The claim it was marked a duplicate of")]
-    pub canonical: String,
-    #[schemars(description = "The matching tier, as the apply returned it")]
-    pub rule: String,
-    #[serde(default)]
-    pub matched_on: String,
-    #[schemars(
-        description = "The identity edge the mark wrote; when given, a claim marked again since (a new edge) is not un-marked"
-    )]
-    #[serde(default)]
-    pub identity_edge: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct RevertLabelDedupParams {
-    #[schemars(description = "applied_units from the apply_label_dedup response, verbatim")]
-    #[serde(default)]
-    pub applied_units: Vec<AppliedLabelChangeParam>,
-    #[schemars(description = "applied_marks from the apply_label_dedup response, verbatim")]
-    #[serde(default)]
-    pub applied_marks: Vec<AppliedMarkParam>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct LabelDedupIndexViewParams {
-    #[schemars(description = "Canonical claim ids (at most 100)")]
-    pub claim_ids: Vec<String>,
-    #[schemars(
-        description = "Cap on the duplicates read across all canonicals (default and server cap 5000); a read that hits it is reported truncated"
-    )]
-    pub max_claims: Option<i64>,
-    #[schemars(
-        description = "Leave out a duplicate whose author has another owner than the canonical's, as the plan does (default true); each one left out is listed in foreign_duplicates_ignored. false returns every duplicate"
-    )]
-    pub same_owner_only: Option<bool>,
 }
 
 /// `docket_list` (Rulings Docket, backlog 3ed8be55).
