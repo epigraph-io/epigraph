@@ -48,6 +48,30 @@ fn requires_dry_run_or_apply() {
     );
 }
 
+/// The arguments of the shipped timer's service parse: with no DSN set the
+/// run stops at the missing database, not at argument misuse.
+#[test]
+fn the_shipped_unit_passes_accepted_arguments() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/systemd/epigraph-cross-source-recent.service.example");
+    let unit = std::fs::read_to_string(&path).unwrap();
+    let exec = unit
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStart="))
+        .expect("ExecStart=");
+    let args: Vec<&str> = exec.split_whitespace().skip(1).collect();
+    assert!(args.contains(&"--recent"), "{args:?}");
+    let out = Command::new(bin_path())
+        .args(&args)
+        .env_remove("DATABASE_URL")
+        .env_remove("MAINTENANCE_DATABASE_URL")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("DATABASE_URL"), "{err}");
+}
+
 #[test]
 fn mutually_exclusive_flags_rejected() {
     let out = Command::new(bin_path())

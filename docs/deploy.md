@@ -515,6 +515,9 @@ neither.
 | Job drain | `drain_jobs` | your choice; one run drains until empty or `--max-runtime` (default 50 min) | Exit 0 drained (or `{"locked": true}`), 1 a job failed or the run could not start, 5 a privatization plan is stranded in `applying` or `reverting` with no job to finish it (the report's `stranded_privatization_plans` names each; reported on every run until it is recovered, see `docs/tenancy.md`, "A plan stranded in `applying` or `reverting`"), 4 pending jobs of a type this run has no handler for are waiting (the report's `pending_unregistered` names each type and its count; typically `embedding_generation` on an instance whose embedding provider may not write `claims.embedding`, which wait until a drain that registers the type runs), 3 out of time with work pending. Treat 4 and 5 as failures (do not add either to `SuccessExitStatus=`). On an instance that will never register the type, run `drain_jobs --cancel-pending <TYPE>` (repeatable): that run sets the type's pending jobs `cancelled`, lists them in `cancelled_unregistered`, and refuses (exit 1, nothing written) a type it has a handler for. For `embedding_generation` this is not a one-off clean-up: since migration 375 (the `claims_enqueue_embedding` outbox trigger) every new claim that commits without a vector enqueues one, so an instance whose provider does not own `claims.embedding` (Jina, or the development mock) must pass `--cancel-pending embedding_generation` on EVERY run, in the unit's `ExecStart=`, or every run exits 4. A run with the flag cancels again just before its end-of-run count and does not count the named type, so a claim that commits while it runs does not turn it into exit 4 (that job is cancelled by the next run). Do not add it on an instance whose provider is OpenAI: there the type has a handler, and every run would exit 1. Cancelling an `embedding_generation` job leaves its claim's `claims.embedding` NULL; `embed_backfill` refills missing vectors, and needs an OpenAI key. `epigraph-cli reembed` does NOT restore them: it writes `embedding_3072`. While the embedding provider is rate limiting, failing, unreachable or refusing the sign-in, `embedding_generation` jobs stay `pending` without using up their attempts: the run stops claiming that type after three such failures in a row (`paused_provider_unavailable` in the report, with the due jobs left waiting), carries on with the other types and exits 1; a later run embeds the claims once the provider answers. A job older than 7 days does use its attempts, and the run that spends the last one sets it `failed` and lists it in `failures` with an error that starts `given up:`; `embed_backfill` then restores that claim's vector. |
 | Belief recompute queue drain | `recompute_claim_belief --from-queue --limit 20000 --disk-path <db data volume> --disk-check-cmd <backup check> --snapshot-dir <wave dir>` (`epigraph-cli`) | every 5 min | Recomputes the cached belief of every claim migration 386's triggers queued (a BBA of the claim, or a belief-moving edge into it, was written) before the run started, oldest first, each in one transaction that deletes exactly the queue rows it took (a write committed meanwhile stays queued for the next run); stdout reports `dequeued:` (claims), `rows:` (queue rows deleted), `busy:` (another transaction held the claim; left queued, not a failure) and `gone:` (the claim was deleted), and `vacated:` (claims whose last cache-owning BBA was retracted, which take the explicit vacuous cache; see the `recompute_claim_belief` bullets below). Exit 2 a claim's recompute failed (it stays queued, so every later run fails on it too until it is fixed: read the claim id from the run's stderr, repair its input or recompute it by list, or drop it from the queue on the maintenance login with `DELETE FROM belief_recompute_queue WHERE claim_id = '<id>'`), 3 the belief-mode check refused (the environment file needs `EPIGRAPH_API_URL`) or a wave record could not be written, 4 the disk gate stopped it. `--snapshot-dir` writes one wave file per run with work (`restore_belief_cache --from <file>` undoes it); nothing prunes them. The queue starts empty at migrate: queue known-stale caches by hand (`INSERT INTO belief_recompute_queue (claim_id, reason) SELECT id, 'operator' FROM claims WHERE ...`, maintenance login). A bulk re-tenant or backfill of BBAs or edges queues every claim it touches (one row per claim per statement), and the following runs refold them all. `--dry-run` prints how many claims are queued. The template's backup check is `epigraph-backup-check`, which reads the file the next row keeps. |
 | Backup status file | `epigraph-backup-status` (a script in `deploy/systemd/`) | every 15 min, as root | Runs `EPIGRAPH_BACKUP_HEALTH_CMD`, your own command that exits 0 only when the last backup succeeded, is recent enough and WAL archiving works, and writes the verdict and the time (nothing else) to `/var/lib/epigraph-backup-status/status`. Exit 1 when unhealthy, when the command takes longer than `EPIGRAPH_BACKUP_HEALTH_TIMEOUT` seconds (default 300) and when none is set. `epigraph-backup-check` then lets a job whose user cannot run that command refuse to write: it exits 1 when the file is missing, malformed, not root's, unhealthy, or older than `--max-age` (default 2700 seconds; keep it above the timer's interval plus the command's time). A backup that turns bad is therefore seen at the next status run, not at once. |
+| Confirmation check | `epigraph-operator verify-confirmations` (`epigraph-cli`) | hourly | Re-verifies every stored passkey confirmation ("The offline confirmation verifier", section 10). Exit 2 on a finding, on every run until it is dealt with, and 1 when it could not check: treat both as failures. Its environment file holds `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` (the maintenance login), `EPIGRAPH_WEBAUTHN_RP_ID` and `EPIGRAPH_WEBAUTHN_ORIGIN`. Run it once by hand before you enable the timer. |
+| Cross-source matching of recent claims | `cross_source_sweep --recent --window 1d --limit 200 --apply` (`epigraph-cli`, built with `--features genai`) | 5 min after the last run ended | Matches each claim written in the last day once it is embedded, and writes `CORROBORATES` and `contradicts` edges for the pairs the LLM verifier approves, without review. Needs an LLM credential (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`) and, for the probes that look for contradicting claims, `OPENAI_API_KEY`; both providers are paid and are sent claim text. A failed run leaves its claims due. Do not schedule it with `--dry-run`: a dry run marks the claims scanned, and an applying sweep then passes over them for seven days (`--count-only` marks nothing). |
+| Corroboration-orphan screen | `epigraph-hallucination-orphans` (a script in `deploy/systemd/`), which runs `epigraph-operator hallucination-screen orphans` | weekly | Writes `orphans-<date>.json`, the confident claims nothing corroborates, to `EPIGRAPH_SCREEN_OUTPUT_DIR` (the template: `/var/lib/epigraph-hallucination-screen`), which must exist and be closed to group and others. `EPIGRAPH_SCREEN_VIEWER` is the agent whose read scope applies: the report quotes the private claims that agent may read. Reads only. Two runs on an unchanged corpus write identical bytes, so the date is in the file name and the report's own `run_date` is always `1970-01-01`; an edge whose validity window closes between two runs still changes the report. Nothing prunes the reports. |
 | Scheduled job enqueue | `enqueue_job --job '{"ClusterGraph":{"resolution":1.0,"retain_runs":3}}' --unique` (`epigraph-cli`) | your choice (e.g. nightly, before a drain) | Validates the job as an `EpiGraphJob` (an unknown or removed kind, a retired kind with no handler (`TruthPropagation`, `ReputationUpdate`, `WebhookNotification`, `DataCleanup`), a stray field and the privatization kinds are refused, nothing written) and enqueues it through `PostgresJobQueue`, the queue `drain_jobs` runs; never `INSERT INTO jobs` by hand. `MAINTENANCE_DATABASE_URL` is required (no fallback). `--unique` writes nothing when a job of the same type is already pending (report `outcome: already_pending`, exit 0); `--dry-run` validates and connects to nothing; the job may come on stdin. Enqueue only a type `drain_jobs` has a handler for (`cluster_graph`), or every drain exits 4. After the drain has run a `ClusterGraph`, name its neighbourhoods with `scripts/label_themes_llm.py --neighborhoods`. |
 | Embedding backfill | `embed_backfill` | as needed | Fills `NULL` claim embeddings and `workflows.goal_embedding`. Needs `OPENAI_API_KEY`. `--space <name>` instead fills a registered local embedding space from a model served on this host's loopback address: claims only, `OPENAI_API_KEY` unused, and exit 1 with nothing written if the local model does not match the space (`docs/architecture/embedding-spaces.md`, "Running a local space"). `--allow-mock` (deterministic mock vectors, for a smoke run) is refused, exit 1 with nothing read or written, unless the database's name ends in `_test` or `EPIGRAPH_ENV=test` is set: a mock vector in a real database is served by recall as a real one and never refilled. |
 | Retention | `prune_recall_events` | daily | Prunes `recall_events` and telemetry `events` past `RECALL_EVENTS_RETENTION_DAYS` (default 90; a value below 1 is refused and nothing is deleted). Runs on a NOSUPERUSER maintenance login only from migration 186 on. |
@@ -526,6 +529,9 @@ Template units ship in
 [`deploy/systemd/`](../deploy/systemd/): `epigraph-cascade-replay.timer.example`,
 `epigraph-jobs-drain.timer.example`, `epigraph-recompute-belief.timer.example`,
 `epigraph-backup-status.timer.example`,
+`epigraph-verify-confirmations.timer.example`,
+`epigraph-cross-source-recent.timer.example`,
+`epigraph-hallucination-orphans.timer.example`,
 `epigraph-embed-backfill.timer.example`,
 `epigraph-prune-recall-events.timer.example` and
 `epigraph-atom-faithfulness-audit.timer.example` (shipped as a dry run), each with its
@@ -539,7 +545,8 @@ and enable the timers; the comments in each file say what to change. The job
 enqueue and the two theme jobs have no template; schedule theme maintenance
 and any job you enqueue the same way.
 
-Two of the services (the belief recompute and the backup status file)
+Five of the services (the belief recompute, the backup status file, the
+confirmation check, the recent cross-source matching and the orphan screen)
 start `epigraph-maintenance-alert@.service.example` when a run fails. To
 install them:
 
@@ -550,10 +557,12 @@ install them:
    message arrives. Let the command hold back repeats: a job that keeps failing
    alerts on every run.
 2. Install the scripts, mode 0755, owned by root, in `/usr/local/bin/`:
-   `epigraph-backup-status.example` and `epigraph-backup-check.example`, each
-   without the suffix.
-3. Write the environment file `backup-status.env`
-   (`EPIGRAPH_BACKUP_HEALTH_CMD`).
+   `epigraph-backup-status.example`, `epigraph-backup-check.example` and
+   `epigraph-hallucination-orphans.example`, each without the suffix.
+3. Write the environment files: `backup-status.env`
+   (`EPIGRAPH_BACKUP_HEALTH_CMD`), `operator.env` (the operator DSN, the two
+   relying-party values and `EPIGRAPH_SCREEN_VIEWER`) and `cross-source.env`
+   (both DSNs and the provider keys).
 4. Install the units, run `systemctl daemon-reload`, then start each service
    once by hand and read its journal before you enable its timer.
 5. Enable `epigraph-backup-status.timer` before
@@ -567,7 +576,7 @@ advisory lock, so an overlapping or hand-started run prints
 `{"locked": true}`, exits 0 and does nothing. The belief recompute queue drain takes no
 lock: a hand-started run beside the timer's takes different claims (each
 claim's queue rows are taken `FOR UPDATE SKIP LOCKED`). `embed_backfill`,
-`prune_recall_events`, `atom_faithfulness_audit` and the two theme jobs take no lock; do not schedule
+`prune_recall_events`, `atom_faithfulness_audit`, `cross_source_sweep` and the two theme jobs take no lock; do not schedule
 overlapping runs of them, and do not let theme maintenance and a theme rebuild
 overlap each other (both write `claim_themes`).
 
@@ -5462,7 +5471,8 @@ It refuses to run without them (exit 1).
 
 When to run it: before the FIRST real elevation (together with the check
 that only the request units hold the application DSN, a precondition of
-opening the recorder gate), after every admin session, and on a timer. A
+opening the recorder gate), after every admin session, and on a timer (step
+10's `epigraph-verify-confirmations.timer.example`, hourly, with an alert). A
 finding means a confirmation nobody's passkey made. End the person's
 elevations (`end-elevation --person`), treat the application or maintenance
 DSN as compromised, and rotate it.

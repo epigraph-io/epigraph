@@ -18,10 +18,16 @@
 //! * `the_units_carry_only_placeholders`: the repository is public.
 //! * `deploy_md_points_at_the_units`: the runbook names the directory and
 //!   every timer's template, and no longer says no unit files ship.
+//! * `the_operator_accepts_the_arguments_the_units_pass`: the built
+//!   `epigraph-operator` parses them (`cross_source_sweep` needs the `genai`
+//!   feature, so `cross_source_sweep_smoke.rs` does the same for its unit).
 //! * The `backup_check_*` tests run the shipped backup status writer and
 //!   checker: the checker refuses a missing, stale, unhealthy, future-dated,
 //!   malformed or wrongly owned file, and the recompute's own disk gate
 //!   refuses with it.
+//! * The `orphans_report_*` tests run the shipped screen script on a stub
+//!   operator: identical bytes on an unchanged corpus, and a failed run
+//!   leaves an earlier report alone.
 //! * `systemd_analyze_verifies_the_units` (when `systemd-analyze` is on the
 //!   host): every file, with `ExecStart=` pointed at `/bin/true`, passes
 //!   `systemd-analyze verify` with no complaint about any of them.
@@ -47,7 +53,13 @@ const JOBS: &[(&str, &str)] = &[
     ),
     // Migration 386: the belief recompute queue's drain.
     ("epigraph-recompute-belief", "recompute_claim_belief"),
-    // Runs a script that ships beside the units.
+    ("epigraph-verify-confirmations", "epigraph-operator"),
+    ("epigraph-cross-source-recent", "cross_source_sweep"),
+    // These two run a script that ships beside the units.
+    (
+        "epigraph-hallucination-orphans",
+        "epigraph-hallucination-orphans",
+    ),
     ("epigraph-backup-status", "epigraph-backup-status"),
 ];
 
@@ -55,7 +67,13 @@ const JOBS: &[(&str, &str)] = &[
 const ALERT: &str = "epigraph-maintenance-alert@.service";
 
 /// The jobs whose failure must reach a person.
-const ALERTED: &[&str] = &["epigraph-recompute-belief", "epigraph-backup-status"];
+const ALERTED: &[&str] = &[
+    "epigraph-recompute-belief",
+    "epigraph-verify-confirmations",
+    "epigraph-cross-source-recent",
+    "epigraph-hallucination-orphans",
+    "epigraph-backup-status",
+];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -396,6 +414,50 @@ fn the_units_keep_the_binaries_contracts() {
                     "{tname}: the queue drains every five minutes"
                 );
             }
+            "epigraph-operator" => {
+                // The whole history on every run: --since would hide an old
+                // finding and a challenge repeated across the cut.
+                assert_eq!(args, ["verify-confirmations"], "{sname}");
+                // 2 (a finding) and 1 (could not check) must raise the alert.
+                assert!(ok_codes(&service).is_empty(), "{sname}");
+                assert_eq!(
+                    one(&timer, &tname, "Timer", "OnCalendar"),
+                    "*-*-* *:07:00",
+                    "{tname}: hourly"
+                );
+            }
+            "cross_source_sweep" => {
+                assert!(has_flag(&args, "--recent"), "{sname}");
+                assert!(has_flag(&args, "--apply"), "{sname}");
+                // A dry run stamps its seeds, which hides them from every
+                // applying sweep for seven days.
+                for f in ["--dry-run", "--count-only"] {
+                    assert!(!has_flag(&args, f), "{sname}: {f} is not for the timer");
+                }
+                assert!(ok_codes(&service).is_empty(), "{sname}");
+                let every = span_secs(one(&timer, &tname, "Timer", "OnUnitInactiveSec"));
+                assert_eq!(every, 300, "{tname}");
+            }
+            "epigraph-hallucination-orphans" => {
+                assert!(shipped(binary).is_some(), "{binary} does not ship");
+                assert!(ok_codes(&service).is_empty(), "{sname}");
+                assert_eq!(
+                    one(&timer, &tname, "Timer", "OnCalendar"),
+                    "Mon *-*-* 05:40:00",
+                    "{tname}: weekly"
+                );
+                // The default folder is the unit's own, closed to others.
+                let state = one(&service, &sname, "Service", "StateDirectory");
+                assert_eq!(
+                    one(&service, &sname, "Service", "StateDirectoryMode"),
+                    "0700"
+                );
+                let dir = format!("EPIGRAPH_SCREEN_OUTPUT_DIR=/var/lib/{state}");
+                assert!(
+                    service["Service"]["Environment"].contains(&dir),
+                    "{sname}: no {dir}"
+                );
+            }
             "epigraph-backup-status" => {
                 assert!(shipped(binary).is_some(), "{binary} does not ship");
                 assert_eq!(one(&service, &sname, "Service", "User"), "root");
@@ -445,6 +507,35 @@ fn a_failed_run_starts_the_alert_unit() {
     assert_eq!(args, ["%i"], "the alert names the unit that failed");
 }
 
+/// Run a service's own arguments through the built binary with no
+/// configuration at all: it must get past argument parsing (clap's exit 2)
+/// and stop at the missing configuration.
+#[test]
+fn the_operator_accepts_the_arguments_the_units_pass() {
+    let operator = env!("CARGO_BIN_EXE_epigraph-operator");
+    let name = "epigraph-verify-confirmations.service";
+    let (_, args) = exec(&unit(name), name);
+    let out = Command::new(operator)
+        .args(&args)
+        .env_clear()
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("EPIGRAPH_WEBAUTHN_RP_ID"), "{err}");
+
+    let dir = scratch("operator-args");
+    let out = run_orphans(&dir, Path::new(operator), VIEWER);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(err.contains("EPIGRAPH_OPERATOR_MAINTENANCE_DSN"), "{err}");
+    assert!(
+        reports(&dir).is_empty(),
+        "a failed screen wrote {:?}",
+        reports(&dir)
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A new folder for one test, closed to group and others.
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("maintenance-units-{name}-{}", std::process::id()));
@@ -469,14 +560,102 @@ fn now() -> u64 {
         .as_secs()
 }
 
-/// Every file in `dir`, hidden ones included.
+const VIEWER: &str = "00000000-0000-4000-8000-000000000001";
+
+fn run_orphans(dir: &Path, operator: &Path, viewer: &str) -> Output {
+    Command::new("sh")
+        .arg(script("epigraph-hallucination-orphans"))
+        .env_remove("EPIGRAPH_OPERATOR_MAINTENANCE_DSN")
+        .env("EPIGRAPH_SCREEN_VIEWER", viewer)
+        .env("EPIGRAPH_SCREEN_OUTPUT_DIR", dir)
+        .env("EPIGRAPH_OPERATOR_BIN", operator)
+        .output()
+        .unwrap()
+}
+
+/// Every file in `dir` but the stub operator, hidden ones included.
 fn reports(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n != "operator")
         .collect();
     names.sort();
     names
+}
+
+/// A stand-in operator that prints its own arguments and then runs `then`.
+fn stub_operator(dir: &Path, then: &str) -> PathBuf {
+    let path = dir.join("operator");
+    std::fs::write(&path, format!("#!/bin/sh\necho \"$*\"\n{then}\n")).unwrap();
+    chmod(&path, 0o755);
+    path
+}
+
+/// The real screen labels its report with today's date unless told otherwise,
+/// so two weekly runs match only if the script passes one fixed label. The
+/// stub prints the arguments, which shows the label.
+#[test]
+fn orphans_report_is_labelled_the_same_every_week() {
+    let dir = scratch("orphans-label");
+    let out = run_orphans(&dir, &stub_operator(&dir, ""), VIEWER);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let names = reports(&dir);
+    assert_eq!(names.len(), 1, "{names:?}");
+    let date = names[0]
+        .strip_prefix("orphans-")
+        .and_then(|n| n.strip_suffix(".json"))
+        .unwrap_or_else(|| panic!("{names:?}"));
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").expect("the run's date is in the name");
+    let report = dir.join(&names[0]);
+    assert_eq!(
+        std::fs::read_to_string(&report).unwrap(),
+        format!("hallucination-screen orphans --viewer {VIEWER} --run-date 1970-01-01\n")
+    );
+    let mode = std::fs::metadata(&report).unwrap().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the report is private: {mode:o}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn orphans_report_survives_a_failed_run() {
+    let dir = scratch("orphans-failed");
+    assert!(run_orphans(&dir, &stub_operator(&dir, ""), VIEWER)
+        .status
+        .success());
+    let names = reports(&dir);
+    let before = std::fs::read(dir.join(&names[0])).unwrap();
+    // Partial output, then a failure.
+    let out = run_orphans(&dir, &stub_operator(&dir, "exit 1"), "another-viewer");
+    assert!(!out.status.success(), "a failed screen must fail the unit");
+    assert_eq!(reports(&dir), names, "a partial file was left");
+    assert_eq!(std::fs::read(dir.join(&names[0])).unwrap(), before);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn orphans_report_needs_a_private_folder_and_a_viewer() {
+    let dir = scratch("orphans-folder");
+    let operator = stub_operator(&dir, "");
+    let out = run_orphans(&dir, &operator, "");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("EPIGRAPH_SCREEN_VIEWER"));
+    for mode in [0o750, 0o705] {
+        chmod(&dir, mode);
+        let out = run_orphans(&dir, &operator, VIEWER);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(!out.status.success(), "mode {mode:o} was accepted");
+        assert!(err.contains("open to group or others"), "{err}");
+    }
+    chmod(&dir, 0o700);
+    let out = run_orphans(&dir.join("absent"), &operator, VIEWER);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not exist"));
+    assert!(reports(&dir).is_empty(), "{:?}", reports(&dir));
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Run the shipped writer with `cmd` as the health check.
@@ -727,7 +906,12 @@ fn deploy_md_points_at_the_units() {
             "docs/deploy.md never names the template {stem}.timer.example"
         );
     }
-    for name in [ALERT, "epigraph-backup-status", "epigraph-backup-check"] {
+    for name in [
+        ALERT,
+        "epigraph-hallucination-orphans",
+        "epigraph-backup-status",
+        "epigraph-backup-check",
+    ] {
         assert!(
             flat.contains(&format!("`{name}.example`")),
             "docs/deploy.md never names the template {name}.example"
