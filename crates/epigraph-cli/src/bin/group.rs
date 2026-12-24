@@ -185,6 +185,23 @@ fn is_stdin(path: &Path) -> bool {
     path == Path::new("-")
 }
 
+/// How an error names the file given to `{flag}-file`. A key given there by
+/// mistake is not echoed: a run of 32 or more hex digits, ignoring spaces and
+/// colons, is taken for one, whatever surrounds it (`0x`, `EPOCH=`).
+fn shown_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut run = 0;
+    for c in text.chars().filter(|c| !c.is_whitespace() && *c != ':') {
+        run = if c.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run >= 32 {
+            return "(not shown: the value looks like a key, and this option takes the path of \
+                    a file that holds one)"
+                .to_string();
+        }
+    }
+    text.into_owned()
+}
+
 /// The hex text of one secret, from its file (or standard input) or from the
 /// deprecated argument, which is warned about. `flag` is the argument's name;
 /// no message carries the value.
@@ -206,7 +223,7 @@ fn read_secret(flag: &str, arg: Option<String>, file: Option<PathBuf>) -> Result
             Ok(text)
         }
         (None, Some(path)) => std::fs::read_to_string(&path)
-            .map_err(|e| format!("reading {flag}-file {}: {e}", path.display())),
+            .map_err(|e| format!("reading {flag}-file {}: {e}", shown_path(&path))),
         // clap refuses both of these before `run` is reached.
         (None, None) => Err(format!("supply {flag}-file")),
         (Some(_), Some(_)) => Err(format!("give {flag} or {flag}-file, not both")),

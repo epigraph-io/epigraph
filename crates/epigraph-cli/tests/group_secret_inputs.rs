@@ -254,3 +254,87 @@ fn a_secret_is_given_exactly_once_and_a_bad_file_is_named_without_its_content() 
         out.stderr
     );
 }
+
+/// A key given where the path of its file belongs is refused without being
+/// echoed, for every option that takes a key file and in every spelling.
+#[test]
+fn a_key_given_as_the_file_name_is_not_echoed() {
+    let key = hex::encode([0xabu8; 32]);
+    let public = public_of([1; 32]);
+    let binding = [
+        "--group-id",
+        GROUP,
+        "--epoch",
+        "0",
+        "--member-agent-id",
+        MEMBER,
+    ];
+    let share = "00".repeat(60);
+    let wrap = ["wrap", "--member-public", &public];
+    let unwrap = [
+        "unwrap",
+        "--wrapped-key-share",
+        &share,
+        "--admin-public",
+        &public,
+    ];
+    let rewrap = [
+        "rewrap",
+        "--wrapped-key-share",
+        &share,
+        "--wrapped-by",
+        &public,
+        "--recipient-public",
+        &public,
+        "--from-group-id",
+        GROUP,
+        "--from-epoch",
+        "0",
+        "--from-member-agent-id",
+        MEMBER,
+        "--to-group-id",
+        GROUP,
+        "--to-epoch",
+        "0",
+        "--to-member-agent-id",
+        MEMBER,
+    ];
+    let options: [(&str, Vec<&str>); 5] = [
+        ("--base-key-file", vec!["epoch-key", "--epoch", "0"]),
+        (
+            "--base-key-file",
+            [&wrap[..], &binding, &["--admin-secret-file", "-"]].concat(),
+        ),
+        (
+            "--admin-secret-file",
+            [&wrap[..], &binding, &["--base-key-file", "-"]].concat(),
+        ),
+        ("--member-secret-file", [&unwrap[..], &binding].concat()),
+        ("--holder-secret-file", rewrap.to_vec()),
+    ];
+    for (option, args) in &options {
+        for given in [
+            key.clone(),
+            key.to_uppercase(),
+            format!("0x{key}"),
+            format!("0X{}", key.to_uppercase()),
+            format!(" {key}\n"),
+            format!("3={key}"),
+            format!("./{key}"),
+            key[..62].to_string(),
+        ] {
+            let mut args = args.clone();
+            args.extend([option, given.as_str()]);
+            let out = run(&args, &key);
+            assert!(!out.ok, "{option} {given:?} must be refused");
+            assert!(
+                out.stderr.contains(&format!("reading {option} "))
+                    && out.stderr.contains("looks like a key"),
+                "{option}: {}",
+                out.stderr
+            );
+            let said = format!("{}{}", out.stdout, out.stderr).to_lowercase();
+            assert!(!said.contains("abababab"), "{option} {given:?}: {said}");
+        }
+    }
+}
