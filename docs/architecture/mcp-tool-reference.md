@@ -2001,8 +2001,8 @@ body then has one more field, `reconstructed`: an order read from the plan's
 own structure edges. `phase_follows` orders the phases, `step_follows` the
 steps of a phase, and `decomposes_to` puts steps under phases and operations
 under steps. `evolve_step` moves a step's `decomposes_to` edges onto its new
-version; they are read as the frozen step's when the caller can read that
-version, and the item keeps the frozen text with `heads_diverged` set. A plan
+version; they are read as the frozen step's when the caller can read every
+version up to that one, and the item keeps the frozen text with `heads_diverged` set. A plan
 with even one indexed edge has no such field.
 
 | Field | Meaning |

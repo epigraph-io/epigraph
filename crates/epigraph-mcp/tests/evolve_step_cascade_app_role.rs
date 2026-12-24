@@ -472,9 +472,8 @@ async fn evolve_step_revises_runs_no_cascade(pool: PgPool) {
 
 /// A plan none of whose `executes` edges has a `plan_index`, read before and
 /// after `evolve_step(supersedes)` of a step (twice) and of its operation.
-/// The cascade moves the `decomposes_to` edges onto the new
-/// versions; the read still places the frozen claims, with their own text, in
-/// the order it had. A version the caller cannot read is not used: the plan
+/// The cascade moves the `decomposes_to` edges onto the new versions; the read
+/// still places the frozen claims, with their own text, in the order it had. A version the caller cannot read is not used: the plan
 /// is then unresolved, and nothing names that version.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_plan_without_plan_index_keeps_its_order_after_its_steps_evolve(pool: PgPool) {
@@ -482,7 +481,7 @@ async fn a_plan_without_plan_index_keeps_its_order_after_its_steps_evolve(pool: 
     let group = bind_and_arm(&pool, caller).await;
     let workflow = seed_workflow(&pool, group).await;
     let mut claims = Vec::new();
-    for (text, level) in [("P1", 1), ("S1", 2), ("O1", 3), ("S2", 2)] {
+    for (text, level) in [("P1", 1), ("S1", 2), ("O1", 3), ("P2", 1), ("S2", 2)] {
         let id = fixture::seed_group_claim(&pool, caller, group, text).await;
         sqlx::query(
             "UPDATE claims SET properties = jsonb_build_object('level', $2::int) WHERE id = $1",
@@ -495,11 +494,12 @@ async fn a_plan_without_plan_index_keeps_its_order_after_its_steps_evolve(pool: 
         seed_edge(&pool, workflow, "workflow", id, "executes").await;
         claims.push(id);
     }
-    let [phase, s1, op, s2] = claims[..] else {
-        unreachable!("four claims")
+    let [phase, s1, op, phase2, s2] = claims[..] else {
+        unreachable!("five claims")
     };
     let under_phase = seed_edge(&pool, phase, "claim", s1, "decomposes_to").await;
-    seed_edge(&pool, phase, "claim", s2, "decomposes_to").await;
+    seed_edge(&pool, phase2, "claim", s2, "decomposes_to").await;
+    seed_edge(&pool, phase, "claim", phase2, "phase_follows").await;
     let to_op = seed_edge(&pool, s1, "claim", op, "decomposes_to").await;
     seed_edge(&pool, s1, "claim", s2, "step_follows").await;
 
@@ -534,8 +534,17 @@ async fn a_plan_without_plan_index_keeps_its_order_after_its_steps_evolve(pool: 
     let before = listed(&read().await);
     assert_eq!(
         before.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
-        [phase, s1, op, s2].map(|id| id.to_string())
+        [phase, s1, op, phase2, s2].map(|id| id.to_string())
     );
+
+    // A `revises` variant shares the lineage but takes no edge over. Its own
+    // place under another phase of this plan is not the step's.
+    let body = evolve(&server, params(s1, "revises", "S1 variant")).await;
+    let variant = parse_uuid_field(&body, "claim_id");
+    seed_edge(&pool, phase2, "claim", variant, "decomposes_to").await;
+    let revised = read().await;
+    assert_eq!(revised["reconstructed"]["resolved"], true, "{revised}");
+    assert_eq!(listed(&revised), before, "a variant changes nothing");
 
     let body = evolve(&server, params(s1, "supersedes", "S1 v2")).await;
     let v2 = parse_uuid_field(&body, "claim_id");
@@ -558,8 +567,15 @@ async fn a_plan_without_plan_index_keeps_its_order_after_its_steps_evolve(pool: 
         before,
         "the frozen claims, in the same order"
     );
+    let diverged: Vec<&serde_json::Value> = after["reconstructed"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| &i["heads_diverged"])
+        .collect();
+    assert_eq!(diverged, [false, true, true, false, false], "{after}");
     let text = after.to_string();
-    for version in [v2, v3, op2] {
+    for version in [variant, v2, v3, op2] {
         assert!(!text.contains(&version.to_string()), "no version: {text}");
     }
 

@@ -4230,10 +4230,12 @@ impl WorkflowRepository {
     /// `evolve_step(supersedes)` leaves `executes` and the two chain
     /// relationships on the frozen step but moves its `decomposes_to` edges
     /// onto the new version (`STEP_LINEAGE_FROZEN_RELATIONSHIPS`). So a
-    /// `decomposes_to` end on another claim of a member's step lineage, which
-    /// the viewer must be able to read, is returned as that member. A lineage
-    /// with two members in the plan is not mapped: which one the edge belonged
-    /// to is not recorded. The chain relationships are read on members only.
+    /// `decomposes_to` end on a claim that superseded a member in its step
+    /// lineage is returned as that member; the viewer must be able to read
+    /// every version up to that claim. A `revises` variant is not followed,
+    /// since it took no edge over, and neither is a claim that follows two
+    /// members: which one the edge belonged to is not recorded. The chain
+    /// relationships are read on members only.
     ///
     /// # Errors
     /// Returns `DbError` if a query fails.
@@ -4243,10 +4245,16 @@ impl WorkflowRepository {
         members: &[Uuid],
     ) -> Result<Vec<(Uuid, Uuid, String)>, DbError> {
         let sql = viewer.splice(
-            "SELECT h.id, c.id FROM claims c \
-             JOIN claims h ON h.step_lineage_id = c.step_lineage_id \
-             WHERE c.id = ANY($1) AND h.id <> c.id \
-               /* {VISIBILITY:c} */ /* {VISIBILITY:h} */",
+            "WITH RECURSIVE later(id, member) AS ( \
+               SELECT c.id, c.id FROM claims c \
+                WHERE c.id = ANY($1) /* {VISIBILITY:c} */ \
+               UNION \
+               SELECT h.id, l.member FROM later l \
+                 JOIN claims p ON p.id = l.id \
+                 JOIN claims h ON h.supersedes = p.id \
+                              AND h.step_lineage_id = p.step_lineage_id \
+                WHERE true /* {VISIBILITY:p} */ /* {VISIBILITY:h} */) \
+             SELECT id, member FROM later WHERE id <> member",
             2,
         );
         let mut q = sqlx::query_as::<_, (Uuid, Uuid)>(&sql).bind(members);
