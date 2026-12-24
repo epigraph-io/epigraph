@@ -84,6 +84,24 @@ async fn operated_author(pool: &PgPool, human: Uuid, name: &str) -> Uuid {
     node
 }
 
+/// The route's answer to attaching `author`, affiliated with `orgs`, to `claim`.
+async fn post(
+    state: &AppState,
+    caller: Uuid,
+    claim: Uuid,
+    author: &str,
+    orgs: &[&str],
+) -> (StatusCode, Value) {
+    let body = json!({"authors": [{"name": author, "position": 0, "affiliations": orgs}]});
+    let uri = format!("/api/v1/claims/{claim}/provenance");
+    send(
+        state,
+        caller,
+        (Method::POST, &uri, Body::from(body.to_string())),
+    )
+    .await
+}
+
 /// Attach `author`, affiliated with `org`, to `claim`: the organization's node
 /// and whether the route says it created it.
 async fn affiliate(
@@ -93,14 +111,7 @@ async fn affiliate(
     author: &str,
     org: &str,
 ) -> (Uuid, bool) {
-    let body = json!({"authors": [{"name": author, "position": 0, "affiliations": [org]}]});
-    let uri = format!("/api/v1/claims/{claim}/provenance");
-    let (status, got) = send(
-        state,
-        caller,
-        (Method::POST, &uri, Body::from(body.to_string())),
-    )
-    .await;
+    let (status, got) = post(state, caller, claim, author, &[org]).await;
     assert_eq!(status, StatusCode::OK, "{got}");
     let node = &got["organization_agents"][0];
     (
@@ -289,4 +300,55 @@ async fn each_group_and_the_public_have_their_own_organization_node(pool: PgPool
         1,
         "the group claims' affiliations are not on the public node"
     );
+}
+
+/// Requests that create the same organizations at once all succeed, for a
+/// group's claims and for public ones, however each lists and spells them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn concurrent_requests_for_new_organizations_all_succeed(pool: PgPool) {
+    const ROUNDS: usize = 8;
+    const ORGS: usize = 8;
+    let state = app_role_state(&pool).await;
+    let (human, own) = viewer_fixture::seed_human_operator(&pool, "org-race").await;
+    operated_author(&pool, human, "Idony Farrant").await;
+    for group_claims in [true, false] {
+        for round in 0..ROUNDS {
+            let mut claims = Vec::new();
+            for i in 0..3 {
+                claims.push(if group_claims {
+                    let content = format!("race claim {round} {i}");
+                    viewer_fixture::seed_group_claim(&pool, human, own, &content).await
+                } else {
+                    public_claim_owned_by(&pool, human, own).await
+                });
+            }
+            // Sorted by spelling, a capital comes first: the second list then
+            // begins where the first one is half through.
+            let name = |i: usize| format!("race org {group_claims} {round} {i}");
+            let plain: Vec<String> = (0..ORGS).map(name).collect();
+            let mixed: Vec<String> = (0..ORGS)
+                .map(|i| match i {
+                    i if i < ORGS / 2 => name(i),
+                    i => name(i).replacen("race", "Race", 1),
+                })
+                .collect();
+            let plain: Vec<&str> = plain.iter().map(String::as_str).collect();
+            let mixed: Vec<&str> = mixed.iter().map(String::as_str).collect();
+            let attach = |claim, orgs| post(&state, human, claim, "Idony Farrant", orgs);
+            let (a, b, c) = tokio::join!(
+                attach(claims[0], &plain[..]),
+                attach(claims[1], &mixed[..]),
+                attach(claims[2], &plain[..]),
+            );
+            for (status, body) in [a, b, c] {
+                assert_eq!(status, StatusCode::OK, "round {round}: {body}");
+            }
+        }
+    }
+    let nodes: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM agents WHERE 'organization' = ANY(labels)")
+            .fetch_one(&pool)
+            .await
+            .expect("nodes");
+    assert_eq!(nodes, (2 * ROUNDS * ORGS) as i64, "one node a name");
 }

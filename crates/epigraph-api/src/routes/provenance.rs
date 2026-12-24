@@ -36,12 +36,12 @@ use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use epigraph_core::Agent;
-use epigraph_crypto::did_key::{did_key_for_author, normalize_author_name};
-use epigraph_db::{AgentRepository, ClaimRepository, EdgeRepository};
+use epigraph_crypto::did_key::{author_name_identity, did_key_for_author, normalize_author_name};
+use epigraph_db::{AgentRepository, ClaimRepository, EdgeRepository, IngestAuthorRepository};
 
 // =============================================================================
 // REQUEST / RESPONSE TYPES
@@ -268,7 +268,7 @@ pub async fn set_provenance(
     let mut author_results: Vec<AuthorAgentResult> = Vec::new();
     let mut edges_created: usize = 0;
     // Track (affiliation_name → Vec<agent_uuid>) for AFFILIATED_WITH edges
-    let mut affiliation_map: HashMap<String, Vec<Uuid>> = HashMap::new();
+    let mut affiliation_map: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
 
     // ── 2. Each author: ATTRIBUTED_TO and AUTHORED ───────────────────────
     for (author, (id, did_str)) in request.authors.iter().zip(resolved) {
@@ -353,7 +353,12 @@ pub async fn set_provenance(
         };
         (visibility != "public").then_some(owner)
     };
-    for (aff_name, author_agent_ids) in &affiliation_map {
+    // In one order for every request, by the name each node is keyed by and not
+    // by its spelling: of two requests creating the same nodes one then waits
+    // for the other, and neither for a node the other waits to create.
+    let mut affiliations: Vec<(&String, &Vec<Uuid>)> = affiliation_map.iter().collect();
+    affiliations.sort_by_cached_key(|(name, _)| org_node_name(claim_scope, name));
+    for (aff_name, author_agent_ids) in affiliations {
         let (org_agent_id, org_created) =
             find_or_create_org_agent(&mut tx, claim_scope, aff_name).await?;
         for &author_id in author_agent_ids {
@@ -416,6 +421,15 @@ pub async fn set_provenance(
 // HELPERS
 // =============================================================================
 
+/// The name an organization's node is keyed by, in `claim_scope`'s group or
+/// (`None`) among the public nodes.
+fn org_node_name(claim_scope: Option<Uuid>, org_name: &str) -> String {
+    match claim_scope {
+        Some(_) => author_name_identity(org_name),
+        None => normalize_author_name(org_name),
+    }
+}
+
 /// Find an organization's agent, or create one, on the handler's stamped
 /// transaction.
 ///
@@ -442,6 +456,17 @@ async fn find_or_create_org_agent(
     // is stored as `seed-derived`, never a signer (backlog bfc2eff8).
     let public_key = epigraph_crypto::did_key::keypair_from_name(&canonical).public_key();
 
+    if let Some(existing) = AgentRepository::get_by_public_key(&mut *conn, &public_key)
+        .await
+        .map_err(db_error)?
+    {
+        return Ok((existing.id.into(), false));
+    }
+    // Another request may be creating it: wait for that one, and look again.
+    let lock = IngestAuthorRepository::name_lock(None, &canonical);
+    IngestAuthorRepository::lock_identities_conn(&mut *conn, &[lock])
+        .await
+        .map_err(db_error)?;
     if let Some(existing) = AgentRepository::get_by_public_key(&mut *conn, &public_key)
         .await
         .map_err(db_error)?
