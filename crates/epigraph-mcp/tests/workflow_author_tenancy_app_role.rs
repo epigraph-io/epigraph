@@ -403,12 +403,13 @@ async fn a_private_workflows_author_is_invisible_to_a_stranger(pool: PgPool) {
     assert_eq!(shown, ["public"]);
 
     // A plan that names no tenancy is private to the caller, and one that
-    // declares its group is that group's.
+    // declares its group is that group's. The second name is not plain ASCII, so
+    // its node is stored under the group's key for it, not the name's own.
     for (canonical, name, declared) in [
         ("wf-author-undeclared", "Quillon Vantasse-Planner", None),
         (
             "wf-author-declared",
-            "Isaura Penhallow-Planner",
+            "Isaura Penh\u{e4}llow-Planner",
             tenancy("group", group),
         ),
     ] {

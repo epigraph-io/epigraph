@@ -211,6 +211,12 @@ async fn a_group_claims_organization_is_invisible_to_a_stranger(pool: PgPool) {
     );
 
     assert_eq!(seen(&state, member, org).await, [true; 3], "a member");
+    let uri = format!("/api/v1/agents/search?name={ORG_NODE}");
+    let (_, search) = get(&state, member, &uri).await;
+    assert_eq!(
+        search["results"][0]["kind"], "ingest_author",
+        "the kind the public node of an organization has: {search}"
+    );
     assert_eq!(seen(&state, stranger, org).await, [false; 3], "a stranger");
     let listed = events(&state, stranger).await.to_lowercase();
     assert!(
