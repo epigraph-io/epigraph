@@ -1195,10 +1195,10 @@ struct DsHalf {
 /// edge factor is a snapshot of its source's belief, so this order is what
 /// makes a first ingest and a re-ingest store the same masses.
 ///
-/// Takes the row lock of every claim it will write first, in id order: the
-/// wiring order is the document's, which two walks sharing claims do not
-/// share. The order for the rest is the edge wire's own: the claims, then an
-/// edge, then the claims' frame assignments and BBAs.
+/// Takes the row lock of every claim it will write and the session may lock
+/// first, in id order: the wiring order is the document's, which two walks
+/// sharing claims do not share. No claim it holds is waited for after that,
+/// by an atom's BBA or by an edge's factor.
 ///
 /// Best-effort within: an atom or an edge that fails is logged, undone alone
 /// and not counted.
@@ -2748,7 +2748,14 @@ pub fn resolve_doi(extraction: &DocumentExtraction) -> String {
     if let Some(uri) = &extraction.source.uri {
         if !is_placeholder_document_key(uri) {
             let key = canonical_document_key(uri);
-            if epigraph_db::repos::paper::is_bare_doi(&key) {
+            // An arXiv DOI goes on to the scan, which drops what a link may
+            // carry after the id (`/`, `?...`).
+            let is_doi = epigraph_db::repos::paper::is_bare_doi(&key);
+            let arxiv_prefix = epigraph_db::repos::paper::ARXIV_DOI_PREFIX;
+            let is_arxiv_doi = key
+                .get(..arxiv_prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(arxiv_prefix));
+            if is_doi && !is_arxiv_doi {
                 return key;
             }
             // Hand-rolled arXiv pattern: \d{4}\.\d{4,5}. It matches any digit
@@ -2760,7 +2767,7 @@ pub fn resolve_doi(extraction: &DocumentExtraction) -> String {
             if let Some(arxiv) = find_arxiv_id(uri).filter(|_| names_arxiv) {
                 return format!("10.48550/arXiv.{arxiv}");
             }
-            if !has_external_id {
+            if is_doi || !has_external_id {
                 return key;
             }
         }
@@ -3793,6 +3800,9 @@ mod tests {
             "arXiv:2606.04990",
             "2606.04990",
             "https://doi.org/10.48550/arXiv.2606.04990",
+            "https://doi.org/10.48550/arXiv.2606.04990v2",
+            "https://doi.org/10.48550/arXiv.2606.04990/",
+            "https://doi.org/10.48550/arxiv.2606.04990?download=1",
             "10.48550/arXiv.2606.04990",
         ] {
             assert_eq!(
@@ -3801,6 +3811,15 @@ mod tests {
                 "source.uri = {uri:?}"
             );
         }
+        // An old-style id is no digit run: its DOI is the key as given, also
+        // beside an external_id.
+        let mut old_style = src("A preprint");
+        old_style.uri = Some("https://doi.org/10.48550/arXiv.hep-th/9901001".to_string());
+        old_style.external_id = Some("eln-7".to_string());
+        assert_eq!(
+            resolve_doi(&extraction_of(old_style)),
+            "10.48550/arXiv.hep-th/9901001"
+        );
     }
 
     /// [`factor_order`] on edges named by letter, as (edges, cyclic) steps.
