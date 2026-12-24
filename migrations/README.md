@@ -7882,7 +7882,7 @@ the commit that closes it. No block is open.
   deferred-definer and EXECUTE registers. Pinned by `epigraph-db/tests/author_widening_476.rs` and,
   as the application role, `epigraph-mcp/tests/author_widening_app_role.rs`. Undo:
   `docs/runbooks/476-undo.sql` (binary first; refuses while a merge is not reverted or a pair is
-  kept distinct; before the undos of 475, 470, 456, 455 and 406). **Deploy order:** migrate before
+  kept distinct; before the undos of 475, 472, 470, 456, 455, 406, 405 and 368). **Deploy order:** migrate before
   the binary, whose `get_agent` calls `epigraph_agent_merged_into`. **Validated on a throwaway
   database when written.**
 

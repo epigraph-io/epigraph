@@ -421,7 +421,8 @@ async fn a_disabled_368_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_368_undone_still_boots(pool: PgPool) {
-    // 475 re-states 368's follower, so its undo runs first.
+    // 475 re-states 368's follower, so its undo runs first, and 476's before it.
+    undo(&pool, "../../docs/runbooks/476-undo.sql").await;
     undo(&pool, "../../docs/runbooks/475-undo.sql").await;
     let undo = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/368-undo.sql"),
@@ -576,7 +577,8 @@ async fn a_database_with_426_undone_still_boots(pool: PgPool) {
     // 472's undo first: it re-states an oracle this one restores or drops. Then
     // 470's, whose follow triggers name columns this one drops.
     undo(&pool, "../../docs/runbooks/472-undo.sql").await;
-    // 470's refuses while 475 stands.
+    // 470's refuses while 475 stands, and 475's while 476 does.
+    undo(&pool, "../../docs/runbooks/476-undo.sql").await;
     undo(&pool, "../../docs/runbooks/475-undo.sql").await;
     undo(&pool, "../../docs/runbooks/470-undo.sql").await;
     undo(&pool, "../../docs/runbooks/426-undo.sql").await;

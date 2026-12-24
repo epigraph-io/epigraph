@@ -6,8 +6,9 @@
 --
 -- ROLL THE BINARY BACK FIRST: `get_agent` and `GET /api/v1/agents/:id` call
 -- `epigraph_agent_merged_into`, and `find_agent` reads the merged rows' keys.
--- Then this undo, then those of 475, 470, 456, 455 and 406 (whose undo drops
--- the function this one re-states).
+-- Then this undo, then those of 475 (it refuses while 476 stands, whose acts ask
+-- 475's principal rule), 472, 470, 456, 455, 406 (whose undo drops the function
+-- this one re-states), 405 and 368.
 --
 -- WHAT IT DOES:
 --   * re-states 406's `epigraph_widen_act_papers` byte for byte (`CREATE OR

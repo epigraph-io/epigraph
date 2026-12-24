@@ -16,7 +16,9 @@
 --     `epigraph_workflow_edges_follow` byte for byte (`CREATE OR REPLACE` keeps
 --     their owner and ACL);
 --   * REFUSES (55000), changing nothing, unless each of the two holds 475's
---     body or already the older one (a second run).
+--     body or already the older one (a second run), and while 476 stands (the
+--     table `agent_merges` exists): its two acts and its merge ask
+--     `epigraph_agent_principal_reason`. Run 476-undo.sql first.
 --
 -- WHAT IT LEAVES: every author node a run narrowed, its new key, and every edge
 -- as it stands; put the nodes back first with `reverse-scope-authors` if that
@@ -37,6 +39,11 @@ SET LOCAL lock_timeout = '3s';
 DO $$
 DECLARE r record; v_src text;
 BEGIN
+    IF to_regclass('public.agent_merges') IS NOT NULL THEN
+        RAISE EXCEPTION '475-undo: migration 476 is in place. Run 476-undo.sql first; nothing '
+                        'was changed'
+              USING ERRCODE = '55000';
+    END IF;
     FOR r IN SELECT * FROM (VALUES
         ('public.epigraph_paper_edges_follow()',
          ARRAY['6f2f9aa5b0997857eeeb1c38f9c357df', '7d9f1f46d9c1fb11ab25d11624d349ea']),

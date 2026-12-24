@@ -63,8 +63,9 @@
 -- ===================================================================
 -- 3. WHAT A NODE IS KEPT FOR (`why`)
 --
---   principal, organisation   not an author record of the ingest; an
---                             organisation listed as an author itself
+--   principal, organisation   not an author record of the ingest (475's rule
+--                             for a principal); an organisation listed as an
+--                             author itself
 --   conflicting_orcid         its edges record two ORCIDs
 --   author_replacement        an operator replaced it on a document, and the
 --                             replacement names it by id
@@ -89,7 +90,9 @@
 -- is AGM12, to be retried. An ingest that is creating the target scope's node for
 -- the same identity is waited for. The act holds its claims' and papers' row
 -- locks by then: against an ingest writing the same claims PostgreSQL may
--- roll one side back (40P01), which can be retried.
+-- roll one side back (40P01), which can be retried. The table `edges` is not
+-- locked against writers: an edge that is written to the node while the act
+-- runs takes the group the node had, so nobody reads it who could not before.
 --
 -- ===================================================================
 -- 5. SETTINGS (transaction-local)
@@ -104,12 +107,20 @@
 --                                    read them
 --
 -- Any login can write a setting: neither is a permission. The columns they
--- speak of are writable to the maintenance role alone.
+-- speak of are writable to the maintenance role alone, which owns every function
+-- here, and 475's guard asks for that role as well as for the setting. A share
+-- moves a node between two groups under it; 475 then re-meets the node's edges,
+-- and `epigraph_author_edges_settle` has the last word on each.
+--
+-- The four foreign keys of the two tables to `agents` name a node that was
+-- merged or kept apart, never an act of it, so 475's principal rule does not
+-- read them. `agent_merges.principal_id` is somebody who acted, and is
+-- the `agent_id` of the act's security event, which that rule reads.
 --
 -- DEPLOY ORDER: before the binary (`get_agent` calls
 -- `epigraph_agent_merged_into`).
 -- UNDO: docs/runbooks/476-undo.sql, after the binary is rolled back and
--- before the undos of 475, 470, 456, 455 and 406.
+-- before the undos of 475, 472, 470, 456, 455, 406, 405 and 368.
 SET LOCAL lock_timeout = '3s';
 
 DO $$
@@ -410,23 +421,12 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
 $$;
 
 -- Why a node is no author record to move or merge, or NULL (header, section 3).
+-- Who is a principal is 475's rule, the one its guard on `agents` asks.
 CREATE FUNCTION public.epigraph_author_hold(p_agent uuid, p_groups uuid[])
 RETURNS text
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT CASE
-        WHEN a.agent_type = 'role' OR a.key_kind <> 'seed-derived'
-          OR EXISTS (SELECT 1 FROM public.system_agents s WHERE s.agent_id = a.id)
-          OR EXISTS (SELECT 1 FROM public.role_agents ra WHERE ra.agent_id = a.id)
-          OR EXISTS (SELECT 1 FROM public.oauth_clients o WHERE o.agent_id = a.id)
-          OR EXISTS (SELECT 1 FROM public.operator_links l
-                      WHERE a.id IN (l.agent_id, l.operator_id))
-          OR EXISTS (SELECT 1 FROM public.author_binding_clients b
-                      WHERE a.id IN (b.agent_id, b.operator_id))
-          OR EXISTS (SELECT 1 FROM public.group_memberships m WHERE m.agent_id = a.id)
-          OR EXISTS (SELECT 1 FROM public.agent_prompt_snapshots ps WHERE ps.agent_id = a.id)
-          OR EXISTS (SELECT 1 FROM public.claims c WHERE c.agent_id = a.id)
-          OR EXISTS (SELECT 1 FROM public.claims c WHERE c.signer_id = a.id)
-          OR EXISTS (SELECT 1 FROM public.evidence v WHERE v.signer_id = a.id)
+        WHEN public.epigraph_agent_principal_reason(a.id) IS NOT NULL
             THEN 'principal'
         WHEN 'organization' = ANY (a.labels) OR a.display_name LIKE 'org:%'
             THEN 'organisation'

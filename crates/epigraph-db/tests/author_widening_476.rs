@@ -1497,6 +1497,16 @@ async fn an_edge_to_a_row_that_is_gone_stops_nothing(pool: PgPool) {
         .expect("revert");
     assert_eq!(out["edges_left"], json!([moved]), "{out}");
     assert_eq!(scope_of(&pool, e.node).await, Some(ga));
+
+    // A share: 475 re-meets every edge of a node that changes groups.
+    let team = team_of(&pool, a).await;
+    let f = doc(&pool, a, ga, "aw-gone-3", None, "Cy Invented").await;
+    let (gone, dead) = extra(f.node).await;
+    lose(gone).await;
+    let r = act(&pool, a, &[f.claim], Some(team)).await;
+    assert_eq!(outcome(&r, f.node).0, "widened", "{r}");
+    assert_eq!(scope_of(&pool, f.node).await, Some(team));
+    assert_eq!(at(dead).await, (f.node, "group".to_string()));
 }
 
 /// A membership another transaction is giving the node is waited for, so the
@@ -2856,6 +2866,11 @@ async fn the_476_undo_waits_for_a_merge_in_progress(pool: PgPool) {
 /// nothing, while 476 is applied.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_406_undo_refuses_while_476_is_applied(pool: PgPool) {
+    // As if 475 were undone: 406's asks for that one first.
+    sqlx::query("ALTER FUNCTION public.epigraph_agents_narrowing_guard() RENAME TO away")
+        .execute(&pool)
+        .await
+        .expect("rename");
     let before = catalog(&pool).await;
     let mut conn = pool.acquire().await.expect("conn");
     let err = sqlx::raw_sql(&repo_file("docs/runbooks/406-undo.sql"))
