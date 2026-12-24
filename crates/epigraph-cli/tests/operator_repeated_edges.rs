@@ -754,3 +754,47 @@ async fn the_reversal_holds_a_withdrawn_fact_and_lists_a_replaced_claim(pool: Pg
         assert_eq!(b != a, back, "{b}");
     }
 }
+
+/// A sealed row's columns do not show what it says: it repeats no row and no
+/// row repeats it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_link_is_left_in_force(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "repeated-sealed").await;
+    let a = fixture::seed_public_claim(&pool, agent, "sealed a").await;
+    let b = fixture::seed_public_claim(&pool, agent, "sealed b").await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(edge(&pool, (a, "claim"), (b, "claim"), "cites", json!({})).await);
+    }
+    let dry = retire(&pool, &[]).await;
+    assert!(
+        dry.stdout.contains("to_retire: 1 edge(s)"),
+        "PREMISE\n{}",
+        dry.show()
+    );
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO edge_encryption (edge_id, group_id, epoch, privacy_tier, encrypted_labels) \
+         VALUES ($1, $2, 0, 'fully_private', ''::bytea)",
+    )
+    .bind(ids[1])
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("seal");
+    let dry = retire(&pool, &[]).await;
+    assert!(
+        dry.code == 0
+            && dry.stdout.contains("to_retire: 0 edge(s)")
+            && dry.stdout.contains("a sealed row (edge_encryption)"),
+        "{}",
+        dry.show()
+    );
+}

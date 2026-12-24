@@ -13,7 +13,8 @@
 //! LISTED with what differs. A repeat always has the kept row's visibility,
 //! owner, co-owner and declared owners (so its readers read the kept row), the
 //! same candidate state, validity window (open-ended), labels, `prov_type` and
-//! `dimension_score`, and no signer the kept row lacks. On the properties the
+//! `dimension_score`, and no signer the kept row lacks. A sealed row
+//! (`edge_encryption`) never repeats another. On the properties the
 //! rule is per relationship ([`Rule`]):
 //!
 //! | relationship | a repeat's properties | why |
@@ -173,6 +174,8 @@ pub struct Row {
     pub created_at: DateTime<Utc>,
     /// It keys a live BBA.
     pub bba: bool,
+    /// It has an `edge_encryption` row: its columns do not show what it says.
+    pub sealed: bool,
 }
 
 const ROW_COLUMNS: &str = "e.id, e.source_id, e.source_type::text AS source_type, e.target_id, \
@@ -184,7 +187,8 @@ const ROW_COLUMNS: &str = "e.id, e.source_id, e.source_type::text AS source_type
      e.prov_type::text AS prov_type, e.dimension_score, e.signer_id, e.created_at, \
      EXISTS (SELECT 1 FROM public.mass_functions mf \
               WHERE mf.slot_kind = 'edge' AND mf.slot_id = e.id \
-                AND mf.retracted_at IS NULL) AS bba";
+                AND mf.retracted_at IS NULL) AS bba, \
+     EXISTS (SELECT 1 FROM public.edge_encryption ee WHERE ee.edge_id = e.id) AS sealed";
 
 const IN_FORCE: &str = "(e.valid_to IS NULL OR e.valid_to > now())";
 
@@ -215,6 +219,7 @@ fn row_of(r: &sqlx::postgres::PgRow) -> Row {
         signer: r.get("signer_id"),
         created_at: r.get("created_at"),
         bba: r.get("bba"),
+        sealed: r.get("sealed"),
     }
 }
 
@@ -266,6 +271,9 @@ fn differing_keys(a: &Value, b: &Value) -> Vec<String> {
 /// What `row` states that `kept` does not, or `None` when `row` repeats it.
 #[must_use]
 pub fn difference(kept: &Row, row: &Row, rule: Rule) -> Option<String> {
+    if row.sealed || kept.sealed {
+        return Some("a sealed row (edge_encryption)".into());
+    }
     if row.tenancy != kept.tenancy || row.declared != kept.declared {
         return Some("another owner or other readers".into());
     }
@@ -934,6 +942,7 @@ mod tests {
             signer: None,
             created_at: DateTime::UNIX_EPOCH,
             bba: false,
+            sealed: false,
         }
     }
 
@@ -1008,6 +1017,7 @@ mod tests {
             ("start", |r| r.valid_from = Some(Utc::now())),
             ("labels", |r| r.labels = vec!["x".into()]),
             ("score", |r| r.dimension_score = Some(0.5)),
+            ("sealed", |r| r.sealed = true),
         ];
         for (what, f) in change {
             let mut other = row(2, json!({}));
