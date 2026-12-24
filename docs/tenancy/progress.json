@@ -1864,25 +1864,15 @@
     },
     {
       "id": "D-PR19-A",
-      "raised_by": "PR-19",
-      "owner": "UNASSIGNED",
-      "what": "GroupRole exists as a type but the server still compares role strings.",
-      "detail": "5.1 says GroupRole 'becomes the single canonical vocabulary'. It does not yet: the vocabulary is still spelled as string literals at routes/groups.rs::add_member (valid_roles) and ::default_role, middleware/group_authz.rs::require_group_admin, epigraph-db/src/visibility.rs::Viewer::resolve, and repos/community.rs's projection literal, with migration 060's group_memberships_role_check and the column DEFAULT as the persisted authorities. PR-19's Files line authorizes none of those files, and adopting the type in visibility.rs would create an epigraph-db -> epigraph-privacy dependency and change what group_lifecycle.rs::the_four_role_vocabularies_agree is a test OF. Not a defect today -- the spellings agree and a test pins that they do -- but the agreement is maintained by hand.",
       "status": "open",
-      "disposition": "ACCEPTED",
-      "coverage_hygiene_batch_2026_09_17": "RE-MEASURED AND THE ENTRY'S SITE LIST IS SHORT BY ONE. All five named spellings reproduce -- routes/groups.rs::add_member's valid_roles array and ::default_role, middleware/group_authz.rs::require_group_admin, visibility.rs::Viewer::resolve's matches! arm, and repos/community.rs's INSERT/DO UPDATE and projection literals -- with migration 060's group_memberships_role_check and the column DEFAULT as the persisted authorities. THE SIXTH: middleware/group_authz.rs contains TWO functions comparing the role string, require_group_admin and require_group_admin_conn, and the entry names only the first. A future adoption pass working from this entry's list would convert one and leave the other, which is the hand-maintenance failure the obligation is about. Separately confirmed: epigraph_privacy::group::GroupRole's only consumers are in epigraph-cli's group binary; no server code uses the type.",
-      "why_it_needs_no_owner": "The entry says it plainly and re-measurement upholds it: this is NOT A DEFECT TODAY -- the spellings agree. The reason it needs no owner is that the agreement is not maintained by hand alone. group_lifecycle.rs::the_four_role_vocabularies_agree reads pg_get_constraintdef for group_memberships_role_check and compares it against the source spellings, so a drift between the vocabularies fails the build rather than passing silently, and that test is cited from both routes/groups.rs and middleware/group_authz.rs. Adopting the type would ALSO cost: epigraph-db carries epigraph-privacy only as a [dev-dependency], so naming GroupRole in visibility.rs would create a new NORMAL cross-crate edge, and it would change what the pinning test is a test OF. Carried deliberately, with the sixth site recorded above so the list is right if anyone does take it."
+      "tracked_by": "372bcede-79cc-4826-add3-811abbdefcde",
+      "disposition": "ACCEPTED"
     },
     {
       "id": "D-PR19-B",
-      "raised_by": "PR-19",
-      "owner": "UNASSIGNED",
-      "what": "'Never linked into the server' is a stated constraint with no mechanical check.",
-      "detail": "5.1 requires the key-manager port to be client-side only and never linked into the server. Nothing asserts it: no test parses cargo metadata to require that epigraph-api and epigraph-mcp exclude epigraph-privacy from their dependency closures. What PR-19 could enforce, it did: the epigraph-group source constructs no pool and names no database type, which no_unmaintained_dsn.rs checks and which it passes with no exemption row. What it could not is structural -- epigraph-cli's default = [\"db\"] links the database tree and Cargo dependencies are per-crate rather than per-target, so a manifest cannot express the constraint negatively. A dependency-closure ratchet is the shape of the fix and is budgeted by no Files line in this series.",
       "status": "open",
-      "disposition": "ACCEPTED",
-      "coverage_hygiene_batch_2026_09_17": "RE-MEASURED, AND THE ENTRY IS WRONG IN TWO WAYS WHILE BEING RIGHT THAT NO CHECK EXISTS. Confirmed true: no test in crates/*/tests/ parses cargo metadata, cargo tree or the manifests for a dependency closure. WRONG (1) -- 'epigraph-api and epigraph-mcp exclude epigraph-privacy from their dependency closures' is not the property that holds, and a ratchet built to the entry's own specification WOULD ARRIVE RED. epigraph-api/Cargo.toml DOES declare epigraph-privacy, under [dev-dependencies], for tests/privatization_seal.rs; epigraph-db does the same; epigraph-mcp declares it not at all; epigraph-cli declares it under [dependencies]. Dev-dependencies do not link into [[bin]] server, so the constraint 5.1 actually states is SATISFIED -- but only a dependency-KIND-aware check can say so, and the entry specifies a kind-blind one. Neither api's nor db's src/ names epigraph_privacy. WRONG (2) -- 'the epigraph-group source' names a crate that does not exist. crates/ has 19 members and none is *group*; the referent is the epigraph-group [[bin]] inside epigraph-cli, whose path crates/epigraph-cli/src/bin IS in no_unmaintained_dsn.rs's RUST_ROOTS, so that clause's substance survives under the corrected name.",
-      "why_it_needs_no_owner": "The constraint itself HOLDS on this tree, measured above, and the dev-dependency arrangement that makes it hold is deliberate and documented at both declaration sites. What is absent is only the mechanical check, and the check the entry specifies is the wrong shape -- so leaving the entry as written would hand the next owner a specification that fails on arrival. A kind-aware ratchet is feasible as a plain-text manifest scan and needs no toml parser; it is deliberately not taken here, because this batch's scope is dispositions plus the one §8.5/§8.4 acceptance test and a fifth deliverable would be scope creep, not because it is blocked. Accepted with the specification corrected, which is the part that was actually load-bearing."
+      "tracked_by": "0c22c62a-315b-4f15-a2af-2fd6ca3a8d95",
+      "disposition": "ACCEPTED"
     },
     {
       "id": "D-PR20-A",
@@ -1986,15 +1976,9 @@
     },
     {
       "id": "D-PR21-unseal-commit-shape",
-      "raised_by": "tenancy/fix-seal-remainder land-phase review (2026-09-17)",
-      "owner": "UNASSIGNED. The natural owner is whichever slice next touches the privatization route layer.",
-      "what": "unseal-commit's response shape is under-discriminating for one state the repository layer distinguishes. Location: crates/epigraph-api/src/routes/privatization.rs::unseal_commit. Analysis held outside this repository.",
-      "why_not_here": "This batch's obligation was the repository predicate and its test, both of which are delivered. Changing what the route reports is a wire-shape change to a route with a pinned wire shape, and it is not what any of the nine obligations asked for.",
-      "hazard_if_ignored": "An operator can read the response as routine when it is not. No write is permitted in either state -- the repository predicate is what this batch tested and it filters, which is the property asserted in code.",
-      "noted_in_code": "crates/epigraph-db/tests/seal_side_channels.rs::an_unseal_cannot_reach_a_claim_bound_to_another_groups_key doc comment",
       "status": "open",
-      "disposition": "OPERATOR-DECISION",
-      "held_analysis": "~/ops-private/2026-09-17-tenancy-seal-remainder-held-analysis.md -- this repository is public and the whole diff is a disclosure surface."
+      "tracked_by": "a1653cc2-486d-405e-817f-513af73ef172",
+      "disposition": "OPERATOR-DECISION"
     },
     {
       "id": "D-SEAL-vector-column-row-guard",
@@ -2013,18 +1997,6 @@
     "M2": "ANSWERED by user 2026-08-27: production pgvector is 0.8 series. hnsw.iterative_scan IS available in prod; pgvector upgrade is OFF the critical path; plan R1 mitigation (a) is viable. CAVEAT: exact prod patch level unconfirmed - local will be 0.8.6, so do not depend on anything added after 0.8.0 without checking prod's patch version."
   },
   "open_findings": [
-    {
-      "id": "F-structural-no-privacy-budget",
-      "where": "crates/epigraph-api/src/routes/structural.rs",
-      "what": "Nothing tracks cumulative epsilon across requests, so every noised count is recoverable by averaging repeated queries",
-      "detail": "The Laplace mechanism is applied per request with no accounting. A caller holding only claims:read issues N requests at the default epsilon and averages; the estimator converges on the true count at rate 1/sqrt(N). MAX_UNPRIVILEGED_EPSILON closes the SINGLE-REQUEST exact read (see the PR-08 entry's scope_addition_epsilon_ceiling) and must not be read as closing this. Recorded because the ceiling could otherwise be mistaken for a full fix. A real budget needs per-principal state and a refusal when it is exhausted, which is a design decision no acceptance line in the plan authorizes.",
-      "status": "open",
-      "assigned": "unassigned - needs a privacy-budget design decision before it can be scoped",
-      "disposition": "OPERATOR-DECISION",
-      "disposition_note": "Head of a group of three. A cumulative-epsilon budget needs per-principal state and a refusal when exhausted; no acceptance line in the plan authorises that shape. One decision resolves this, F-structural-moments-exact and F-structural-support-exact together.",
-      "disposition_date": "2026-09-12",
-      "decision_group": "privacy-budget-mechanism"
-    },
     {
       "id": "F-structural-moments-exact",
       "where": "crates/epigraph-api/src/routes/structural.rs::noise_all_counts",
@@ -2231,18 +2203,6 @@
       "disposition_date": "2026-09-12"
     },
     {
-      "id": "F-PR28-nodb-lib-test-build",
-      "where": "crates/epigraph-api -- `cargo check -p epigraph-api --no-default-features --all-targets`",
-      "what": "The not(db) TEST build of epigraph-api does not compile, and has not for some time. Eleven errors in the lib-test target plus several integration-test targets, in modules unrelated to any current shard: missing AppState::with_db / with_db_and_signature_state, an out-of-date ApiConfig and WebhookSubscription initializer, a missing test_auth helper, and db-gated items named from not(db) test files.",
-      "detail": "NOT A REGRESSION AND NOT CAUSED BY PR-28: demonstrated, not asserted -- the identical error set, same kinds and same modules, appears when the pre-change tree is checked out behind `git stash`, and claims_query.rs appears in neither set. It matters because it is the reason the ~20 not(db) validation tests in routes/claims_query.rs cannot be RUN, only type-checked, so the extractor parity 920496de restored has no runnable control behind it. Note the four gates in this series do not include --all-targets on the no-db check, so this breakage is invisible to them; the land pass added the flag ad hoc to find it.",
-      "status": "open",
-      "assigned": "unowned -- needs an owner before the next shard that touches a not(db) handler arm",
-      "disposition": "ACCEPTED",
-      "disposition_note": "Duplicate of F-PR10-no-db-test-cfg-never-compiles; see that entry for the measurement and the reason. Kept as an entry so the duplication is visible rather than silently dropped.",
-      "disposition_date": "2026-09-12",
-      "accepted_because": "duplicate of F-PR10-no-db-test-cfg-never-compiles"
-    },
-    {
       "id": "F-SHARD4-A1",
       "where": "crates/epigraph-api/src/routes/computation.rs::compose_subgraphs",
       "what": "Question raised while classifying conversion shard 4's sites; analysis held outside this repository.",
@@ -2277,13 +2237,9 @@
     },
     {
       "id": "F-SHARD4-A4",
-      "where": "crates/epigraph-db/tests/ - the absent belief_computation_scoped_read_policy.rs sibling",
-      "what": "Conversion shard 4 is the first shard in the series to ship its api-side scoped-read proof WITHOUT the epigraph-db/tests/ `_policy` sibling that pins the same conversion on a DOWNGRADED (non-bypass) role. Each of PR-26, PR-28 and PR-29 shipped one; shard 4 did not.",
-      "detail": "MEASURED, not inferred. `epigraph-db/tests/` holds exactly three files that use `downgraded_pool` or `scoped_pool` (privatization_authz.rs, privatization_plan_policies.rs, viewer_fixture.rs) and none of them names MassFunctionRepository, DivergenceRepository, ScopedBeliefRepository or FrameRepository - the intersection with shard 4's converted primitives is EMPTY. What DOES exist for mass_functions, ds_combined_beliefs and ds_bayesian_divergence is relation-level membership in rls_enforcement.rs's protected-relation list (RLS-enabled + FORCE assertions), which is a different property from a read through the repo primitive on a stamped, filtered connection. The api-side file `belief_computation_scoped_read.rs` observes the in-query $V predicate under a superuser scoped arm, which is what its own 'What IS and is NOT proven here' section now says. CONSEQUENCE IF LEFT: after 9.2 step 11d runs, a policy on one of these relations that OVER-suppresses a legitimate group member degrades the affected responses silently and with a 200, which is the direction this series calls silent and permanent. The reason shard 4 did not ship the sibling is the same fixture gap that bounded its api-side coverage to 8 of 19 sites: viewer_fixture.rs has no seeder for mass_functions, ds_bayesian_divergence, ds_combined_beliefs or frames. Writing those seeders is the work.",
       "status": "open",
-      "assigned": "the conversion-shard series - shard 5, which is being sized on distinct relations needing a new fixture precisely because of this",
+      "tracked_by": "d1501f79-cfab-4d10-aff9-f28aea7f136d",
       "disposition": "CONVERSION-TAIL",
-      "disposition_note": "Belongs to the unnumbered conversion tail. Real remaining work with no owner TODAY; the label records the absence of a current owner, NOT a decision to leave it undone. Filed on review of shard 4, before landing, in place of a module-doc sentence that asserted the coverage existed.",
       "disposition_date": "2026-09-16"
     },
     {
@@ -2322,52 +2278,16 @@
     },
     {
       "id": "F-PR18a-hull-sibling-arm-is-one-hop",
-      "where": "migrations/080_privatization_plans.sql -- epigraph_content_lineage_hull(uuid[])",
-      "what": "The `supersedes` walk is transitive in both directions, but the `step_lineage_id` sibling arm is a single non-recursive hop: `lineage` is a separate CTE that is never fed back into `chain`, so a sibling revision's own predecessors, successors and cousins are not walked.",
-      "detail": "An UNDER-selection, which 080's header identifies as the direction that is NOT fail-closed for this function's purpose. The header originally claimed the whole content lineage 'transitively, in BOTH directions'; PR-18a trimmed that claim to what the code does and named the gap rather than closing it. Closing it means folding the step_lineage_id expansion into the recursive term as a third LATERAL branch -- a real change to what the hull selects, with no consumer in PR-18a to exercise it.",
       "status": "open",
-      "assigned": "whichever slice next changes the hull DDL, or adds a second direct caller of epigraph_content_lineage_hull that does not go through PrivatizationRepository::select_content_lineage_hull",
-      "answered_by_pr18_18b": "CLOSED AT THE REPO LAYER ONLY. select_content_lineage_hull re-seeds epigraph_content_lineage_hull with everything found so far and repeats until a round adds nothing, which makes the sibling arm transitive and also completes a supersedes chain longer than the SQL walk's 64-hop bound -- both without altering applied DDL. privatization_hull.rs pins each fix with a calibration asserting that the RAW single call fails on the same fixture. THE FUNCTION ITSELF IS UNCHANGED, so any DIRECT caller of epigraph_content_lineage_hull still gets the one-hop sibling arm; that is why this stays open rather than moving to closed_findings.",
+      "tracked_by": "7dd612db-60d4-4130-a620-130d7734b1b0",
       "disposition": "ACCEPTED",
-      "disposition_note": "Closed at the repo layer by PR-18b's re-seeding loop, which makes the sibling arm transitive and is pinned by a calibration asserting the raw single call fails on the same fixture. What stays open is that the applied DDL is unchanged, so a hypothetical future DIRECT caller would get the one-hop arm. There is no such caller. Accepted as a guard note on the DDL, with the existing assignment -- whichever slice next changes that DDL -- as the correct trigger.",
-      "disposition_date": "2026-09-12",
-      "accepted_because": "closed at the repo layer and pinned; no direct caller exists"
+      "disposition_date": "2026-09-12"
     },
     {
       "id": "F-PR18b-preview-schema-is-a-subset",
-      "where": "crates/epigraph-api/src/routes/privatization.rs -- PlanPreview, PlanSummary, PlanListResponse, PlanItemQuery",
-      "what": "The shipped preview implements a subset of FINAL-PLAN 6.5.2's response schema, and three of 6.5.7's interface rows differ from what is served.",
-      "detail": "A SCOPE STATEMENT, not a defect: every field the PR-18 acceptance clause names is present and asserted. Enumerated at the level of which surfaces differ rather than field by field, and recorded in plan_corrections (6), (7) and (8) with the same restraint. GET /plans is unpaginated, GET /plans/:id/items omits the state/kind/depth filters, GET /plans/:id serves a summary, and counts.authors_losing_own_claims is a scalar where the plan specifies a per-author array.",
       "status": "open",
-      "assigned": "The seal-mode share is DISCHARGED by PR-21. Still open and still assigned as before: whichever slice implements reachability_delta for the author array, and an unassigned pagination follow-up for GET /plans and the item filters.",
-      "answered_by_pr18_18c": "THE APPLY-TIME SURFACES, which were this slice's share. GET /plans/:id now serves 6.5.7's 'preview + live progress': PlanSummary carries approved_by, approved_at, dispatched_by, cursor_depth, drift_count and an items_by_state histogram. drift_count and NOT drift_ids -- the drift set is claim ids a plan administrator may not be entitled to read, and this response crosses no Viewer. STILL OPEN and still assigned as before: GET /plans is unpaginated, GET /plans/:id/items omits the state/kind/depth filters, the seal-mode fields are PR-21's, and counts.authors_losing_own_claims stays a scalar until reachability_delta exists.",
-      "answered_by_pr21": "THE SEAL-MODE FIELDS. PlanPreview::side_effects now carries destroys_derived_rows (the exact table set the mutation DELETEs, pinned to it by a set-equality test), unrecoverable (the harvester_fragments loss, including the shared-fragment over-reach) and reversibility (that the server holds no key). A seal plan's preview states what a seal destroys before the admin clicks, which is what 6.5.4 asks of it. NOT closed as a whole: the GET /plans pagination and the item filters are untouched, and counts.authors_losing_own_claims is still a scalar.",
+      "tracked_by": "018a6548-db7e-48cf-95f4-f346305a0ec6",
       "disposition": "ACCEPTED",
-      "disposition_note": "NOT the conversion tail. The seal-mode share is discharged by PR-21; what remains is an unimplemented optional response field and unassigned pagination, i.e. absent functionality rather than a defect. Accepted as a documented subset, and the existing trigger (the slice that implements that field) is correct.",
-      "disposition_date": "2026-09-12",
-      "accepted_because": "a documented schema subset; remaining parts are unbuilt features, not defects"
-    },
-    {
-      "id": "F-PR20-A",
-      "raised_by": "PR-20",
-      "owner": "the 9.2 step-11d credential-split work; NOT PR-20",
-      "location": "migrations/077_rls_policies.sql, and the group write paths in crates/epigraph-api/src/routes/groups.rs",
-      "what": "A posture question about the group write paths that becomes material only at 9.2 step 11d. Analysis held outside this repository.",
-      "status": "open",
-      "disposition": "EMPTY-NEEDS-RE-DERIVATION",
-      "disposition_note": "EMPTY POINTER. This finding's public text says its detail is held outside this repository. Audited 2026-09-12: no such private record exists. The redaction was applied and the private record was never written, so the analysis is not held anywhere -- the finding names a location and a shape and carries no content. It cannot be accepted (there is no reasoning to accept), fixed (there is nothing to fix against) or deferred (nothing to defer). It must be re-derived from the code, and the re-derivation written to the operator's private record BEFORE this entry is disposed. This is the same failure already hit once in this series and it is systemic, not a one-off: redacting a finding without writing the private half destroys it.",
-      "disposition_date": "2026-09-12",
-      "accepted_because": "material only at a step that is deliberately not run"
-    },
-    {
-      "id": "F-PR20-B",
-      "raised_by": "PR-20 review",
-      "owner": "the owner of the community/group projection surface; NOT PR-20",
-      "location": "crates/epigraph-db/src/repos/community.rs::remove_member",
-      "what": "A roster-invariant question about the second membership-removal path, pre-existing and unchanged by this PR, which recorded the re-key obligation there but did not alter what that path permits. Analysis held outside this repository.",
-      "status": "open",
-      "disposition": "EMPTY-NEEDS-RE-DERIVATION",
-      "disposition_note": "EMPTY POINTER. This finding's public text says its detail is held outside this repository. Audited 2026-09-12: no such private record exists. The redaction was applied and the private record was never written, so the analysis is not held anywhere -- the finding names a location and a shape and carries no content. It cannot be accepted (there is no reasoning to accept), fixed (there is nothing to fix against) or deferred (nothing to defer). It must be re-derived from the code, and the re-derivation written to the operator's private record BEFORE this entry is disposed. This is the same failure already hit once in this series and it is systemic, not a one-off: redacting a finding without writing the private half destroys it.",
       "disposition_date": "2026-09-12"
     },
     {
@@ -2406,13 +2326,9 @@
     },
     {
       "id": "F-shared-cargo-target-serves-a-binary-built-in-another-worktree",
-      "where": "crates/epigraph-tools/tests/table_graph_{discover,dossier}_tests.rs, and any target whose source expands CARGO_MANIFEST_DIR",
-      "what": "The shared CARGO_TARGET_DIR can hand a worktree a test binary compiled in a DIFFERENT worktree, because the value of CARGO_MANIFEST_DIR is baked in at compile time and is not part of cargo's rebuild fingerprint.",
-      "detail": "MEASURED on tenancy/fix-test-integrity's first full gate run. Four tests failed: table_graph_discover_tests (1) and table_graph_dossier_tests (3), with 'expected to find epigraph.claims', 'missing CREATE TABLE for claims', 'claims should have many call sites' and an unwrap on 'No such file or directory'. Those files compute their scan root as `concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../..\")`. `strings` on the cached binary showed the baked root was `/tmp/verify-448/crates/epigraph-tools/../..` -- a worktree from an earlier PR's verify run that no longer exists on disk. `touch`ing the two test files forced a rebuild and all four passed; the deps directory now holds both the /tmp/verify-448 binary and one rooted at this worktree. || WHY IT MATTERS BEYOND ONE CRATE: the failure is indistinguishable at first sight from a real regression, it lands in a crate the diff never touched, and it is a DIRECT CONSEQUENCE of the shared-target-dir convention this series adopted for disk reasons. It also has the shape this batch exists to remove -- a test result that is about accumulated state rather than about the code under test. || NOT FIXED HERE: the options (add the path to a build.rs rerun-if key, resolve the root at run time, or give path-baking targets their own target dir) are a decision about the harness convention, not a cleanup. WORKAROUND for anyone who hits it: `touch` the affected test sources and re-run, then confirm with `strings <binary> | grep CARGO_MANIFEST_DIR-derived path`. || THE `strings` ARTIFACT WAS TRANSIENT AND IS NO LONGER RE-RUNNABLE, recorded at review rather than left as a standing citation. Re-checked: both surviving table_graph_*_tests binaries under the shared deps directory now carry a root pointing at this worktree, and no file there contains the /tmp/verify-448 string -- the forced rebuild replaced the stale artifact, which is exactly what this finding describes. The baked-path mechanism is primary-source evidence and stands on its own; the citation does not. || DEVIATION FROM THE BRIEF'S SECTION 1, recorded rather than glossed: that section requires non-attribution to rest on a base build in a throwaway worktree, and no base build was performed for the four run-1 failures. The reasoning used instead was the baked path plus a rebuild that fixed it, which is a different and stronger argument than the run-disagreement reasoning section 1 forbids -- but it is not the procedure section 1 prescribes, and the difference belongs in the record. || THIS BATCH ADDED AN INSTANCE OF THIS CLASS: crates/epigraph-db/tests/viewer_fixture_single_source.rs computes its scan root from env!(\"CARGO_MANIFEST_DIR\"). It fails in BOTH directions, not only closed. A root baked from a sibling worktree that still holds full copies makes the offender arm fail while the non-vacuity arm passes -- a false red indistinguishable from a real regression. A root baked from a worktree branched AFTER this lands gives a vacuous pass while THIS tree carries a re-fork. A runtime root via current_dir() was considered and NOT taken here: it depends on cargo's working-directory contract and on the file's own location, and adding an unverified failure mode to a brand-new lint during a land is the wrong trade. It belongs with the rest of this finding, as one decision about the harness convention.",
       "status": "open",
-      "assigned": "unassigned; whoever next owns the shared-CARGO_TARGET_DIR convention",
+      "tracked_by": "22e24cda-48d9-4a8d-ae14-410a37e8330f",
       "disposition": "ACCEPTED",
-      "disposition_note": "A build-hygiene hazard of the shared CARGO_TARGET_DIR convention, not a defect in this tree, and accepted because the alternative is worse HERE: per-worktree target dirs are ~15G each and have twice filled this host's disk, once to within 2.9G of ENOSPC on the filesystem production Postgres shares. The hazard is real and now documented: CARGO_MANIFEST_DIR is baked in at compile time and is not part of cargo's rebuild fingerprint, so a target whose source expands it can be served a binary compiled in a different worktree. Mitigation is procedural -- treat a failure in a crate your diff does not touch as unattributed until it is reproduced on a base build in ITS OWN worktree, which is the discipline this series already requires for shared-database tests.",
       "disposition_date": "2026-09-12"
     },
     {
@@ -2493,39 +2409,13 @@
       "what": "An observable-difference gap: the handler can render two distinguishable response shapes that the viewer-filtered reads alone do not collapse.",
       "detail": "Deliberately not described here. Analysis held outside this repository (the operator's ops-private record, written 2026-09-14 and named in the land-phase report). This repository is PUBLIC and the gap is UNFIXED, so what is recorded is the id, the location and the owner, and nothing about what is distinguishable or how it is reached.",
       "status": "open",
+      "tracked_by": "c39b9cfa-bf46-433d-9b72-92d0a3271ed2",
       "raised_by": "tenancy/fix-security-track (land-phase critic finding, confirmed against the code)",
       "not_introduced_here": "Predates this batch. It appeared when the evidence hydration in this handler became viewer-filtered (PR-14), not when the reasoning_traces read did (this batch). Filed now because this batch is the one that touched the handler and enumerated its surviving reads.",
       "owner": "the read-path conversion tail that next touches crates/epigraph-api/src/routes/edges.rs -- the same owner as F-inline-claim-content-reads, and for the same mechanism.",
       "disposition": "CONVERSION-TAIL",
       "disposition_note": "The remedy is the read-path mechanism the tail already carries: move the handler's remaining inline projections to the repo layer behind a spliced predicate. No owner TODAY; a candidate for scheduling, not a decision that it will not be done.",
       "disposition_date": "2026-09-14"
-    },
-    {
-      "id": "D-force-guard-residual-A",
-      "where": "an application-pool guard subquery on the read side, at file::function granularity in ~/ops-private/2026-09-15-tenancy-force-guard-sites.md section 3",
-      "what": "A further site meeting the description in D-PR17-read-guards-widen-under-rls that no register names. Same class, same mechanism, same latency: nothing changes until plan section 9.2 step 11d repoints DATABASE_URL.",
-      "detail": "Deliberately not described here. Analysis held outside this repository, in the operator's ops-private record named above. This repository is PUBLIC and the site is UNFIXED, so what is recorded is the id, the location and the owner, and nothing else.",
-      "status": "open",
-      "raised_by": "tenancy/fix-force-preconditions (COMPLETION-PLAN 2.2.1), filed in the land phase",
-      "not_introduced_here": "Predates this batch. Filed now because this batch enumerated the site set and the private record's own recommendation was to give it a register entry; the implement phase recorded it only as prose inside another entry's batch_outcome, where a ledger-driven query cannot see it.",
-      "owner": "the acquire_as conversion PR -- the same owner as D-PR17-read-guards-widen-under-rls's read-side residual, and for the same mechanism.",
-      "disposition": "CONVERSION-TAIL",
-      "disposition_note": "It is genuinely one of the remaining app-pool call sites that gate FORCE-RLS, which is what this label denotes. No owner TODAY; a candidate for scheduling, not a decision that it will not be done. NOT FIX-SCHEDULED: no named branch fixes it, and putting a future-tense label beside a shipped batch is the drift vocabulary_drift_2026_09_13 already had to correct twice.",
-      "disposition_date": "2026-09-15"
-    },
-    {
-      "id": "D-creator-arm-residual-A",
-      "where": "crates/epigraph-db/src/repos/claim.rs::personal_group_of, at file::function granularity in ~/ops-private/2026-09-16-tenancy-092-creator-arm-residuals.md section 1",
-      "what": "A consequence of migration 092's narrowing for this read path, assessed during this batch and deliberately not taken.",
-      "detail": "Deliberately not described here. Analysis held outside this repository, in the operator's ops-private record named above. This repository is PUBLIC and the residual is UNFIXED, so what is recorded is the id, the location, the owner and the re-assessment trigger, and nothing else.",
-      "status": "open",
-      "raised_by": "tenancy/fix-force-tail-and-registers (migration 092), filed in the land phase",
-      "not_introduced_here": "The code path predates this batch; 092 changes which sessions reach it. Filed now because the implement phase assessed it, wrote the private record, and left nothing in the tree pointing at either -- so the re-assessment trigger below could never fire.",
-      "owner": "the acquire_as conversion PR (COMPLETION-PLAN 2.1's conversion tail).",
-      "re_assess_when": "the claim-write path converts to ScopedPool::acquire_as. One of the grounds for not taking it is a property of the pool that path uses today, and that conversion is what changes it.",
-      "disposition": "CONVERSION-TAIL",
-      "disposition_note": "The trigger is the conversion tail and nothing else schedules it, which is exactly what this label denotes: no owner TODAY, a candidate for scheduling rather than a decision that it will not be done. NOT ACCEPTED: the grounds for carrying it are conditional on a property the tail changes, so it is not a residual that needs no owner. NOT FIX-SCHEDULED: no named branch fixes it, and a future-tense label beside a shipped batch is the drift vocabulary_drift_2026_09_13 has already had to correct twice.",
-      "disposition_date": "2026-09-16"
     },
     {
       "id": "F-TAILRLS-P1",
@@ -2539,24 +2429,16 @@
     },
     {
       "id": "F-SHARD6-A1",
-      "where": "crates/epigraph-api/src/routes/hypothesis.rs::hypothesis_status (the inline `has_scope` EXISTS query) and crates/epigraph-api/src/routes/edges.rs::get_evidence (its two inline `SELECT source_id FROM edges ...` lookups)",
-      "what": "Three hand-written reads that conversion shard 6 moved onto a viewer-stamped connection without a `Viewer::splice` marker, so each is counted as converted by the ratchet while no register watches it.",
-      "detail": "SAME CLASS AS `F-SHARD4-A5`, filed for the same reason: a converted site whose defence is thinner than the series' two-layer norm, sitting in no register that can see it. The series' other converted sites carry BOTH an in-query $V predicate spliced by a repo method AND migration 077's row-level policy. These three carry neither or only the second. MEASURED at migration head 92 on the throwaway rather than inferred: the two `get_evidence` lookups target `edges`, which reports relrowsecurity and relforcerowsecurity both TRUE, so the stamp does engage a policy and they have exactly ONE layer; the `has_scope` query's driving relation `analyses` reports both FALSE, carries zero rows in pg_policies and has neither a `visibility` nor an `owner_group_id` column, so it has NO tenancy layer of its own and only its JOIN partner `edges` is FORCEd (since migration 472 `analyses` carries its conclusions' tenancy under FORCEd row security, so this read has that one layer too). WHY NO REGISTER SEES THEM: `viewer_route_table_lint.rs::UNCOMPENSATED_INLINE_READS` structurally cannot -- its CONTENT_TABLES covers neither `edges` nor `analyses`, and these project ids and booleans rather than content columns -- and `no_unscoped_pool.rs` now counts them as converted. Counted as done, watched by nothing, which is exactly what `F-SHARD4-A5` exists to make visible. DELIBERATELY EXCLUDED so a later shard re-deriving a larger number disagrees on purpose: `claim_provenance`'s two inline `target_id` scans, whose output is re-filtered downstream by the viewer-spliced `EvidenceRepository::detail_by_id` inside `build_evidence_chains`. Those are a different case. NOT TAKEN HERE: relocating inline SQL into the repo layer is a different change from an executor swap, and for `claim_provenance` it would pre-empt `F-SEC14-A`'s own remedy. `hypothesis.rs`'s call site carries the `analyses` measurement inline, in the shape the two `EXECUTOR_WITHOUT_VIEWER` rows this shard wrote use, so it is not re-derived. Nothing about reachability is recorded in this repository.",
       "status": "open",
-      "assigned": "the conversion tail, or whichever entry's fix relocates these projections into the repo layer; `F-SEC14-A` already owns the `claim_provenance` half of the surrounding handler",
+      "tracked_by": "b71d217b-508e-445b-8e43-cfaf0bde6f5c",
       "disposition": "CONVERSION-TAIL",
-      "disposition_note": "Real remaining work with no owner TODAY. Filed at land phase of tenancy/convert-shard6 on a land-phase critic finding that I re-measured against the throwaway at head 92 before filing. The label records the absence of a current owner, NOT a decision to leave it undone.",
       "disposition_date": "2026-09-17"
     },
     {
       "id": "F-SHARD6-A2",
-      "where": "crates/epigraph-api/tests/: shard6_routes_scoped_read.rs, dense_routes_scoped_read.rs, belief_computation_scoped_read.rs, claims_query_scoped_read.rs, search_voids_methods_scoped_read.rs, privatization_fixture.rs and two further arms of the same body",
-      "what": "The `split_state` instrument -- the downgraded-raw-pool / stamped-scoped-pool AppState that every conversion shard's mutation proof rests on -- exists as EIGHT hand-copies and is covered by no register entry.",
-      "detail": "FILED BECAUSE THE PREVIOUS CITATION WAS FALSE, not because the duplication is new. Since `search_voids_methods_scoped_read.rs` these copies have cited `F-PR28-viewer-fixture-duplication`, which is CLOSED (2026-09-12), whose subject is the `viewer_fixture.rs` BODIES, and whose ratchet `epigraph-db/tests/viewer_fixture_single_source.rs` asserts only that one path carries a fixture body -- it cannot see a `split_state` copy at all. `F-viewer-fixture-collapse-widens-helper-reach` covers `downgraded_pool`'s reach from three extra crates, a different subject. So this was unregistered while two places claimed otherwise. WHY IT MATTERS BEYOND TIDINESS: `split_state`'s calibration asserts are what keep every shard's mutation proof non-vacuous (that the raw pool's role is neither superuser nor BYPASSRLS, and that the two arms are distinct sessions). Eight copies means a correction to those asserts reaches one file and leaves seven proving less than they claim, with nothing detecting the divergence. NOT CANONICALISED IN SHARD 6: promoting it means editing the shared fixture whose reach IS the subject of `F-viewer-fixture-collapse-widens-helper-reach`, and bundling that into a conversion shard would put two unrelated decisions in one diff. THE STALE CITATION SURVIVES IN TWO FILES THIS SHARD DID NOT EDIT: `crates/epigraph-api/tests/search_voids_methods_scoped_read.rs` and `crates/epigraph-api/tests/privatization_fixture.rs` still name `F-PR28-viewer-fixture-duplication` in their `split_state` doc comments. Left in place on purpose -- rewriting other shards' files from a conversion shard is scope creep -- and named here so the canonicalisation pass fixes all three spellings in one change rather than discovering them one at a time.",
       "status": "open",
-      "assigned": "the next change that touches the canonical viewer fixture, or a canonicalisation pass over crates/epigraph-api/tests/",
+      "tracked_by": "b283992e-b21c-4729-abae-e5f44694dd02",
       "disposition": "CONVERSION-TAIL",
-      "disposition_note": "Real remaining work with no owner TODAY, filed at land phase of tenancy/convert-shard6. The eight-copy count and the closed status of the previously-cited id were both verified against the tree and the register before filing.",
       "disposition_date": "2026-09-17"
     },
     {
@@ -2574,13 +2456,9 @@
     },
     {
       "id": "F-SBC-A1",
-      "where": "crates/epigraph-api/src/embedding_restore.rs; crates/epigraph-jobs/src/db_reputation_service.rs; crates/epigraph-db/src/visibility.rs",
-      "what": "Question raised while making the bypass/maintenance coupling structural; analysis held outside this repository.",
-      "detail": "Registered as an id, a set of locations and an owner only. Raised and filed by tenancy/structural-bypass-coupling, which did not change any of the MINTING sites named in `where` -- crates/epigraph-api/src/embedding_restore.rs and crates/epigraph-jobs/src/db_reputation_service.rs are pre-existing and unchanged by that batch. crates/epigraph-db/src/visibility.rs is in `where` because it is the type's home; that file WAS changed by this batch, for the separate reason recorded in D-PR17-maintenance-lease-coupling-is-a-convention, and the first revision of this sentence said 'any of the named sites' and so mis-stated its own scope. It is the reason D-PR17-maintenance-lease-coupling-is-a-convention stays ACCEPTED rather than moving to CLOSED, and the reason ScopedPool::maintenance_session's corrected doc paragraph stops at a count. The private record is ~/ops-private/2026-09-18-tenancy-structural-bypass-coupling-residual.md.",
-      "status": "open, not described in this repository",
-      "assigned": "unassigned; a follow-on batch",
+      "status": "open",
+      "tracked_by": "3e1402ad-0d8f-49e9-99cf-246b259171f4",
       "disposition": "OPERATOR-DECISION",
-      "disposition_note": "Not the conversion tail: it touches no .db_pool site and no conversion register. Bounded and costed in the private record named in `detail` -- BOTH candidate shapes and their blast radii are sized there, and the sizing is deliberately not restated here. A REDACTION MADE IN THE LAND PHASE, recorded so it is not re-added by a later reader who finds this note thin: the first revision of this field costed the cheaper shape in the open, naming the change class and its exact repair count. That is a fix shape, a fix shape is the tightest available pointer at an undescribed defect, and it sat beside a `where` list -- so the ledger alone would have reconstructed what the rest of the entry is redacted to withhold. That is the PR-26 failure mode (technically compliant elsewhere, full analysis in the ledger) and it was removed before this branch was pushed. Whether to schedule the work is an operator call, not a batch's. The label records the absence of a current owner, NOT a decision to leave it undone. DELIBERATELY NOT ADDED to findings_disposition_2026_09_12.operator_decisions_outstanding, which stays at 28, on the F-ROLE-MERGE-A1 precedent (which was itself filed on F-SHARD4-A3): the vocabulary defines OPERATOR-DECISION as 'Recorded in the operator's pending-decisions record' and could be read as requiring a 29th entry. THAT CHOICE IS STATED RATHER THAN MADE SILENTLY. It is not added because the recon brief scoped this batch to a type change and entering an item into the operator's own queue is the operator's act, not a batch's; a reader who wants the live set of OPERATOR-DECISION findings should read open_findings, where this entry and both precedents carry the term. If the operator prefers it listed, that is a one-line addition and this note is where to find the reason it was not.",
       "disposition_date": "2026-09-19"
     },
     {
@@ -2597,15 +2475,10 @@
     },
     {
       "id": "F-R4-11D-RAN-BEFORE-THE-CONVERSION-TAIL",
-      "where": "deployment ordering: docs/tenancy/COMPLETION-PLAN.md S2.3 vs the state of S2.1; no single source file",
-      "what": "S9.2 step 11d (repoint the application DSN at a role without BYPASSRLS) is reachable and has been reached while D-PR17-request-path-never-stamps-session-gucs is still open, which refuses every tier-A WRITE whose table has no widening sibling policy.",
-      "detail": "COMPLETION-PLAN S2 is 'conversion -> FORCE-correctness -> 11d -> deploy. Strictly ordered. Each stage gates the next.', and S2.3 says in as many words '**S9.2 step 11d must not run before then** -- that hold has been in force all series and this plan does not lift it early.' S2.1 is not drained: no_unscoped_pool.rs measures 303 unconverted state.db_pool sites in crates/epigraph-api/src, and crates/epigraph-mcp is not in that ratchet's scan root at all, so it carries NO counter and zero converted sites. prs.next already lists '9.2 step 11d' among what remains -- and asserts 'production has not deployed this series at all', which is the sentence that stopped being true.\n\nSYMPTOM, once 11d has run: submit_claim and memorize fail with `new row violates row-level security policy for table \"reasoning_traces\"` AFTER the claim row has committed, so each failure leaves a claim with no trace and no evidence. recall_events refuses the same way but only at WARN, so the recall audit ledger stops recording silently. Every tier-A table with no widening sibling is in that state; the two named are simply the ones on the hottest paths.\n\nTHE POLICY IS NOT THE DEFECT, and this entry exists partly to stop that repair. reasoning_traces_tenancy's USING carries a `visibility = 'public'` arm and its WITH CHECK does not; 077 S2 states the rule that asymmetry implements and names the widened form as the failure it was written to avoid ('FOR ALL USING (...) alone silently reuses USING as WITH CHECK, which is how the enterprise policy set degenerated to a no-op for INSERT'). Measured on a throwaway at head 101 as epigraph_app under SET SESSION AUTHORIZATION: with an empty writable set BOTH the reasoning_traces INSERT and the claims INSERT are refused 42501; with the author's own group stamped, claims, reasoning_traces and evidence all succeed; with a writable set naming a real group that does not own the parent, the trace is refused again; and on a superuser (BYPASSRLS) session with no GUCs at all it succeeds. Pinned, with four planted mutations proving each arm live, by rls_enforcement.rs::an_unstamped_app_connection_cannot_write_a_claim_derived_row.\n\nCOUPLING TO THE THREE ORPHAN `*_privacy` POLICIES, WHICH IS THE PART A READER IS MOST LIKELY TO GET WRONG. Those policies are `FOR ALL USING (...)` with no explicit WITH CHECK, so PostgreSQL reuses USING as the check, and their USING is unconditionally true while the encryption tables are empty. Where they are present they are the ONLY reason an unstamped claims/evidence/edges INSERT succeeds. So they must NOT be dropped before the writer is converted or 11d is reverted: doing so widens this from one table to the whole claims/evidence/edges write surface. That is measured, not inferred -- replaying a claims_privacy-shaped policy onto the clean series turns the refused claims INSERT into a success, which is mutation (D) of the test above.\n\nTHE REPAIR IS NOT `acquire_as(caller_viewer)`. submit_claim authors as server.agent_id() and ClaimRepository::default_decl_for_author stamps ('public', personal_group_of(author)), while request_viewer returns the HTTP CALLER's viewer. The write session has to be stamped from the AUTHOR's viewer. That is sound: epigraph_ensure_personal_group inserts the agent's own membership at role='admin' with ON CONFLICT DO UPDATE SET revoked_at = NULL, and Viewer::resolve puts admin/writer memberships in `writable`, so Viewer::resolve(author).writable_groups() always contains the group default_decl_for_author names.\n\nDeployment-state detail -- which units, which roles, the affected row ids -- is held outside this public repository in ~/ops-private/tenancy-regressions-2026-09-22.md (R4). Nothing in the in-tree test depends on it.",
       "status": "open",
-      "assigned": "unassigned -- the immediate remediation is an operator action (revert 11d) and the durable one is the conversion tail, which has no owner today",
+      "tracked_by": "97ae5b9c-70ce-4c51-b05e-2191e095f836",
       "disposition": "OPERATOR-DECISION",
-      "disposition_note": "Not CONVERSION-TAIL, deliberately, even though the conversion tail is what eventually discharges it. The decision in front of the operator is which of two remediations to take NOW, and they differ in kind rather than in cost: (1) revert 11d -- repoint the application DSN back at the DSN the co-located maintenance variable already holds and restart, which restores the write path immediately at the price of leaving the tenancy layer inert, and is the state COMPLETION-PLAN S2 says production should be in until S2.1 and S2.2 complete; or (2) leave 11d in place and drain the tail, which keeps the layer armed and leaves the canonical write surface down meanwhile. A batch cannot make that call, and labelling this CONVERSION-TAIL would tell its reader the answer is (2) by omission.\n\nNOT DISCHARGED BY THE COMMIT THAT FILED IT. That commit adds an assertion and changes no policy and no writer; it exists so a later reader cannot repair the symptom by widening WITH CHECK, and so the conversion has an acceptance test with both halves already written.\n\nDELIBERATELY NOT ADDED to findings_disposition_2026_09_12.operator_decisions_outstanding, which stays at 28, on the F-SBC-A1 / F-SBC-A2 / F-ROLE-MERGE-A1 precedent and for the reason those entries give: entering an item into the operator's own pending-decisions queue is the operator's act, not a batch's. A reader who wants the live set of OPERATOR-DECISION findings should read open_findings.",
-      "disposition_date": "2026-09-22",
-      "raised_by": "R4 of the 2026-09-22 post-landing regression investigation"
+      "disposition_date": "2026-09-22"
     },
     {
       "id": "F-workflow-atom-id-one-bit-oracle",
@@ -3226,6 +3099,57 @@
       "disposition_date": "2026-12-19",
       "prior_disposition": "OPERATOR-DECISION",
       "closed_date": "2026-12-19"
+    },
+    {
+      "id": "F-structural-no-privacy-budget",
+      "where": "crates/epigraph-api/src/routes/structural.rs",
+      "status": "CLOSED 2026-12-24. The route this entry described was deleted by commit c9650d3eb (PR #1432).",
+      "disposition": "CLOSED",
+      "disposition_date": "2026-12-24",
+      "prior_disposition": "OPERATOR-DECISION",
+      "closed_date": "2026-12-24"
+    },
+    {
+      "id": "F-PR28-nodb-lib-test-build",
+      "where": "crates/epigraph-api -- `cargo check -p epigraph-api --no-default-features --all-targets`",
+      "status": "CLOSED 2026-12-24. The not(db) lib-test target compiles since commit 5d43779c0 and CI builds it since commit 0494efaf4 (PRs #907 and #938).",
+      "disposition": "CLOSED",
+      "disposition_date": "2026-12-24",
+      "prior_disposition": "ACCEPTED",
+      "closed_date": "2026-12-24"
+    },
+    {
+      "id": "F-PR20-A",
+      "status": "CLOSED 2026-12-24. Re-derived from the code. The group routes run on the caller's stamped connection (commit ebb08c99e) and migration 181 covers the removal path (commits e74065359, 131295d1d and 7cce7ba67; PRs #705 and #720), pinned by crates/epigraph-api/tests/group_routes_app_role.rs.",
+      "disposition": "CLOSED",
+      "disposition_date": "2026-12-24",
+      "prior_disposition": "EMPTY-NEEDS-RE-DERIVATION",
+      "closed_date": "2026-12-24"
+    },
+    {
+      "id": "F-PR20-B",
+      "status": "CLOSED 2026-12-24. Re-derived from the code. Fixed by migration 106 (commit 1ec04acbf, PR #499).",
+      "disposition": "CLOSED",
+      "disposition_date": "2026-12-24",
+      "prior_disposition": "EMPTY-NEEDS-RE-DERIVATION",
+      "closed_date": "2026-12-24"
+    },
+    {
+      "id": "D-force-guard-residual-A",
+      "status": "CLOSED 2026-12-24. Fixed by migration 106 (commit 1ec04acbf, PR #499).",
+      "disposition": "CLOSED",
+      "disposition_date": "2026-12-24",
+      "prior_disposition": "CONVERSION-TAIL",
+      "closed_date": "2026-12-24"
+    },
+    {
+      "id": "D-creator-arm-residual-A",
+      "where": "crates/epigraph-db/src/repos/claim.rs::personal_group_of",
+      "status": "CLOSED 2026-12-24. Fixed by migration 105 (commit b4c2f16a3, PR #499).",
+      "disposition": "CLOSED",
+      "disposition_date": "2026-12-24",
+      "prior_disposition": "CONVERSION-TAIL",
+      "closed_date": "2026-12-24"
     }
   ],
   "halted": null,
@@ -3258,7 +3182,7 @@
       "F-unconditional-group-bind-on-base"
     ],
     "operator_decisions_outstanding": [
-      "privacy-budget-mechanism",
+      "privacy-budget-mechanism -- MOOT 2026-12-24: the route was deleted by commit c9650d3eb, and F-structural-no-privacy-budget is closed, ANNOTATED IN PLACE and not removed, on this list's own precedent.",
       "unauthenticated-listener-posture",
       "schedule the conversion tail (the operator has indicated it is likely to be done; sequencing is the open question, not whether) -- TAKEN BY THE OPERATOR 2026-09-18 and recorded here rather than removed, on the precedent this list already set for tenancy-migration-version-space-after-090: the entry is what a reader follows to find the decision. DECIDED: RUN IT NOW. Sequencing was the open question and the answer is 'now'; whether was never in doubt. This schedules the 303 unconverted sites across 44 files that no_unscoped_pool.rs::HIGH_WATER and HIGH_WATER_FILES measure, and with them COMPLETION-PLAN 8.1. It does NOT discharge 9.2 step 11d, which is gated on the session GUCs being stamped on the request path: 303 is not 0, and a category-B site still runs on an unstamped connection. The batch recording this decision converted nothing, so HIGH_WATER is unchanged at 303 by construction. STATED EXPLICITLY, AS THE RECON BRIEF REQUIRED: all three decisions TAKEN on 2026-09-18 -- this entry, tenancy-harness-non-superuser-role and tail-rls-exempt-reclassification -- are ANNOTATED IN PLACE and NOT removed, so operator_decisions_outstanding THEREFORE STAYS AT 28. Counted before and after the recording batch: 28 and 28, with no entry deleted and none added.",
       "F-PR29-A2 -- TAKEN BY THE OPERATOR 2026-09-22 and recorded here rather than removed, on the precedent this list already set for schedule-the-conversion-tail: the entry is what a reader follows to find the decision. DECIDED: accept and document; methods attribution is intentionally public, ids only, dereference still predicated. Applied 2026-11-14 by backlog 767a875f (route doc on routes/methods.rs::get_method plus a pinning test); the open_findings entry is re-disposed ACCEPTED. The list length is unchanged.",
