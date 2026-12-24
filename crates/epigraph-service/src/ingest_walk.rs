@@ -2444,8 +2444,10 @@ use epigraph_db::repos::paper::canonical_document_key;
 
 /// Resolve the identity key a document's `papers` row is keyed on.
 ///
-/// Priority: real DOI → arXiv id parsed from `uri` → a DOI spelled as `uri` →
+/// Priority: real DOI → a DOI spelled as `uri` → arXiv id parsed from `uri` →
 /// `external_id` (synthesized key) → plain `uri` → metadata-synthesized key.
+/// The DOI comes before the arXiv scan because a registrant's own numbering
+/// may look like an arXiv id (`10.1145/3292500.3330701`).
 /// A DOI given as a resolver URL or `doi:` (in `doi` or in `uri`) is keyed on
 /// the bare DOI ([`canonical_document_key`]).
 /// Placeholder DOIs/URIs/external ids (`"unknown"`, `"n/a"`, empty, …, also
@@ -2480,6 +2482,10 @@ pub fn resolve_doi(extraction: &DocumentExtraction) -> String {
         .is_some_and(|ext| !is_placeholder_document_key(ext));
     if let Some(uri) = &extraction.source.uri {
         if !is_placeholder_document_key(uri) {
+            let key = canonical_document_key(uri);
+            if epigraph_db::repos::paper::is_bare_doi(&key) {
+                return key;
+            }
             // Hand-rolled arXiv pattern: \d{4}\.\d{4,5}. It matches any digit
             // run, so against an external_id it counts only when the uri
             // names arXiv (host or `arXiv:` scheme); a date-shaped path
@@ -2489,8 +2495,7 @@ pub fn resolve_doi(extraction: &DocumentExtraction) -> String {
             if let Some(arxiv) = find_arxiv_id(uri).filter(|_| names_arxiv) {
                 return format!("10.48550/arXiv.{arxiv}");
             }
-            let key = canonical_document_key(uri);
-            if !has_external_id || epigraph_db::repos::paper::is_bare_doi(&key) {
+            if !has_external_id {
                 return key;
             }
         }
@@ -3434,6 +3439,50 @@ mod tests {
         let mut s = src("A preprint");
         s.uri = Some("https://arxiv.org/abs/2606.04990".to_string());
         assert_eq!(resolve_doi(&extraction_of(s)), "10.48550/arXiv.2606.04990");
+    }
+
+    /// A registrant's own numbering may look like an arXiv id
+    /// (`3292500.3330701` holds `2500.33307`). A uri that is a DOI is keyed on
+    /// that DOI, so the papers of one proceedings keep a key each.
+    #[test]
+    fn a_doi_uri_holding_an_arxiv_shaped_run_is_keyed_on_the_doi() {
+        for doi in [
+            "10.1145/3292500.3330701",
+            "10.1145/3292500.3330709",
+            "10.1145/3292500.3330648",
+            "10.1145/3292500.3330649",
+        ] {
+            for uri in [
+                format!("https://doi.org/{doi}"),
+                format!("https://dx.doi.org/{doi}"),
+                format!("doi:{doi}"),
+                doi.to_string(),
+            ] {
+                assert_eq!(key_for_uri(&uri), doi, "source.uri = {uri:?}");
+            }
+        }
+    }
+
+    /// Every spelling of an arXiv link still keys the arXiv DOI.
+    #[test]
+    fn every_arxiv_spelling_still_resolves_to_the_arxiv_doi() {
+        for uri in [
+            "https://arxiv.org/abs/2606.04990",
+            "http://arxiv.org/abs/2606.04990v3",
+            "https://arxiv.org/pdf/2606.04990",
+            "https://arxiv.org/pdf/2606.04990v2.pdf",
+            "https://export.arxiv.org/abs/2606.04990",
+            "arXiv:2606.04990",
+            "2606.04990",
+            "https://doi.org/10.48550/arXiv.2606.04990",
+            "10.48550/arXiv.2606.04990",
+        ] {
+            assert_eq!(
+                key_for_uri(uri),
+                "10.48550/arXiv.2606.04990",
+                "source.uri = {uri:?}"
+            );
+        }
     }
 
     /// The core of #356: two unrelated DOI-less documents must NOT share a key.
