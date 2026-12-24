@@ -3467,6 +3467,16 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // 475: an author node's edges re-met on its re-tenant (406's rule); it
     // refuses (42501, loud) rather than run RLS-filtered.
     ("epigraph_agent_edges_follow", 475),
+    // 477 (backlog a4bfb534), the guard on evidence under a sealed claim. Like
+    // 212's pair it reads the FORCEd `claim_encryption` and
+    // `evidence_encryption`: under a non-member owner a claim whose ciphertext
+    // the owner cannot see reads as unsealed and the row is admitted with no
+    // error (fails OPEN, silently). The owner is the control here.
+    ("epigraph_evidence_under_seal_guard", 477),
+    // Its pair on `claims` also reads the FORCEd `evidence`: under a non-member
+    // owner the row it looks for reads as absent and the move is admitted with
+    // no error (fails OPEN, silently).
+    ("epigraph_sealed_claim_owner_guard", 477),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -7351,6 +7361,9 @@ mod definer_register_tests {
         "epigraph_readable_set_shifted_row",
         // 459: the deferred check that a prompt snapshot has its parts.
         "epigraph_agent_prompt_snapshot_has_its_parts",
+        // 477: the guards on evidence under a sealed claim.
+        "epigraph_evidence_under_seal_guard",
+        "epigraph_sealed_claim_owner_guard",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

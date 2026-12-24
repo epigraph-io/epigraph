@@ -186,6 +186,7 @@ function | epigraph_evidence_embedding_guard() | owner=epigraph_maintenance | se
 function | epigraph_evidence_embedding_inherit_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=e18b6bbb6629507d16a45ef34f49d48d | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_evidence_embeddings_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=6542eeb87d8fc4372b7e6aa1314917de | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_evidence_passage_licence_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=75931686d9a28cd0b9eb6fd15acfe3f7 | config=search_path=pg_catalog, pg_temp | public_execute=true
+function | epigraph_evidence_under_seal_guard() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=13bd101217c687985d03dcda6ca1c21a | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_experiment_inherit_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=20522b2892c8b3627b0f9bc5aa190fb0 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_experiment_result_inherit_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=89a8e1aa5175af924d037c4e32429b2b | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_experiment_results_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=78809ac7e87daa73a9bda17390968093 | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -432,6 +433,7 @@ function | epigraph_role_owner_may_run(p_role_id uuid, p_agent uuid) | owner=epi
 function | epigraph_role_projection_edges_guard() | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=b70f13f3ee87285a87fe61c055da2332 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_root_require_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=1fbf62e96f37ddf0cf25055e9e6d5839 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_sealed_claim_has_no_embeddings() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=194a0f258f6fe730480a50ed62f3321c | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_sealed_claim_owner_guard() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=d1af269ea6a1fd925f9b40f9bd96b79a | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_sealed_evidence_has_no_embeddings() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=e2c7a9a7cd8e99906bf100cb23b43717 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_session_groups() | owner=<migrator> | security=invoker | lang=sql | leakproof=false | md5=343afc80977beaa54c4448d3cd10c911 | config=- | public_execute=true
 function | epigraph_session_is_privileged_writer() | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=f22aa889220c1e2ce6ddd09fb2b79662 | config=search_path=public, pg_temp | public_execute=true
@@ -1303,6 +1305,7 @@ grant | function | epigraph_events_assessment_guard() | epigraph_maintenance | E
 grant | function | epigraph_evidence_embedding_guard() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_evidence_embedding_inherit_tenancy() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_evidence_embeddings_follow() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_evidence_under_seal_guard() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_experiment_inherit_tenancy() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_experiment_result_inherit_tenancy() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_experiment_results_follow() | epigraph_maintenance | EXECUTE
@@ -1608,6 +1611,7 @@ grant | function | epigraph_role_owner_may_run(p_role_id uuid, p_agent uuid) | e
 grant | function | epigraph_role_projection_edges_guard() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_root_require_tenancy() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_sealed_claim_has_no_embeddings() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_sealed_claim_owner_guard() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_sealed_evidence_has_no_embeddings() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_session_is_privileged_writer() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_session_operator_teams(p_classes text[]) | epigraph_app | EXECUTE
@@ -2031,6 +2035,7 @@ trigger | claims | claims_stamp_belief_folded_at_upd | enabled=O | CREATE TRIGGE
 trigger | claims | claims_supersedes_guard | enabled=O | CREATE TRIGGER claims_supersedes_guard BEFORE UPDATE OF supersedes ON public.claims FOR EACH ROW EXECUTE FUNCTION epigraph_claims_supersedes_guard()
 trigger | claims | claims_updated_at | enabled=O | CREATE TRIGGER claims_updated_at BEFORE UPDATE ON public.claims FOR EACH ROW EXECUTE FUNCTION update_updated_at_column()
 trigger | claims | role_agent_write_check | enabled=O | CREATE TRIGGER role_agent_write_check BEFORE INSERT OR DELETE OR UPDATE OR TRUNCATE ON public.claims FOR EACH STATEMENT EXECUTE FUNCTION epigraph_role_agent_write_check()
+trigger | claims | sealed_claim_owner_guard | enabled=O | CREATE TRIGGER sealed_claim_owner_guard AFTER UPDATE OF owner_group_id ON public.claims FOR EACH ROW WHEN ((old.owner_group_id IS DISTINCT FROM new.owner_group_id)) EXECUTE FUNCTION epigraph_sealed_claim_owner_guard()
 trigger | edges | edges_agent_scope_door | enabled=O | CREATE TRIGGER edges_agent_scope_door AFTER INSERT OR DELETE OR UPDATE ON public.edges FOR EACH ROW EXECUTE FUNCTION epigraph_agent_scope_row_door('edge_write')
 trigger | edges | edges_audience_narrowed | enabled=O | CREATE TRIGGER edges_audience_narrowed AFTER UPDATE ON public.edges FOR EACH ROW WHEN ((((old.visibility)::text = 'public'::text) AND ((new.visibility)::text IS DISTINCT FROM 'public'::text))) EXECUTE FUNCTION epigraph_readable_set_narrowed()
 trigger | edges | edges_audience_shifted | enabled=O | CREATE TRIGGER edges_audience_shifted AFTER UPDATE ON public.edges FOR EACH ROW WHEN (((((old.visibility)::text IS DISTINCT FROM (new.visibility)::text) OR (\n        CASE\n            WHEN ((old.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE old.owner_group_id\n        END IS DISTINCT FROM\n        CASE\n            WHEN ((new.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE new.owner_group_id\n        END)) OR (\n        CASE\n            WHEN ((old.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE old.co_owner_group_id\n        END IS DISTINCT FROM\n        CASE\n            WHEN ((new.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE new.co_owner_group_id\n        END))) EXECUTE FUNCTION epigraph_readable_set_shifted_row()

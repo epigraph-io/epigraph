@@ -2802,6 +2802,14 @@ retiring epoch's key and re-seals under the new one. The server marks and
 measures; it cannot complete the ceremony, and a job that could only ever fail
 is deliberately not built.
 
+After the seal, migration 477 refuses (`EVS01`) a plaintext evidence row that a
+statement would leave in the claim's own group: one inserted, re-pointed or
+re-owned, un-hiding included. Unseal, add the evidence, and seal again. Evidence
+another group holds on the claim is not sealed, and is still admitted. A sealed
+claim still changes group, and its encrypted evidence with it, except to a group that
+holds a plaintext row on it: that move is refused (`EVS02`). Unseal the claim, move it,
+and seal it again.
+
 #### Three known gaps in what unseal restores, stated rather than left to be found
 
 Unseal enqueues one `embedding_generation` job per restored **claim**. Three

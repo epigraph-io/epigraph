@@ -170,6 +170,17 @@ pub const AUTHORED_SOURCE_REFUSED: &str = "AUT02";
 /// caller as an authority refusal ([`Answer::Guard`]).
 pub const CLAIM_VERSIONS_FROZEN: &str = "CVF01";
 
+/// `EVS01: ` as `42501` (migration 477): a plaintext evidence row of the claim's
+/// own group, inserted under, re-pointed to or re-owned under a sealed claim. Raised by a
+/// trigger any evidence write can reach, and about the claim's state rather than
+/// the caller's authority ([`Answer::Guard`]).
+pub const EVIDENCE_UNDER_SEAL_REFUSED: &str = "EVS01";
+
+/// `EVS02: ` as `42501` (migration 477): an owner change of a sealed claim to a
+/// group that holds a plaintext evidence row on it. Raised by a trigger, about
+/// the claim's state rather than the caller's authority ([`Answer::Guard`]).
+pub const SEALED_CLAIM_OWNER_REFUSED: &str = "EVS02";
+
 /// `COR02: ` as `42501` (migration 438): a session inserted, re-labelled or
 /// re-pointed a `CORROBORATED` edge that is not its own principal ->
 /// claim in that spelling (or, unstamped, is not privileged). Raised by a
@@ -426,6 +437,12 @@ pub const REGISTRY: &[RefusalCode] = &[
     // Migration 433: an INSERT into the frozen `claim_versions`, by any
     // statement. Only as 42501.
     in_42501(CLAIM_VERSIONS_FROZEN, Answer::Guard(RefusalKind::Authority)),
+    // Migration 477: evidence of the claim's own group under a sealed claim.
+    // Only as 42501.
+    in_42501(EVIDENCE_UNDER_SEAL_REFUSED, Answer::Guard(RefusalKind::State)),
+    // Migration 477: a sealed claim moved to a group that holds plaintext on it.
+    // Only as 42501.
+    in_42501(SEALED_CLAIM_OWNER_REFUSED, Answer::Guard(RefusalKind::State)),
     // Migration 438: the same for a CORROBORATED edge. Only as 42501.
     in_42501(CORROBORATED_SOURCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
     // Migrations 356 and 370: the agent-scope guard's refusal, answered by
