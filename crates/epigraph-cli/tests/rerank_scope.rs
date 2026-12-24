@@ -1,6 +1,6 @@
 //! Which claims the reranker shows its model: candidates are pairs of public,
 //! current claims (`ClaimScope::PublicCurrent`), when they are read and again
-//! just before each model call.
+//! just before each model call, whose prompt is written from that second read.
 //!
 //! The model is a provider registered by each test, which keeps the prompts it
 //! was given. It answers "supports" about pair 0 of every batch.
@@ -12,6 +12,7 @@ mod viewer_fixture;
 use std::sync::{Arc, Mutex};
 
 use epigraph_cli::matching_client::RerankBridgesClient;
+use epigraph_cli::rerank::candidates::CandidatePair;
 use epigraph_cli::rerank::{
     find_candidates_from_table, rerank_candidates, rerank_candidates_table, rerank_global_join,
     ClaimScope, RerankConfig,
@@ -27,6 +28,8 @@ struct Recorder {
     prompts: Mutex<Vec<String>>,
     /// Claim retired while the first call is being answered.
     retire_on_first_call: Option<(PgPool, Uuid)>,
+    /// Answer the first call with a rate limit instead.
+    first_call_is_rate_limited: bool,
 }
 
 #[async_trait::async_trait]
@@ -49,6 +52,11 @@ impl LlmProvider for Recorder {
         if let (true, Some((pool, claim))) = (first, &self.retire_on_first_call) {
             retire(pool, *claim).await;
         }
+        if first && self.first_call_is_rate_limited {
+            return Err(LlmError::RateLimited {
+                retry_after_secs: 0,
+            });
+        }
         Ok(serde_json::json!([{
             "pair_index": 0, "valid": true, "relationship": "supports",
             "strength": 0.7, "rationale": "recorded answer"
@@ -58,10 +66,18 @@ impl LlmProvider for Recorder {
 
 impl Recorder {
     fn register(retire_on_first_call: Option<(PgPool, Uuid)>) -> Arc<Self> {
+        Self::register_with(retire_on_first_call, false)
+    }
+
+    fn register_with(
+        retire_on_first_call: Option<(PgPool, Uuid)>,
+        first_call_is_rate_limited: bool,
+    ) -> Arc<Self> {
         let recorder = Arc::new(Self {
             name: format!("recorder-{}", Uuid::new_v4()),
             prompts: Mutex::default(),
             retire_on_first_call,
+            first_call_is_rate_limited,
         });
         register_llm_provider(recorder.clone());
         recorder
@@ -235,12 +251,7 @@ async fn a_pair_retired_after_the_read_is_not_sent(pool: PgPool) {
 
     let model = Recorder::register(None);
     let config = model.config();
-    let found = {
-        let mut conn = pool.acquire().await.unwrap();
-        find_candidates_from_table(&mut conn, "scope_pairs", &config)
-            .await
-            .unwrap()
-    };
+    let found = read_candidates(&pool, &config).await;
     assert_eq!(
         found[0].source_id, late.0,
         "the late pair is pair 0 as read"
@@ -260,6 +271,88 @@ async fn a_pair_retired_after_the_read_is_not_sent(pool: PgPool) {
     assert_eq!(edges, vec![c.open]);
 }
 
+/// Read the candidates of `scope_pairs` the way the bridge programs do.
+async fn read_candidates(pool: &PgPool, config: &RerankConfig) -> Vec<CandidatePair> {
+    let mut conn = pool.acquire().await.unwrap();
+    find_candidates_from_table(&mut conn, "scope_pairs", config)
+        .await
+        .unwrap()
+}
+
+/// The prompt holds the text and the DOI the claims have when it is sent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_prompt_holds_the_text_of_the_second_read(pool: PgPool) {
+    let c = corpus(&pool).await;
+    table_of(&pool, &[c.open]).await;
+    let model = Recorder::register(None);
+    let config = model.config();
+    let found = read_candidates(&pool, &config).await;
+    for (claim, end) in [(c.open.0, "left"), (c.open.1, "right")] {
+        sqlx::query(
+            "UPDATE claims SET content = $2, \
+                    properties = COALESCE(properties, '{}'::jsonb) || $3 WHERE id = $1",
+        )
+        .bind(claim)
+        .bind(format!("reworded {end}"))
+        .bind(serde_json::json!({ "paper_doi": format!("10.1/{end}") }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    rerank_candidates(&pool, found, &config).await.unwrap();
+    let prompt = &model.prompts()[0];
+    for (end, label) in [("left", "Source"), ("right", "Target")] {
+        let line = format!("{label} [10.1/{end}]: \"reworded {end}\"");
+        assert!(prompt.contains(&line), "{line} is not in {prompt}");
+    }
+    assert!(!prompt.contains("open pair"), "{prompt}");
+}
+
+/// The claims are read again before the second send as well, and the answer is
+/// then about the pairs of the second prompt.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_retired_during_a_rate_limit_is_not_sent_again(pool: PgPool) {
+    let c = corpus(&pool).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "rerank-scope-wait").await;
+    let first = (
+        fixture::seed_public_claim(&pool, agent, "first pair left").await,
+        fixture::seed_public_claim(&pool, agent, "first pair right").await,
+    );
+    embed(&pool, first.0, 30, 0.0).await;
+    embed(&pool, first.1, 30, 0.01).await;
+    table_of(&pool, &[first, c.open]).await;
+
+    let model = Recorder::register_with(Some((pool.clone(), first.1)), true);
+    let summary = rerank_candidates_table(&pool, "scope_pairs", &model.config())
+        .await
+        .unwrap();
+    let prompts = model.prompts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[0].contains("first pair left"), "{}", prompts[0]);
+    assert_only_the_open_pair(&prompts[1..]);
+    assert!(!prompts[1].contains("first pair"), "{}", prompts[1]);
+    assert_eq!((summary.candidates_evaluated, summary.out_of_scope), (1, 1));
+    assert_eq!(summary.per_pair_verdicts.len(), 1);
+    assert_eq!(summary.per_pair_verdicts[0].source_id, c.open.0);
+    assert!(summary.is_complete());
+}
+
+/// When the wait leaves nothing to ask about, nothing is sent and no batch is
+/// lost.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_emptied_during_a_rate_limit_is_not_sent_again(pool: PgPool) {
+    let c = corpus(&pool).await;
+    table_of(&pool, &[c.open]).await;
+    let model = Recorder::register_with(Some((pool.clone(), c.open.1)), true);
+    let summary = rerank_candidates_table(&pool, "scope_pairs", &model.config())
+        .await
+        .unwrap();
+    assert_eq!(model.prompts().len(), 1);
+    assert_eq!((summary.candidates_evaluated, summary.out_of_scope), (0, 1));
+    assert_eq!(summary.errors, 0);
+    assert!(summary.is_complete());
+}
+
 /// An accepted edge the database refuses is counted on its own, and makes the
 /// run incomplete.
 #[sqlx::test(migrations = "../../migrations")]
@@ -268,12 +361,7 @@ async fn a_refused_edge_makes_the_run_incomplete(pool: PgPool) {
     table_of(&pool, &[c.open]).await;
     let model = Recorder::register(None);
     let config = model.config();
-    let found = {
-        let mut conn = pool.acquire().await.unwrap();
-        find_candidates_from_table(&mut conn, "scope_pairs", &config)
-            .await
-            .unwrap()
-    };
+    let found = read_candidates(&pool, &config).await;
     sqlx::query("ALTER TABLE edges ADD CONSTRAINT refuse_all CHECK (false) NOT VALID")
         .execute(&pool)
         .await

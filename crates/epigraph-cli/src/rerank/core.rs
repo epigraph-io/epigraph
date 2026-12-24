@@ -29,6 +29,7 @@ use crate::rerank::prompt::{build_validation_prompt, parse_validation_response};
 pub enum ClaimScope {
     /// Both ends public and current, checked when the candidates are read and
     /// again just before each model call, because a run can outlast a change.
+    /// The prompt is written from that second read.
     #[default]
     PublicCurrent,
     /// Every claim the connection reads. For a caller that has already chosen
@@ -613,8 +614,9 @@ pub async fn find_candidates_from_table(
         .collect())
 }
 
-/// The pairs of `batch` whose two claims are still public and current.
-async fn still_public_current(
+/// The pairs of `batch` whose two claims are public and current now, with the
+/// text and DOI read by this query.
+async fn read_public_current(
     pool: &PgPool,
     batch: &[CandidatePair],
 ) -> Result<Vec<CandidatePair>, sqlx::Error> {
@@ -622,19 +624,33 @@ async fn still_public_current(
         .iter()
         .flat_map(|p| [p.source_id, p.target_id])
         .collect();
-    let eligible: std::collections::HashSet<Uuid> = sqlx::query_scalar(&format!(
-        "SELECT c.id FROM claims c WHERE c.id = ANY($1) AND {}",
-        public_current("c")
-    ))
-    .bind(&ids)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
+    let claims: std::collections::HashMap<Uuid, (String, Option<String>)> =
+        sqlx::query_as::<_, (Uuid, String, Option<String>)>(&format!(
+            "SELECT c.id, c.content, c.properties->>'paper_doi' \
+               FROM claims c WHERE c.id = ANY($1) AND {}",
+            public_current("c")
+        ))
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|(id, content, doi)| (id, (content, doi)))
+        .collect();
     Ok(batch
         .iter()
-        .filter(|p| eligible.contains(&p.source_id) && eligible.contains(&p.target_id))
-        .cloned()
+        .filter_map(|p| {
+            let (source_content, source_doi) = claims.get(&p.source_id)?.clone();
+            let (target_content, target_doi) = claims.get(&p.target_id)?.clone();
+            Some(CandidatePair {
+                source_id: p.source_id,
+                target_id: p.target_id,
+                source_content,
+                target_content,
+                source_doi,
+                target_doi,
+                similarity: p.similarity,
+            })
+        })
         .collect())
 }
 
@@ -685,39 +701,16 @@ async fn rerank_inner(
             );
         }
 
-        // From here on `batch` is what the prompt describes: every
+        // From here on `batch` is what the last prompt described: every
         // `pair_index` the model answers with is an index into it.
-        let in_scope;
-        let batch = match config.scope {
-            ClaimScope::Corpus => batch,
-            ClaimScope::PublicCurrent => match still_public_current(pool, batch).await {
-                Ok(pairs) => {
-                    summary.out_of_scope += batch.len() - pairs.len();
-                    summary.candidates_evaluated -= batch.len() - pairs.len();
-                    in_scope = pairs;
-                    &in_scope[..]
-                }
-                Err(e) => {
-                    eprintln!("  ERROR checking the batch's claims: {e}");
-                    summary.errors += batch.len();
-                    summary.batches_lost += 1;
-                    summary.per_pair_discards.extend(
-                        interpret_failed_batch(batch, DiscardReason::ScopeCheckFailed).discards,
-                    );
-                    continue;
-                }
-            },
-        };
+        let (batch, answer) = ask(pool, &*llm, config.scope, batch, &mut summary).await;
+        let batch = &batch[..];
         if batch.is_empty() {
             continue;
         }
-
-        let prompt = build_validation_prompt(batch);
-
-        let json = match call_llm_with_retry(&*llm, &prompt).await {
-            Ok(j) => j,
-            Err(e) => {
-                eprintln!("  ERROR calling LLM: {e}");
+        let json = match answer {
+            Ok(json) => json,
+            Err(reason) => {
                 summary.errors += batch.len();
                 summary.batches_lost += 1;
                 // Record WHY these pairs have no verdict. Bumping `errors` and
@@ -726,7 +719,7 @@ async fn rerank_inner(
                 // omitted.
                 summary
                     .per_pair_discards
-                    .extend(interpret_failed_batch(batch, DiscardReason::BatchCallFailed).discards);
+                    .extend(interpret_failed_batch(batch, reason).discards);
                 continue;
             }
         };
@@ -905,19 +898,55 @@ pub(crate) async fn create_edge(
     .await
 }
 
-/// Call the LLM with one retry on rate limit.
-async fn call_llm_with_retry(
+/// Ask the model about `batch`, with one more try after a rate limit.
+///
+/// Under [`ClaimScope::PublicCurrent`] the claims are read just before each
+/// send, the second one included, and the prompt is written from that read.
+/// Pairs that have left the scope are dropped and counted in
+/// [`RerankSummary::out_of_scope`].
+///
+/// Returns the pairs the last prompt described with the model's answer, or with
+/// the reason there is none. When no pair was left to ask about, the list is
+/// empty, nothing was sent, and the answer means nothing.
+async fn ask(
+    pool: &PgPool,
     llm: &dyn LlmProvider,
-    prompt: &str,
-) -> Result<serde_json::Value, LlmError> {
-    match llm.complete_json(prompt).await {
-        Ok(v) => Ok(v),
-        Err(LlmError::RateLimited { retry_after_secs }) => {
-            eprintln!("  Rate limited, waiting {retry_after_secs}s before retry...");
-            tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
-            llm.complete_json(prompt).await
+    scope: ClaimScope,
+    batch: &[CandidatePair],
+    summary: &mut RerankSummary,
+) -> (Vec<CandidatePair>, Result<serde_json::Value, DiscardReason>) {
+    let mut pairs = batch.to_vec();
+    let mut may_wait = true;
+    loop {
+        if scope == ClaimScope::PublicCurrent {
+            match read_public_current(pool, &pairs).await {
+                Ok(read) => {
+                    let dropped = pairs.len() - read.len();
+                    summary.out_of_scope += dropped;
+                    summary.candidates_evaluated -= dropped;
+                    pairs = read;
+                }
+                Err(e) => {
+                    eprintln!("  ERROR checking the batch's claims: {e}");
+                    return (pairs, Err(DiscardReason::ScopeCheckFailed));
+                }
+            }
         }
-        Err(e) => Err(e),
+        if pairs.is_empty() {
+            return (pairs, Ok(serde_json::Value::Null));
+        }
+        match llm.complete_json(&build_validation_prompt(&pairs)).await {
+            Ok(json) => return (pairs, Ok(json)),
+            Err(LlmError::RateLimited { retry_after_secs }) if may_wait => {
+                eprintln!("  Rate limited, waiting {retry_after_secs}s before retry...");
+                tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
+                may_wait = false;
+            }
+            Err(e) => {
+                eprintln!("  ERROR calling LLM: {e}");
+                return (pairs, Err(DiscardReason::BatchCallFailed));
+            }
+        }
     }
 }
 

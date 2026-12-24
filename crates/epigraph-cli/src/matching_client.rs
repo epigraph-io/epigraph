@@ -77,7 +77,7 @@ impl RerankBridgesClient {
 ///
 /// 1. the model answered the batch but omitted this pair,
 /// 2. the batch's LLM call failed outright — `rerank::core::rerank_inner`'s
-///    `call_llm_with_retry` `Err` arm bumps `summary.errors` and `continue`s, so
+///    failed-answer arm bumps `summary.errors` and `continue`s, so
 ///    every pair in that batch is absent,
 /// 3. the pair never reached the model at all —
 ///    `rerank::core::find_candidates_from_table` filters out pairs already
