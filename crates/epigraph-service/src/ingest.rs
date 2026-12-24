@@ -37,6 +37,7 @@ mod request;
 #[path = "ingest_walk.rs"]
 mod walk;
 
+pub use author_nodes::GroupAuthor;
 pub use request::{
     ingest_document_spine_request, prepare_ingest, IngestDocumentInlineParams,
     IngestDocumentSpineParams, IngestOptions, PreparedIngest, WaitedIngest,

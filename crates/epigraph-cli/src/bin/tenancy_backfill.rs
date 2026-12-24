@@ -3456,6 +3456,17 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // room. Under a non-member owner it is RLS-filtered: the hold outlives its
     // cause, so the edge stays unreadable (quiet, fail CLOSED).
     ("epigraph_declared_edges_follow", 470),
+    // 475: why an agent is a principal. Under a non-member owner it would see
+    // only the rows the re-tenanting session reads and could ADMIT a principal
+    // (fail OPEN on a privileged re-tenant only), so it refuses (42501, loud)
+    // unless its owner reads every row.
+    ("epigraph_agent_principal_reason", 475),
+    // 475: the author narrowing guard's count of what names a node from
+    // outside its new group; the same refusal, for the same reason.
+    ("epigraph_agent_foreign_references", 475),
+    // 475: an author node's edges re-met on its re-tenant (406's rule); it
+    // refuses (42501, loud) rather than run RLS-filtered.
+    ("epigraph_agent_edges_follow", 475),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -5259,6 +5270,19 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_paper_foreign_references",
         "public.epigraph_paper_foreign_references(uuid, uuid)",
+        false,
+    ),
+    // 475: called only from the agents narrowing guard and `scope-authors`, on
+    // a maintenance session; an app grant would let the request DSN ask what
+    // any agent has done, or how many rows name it, private ones included.
+    (
+        "epigraph_agent_principal_reason",
+        "public.epigraph_agent_principal_reason(uuid)",
+        false,
+    ),
+    (
+        "epigraph_agent_foreign_references",
+        "public.epigraph_agent_foreign_references(uuid, uuid)",
         false,
     ),
     // 406: called only from the two widening acts' maintenance-owned frames;
@@ -7283,6 +7307,8 @@ mod definer_register_tests {
         "epigraph_person_authenticators_guard_insert_pending",
         // 406: a paper row's edges re-met on its re-tenant.
         "epigraph_paper_edges_follow",
+        // 475: an author node's edges re-met on its re-tenant.
+        "epigraph_agent_edges_follow",
         // 417: the trigger that mints a committed candidate's factors.
         "epigraph_mint_factors_on_candidate_commit",
         // 420: the per-space vector guard and the two deferred checks that a

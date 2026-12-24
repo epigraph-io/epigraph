@@ -7864,9 +7864,35 @@ the commit that closes it. No block is open.
   as are the group-to-group count, the signature, the owner and the grants. Refuses (55000) over
   any body but 396's. Undo: `docs/runbooks/474-undo.sql` (md5-guarded, idempotent), BEFORE
   `455-undo.sql`, `405-undo.sql` (it drops the column this body reads) and `396-undo.sql`. It
-  shares no object with 469 to 472; undoing them all runs newest first: 474, 472, 471, 470, 469,
+  shares no object with 469 to 472; undoing them all runs newest first: 475, 474, 472, 471, 470, 469,
   then the older ones. **Deploy order:** after 405; no binary depends on it. **Validated on a
   throwaway database when written.**
+
+- **475**: `author_node_narrowing` (backlog 34864fb5, PR D). States when an `agents` row may be given
+  a group (405's `scope_group_id`), and has its edges follow. NEW trigger `agents_narrowing_guard`,
+  both refusals 42501: `AGN01`, the row is a principal, whatever its key kind (NEW
+  `epigraph_agent_principal_reason`: an identity, key, membership, role or act of any kind, in every column the
+  header does not list as not counted);
+  `AGN02`, something outside the new group names it (NEW `epigraph_agent_foreign_references`: 406's
+  rule for papers, plus an edge declared to another group, a live identity link and a child agent),
+  or it is moved from one group to another by a role outside `epigraph_maintenance`, or without
+  `epigraph.author_widening_act` = `<transaction id>:<agent id>` (a move needs both). That setting
+  does not touch AGN01 or a public node's count; making a node public passes. NEW `epigraph_agent_edges_follow()`, trigger `agents_edges_follow_tenancy`,
+  re-meets the node's edges in the same statement, after 470's `agents_declared_edges_follow`, and
+  never makes one public; an edge whose other end no longer exists is left as it is, as in 470.
+  `epigraph_paper_edges_follow()` (406) and
+  `epigraph_workflow_edges_follow()` (368), md5-guarded, are re-stated to read
+  `epigraph_node_tenancy`, so the group of an author node, an experiment, a result or an analysis
+  stays on the edge when a paper or a workflow moves. Six partial indexes, on `mass_functions` (2),
+  `claims` (2), `edges` and `privatization_audit`, keep the principal question off full scans of those; an INVALID or different index under one of their names is
+  refused (55000). No row is changed: `epigraph-operator
+  scope-authors --group <id>` (dry run by default) gives a group the older public author nodes that
+  only its rows name. Pinned by `epigraph-db/tests/author_narrowing_475.rs` and
+  `epigraph-cli/tests/operator_scope_authors.rs`. **Deploy order:** none against the binaries;
+  `scope-authors` needs it. On large tables build the indexes first with `CREATE INDEX CONCURRENTLY`
+  (section 0 has the definitions; it then takes no lock on those tables), or run it at a quiet moment.
+  Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
+  368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

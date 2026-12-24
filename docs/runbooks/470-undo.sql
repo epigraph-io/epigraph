@@ -17,11 +17,21 @@
 -- WHAT IT LEAVES: every `edges` row. An edge held now STAYS held (readable by
 -- maintenance only) until a re-meet writes it; the NOTICE counts them. 470's
 -- `_sqlx_migrations` row. Re-introducing any of it is a NEW migration, never a
--- re-run of 470. Run this AFTER `472-undo.sql` where 472 is applied, and
--- BEFORE `450-undo.sql`, `426-undo.sql` and `405-undo.sql`. Idempotent.
+-- re-run of 470. Run this AFTER `475-undo.sql` and `472-undo.sql` where those are
+-- applied (it REFUSES while either stands), and BEFORE `450-undo.sql`,
+-- `426-undo.sql` and `405-undo.sql`. Idempotent.
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.epigraph_agents_narrowing_guard()') IS NOT NULL THEN
+        RAISE EXCEPTION '470-undo: migration 475 is in place. Run 475-undo.sql first; nothing '
+                        'was changed'
+              USING ERRCODE = '55000';
+    END IF;
+END $$;
 
 DO $$
 DECLARE v_src text;

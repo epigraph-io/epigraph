@@ -215,10 +215,11 @@ author nodes read nothing and are not in it.
 * The operator CLI's meet replicas were not re-checked against a scoped author node:
   `operator regroup` reads tier-A endpoint rows by type and any other endpoint through
   `epigraph_node_tenancy` (which has the arm); `tenancy_backfill`'s edge checks
-  (`MET_ENDPOINTS`, `settle_world_edges_with_private_endpoints`) and migration 368's
-  `epigraph_workflow_edges_follow` meet endpoint rows by type with no agent arm. Both only
-  narrow, so neither makes an edge public, but an edge from a group author node to a workflow
-  that moves to another group is re-met as that group's alone.
-* Author nodes that earlier non-public ingests created stay public (405 re-scopes nothing).
+  (`MET_ENDPOINTS`, `settle_world_edges_with_private_endpoints`) meet endpoint rows by type with
+  no agent arm; they only narrow, so they make no edge public. (Migrations 368's and 406's edge
+  followers did the same until migration 475, which has both read `epigraph_node_tenancy`.)
+* Author nodes that earlier non-public ingests created stay public (405 re-scopes nothing) until
+  `epigraph-operator scope-authors` gives them to their group: it takes the nodes that only one
+  group's rows name, and lists and leaves the others (migration 475's guard holds the same rule).
 * Engine reads of `papers` (`edge_factor.rs`, `matching/source_key.rs`) run under the session
   they are given, so on an unstamped pool a group paper is invisible to them.
