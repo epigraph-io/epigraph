@@ -345,6 +345,27 @@ async fn the_verifier_reports_a_failed_call(pool: PgPool) {
     assert_eq!(report.unanswered, vec![(a.min(b), a.max(b))]);
 }
 
+/// Two verifiers are the same when they put the same question to the same model.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_verifier_is_named_after_its_model(pool: PgPool) {
+    let id = |config: RerankConfig| {
+        RerankBridgesClient::with_config(pool.clone(), config)
+            .verifier_id()
+            .expect("a registered provider")
+    };
+    let config = Recorder::register(None).config();
+    let same = RerankConfig {
+        batch_size: 3,
+        ..config.clone()
+    };
+    let other = RerankConfig {
+        model: Some("another".into()),
+        ..config.clone()
+    };
+    assert_eq!(id(config.clone()), id(same));
+    assert_ne!(id(config), id(other));
+}
+
 /// A refusal, an answer that is not JSON and an empty list are not failed
 /// calls. Only the empty list says nothing about the pair.
 #[sqlx::test(migrations = "../../migrations")]

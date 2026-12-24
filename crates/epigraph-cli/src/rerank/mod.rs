@@ -12,7 +12,7 @@
 pub mod candidates;
 pub mod core;
 pub mod errors;
-mod prompt;
+pub(crate) mod prompt;
 
 pub use candidates::DiscardReason;
 pub use core::{

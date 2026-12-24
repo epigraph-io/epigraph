@@ -321,6 +321,14 @@ pub trait VerifierClient: Send + Sync {
         })
     }
 
+    /// Names what the verdicts depend on besides the claims: the model and the
+    /// question put to it. A pair whose stored verdict came from the same
+    /// verifier is not asked about again while neither claim's text has
+    /// changed. The default, `None`, is for a verifier that is always asked.
+    fn verifier_id(&self) -> Option<String> {
+        None
+    }
+
     /// Divide `pairs` into the batches the pipeline passes to
     /// [`Self::verify_reporting`] one at a time, as indices into `pairs`. The
     /// pipeline writes the verdicts of a batch before it asks for the next.

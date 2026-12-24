@@ -13,12 +13,14 @@ use crate::matching::blocker::{
     union_block_detailed, Blocker,
 };
 use crate::matching::calibration::MatcherConfig;
-use crate::matching::policy::{ActOutcome, Policy, PolicyAction};
+use crate::matching::policy::{ActOutcome, Policy, PolicyAction, VerdictBasis};
 use crate::matching::scorer::{score_pair, MatchFeatures};
 use crate::matching::verifier::{
-    is_verifier_outage, map_relationship, MatchVerdict, VerifierClient, VerifyReport,
+    is_verifier_outage, map_relationship, MatchVerdict, Verdict, VerifierClient, VerifyReport,
 };
-use epigraph_db::repos::match_candidate::MatchCandidateRepo;
+use epigraph_crypto::ContentHasher;
+use epigraph_db::repos::match_candidate::{MatchCandidateRepo, OpenVerdict};
+use epigraph_db::repos::match_features::MatchFeatureRepository;
 use epigraph_db::MaintenanceSession;
 use epigraph_embeddings::EmbeddingService;
 use sqlx::PgPool;
@@ -72,6 +74,9 @@ pub struct RunReport {
     /// verifier (`already_decided`), so nonzero means a pair was decided while
     /// this run was verifying it — see [`Policy::verdict_writes_suppressed`].
     pub verdict_writes_suppressed: usize,
+    /// Pairs whose stored verdict was used again instead of asking the verifier.
+    /// Each is also in the counter of its outcome.
+    pub verdicts_reused: usize,
     /// Pairs the verifier had **no answer** for (`verify` returned `None`).
     /// These are skipped outright — no candidate row, no verdict, no edge — so
     /// they are neither promoted, staged, nor rejected, and the other counters
@@ -162,7 +167,6 @@ pub async fn run_pipeline(
     let pairs = outcome.pairs;
     let mut probe_only_routed = 0usize;
 
-    let mut promoted = 0usize;
     let mut mid_band = 0usize;
     let mut rejected = 0usize;
     let mut already_decided = 0usize;
@@ -234,6 +238,33 @@ pub async fn run_pipeline(
     undecided.sort_by_key(|(pair, _)| first_seed(*pair));
     let (mid_pairs, mid_features): (Vec<_>, Vec<_>) = undecided.into_iter().unzip();
 
+    // What a verdict on each pair depends on. The texts are read here, before
+    // any call: a claim reworded later in the run leaves a digest that no longer
+    // matches, so its pair is asked about again.
+    let digests: Vec<Option<String>> = match inputs.verifier.verifier_id() {
+        Some(verifier) if !mid_pairs.is_empty() => {
+            let ids: Vec<Uuid> = mid_pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+            let (conn, viewer) = session.split();
+            let texts = MatchFeatureRepository::content_digests(conn, viewer, &ids).await?;
+            mid_pairs
+                .iter()
+                .map(|&pair| {
+                    let (lo, hi) = ordered(pair);
+                    let on = format!("{verifier}\n{}\n{}", texts.get(&lo)?, texts.get(&hi)?);
+                    Some(ContentHasher::to_hex(&ContentHasher::hash(on.as_bytes())))
+                })
+                .collect()
+        }
+        _ => vec![None; mid_pairs.len()],
+    };
+    let mut tally = Tally::default();
+    let dispatch = Dispatch {
+        policy: &policy,
+        pairs: &mid_pairs,
+        features: &mid_features,
+        digests: &digests,
+    };
+
     // Second pass: verifier + policy dispatch for mid-band, batch by batch. The
     // verdicts of a batch are written before the next one is asked about, so a
     // run that stops part way keeps the ones it has.
@@ -243,13 +274,45 @@ pub async fn run_pipeline(
     let mut answered = 0usize;
     let mut silent: HashSet<(Uuid, Uuid)> = HashSet::new();
     let mut call_failed = false;
-    let batches = if mid_pairs.is_empty() {
+    let mut batches = if mid_pairs.is_empty() {
         Vec::new()
     } else {
         inputs.verifier.batches(&mid_pairs).await?
     };
+    // A pair that has its verdict is not asked about.
+    let mut verdicts_reused = 0usize;
+    if digests.iter().any(Option::is_some) {
+        let keys: Vec<(Uuid, Uuid)> = mid_pairs.iter().copied().map(ordered).collect();
+        let stored = MatchCandidateRepo::new(pool.clone())
+            .open_verdicts(&keys)
+            .await?;
+        let mut to_ask = Vec::new();
+        for i in batches.iter().flatten().copied() {
+            let known = stored
+                .get(&keys[i])
+                .and_then(|open| stored_verdict(keys[i], open, digests[i].as_deref()));
+            match known {
+                Some(verdict) => {
+                    dispatch.act(i, verdict, &mut tally).await?;
+                    verdicts_reused += 1;
+                }
+                None => to_ask.push(i),
+            }
+        }
+        if verdicts_reused > 0 {
+            let left: Vec<(Uuid, Uuid)> = to_ask.iter().map(|&i| mid_pairs[i]).collect();
+            batches = inputs
+                .verifier
+                .batches(&left)
+                .await?
+                .into_iter()
+                .map(|batch| batch.into_iter().map(|j| to_ask[j]).collect())
+                .collect();
+        }
+    }
     // A pair in no batch is one the verifier would not ask about.
-    skipped_no_verdict += mid_pairs.len() - batches.iter().map(Vec::len).sum::<usize>();
+    let in_a_batch: usize = batches.iter().map(Vec::len).sum();
+    skipped_no_verdict += mid_pairs.len() - verdicts_reused - in_a_batch;
     for batch in batches {
         let batch_pairs: Vec<(Uuid, Uuid)> = batch.iter().map(|&i| mid_pairs[i]).collect();
         if model_calls >= inputs.max_model_calls {
@@ -286,24 +349,7 @@ pub async fn run_pipeline(
                 continue;
             };
             answered += 1;
-            let mv = map_relationship(&verdict.relationship, verdict.strength);
-            let (a, b) = mid_pairs[i];
-            let (action, counter) = match mv {
-                MatchVerdict::Same | MatchVerdict::Paraphrase => {
-                    (PolicyAction::AutoPromote, &mut promoted)
-                }
-                MatchVerdict::Contradicts => (PolicyAction::WriteContradicts, &mut promoted),
-                MatchVerdict::Overlapping | MatchVerdict::Distinct => {
-                    (PolicyAction::Reject, &mut rejected)
-                }
-            };
-            match policy
-                .act(action, a, b, &mid_features[i], Some(verdict))
-                .await?
-            {
-                ActOutcome::Recorded => *counter += 1,
-                ActOutcome::AlreadyDecided => already_decided += 1,
-            }
+            dispatch.act(i, verdict, &mut tally).await?;
         }
     }
     if is_verifier_outage(answered, silent.len(), call_failed) {
@@ -314,6 +360,10 @@ pub async fn run_pipeline(
             unanswered_pairs.len()
         );
     }
+
+    let promoted = tally.promoted;
+    rejected += tally.rejected;
+    already_decided += tally.already_decided;
 
     // When not auto-promoting, every AutoPromote/WriteContradicts decision
     // above actually STAGED a `pending` candidate for human review (Policy
@@ -336,6 +386,7 @@ pub async fn run_pipeline(
         mid_band,
         rejected,
         already_decided,
+        verdicts_reused,
         verdict_writes_suppressed: policy.verdict_writes_suppressed(),
         skipped_no_verdict,
         unanswered_pairs,
@@ -347,5 +398,74 @@ pub async fn run_pipeline(
         probe_only_pairs: block_stats.probe_only,
         probe_only_kept: block_stats.probe_only_kept,
         probe_only_routed,
+    })
+}
+
+/// What became of the verdicts acted on.
+#[derive(Default)]
+struct Tally {
+    promoted: usize,
+    rejected: usize,
+    already_decided: usize,
+}
+
+/// Turns the verdict on one pair of a run into its candidate row and edge.
+struct Dispatch<'a> {
+    policy: &'a Policy,
+    pairs: &'a [(Uuid, Uuid)],
+    features: &'a [MatchFeatures],
+    digests: &'a [Option<String>],
+}
+
+impl Dispatch<'_> {
+    async fn act(&self, i: usize, verdict: Verdict, tally: &mut Tally) -> anyhow::Result<()> {
+        let (action, counter) = match map_relationship(&verdict.relationship, verdict.strength) {
+            MatchVerdict::Same | MatchVerdict::Paraphrase => {
+                (PolicyAction::AutoPromote, &mut tally.promoted)
+            }
+            MatchVerdict::Contradicts => (PolicyAction::WriteContradicts, &mut tally.promoted),
+            MatchVerdict::Overlapping | MatchVerdict::Distinct => {
+                (PolicyAction::Reject, &mut tally.rejected)
+            }
+        };
+        let basis = self.digests[i].clone().map(|digest| VerdictBasis {
+            digest,
+            relationship: verdict.relationship.clone(),
+            strength: verdict.strength,
+        });
+        let (a, b) = self.pairs[i];
+        match self
+            .policy
+            .act_on(
+                action,
+                a,
+                b,
+                &self.features[i],
+                Some(verdict),
+                basis.as_ref(),
+            )
+            .await?
+        {
+            ActOutcome::Recorded => *counter += 1,
+            ActOutcome::AlreadyDecided => tally.already_decided += 1,
+        }
+        Ok(())
+    }
+}
+
+/// The verdict stored on `open`, when it was given on what `digest` stands for.
+fn stored_verdict(
+    (source_id, target_id): (Uuid, Uuid),
+    open: &OpenVerdict,
+    digest: Option<&str>,
+) -> Option<Verdict> {
+    let basis: VerdictBasis = serde_json::from_value(open.basis.clone()).ok()?;
+    let column = map_relationship(&basis.relationship, basis.strength).as_column_str();
+    (digest == Some(basis.digest.as_str()) && column == open.verdict).then(|| Verdict {
+        source_id,
+        target_id,
+        relationship: basis.relationship,
+        strength: basis.strength,
+        rationale: open.rationale.clone().unwrap_or_default(),
     })
 }

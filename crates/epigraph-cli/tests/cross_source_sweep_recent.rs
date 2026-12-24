@@ -38,6 +38,7 @@ use epigraph_cli::cross_source_recent::{
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
 use epigraph_engine::matching::verifier::{Verdict, VerifierClient, VerifyReport};
 use sqlx::PgPool;
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -733,4 +734,94 @@ async fn a_seed_beyond_the_cap_on_model_calls_stays_due(pool: PgPool) {
         assert_eq!(left, due[1..], "the first seed is stamped, the rest is due");
         due = left;
     }
+}
+
+/// One pair per call. Answers every call but the `stop_at`th, which it signals
+/// and never returns from.
+struct StopsAt {
+    stop_at: usize,
+    stopped: Arc<tokio::sync::Notify>,
+    asked: Arc<std::sync::Mutex<Vec<(Uuid, Uuid)>>>,
+}
+
+#[async_trait]
+impl VerifierClient for StopsAt {
+    async fn verify(&self, _: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Option<Verdict>>> {
+        unreachable!("the pipeline calls verify_reporting")
+    }
+
+    async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
+        let call = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.extend_from_slice(pairs);
+            asked.len()
+        };
+        if call == self.stop_at {
+            self.stopped.notify_one();
+            std::future::pending::<()>().await;
+        }
+        OnePairPerCall.verify_reporting(pairs).await
+    }
+
+    fn verifier_id(&self) -> Option<String> {
+        Some("stops-at".to_string())
+    }
+
+    async fn batches(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Vec<usize>>> {
+        OnePairPerCall.batches(pairs).await
+    }
+}
+
+/// A run killed while it waits for an answer stamps no seed. The next one asks
+/// only about the pairs without a verdict and finishes every seed. Both runs
+/// stage, so no edge stands in for the stored verdict.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_killed_run_is_taken_up_where_it_stopped(pool: PgPool) {
+    two_matched_seeds(&pool).await;
+    let eligibility = served_config().eligibility;
+    let due = || select_recent_seeds(&pool, DAY, 200, &eligibility);
+    let seeds = due().await.expect("select");
+    assert_eq!(seeds.len(), 2, "CALIBRATION: both fresh claims are due");
+
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stopped = Arc::new(tokio::sync::Notify::new());
+    for stop_at in [2, usize::MAX] {
+        let mut session = scoped
+            .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+            .await
+            .expect("maintenance session");
+        let sweep = sweep_seeds(
+            &pool,
+            &mut session,
+            &seeds,
+            SweepInputs {
+                cfg: mid_band_config(),
+                verifier: Box::new(StopsAt {
+                    stop_at,
+                    stopped: stopped.clone(),
+                    asked: asked.clone(),
+                }),
+                auto_promote: false,
+                probe_embedder: None,
+                stamp: true,
+                max_model_calls: usize::MAX,
+            },
+        );
+        tokio::select! {
+            outcome = sweep => {
+                let report = outcome.expect("the second run finishes");
+                assert_eq!(stop_at, usize::MAX);
+                assert_eq!((report.staged, report.verdicts_reused), (2, 1), "{report:?}");
+            }
+            () = stopped.notified() => {
+                assert_eq!(stop_at, 2);
+                assert_eq!(due().await.expect("select").len(), 2, "nothing is stamped");
+            }
+        }
+    }
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert_eq!(asked[1], asked[2], "only the interrupted call is repeated");
+    assert!(due().await.expect("select").is_empty(), "both are finished");
 }

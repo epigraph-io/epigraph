@@ -979,6 +979,7 @@ enum Answer {
 /// ([`Answer::Same`] once it runs out). Keeps the pairs it was asked about.
 struct Scripted {
     script: Vec<Answer>,
+    id: Option<&'static str>,
     asked: Arc<Mutex<Vec<(Uuid, Uuid)>>>,
 }
 
@@ -1013,6 +1014,10 @@ impl VerifierClient for Scripted {
         })
     }
 
+    fn verifier_id(&self) -> Option<String> {
+        self.id.map(str::to_string)
+    }
+
     async fn batches(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Vec<usize>>> {
         Ok((0..pairs.len()).map(|i| vec![i]).collect())
     }
@@ -1045,15 +1050,29 @@ async fn run_scripted(
     script: &[Answer],
     max_model_calls: usize,
 ) -> (anyhow::Result<RunReport>, Vec<usize>) {
+    run_as(pool, pairs, script, max_model_calls, None, true).await
+}
+
+/// [`run_scripted`] with the verifier's id and the choice between writing edges
+/// and staging.
+async fn run_as(
+    pool: &PgPool,
+    pairs: &[(Uuid, Uuid)],
+    script: &[Answer],
+    max_model_calls: usize,
+    id: Option<&'static str>,
+    auto_promote: bool,
+) -> (anyhow::Result<RunReport>, Vec<usize>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let inputs = RunInputs {
         seeds: pairs.iter().map(|p| p.0).collect(),
         cfg: mid_band_config(),
         verifier: Box::new(Scripted {
             script: script.to_vec(),
+            id,
             asked: asked.clone(),
         }),
-        auto_promote: true,
+        auto_promote,
         probe_embedder: None,
         max_model_calls,
     };
@@ -1169,4 +1188,82 @@ async fn a_run_of_refusals_is_not_an_outage(pool: PgPool) {
     assert_eq!(report.unanswered_pairs.len(), 3, "{report:?}");
     assert_eq!(report.skipped_no_verdict, 3, "{report:?}");
     assert!(stored(&pool, &pairs).await.is_empty());
+}
+
+/// A pair is asked about once per verifier and text: a run goes on where the
+/// one before it stopped, and acts on the stored verdicts as if it had asked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stored_verdict_is_used_again_until_the_text_or_the_verifier_changes(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 3).await;
+    let run = |id, apply, cap| run_as(&pool, &pairs, &[], cap, id, apply);
+
+    let (outcome, asked) = run(Some("v1"), false, 2).await;
+    let report = outcome.expect("first run");
+    assert_eq!(asked, vec![0, 1]);
+    assert_eq!(
+        (report.staged, report.verdicts_reused),
+        (2, 0),
+        "{report:?}"
+    );
+
+    let (outcome, asked) = run(Some("v1"), false, 2).await;
+    let report = outcome.expect("second run");
+    assert_eq!(asked, vec![2], "only the pair the first run did not reach");
+    assert_eq!(
+        (report.staged, report.verdicts_reused),
+        (3, 2),
+        "{report:?}"
+    );
+    assert!(report.unasked_pairs.is_empty(), "{report:?}");
+
+    // What the matcher keeps with the verdict is not one of the features.
+    let noted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM match_candidates WHERE features ? 'verdict_basis'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(noted, 3);
+    let (id,): (Uuid,) = sqlx::query_as("SELECT id FROM match_candidates LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .expect("candidate");
+    let row = epigraph_db::repos::match_candidate::MatchCandidateRepo::new(pool.clone())
+        .get(id)
+        .await
+        .expect("row");
+    assert!(row.features["score"].is_number(), "{}", row.features);
+    assert!(row.features.get("verdict_basis").is_none());
+
+    // Reworded, one pair is asked about again.
+    sqlx::query("UPDATE claims SET content = content || ' (reworded)' WHERE id = $1")
+        .bind(pairs[1].1)
+        .execute(&pool)
+        .await
+        .expect("reword");
+    let (outcome, asked) = run(Some("v1"), false, 9).await;
+    outcome.expect("third run");
+    assert_eq!(asked, vec![1]);
+
+    // Another verifier has not been asked yet, and one without an id always is.
+    for id in [Some("v2"), None] {
+        let (outcome, asked) = run(id, false, 9).await;
+        outcome.expect("other verifier");
+        assert_eq!(asked, vec![0, 1, 2], "{id:?}");
+    }
+
+    // A verdict stored by a run that only staged gets its edge from one that
+    // writes them.
+    let (outcome, _) = run(Some("v2"), false, 9).await;
+    outcome.expect("stage");
+    let (outcome, asked) = run(Some("v2"), true, 9).await;
+    let report = outcome.expect("apply");
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!((report.promoted, report.model_calls), (3, 0), "{report:?}");
+    let edges: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM edges WHERE relationship = 'corroborates'")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(edges, 3);
 }

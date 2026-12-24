@@ -10,12 +10,43 @@ use crate::errors::DbError;
 use crate::repos::edge::EdgeRepository;
 use crate::repos::edge_signature::EdgeSigningKey;
 
+/// The key of `match_candidates.features` under which the matcher keeps what a
+/// stored verdict was given on. It is the matcher's own note, not a feature:
+/// [`MatchCandidateRow`] leaves it out, and only
+/// [`MatchCandidateRepo::open_verdicts`] reads it.
+pub const VERDICT_BASIS_KEY: &str = "verdict_basis";
+
+/// The `features` column as stored.
+#[derive(sqlx::Type)]
+#[sqlx(transparent)]
+struct StoredFeatures(serde_json::Value);
+
+impl From<StoredFeatures> for serde_json::Value {
+    fn from(StoredFeatures(mut features): StoredFeatures) -> Self {
+        if let Some(map) = features.as_object_mut() {
+            map.remove(VERDICT_BASIS_KEY);
+        }
+        features
+    }
+}
+
+/// The verdict of a candidate nobody has decided, with the matcher's note of
+/// what it was given on.
+#[derive(Debug, Clone)]
+pub struct OpenVerdict {
+    pub verdict: String,
+    pub rationale: Option<String>,
+    pub basis: serde_json::Value,
+}
+
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct MatchCandidateRow {
     pub id: Uuid,
     pub claim_a: Uuid,
     pub claim_b: Uuid,
     pub score: f32,
+    /// The scorer's features, without [`VERDICT_BASIS_KEY`].
+    #[sqlx(try_from = "StoredFeatures")]
     pub features: serde_json::Value,
     pub verifier_verdict: Option<String>,
     pub verifier_rationale: Option<String>,
@@ -314,6 +345,44 @@ impl MatchCandidateRepo {
         .fetch_all(&self.pool)
         .await?;
         Ok(decided.into_iter().collect())
+    }
+
+    /// The stored verdicts of those of `pairs` (each `(least, greatest)`) whose
+    /// candidate is undecided and carries [`VERDICT_BASIS_KEY`].
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn open_verdicts(
+        &self,
+        pairs: &[(Uuid, Uuid)],
+    ) -> sqlx::Result<std::collections::HashMap<(Uuid, Uuid), OpenVerdict>> {
+        let (a, b): (Vec<Uuid>, Vec<Uuid>) = pairs.iter().copied().unzip();
+        let rows: Vec<(Uuid, Uuid, String, Option<String>, serde_json::Value)> = sqlx::query_as(
+            "SELECT m.claim_a, m.claim_b, m.verifier_verdict, m.verifier_rationale,
+                    m.features -> $3
+             FROM match_candidates m
+             JOIN unnest($1::uuid[], $2::uuid[]) AS p(a, b)
+               ON m.claim_a = p.a AND m.claim_b = p.b
+             WHERE m.decided_at IS NULL
+               AND m.verifier_verdict IS NOT NULL
+               AND m.features -> $3 IS NOT NULL",
+        )
+        .bind(&a)
+        .bind(&b)
+        .bind(VERDICT_BASIS_KEY)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(a, b, verdict, rationale, basis)| {
+                let open = OpenVerdict {
+                    verdict,
+                    rationale,
+                    basis,
+                };
+                ((a, b), open)
+            })
+            .collect())
     }
 
     pub async fn get(&self, id: Uuid) -> sqlx::Result<MatchCandidateRow> {

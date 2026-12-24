@@ -279,6 +279,10 @@ async fn main() -> anyhow::Result<()> {
             // Mid-band pairs a decision already covers: not sent to the
             // verifier, and nothing was written.
             "already_decided": report.already_decided,
+            // Pairs whose stored verdict was used again: neither text has
+            // changed since the same verifier gave it. Each is in the counter
+            // of its outcome too.
+            "verdicts_reused": report.verdicts_reused,
             // Nonzero = a pair was decided while this run was verifying it,
             // and the gate refused the rewrite. The nightly wrapper journals
             // this JSON, so a spike is visible with no extra plumbing.

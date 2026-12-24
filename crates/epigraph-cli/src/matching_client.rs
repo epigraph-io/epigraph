@@ -12,15 +12,17 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
+use epigraph_crypto::ContentHasher;
 use epigraph_engine::matching::verifier::{
     Verdict, VerifierClient, VerifyReport, REJECTED_RELATIONSHIP,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::enrichment::llm_client::create_llm_client;
 use crate::rerank::{
-    candidates::CandidatePair, find_candidates_from_table, rerank_candidates, ClaimScope,
-    PerPairVerdict, RerankConfig,
+    candidates::CandidatePair, find_candidates_from_table, prompt::build_validation_prompt,
+    rerank_candidates, ClaimScope, PerPairVerdict, RerankConfig,
 };
 
 /// Wraps the Phase 7 reranker as a [`VerifierClient`].
@@ -272,6 +274,18 @@ impl VerifierClient for RerankBridgesClient {
                 .any(|d| d.reason.is_call_missing()),
             slots: align_verdicts(pairs, summary.per_pair_verdicts),
         })
+    }
+
+    /// The provider, the model and the prompt without its pairs.
+    fn verifier_id(&self) -> Option<String> {
+        let llm = create_llm_client(&self.config.provider).ok()?;
+        let model = self.config.model.as_deref().unwrap_or(llm.model_name());
+        let prompt = ContentHasher::hash(build_validation_prompt(&[]).as_bytes());
+        Some(format!(
+            "{}/{model}/{}",
+            llm.name(),
+            ContentHasher::to_hex(&prompt)
+        ))
     }
 
     /// The pairs the reranker would send, `batch_size` at a time, so that each
