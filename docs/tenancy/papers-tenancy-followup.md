@@ -169,6 +169,14 @@ On the app role (`ScopedPool::connect_downgraded_for_tests(.., "epigraph_app")`)
   name-only authors as the owning group's own node for each name, on the walk's stamped
   transaction, never the public node; a public ingest is unchanged. No `agent.registered` event
   is published for a group node (the event log is listed to every reader).
+* The workflow ingest (`epigraph-ingest-executor`) does the same for a group plan's authors, and
+  finds the same node a document of that group does. A claim the group already credits to the
+  public node of the name keeps it, that claim only; the plan's other claims, public ones it
+  reuses included, have the group's node.
+* `POST /api/v1/claims/:id/provenance` gives a group claim's affiliation the group's own
+  organization node, and a public claim's the public one. It creates no author: it accepts only an
+  existing agent the caller is or operates. An affiliation written on a public organization node
+  before this stays there when the claim's provenance is posted again.
 * Reads: `find_agent`, `get_agent`, `GET /api/v1/agents/search` and `GET /api/v1/agents/:id`
   already read on the caller's stamped connection, so a stranger finds nothing and gets the
   unknown-id answer; `GET /api/v1/agents` now lists and counts on it too. A member's card reads

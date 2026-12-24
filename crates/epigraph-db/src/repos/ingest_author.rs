@@ -17,7 +17,11 @@ use crate::errors::DbError;
 use crate::repos::ingest_written::{
     ingest_written_edge_sql, AUTHOR_NAME_FIELD, AUTHOR_ORCID_FIELD, INGEST_WRITTEN_PROPERTY,
 };
+use crate::repos::AgentRepository;
 use crate::visibility::Viewer;
+use epigraph_crypto::did_key::{
+    author_name_identity, author_name_key_is_exact, did_key_for_author, group_author_key,
+};
 use uuid::Uuid;
 
 /// Reads (and the lock) behind the document ingest's author matching.
@@ -221,6 +225,96 @@ impl IngestAuthorRepository {
         .await?)
     }
 
+    /// Those of `claims` that an edge of `group`'s credits `agent` with (an
+    /// `asserts` edge), as `viewer` sees it. A public claim's author edge is
+    /// not the group's, so authorship of a public claim does not count.
+    ///
+    /// A retracted credit counts, on purpose: an evolved step closes its
+    /// edges, and the edge writer never writes a closed one again.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn asserted_in_group_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        agent: Uuid,
+        claims: &[Uuid],
+        group: Uuid,
+    ) -> Result<Vec<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT DISTINCT e.target_id FROM edges e \
+               WHERE e.source_id = $1 AND e.source_type = 'agent' \
+                 AND e.target_id = ANY($2::uuid[]) AND e.target_type = 'claim' \
+                 AND e.relationship = 'asserts' \
+                 AND e.visibility = 'group' AND e.owner_group_id = $3 \
+                 /* {EDGE_VISIBILITY:e} */",
+            4,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(agent)
+            .bind(claims)
+            .bind(group);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
+    }
+
+    /// `group`'s own node for an author known by name only, if it has one: the
+    /// node under the name's group key, or one under the key derived from the
+    /// name alone whose stored name is this name (that key is one key for
+    /// several names).
+    ///
+    /// Every ingest that credits a group's author finds the node here, so a
+    /// name has one node per group whatever kind of ingest wrote it.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if a read fails.
+    pub async fn group_name_node_conn(
+        conn: &mut sqlx::PgConnection,
+        group: Uuid,
+        name: &str,
+    ) -> Result<Option<Uuid>, DbError> {
+        if let Some((id, _)) =
+            Self::key_holder_conn(conn, Some(group), &group_author_key(None, name)).await?
+        {
+            return Ok(Some(id));
+        }
+        let identity = author_name_identity(name);
+        Ok(
+            Self::key_holder_conn(conn, Some(group), &did_key_for_author(None, name).1)
+                .await?
+                .filter(|(_, stored)| {
+                    stored.as_deref().map(author_name_identity).as_ref() == Some(&identity)
+                })
+                .map(|(id, _)| id),
+        )
+    }
+
+    /// Create `group`'s own node for an author known by name only, where
+    /// [`Self::group_name_node_conn`] finds none. Called under
+    /// [`Self::lock_identities_conn`], after looking again.
+    ///
+    /// # Errors
+    /// As [`AgentRepository::create_group_author_conn`].
+    pub async fn create_group_name_node_conn(
+        conn: &mut sqlx::PgConnection,
+        group: Uuid,
+        name: &str,
+    ) -> Result<Uuid, DbError> {
+        let name_key = did_key_for_author(None, name).1;
+        let key = if author_name_key_is_exact(name)
+            && Self::key_holder_conn(conn, Some(group), &name_key)
+                .await?
+                .is_none()
+        {
+            name_key
+        } else {
+            group_author_key(None, name)
+        };
+        AgentRepository::create_group_author_conn(conn, group, &key, name).await
+    }
+
     /// The name `agent` had when it was registered, from its oldest
     /// `agent.registered` event. For comparing with a document's spelling when
     /// the node was renamed since, never for output.
@@ -240,6 +334,14 @@ impl IngestAuthorRepository {
         .fetch_optional(&mut *conn)
         .await?
         .flatten())
+    }
+
+    /// The [`Self::lock_identities_conn`] name of an author known by name only,
+    /// by its [`author_name_identity`], in `scope` (`None`: the public nodes).
+    #[must_use]
+    pub fn name_lock(scope: Option<Uuid>, identity: &str) -> String {
+        let scope = scope.map_or_else(|| "public".to_string(), |g| g.to_string());
+        format!("{scope}:name:{identity}")
     }
 
     /// Serialise ingests that are about to create the node of one of
