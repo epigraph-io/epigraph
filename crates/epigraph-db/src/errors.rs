@@ -499,6 +499,10 @@ impl From<sqlx::Error> for DbError {
     }
 }
 
+/// What a caller is told of [`DbError::is_deadlock`].
+pub const DEADLOCK_RETRY: &str = "another change to the same claims was in progress and this one \
+                                  gave way; nothing was written; retry";
+
 impl DbError {
     /// The answer to an error from a definer of `family`, whose coded
     /// refusals the caller answers: a code of that family the registry
@@ -542,6 +546,18 @@ impl DbError {
             Self::QueryFailed { source } => source.as_database_error(),
             _ => None,
         }
+    }
+
+    /// `true` when PostgreSQL rolled the statement back because it and another
+    /// transaction waited for each other (`40P01`). Nothing was written, and
+    /// the same call can simply be sent again: say
+    /// [`DEADLOCK_RETRY`](crate::DEADLOCK_RETRY), not a server fault.
+    #[must_use]
+    pub fn is_deadlock(&self) -> bool {
+        self.unclassified_database_error()
+            .and_then(sqlx::error::DatabaseError::code)
+            .as_deref()
+            == Some("40P01")
     }
 
     /// `true` for migration 105's two refusals of a personal-group provisioning

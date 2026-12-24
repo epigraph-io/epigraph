@@ -56,7 +56,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-import subprocess
 import sys
 from typing import Optional
 
@@ -64,6 +63,7 @@ import psycopg2
 import psycopg2.extras
 
 import theme_lib
+from lib.claude_cli import claude_cli_text
 from maintenance_dsn import (
     maintenance_dsn,
     require_maintenance_session,
@@ -181,16 +181,7 @@ def fetch_sample_atoms(conn, root_id: str, k: int = 3) -> list[str]:
 def label_via_claude(section_content: str, atoms: list[str]) -> dict:
     atom_block = "\n".join(f"- {a[:300]}" for a in atoms) or "(none)"
     prompt = LABEL_PROMPT.format(section_content=section_content[:2000], atoms=atom_block)
-    proc = subprocess.run(
-        ["claude", "-p", prompt, "--output-format", "json"],
-        capture_output=True, text=True, timeout=120, check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"claude exit {proc.returncode}: {proc.stderr[:400]}")
-    envelope = json.loads(proc.stdout)
-    text = envelope.get("result") if isinstance(envelope, dict) else None
-    if not text:
-        raise RuntimeError(f"empty claude result: {envelope}")
+    text = claude_cli_text(prompt, timeout_secs=120)
     text = text.strip().strip("`").lstrip("json").strip()
     parsed = json.loads(text)
     label = parsed["label"][:60]

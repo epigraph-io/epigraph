@@ -7172,7 +7172,8 @@ the commit that closes it. No block is open.
   definer registers, and the operator CLI's `tables::RunsFollow` census (without it every
   restrict, reown, regroup, hide or reverse batch over a hypothesis with an experiment rolls
   back). Pinned by `epigraph-db/tests/experiments_tenancy.rs`. Undo: `docs/runbooks/426-undo.sql`
-  (roll the binary back FIRST; run it before 405's undo, since it restores 405's oracle body).
+  (roll the binary back FIRST; run it after 470's undo, whose triggers name its columns, and
+  before 405's undo, since it restores 405's oracle body).
   Before deploying, measure the live schema of both tables (023 was applied out of band) and
   the count of rows whose parent is missing. **Deploy order:** migrate, then the binary (an
   older operator binary refuses batches over hypotheses with experiments). **Validated
@@ -7736,7 +7737,6 @@ the commit that closes it. No block is open.
   hold). **Deploy order:** migrate, then the kernel binaries, then a host that sends `parts`; hosts
   and APIs from before 459 keep working on it. **Validated on a throwaway
   database when written.**
-
 - **468**: `group_role_roster_set_based` (backlog 2fd92c55). `epigraph_group_role_roster(uuid,
   timestamptz)` (165) derives a group's members as one set instead of calling
   `epigraph_role_derived_memberships` once per candidate, which took seconds for a group with a
@@ -7751,6 +7751,111 @@ the commit that closes it. No block is open.
   idempotent), BEFORE `459-undo.sql` and `447-undo.sql`. **Deploy order:** after 459; no binary
   depends on it. **Validated on a throwaway database when written.**
 
+- **469**: `operator_team_public_attach_inherits` (backlog bc68d4f8; completes 392). What an operated
+  agent attaches to a PUBLIC claim of a team its live human operator writes is that team's row, as it
+  already is on the team's group-visible claims. Re-states 114's `epigraph_attach_writer_owner()`
+  (md5 precondition on 114's body, 55000 otherwise; SECURITY INVOKER, owner, ACL and path unchanged)
+  with one arm: an `evidence` or `mass_functions` row on a public claim owned by a team in
+  `epigraph_session_operator_teams(<class>)` inherits the claim's owner when it is a row 392's
+  INSERT policies admit (a BBA filed by the acting agent, or 392's exact `truth_value_seed` and
+  `edge_factor` shapes). Every other row keeps 114's answer, `reasoning_traces` and `challenges`
+  included. A row the arm admits takes its owner and visibility from the locked claim row. The Rust
+  half, `foreign_attach.rs::FOREIGN_PUBLIC_CLAIM`, stops counting such a claim as another party's, so
+  `update_with_evidence` moves its truth and merges labels. Pinned by
+  `epigraph-db/tests/operated_agent_team_writer_grant.rs` and
+  `epigraph-mcp/tests/operated_agent_team_writes_app_role.rs`. Rows stored before 469 are not
+  re-owned. For an evidence row this arm makes the team's,
+  `EvidenceRepository::same_tenancy_duplicate` recognises the same body on the same claim in the
+  team's public rows and in the session's own public `writer_owned` rows.
+  An inherited BBA follows the rules of a team's row since 392: the agent corrects its own
+  by filing again at the same key, a writer of the team or a `claims:admin` holder retracts it, the
+  factor of an edge the agent deletes goes with the maintenance replay, and an agent does not update
+  a seed or factor stored under a claim author's id. Undo: `docs/runbooks/469-undo.sql`, BEFORE `392-undo.sql`.
+  **Deploy order:** any (an attach lands with either half alone); migration first is usual.
+  **Validated on throwaway databases only.**
+
+- **470**: `declared_edge_hold` (no backlog item; the follow-up 450's LIMITS names). A row names at
+  most two owning groups. When a declared edge's groups and its endpoints' own groups are more, 284
+  stored the endpoints' tuple; 470 decides by the cause. **A re-point** (the edge's source or target
+  changes) is refused (`TEN09`, 23514), whoever asks. **An endpoint's own change** (narrow, share,
+  publicize, seal, re-own) always goes through and the edge is HELD: its declaration stays recorded
+  and its tuple is ('group', declared owner, co-owner the reserved memberless group of 062), which
+  only a maintenance session (or an audited elevated read) reads, its events included. The hold ends
+  in the statement that makes room; with both endpoints public the edge is back on its exact
+  declaration. `epigraph_edges_declared_guard()` (450's, re-stated under an md5 guard) decides it for
+  every writer; NEW `epigraph_declared_edges_follow()` with one AFTER UPDATE trigger per endpoint table
+  (`<table>_declared_edges_follow`, eleven) has the guard settle a declared edge again whenever an
+  endpoint's tenancy changes, into a hold or out of it, under the edge's lock and from both endpoints
+  as they are then. **A narrowing written to a declared edge itself** must be declared: an UPDATE
+  whose tuple names a group that is neither declared nor an endpoint's is refused (`TEN10`, 23514)
+  unless it sets `declared_co_owner_group_id` in the same statement, because the tuple is computed
+  from the declaration and the endpoints and an unrecorded group would be lost at the next change of
+  an endpoint. A reversal that puts a recorded edge tuple back (un-mark, `reown-reverse`) restores the
+  declaration instead and settles the tuple from it (`epigraph_db::DeclaredEdge`). An undeclared edge
+  and a role projection edge behave as under 450. **No backfill** (the header has the measuring
+  queries, one of them for rows narrowed before 470 without a declaration).
+  Pinned by `epigraph-db/tests/declared_edge_hold_470.rs`. **Deploy order:** none against the
+  binaries; after 450. Undo: `docs/runbooks/470-undo.sql`, after 472's (it refuses, 55000, while
+  472 stands) and before 450's, 426's and 405's (the last two refuse, 55000, while 470 stands); an
+  edge held then stays held. **Applied to throwaway databases only, NOT to any deployed database.**
+
+- **471**: `resolutions_are_claims` (backlog 915dc064; design
+  `docs/architecture/resolutions-are-claims.md`). Accepting or rejecting a challenge, or resolving a
+  conflict, writes a resolution CLAIM and one row of the new `claim_resolutions` that says what it
+  settled; resolving again writes another claim and one pending challenge on the resolution in force
+  and on every other undecided one, instead of overwriting. The application writes the claim and the
+  challenges; the row is written only by the definer `epigraph_resolution_record`, after
+  `epigraph_resolution_begin` (who may, and where the claim belongs; one advisory lock per claim of
+  the lineage that the session can read, in id order, to the end of the transaction). Which
+  resolution stands is one function, `epigraph_resolution_subject`, and every act writes its answer
+  to the `challenges` rows it affects. `claim_resolutions` carries its claim's tenancy under FORCE,
+  plus a RESTRICTIVE read policy: every claim the row names must be readable. Triggers: on `claims`,
+  a resolution follows the claims it names when they narrow or change owner, is refused a wider
+  place (`RSV06`), and is not superseded, retracted or merged (`RSV08`); on `challenges`, a
+  withdrawal keeps the two in step; on `claim_encryption`, a sealed claim's resolutions lose their
+  words and vectors, but not one kept to the other side of a conflict. Refusals `RSV01`-`RSV09`; the
+  authority refusals keep `CR01`-`CR06`. 168's `epigraph_resolve_challenge` is replaced, on the path
+  `pg_catalog, pg_temp`: it also refuses (`RSV04`) a challenge that a resolution claim answers. No
+  belief input is written for a settled claim, and **no backfill**: a challenge settled before has
+  no resolution claim until it is resolved again, and that row keeps the old answer in
+  `prior_decision`. Pinned by `epigraph-service/tests/resolutions_are_claims.rs` on the application
+  role, `epigraph-cli/tests/operator_resolutions.rs` (operator moves and reversals) and
+  `epigraph-api/tests/privatization_seal.rs` (sealing). Undo: `docs/runbooks/471-undo.sql`, binary
+  first. **Deploy order: BEFORE the binary**, which calls the new definers and answers 42883 without
+  them; an older binary keeps working on it. **Validated on a throwaway database when written.**
+
+- **472**: `analyses_tenancy` (backlog 75d6dd3c, the `analyses` slice of NRS T1). `analyses` had
+  no tenancy and no row security, `epigraph_node_tenancy` met an `analysis` edge endpoint as
+  ('public', world), and 421 stamped the ledger rows about an analysis public. By operator ruling
+  (2026-12-22, "readers of the conclusion") whoever can read the claim an analysis concludes on
+  can read the analysis, whatever its inputs. Adds `concluded_claim_ids` (stated by the writer at
+  INSERT, never read from the `concludes` edges, which can be written later by others) and
+  `owner_group_id` / `visibility` (062's tier-A shape), derived by
+  `epigraph_analysis_conclusion_tenancy`: every conclusion public, public, owned by the writer's
+  own group; one private group among the conclusions, that group; several, the personal group of
+  the analysis's agent; none named, group-visible to the writer's own group; one that has been
+  deleted since, as several groups (never public). The backfill takes
+  the conclusions from the `concludes` edges and the `provides_evidence` ones the experiment
+  command once wrote in their place; it refuses (ANL01) a migrator that cannot read
+  every row. A BEFORE INSERT definer stamps the pair over any declaration (a conclusion that names
+  no claim is ANL02, 23503); an AFTER UPDATE follow on `claims` derives it again when a conclusion
+  is re-tenanted; a row guard refuses an application change of the conclusions or the visibility
+  (ANL03); 115's owner guard is installed. Row security is 426's policy set.
+  `epigraph_node_tenancy` (426's body) and `epigraph_provenance_record_tenancy` (421's), both
+  md5-guarded, gain the arm, the ledger rows about an analysis follow it, and a one-time re-meet
+  narrows the existing edges onto group-visible analyses. `analyses_declared_edges_follow` is 470's
+  trigger for this table, so an edge declared private is settled when its analysis changes hands.
+  `entity_types` marks `analysis`
+  `columns`. `epigraph_propagate_tenancy` is NOT changed, and an analysis's non-claim edges are not
+  re-met when a conclusion is later re-tenanted (426's residual). Registered in `state.rs`
+  (`FORCE_PROTECTED_SET` and the marker-gated `TENANCY_TRIGGERS_472` boot check),
+  `docs/runbooks/079-undo.sql`, the tenancy ratchets, the tenancy backfill CLI and the operator
+  CLI's `tables::RunsFollow` census. Pinned by `epigraph-db/tests/analyses_tenancy.rs`. Undo:
+  `docs/runbooks/472-undo.sql` (roll the binary back FIRST; run it before 470's undo, whose
+  function a trigger of 472 calls, and before 426's and 421's, since it restores their bodies). **Deploy order:** migrate, then restart on the binary without a
+  pause (`docs/deploy.md`, row 472, has the repair of an analysis recorded in between). **Validated
+  on a throwaway database when written.**
+
 - **474**: `narrowing_estimate_skips_group_author_nodes` (backlog 34864fb5, in part).
   `epigraph_narrowing_readers_losing(boolean, uuid, uuid)` (396), the number `narrow_claims`
   reports, counts the agents every reader can read (`agents.scope_group_id IS NULL`) for a claim
@@ -7758,9 +7863,10 @@ the commit that closes it. No block is open.
   of the target's readers alike. The number is still at least 1, so what is admitted is unchanged,
   as are the group-to-group count, the signature, the owner and the grants. Refuses (55000) over
   any body but 396's. Undo: `docs/runbooks/474-undo.sql` (md5-guarded, idempotent), BEFORE
-  `455-undo.sql`, `405-undo.sql` (it drops the column this body reads) and `396-undo.sql`.
-  **Deploy order:** after 405; no binary depends on it. **Validated on a throwaway database when
-  written.**
+  `455-undo.sql`, `405-undo.sql` (it drops the column this body reads) and `396-undo.sql`. It
+  shares no object with 469 to 472; undoing them all runs newest first: 474, 472, 471, 470, 469,
+  then the older ones. **Deploy order:** after 405; no binary depends on it. **Validated on a
+  throwaway database when written.**
 
 ## `-- no-transaction` migrations
 

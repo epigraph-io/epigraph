@@ -24,6 +24,10 @@
 --   * puts back 077's `agents_identity USING (true)`, drops 405's INSERT
 --     policy, index, constraints and columns.
 --
+-- ORDER: run 470's undo before it: 470's trigger on `agents` names
+-- `scope_group_id`, and while it stands this file REFUSES (55000, nothing
+-- changed).
+--
 -- WHAT IT LEAVES: 405's `_sqlx_migrations` row, and every edge as it stands
 -- (all of them as before while no agent is scoped, which the refusal above
 -- ensures). Re-introducing any of it is a NEW migration, never a
@@ -31,6 +35,15 @@
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.epigraph_declared_edges_follow()') IS NOT NULL THEN
+        RAISE EXCEPTION '405-undo: migration 470 is in place, and its triggers name a column '
+                        'this file drops. Run 470-undo.sql first; nothing was changed'
+              USING ERRCODE = '55000';
+    END IF;
+END $$;
 
 DO $$
 DECLARE v_node text; v_prop text;

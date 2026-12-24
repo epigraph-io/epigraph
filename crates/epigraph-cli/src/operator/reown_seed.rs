@@ -103,6 +103,7 @@
 //! them with a read-only `count(*) ... WHERE owner_group_id = <seed>` per
 //! table after the acts.
 
+use super::declared;
 use super::manifest::{Sink, Writer};
 use super::reown::{self, Caches, Classified, Ctx, DerivedMode, Hold, Known, Rule};
 use super::reown_workflows;
@@ -343,6 +344,7 @@ pub async fn run_claims(
         by_author.entry(r.origin_author).or_default().push(r);
     }
     let mut plan = Classified::default();
+    let mut goes_to: BTreeMap<Uuid, super::resolutions::Pair> = BTreeMap::new();
     for (author, claims) in &by_author {
         let Some(group) = authors_personal_group(conn, *author).await? else {
             for c in claims {
@@ -371,6 +373,9 @@ pub async fn run_claims(
                 &mut caches,
             )
             .await?;
+            for row in &c.eligible {
+                goes_to.insert(row.id, (group, "public".to_string()));
+            }
             plan.eligible.extend(c.eligible);
             plan.held.extend(c.held);
             plan.already.extend(c.already);
@@ -378,6 +383,10 @@ pub async fn run_claims(
             plan.carried.extend(c.carried);
         }
     }
+    // A resolution (migration 471) belongs with the claim it settles, not in
+    // its author's group, and this verb has one target per author: a claim
+    // with a resolution, and the resolution, are held for reown-claims.
+    plan.hold_for_resolutions(super::resolutions::held(conn, &goes_to).await?);
     report.plan_eligible = plan.eligible.len();
     report.plan_held.clone_from(&plan.held);
     report.carried.clone_from(&plan.carried);
@@ -504,13 +513,15 @@ pub async fn run_claims(
         header["carried_non_public_edges"] = json!(carried_json);
     }
     let header_sha256 = sha256_hex(serde_json::to_string(&header)?.as_bytes());
+    let mut prior = reown::records_for(&plan.eligible, &plan.attached, &specs);
+    declared::record_origins(conn, &mut prior).await?;
     let mut sink = if opts.apply {
         let mut w = Writer::create_new(&opts.manifest_out, &header)?;
-        w.append(&reown::records_for(&plan.eligible, &plan.attached, &specs))?;
+        w.append(&prior)?;
         Sink::File(w)
     } else {
         let mut s = Sink::Memory(Default::default(), 0);
-        s.record(&reown::records_for(&plan.eligible, &plan.attached, &specs))?;
+        s.record(&prior)?;
         s
     };
     writeln!(

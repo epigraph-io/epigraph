@@ -906,6 +906,11 @@ impl AgentLookupRepository {
         //    named to this session, and the names of their other sides.
         let links = IdentityLinks::read(conn, &ids).await?;
 
+        // The author nodes the document ingest recorded as its own: a node
+        // matched on ORCID holds no derived key to tell it by.
+        let recorded_authors =
+            crate::repos::IngestAuthorRepository::recorded_conn(conn, viewer, &ids).await?;
+
         // 5. Counts under the caller's viewer (a human's include its linked
         //    records' rows).
         let counts = if with_counts {
@@ -969,6 +974,9 @@ impl AgentLookupRepository {
             }
             if orcid_key {
                 evidence.push("orcid_derived_key");
+            }
+            if recorded_authors.contains(&id) {
+                evidence.push("ingest_author_record");
             }
             let kind = kind_from_evidence(&evidence);
             out.push(AgentCard {
@@ -1618,7 +1626,7 @@ fn kind_from_evidence(evidence: &[&str]) -> AgentKind {
         AgentKind::Human
     } else if has("llm_model_on_profile") {
         AgentKind::LlmAgent
-    } else if has("name_derived_key") || has("orcid_derived_key") {
+    } else if has("name_derived_key") || has("orcid_derived_key") || has("ingest_author_record") {
         // An ingest author node bound to its human (a legacy author) is
         // still an ingest author: the binding says whose it is, not what.
         AgentKind::IngestAuthor
@@ -1638,6 +1646,10 @@ mod tests {
         assert_eq!(kind_from_evidence(&[]), AgentKind::Unknown);
         assert_eq!(
             kind_from_evidence(&["name_derived_key"]),
+            AgentKind::IngestAuthor
+        );
+        assert_eq!(
+            kind_from_evidence(&["ingest_author_record"]),
             AgentKind::IngestAuthor
         );
         // A legacy author node bound to its human is still an ingest author;

@@ -254,6 +254,9 @@ fn refuse_if_lost_race(candidate_id: uuid::Uuid, outcome: DecideOutcome) -> Resu
 /// `properties.candidate_id`; `reject` writes no edge. How that stamp links an
 /// edge back to its candidate, and which other paths write it, is in
 /// `docs/architecture/match-candidate-edge-provenance.md`.
+///
+/// The caller must be able to read both of the candidate's claims; otherwise
+/// the answer is the one for a candidate that does not exist.
 pub async fn decide_match_candidate(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -265,7 +268,13 @@ pub async fn decide_match_candidate(
     let decision = params.verdict.to_lowercase();
 
     let repo = MatchCandidateRepo::new(server.pool.clone());
-    let row = repo.get(candidate_id).await.map_err(internal_error)?;
+    let row = {
+        let mut read = server.read_as(viewer, "decide_match_candidate").await?;
+        MatchCandidateRepo::get_readable_conn(&mut read, viewer, candidate_id)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| invalid_params(format!("match candidate {candidate_id} not found")))?
+    };
 
     let acting = server.write_identity(auth, viewer).await?;
     let acting_agent = acting.agent_id();

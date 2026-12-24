@@ -25,6 +25,8 @@
 -- UNDO: `docs/runbooks/474-undo.sql`, BEFORE `455-undo.sql`, `405-undo.sql`
 -- (which drops the column this body reads; a function body is not a recorded
 -- dependency, so nothing else would stop it) and `396-undo.sql`.
+-- 469 to 472 share no object with it; all undone together run newest first:
+-- 474, 472, 471, 470, 469, then the older ones.
 --
 -- DEPLOY: after 405. No binary depends on it.
 

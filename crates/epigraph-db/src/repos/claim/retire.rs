@@ -1066,27 +1066,8 @@ async fn migrate_superseded_edges(
     // Execution records stored as claims stay on the STEP they ran (see
     // `EXECUTION_RECORD_CLAIM_LABELS`). Read before the re-points below, which
     // can move the `executes` edge that marks the step.
-    let is_step: bool = sqlx::query_scalar(
-        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read classifies the retired claim for the edge migration that follows.
-        SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1 AND step_lineage_id IS NOT NULL)
-            OR EXISTS (SELECT 1 FROM edges
-                        WHERE source_type = 'workflow' AND target_type = 'claim'
-                          AND relationship = 'executes'
-                          AND (target_id = $1 OR target_id = ANY($2)))"#,
-    )
-    .bind(old_uuid)
-    .bind(chain)
-    .fetch_one(&mut *conn)
-    .await?;
-    let step_only = |set: &[&str]| -> Vec<String> {
-        if is_step {
-            set.iter().map(|s| (*s).to_string()).collect()
-        } else {
-            Vec::new()
-        }
-    };
-    let record_labels = step_only(EXECUTION_RECORD_CLAIM_LABELS);
-    let record_relationships = step_only(STEP_EXECUTION_RECORD_RELATIONSHIPS);
+    let steps = retired_steps(&mut *conn, &[old_uuid], chain).await?;
+    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
 
     // Migrate incoming edges: redirect edges pointing TO old claim to point
     // to new claim. `NOT (source_type = 'claim' AND source_id = ANY($10))` is
@@ -1174,6 +1155,7 @@ async fn migrate_superseded_edges(
         .fetch_all(&mut *conn)
         .await?;
 
+    record_moved_steps(&mut *conn, &steps, new_uuid).await?;
     Ok(SupersedeEdgeMigration {
         retargeted,
         resourced,

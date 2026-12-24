@@ -47,9 +47,10 @@ added here with a line saying what it is for.
   records give the reasoning, from the surviving pull request bodies and
   specs, for invariant-setting changes made before the commit protocol
   (2026-05-31), each tied to the `CLAUDE.md` rule it grounds.
-- [`social-graph/`](social-graph/DESIGN.md): the proposed design for person and
-  organisation agents, typed relationship ties between them, their privacy
-  rules and social traversal. A draft for operator sign-off; not implemented.
+- [`social-graph/`](social-graph/DESIGN.md): the design for person and
+  organisation agents, typed ties between them stored as edges, their privacy
+  rules and social traversal, as an extension outside the kernel. It applies
+  the operator's rulings and awaits the final sign-off; not implemented.
 - [`tenancy/`](tenancy/): the multi-user tenancy plan, its completion plan
   and handoff record, and follow-up notes. Historical working documents;
   [`tenancy.md`](tenancy.md) is the current reference.

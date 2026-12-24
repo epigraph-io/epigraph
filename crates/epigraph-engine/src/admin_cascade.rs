@@ -661,6 +661,16 @@ pub async fn retirement_for_caller(
 /// The `details.reason_code` of every [`EVENT_FAILED`] row.
 pub const FAILED_REASON_CODE: &str = "repair_failed";
 
+/// The `epigraph_db::CALLER_REFUSAL_CODES` entry the database's message in
+/// `error` opens with, never any of its text.
+fn refusal_code(error: &str) -> Option<&'static str> {
+    // `sqlx::Error`'s rendering, and `DbError::CheckViolation`'s (a 23514).
+    ["error returned from database: ", " violated: "]
+        .iter()
+        .filter_map(|before| error.split_once(before))
+        .find_map(|(_, message)| epigraph_db::caller_refusal_code(message))
+}
+
 /// Record a repair that failed (and rolled back), on the maintenance
 /// connection, and build the caller's status: the reason it gets is generic.
 ///
@@ -668,14 +678,21 @@ pub const FAILED_REASON_CODE: &str = "repair_failed";
 /// that failed), never the error: the row names the triggering agent, who can
 /// read it, and the error is a driver error that can spell SQL, a constraint
 /// or another writer's row (backlog 9d6f21c5). The error goes to the server
-/// log. `step` is `&'static str` so only a literal can reach the row.
+/// log. `step` is `&'static str` so only a literal can reach the row. The one
+/// thing taken from the error is a reviewed refusal CODE it opens with
+/// ([`refusal_code`]), itself a literal of `epigraph_db`'s list: it tells the
+/// caller that a rule refused the repair (`TEN09`: an edge it would move is
+/// declared private to a group the new endpoint leaves no room for), so a
+/// replay fails the same way until that is settled.
 async fn failed(
     admin: &mut sqlx::PgConnection,
     trigger: &CascadeTrigger,
     step: &'static str,
     e: impl std::fmt::Display,
 ) -> CascadeStatus {
-    let reason = format!("{step} failed on the maintenance connection");
+    let e = e.to_string();
+    let code = refusal_code(&e).map_or(String::new(), |c| format!(" ({c})"));
+    let reason = format!("{step} failed on the maintenance connection{code}");
     tracing::warn!(
         target: "tenancy.admin_cascade",
         cause = trigger.cause.as_str(),
@@ -707,10 +724,7 @@ async fn failed(
         };
     CascadeStatus {
         status: CascadeState::Failed,
-        reason: Some(format!(
-            "{step} failed on the maintenance connection; {}",
-            failed_consequence(trigger.cause)
-        )),
+        reason: Some(format!("{reason}; {}", failed_consequence(trigger.cause))),
         audit_event_id,
         audit_error,
         ..CascadeStatus::default()
@@ -1239,6 +1253,28 @@ fn act_refusal(e: epigraph_db::DbError) -> UnmarkRefusal {
     }
 }
 
+/// A refusal of the reversal's own (a declared edge its record cannot account
+/// for) is a state refusal. Its text names the edge, which may be another
+/// writer's private row: the server log keeps it, and the caller is told what
+/// happened without the id.
+fn reversal_refusal(e: epigraph_db::DbError) -> UnmarkRefusal {
+    match e {
+        epigraph_db::DbError::Refused { kind, message }
+            if message.starts_with(epigraph_db::UNSETTLED_EDGE_REFUSAL) =>
+        {
+            tracing::warn!(detail = %message, "un-mark refused by its reversal");
+            UnmarkRefusal::Act {
+                kind,
+                message: "a private edge the dedup moved cannot be put back as recorded: a group \
+                          it was private to is not in its declaration; an operator must settle \
+                          that edge first (the server log names it); nothing was changed"
+                    .to_string(),
+            }
+        }
+        other => UnmarkRefusal::Failed(other.to_string()),
+    }
+}
+
 /// Un-mark a duplicate, administratively and atomically: in ONE transaction
 /// on the maintenance connection, the un-mark's act
 /// ([`ClaimRepository::unmark_duplicate_act_conn`]), the reversal of the
@@ -1403,12 +1439,13 @@ pub async fn apply_unmark_checked(
                 serde_json::from_value(json).map_err(|e| failed(format!("revert record: {e}")))?;
             let reversal = ClaimRepository::reverse_marked_duplicate_conn(
                 &mut tx,
+                admin_viewer,
                 ClaimId::from_uuid(dup_id),
                 &unmarked.chain,
                 &rec,
             )
             .await
-            .map_err(|e| failed(e.to_string()))?;
+            .map_err(reversal_refusal)?;
             (Some(event_id), reversal)
         }
         // A legacy `fuzzy_dedup_claims` mark whose identity edge the operator
@@ -1423,6 +1460,7 @@ pub async fn apply_unmark_checked(
             };
             let reversal = ClaimRepository::reverse_marked_duplicate_conn(
                 &mut tx,
+                admin_viewer,
                 ClaimId::from_uuid(dup_id),
                 &unmarked.chain,
                 &rec,

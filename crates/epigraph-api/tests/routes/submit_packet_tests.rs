@@ -34,6 +34,9 @@ use serde_json::json;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "../common/mod.rs"]
+mod common;
+
 // =============================================================================
 // SUBMISSION TYPES
 // =============================================================================
@@ -277,9 +280,13 @@ fn test_bearer_token_for(principal: Uuid) -> String {
 /// 2. The caller provides a raw Uuid, not an AgentId
 /// 3. This test file uses manual pool (not #[sqlx::test]), so the agent
 ///    may already exist from a previous test run
+///
+/// Every test here that writes calls this first, so this is where a database
+/// that is not at the tree's migration head is refused (backlog acffb2c4).
 async fn ensure_agent_in_db(agent_id: Uuid) {
-    let database_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://epigraph:epigraph@127.0.0.1:5432/epigraph".into());
+    let database_url =
+        std::env::var("DATABASE_URL").expect("callers return early without a DATABASE_URL");
+    common::assert_test_db_at_head(&database_url).await;
     let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
     // public_key is bytea(32) — use the agent UUID bytes padded to 32 bytes
     let mut pk_bytes = [0u8; 32];

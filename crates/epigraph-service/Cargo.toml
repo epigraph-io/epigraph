@@ -46,6 +46,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # integration tests; dev-only.
 # `llm` too, so `cargo test -p epigraph-service` runs the moved factory tests.
 epigraph-service = { path = ".", features = ["test-support", "llm"] }
+# The application-role ScopedPool, for tests of writes under row-level security.
+epigraph-db = { workspace = true, features = ["test-support"] }
 # `llm::tests::messages_api`: a local mock of the Anthropic Messages API (the
 # version epigraph-api and epigraph-cli already use).
 wiremock = "0.6"

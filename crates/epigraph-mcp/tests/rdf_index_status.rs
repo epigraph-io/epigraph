@@ -358,3 +358,47 @@ async fn query_triples_refuses_a_name_without_a_type(pool: PgPool) {
         err.message
     );
 }
+
+/// A `min_confidence` outside `[0.0, 1.0]`, or `NaN`, is INVALID_PARAMS naming
+/// the parameter (backlog 98e15bc3), as `POST /api/v1/triples/query` answers
+/// 400. The refusal comes before the entity lookup, so a name that resolves to
+/// nothing does not hide it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn query_triples_refuses_a_min_confidence_outside_the_unit_interval(pool: PgPool) {
+    seed_public_triple(&pool).await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let unknown = Some(("no-such-entity", Some("Material")));
+
+    for subject in [None, unknown] {
+        for bad in [1.5, -0.1, f64::NAN] {
+            let mut p = params(subject, None);
+            p.min_confidence = Some(bad);
+            let err = query_triples(&server, &viewer, p)
+                .await
+                .expect_err("a value outside [0, 1] must be refused");
+            assert_eq!(
+                err.code,
+                rmcp::model::ErrorCode::INVALID_PARAMS,
+                "for {bad}"
+            );
+            assert!(
+                err.message.contains("min_confidence"),
+                "for {bad}: {}",
+                err.message
+            );
+        }
+    }
+
+    // Both ends are accepted and mean what they say: the seeded triple is 0.9.
+    for (ok, count) in [(0.0, 1), (0.9, 1), (1.0, 0)] {
+        let mut p = params(None, None);
+        p.min_confidence = Some(ok);
+        let v = body(
+            query_triples(&server, &viewer, p)
+                .await
+                .expect("a value in [0, 1]"),
+        );
+        assert_eq!(v["count"], serde_json::json!(count), "for {ok}: {v}");
+    }
+}

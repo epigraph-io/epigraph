@@ -462,3 +462,332 @@ async fn a_privatized_plans_edges_follow_its_row_and_a_revert_restores_them(pool
         "the revert restores every edge on the row to its pre-apply tuple"
     );
 }
+
+/// A `workflows` row does not go back to public over a claim of its plan the
+/// revert left private.
+///
+/// Both claims of the workflow are moved, and the row with them. One claim is
+/// then published and moved again by a second plan, so the first plan's revert
+/// leaves it. The row stays with it, and the audit trail says it was kept.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_keeps_the_row_of_a_plan_it_could_not_fully_restore(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let kept = structural_claim(&pool, &world, "step decided again", 2).await;
+    let freed = structural_claim(&pool, &world, "step put back", 2).await;
+    let workflow = workflow_row(&pool, "wf-kept", "public", Uuid::nil()).await;
+    executes(&pool, workflow, kept, 2).await;
+    executes(&pool, workflow, freed, 2).await;
+    let here = ("group".to_string(), world.target_group);
+
+    let first = apply(&pool, &world, &scoped, &[kept, freed]).await;
+    assert_eq!(row(&pool, workflow).await, here, "CALIBRATION");
+    fx::publicize(&pool, &world, kept).await;
+    apply(&pool, &world, &scoped, &[kept]).await;
+
+    fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, kept).await, here, "CALIBRATION");
+    assert_eq!(fx::tenancy(&pool, freed).await.0, "public", "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await, here);
+    let actions: Vec<String> = workflow_audit(&pool, first)
+        .await
+        .into_iter()
+        .map(|a| a.0)
+        .collect();
+    assert_eq!(actions, ["item.apply", "item.skip"]);
+}
+
+/// A public row executing two public level-2 claims, all three moved into the
+/// target group by one plan. Returns `(row, one, two, plan)`.
+async fn moved_as_a_unit(
+    pool: &PgPool,
+    world: &fx::World,
+    scoped: &Arc<epigraph_db::ScopedPool>,
+    name: &str,
+) -> (Uuid, Uuid, Uuid, Uuid) {
+    let one = structural_claim(pool, world, &format!("{name} one"), 2).await;
+    let two = structural_claim(pool, world, &format!("{name} two"), 2).await;
+    let workflow = workflow_row(pool, name, "public", Uuid::nil()).await;
+    executes(pool, workflow, one, 2).await;
+    executes(pool, workflow, two, 2).await;
+    let plan = apply(pool, world, scoped, &[one, two]).await;
+    assert_eq!(
+        row(pool, workflow).await,
+        ("group".to_string(), world.target_group),
+        "CALIBRATION: the row moved with its claims"
+    );
+    (workflow, one, two, plan)
+}
+
+async fn workflow_actions(pool: &PgPool, plan: Uuid) -> Vec<String> {
+    workflow_audit(pool, plan)
+        .await
+        .into_iter()
+        .map(|a| a.0)
+        .collect()
+}
+
+/// A row a revert had to leave goes back when a later revert brings its last
+/// private claim back, on the record of the plan that moved it.
+///
+/// Twice: with the claim held by a second plan that is then reverted, and with
+/// the claim published by its owner. Publishing alone does not touch the row;
+/// a plan over that claim, applied and reverted, brings it back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_left_by_one_revert_returns_with_its_last_claim(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+    let before = ("public".to_string(), Uuid::nil());
+
+    let (workflow, held, _, first) = moved_as_a_unit(&pool, &world, &scoped, "wf-back").await;
+    let (other, other_held, _, other_plan) =
+        moved_as_a_unit(&pool, &world, &scoped, "wf-published").await;
+    fx::publicize(&pool, &world, held).await;
+    fx::publicize(&pool, &world, other_held).await;
+    let second = apply(&pool, &world, &scoped, &[held]).await;
+    let third = apply(&pool, &world, &scoped, &[other_held]).await;
+    fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    fx::run_plan(&pool, &world, &scoped, other_plan, "reverting").await;
+    assert_eq!(row(&pool, workflow).await, here, "CALIBRATION");
+    assert_eq!(row(&pool, other).await, here, "CALIBRATION");
+
+    fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, held).await.0, "public", "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await, before);
+    assert_eq!(
+        workflow_actions(&pool, first).await,
+        ["item.apply", "item.skip", "item.revert"]
+    );
+    assert!(workflow_actions(&pool, second).await.is_empty());
+    assert_eq!(
+        row(&pool, other).await,
+        here,
+        "a row whose own claim is still private stays"
+    );
+
+    fx::publicize(&pool, &world, other_held).await;
+    assert_eq!(row(&pool, other).await, here, "publishing moves no row");
+    fx::run_plan(&pool, &world, &scoped, third, "reverting").await;
+    assert_eq!(
+        row(&pool, other).await,
+        here,
+        "that revert put no claim of this row back"
+    );
+    let fourth = apply(&pool, &world, &scoped, &[other_held]).await;
+    fx::run_plan(&pool, &world, &scoped, fourth, "reverting").await;
+    assert_eq!(row(&pool, other).await, before);
+}
+
+/// The row stays while ANY claim that was public before the plan is private at
+/// that moment: one its owner took back after an earlier batch restored it, and
+/// one that has left the target group for another.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_stays_while_a_claim_of_its_plan_is_private(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+
+    // It left the target group.
+    let (workflow, gone, back, plan) = moved_as_a_unit(&pool, &world, &scoped, "wf-left").await;
+    let (_, elsewhere) = viewer_fixture::seed_agent_with_group(&pool, "wf-elsewhere").await;
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(gone)
+        .bind(elsewhere)
+        .execute(&pool)
+        .await
+        .expect("move the claim to another group");
+    let output = fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(output["skipped"]["left_target"], 1, "{output}");
+    assert_eq!(fx::tenancy(&pool, back).await.0, "public", "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await, here);
+
+    // Its owner took it back between its restore and the end of the run. A
+    // trigger stands in for the owner, who has no window a test could hit.
+    let (workflow, taken, back, plan) = moved_as_a_unit(&pool, &world, &scoped, "wf-taken").await;
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.test_narrow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF NEW.state = 'reverted' AND NEW.entity_id = '{taken}' THEN \
+             UPDATE public.claims SET visibility = 'group', owner_group_id = '{}' \
+              WHERE id = '{taken}'; \
+           END IF; RETURN NULL; END $$; \
+         CREATE TRIGGER test_narrow AFTER UPDATE ON public.privatization_plan_items \
+           FOR EACH ROW EXECUTE FUNCTION public.test_narrow();",
+        world.target_group
+    ))
+    .execute(&pool)
+    .await
+    .expect("arm the stand-in");
+    fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, taken).await, here, "CALIBRATION");
+    assert_eq!(fx::tenancy(&pool, back).await.0, "public", "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await, here);
+    assert_eq!(
+        workflow_actions(&pool, plan).await,
+        ["item.apply", "item.skip"]
+    );
+}
+
+/// Two claims hold the row, and a later revert returns only one of them. The
+/// other had been found private by that later plan, so only the plan that moved
+/// the row knows it was public before.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_held_by_two_claims_waits_for_both(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+    let (workflow, moved_twice, covered, first) =
+        moved_as_a_unit(&pool, &world, &scoped, "wf-two").await;
+    fx::publicize(&pool, &world, moved_twice).await;
+    let second = apply(&pool, &world, &scoped, &[moved_twice, covered]).await;
+
+    let output = fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 2, "{output}");
+    assert_eq!(row(&pool, workflow).await, here, "CALIBRATION");
+
+    fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(
+        fx::tenancy(&pool, moved_twice).await.0,
+        "public",
+        "CALIBRATION"
+    );
+    assert_eq!(fx::tenancy(&pool, covered).await, here, "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await, here, "one claim still holds it");
+
+    fx::publicize(&pool, &world, covered).await;
+    let third = apply(&pool, &world, &scoped, &[covered]).await;
+    fx::run_plan(&pool, &world, &scoped, third, "reverting").await;
+    assert_eq!(
+        row(&pool, workflow).await,
+        ("public".to_string(), Uuid::nil())
+    );
+}
+
+/// A claim no item of the row's own plan names holds the row too: a step added
+/// after the apply, and one an earlier plan had moved. The row returns when the
+/// plan over that claim is reverted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_of_another_plan_holds_the_row(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+    let before = ("public".to_string(), Uuid::nil());
+
+    let (workflow, _, _, first) = moved_as_a_unit(&pool, &world, &scoped, "wf-added").await;
+    let added = structural_claim(&pool, &world, "a later step", 2).await;
+    executes(&pool, workflow, added, 2).await;
+    let second = apply(&pool, &world, &scoped, &[added]).await;
+    fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, added).await, here, "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await, here);
+    fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(row(&pool, workflow).await, before);
+
+    let early = structural_claim(&pool, &world, "an earlier plan's step", 2).await;
+    let late = structural_claim(&pool, &world, "the last public step", 2).await;
+    let workflow = workflow_row(&pool, "wf-earlier", "public", Uuid::nil()).await;
+    executes(&pool, workflow, early, 2).await;
+    executes(&pool, workflow, late, 2).await;
+    let earlier = apply(&pool, &world, &scoped, &[early]).await;
+    assert_eq!(row(&pool, workflow).await, before, "CALIBRATION");
+    let mover = apply(&pool, &world, &scoped, &[late]).await;
+    assert_eq!(row(&pool, workflow).await, here, "CALIBRATION");
+    fx::run_plan(&pool, &world, &scoped, mover, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, late).await.0, "public", "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await, here);
+    fx::run_plan(&pool, &world, &scoped, earlier, "reverting").await;
+    assert_eq!(row(&pool, workflow).await, before);
+}
+
+/// A later revert that returns one claim leaves the row while a claim only that
+/// later plan names is still private.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_only_the_later_plan_names_holds_the_row(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let here = ("group".to_string(), world.target_group);
+    let (workflow, moved_twice, _, first) =
+        moved_as_a_unit(&pool, &world, &scoped, "wf-only-later").await;
+    fx::publicize(&pool, &world, moved_twice).await;
+    let added = structural_claim(&pool, &world, "a later step", 2).await;
+    executes(&pool, workflow, added, 2).await;
+    let second = apply(&pool, &world, &scoped, &[moved_twice, added]).await;
+    fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    let third = apply(&pool, &world, &scoped, &[added]).await;
+
+    let output = fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(
+        fx::tenancy(&pool, moved_twice).await.0,
+        "public",
+        "CALIBRATION"
+    );
+    assert_eq!(row(&pool, workflow).await, here);
+    assert_eq!(fx::plan_state(&pool, third).await, "applied", "CALIBRATION");
+}
+
+/// A claim that the plan which moved the row recorded as private at its preview
+/// does not hold the row: the row was public over it, and a revert puts that
+/// back. One the plan does not name holds it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_private_before_the_plan_does_not_hold_the_row(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let private =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "already").await;
+    set_level(&pool, private, 2).await;
+    let public = structural_claim(&pool, &world, "moved", 2).await;
+    let workflow = workflow_row(&pool, "wf-mixed", "public", Uuid::nil()).await;
+    executes(&pool, workflow, private, 2).await;
+    executes(&pool, workflow, public, 2).await;
+    let plan = apply(&pool, &world, &scoped, &[private, public]).await;
+    assert_eq!(row(&pool, workflow).await.0, "group", "CALIBRATION");
+
+    fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, private).await.0, "group", "CALIBRATION");
+    assert_eq!(
+        row(&pool, workflow).await,
+        ("public".to_string(), Uuid::nil())
+    );
+
+    let unnamed = apply(&pool, &world, &scoped, &[public]).await;
+    assert_eq!(row(&pool, workflow).await.0, "group", "CALIBRATION");
+    fx::run_plan(&pool, &world, &scoped, unnamed, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, public).await.0, "public", "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await.0, "group");
+}
+
+/// A revert's last step, where every claim is back and only the row is left,
+/// checks the dispatcher too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_last_step_of_a_revert_checks_the_dispatcher(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let (workflow, one, two, plan) = moved_as_a_unit(&pool, &world, &scoped, "wf-last").await;
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.test_demote() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           UPDATE public.group_memberships SET role = 'writer' \
+            WHERE group_id = '{}' AND agent_id = '{}'; \
+           RETURN NULL; END $$; \
+         CREATE TRIGGER test_demote AFTER UPDATE ON public.claims \
+           FOR EACH STATEMENT EXECUTE FUNCTION public.test_demote();",
+        world.target_group, world.actor
+    ))
+    .execute(&pool)
+    .await
+    .expect("arm the demotion");
+
+    let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
+    let job = fx::revert_job(plan, world.actor, &correlation);
+    match fx::run_revert(&scoped, &job, 50).await {
+        Err(epigraph_jobs::JobError::PermanentFailure { message }) => {
+            assert!(message.contains("the dispatcher is no longer"), "{message}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    for claim in [one, two] {
+        assert_eq!(fx::tenancy(&pool, claim).await.0, "public", "CALIBRATION");
+    }
+    assert_eq!(row(&pool, workflow).await.0, "group");
+    assert_eq!(fx::plan_state(&pool, plan).await, "failed");
+}

@@ -1321,7 +1321,10 @@ pub struct UpdateAgentRequest {
 /// # Errors
 ///
 /// - 401 Unauthorized: Missing or invalid Bearer token
-/// - 403 Forbidden: Missing scope or caller is not the target agent
+/// - 403 Forbidden: Missing scope or caller is not the target agent. Also a
+///   `claims:admin` caller editing another agent on a deployment whose request
+///   connection is the application role: row security (`agents_self_update`)
+///   admits an agent's own row only.
 /// - 404 Not Found: Agent does not exist
 ///
 /// `profile_visibility` (`"public"` | `"group"`) is self only: 403 when `:id`
@@ -1367,11 +1370,9 @@ pub async fn update_agent(
         })?),
     };
 
-    // The opt-in is its own act, never mixed with a profile edit: the edit
-    // and the opt-in run on different connections (the edit on the request
-    // pool, the opt-in through 310's definer on a stamped transaction), so a
-    // mixed body could commit the edit and then have the opt-in refused
-    // (review finding correctness#7). Refused before anything is written.
+    // The opt-in is its own act, never mixed with a profile edit: the two run
+    // on separate transactions, so a mixed body could commit the edit and then
+    // have the opt-in refused. Refused before anything is written.
     let profile_only = profile.is_some();
     if profile_only
         && (request.display_name.is_some()
@@ -1387,8 +1388,12 @@ pub async fn update_agent(
 
     let agent_id = AgentId::from_uuid(id);
 
+    // The read and the profile edit share one transaction stamped with the
+    // caller: `agents`' row security admits an update of the caller's own row.
+    let mut tx = state.write_as(&viewer, "update_agent").await?;
+
     // Fetch existing agent (404 if not found)
-    let mut agent = AgentRepository::get_by_id(&state.db_pool, agent_id)
+    let mut agent = AgentRepository::get_by_id(&mut *tx, agent_id)
         .await?
         .ok_or_else(|| ApiError::NotFound {
             entity: "Agent".to_string(),
@@ -1412,8 +1417,21 @@ pub async fn update_agent(
     let updated = if profile_only {
         agent
     } else {
-        AgentRepository::update(&state.db_pool, &agent).await?
+        // The row was just read, so an update that matches nothing was refused.
+        AgentRepository::update(&mut *tx, &agent)
+            .await
+            .map_err(|e| match e {
+                epigraph_db::DbError::NotFound { .. } => ApiError::Forbidden {
+                    reason: "the database lets an agent's record be changed only by that agent; \
+                             nothing was written"
+                        .to_string(),
+                },
+                e => e.into(),
+            })?
     };
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the agent update: {e}"),
+    })?;
 
     // Migration 310's definer, on a transaction stamped from the caller: the
     // target is the stamped principal, which is `id` (checked above).
@@ -1430,7 +1448,7 @@ pub async fn update_agent(
         let content_hash = blake3::hash(id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+            &viewer,
             auth,
             "agent",
             id,
@@ -1515,6 +1533,7 @@ pub async fn link_agent_identity(
     let mut tx = state.write_as(&viewer, "link_agent_identity").await?;
     let link = epigraph_db::repos::agent::AgentIdentityLinkRepository::link_conn(
         &mut tx,
+        &viewer,
         request.ingest_agent_id,
         id,
         &request.reason,

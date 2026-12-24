@@ -16,7 +16,7 @@ use crate::repos::claim_role::is_compound_sql;
 use crate::repos::edge::EdgeRepository;
 use crate::repos::edge_signature::EdgeSigningKey;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// Public analysis record.
@@ -112,14 +112,26 @@ pub struct AnalysisRepository;
 impl AnalysisRepository {
     /// Insert a single analysis record. Generic over the executor so the
     /// experiment loop files it on the transaction that also writes its edges.
+    ///
+    /// `concluded_claim_ids` are the claims it concludes on. They decide who
+    /// reads the row (migration 472): the database derives its tenancy from
+    /// them at INSERT, and a `concludes` edge written afterwards changes
+    /// nothing. With none, the analysis is readable to the writer's own group
+    /// only.
+    ///
+    /// # Errors
+    /// `DbError` if the statement fails: a conclusion that names no claim, or
+    /// a session that does not write the group the conclusions give the row.
     pub async fn insert<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         analysis: &AnalysisRecord,
+        concluded_claim_ids: &[Uuid],
     ) -> Result<Uuid, DbError> {
         sqlx::query(
             "INSERT INTO analyses (id, analysis_type, method_description, inference_path, \
-             constraints, coverage_context, input_evidence_ids, agent_id, properties, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+             constraints, coverage_context, input_evidence_ids, agent_id, properties, created_at, \
+             concluded_claim_ids) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(analysis.id)
         .bind(&analysis.analysis_type)
@@ -131,6 +143,7 @@ impl AnalysisRepository {
         .bind(analysis.agent_id)
         .bind(&analysis.properties)
         .bind(analysis.created_at)
+        .bind(concluded_claim_ids)
         .execute(executor)
         .await?;
         Ok(analysis.id)
@@ -226,7 +239,12 @@ impl AnalysisRepository {
             .collect())
     }
 
-    /// Atomic: insert analysis + create all `concludes` and `interpreted_by` edges.
+    /// Insert an analysis and all its `concludes` and `interpreted_by` edges
+    /// on `conn`, the caller's open transaction stamped from its viewer: the
+    /// caller commits, so nothing of the bundle is kept unless all of it is.
+    ///
+    /// `claim_ids` are the analysis's conclusions, which decide who reads it
+    /// ([`Self::insert`]).
     ///
     /// Every edge is attested at INSERT by `key` (backlog `dae795f8`): the
     /// request transport's own key (the API's), never the
@@ -235,38 +253,20 @@ impl AnalysisRepository {
     /// `ON CONFLICT DO NOTHING` could not fire and is not carried over.
     ///
     /// # Errors
-    /// `DbError::QueryFailed` if a statement fails (nothing is written);
-    /// `DbError::InvalidData` if a stored edge cannot be attested.
+    /// `DbError` if a statement fails ([`Self::insert`]); `DbError::InvalidData`
+    /// if a stored edge cannot be attested.
     pub async fn persist_bundle(
-        pool: &PgPool,
+        conn: &mut PgConnection,
         key: Option<EdgeSigningKey<'_>>,
         analysis: &AnalysisRecord,
         claim_ids: &[Uuid],
         evidence_ids: &[Uuid],
     ) -> Result<Uuid, DbError> {
-        let mut tx = pool.begin().await?;
-
-        sqlx::query(
-            "INSERT INTO analyses (id, analysis_type, method_description, inference_path, \
-             constraints, coverage_context, input_evidence_ids, agent_id, properties, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
-        .bind(analysis.id)
-        .bind(&analysis.analysis_type)
-        .bind(&analysis.method_description)
-        .bind(&analysis.inference_path)
-        .bind(analysis.constraints.as_deref())
-        .bind(&analysis.coverage_context)
-        .bind(&analysis.input_evidence_ids)
-        .bind(analysis.agent_id)
-        .bind(&analysis.properties)
-        .bind(analysis.created_at)
-        .execute(&mut *tx)
-        .await?;
+        Self::insert(&mut *conn, analysis, claim_ids).await?;
 
         for &claim_id in claim_ids {
             EdgeRepository::create_signed_conn(
-                &mut tx,
+                &mut *conn,
                 key,
                 analysis.id,
                 "analysis",
@@ -282,7 +282,7 @@ impl AnalysisRepository {
 
         for &evidence_id in evidence_ids {
             EdgeRepository::create_signed_conn(
-                &mut tx,
+                &mut *conn,
                 key,
                 evidence_id,
                 "evidence",
@@ -296,7 +296,6 @@ impl AnalysisRepository {
             .await?;
         }
 
-        tx.commit().await?;
         Ok(analysis.id)
     }
 }

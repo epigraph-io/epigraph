@@ -233,6 +233,12 @@ const REDACTED: &[(&[&str], &str)] = &[
     ),
     (&["EVP01"], "the evidence passage licence guard"),
     (
+        &["ANL02", "ANL03"],
+        "472's analyses stamp (23503: a conclusion that names no claim; `create_analysis` reads \
+         every conclusion through the viewer first) and row guard (42501: the application role \
+         holds no UPDATE). ANL01 is the migration's own preflight DO block, not a function",
+    ),
+    (
         &["EXP03", "EXP04"],
         "426's experiments / experiment_results row guard (42501): a row re-pointed to \
          another parent, or a visibility change outside a privileged writer; no API or MCP \

@@ -767,6 +767,7 @@ pub async fn analyze(
             }),
             created_at: chrono::Utc::now(),
         },
+        &[hypothesis_id],
     )
     .await
     .map_err(writing("Failed to create analysis"))?;

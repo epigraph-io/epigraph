@@ -494,9 +494,11 @@ async fn every_world_admitting_table_has_a_restrictive_update_policy(pool: PgPoo
 }
 
 /// Only `edges` restamps its owner on UPDATE (070/072's `edges_tenancy`, which
-/// assigns `NEW.owner_group_id` from the endpoints). A second table that did
-/// would re-own a row without naming the owner column, which 115's guard does
-/// not see; it must get 117's policy first.
+/// assigns `NEW.owner_group_id` from the endpoints, and 470's
+/// `edges_tenancy_declared_guard`, which assigns the tuple the edge's
+/// declaration and its endpoints allow). 117's WITH CHECK judges the row both
+/// leave. A second table that did would re-own a row without naming the owner
+/// column, which 115's guard does not see; it must get 117's policy first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn no_other_table_restamps_its_owner_on_update(pool: PgPool) {
     let rows: Vec<(String, String)> = sqlx::query_as(
@@ -515,7 +517,8 @@ async fn no_other_table_restamps_its_owner_on_update(pool: PgPool) {
     .expect("catalog");
     assert_eq!(
         rows,
-        vec![("edges".to_string(), "edges_tenancy".to_string())],
+        ["edges_tenancy", "edges_tenancy_declared_guard"]
+            .map(|trigger| ("edges".to_string(), trigger.to_string())),
         "a BEFORE UPDATE trigger that restamps an owner appeared or moved"
     );
 }

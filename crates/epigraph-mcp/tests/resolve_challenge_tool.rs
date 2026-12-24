@@ -9,7 +9,8 @@
 //!   HTTP (never the server's, never a caller-named id: the parameters have no
 //!   resolver field and refuse unknown ones);
 //! * R-14: a pending challenge is accepted directly and a settled one
-//!   re-resolved, every change audited;
+//!   resolved again, by a second claim that challenges the first (backlog
+//!   915dc064), every change audited;
 //! * R-13: the outsider (the row's owner) and a stranger are refused by name,
 //!   `withdrawn` is not a resolution, and a withdrawn challenge takes none;
 //!   nothing is written by any refusal;
@@ -29,8 +30,11 @@ use common::*;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_mcp::server::EpiGraphMcpFull;
-use epigraph_mcp::tools::challenges::{challenge_claim, resolve_challenge};
-use epigraph_mcp::types::{ChallengeclaimParams, ResolveChallengeParams};
+use epigraph_mcp::tools::challenges::{challenge_claim, list_challenges, resolve_challenge};
+use epigraph_mcp::tools::claims::get_claim;
+use epigraph_mcp::types::{
+    ChallengeclaimParams, GetClaimParams, ListChallengesParams, ResolveChallengeParams,
+};
 use rmcp::model::ErrorCode;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -107,6 +111,19 @@ fn resolve(id: Uuid, state: &str, details: Option<serde_json::Value>) -> Resolve
         challenge_id: id.to_string(),
         state: state.to_string(),
         resolution_details: details,
+        reasoning: None,
+        evidence: None,
+    }
+}
+
+/// The first `resolutions` array anywhere in `v`.
+fn find_resolutions(v: &serde_json::Value) -> Option<&serde_json::Value> {
+    match v {
+        serde_json::Value::Object(m) => m
+            .get("resolutions")
+            .or_else(|| m.values().find_map(find_resolutions)),
+        serde_json::Value::Array(a) => a.iter().find_map(find_resolutions),
+        _ => None,
     }
 }
 
@@ -153,7 +170,9 @@ async fn audit(pool: &PgPool, id: Uuid) -> Vec<(Option<Uuid>, String)> {
 /// claim and resolves an outsider's challenge; HTTP: a caller owns its claim
 /// and resolves an outsider's challenge, and the resolver recorded is THAT
 /// caller, not the server's agent. A pending challenge is accepted directly
-/// and then re-resolved; each change is one audit row naming the resolver.
+/// and then resolved again: a second resolution claim, which challenges the
+/// first; settling that challenge changes the answer. Each change is one audit
+/// row naming the resolver, and the readers show both resolutions.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_claims_owner_resolves_an_outsiders_challenge_on_both_transports(pool: PgPool) {
     let (server, server_agent, server_viewer) = app_role_server(&pool).await;
@@ -211,9 +230,78 @@ async fn the_claims_owner_resolves_an_outsiders_challenge_on_both_transports(poo
             "{arm}: pending -> accepted directly (R-14), the resolver is the calling principal"
         );
 
-        resolve_challenge(&server, viewer, resolve(id, "rejected", None), auth)
+        let first = body["resolution_claim_id"].clone();
+        let author: Uuid =
+            sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1::text::uuid")
+                .bind(first.as_str().expect("a resolution claim"))
+                .fetch_one(&pool)
+                .await
+                .expect("the resolution claim");
+        assert_eq!(author, resolver, "{arm}: the resolver is its author");
+
+        let r = resolve_challenge(&server, viewer, resolve(id, "rejected", None), auth)
             .await
             .unwrap_or_else(|e| panic!("{arm}: the owner re-resolves (R-14): {e:?}"));
+        let again = ok_json(&r);
+        assert_eq!(
+            again["challenges_resolution_ids"],
+            serde_json::json!([first]),
+            "{arm}: {again}"
+        );
+        assert_eq!(
+            resolution(&pool, id).await.0,
+            "accepted",
+            "{arm}: it stands"
+        );
+
+        let refused = resolve_challenge(&server, viewer, resolve(id, "under_review", None), auth)
+            .await
+            .expect_err("a recorded answer is not put aside without a claim");
+        assert!(refused.message.contains("RSV04"), "{arm}: {refused:?}");
+
+        // The outsider reads who settled it, on both reads.
+        let listed = ok_json(
+            &list_challenges(
+                &server,
+                &out_viewer,
+                ListChallengesParams {
+                    claim_id: claim.to_string(),
+                    include_parents: None,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{arm}: {e:?}")),
+        );
+        let read = ok_json(
+            &get_claim(
+                &server,
+                &out_viewer,
+                GetClaimParams {
+                    claim_id: claim.to_string(),
+                    frame_id: None,
+                    perspective_id: None,
+                    viewer_lens: None,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{arm}: {e:?}")),
+        );
+        let text = listed.to_string();
+        let shown = find_resolutions(&listed).unwrap_or_else(|| panic!("{arm}: {text}"));
+        assert_eq!(Some(shown), find_resolutions(&read), "{arm}: {read}");
+        assert_eq!(shown.as_array().map(Vec::len), Some(2), "{arm}: {text}");
+        assert_eq!(shown[0]["resolution_claim_id"], first, "{arm}");
+        assert_eq!(shown[0]["resolved_by"], resolver.to_string(), "{arm}");
+        assert_eq!(shown[0]["in_force"], true, "{arm}");
+        assert_eq!(shown[0]["disputed"], true, "{arm}");
+
+        let filed: Uuid = again["filed_challenge_ids"][0]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .expect("the automatic challenge");
+        resolve_challenge(&server, viewer, resolve(filed, "accepted", None), auth)
+            .await
+            .unwrap_or_else(|e| panic!("{arm}: settles the automatic challenge: {e:?}"));
         assert_eq!(resolution(&pool, id).await.0, "rejected", "{arm}");
         assert_eq!(
             audit(&pool, id).await,
@@ -412,4 +500,44 @@ async fn a_rol01_under_the_resolution_is_the_callers_coded_denial(pool: PgPool) 
         .await
         .expect("read the challenge");
     assert_eq!(state, "pending", "nothing was resolved");
+}
+
+/// Two acts that wait for each other: the one the database rolls back is told
+/// to send it again, for a resolution and for a withdrawal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deadlock_is_answered_as_retry(pool: PgPool) {
+    let (server, server_agent, server_viewer) = app_role_server(&pool).await;
+    let server_group = personal_group_of(&pool, server_agent).await;
+    let (_outsider, out_token, out_viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let claim = public_claim_in(&pool, server_agent, server_group, "a claim").await;
+    let id = outsiders_challenge(&server, &out_viewer, &out_token, claim).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_deadlock() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01'; END $$; \
+         GRANT EXECUTE ON FUNCTION test_deadlock() TO PUBLIC; \
+         CREATE TRIGGER test_deadlock BEFORE UPDATE ON challenges \
+         FOR EACH ROW EXECUTE FUNCTION test_deadlock();",
+    )
+    .execute(&pool)
+    .await
+    .expect("a deadlock on demand");
+    let resolved =
+        resolve_challenge(&server, &server_viewer, resolve(id, "accepted", None), None).await;
+    let withdrawn = epigraph_mcp::tools::challenges::withdraw_challenge(
+        &server,
+        &out_viewer,
+        serde_json::from_value(serde_json::json!({ "challenge_id": id })).expect("params"),
+        Some(&out_token),
+    )
+    .await;
+    for (what, r) in [("resolve", resolved), ("withdraw", withdrawn)] {
+        let e = r.expect_err("rolled back");
+        assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "{what}: {e:?}");
+        assert!(e.message.contains("retry"), "{what}: {e:?}");
+        assert_eq!(
+            e.data.as_ref().map(|d| d["retryable"].clone()),
+            Some(serde_json::json!(true)),
+            "{what}: {e:?}"
+        );
+    }
 }

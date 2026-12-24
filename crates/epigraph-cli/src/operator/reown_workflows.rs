@@ -85,6 +85,9 @@
 //!   exits 3. Each batch locks the moving claims, edges and evidence rows
 //!   `FOR UPDATE` (which blocks a new seal's foreign key) and re-plans, so a
 //!   seal that lands after the dry run holds too;
+//! * a plan claim that a RESOLUTION claim (migration 471) settles holds its
+//!   lineage: the resolution would follow it, and this act records plan rows
+//!   only. (The public narrowing holds it too; `keep` leaves the claim);
 //! * a generation or an unshared plan claim that is PUBLIC is public input,
 //!   the public act's to narrow first: a public generation holds its lineage
 //!   (`PublicInput`), and an unshared public plan claim, or a public derived
@@ -118,6 +121,28 @@
 //! * the manifest header records `from_visibility: group`; `reown-reverse`
 //!   reverses it exactly, without arming 074's declassify guard (no claim
 //!   widens).
+//!
+//! ## The personal-source override (`--override-personal-source <owner>`)
+//!
+//! A person may ask for their own group-private lineages to move into a team
+//! they belong to. The source rule above refuses that source whoever runs the
+//! tool, so the move is an explicit, audited operator OVERRIDE naming the
+//! owner. With `--from-group <the owner's personal group>
+//! --override-personal-source <owner>`, and only in a private move, the
+//! live-admin check on `--from-group` and `regroup::check_private_source` are
+//! replaced by [`check_override_source`]: the source is an active personal
+//! group and the owner's OWN (the owner a registered human operator, the
+//! group carrying `did:epigraph:personal:<owner>` and created by the owner;
+//! an operated agent's group is never admitted), the owner is a live member
+//! of the target, and the target is an active team group the operator, a
+//! registered human operator, administers. `--ruling` and `--reason` are
+//! required on the dry run too. Every run prints `OVERRIDE-PERSONAL-SOURCE`
+//! and one `SOURCE-MEMBER` line per live member of the source with its role
+//! in the target (`NONE`: that member loses read of every moved row). The
+//! manifest header records `override_personal_source`, and the audit row
+//! records it with the source group and its members. Everything else (the
+//! plan, the holds, every batch's checks, the reversal) is the private
+//! move's, and without the flag nothing about a run changes.
 //!
 //! # One lineage the target already owns (`--lineage`)
 //!
@@ -364,6 +389,7 @@
 //! decrements it). `claims.updated_at` (migration 001's trigger) is the one
 //! column neither direction can put back.
 
+use super::declared;
 use super::manifest::{self, Record, Sink, Writer};
 use super::reown::{counter_delta, counter_violations, BatchError};
 use super::restrict::{
@@ -376,6 +402,7 @@ use super::tables::{
 };
 use super::{operator_group, SEED, WORLD};
 use anyhow::{anyhow, bail, Context};
+use epigraph_db::visibility::Viewer;
 use epigraph_db::{SecurityEventRepository, SecurityEventRow};
 use serde_json::{json, Value};
 use sqlx::{PgConnection, Row};
@@ -633,6 +660,16 @@ pub struct Options {
     /// groups (`reown-seed claims`), never to the workflows' target. The
     /// names come from the database, not a file (`names_file` is unused).
     pub from_seed: bool,
+    /// `--override-personal-source <owner>`: an audited OVERRIDE of a private
+    /// move's source rule, naming the person whose own personal group
+    /// `--from-group` is (see [`check_override_source`]). Only with
+    /// `--from-visibility group --visibility group` and `--from-group`; it
+    /// needs `--ruling` and `--reason` on the dry run too. It replaces, for
+    /// that source only, the live-admin check on `--from-group` and
+    /// [`super::regroup::check_private_source`]; everything after the source
+    /// check (the plan, the holds, every batch's checks, the manifest and its
+    /// reversal) is the private move's.
+    pub override_personal_source: Option<Uuid>,
 }
 
 /// Refuse obviously bad options before connecting.
@@ -719,6 +756,35 @@ pub fn validate(opts: &Options) -> anyhow::Result<()> {
             );
         }
     }
+    if let Some(owner) = opts.override_personal_source {
+        if !opts.from_private || opts.visibility != Visibility::Group {
+            bail!(
+                "--override-personal-source needs --from-visibility group --visibility group: \
+                 it overrides only a private move's source rule"
+            );
+        }
+        if opts.from_seed || opts.lineage.is_some() {
+            bail!("--override-personal-source is a private move of listed lineages only");
+        }
+        if opts.from_group.is_none() {
+            bail!(
+                "--override-personal-source needs --from-group: the owner's personal group, \
+                 named explicitly"
+            );
+        }
+        if owner == opts.operator {
+            bail!(
+                "--override-personal-source names the operator: the operator's own personal \
+                 group is a private move's source without an override; omit the flag"
+            );
+        }
+        if opts.ruling.trim().is_empty() || opts.reason.trim().is_empty() {
+            bail!(
+                "--override-personal-source requires a non-empty --ruling and --reason, on the \
+                 dry run too (an override is a decision on record)"
+            );
+        }
+    }
     if opts.apply {
         if opts.ruling.trim().is_empty() {
             bail!("--apply requires a non-empty --ruling (recorded in the audit row)");
@@ -802,7 +868,12 @@ pub async fn resolve_groups(
             if g == WORLD || g == SEED {
                 bail!("--from-group {g} is the world or seed group; refusing");
             }
-            if !live_admin(conn, g, opts.operator).await? {
+            // Under the override the operator need not administer the source:
+            // the owner's own personal group is checked by
+            // `check_override_source` instead.
+            if opts.override_personal_source.is_none()
+                && !live_admin(conn, g, opts.operator).await?
+            {
                 bail!(
                     "--operator {} is not a live admin of --from-group {g}; refusing (this verb \
                      takes rows only out of a group the operator administers)",
@@ -820,7 +891,13 @@ pub async fn resolve_groups(
         // agent's personal group never gives up its private rows to a team,
         // whoever administers it; nor does an operated agent's own group when
         // the agent itself is passed as --operator (the default source).
-        super::regroup::check_private_source(conn, source, opts.operator, "--from-group").await?;
+        match opts.override_personal_source {
+            Some(owner) => check_override_source(conn, source, owner, opts).await?,
+            None => {
+                super::regroup::check_private_source(conn, source, opts.operator, "--from-group")
+                    .await?;
+            }
+        }
         if source == opts.target {
             bail!(
                 "--target-group {} is the source group: a private move moves between two groups \
@@ -862,6 +939,128 @@ pub async fn resolve_groups(
         );
     }
     Ok((source, opts.target))
+}
+
+/// The source of a private move under `--override-personal-source <owner>`,
+/// checked in place of the live-admin check on `--from-group` and
+/// [`super::regroup::check_private_source`]: `source` is an active personal
+/// group, and it is the OWNER's own personal group by the rule
+/// [`super::regroup::own_personal_group`] applies to an operator (the owner is
+/// a registered human operator, and the group carries
+/// `did:epigraph:personal:<owner>` and was created by the owner), so an
+/// operated agent's personal group is never admitted; the owner holds a live
+/// membership of the target, so the owner keeps reading the moved rows; the
+/// target is an active TEAM group (`kind = 'team'`) that `--operator`, a
+/// registered human operator, administers (the target rule of a private
+/// move, [`super::regroup::check_private_target`], narrowed to teams).
+///
+/// # Errors
+/// Any of those does not hold; a registry read fails.
+pub async fn check_override_source(
+    conn: &mut PgConnection,
+    source: Uuid,
+    owner: Uuid,
+    opts: &Options,
+) -> anyhow::Result<()> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT kind::text, status::text FROM groups WHERE id = $1")
+            .bind(source)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((kind, status)) = row else {
+        bail!("--from-group {source}: no such group; refusing");
+    };
+    if kind != "personal" {
+        bail!(
+            "--from-group {source} is kind {kind}, not a personal group; refusing \
+             (--override-personal-source admits only its owner's own personal group)"
+        );
+    }
+    if status != "active" {
+        bail!("--from-group {source} has status {status:?}, not active; refusing");
+    }
+    let human: bool = sqlx::query_scalar("SELECT public.epigraph_is_human_operator($1)")
+        .bind(owner)
+        .fetch_one(&mut *conn)
+        .await
+        .context("reading the human-operator registry")?;
+    if !human {
+        bail!(
+            "--override-personal-source {owner} is not a registered human operator; refusing \
+             (the override moves a person's own personal group, never an operated agent's)"
+        );
+    }
+    if super::regroup::own_personal_group(conn, owner).await? != Some(source) {
+        bail!(
+            "--from-group {source} is not the own personal group of --override-personal-source \
+             {owner} (did:epigraph:personal:{owner}, created by {owner}); refusing"
+        );
+    }
+    let member: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_memberships \
+                         WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL)",
+    )
+    .bind(opts.target)
+    .bind(owner)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !member {
+        bail!(
+            "--override-personal-source {owner} is not a live member of --target-group {}; \
+             refusing (the owner must keep reading the moved rows)",
+            opts.target
+        );
+    }
+    let operator_human: bool = sqlx::query_scalar("SELECT public.epigraph_is_human_operator($1)")
+        .bind(opts.operator)
+        .fetch_one(&mut *conn)
+        .await
+        .context("reading the human-operator registry")?;
+    if !operator_human {
+        bail!(
+            "--operator {} is not a registered human operator; refusing (an override of a \
+             person's personal group is a person's act)",
+            opts.operator
+        );
+    }
+    let target_kind =
+        super::regroup::check_private_target(conn, opts.target, opts.operator).await?;
+    if target_kind != "team" {
+        bail!(
+            "--target-group {} is kind {target_kind}, not a team group; refusing \
+             (--override-personal-source moves a person's lineages into a team only)",
+            opts.target
+        );
+    }
+    Ok(())
+}
+
+/// Every live member of `group`, with its role there and its strongest live
+/// role in `target`, held directly or through a role binding (`None`:
+/// neither, so the member loses read of what moves). A personal group follows
+/// no role, so its own members are all direct.
+///
+/// # Errors
+/// The read fails.
+pub async fn source_members(
+    conn: &mut PgConnection,
+    group: Uuid,
+    target: Uuid,
+) -> anyhow::Result<Vec<(Uuid, String, Option<String>)>> {
+    Ok(sqlx::query_as(
+        "SELECT m.agent_id, m.role::text, \
+                (SELECT t.role FROM public.epigraph_live_memberships(m.agent_id) t \
+                  WHERE t.group_id = $2 \
+                  ORDER BY array_position(ARRAY['admin', 'writer', 'reader'], t.role) \
+                  LIMIT 1) \
+           FROM group_memberships m \
+          WHERE m.group_id = $1 AND m.revoked_at IS NULL \
+          ORDER BY m.agent_id",
+    )
+    .bind(group)
+    .bind(target)
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 async fn live_admin(conn: &mut PgConnection, group: Uuid, agent: Uuid) -> anyhow::Result<bool> {
@@ -1156,6 +1355,10 @@ pub enum Left {
     EdgeEndpointNotPublic {
         edge: Uuid,
     },
+    /// A resolution claim (migration 471) would follow it unrecorded.
+    Resolution {
+        why: String,
+    },
 }
 
 impl Left {
@@ -1191,6 +1394,7 @@ impl fmt::Display for Left {
             Self::EdgeEndpointNotPublic { edge } => {
                 write!(f, "edge {edge} touching it has a non-public endpoint")
             }
+            Self::Resolution { why } => write!(f, "{why}"),
         }
     }
 }
@@ -2229,6 +2433,21 @@ pub async fn plan(
             // included), every evidence row of one, every moving edge.
             hand_offs.extend(sealed_holds(conn, &cand, &ev_claim, &moving_edges).await?);
         }
+        let moving =
+            super::resolutions::all_to(cand.iter().copied(), &(to.owner, to.visibility.clone()));
+        for id in super::resolutions::held(conn, &moving).await?.into_keys() {
+            hand_offs.push((
+                vec![id],
+                LineageHold::HandOff {
+                    table: "claims".into(),
+                    id: id.to_string(),
+                    prior: tuple_text(&from),
+                    post: tuple_text(&to),
+                    why: "a resolution claim settles a challenge or conflict of it and would \
+                          follow it, which this act does not record",
+                },
+            ));
+        }
         for id in &public_input {
             hand_offs.push((
                 vec![*id],
@@ -2271,6 +2490,15 @@ pub async fn plan(
                         .or_insert(Left::EdgeEndpointNotPublic { edge: e.id });
                 }
             }
+        }
+        candidates.retain(|c| !left.contains_key(c));
+        // ---- keep: a claim whose resolution would follow ----
+        let moving = super::resolutions::all_to(
+            candidates.iter().copied(),
+            &(to.owner, to.visibility.clone()),
+        );
+        for (id, why) in super::resolutions::held(conn, &moving).await? {
+            left.entry(id).or_insert(Left::Resolution { why });
         }
         candidates.retain(|c| !left.contains_key(c));
         // A cascaded row shared by a moving claim and one that stays would
@@ -3165,6 +3393,7 @@ fn rec(
         after,
         neighbour: seen,
         writer_owned,
+        origin: None,
     }
 }
 
@@ -3407,6 +3636,7 @@ pub async fn run_batch(
     for c in &comps {
         prior.extend(prior_records(c, ctx.specs));
     }
+    declared::record_origins(conn, &mut prior).await?;
     sink.record(&prior)?;
 
     if let Some((details, operator)) = audit {
@@ -4157,6 +4387,43 @@ pub async fn run(
     for l in &after_lines {
         writeln!(out, "{l}")?;
     }
+    // The override's record: who owns the source, and every live member of
+    // it with its standing in the target (a member outside the target loses
+    // read of every row that moves).
+    let override_record = match opts.override_personal_source {
+        Some(owner) => {
+            let members = source_members(conn, source, target).await?;
+            let losing = members.iter().filter(|(_, _, t)| t.is_none()).count();
+            writeln!(
+                out,
+                "OVERRIDE-PERSONAL-SOURCE\towner={owner}\tsource_group={source}\t{} live \
+                 member(s), {losing} outside the target: an operator override of the private \
+                 move's source rule (the owner's own personal group)",
+                members.len()
+            )?;
+            for (agent, role, in_target) in &members {
+                writeln!(
+                    out,
+                    "SOURCE-MEMBER\t{agent}\t{role}\t{}\t{}",
+                    in_target.as_deref().unwrap_or("NONE"),
+                    if in_target.is_some() {
+                        "keeps read (a member of the target)"
+                    } else {
+                        "LOSES READ of every moved row (not a member of the target)"
+                    }
+                )?;
+            }
+            Some(json!({
+                "owner": owner,
+                "source_group_id": source,
+                "source_members": members
+                    .iter()
+                    .map(|(a, r, t)| json!({"agent_id": a, "role": r, "target_role": t}))
+                    .collect::<Vec<_>>(),
+            }))
+        }
+        None => None,
+    };
     writeln!(
         out,
         "PLAN: {} lineage(s) listed, {} held, {} already in the target state, {} component(s) \
@@ -4360,7 +4627,7 @@ pub async fn run(
     }
 
     // ---- manifest ----
-    let header = json!({
+    let mut header = json!({
         "manifest": "epigraph-operator reown-workflows",
         "operation": OPERATION,
         "record_format": RECORD_FORMAT,
@@ -4381,6 +4648,10 @@ pub async fn run(
         "names_file_sha256": names_sha256,
         "lineages": p.components.iter().flat_map(|c| c.lineages.clone()).collect::<Vec<_>>(),
     });
+    // Only an override run carries the key, so every other header is as it was.
+    if let (Some(owner), Some(h)) = (opts.override_personal_source, header.as_object_mut()) {
+        h.insert("override_personal_source".into(), json!(owner));
+    }
     let header_sha256 = sha256_hex(serde_json::to_string(&header)?.as_bytes());
     let mut sink = if opts.apply {
         Sink::File(Writer::create_new(&opts.manifest_out, &header)?)
@@ -4397,7 +4668,7 @@ pub async fn run(
             "(dry run: not written)"
         }
     )?;
-    let audit_details = json!({
+    let mut audit_details = json!({
         "tool": "epigraph-operator",
         "command": if opts.from_seed { "reown-seed workflows" } else { "reown-workflows" },
         "act": act.name(),
@@ -4440,6 +4711,16 @@ pub async fn run(
             json!({"state": "UNENFORCED", "by": unenforced})
         },
     });
+    // Only an override run carries these keys, so every other audit row is as
+    // it was.
+    if let (Some(owner), Some(rec), Some(d)) = (
+        opts.override_personal_source,
+        override_record,
+        audit_details.as_object_mut(),
+    ) {
+        d.insert("override_personal_source".into(), json!(owner));
+        d.insert("override".into(), rec);
+    }
 
     // ---- batches: whole components, up to batch_size lineages each ----
     let mut batches: Vec<Vec<&Component>> = Vec::new();
@@ -4827,6 +5108,7 @@ async fn caller_remeets_workflow_edges(conn: &mut PgConnection, on: bool) -> any
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub async fn reverse_manifest(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     path: &Path,
     m: &manifest::Manifest,
     all_specs: &[TableSpec],
@@ -4903,6 +5185,7 @@ pub async fn reverse_manifest(
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     let r = reverse_tx(
         &mut tx,
+        viewer,
         &specs,
         unkeyed,
         &opts.lock_timeout,
@@ -4911,17 +5194,26 @@ pub async fn reverse_manifest(
         &unenforced,
         opts.apply.then(|| {
             (
-                json!({
-                    "tool": "epigraph-operator",
-                    "command": "reown-reverse (reown-workflows manifest)",
-                    "act": act.name(),
-                    "ruling": m.header.get("ruling"),
-                    "operator_person": operator,
-                    "source_group_id": source,
-                    "target_group_id": target,
-                    "manifest_path": path.display().to_string(),
-                    "manifest_sha256": sha256_file(path).unwrap_or_default(),
-                }),
+                {
+                    let mut d = json!({
+                        "tool": "epigraph-operator",
+                        "command": "reown-reverse (reown-workflows manifest)",
+                        "act": act.name(),
+                        "ruling": m.header.get("ruling"),
+                        "operator_person": operator,
+                        "source_group_id": source,
+                        "target_group_id": target,
+                        "manifest_path": path.display().to_string(),
+                        "manifest_sha256": sha256_file(path).unwrap_or_default(),
+                    });
+                    // Only an override manifest carries the key.
+                    if let (Some(o), Some(d)) =
+                        (m.header.get("override_personal_source"), d.as_object_mut())
+                    {
+                        d.insert("override_personal_source".into(), o.clone());
+                    }
+                    d
+                },
                 operator,
             )
         }),
@@ -5009,6 +5301,7 @@ fn matches(r: &Record, cur: &RowState, shape: Option<(&EdgeShape, &EdgeShape)>) 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn reverse_tx(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     specs: &[TableSpec],
     unkeyed: &[String],
     lock_timeout: &str,
@@ -5089,6 +5382,11 @@ async fn reverse_tx(
     let mut held: Vec<(Uuid, String)> = Vec::new();
     let mut restore: Vec<&RowKey> = Vec::new();
     let mut already = 0usize;
+    // A declared edge goes back by its declaration (see `declared`), also when
+    // it followed an endpoint that moved since.
+    let decl =
+        declared::Restore::read(conn, rec.post.keys(), |k| rec.prior.get(k).cloned()).await?;
+    let mut followed: Vec<&RowKey> = Vec::new();
     for (k, p) in &rec.post {
         let Some(pr) = rec.prior.get(k) else {
             held.push((
@@ -5117,8 +5415,12 @@ async fn reverse_tx(
                     recorded_shape.map(|s| (&s.0, &s.1, &s.2)),
                 ),
             )),
+            Some(_) if decl.refusal(k).is_some() => {
+                held.extend(decl.refusal(k).map(|why| (anchor, why)));
+            }
             Some(t) if matches(p, &t, shapes) => restore.push(k),
             Some(t) if matches(pr, &t, shapes) => already += 1,
+            Some(_) if decl.contains(k) => followed.push(k),
             Some(t) => held.push((
                 anchor,
                 format!(
@@ -5131,6 +5433,13 @@ async fn reverse_tx(
                 ),
             )),
         }
+    }
+
+    // With nothing else to restore, such an edge is already settled.
+    if restore.is_empty() {
+        already += followed.len();
+    } else {
+        restore.extend(followed);
     }
 
     // ---- growth since the run ----
@@ -5247,6 +5556,17 @@ async fn reverse_tx(
             ));
         }
     }
+    // A resolution written since the run, which would follow a claim back.
+    let going_back: BTreeMap<Uuid, super::resolutions::Pair> = restore
+        .iter()
+        .filter(|k| k.0 == "claims")
+        .filter_map(|k| {
+            let r = &rec.prior[*k];
+            let id = Uuid::parse_str(&k.1).ok()?;
+            Some((id, (r.owner_group_id, r.visibility.clone())))
+        })
+        .collect();
+    held.extend(super::resolutions::held(conn, &going_back).await?);
     // A seal since the run: a sealed claim or row cannot be made public.
     for c in sqlx::query_scalar::<_, Uuid>(
         "SELECT DISTINCT claim_id FROM claim_encryption WHERE claim_id = ANY($1)",
@@ -5432,7 +5752,7 @@ async fn reverse_tx(
         .collect();
     let edge_payload: Vec<Value> = restore
         .iter()
-        .filter(|k| k.0 == "edges")
+        .filter(|k| k.0 == "edges" && !decl.contains(k))
         .filter_map(|k| {
             let r = &rec.prior[*k];
             let want = state_of_record(r).tenancy;
@@ -5457,6 +5777,11 @@ async fn reverse_tx(
         *restored_writes.entry("edges".to_string()).or_default() +=
             i64::try_from(n_edges).unwrap_or(i64::MAX);
     }
+    let n = decl.settle(conn, viewer, restore.iter().copied()).await?;
+    if n > 0 {
+        *restored_writes.entry("edges".to_string()).or_default() += n;
+    }
+    let decl_violations = decl.violations(conn, restore.iter().copied()).await?;
 
     let counters_after = xact_counters(conn).await?;
     let epoch_after = narrowed_epoch(conn).await?;
@@ -5475,7 +5800,7 @@ async fn reverse_tx(
     let readable_after =
         readable(conn, specs, &claim_ids, &attached_keys, &wf_ids, &edge_ids).await?;
 
-    let mut v = Vec::new();
+    let mut v = decl_violations;
     for (what, n, want) in [
         ("workflows", n_wf, count("workflows")),
         ("claims", n_claims, count("claims")),
@@ -5499,6 +5824,10 @@ async fn reverse_tx(
                 .map(|e| plain(e.tenancy.clone())),
             _ => attached_after.get(*k).map(RowState::of),
         };
+        // A declared edge's own check is `decl_violations`.
+        if decl.contains(k) {
+            continue;
+        }
         match now {
             Some(t) if matches(pr, &t, None) => {}
             other => v.push(format!(
@@ -5627,6 +5956,7 @@ mod tests {
             batch_size: 25,
             lock_timeout: "5s".into(),
             from_seed: false,
+            override_personal_source: None,
         }
     }
 
@@ -5691,6 +6021,56 @@ mod tests {
             ..o
         })
         .is_ok());
+    }
+
+    /// An override names its lineages in a file: `--lineage` and the
+    /// seed-group act are refused with it, whatever else is right.
+    #[test]
+    fn an_override_refuses_a_single_lineage_and_the_seed_act() {
+        let o = Options {
+            visibility: Visibility::Group,
+            from_private: true,
+            from_group: Some(Uuid::new_v4()),
+            override_personal_source: Some(Uuid::new_v4()),
+            ..opts()
+        };
+        validate(&o).expect("the control: a listed private move");
+        // With the flags a `--lineage` move otherwise needs, as a private move
+        // and as its own kind of move.
+        for (from_private, why) in [
+            (true, "--lineage does not take --from-visibility group"),
+            (
+                false,
+                "--override-personal-source needs --from-visibility group",
+            ),
+        ] {
+            let e = validate(&Options {
+                names_file: None,
+                lineage: Some("alpha".into()),
+                expect_target_head: Some(Uuid::new_v4()),
+                from_private,
+                ..o.clone()
+            })
+            .expect_err("--lineage");
+            assert!(
+                e.to_string().contains(why),
+                "from_private={from_private}: {e}"
+            );
+        }
+        // Refused in every shape a seed act can have, including its own.
+        for (from_private, visibility) in [(true, Visibility::Group), (false, Visibility::Keep)] {
+            assert!(
+                validate(&Options {
+                    from_seed: true,
+                    from_group: None,
+                    from_private,
+                    visibility,
+                    ..o.clone()
+                })
+                .is_err(),
+                "from_seed, from_private={from_private}"
+            );
+        }
     }
 
     #[test]

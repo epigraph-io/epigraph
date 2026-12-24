@@ -80,8 +80,8 @@ pub struct AnalyzeRequest {
 
 // ── The hypothesis gate (operator ruling R-51) ──
 //
-// An experiment, its results and their analyses carry no tenancy of their
-// own: what they belong to is the hypothesis claim they test. Every route here
+// An experiment, its results and their analyses take their tenancy from the
+// hypothesis claim they test (migrations 426 and 472). Every route here
 // therefore reads that hypothesis through the caller's viewer before it reads
 // or writes anything else. A read needs the hypothesis readable; a write needs
 // it writable (its owning group in the caller's writable set). A hypothesis the

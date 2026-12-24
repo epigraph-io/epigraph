@@ -2218,6 +2218,93 @@ async fn the_three_copies_of_the_profile_rule_decide_alike(pool: PgPool) {
     );
 }
 
+/// The same three decisions for the memberships that are not simply an
+/// unrevoked row (backlog d35cc203), on a verb-made team whose members are
+/// registered humans:
+///
+/// * a reader whose membership is only DERIVED from a role assignment sees the
+///   details of a member with a row, until the assignment ends;
+/// * the reverse is refused: a member derived from a role is not listed as a
+///   groupmate, so the member with a row does not see theirs. The first arm
+///   shows the derivation is live, so this refusal is the rule's and not a
+///   missing membership;
+/// * a groupmate whose row stays UNREVOKED but whose registration was revoked
+///   has lapsed, and is refused where they were shown before.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_three_copies_decide_alike_on_derived_and_lapsed_memberships(pool: PgPool) {
+    let (admin, _) = named_human(&pool, "Sunniva Arkwright").await;
+    let (member, _) = named_human(&pool, "Teodor Lisle").await;
+    let (derived, _) = named_human(&pool, "Maren Okafor").await;
+    let member_orcid = "0000-0002-0000-0021";
+    let derived_orcid = "0000-0002-0000-0022";
+    for (who, orcid) in [(member, member_orcid), (derived, derived_orcid)] {
+        sqlx::query("UPDATE agents SET orcid = $2 WHERE id = $1")
+            .bind(who)
+            .bind(orcid)
+            .execute(&pool)
+            .await
+            .expect("orcid");
+    }
+    let team = fixture::verb_team_group(&pool, "derived groupmates", admin).await;
+    fixture::verb_team_group_add(&pool, team, member, "writer").await;
+    fixture::bind_new_role_to_group(&pool, "role:derived-groupmate", team, "writer", false).await;
+
+    let scoped = app_pool(&pool).await;
+    // Each decision is made on a viewer resolved and a connection stamped now,
+    // as a request would.
+    let decide = |reader: Uuid, subject: Uuid, orcid: &'static str| {
+        let (pool, scoped) = (&pool, &scoped);
+        async move {
+            let v = viewer(pool, reader).await;
+            let mut read = scoped.read_as(&v).await.expect("read_as");
+            profile_decisions(&mut read, &v, subject, orcid).await
+        }
+    };
+
+    assert_eq!(
+        decide(derived, member, member_orcid).await,
+        [false; 3],
+        "before the assignment the two share no group"
+    );
+    let assignment = fixture::grant_role_now(&pool, "role:derived-groupmate", derived).await;
+    assert!(
+        !fixture::has_unrevoked_row(&pool, team, derived).await,
+        "PREMISE: the membership is derived, not a row"
+    );
+    assert_eq!(
+        decide(derived, member, member_orcid).await,
+        [true; 3],
+        "a role-derived reader, a member with a row"
+    );
+    assert_eq!(
+        decide(member, derived, derived_orcid).await,
+        [false; 3],
+        "a reader with a row, a role-derived member"
+    );
+    fixture::end_role_assignment(&pool, assignment).await;
+    assert_eq!(
+        decide(derived, member, member_orcid).await,
+        [false; 3],
+        "a role-derived reader whose assignment ended"
+    );
+
+    assert_eq!(
+        decide(admin, member, member_orcid).await,
+        [true; 3],
+        "two members with live rows"
+    );
+    fixture::revoke_human_operator(&pool, member).await;
+    assert!(
+        fixture::has_unrevoked_row(&pool, team, member).await,
+        "PREMISE: the lapse leaves the row unrevoked"
+    );
+    assert_eq!(
+        decide(admin, member, member_orcid).await,
+        [false; 3],
+        "a member whose row lapsed with their registration"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // A human some agent is bound to reads as a human (backlog 0e419970)
 // ---------------------------------------------------------------------------

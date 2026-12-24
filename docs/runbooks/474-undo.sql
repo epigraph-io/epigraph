@@ -8,6 +8,8 @@
 -- ORDER: run this BEFORE `455-undo.sql`, `405-undo.sql` and `396-undo.sql`.
 -- 405's undo drops `agents.scope_group_id`, which 474's body reads: with 474
 -- still in place every narrowing would then fail (42703).
+-- 469 to 472 share no object with 474. Undoing them all runs newest first:
+-- 474, 472, 471, 470, 469, then the older ones.
 --
 -- PRECONDITION: the body must be 474's (or already 396's), else 55000 and
 -- nothing is changed: a later migration that re-stated it is undone first.

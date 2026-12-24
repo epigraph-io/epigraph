@@ -67,6 +67,7 @@
 //! already in its recorded state is not written, so a second run changes
 //! nothing and its counter census is all zeros.
 
+use super::declared;
 use super::manifest::{self, Record};
 use super::reown::{counter_delta, counter_violations, BatchError};
 use super::tables::{
@@ -74,6 +75,7 @@ use super::tables::{
     xact_counters, Kind, RowKey, Snapshot, TableSpec, Tenancy,
 };
 use anyhow::{anyhow, bail, Context};
+use epigraph_db::visibility::Viewer;
 use serde_json::json;
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,6 +121,16 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    /// The PRIOR record of a row, a claim's included.
+    pub(super) fn prior_of(&self, k: &RowKey) -> Option<&Record> {
+        if k.0 == "claims" {
+            let id = Uuid::parse_str(&k.1).ok()?;
+            self.claims.iter().find(|(i, _)| *i == id).map(|(_, r)| r)
+        } else {
+            self.rows.get(k)
+        }
+    }
+
     /// The header's one target group, for the verbs whose manifests always
     /// name one (`restrict-claims`, `regroup-claims`).
     ///
@@ -245,6 +257,7 @@ const NEWER_FIRST: &str =
 #[allow(clippy::too_many_lines)]
 pub async fn run_batch(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     specs: &[TableSpec],
     unkeyed: &[String],
     res: &Resolved,
@@ -301,12 +314,29 @@ pub async fn run_batch(
     // ---- rows: the CAS, holding every claim a drifted row hangs off ----
     let cand_ids: BTreeSet<Uuid> = candidates.iter().map(|(id, _)| *id).collect();
     let cand_vec: Vec<Uuid> = cand_ids.iter().copied().collect();
+    // The declared edges are locked before anything about them is read: one
+    // narrowed, or moved with its other endpoint, meanwhile would otherwise be
+    // written over from what it was. (`restrict-claims`, `regroup-claims` and
+    // `reown-workflows` reversals lock the `edges` table, or every edge row.)
+    epigraph_db::DeclaredEdge::lock_touching(conn, &cand_vec)
+        .await
+        .context("locking the declared edges")?;
     let attached = fetch_attached(conn, specs, &cand_vec).await?;
+    // A declared edge goes back by its declaration (see `declared`).
+    let decl = declared::Restore::read(conn, attached.keys(), |k| res.prior_of(k).cloned()).await?;
     let mut drift: BTreeMap<Uuid, String> = BTreeMap::new();
     for (k, a) in &attached {
         let Some(prior) = res.rows.get(k) else {
             continue;
         };
+        if decl.contains(k) {
+            if let Some(why) = decl.refusal(k) {
+                for cl in a.claims.intersection(&cand_ids) {
+                    drift.entry(*cl).or_insert_with(|| why.clone());
+                }
+            }
+            continue;
+        }
         let prior_t = recorded_tenancy(prior, &a.tenancy);
         let post_t = res
             .row_posts
@@ -424,6 +454,18 @@ pub async fn run_batch(
     for (id, why) in drift {
         out.held.push((id, why));
     }
+    // A resolution written since that would follow one of these claims holds
+    // it (`resolutions`).
+    let to: BTreeMap<Uuid, super::resolutions::Pair> = work
+        .iter()
+        .map(|(id, r)| (*id, (r.owner_group_id, r.visibility.clone())))
+        .collect();
+    let left_behind = super::resolutions::held(conn, &to).await?;
+    let work: Vec<(Uuid, &Record)> = work
+        .into_iter()
+        .filter(|(id, _)| !left_behind.contains_key(id))
+        .collect();
+    out.held.extend(left_behind);
     if work.is_empty() {
         return Ok(out);
     }
@@ -477,7 +519,7 @@ pub async fn run_batch(
         }
     }
     let mut to_write: BTreeMap<String, Vec<(String, Tenancy)>> = BTreeMap::new();
-    for k in &keys {
+    for k in keys.iter().filter(|k| !decl.contains(k)) {
         if let (Some(rec), Some(cur)) = (res.rows.get(k), s1.get(k)) {
             let want = recorded_tenancy(rec, cur);
             if *cur != want {
@@ -495,13 +537,18 @@ pub async fn run_batch(
         restored.insert(t.clone(), i64::try_from(n).unwrap_or(i64::MAX));
         tables::RunsFollow::step(&mut runs, conn).await?;
     }
+    let n = decl.settle(conn, viewer, keys.iter()).await?;
+    if n > 0 {
+        *restored.entry("edges".into()).or_default() += n;
+    }
+    let decl_violations = decl.violations(conn, keys.iter()).await?;
     let s2 = refetch_tenancy(conn, specs, &claim_ids, &keys).await?;
     let after = fetch_claims(conn, &claim_ids, false).await?;
     let counters_after = xact_counters(conn).await?;
     let readable_after = app_readable(conn, specs, &claim_ids, &keys).await?;
 
     // ---- invariants ----
-    let mut v = Vec::new();
+    let mut v = decl_violations;
     let recs: BTreeMap<Uuid, &Record> = work.iter().map(|(id, r)| (*id, *r)).collect();
     for c in &after {
         let r = recs[&c.id];
@@ -525,6 +572,10 @@ pub async fn run_batch(
                 "{} {} visibility changed {} -> {}",
                 k.0, k.1, a.tenancy.visibility, got.visibility
             ));
+        }
+        // A declared edge's own check is `decl_violations`.
+        if decl.contains(k) {
+            continue;
         }
         if let Some(rec) = res.rows.get(k) {
             let want = recorded_tenancy(rec, got);
@@ -735,6 +786,7 @@ pub fn read_ordered(
 /// A failure outside a batch.
 pub async fn run(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     opts: &Options,
     out: &mut dyn std::io::Write,
 ) -> anyhow::Result<Report> {
@@ -787,6 +839,7 @@ pub async fn run(
         if super::reown_workflows::is_reown_workflows_manifest(m) {
             if !super::reown_workflows::reverse_manifest(
                 conn,
+                viewer,
                 path,
                 m,
                 &specs,
@@ -806,6 +859,7 @@ pub async fn run(
         if super::regroup::is_regroup_manifest(m) {
             if !super::regroup::reverse_manifest(
                 conn,
+                viewer,
                 path,
                 m,
                 &specs,
@@ -825,6 +879,7 @@ pub async fn run(
         if super::restrict::is_restrict_manifest(m) {
             if !super::restrict::reverse_manifest(
                 conn,
+                viewer,
                 path,
                 m,
                 &specs,
@@ -888,11 +943,23 @@ pub async fn run(
             res.claim_posts.len(),
             res.rows.len()
         )?;
-        let batches: Vec<&[(Uuid, Record)]> = res.claims.chunks(opts.batch_size).collect();
+        let ids: Vec<Uuid> = res.claims.iter().map(|(id, _)| *id).collect();
+        let links = super::resolutions::Links::load(conn, &ids).await?;
+        let batches: Vec<Vec<(Uuid, Record)>> =
+            links.batches(&res.claims, |(id, _)| *id, opts.batch_size);
         let total = batches.len();
         for (i, batch) in batches.iter().enumerate() {
             let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-            let r = run_batch(&mut tx, &specs, &unkeyed, res, batch, &opts.lock_timeout).await;
+            let r = run_batch(
+                &mut tx,
+                viewer,
+                &specs,
+                &unkeyed,
+                res,
+                batch,
+                &opts.lock_timeout,
+            )
+            .await;
             if opts.apply && r.is_ok() {
                 tx.commit().await?;
             } else {

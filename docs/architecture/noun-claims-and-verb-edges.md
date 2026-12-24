@@ -152,7 +152,9 @@ What ties an execution to a step today, and what the cascade does to it:
 | an actual or observation stored as a CLAIM (label `actual` or `observation`), a `deviates_from` edge | edge between that claim and the step | kept when the retired claim is a workflow step (`claim.rs::EXECUTION_RECORD_CLAIM_LABELS`: it has a `step_lineage_id`, or a workflow `executes` it); moved for any other claim, so an observation's support follows a restated hypothesis |
 | `task`, `event`, `experiment`, `analysis` nodes | edges to the step | moved: plans, announcements or interpretations, not a record of one execution; awaiting a decision |
 
-The dedup (`mark_duplicate`) and merge (`consolidate_claims`) cascades do not apply this rule.
+The dedup (`mark_duplicate`) and merge (`consolidate_claims`) cascades, and their replays, apply the same rule to the claim they retire: its runs, spans and measured results stay on it, and so do a workflow step's actuals, observations and deviations, even when the surviving claim already carries the same edge. Un-marking a duplicate needs no step for them: they never left it. As in a plain supersede, both move a public step's `executes` edge. In all three, a record claim that is ITSELF the retired claim carries its edges to its replacement, still pointing at the step that ran.
+
+A record that another application keeps in a table of its own, or ties to a step by a label or a position (`step 3 of this run`) rather than by an edge, is outside all three cascades: they rewrite `edges` (and the belief rows keyed on the edges they move), nothing else.
 
 ## Migration sequence
 

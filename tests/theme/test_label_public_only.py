@@ -192,7 +192,7 @@ def test_auto_refine_labels_quote_public_members_only(db, script_db, seed_agent,
     ids = public + private
     asked = []
 
-    def labeller(samples, idx):
+    def labeller(samples):
         asked.append(list(samples))
         return f"LBL {samples[0]}" if samples else ""
 
