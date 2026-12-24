@@ -2346,25 +2346,61 @@ client.
 **Changing the owner of an active agent client.** `approve-client` names the
 owner of a pending agent. For an agent client that is already active:
 
-1. `epigraph-operator reown-oauth-clients --clients-file <file> --owner <oauth_clients.id> --reason <text>`
+1. Find the candidates, on the maintenance DSN (read-only):
+
+   ```sql
+   SELECT c.id, c.client_id, c.client_name, c.created_at,
+          CASE WHEN c.agent_id IS NULL OR a.key_kind = 'derived'
+               THEN 'self-registered' ELSE 'created with an owner' END AS origin,
+          EXISTS (SELECT 1 FROM security_events e
+                   WHERE (e.event_type = 'oauth.client_approved'
+                          AND e.details ->> 'migration' = '348'
+                          AND e.details ->> 'oauth_client_id' = c.id::text)
+                      OR (e.event_type = 'oauth.client_owners_changed'
+                          AND e.details -> 'clients'
+                              @> jsonb_build_array(jsonb_build_object('client', c.id)))
+                 ) AS owner_named,
+          c.owner_id, o.client_name AS owner_name, o.client_type AS owner_type
+     FROM oauth_clients c
+     LEFT JOIN agents a ON a.id = c.agent_id
+     LEFT JOIN oauth_clients o ON o.id = c.owner_id
+    WHERE c.client_type = 'agent' AND c.status = 'active'
+    ORDER BY origin, c.created_at;
+   ```
+
+   `origin` is migration 348's test. Nobody chose the first owner of a
+   `self-registered` client; `owner_named` is true when an operator has named
+   one since. A client `created with an owner` was given its creator on
+   purpose, with one exception: a self-registered client whose key an agent
+   row already held is linked to that row and reads the same. Check those one
+   by one.
+2. `epigraph-operator reown-oauth-clients --clients-file <file> --owner <oauth_clients.id> --reason <text>`
    (dry run). The file holds `oauth_clients.id`s, one per line. The new owner
    follows approval's rule: another, existing, `active` client. Every changed
-   client is printed with its old and new owner. An id that is unknown, not an
-   agent, not active or the owner itself is `REFUSED`, and the run then writes
-   nothing (exit 3).
-2. The same with `--apply --confirm-count <N from step 1> --manifest-out <new file>`.
-   It is one transaction with one `oauth.client_owners_changed` audit row.
-   Keep the manifest: it is the undo.
-3. Wait out the agents' access-token lifetime (15 minutes). An access token
+   client is printed with its origin, its creation time, and its old and new
+   owner; when the new owner is an agent, its own owner is printed too. An id
+   that is unknown, not an agent, not active or the owner itself is `REFUSED`,
+   and so is one the new owner itself answers to, directly or through other
+   owners (an ownership cycle). The run then writes nothing (exit 3).
+3. `umask 077`, then the same with
+   `--apply --confirm-count <N> --confirm-plan <digest> --manifest-out <new file>`,
+   both values from the dry run. The digest covers every old and new owner, so
+   an owner changed since the dry run stops the apply. It is one transaction
+   with one `oauth.client_owners_changed` audit row. Keep the manifest: it is
+   the undo.
+4. Wait out the agents' access-token lifetime (15 minutes). An access token
    carries the owner it was minted with, and the verb revokes nothing, so a
-   token minted before step 2 names the old owner until it expires. Every
-   later mint or refresh names the new one. To end one token sooner, POST it to
+   token minted before the apply names the old owner until it expires. So does
+   a token exchanged from it, which expires no later. Every other later mint
+   or refresh names the new one. To end one token sooner, POST it to
    `/oauth/revoke`; `suspend-client` does not end an access token already
    minted. Records already written keep the owner they were written with.
 
 To undo it: `reown-oauth-clients --reverse --manifest <file> --reason <text> [--apply]`.
-A client whose owner changed again since, or whose old owner is no longer
-active, is `HELD` (exit 3) and the others are restored.
+A client is `HELD` (exit 3), and the others are restored, when its owner
+changed again since, its old owner is no longer active, or restoring it would
+leave an ownership cycle. Each line gives the client's status now: a client
+revoked since is restored too. The audit row names the run it reverses.
 
 `epigraph-operator list-dcr-clients [--older-than-hours 24]` lists every
 dynamically registered (RFC 7591) client with its authorization-code count.

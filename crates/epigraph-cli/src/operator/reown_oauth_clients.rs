@@ -21,19 +21,28 @@
 //!   the owner is another, existing, `active` client. Its type is not
 //!   restricted, as there. The owner row is locked `FOR SHARE`, so it cannot
 //!   be suspended while the run commits.
+//! * **No ownership cycle.** Approval cannot make one (a pending client owns
+//!   nothing yet); a change to an active client can. A listed client that the
+//!   new owner's own chain of owners reaches is refused, and so is a new owner
+//!   whose chain is already a loop or is over [`MAX_CHAIN`] long.
+//! * **Where the old owner came from is printed.** `self-registered` (the
+//!   registration recorded the owner; nobody chose it) or `created with an
+//!   owner` (`POST /api/v1/agents`), by 348's test: see [`Client::origin`].
 //! * **All or nothing.** One listed id that breaks a rule is printed as
 //!   `REFUSED` and nothing is written, under `--apply` too (exit 3). A client
 //!   the owner already owns is `UNCHANGED` and is not an error.
 //! * **Dry run by default.** Without `--apply` the same statements, the audit
 //!   row included, run in a transaction that is rolled back.
-//! * **Counted.** `--apply` needs `--confirm-count N`, the dry run's count of
-//!   changed clients repeated back.
+//! * **Confirmed.** `--apply` needs `--confirm-count N` and `--confirm-plan D`,
+//!   the dry run's count and its digest of every old and new owner, repeated
+//!   back: a client whose owner changed since the dry run stops the apply.
 //! * **Audited.** One `oauth.client_owners_changed` row per run, listing every
 //!   client with its owner before and after.
 //! * **Reversible.** `--apply` needs `--manifest-out`, written and fsynced
 //!   BEFORE the commit. `--reverse --manifest F` restores each recorded owner,
 //!   compare-and-swap: a client whose owner changed again since, or whose
-//!   recorded owner is no longer an active client, is HELD (exit 3).
+//!   recorded owner is no longer an active client, or would close an ownership
+//!   cycle, is HELD (exit 3). Its audit row names the run it reverses.
 //!
 //! # Live tokens
 //!
@@ -45,7 +54,7 @@ use super::client_status::{access_token_window, REASON_MAX_CHARS};
 use super::manifest::Writer;
 use super::write_scopes::{operator_json, LOCK_TIMEOUT};
 use anyhow::{bail, Context};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use epigraph_db::{SecurityEventRepository, SecurityEventRow};
 use serde_json::{json, Value};
 use sqlx::{Acquire, PgConnection};
@@ -60,6 +69,20 @@ pub const EVENT_APPLY: &str = "oauth.client_owners_changed";
 /// The audit row of an applied reversal.
 pub const EVENT_REVERSE: &str = "oauth.client_owners_restored";
 
+/// The longest chain of owners the run follows.
+pub const MAX_CHAIN: usize = 32;
+
+/// What `--confirm-plan` repeats back: a digest of the planned rows, in order.
+#[must_use]
+pub fn plan_digest(rows: impl IntoIterator<Item = String>) -> String {
+    let mut h = blake3::Hasher::new();
+    for row in rows {
+        h.update(row.as_bytes());
+        h.update(b"\x1e");
+    }
+    h.finalize().to_hex()[..16].to_string()
+}
+
 /// The forward run's options.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -68,6 +91,7 @@ pub struct Options {
     pub reason: String,
     pub apply: bool,
     pub confirm_count: Option<usize>,
+    pub confirm_plan: Option<String>,
     pub manifest_out: Option<PathBuf>,
 }
 
@@ -92,7 +116,8 @@ pub fn validate_reason(reason: &str) -> anyhow::Result<()> {
 ///
 /// # Errors
 /// An empty list; a bad reason; under `--apply`, no `--confirm-count`, no
-/// `--manifest-out`, or a manifest path that already exists.
+/// `--confirm-plan`, no `--manifest-out`, or a manifest path that already
+/// exists.
 pub fn validate(o: &Options) -> anyhow::Result<()> {
     validate_reason(&o.reason)?;
     if o.clients.is_empty() {
@@ -104,6 +129,9 @@ pub fn validate(o: &Options) -> anyhow::Result<()> {
                 "--apply needs --confirm-count N: the number of clients the dry run would \
                  change, repeated back"
             );
+        }
+        if o.confirm_plan.is_none() {
+            bail!("--apply needs --confirm-plan <the digest the dry run printed>");
         }
         let Some(path) = &o.manifest_out else {
             bail!("--apply needs --manifest-out FILE (the undo manifest; it must not exist)");
@@ -127,6 +155,26 @@ pub struct Client {
     pub client_type: String,
     pub status: String,
     pub owner_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    /// 348's test: no linked agent, or a `derived` placeholder one.
+    pub self_registered: bool,
+}
+
+impl Client {
+    /// How the client came to have its first owner, by migration 348's test.
+    /// `POST /api/v1/agents` links a real key at creation; `/oauth/register`
+    /// links none, and a first mint gives such a client a placeholder.
+    /// One exception: when an agent row already holds the client's key, the
+    /// first mint links that row instead (`AgentRepository::ensure_for_client`),
+    /// so `self-registered` is certain and `created with an owner` is not.
+    #[must_use]
+    pub fn origin(&self) -> &'static str {
+        if self.self_registered {
+            "self-registered"
+        } else {
+            "created with an owner"
+        }
+    }
 }
 
 /// What a forward run found and did.
@@ -143,6 +191,12 @@ pub struct Outcome {
     pub previous_owners: BTreeMap<Uuid, Client>,
     /// `None` when nothing changed.
     pub audit_event_id: Option<Uuid>,
+    /// The new owner's own owner, when it has one.
+    pub owners_owner: Option<Client>,
+    /// What `--confirm-plan` repeats back.
+    pub digest: String,
+    /// Whether `--apply` was given.
+    pub apply: bool,
     /// Whether anything was committed.
     pub applied: bool,
     pub manifest: Option<PathBuf>,
@@ -161,7 +215,12 @@ impl Outcome {
 }
 
 const COLUMNS: &str = "c.id, c.client_id::text AS client_id, c.client_name::text AS client_name, \
-                       c.client_type::text AS client_type, c.status::text AS status, c.owner_id";
+                       c.client_type::text AS client_type, c.status::text AS status, c.owner_id, \
+                       c.created_at, \
+                       (c.client_type = 'agent' AND (c.agent_id IS NULL OR EXISTS ( \
+                           SELECT 1 FROM agents a \
+                            WHERE a.id = c.agent_id AND a.key_kind = 'derived'))) \
+                       AS self_registered";
 
 async fn set_lock_timeout(conn: &mut PgConnection) -> anyhow::Result<()> {
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
@@ -206,8 +265,44 @@ async fn share_clients(
     .bind(ids)
     .fetch_all(conn)
     .await
-    .context("reading the owner clients")?;
+    .with_context(|| {
+        format!(
+            "locking the owner clients (a wait over {LOCK_TIMEOUT} means another transaction \
+             is changing one: nothing was written, re-run)"
+        )
+    })?;
     Ok(rows.into_iter().map(|c| (c.id, c)).collect())
+}
+
+/// The owners `from` answers to, nearest first, each locked `FOR SHARE` so the
+/// chain cannot move before the commit.
+struct Chain {
+    owners: Vec<Client>,
+    /// It runs back into itself, or past [`MAX_CHAIN`].
+    endless: bool,
+}
+
+async fn owner_chain(conn: &mut PgConnection, from: &Client) -> anyhow::Result<Chain> {
+    let mut seen = HashSet::from([from.id]);
+    let mut owners: Vec<Client> = Vec::new();
+    let mut next = from.owner_id;
+    while let Some(id) = next {
+        if !seen.insert(id) || owners.len() == MAX_CHAIN {
+            return Ok(Chain {
+                owners,
+                endless: true,
+            });
+        }
+        let Some(c) = share_clients(conn, &[id]).await?.remove(&id) else {
+            break;
+        };
+        next = c.owner_id;
+        owners.push(c);
+    }
+    Ok(Chain {
+        owners,
+        endless: false,
+    })
 }
 
 /// Set one client's owner, only while it is still `from`.
@@ -241,6 +336,7 @@ async fn audit(
     operator: &Operator,
     reason: &str,
     clients: &[Value],
+    reverses: Option<Uuid>,
 ) -> anyhow::Result<Uuid> {
     let (client_addr, application_name) = SecurityEventRepository::connection_origin_conn(conn)
         .await
@@ -264,6 +360,7 @@ async fn audit(
                 "count": clients.len(),
                 "clients": clients,
                 "tokens_revoked": 0,
+                "reverses": reverses,
                 "reason": reason,
             }),
             ip_address: client_addr,
@@ -282,8 +379,8 @@ async fn audit(
 /// count equals `confirm_count`.
 ///
 /// # Errors
-/// Invalid options; the owner is unknown or not active; the count differs; the
-/// manifest cannot be written; a statement fails. Nothing is committed then.
+/// Invalid options; the owner is unknown, not active, or in an ownership loop;
+/// the count or the plan digest differs; the manifest cannot be written; a statement fails. Nothing is committed then.
 pub async fn run(
     conn: &mut PgConnection,
     opts: &Options,
@@ -311,6 +408,7 @@ pub async fn run(
             owner.status
         );
     }
+    let chain = owner_chain(&mut tx, &owner).await?;
 
     let (mut changed, mut unchanged, mut refused) = (Vec::new(), Vec::new(), Vec::new());
     let mut seen = HashSet::new();
@@ -334,11 +432,29 @@ pub async fn run(
                     c.status
                 ),
             ));
+        } else if chain.owners.iter().any(|o| o.id == c.id) {
+            refused.push((
+                *id,
+                format!(
+                    "the new owner {} answers to this client: the change would close an \
+                     ownership cycle",
+                    owner.id
+                ),
+            ));
         } else if c.owner_id == Some(owner.id) {
             unchanged.push(c.clone());
         } else {
             changed.push(c.clone());
         }
+    }
+
+    // A listed client in the loop is refused above, by name.
+    if chain.endless && refused.is_empty() {
+        bail!(
+            "owner {}'s own chain of owners is a loop or longer than {MAX_CHAIN}, so no client \
+             outside it answers for it; re-own it first. Nothing was changed",
+            owner.id
+        );
     }
 
     let mut previous: Vec<Uuid> = changed.iter().filter_map(|c| c.owner_id).collect();
@@ -355,7 +471,18 @@ pub async fn run(
     .map(|c| (c.id, c))
     .collect();
 
+    let digest = plan_digest(changed.iter().map(|c| {
+        format!(
+            "{} {} {}",
+            c.id,
+            c.owner_id.map_or_else(String::new, |u| u.to_string()),
+            owner.id
+        )
+    }));
     let mut out = Outcome {
+        owners_owner: chain.owners.into_iter().next(),
+        digest,
+        apply: opts.apply,
         owner,
         changed,
         unchanged,
@@ -378,6 +505,15 @@ pub async fn run(
             out.changed.len()
         );
     }
+    if opts.apply && opts.confirm_plan.as_deref() != Some(out.digest.as_str()) {
+        tx.rollback().await.context("rolling back")?;
+        bail!(
+            "--confirm-plan is not the digest of this run's old and new owners ({}): a listed \
+             client's owner changed since the dry run, or the owner is another one. Nothing was \
+             written. Re-run the dry run and read its CLIENT lines.",
+            out.digest
+        );
+    }
     if out.changed.is_empty() {
         tx.rollback().await.context("rolling back")?;
         return Ok(out);
@@ -398,7 +534,7 @@ pub async fn run(
             })
         })
         .collect();
-    out.audit_event_id = Some(audit(&mut tx, EVENT_APPLY, operator, reason, &lines).await?);
+    out.audit_event_id = Some(audit(&mut tx, EVENT_APPLY, operator, reason, &lines, None).await?);
 
     if !opts.apply {
         tx.rollback().await.context("rolling back the dry run")?;
@@ -433,8 +569,9 @@ pub fn token_notes() -> Vec<String> {
     vec![
         format!(
             "TOKENS\tnothing is revoked: an access token minted before the apply keeps naming \
-             the OLD owner until it expires (at most {w} for an agent client); every token \
-             minted or refreshed after it names the new owner"
+             the OLD owner until it expires (at most {w} for an agent client), and so does a \
+             token exchanged from it, which expires no later; every other token minted or \
+             refreshed after the apply names the new owner"
         ),
         format!(
             "TOKENS\tto do: wait {w} after the apply before relying on the new owner; to end one \
@@ -445,20 +582,40 @@ pub fn token_notes() -> Vec<String> {
     ]
 }
 
+/// How a report is headed: a run told to apply that wrote nothing is not a dry
+/// run.
+#[must_use]
+pub fn mode(apply: bool, applied: bool) -> &'static str {
+    match (apply, applied) {
+        (_, true) => "APPLIED",
+        (true, false) => "NOTHING WRITTEN",
+        (false, false) => "DRY RUN",
+    }
+}
+
 /// The forward run's report lines.
 #[must_use]
 pub fn describe(o: &Outcome) -> Vec<String> {
-    let mode = if o.applied { "APPLIED" } else { "DRY RUN" };
+    let mode = mode(o.apply, o.applied);
     let name = |c: &Client| format!("{} {:?} type={}", c.id, c.client_name, c.client_type);
+    let guessed = o.changed.iter().filter(|c| c.self_registered).count();
     let mut out = vec![
         format!(
-            "{mode}: reown-oauth-clients: {} client(s) to change, {} unchanged, {} refused",
+            "{mode}: reown-oauth-clients: {} client(s) to change ({guessed} self-registered, {} \
+             created with an owner), {} unchanged, {} refused",
             o.changed.len(),
+            o.changed.len() - guessed,
             o.unchanged.len(),
             o.refused.len()
         ),
         format!("NEW-OWNER\t{} status={}", name(&o.owner), o.owner.status),
     ];
+    if o.owner.client_type == "agent" {
+        out.push(o.owners_owner.as_ref().map_or_else(
+            || "NEW-OWNER'S-OWNER\tnone".to_string(),
+            |c| format!("NEW-OWNER'S-OWNER\t{} status={}", name(c), c.status),
+        ));
+    }
     for (id, c) in &o.previous_owners {
         let n = o.changed.iter().filter(|x| x.owner_id == Some(*id)).count();
         out.push(format!(
@@ -469,10 +626,12 @@ pub fn describe(o: &Outcome) -> Vec<String> {
     }
     for c in &o.changed {
         out.push(format!(
-            "CLIENT\t{}\t{}\t{:?}\towner {} -> {}",
+            "CLIENT\t{}\t{:?}\t{:?}\t{}\tcreated={}\towner {} -> {}",
             c.id,
             c.client_id,
             c.client_name,
+            c.origin(),
+            c.created_at.to_rfc3339(),
             c.owner_id
                 .map_or_else(|| "-".to_string(), |u| u.to_string()),
             o.owner.id
@@ -510,8 +669,9 @@ pub fn describe(o: &Outcome) -> Vec<String> {
             m.display()
         ),
         None => format!(
-            "re-run with --apply --confirm-count {} --manifest-out FILE",
-            o.changed.len()
+            "re-run with --apply --confirm-count {} --confirm-plan {} --manifest-out FILE",
+            o.changed.len(),
+            o.digest
         ),
     });
     out
@@ -525,12 +685,19 @@ pub struct Recorded {
     pub after: Uuid,
 }
 
+/// A forward run's manifest: its audit row, and what it changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub audit_event_id: Uuid,
+    pub recorded: Vec<Recorded>,
+}
+
 /// Read a forward manifest.
 ///
 /// # Errors
-/// The file cannot be read, is not this verb's, holds fewer or more lines than
+/// The file cannot be read, is not this verb's, names no audit row, holds fewer or more lines than
 /// its header counts, or a line is malformed.
-pub fn read_manifest(path: &Path) -> anyhow::Result<Vec<Recorded>> {
+pub fn read_manifest(path: &Path) -> anyhow::Result<Manifest> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
@@ -543,6 +710,10 @@ pub fn read_manifest(path: &Path) -> anyhow::Result<Vec<Recorded>> {
             header["kind"]
         );
     }
+    let audit_event_id = header["audit_event_id"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .context("the manifest header names no audit_event_id")?;
     let mut out = Vec::new();
     for (n, line) in lines.enumerate() {
         let v: Value = serde_json::from_str(line)
@@ -566,7 +737,10 @@ pub fn read_manifest(path: &Path) -> anyhow::Result<Vec<Recorded>> {
             out.len()
         );
     }
-    Ok(out)
+    Ok(Manifest {
+        audit_event_id,
+        recorded: out,
+    })
 }
 
 /// What a reversal does with one recorded client.
@@ -581,9 +755,13 @@ pub enum Reversed {
 /// What a reversal did.
 #[derive(Debug, Clone)]
 pub struct ReverseOutcome {
-    pub clients: Vec<(Recorded, Reversed)>,
+    /// The audit row of the run being reversed.
+    pub reverses: Uuid,
+    /// Each recorded client, its status now (`None`: gone), and what happened.
+    pub clients: Vec<(Recorded, Option<String>, Reversed)>,
     pub audit_event_id: Option<Uuid>,
-    pub applied: bool,
+    /// Whether `--apply` was given.
+    pub apply: bool,
 }
 
 impl ReverseOutcome {
@@ -593,7 +771,7 @@ impl ReverseOutcome {
         if self
             .clients
             .iter()
-            .any(|(_, r)| matches!(r, Reversed::Held(_)))
+            .any(|(_, _, r)| matches!(r, Reversed::Held(_)))
         {
             3
         } else {
@@ -615,7 +793,10 @@ pub async fn reverse(
     operator: &Operator,
 ) -> anyhow::Result<ReverseOutcome> {
     validate_reason(reason)?;
-    let recorded = read_manifest(manifest)?;
+    let Manifest {
+        audit_event_id: reverses,
+        recorded,
+    } = read_manifest(manifest)?;
     let mut tx = conn.begin().await.context("beginning the transaction")?;
     set_lock_timeout(&mut tx).await?;
     let ids: Vec<Uuid> = recorded.iter().map(|r| r.client).collect();
@@ -628,35 +809,55 @@ pub async fn reverse(
     let mut clients = Vec::with_capacity(recorded.len());
     let mut lines = Vec::new();
     for r in recorded {
+        let status = now.get(&r.client).map(|c| c.status.clone());
         let state = match now.get(&r.client).map(|c| c.owner_id) {
             None => Reversed::Held("the client no longer exists".to_string()),
             Some(o) if o == Some(r.before) => Reversed::Already,
             Some(o) if o != Some(r.after) => {
                 Reversed::Held("its owner changed since the run".to_string())
             }
-            Some(_) => match owners.get(&r.before).map(|c| c.status.as_str()) {
-                Some("active") => {
-                    swap_owner(&mut tx, r.client, Some(r.after), r.before).await?;
-                    lines.push(json!({
-                        "client": r.client,
-                        "owner_before": r.after,
-                        "owner_after": r.before,
-                    }));
-                    Reversed::Restored
+            Some(_) => match owners.get(&r.before) {
+                Some(o) if o.status == "active" => {
+                    // Walked per client: an earlier swap of this run may be in it.
+                    let chain = owner_chain(&mut tx, o).await?;
+                    if chain.endless || chain.owners.iter().any(|c| c.id == r.client) {
+                        Reversed::Held(format!(
+                            "restoring its recorded owner {} would leave an ownership cycle",
+                            r.before
+                        ))
+                    } else {
+                        swap_owner(&mut tx, r.client, Some(r.after), r.before).await?;
+                        lines.push(json!({
+                            "client": r.client,
+                            "owner_before": r.after,
+                            "owner_after": r.before,
+                        }));
+                        Reversed::Restored
+                    }
                 }
-                s => Reversed::Held(format!(
+                o => Reversed::Held(format!(
                     "its recorded owner {} is {}, not active",
                     r.before,
-                    s.unwrap_or("gone")
+                    o.map_or("gone", |c| c.status.as_str())
                 )),
             },
         };
-        clients.push((r, state));
+        clients.push((r, status, state));
     }
     let audit_event_id = if lines.is_empty() {
         None
     } else {
-        Some(audit(&mut tx, EVENT_REVERSE, operator, reason.trim(), &lines).await?)
+        Some(
+            audit(
+                &mut tx,
+                EVENT_REVERSE,
+                operator,
+                reason.trim(),
+                &lines,
+                Some(reverses),
+            )
+            .await?,
+        )
     };
     if apply {
         tx.commit().await.context("committing")?;
@@ -664,32 +865,48 @@ pub async fn reverse(
         tx.rollback().await.context("rolling back the dry run")?;
     }
     Ok(ReverseOutcome {
+        reverses,
         clients,
         audit_event_id,
-        applied: apply,
+        apply,
     })
 }
 
 /// The reversal's report lines.
 #[must_use]
 pub fn describe_reverse(o: &ReverseOutcome) -> Vec<String> {
-    let mode = if o.applied { "APPLIED" } else { "DRY RUN" };
     let restored = o
         .clients
         .iter()
-        .filter(|(_, r)| *r == Reversed::Restored)
+        .filter(|(_, _, r)| *r == Reversed::Restored)
         .count();
-    let mut out = vec![format!(
-        "{mode}: reown-oauth-clients --reverse: {restored} of {} client(s) restored",
-        o.clients.len()
-    )];
-    for (r, state) in &o.clients {
+    let inactive = o
+        .clients
+        .iter()
+        .filter(|(_, s, _)| s.as_deref().is_some_and(|s| s != "active"))
+        .count();
+    let mut out = vec![
+        format!(
+            "{}: reown-oauth-clients --reverse: {restored} of {} client(s) restored, {inactive} \
+             not active now",
+            mode(o.apply, o.apply && restored > 0),
+            o.clients.len()
+        ),
+        format!("REVERSES\tthe run of audit row {}", o.reverses),
+    ];
+    for (r, status, state) in &o.clients {
+        let status = status.as_deref().unwrap_or("gone");
         out.push(match state {
             Reversed::Restored => {
-                format!("RESTORED\t{}\towner {} -> {}", r.client, r.after, r.before)
+                format!(
+                    "RESTORED\t{}\tstatus={status}\towner {} -> {}",
+                    r.client, r.after, r.before
+                )
             }
-            Reversed::Already => format!("ALREADY\t{}\towner {}", r.client, r.before),
-            Reversed::Held(why) => format!("HELD\t{}\t{why}", r.client),
+            Reversed::Already => {
+                format!("ALREADY\t{}\tstatus={status}\towner {}", r.client, r.before)
+            }
+            Reversed::Held(why) => format!("HELD\t{}\tstatus={status}\t{why}", r.client),
         });
     }
     if restored > 0 {
@@ -698,7 +915,7 @@ pub fn describe_reverse(o: &ReverseOutcome) -> Vec<String> {
     if let Some(id) = o.audit_event_id {
         out.push(format!(
             "AUDIT\t{id}{}",
-            if o.applied { "" } else { " (rolled back)" }
+            if o.apply { "" } else { " (rolled back)" }
         ));
     }
     out

@@ -12,6 +12,10 @@
 //! client; the reversal restores exactly the recorded owners, holds a client
 //! whose owner changed since or whose old owner is no longer active, and a
 //! repeat changes nothing; a login outside `epigraph_maintenance` is refused.
+//! Also: an owner changed since the dry run, or an owner being changed during
+//! the run, stops the apply; no run closes an ownership cycle; each client's
+//! origin is printed, and docs/deploy.md's selection query runs and agrees; a
+//! `client_id` cannot forge a report line.
 
 mod viewer_fixture;
 
@@ -125,16 +129,42 @@ impl Bench {
         self.verb(&args)
     }
 
-    /// An applied run that must succeed; returns its manifest.
-    fn applied(&self, clients: &[Uuid], owner: Uuid) -> String {
+    /// The digest a dry run prints.
+    fn plan(&self, clients: &[Uuid], owner: Uuid) -> String {
+        let r = self.reown(clients, owner, &[]);
+        r.expect(0, &["--confirm-plan "]);
+        let (_, d) = r.stdout.split_once("--confirm-plan ").expect("digest");
+        d.split_whitespace().next().expect("digest").to_string()
+    }
+
+    /// `--apply` with this count and digest: the run and its manifest path.
+    fn apply(&self, clients: &[Uuid], owner: Uuid, count: &str, plan: &str) -> (Run, String) {
         let m = self.manifest();
-        let n = clients.len().to_string();
-        self.reown(
+        let r = self.reown(
             clients,
             owner,
-            &["--apply", "--confirm-count", &n, "--manifest-out", &m],
-        )
-        .expect(0, &["APPLIED: reown-oauth-clients"]);
+            &[
+                "--apply",
+                "--confirm-count",
+                count,
+                "--confirm-plan",
+                plan,
+                "--manifest-out",
+                &m,
+            ],
+        );
+        (r, m)
+    }
+
+    /// An applied run that must succeed; returns its manifest.
+    fn applied(&self, clients: &[Uuid], owner: Uuid) -> String {
+        let (r, m) = self.apply(
+            clients,
+            owner,
+            &clients.len().to_string(),
+            &self.plan(clients, owner),
+        );
+        r.expect(0, &["APPLIED: reown-oauth-clients"]);
         m
     }
 
@@ -178,22 +208,41 @@ struct Agent {
 /// An agent client owned by `owner`, at `status`, with one live refresh chain.
 async fn agent_client(pool: &PgPool, owner: Uuid, status: &str) -> Agent {
     let key = SigningKey::from_bytes(blake3::hash(Uuid::new_v4().as_bytes()).as_bytes());
-    let public_key = key.verifying_key().to_bytes();
-    let agent = Uuid::new_v4();
-    sqlx::query("INSERT INTO agents (id, public_key, agent_type) VALUES ($1, $2, 'system')")
+    let client_id = hex::encode(key.verifying_key().to_bytes());
+    let id = agent_row(pool, owner, status, &client_id, Some("ed25519")).await;
+    Agent { id, client_id, key }
+}
+
+/// An agent client row linking an agent of `kind`, or none (a self-registered
+/// client that has minted nothing), with one live refresh chain: its row id.
+async fn agent_row(
+    pool: &PgPool,
+    owner: Uuid,
+    status: &str,
+    client_id: &str,
+    kind: Option<&str>,
+) -> Uuid {
+    let agent = kind.map(|_| Uuid::new_v4());
+    if let (Some(agent), Some(kind)) = (agent, kind) {
+        let public_key = hex::decode(client_id).unwrap_or_else(|_| agent.as_bytes().repeat(2));
+        sqlx::query(
+            "INSERT INTO agents (id, public_key, agent_type, key_kind) \
+             VALUES ($1, $2, 'system', $3)",
+        )
         .bind(agent)
-        .bind(public_key.to_vec())
+        .bind(public_key)
+        .bind(kind)
         .execute(pool)
         .await
         .expect("agent row");
-    let client_id = hex::encode(public_key);
+    }
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO oauth_clients (client_id, client_name, client_type, allowed_scopes, \
                                     granted_scopes, status, agent_id, owner_id) \
          VALUES ($1, 'an agent', 'agent', ARRAY['claims:read'], ARRAY['claims:read'], $2, $3, \
                  $4) RETURNING id",
     )
-    .bind(&client_id)
+    .bind(client_id)
     .bind(status)
     .bind(agent)
     .bind(owner)
@@ -209,7 +258,7 @@ async fn agent_client(pool: &PgPool, owner: Uuid, status: &str) -> Agent {
     .execute(pool)
     .await
     .expect("a live chain");
-    Agent { id, client_id, key }
+    id
 }
 
 /// Mint an access token for the agent through `/oauth/token`.
@@ -300,20 +349,21 @@ async fn a_run_names_the_new_owner_and_its_manifest_restores_the_old(pool: PgPoo
     let old = owner_client(&pool, "human", "active").await;
     let new = owner_client(&pool, "human", "active").await;
     let a = agent_client(&pool, old, "active").await;
-    let b = agent_client(&pool, old, "active").await;
+    let b = agent_row(&pool, old, "active", "a self-registered one", None).await;
     let mine = agent_client(&pool, new, "active").await;
     let unlisted = agent_client(&pool, old, "active").await;
     let state = AppState::with_db(pool.clone(), ApiConfig::default());
     let before = mint(&state, &a).await;
     assert_eq!(owner_in(&state, &before), Some(old), "CALIBRATION");
     let bench = Bench::new(&pool, true).await;
-    let listed = [a.id, b.id, mine.id];
+    let listed = [a.id, b, mine.id];
 
     // The dry run says what would change and what a live token does.
     bench.reown(&listed, new, &[]).expect(
         0,
         &[
-            "DRY RUN: reown-oauth-clients: 2 client(s) to change, 1 unchanged, 0 refused",
+            "DRY RUN: reown-oauth-clients: 2 client(s) to change (1 self-registered, 1 created \
+             with an owner), 1 unchanged, 0 refused",
             &format!("NEW-OWNER\t{new}"),
             &format!("OLD-OWNER\t{old}"),
             "2 listed client(s)",
@@ -321,6 +371,7 @@ async fn a_run_names_the_new_owner_and_its_manifest_restores_the_old(pool: PgPoo
             &format!("UNCHANGED\t{}", mine.id),
             "nothing is revoked",
             "at most 15 minutes",
+            "a token exchanged from it",
             "/oauth/revoke",
             "--confirm-count 2",
         ],
@@ -329,29 +380,28 @@ async fn a_run_names_the_new_owner_and_its_manifest_restores_the_old(pool: PgPoo
     assert_eq!(trail(&pool).await, (vec![], 4), "dry run");
 
     // An apply without its guards, or with a wrong count, writes nothing.
+    let plan = bench.plan(&listed, new);
     let m = bench.manifest();
+    let (count, digest) = (["--confirm-count", "2"], ["--confirm-plan", plan.as_str()]);
+    let out = ["--manifest-out", m.as_str()];
     for (extra, why) in [
-        (vec!["--apply", "--manifest-out", &m], "--confirm-count"),
-        (vec!["--apply", "--confirm-count", "2"], "--manifest-out"),
-        (
-            vec!["--apply", "--confirm-count", "3", "--manifest-out", &m],
-            "does not match the 2 client(s)",
-        ),
+        ([digest, out].concat(), "--confirm-count"),
+        ([count, out].concat(), "--confirm-plan"),
+        ([count, digest].concat(), "--manifest-out"),
     ] {
-        bench.reown(&listed, new, &extra).expect(1, &[why]);
+        bench
+            .reown(&listed, new, &[vec!["--apply"], extra].concat())
+            .expect(1, &[why]);
     }
+    let (r, m) = bench.apply(&listed, new, "3", &plan);
+    r.expect(1, &["does not match the 2 client(s)"]);
     assert_eq!(owner_of(&pool, a.id).await, Some(old), "guards");
     assert!(!Path::new(&m).exists(), "no manifest for a refused apply");
 
-    bench
-        .reown(
-            &listed,
-            new,
-            &["--apply", "--confirm-count", "2", "--manifest-out", &m],
-        )
-        .expect(0, &["APPLIED: reown-oauth-clients: 2 client(s)"]);
-    for c in [&a, &b, &mine] {
-        assert_eq!(owner_of(&pool, c.id).await, Some(new));
+    let (r, m) = bench.apply(&listed, new, "2", &plan);
+    r.expect(0, &["APPLIED: reown-oauth-clients: 2 client(s)"]);
+    for c in listed {
+        assert_eq!(owner_of(&pool, c).await, Some(new));
     }
     assert_eq!(owner_of(&pool, unlisted.id).await, Some(old), "unlisted");
     let (rows, live) = trail(&pool).await;
@@ -359,6 +409,7 @@ async fn a_run_names_the_new_owner_and_its_manifest_restores_the_old(pool: PgPoo
     assert_eq!(rows.len(), 1, "one audit row per run: {rows:?}");
     let d = &rows[0].1;
     assert_eq!(rows[0].0, "oauth.client_owners_changed");
+    assert_eq!(d["reverses"], Value::Null);
     assert_eq!(d["count"], 2);
     assert_eq!(d["reason"], "ownership review");
     assert_eq!(d["operator"]["session_user"], json!(bench.role));
@@ -379,32 +430,64 @@ async fn a_run_names_the_new_owner_and_its_manifest_restores_the_old(pool: PgPoo
         .reown(
             &[unlisted.id],
             new,
-            &["--apply", "--confirm-count", "1", "--manifest-out", &m],
+            &[
+                "--apply",
+                "--confirm-count",
+                "1",
+                "--confirm-plan",
+                &bench.plan(&[unlisted.id], new),
+                "--manifest-out",
+                &m,
+            ],
         )
         .expect(1, &["never overwritten"]);
 
-    // The reversal: dry run, apply, repeat.
+    // The reversal: dry run, apply, repeat. A client revoked since gets its
+    // recorded owner back, and the output says it is revoked.
+    set_status(&pool, b, "revoked").await;
     let undo = ["--reverse", "--manifest", m.as_str()];
     let undo_apply = ["--reverse", "--manifest", m.as_str(), "--apply"];
     bench
         .verb(&undo)
         .expect(0, &["DRY RUN: reown-oauth-clients --reverse: 2 of 2"]);
     assert_eq!(owner_of(&pool, a.id).await, Some(new), "reverse dry run");
-    bench.verb(&undo_apply).expect(0, &["APPLIED", "2 of 2"]);
-    for c in [&a, &b] {
-        assert_eq!(owner_of(&pool, c.id).await, Some(old), "restored");
+    bench.verb(&undo_apply).expect(
+        0,
+        &[
+            "APPLIED: reown-oauth-clients --reverse: 2 of 2 client(s) restored, 1 not active now",
+            &format!("RESTORED\t{b}\tstatus=revoked"),
+            &format!("RESTORED\t{}\tstatus=active", a.id),
+        ],
+    );
+    for c in [a.id, b] {
+        assert_eq!(owner_of(&pool, c).await, Some(old), "restored");
     }
     assert_eq!(
         owner_of(&pool, mine.id).await,
         Some(new),
         "a client the run did not change is not in its manifest"
     );
-    bench
-        .verb(&undo_apply)
-        .expect(0, &["0 of 2", &format!("ALREADY\t{}", a.id)]);
+    bench.verb(&undo_apply).expect(
+        0,
+        &[
+            "NOTHING WRITTEN: reown-oauth-clients --reverse: 0 of 2",
+            &format!("ALREADY\t{}", a.id),
+        ],
+    );
     let (rows, live) = trail(&pool).await;
     assert_eq!((rows.len(), live), (2, 4), "a repeat writes no audit row");
     assert_eq!(rows[1].0, "oauth.client_owners_restored");
+    let first: Uuid = sqlx::query_scalar(
+        "SELECT id FROM security_events WHERE event_type = 'oauth.client_owners_changed'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the reversed run's audit row");
+    assert_eq!(
+        rows[1].1["reverses"],
+        json!(first),
+        "names what it reverses"
+    );
     bench.done(&pool).await;
 }
 
@@ -424,20 +507,18 @@ async fn a_listed_id_that_breaks_a_rule_stops_the_whole_run(pool: PgPool) {
         (service, new, "a service client"),
         (new_agent.id, new_agent.id, "a client cannot own itself"),
     ] {
-        let m = bench.manifest();
         for count in ["1", "2"] {
-            bench
-                .reown(
-                    &[good.id, bad],
-                    owner,
-                    &["--apply", "--confirm-count", count, "--manifest-out", &m],
-                )
-                .expect(
-                    3,
-                    &[&format!("REFUSED\t{bad}\t{why}"), "nothing was written"],
-                );
+            let (r, m) = bench.apply(&[good.id, bad], owner, count, "any");
+            r.expect(
+                3,
+                &[
+                    "NOTHING WRITTEN: reown-oauth-clients",
+                    &format!("REFUSED\t{bad}\t{why}"),
+                    "nothing was written",
+                ],
+            );
+            assert!(!Path::new(&m).exists(), "{why}");
         }
-        assert!(!Path::new(&m).exists(), "{why}");
     }
     assert_eq!(owner_of(&pool, good.id).await, Some(old));
     assert_eq!(trail(&pool).await.0, vec![]);
@@ -460,12 +541,7 @@ async fn the_owner_must_be_active_and_the_login_a_maintenance_one(pool: PgPool) 
         .expect(1, &["is not an OAuth client"]);
 
     let outsider = Bench::new(&pool, false).await;
-    let m = outsider.manifest();
-    let r = outsider.reown(
-        &[a.id],
-        new,
-        &["--apply", "--confirm-count", "1", "--manifest-out", &m],
-    );
+    let (r, _) = outsider.apply(&[a.id], new, "1", "any");
     r.expect(1, &["epigraph_maintenance"]);
     assert_eq!(owner_of(&pool, a.id).await, Some(old));
 
@@ -497,8 +573,14 @@ async fn a_reversal_holds_what_changed_since(pool: PgPool) {
             &[
                 "1 of 3",
                 &format!("RESTORED\t{}", kept.id),
-                &format!("HELD\t{}\tits owner changed since the run", moved.id),
-                &format!("HELD\t{}\tits recorded owner {gone} is revoked", orphan.id),
+                &format!(
+                    "HELD\t{}\tstatus=active\tits owner changed since the run",
+                    moved.id
+                ),
+                &format!(
+                    "HELD\t{}\tstatus=active\tits recorded owner {gone} is revoked",
+                    orphan.id
+                ),
             ],
         );
     assert_eq!(owner_of(&pool, kept.id).await, Some(old));
@@ -513,5 +595,200 @@ async fn a_reversal_holds_what_changed_since(pool: PgPool) {
     bench
         .verb(&["--reverse", "--manifest", &short])
         .expect(1, &["refusing a damaged manifest"]);
+    // So is another verb's, whatever its lines hold.
+    std::fs::write(
+        &short,
+        text.replacen("reown-oauth-clients", "backfill-snapshot-groups", 1),
+    )
+    .expect("another verb's manifest");
+    bench
+        .verb(&["--reverse", "--manifest", &short])
+        .expect(1, &["is not a reown-oauth-clients manifest"]);
+    bench.done(&pool).await;
+}
+
+/// The count alone does not see it: the same clients, another old owner.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_owner_changed_since_the_dry_run_stops_the_apply(pool: PgPool) {
+    let old = owner_client(&pool, "human", "active").await;
+    let new = owner_client(&pool, "human", "active").await;
+    let third = owner_client(&pool, "human", "active").await;
+    let a = agent_client(&pool, old, "active").await;
+    let bench = Bench::new(&pool, true).await;
+    let plan = bench.plan(&[a.id], new);
+    bench.applied(&[a.id], third);
+    let (r, m) = bench.apply(&[a.id], new, "1", &plan);
+    r.expect(1, &["--confirm-plan is not the digest"]);
+    assert_eq!(owner_of(&pool, a.id).await, Some(third));
+    assert!(!Path::new(&m).exists());
+    // CONTROL: with the new dry run's digest it goes through.
+    bench.applied(&[a.id], new);
+    bench.done(&pool).await;
+}
+
+/// The owner is locked: one being suspended by another session is waited for,
+/// not read as it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_owner_being_suspended_is_not_named(pool: PgPool) {
+    let old = owner_client(&pool, "human", "active").await;
+    let new = owner_client(&pool, "human", "active").await;
+    let a = agent_client(&pool, old, "active").await;
+    let bench = Bench::new(&pool, true).await;
+    let plan = bench.plan(&[a.id], new);
+    let mut other = pool.begin().await.expect("another session");
+    sqlx::query("UPDATE oauth_clients SET status = 'suspended' WHERE id = $1")
+        .bind(new)
+        .execute(&mut *other)
+        .await
+        .expect("suspend, uncommitted");
+    let (r, _) = bench.apply(&[a.id], new, "1", &plan);
+    r.expect(1, &["locking the owner clients"]);
+    other.commit().await.expect("commit the suspension");
+    assert_eq!(owner_of(&pool, a.id).await, Some(old));
+    bench.done(&pool).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_run_closes_an_ownership_cycle(pool: PgPool) {
+    let person = owner_client(&pool, "human", "active").await;
+    let a = agent_client(&pool, person, "active").await.id;
+    let b = agent_client(&pool, person, "active").await.id;
+    let c = agent_client(&pool, person, "active").await.id;
+    let bench = Bench::new(&pool, true).await;
+    // c answers to b, b to a, a to the person: allowed, and printed.
+    let first = bench.applied(&[b], a);
+    bench.reown(&[c], b, &[]).expect(
+        0,
+        &[
+            &format!("NEW-OWNER'S-OWNER\t{a}"),
+            "type=agent status=active",
+        ],
+    );
+    bench.applied(&[c], b);
+    // a may then answer to neither, directly or two steps away.
+    for owner in [b, c] {
+        let (r, _) = bench.apply(&[a], owner, "1", "any");
+        r.expect(
+            3,
+            &[
+                &format!("REFUSED\t{a}\tthe new owner {owner} answers to this client"),
+                "ownership cycle",
+            ],
+        );
+    }
+    assert_eq!(owner_of(&pool, a).await, Some(person));
+
+    // Nor does a reversal close one: b back to the person, a to b, and then
+    // the first run's record says b answered to the person, so make the old
+    // owner one that now answers to b.
+    let d = agent_client(&pool, person, "active").await.id;
+    let e = agent_client(&pool, d, "active").await.id;
+    let undo = bench.applied(&[e], person);
+    bench.applied(&[d], e);
+    bench
+        .verb(&["--reverse", "--manifest", &undo, "--apply"])
+        .expect(
+            3,
+            &[&format!("HELD\t{e}"), "would leave an ownership cycle"],
+        );
+    assert_eq!(owner_of(&pool, e).await, Some(person));
+    bench
+        .verb(&["--reverse", "--manifest", &first, "--apply"])
+        .expect(0, &["1 of 1"]);
+
+    // A loop already in the data: the walk ends, and nobody outside answers
+    // for the owner, so it is not named. A person can be named for its member.
+    for (x, y) in [(d, e), (e, d)] {
+        sqlx::query("UPDATE oauth_clients SET owner_id = $2 WHERE id = $1")
+            .bind(x)
+            .bind(y)
+            .execute(&pool)
+            .await
+            .expect("a loop");
+    }
+    bench
+        .reown(&[c], d, &[])
+        .expect(1, &["is a loop or longer than 32"]);
+    bench.applied(&[d], person);
+    bench.done(&pool).await;
+}
+
+/// The read-only selection query of docs/deploy.md.
+fn selection_query() -> String {
+    let doc = include_str!("../../../docs/deploy.md");
+    let (_, at) = doc
+        .split_once("**Changing the owner of an active agent client.**")
+        .expect("the section");
+    let (_, sql) = at.split_once("```sql\n").expect("the query");
+    sql.split_once("```").expect("its end").0.to_string()
+}
+
+/// 348's test, printed per client; and the documented query runs as the
+/// maintenance role, selects the active agents only and says the same.
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_clients_origin_is_printed_and_the_documented_query_agrees(pool: PgPool) {
+    let old = owner_client(&pool, "human", "active").await;
+    let new = owner_client(&pool, "human", "active").await;
+    let unlinked = agent_row(&pool, old, "active", "unlinked", None).await;
+    let minted = agent_row(&pool, old, "active", "minted", Some("derived")).await;
+    let made = agent_client(&pool, old, "active").await.id;
+    agent_client(&pool, old, "pending").await;
+    let bench = Bench::new(&pool, true).await;
+    let r = bench.reown(&[unlinked, minted, made], new, &[]);
+    r.expect(0, &["(2 self-registered, 1 created with an owner)"]);
+    for (id, origin) in [
+        (unlinked, "self-registered"),
+        (minted, "self-registered"),
+        (made, "created with an owner"),
+    ] {
+        let line = r
+            .stdout
+            .lines()
+            .find(|l| l.starts_with(&format!("CLIENT\t{id}")))
+            .expect("its line");
+        assert!(
+            line.contains(&format!("\t{origin}\tcreated=2")),
+            "{origin}: {line}"
+        );
+    }
+
+    bench.applied(&[minted], new);
+    let rows: Vec<(Uuid, String, bool)> =
+        fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+            let sql = format!(
+                "SELECT id, origin, owner_named FROM ({}) q",
+                selection_query().trim().trim_end_matches(';')
+            );
+            let r = sqlx::query_as(&sql).fetch_all(&mut *conn).await;
+            (conn, r)
+        })
+        .await
+        .expect("the documented query runs");
+    let mut got = rows;
+    got.sort();
+    let mut want = vec![
+        (unlinked, "self-registered".to_string(), false),
+        (minted, "self-registered".to_string(), true),
+        (made, "created with an owner".to_string(), false),
+    ];
+    want.sort();
+    assert_eq!(got, want);
+    bench.done(&pool).await;
+}
+
+/// `/oauth/register` takes an agent's `client_id` from the caller.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_client_id_cannot_forge_a_report_line(pool: PgPool) {
+    let old = owner_client(&pool, "human", "active").await;
+    let new = owner_client(&pool, "human", "active").await;
+    let id = agent_row(&pool, old, "active", "x\nREFUSED\tforged", None).await;
+    let bench = Bench::new(&pool, true).await;
+    let r = bench.reown(&[id], new, &[]);
+    r.expect(0, &["\"x\\nREFUSED\\tforged\""]);
+    assert!(
+        !r.stdout.lines().any(|l| l.starts_with("REFUSED")),
+        "{}",
+        r.show()
+    );
     bench.done(&pool).await;
 }

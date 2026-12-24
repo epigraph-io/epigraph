@@ -257,7 +257,8 @@
 //!     epigraph-operator reprovision-write-scopes --reverse --manifest rws-1.jsonl --reason TEXT \
 //!         [--apply]
 //!     epigraph-operator reown-oauth-clients --clients-file clients.txt --owner <uuid> \
-//!         --reason TEXT [--apply --confirm-count N --manifest-out owners-1.jsonl]
+//!         --reason TEXT [--apply --confirm-count N --confirm-plan D \
+//!         --manifest-out owners-1.jsonl]
 //!     epigraph-operator reown-oauth-clients --reverse --manifest owners-1.jsonl --reason TEXT \
 //!         [--apply]
 //!     epigraph-operator backfill-snapshot-groups --list snapshots.tsv --reason TEXT \
@@ -2087,9 +2088,11 @@ enum Command {
     /// Name another owner for listed ACTIVE agent OAuth clients.
     /// The owner must be another, active client, as at approval. One listed id
     /// that breaks a rule stops the whole run (exit 3). Dry run (default) rolls
-    /// back and prints old and new owner. Nothing is revoked: an access token
-    /// already minted names the old owner until it expires (at most 15 minutes
-    /// for an agent client). `--reverse --manifest F` restores the recorded
+    /// back and prints old and new owner, and whether each client was
+    /// self-registered or created with an owner. A change that would close an
+    /// ownership cycle is refused. Nothing is revoked: an access token already
+    /// minted names the old owner until it expires (at most 15 minutes for an
+    /// agent client). `--reverse --manifest F` restores the recorded
     /// owners (exit 3: a client changed since and was held).
     ReownOauthClients {
         /// `oauth_clients.id`s, one per line (`#` comments allowed).
@@ -2108,6 +2111,10 @@ enum Command {
         #[arg(long, conflicts_with = "reverse")]
         confirm_count: Option<usize>,
         /// Under a forward `--apply`, the undo manifest to write (must not exist).
+        /// Under a forward `--apply`, the dry run's digest of every old and new
+        /// owner, repeated back.
+        #[arg(long, conflicts_with = "reverse")]
+        confirm_plan: Option<String>,
         #[arg(long, conflicts_with = "reverse")]
         manifest_out: Option<PathBuf>,
         /// Undo a run from its manifest instead (`--manifest`).
@@ -3429,6 +3436,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     } else {
         None
     };
+        confirm_plan,
     let snapshot_groups_opts = if let Command::BackfillSnapshotGroups {
         list,
         reason,
@@ -3439,6 +3447,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     {
         Some(backfill_snapshot_groups::Options::load(
             list,
+            confirm_plan: confirm_plan.clone(),
             reason.clone(),
             *apply,
             *confirm_count,
