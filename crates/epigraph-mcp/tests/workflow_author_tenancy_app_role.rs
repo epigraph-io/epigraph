@@ -23,7 +23,9 @@ use epigraph_ingest::workflow::{WorkflowExtraction, WorkflowTenancy};
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools;
 use epigraph_mcp::tools::ingestion::do_ingest_document;
-use epigraph_mcp::types::{FindAgentParams, GetAgentParams, IngestWorkflowParams};
+use epigraph_mcp::types::{
+    FindAgentParams, GetAgentParams, GetNeighborhoodParams, IngestWorkflowParams,
+};
 use rmcp::model::{CallToolResult, ContentBlock};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -199,6 +201,32 @@ fn tenancy(visibility: &str, group: Uuid) -> Option<WorkflowTenancy> {
     )
 }
 
+/// `ingest_workflow(extraction)` as `agent`: the reply, or the error message.
+async fn try_ingest_workflow_as(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    agent: Uuid,
+    extraction: WorkflowExtraction,
+    tenancy: Option<WorkflowTenancy>,
+) -> Result<serde_json::Value, String> {
+    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
+    let token = caller_token(agent);
+    tools::workflow_ingest::ingest_workflow(
+        server,
+        &viewer,
+        IngestWorkflowParams {
+            extraction,
+            tenancy,
+            embed: Some(false),
+            force_new: None,
+        },
+        Some(&token),
+    )
+    .await
+    .map(|r| json_of(&r))
+    .map_err(|e| e.message.to_string())
+}
+
 /// Ingest `extraction` as `agent`; the agents that then assert the claims of
 /// the plan it wrote, each once.
 async fn ingest_workflow_as(
@@ -208,24 +236,9 @@ async fn ingest_workflow_as(
     extraction: WorkflowExtraction,
     tenancy: Option<WorkflowTenancy>,
 ) -> Vec<Uuid> {
-    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
-    let token = caller_token(agent);
-    let out = json_of(
-        &tools::workflow_ingest::ingest_workflow(
-            server,
-            &viewer,
-            IngestWorkflowParams {
-                extraction,
-                tenancy,
-                embed: Some(false),
-                force_new: None,
-            },
-            Some(&token),
-        )
+    let out = try_ingest_workflow_as(pool, server, agent, extraction, tenancy)
         .await
-        .map_err(|e| e.message.to_string())
-        .expect("ingest_workflow"),
-    );
+        .expect("ingest_workflow");
     let workflow: Uuid = out["workflow_id"]
         .as_str()
         .unwrap_or_else(|| panic!("a workflow id: {out}"))
@@ -240,6 +253,92 @@ async fn ingest_workflow_as(
     .fetch_all(pool)
     .await
     .expect("asserting agents")
+}
+
+/// [`workflow`] with the step's operations given.
+fn workflow_with_operations(
+    canonical: &str,
+    generation: u32,
+    authors: &[&str],
+    step: &str,
+    operations: &[&str],
+) -> WorkflowExtraction {
+    let mut plan =
+        serde_json::to_value(workflow(canonical, generation, authors, step)).expect("json");
+    let slot = &mut plan["phases"][0]["steps"][0];
+    slot["operations"] = serde_json::json!(operations);
+    slot["generality"] = serde_json::json!(vec![1; operations.len()]);
+    serde_json::from_value(plan).expect("workflow extraction")
+}
+
+/// The state a private ingest left before group plans had nodes of their own:
+/// `node`'s credits are `public`'s, and `node` does not exist.
+async fn credit_the_public_node_instead(pool: &PgPool, node: Uuid, public: Uuid) {
+    assert_ne!(node, public, "CALIBRATION: the group's own node");
+    sqlx::query("UPDATE edges SET source_id = $2 WHERE source_id = $1 AND source_type = 'agent'")
+        .bind(node)
+        .bind(public)
+        .execute(pool)
+        .await
+        .expect("re-point the author edges");
+    sqlx::query("DELETE FROM agents WHERE id = $1")
+        .bind(node)
+        .execute(pool)
+        .await
+        .expect("no node of the group's yet");
+}
+
+/// What `agent` asserts, in force or retracted: each claim's text with its
+/// edge's visibility and owner group.
+async fn credits(pool: &PgPool, agent: Uuid) -> Vec<(String, String, Uuid)> {
+    sqlx::query_as(
+        "SELECT c.content, e.visibility::text, e.owner_group_id \
+           FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE e.source_id = $1 AND e.source_type = 'agent' AND e.relationship = 'asserts' \
+          ORDER BY 1, 2, 3",
+    )
+    .bind(agent)
+    .fetch_all(pool)
+    .await
+    .expect("credits")
+}
+
+/// The texts [`credits`] lists.
+async fn credited(pool: &PgPool, agent: Uuid) -> Vec<String> {
+    let credits = credits(pool, agent).await;
+    credits.into_iter().map(|(text, _, _)| text).collect()
+}
+
+/// `group`'s own node for `name`, if it has one.
+async fn group_node(pool: &PgPool, group: Uuid, name: &str) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT id FROM agents WHERE scope_group_id = $1 AND display_name = $2")
+        .bind(group)
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .expect("group node")
+}
+
+/// Every edge `agent` reads at `node`, as text.
+async fn neighborhood(pool: &PgPool, server: &EpiGraphMcpFull, agent: Uuid, node: Uuid) -> String {
+    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
+    json_of(
+        &tools::graph::get_neighborhood(
+            server,
+            &viewer,
+            GetNeighborhoodParams {
+                node_id: node.to_string(),
+                relationship: Some("asserts".to_string()),
+                direction: None,
+                limit: Some(100),
+                include_retired: None,
+            },
+        )
+        .await
+        .map_err(|e| e.message.to_string())
+        .expect("get_neighborhood"),
+    )
+    .to_string()
 }
 
 /// The one author of a plan that names one.
@@ -436,10 +535,10 @@ async fn a_groups_workflows_and_documents_share_its_author_node(pool: PgPool) {
     );
 }
 
-/// A new generation that reuses the claims of a private workflow ingested
-/// before group plans had nodes of their own keeps the public node they
-/// credit, and gets no second author for the entry. Another name with the
-/// same derived key is not that author.
+/// A claim of a private workflow ingested before group plans had nodes of
+/// their own keeps the public author it credits, and gets no second one for
+/// the entry. A claim that is new in a later generation has the group's node.
+/// Another name with the same derived key is not that author.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_new_generation_keeps_the_public_author_its_claims_credit(pool: PgPool) {
     let server = app_role_server(&pool).await;
@@ -455,43 +554,43 @@ async fn a_new_generation_keeps_the_public_author_its_claims_credit(pool: PgPool
         )
         .await,
     );
-
-    // The state an earlier private ingest left: its claims' author is the
-    // public node.
-    let step = "Legacy private step";
-    let private = |generation, name: &str| workflow("wf-author-legacy", generation, &[name], step);
+    let private = |generation, name: &str| {
+        workflow(
+            "wf-author-legacy",
+            generation,
+            &[name],
+            "Legacy private step",
+        )
+    };
+    let thesis =
+        |generation: u32| format!("Author tenancy workflow thesis wf-author-legacy {generation}");
     let scoped = only(&ingest_workflow_as(&pool, &server, member, private(0, name), None).await);
-    assert_ne!(scoped, public, "CALIBRATION: the group's own node");
-    sqlx::query("UPDATE edges SET source_id = $2 WHERE source_id = $1 AND source_type = 'agent'")
-        .bind(scoped)
-        .bind(public)
-        .execute(&pool)
-        .await
-        .expect("re-point the author edges");
-    sqlx::query("DELETE FROM agents WHERE id = $1")
-        .bind(scoped)
-        .execute(&pool)
-        .await
-        .expect("no node of the group's yet");
+    credit_the_public_node_instead(&pool, scoped, public).await;
+    let before = credits(&pool, public).await;
 
-    let kept = ingest_workflow_as(&pool, &server, member, private(1, name), None).await;
+    // Every claim is credited already: the group gets no node for the name.
+    let mut same = private(1, name);
+    same.thesis = private(0, name).thesis;
     assert_eq!(
-        kept,
-        [public],
-        "the author the claims credit, and no second"
+        ingest_workflow_as(&pool, &server, member, same, None).await,
+        [public]
     );
+    assert_eq!(group_node(&pool, group, name).await, None);
 
-    let mut both =
-        ingest_workflow_as(&pool, &server, member, private(2, "Eva M\u{f6}ller"), None).await;
-    both.retain(|id| *id != public);
-    let other = only(&both);
-    let (scope, stored): (Option<Uuid>, String) =
-        sqlx::query_as("SELECT scope_group_id, display_name FROM agents WHERE id = $1")
-            .bind(other)
-            .fetch_one(&pool)
-            .await
-            .expect("the other author");
-    assert_eq!((scope, stored.as_str()), (Some(group), "Eva M\u{f6}ller"));
+    // One claim is new: the group's node has that one only.
+    let authors = ingest_workflow_as(&pool, &server, member, private(2, name), None).await;
+    let own = group_node(&pool, group, name).await.expect("a node");
+    let mut expected = vec![public, own];
+    expected.sort_unstable();
+    assert_eq!(authors, expected);
+    assert_eq!(credited(&pool, own).await, [thesis(2)]);
+
+    // The other name is no author of the public node's claims: it has its own
+    // node on all four.
+    let other_name = "Eva M\u{f6}ller";
+    ingest_workflow_as(&pool, &server, member, private(3, other_name), None).await;
+    let other = group_node(&pool, group, other_name).await.expect("a node");
+    assert_eq!(credits(&pool, other).await.len(), 4);
 
     // A retracted credit is still that author's: a later generation gets no
     // second node to restate it with.
@@ -502,10 +601,240 @@ async fn a_new_generation_keeps_the_public_author_its_claims_credit(pool: PgPool
     .execute(&pool)
     .await
     .expect("retract");
-    let after = ingest_workflow_as(&pool, &server, member, private(3, name), None).await;
-    let mut expected = vec![public, other];
-    expected.sort_unstable();
-    assert_eq!(after, expected);
+    ingest_workflow_as(&pool, &server, member, private(4, name), None).await;
+    assert_eq!(credited(&pool, own).await, [thesis(2), thesis(4)]);
+
+    // A renamed node is known by the name it was registered under and by the
+    // one it has.
+    sqlx::query("UPDATE agents SET display_name = $2 WHERE id = $1")
+        .bind(public)
+        .bind("Eva M\u{e5}ller")
+        .execute(&pool)
+        .await
+        .expect("rename");
+    ingest_workflow_as(&pool, &server, member, private(5, name), None).await;
+    assert_eq!(
+        credited(&pool, own).await,
+        [thesis(2), thesis(4), thesis(5)]
+    );
+    ingest_workflow_as(&pool, &server, member, private(6, "Eva M\u{e5}ller"), None).await;
+    let renamed = group_node(&pool, group, "Eva M\u{e5}ller")
+        .await
+        .expect("a node");
+    assert_eq!(credited(&pool, renamed).await, [thesis(6)]);
+
+    assert_eq!(
+        credits(&pool, public).await,
+        before,
+        "no generation gave the public node another credit"
+    );
+}
+
+/// The public node a group plan keeps on one claim is kept on that claim
+/// only. The plan's other claims have the group's node, a public operation
+/// somebody else wrote too: neither a new workflow of the group nor the next
+/// generation of the old one adds anything a stranger can read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_kept_public_author_gets_no_edge_from_a_private_plan(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "wf-author-kept").await;
+    let (stranger, strangers) = fixture::seed_agent_with_group(&pool, "wf-author-kept-else").await;
+    let name = "Tamsin Orrery-Planner";
+    let public = only(
+        &ingest_workflow_as(
+            &pool,
+            &server,
+            member,
+            workflow("wf-author-kept-open", 0, &[name], "Kept open step"),
+            tenancy("public", group),
+        )
+        .await,
+    );
+    let (private_op, public_op) = ("Kept private operation", "Kept public operation");
+    let old = workflow_with_operations(
+        "wf-author-kept-old",
+        0,
+        &[name],
+        "Kept old step",
+        &[private_op],
+    );
+    let old = only(&ingest_workflow_as(&pool, &server, member, old, None).await);
+    credit_the_public_node_instead(&pool, old, public).await;
+    ingest_workflow_as(
+        &pool,
+        &server,
+        stranger,
+        workflow_with_operations(
+            "wf-author-kept-else",
+            0,
+            &["Somebody Else-Planner"],
+            "Kept other step",
+            &[public_op],
+        ),
+        tenancy("public", strangers),
+    )
+    .await;
+
+    let before = credits(&pool, public).await;
+    let read_before = neighborhood(&pool, &server, stranger, public).await;
+    for (canonical, generation) in [("wf-author-kept-new", 0), ("wf-author-kept-old", 1)] {
+        let plan = workflow_with_operations(
+            canonical,
+            generation,
+            &[name],
+            &format!("{canonical} later step"),
+            &[private_op, public_op],
+        );
+        ingest_workflow_as(&pool, &server, member, plan, None).await;
+        assert_eq!(credits(&pool, public).await, before, "{canonical}");
+        assert_eq!(
+            neighborhood(&pool, &server, stranger, public).await,
+            read_before,
+            "{canonical}: what a stranger reads of the public author"
+        );
+        let own = group_node(&pool, group, name).await.expect("a node");
+        let owned = credits(&pool, own).await;
+        assert!(
+            owned
+                .iter()
+                .all(|(_, visibility, owner)| visibility == "group" && *owner == group),
+            "{canonical}: {owned:?}"
+        );
+        let texts: Vec<&str> = owned.iter().map(|(text, _, _)| text.as_str()).collect();
+        assert!(texts.contains(&public_op), "{canonical}: {texts:?}");
+        assert!(!texts.contains(&private_op), "{canonical}: {texts:?}");
+    }
+}
+
+/// Only the plan's own group's credit keeps the public node: a writer of two
+/// groups who reuses, in one, an operation the other credits to it gets the
+/// first group's node there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_groups_credit_does_not_keep_the_public_author(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (human, own) = fixture::seed_human_operator(&pool, "wf-author-two-groups").await;
+    let team = fixture::verb_team_group(&pool, "wf-author-two-groups-team", human).await;
+    let name = "Tamsin Orrery-Planner";
+    let operation = "Two groups operation";
+    let public = only(
+        &ingest_workflow_as(
+            &pool,
+            &server,
+            human,
+            workflow("wf-author-two-open", 0, &[name], "Two groups open step"),
+            tenancy("public", own),
+        )
+        .await,
+    );
+    let plan = |canonical: &str| {
+        workflow_with_operations(
+            canonical,
+            0,
+            &[name],
+            &format!("{canonical} step"),
+            &[operation],
+        )
+    };
+    let node = only(
+        &ingest_workflow_as(
+            &pool,
+            &server,
+            human,
+            plan("wf-author-two-team"),
+            tenancy("group", team),
+        )
+        .await,
+    );
+    credit_the_public_node_instead(&pool, node, public).await;
+
+    ingest_workflow_as(
+        &pool,
+        &server,
+        human,
+        plan("wf-author-two-own"),
+        tenancy("group", own),
+    )
+    .await;
+    let node = group_node(&pool, own, name).await.expect("a node");
+    assert!(
+        credited(&pool, node).await.contains(&operation.to_string()),
+        "the operation has the plan's own author"
+    );
+}
+
+/// Only an `asserts` edge is a credit, and only on a claim of the plan.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_edge_or_another_claim_does_not_keep_the_public_author(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "wf-author-other-edge").await;
+    let name = "Tamsin Orrery-Planner";
+    let public = only(
+        &ingest_workflow_as(
+            &pool,
+            &server,
+            member,
+            workflow("wf-author-edge-open", 0, &[name], "Other edge open step"),
+            tenancy("public", group),
+        )
+        .await,
+    );
+    // The group credits the public node with an unrelated workflow's claims.
+    let elsewhere = only(
+        &ingest_workflow_as(
+            &pool,
+            &server,
+            member,
+            workflow("wf-author-edge-old", 0, &[name], "Other edge old step"),
+            None,
+        )
+        .await,
+    );
+    credit_the_public_node_instead(&pool, elsewhere, public).await;
+    // It is related to an operation the plan reuses, but does not assert it.
+    let operation = "Other edge operation";
+    let plan = |canonical: &str, authors: &[&str]| {
+        workflow_with_operations(
+            canonical,
+            0,
+            authors,
+            &format!("{canonical} step"),
+            &[operation],
+        )
+    };
+    ingest_workflow_as(
+        &pool,
+        &server,
+        member,
+        plan("wf-author-edge-operation", &[]),
+        None,
+    )
+    .await;
+    let owner: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         SELECT $1, 'agent', id, 'claim', 'reviewed' FROM claims WHERE content = $2 \
+         RETURNING owner_group_id",
+    )
+    .bind(public)
+    .bind(operation)
+    .fetch_one(&pool)
+    .await
+    .expect("another edge");
+    assert_eq!(owner, group, "CALIBRATION: the edge is the group's");
+
+    let before = credits(&pool, public).await;
+    let authors = ingest_workflow_as(
+        &pool,
+        &server,
+        member,
+        plan("wf-author-edge-new", &[name]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        authors,
+        [group_node(&pool, group, name).await.expect("a node")]
+    );
+    assert_eq!(credits(&pool, public).await, before);
 }
 
 /// An operation is one claim for every plan that states it, so a new private

@@ -829,43 +829,56 @@ struct GroupAuthor<'a> {
     public: Option<epigraph_core::Agent>,
 }
 
-/// The nodes of a GROUP plan's authors, by author index: the group's own
-/// (migration 405), the same node a document ingest into that group finds for
-/// the name, created without an `agent.registered` event. A public node, or an
-/// event, would show every reader the name.
+/// The nodes a group plan's `asserts` edges start from.
+#[derive(Default)]
+struct GroupAuthorNodes {
+    /// By author index: the group's own node.
+    own: HashMap<usize, Uuid>,
+    /// By author index and claim: the public node the group already credits
+    /// with that claim.
+    kept: HashMap<(usize, Uuid), Uuid>,
+}
+
+/// The nodes of a GROUP plan's authors: the group's own (migration 405), the
+/// same node a document ingest into that group finds for the name, created
+/// without an `agent.registered` event. A public node, or an event, would show
+/// every reader the name.
 ///
-/// The exception is a public node of this name that one of the group's claims
-/// in the plan already credits: a new generation that reuses the claims of a workflow
-/// ingested before group plans had nodes of their own keeps its author, and
-/// gets no second one for the same entry.
+/// The exception is decided claim by claim: a claim the group already credits
+/// to a public node of this name keeps that author, and gets no second one for
+/// the same entry. That is the state of a workflow ingested before group plans
+/// had nodes of their own. The credit exists, so keeping it writes no edge;
+/// every other claim of the plan, a public one above all, gets the group's
+/// node, whose edges are the group's. An author whose claims are all credited
+/// needs no node.
+///
+/// A name is all there is to go by, so a different person of the same name is
+/// still taken for the public node, on the claims already credited to it only.
 async fn group_author_nodes(
     conn: &mut sqlx::PgConnection,
     caller: &epigraph_db::visibility::Viewer,
     group: Uuid,
     plan: &IngestPlan,
     authors: &[GroupAuthor<'_>],
-) -> Result<HashMap<usize, Uuid>, IngestExecutorError> {
+) -> Result<GroupAuthorNodes, IngestExecutorError> {
     let claims: Vec<Uuid> = plan.claims.iter().map(|c| c.id).collect();
-    let mut nodes = HashMap::with_capacity(authors.len());
+    let mut nodes = GroupAuthorNodes::default();
     let mut missing: Vec<&GroupAuthor<'_>> = Vec::new();
     for author in authors {
-        let kept = match &author.public {
-            Some(public) => {
-                credited_public_node(&mut *conn, caller, group, public, author.name, &claims)
-                    .await?
-                    .then(|| Uuid::from(public.id))
+        if let Some(public) = &author.public {
+            let credited =
+                claims_crediting(&mut *conn, caller, group, public, author.name, &claims).await?;
+            let covered = claims.iter().all(|c| credited.contains(c));
+            for claim in credited {
+                nodes.kept.insert((author.idx, claim), public.id.into());
             }
-            None => None,
-        };
-        let node = match kept {
-            Some(id) => Some(id),
-            None => {
-                IngestAuthorRepository::group_name_node_conn(&mut *conn, group, author.name).await?
+            if covered {
+                continue;
             }
-        };
-        match node {
+        }
+        match IngestAuthorRepository::group_name_node_conn(&mut *conn, group, author.name).await? {
             Some(id) => {
-                nodes.insert(author.idx, id);
+                nodes.own.insert(author.idx, id);
             }
             None => missing.push(author),
         }
@@ -890,41 +903,45 @@ async fn group_author_nodes(
                     .await?
             }
         };
-        nodes.insert(author.idx, id);
+        nodes.own.insert(author.idx, id);
     }
     Ok(nodes)
 }
 
-/// Whether `public` is a node for `name`, by the name it has or was registered
-/// under (its key is one key for several names), and an author of one of
-/// `group`'s own among `claims`. A retracted authorship counts: a second node
-/// would restate it. Authorship of a public claim the plan reuses does not: an
-/// operation is one claim for every plan that states it.
-async fn credited_public_node(
+/// Those of `claims` whose author `public` is by a credit of `group`'s own,
+/// when `public` is a node for `name`, by the name it has or was registered
+/// under (its key is one key for several names); else none.
+///
+/// A retracted credit counts, on purpose: a step that evolved closes its
+/// edges, and a second node would restate what was retracted. A public claim's
+/// credit does not: an operation is one claim for every plan that states it.
+async fn claims_crediting(
     conn: &mut sqlx::PgConnection,
     caller: &epigraph_db::visibility::Viewer,
     group: Uuid,
     public: &epigraph_core::Agent,
     name: &str,
     claims: &[Uuid],
-) -> Result<bool, IngestExecutorError> {
+) -> Result<Vec<Uuid>, IngestExecutorError> {
     let id = Uuid::from(public.id);
-    if !IngestAuthorRepository::asserts_in_group_conn(&mut *conn, caller, id, claims, group).await?
-    {
-        return Ok(false);
+    let credited =
+        IngestAuthorRepository::asserted_in_group_conn(&mut *conn, caller, id, claims, group)
+            .await?;
+    if credited.is_empty() {
+        return Ok(credited);
     }
     let identity = author_name_identity(name);
-    if public
-        .display_name
-        .as_deref()
-        .map(author_name_identity)
-        .as_ref()
-        == Some(&identity)
-    {
-        return Ok(true);
+    let is_name =
+        |stored: Option<&str>| stored.map(author_name_identity).as_ref() == Some(&identity);
+    if is_name(public.display_name.as_deref()) {
+        return Ok(credited);
     }
     let registered = IngestAuthorRepository::registered_name_conn(&mut *conn, id).await?;
-    Ok(registered.as_deref().map(author_name_identity).as_ref() == Some(&identity))
+    Ok(if is_name(registered.as_deref()) {
+        credited
+    } else {
+        Vec::new()
+    })
 }
 
 /// The walk both entry points share. `caller` is `None` only for
@@ -1260,8 +1277,9 @@ async fn execute_plan(
                 IngestExecutorError::AgentCreation(format!("system-agent registry read: {e}"))
             })?
     };
-    // A group plan's authors are its group's own nodes; a public plan's are the
-    // public nodes under the name's key, as before. `decl`, not the caller's
+    // A group plan's authors are its group's own nodes, except on a claim the
+    // group already credits to the public one; a public plan's are the public
+    // nodes under the name's key, as before. `decl`, not the caller's
     // declaration: an undeclared new workflow is private too.
     if decl.visibility_bind().is_none() {
         return Err(IngestExecutorError::AgentCreation(
@@ -1320,12 +1338,14 @@ async fn execute_plan(
         };
         author_agent_map.insert(idx, agent_uuid);
     }
+    let mut kept_authors: HashMap<(usize, Uuid), Uuid> = HashMap::new();
     if let Some(group) = author_group {
         // A group plan always has a caller: the caller-less entry point
         // declares public, and a group it would inherit is refused above.
         let caller = caller.ok_or(IngestExecutorError::CallerUnidentified)?;
-        author_agent_map
-            .extend(group_author_nodes(&mut *conn, caller, group, plan, &group_authors).await?);
+        let nodes = group_author_nodes(&mut *conn, caller, group, plan, &group_authors).await?;
+        author_agent_map.extend(nodes.own);
+        kept_authors = nodes.kept;
     }
 
     // ── 5. Walk planned claims: dedup-by-id ─────────────────────────────
@@ -1612,7 +1632,10 @@ async fn execute_plan(
     for edge in &plan.edges {
         let (src, src_type) = if edge.source_type == "author_placeholder" {
             let idx = edge.properties["author_index"].as_u64().unwrap_or(0) as usize;
-            let Some(&agent_uuid) = author_agent_map.get(&idx) else {
+            let Some(&agent_uuid) = kept_authors
+                .get(&(idx, edge.target_id))
+                .or_else(|| author_agent_map.get(&idx))
+            else {
                 continue;
             };
             (agent_uuid, "agent".to_string())

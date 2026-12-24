@@ -170,10 +170,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // untenanted: the name a public agent was registered under, compared with
     // the plan's own spelling and never output. The credit read beside it
-    // (`asserts_in_group_conn`) is viewed.
+    // (`asserted_in_group_conn`) is viewed.
     (
         "workflow.rs",
-        "credited_public_node",
+        "claims_crediting",
         &["IngestAuthorRepository::registered_name_conn"],
     ),
     // session
@@ -295,7 +295,7 @@ fn the_per_call_scanner_sees_the_whole_executor_viewer_surface() {
             // The walk's two `Option<&Viewer>` fns.
             ("workflow.rs", "already_ingested_result"),
             // A group plan's authors.
-            ("workflow.rs", "credited_public_node"),
+            ("workflow.rs", "claims_crediting"),
             ("workflow.rs", "execute_plan"),
             ("workflow.rs", "execute_workflow_ingest_plan_in_group"),
             ("workflow.rs", "group_author_nodes"),

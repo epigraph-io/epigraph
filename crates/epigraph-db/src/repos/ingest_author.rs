@@ -193,37 +193,39 @@ impl IngestAuthorRepository {
         .await?)
     }
 
-    /// Whether `agent` is, or ever was, recorded as the author of one of
-    /// `claims` by an edge of `group`'s (an `asserts` edge, in force or
-    /// retracted) as `viewer` sees it. A public claim's author edge is not the
-    /// group's, so authorship of a public claim does not count.
+    /// Those of `claims` that an edge of `group`'s credits `agent` with (an
+    /// `asserts` edge), as `viewer` sees it. A public claim's author edge is
+    /// not the group's, so authorship of a public claim does not count.
+    ///
+    /// A retracted credit counts, on purpose: an evolved step closes its
+    /// edges, and the edge writer never writes a closed one again.
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the read fails.
-    pub async fn asserts_in_group_conn(
+    pub async fn asserted_in_group_conn(
         conn: &mut sqlx::PgConnection,
         viewer: &Viewer,
         agent: Uuid,
         claims: &[Uuid],
         group: Uuid,
-    ) -> Result<bool, DbError> {
+    ) -> Result<Vec<Uuid>, DbError> {
         let sql = viewer.splice(
-            "SELECT EXISTS (SELECT 1 FROM edges e \
+            "SELECT DISTINCT e.target_id FROM edges e \
                WHERE e.source_id = $1 AND e.source_type = 'agent' \
                  AND e.target_id = ANY($2::uuid[]) AND e.target_type = 'claim' \
                  AND e.relationship = 'asserts' \
                  AND e.visibility = 'group' AND e.owner_group_id = $3 \
-                 /* {EDGE_VISIBILITY:e} */)",
+                 /* {EDGE_VISIBILITY:e} */",
             4,
         );
-        let mut q = sqlx::query_scalar::<_, bool>(&sql)
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
             .bind(agent)
             .bind(claims)
             .bind(group);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        Ok(q.fetch_one(&mut *conn).await?)
+        Ok(q.fetch_all(&mut *conn).await?)
     }
 
     /// `group`'s own node for an author known by name only, if it has one: the
