@@ -1439,6 +1439,14 @@ async fn verify_covers_the_early_definers_and_the_118_grants(pool: PgPool) {
             "verify must name {name}; stderr:\n{stderr}"
         );
     }
+    // And the migration that re-owns each, not another one.
+    for version in ["074", "077", "106"] {
+        assert!(
+            stderr.contains(&format!("Re-apply {version}'s ALTER FUNCTION")),
+            "verify must point at {version}; stderr:\n{stderr}"
+        );
+    }
+    assert!(!stderr.contains("Re-apply 070"), "stderr:\n{stderr}");
     own(&pool, &definers, "epigraph_maintenance").await;
     // The round trip dropped the application role's grants with its ownership.
     let (code, stderr) = run_backfill(&pool, &["verify"]).await;

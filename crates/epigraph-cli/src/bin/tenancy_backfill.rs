@@ -3831,8 +3831,9 @@ async fn verify_identity_attestor_isolation(
     Ok(faults.len())
 }
 
-/// [`DEFINER_FUNCTIONS`] plus every [`DEFERRED_DEFINER_FUNCTIONS`] entry that
-/// actually EXISTS on this database.
+/// [`DEFINER_FUNCTIONS`] (all installed by 070) plus every
+/// [`DEFERRED_DEFINER_FUNCTIONS`] entry that actually EXISTS on this database,
+/// each with the migration a FAIL should name.
 ///
 /// Presence is read from `pg_proc`, not from `_sqlx_migrations`: a database can
 /// hold the function without the bookkeeping row (a deleted version row after a
@@ -3843,9 +3844,9 @@ async fn verify_identity_attestor_isolation(
 /// A skipped entry is announced on stderr rather than dropped silently: an
 /// operator reading a green `verify` must be able to tell "checked and passed"
 /// from "not checked yet".
-async fn applicable_definer_functions(pool: &PgPool) -> anyhow::Result<Vec<String>> {
-    let mut out: Vec<String> = DEFINER_FUNCTIONS.iter().map(|s| (*s).to_string()).collect();
-    for (name, version) in DEFERRED_DEFINER_FUNCTIONS {
+async fn applicable_definer_functions(pool: &PgPool) -> anyhow::Result<Vec<(&'static str, i64)>> {
+    let mut out: Vec<(&'static str, i64)> = DEFINER_FUNCTIONS.iter().map(|f| (*f, 70)).collect();
+    for &(name, version) in DEFERRED_DEFINER_FUNCTIONS {
         let present: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_proc p
                               JOIN pg_namespace n ON n.oid = p.pronamespace
@@ -3855,7 +3856,7 @@ async fn applicable_definer_functions(pool: &PgPool) -> anyhow::Result<Vec<Strin
         .fetch_one(pool)
         .await?;
         if present {
-            out.push((*name).to_string());
+            out.push((name, version));
         } else {
             eprintln!(
                 "NOTE: skipping the ownership check for public.{name} — the function does not \
@@ -3870,7 +3871,8 @@ async fn applicable_definer_functions(pool: &PgPool) -> anyhow::Result<Vec<Strin
     Ok(out)
 }
 
-/// Assert that migrations 070/086 actually re-owned their `SECURITY DEFINER`
+/// Assert that the migrations in [`DEFINER_FUNCTIONS`] and
+/// [`DEFERRED_DEFINER_FUNCTIONS`] actually re-owned their `SECURITY DEFINER`
 /// bodies. Returns the number of failing checks.
 ///
 /// # Why this is a `verify` check and not a migration assertion
@@ -3931,16 +3933,17 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
     if !role_exists {
         eprintln!(
             "FAIL: role '{MAINTENANCE_ROLE}' does not exist. Migration 060 only RAISE NOTICEs \
-             when the migration role lacks CREATEROLE, and 070 and 086 then SKIP their \
-             ALTER FUNCTION ... OWNER TO, so both migrations reported success with the \
-             control absent. This branch returns BEFORE the per-function checks below, so \
-             none of them ran. Provision the role out of band and re-apply 070 and 086."
+             when the migration role lacks CREATEROLE, and every later migration that re-owns \
+             a SECURITY DEFINER function to it then SKIPS its ALTER FUNCTION ... OWNER TO and \
+             still reports success. This branch returns BEFORE the per-function checks below, \
+             so none of them ran. Provision the role out of band and re-run verify, which \
+             then names each function to re-own."
         );
         return Ok(1);
     }
 
     let mut failures = 0usize;
-    for f in &applicable_definer_functions(pool).await? {
+    for (f, version) in applicable_definer_functions(pool).await? {
         // ==============================================================
         // THE PREDICATE IS `pg_has_role(owner, epigraph_maintenance,
         // MEMBER)`, NOT `rolname = 'epigraph_maintenance'`.
@@ -3985,24 +3988,34 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
                 failures += 1;
                 eprintln!(
                     "FAIL: SECURITY DEFINER function public.{f} does not exist. \
-                     Apply migrations 070 and 086 before running this."
+                     Apply migration {version:03}, which installs it, before running this."
                 );
             }
             Some((_, true)) => {}
             // 251: the ledger's helper belongs to the ledger's owner, which no
             // login can act as; `verify_bba_guard_owner` checks it in full.
             Some((rolname, false))
-                if rolname == LEDGER_OWNER_ROLE && LEDGER_OWNED_DEFINERS.contains(&f.as_str()) => {}
+                if rolname == LEDGER_OWNER_ROLE && LEDGER_OWNED_DEFINERS.contains(&f) => {}
             Some((rolname, false)) => {
                 failures += 1;
+                let stake = match version {
+                    70 => {
+                        " For 070's bodies that stamps a private endpoint PUBLIC (arm (b) of \
+                         the tenancy derivation)."
+                    }
+                    86 => {
+                        " For 086's read helper that degrades the read-side suppression \
+                         control it backs."
+                    }
+                    _ => "",
+                };
                 eprintln!(
                     "FAIL: public.{f} is owned by '{rolname}', which is not a member of \
-                     '{MAINTENANCE_ROLE}'. Migrations 070/086 skip their ALTER FUNCTION \
-                     when the role is absent (060 only NOTICEs on insufficient_privilege), so \
-                     this is a SILENT no-op: 070's bodies become RLS-filtered at PR-17 -- arm \
-                     (b) then stamps a private endpoint PUBLIC -- and 086's read helper returns \
-                     fewer rows with no error, which degrades the read-side suppression control \
-                     it backs. Re-apply 070 and 086 with the role provisioned."
+                     '{MAINTENANCE_ROLE}'. Migration {version:03} re-owns it only when the role \
+                     exists (060 only NOTICEs on insufficient_privilege), so without the role \
+                     that is a SILENT no-op. The body then runs with that owner's rights, and \
+                     row security can filter what it reads with no error.{stake} Re-apply \
+                     {version:03}'s ALTER FUNCTION ... OWNER TO with the role provisioned."
                 );
             }
         }
