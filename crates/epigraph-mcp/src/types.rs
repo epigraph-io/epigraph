@@ -28,12 +28,8 @@ macro_rules! novelty_threshold_doc {
              corroboration.refused says why. A match in [threshold, 0.15) still inserts but \
              is labeled 'near-duplicate'. Set to 0.0 to always insert (escape hatch) — the \
              0.15 near-duplicate label still applies. Not needed for recurring status \
-             reports: a claim labelled status or telemetry, the generic status labels, or \
-             with one of the legacy product labels gen-status, generator-summary, \
-             review-status, revise-status, research-scan, norcal-rfp-gen-status, \
-             norcal-rfp-review-status, norcal-rfp-revise-status, norcal-rfp-dedup-status, \
-             grant-gen-status, grant-run-status, grant-dedup-status or journal-status (kept \
-             until their reporters relabel to status) is never deduplicated by this gate \
+             reports: a claim labelled status or telemetry (exact match, any other labels \
+             alongside) is never deduplicated by this gate \
              (as if 0.0 were passed), so successive runs that differ only in numbers and \
              dates each persist as their own claim."
         )
