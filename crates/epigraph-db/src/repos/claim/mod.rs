@@ -4892,38 +4892,9 @@ impl ClaimRepository {
         .map(|page| page.hits)
     }
 
-    /// [`Self::search_by_embedding_since_conn`] over `space`'s vectors. The
-    /// query vector must be from the same space.
-    ///
-    /// # Errors
-    /// As [`Self::search_by_embedding_since`].
-    #[allow(clippy::too_many_arguments)]
-    pub async fn search_by_embedding_in_space_since_conn(
-        conn: &mut sqlx::PgConnection,
-        viewer: &crate::visibility::Viewer,
-        space: &StoredSpace,
-        query_embedding_pgvector: &str,
-        limit: i64,
-        paper_doi_filter: Option<&str>,
-        since: Option<DateTime<Utc>>,
-        scope: EmbeddingSeedScope,
-    ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
-        Self::search_by_embedding_from(
-            conn,
-            viewer,
-            VectorSource::Space(space),
-            query_embedding_pgvector,
-            limit,
-            paper_doi_filter,
-            since,
-            scope,
-        )
-        .await
-        .map(|page| page.hits)
-    }
-
-    /// [`Self::search_by_embedding_since_conn`], or its `space` form when one
-    /// is given (`dim` then selects nothing), returning the page together with
+    /// [`Self::search_by_embedding_since_conn`], or the same search over
+    /// `space`'s vectors when one is given (`dim` then selects nothing, and the
+    /// query vector must be from that space), returning the page together with
     /// whether its exact retry timed out ([`EmbeddingPage`]), for a caller that
     /// reports how complete the page is (backlog 8c511f13).
     ///
