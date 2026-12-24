@@ -115,7 +115,9 @@ limit, and so does `maintain_themes.py`, which calls them:
 caller can write, and a batch that also holds another group's public claim is
 refused whole (403), so use the `assign_unthemed_themes` CLI for the corpus.
 `/recompute-centroids` answers 501: run `recompute_theme_centroids --apply` on the
-maintenance DSN after `maintain_themes.py`.
+maintenance DSN after `maintain_themes.py`, whatever that script returned (it exits
+1 when a reassignment was refused, with its other changes written), and report its
+exit code afterwards.
 
 Pass the DSN in the environment, never on the command line: argv is visible to
 every user through `ps`.

@@ -35,6 +35,10 @@ Phase 3 recomputes nothing. A centroid averages every member claim, private
         recompute_theme_centroids            # dry run: counts per theme
         recompute_theme_centroids --apply
 
+    Run it whatever this script returned, and report this script's exit code
+    afterwards. Exit 1 means that a reassignment was refused or failed; the other
+    changes are written, so the centroids need the recompute all the same.
+
 Usage:
     python3 scripts/maintain_themes.py [--dry-run] [--api-url URL]
 
