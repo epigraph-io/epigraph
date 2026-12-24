@@ -398,3 +398,62 @@ async fn listing_a_privatized_claims_challenges_is_no_existence_oracle(
         "a privatized claim's challenges answer a non-member exactly as a random id does"
     );
 }
+
+/// A challenge repeated word for word while the first is open is 409
+/// `duplicate_challenge`, naming the open one, with nothing written; two sent
+/// at once land one row. Another type, another wording and another challenger
+/// are challenges of their own, and once the first is withdrawn the same words
+/// may be filed again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_exact_duplicate_of_an_open_challenge_is_409(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let post = |agent: Uuid, body: Value| post_as(&w, agent, &["claims:write"], w.public, body);
+
+    let (a, b) = tokio::join!(
+        post(w.stranger, body_as(w.stranger)),
+        post(w.stranger, body_as(w.stranger))
+    );
+    let (landed, refused) = if a.0 == 201 { (a, b) } else { (b, a) };
+    assert_eq!((landed.0, refused.0), (201, 409), "{landed:?} {refused:?}");
+    let landed: Value = serde_json::from_str(&landed.1).expect("json");
+    let refused: Value = serde_json::from_str(&refused.1).expect("json");
+    assert_eq!(refused["error"], "duplicate_challenge", "{refused}");
+    assert_eq!(
+        refused["details"]["challenge_id"], landed["id"],
+        "{refused}"
+    );
+    assert_eq!(rows(&w, w.public).await.len(), 1, "one row");
+
+    let other_type = json!({
+        "challenge_type": "outdated_evidence",
+        "explanation": body_as(w.stranger)["explanation"],
+    });
+    let other_words = json!({
+        "challenge_type": "factual_error",
+        "explanation": "the cited figure contradicts its own source, twice",
+    });
+    for (agent, body, what) in [
+        (w.stranger, other_type, "another type"),
+        (w.stranger, other_words, "another wording"),
+        (w.owner, body_as(w.owner), "another challenger"),
+    ] {
+        let (status, text) = post(agent, body).await;
+        assert_eq!(status, 201, "{what}: {text}");
+    }
+
+    // Under review it is still open; withdrawn it is not.
+    let first: Uuid = landed["id"].as_str().expect("id").parse().expect("uuid");
+    for (state, expected) in [("under_review", 409), ("withdrawn", 201)] {
+        sqlx::query("UPDATE challenges SET state = $2 WHERE id = $1")
+            .bind(first)
+            .bind(state)
+            .execute(&w.pool)
+            .await
+            .expect("set the state");
+        let (status, text) = post(w.stranger, body_as(w.stranger)).await;
+        assert_eq!(status, expected, "the first is {state}: {text}");
+    }
+}
