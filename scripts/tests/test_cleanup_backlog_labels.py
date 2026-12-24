@@ -137,7 +137,7 @@ class _Resp:
 
 def _item(claim_id, **fields):
     return {"id": claim_id, "content": f"text of {claim_id[:8]}", "is_current": True,
-            "supersedes": None, **fields}
+            "supersedes": None, "created_at": "2026-01-01T00:00:00Z", **fields}
 
 
 class CleanupMainTests(unittest.TestCase):
@@ -151,12 +151,13 @@ class CleanupMainTests(unittest.TestCase):
         os.chdir(self._old_cwd)
         self._tmp.cleanup()
 
-    def _run(self, argv, backlog, resolved, retirements=None, refuse=()):
+    def _run(self, argv, backlog, resolved, retirements=None, refuse=(), updated=None):
         """Run main(); return (exit code, ids PATCHed, report sections).
 
         `retirements` maps a claim id to its typed retirement record (None: the
         claim has none), or to an HTTP status its GET is refused with; `refuse`
-        names the ids whose PATCH answers 403."""
+        names the ids whose PATCH answers 403; `updated` maps an id to its
+        updated_at (default: the time every claim here was created)."""
         patched = []
 
         def refused(method, url, status):
@@ -167,10 +168,12 @@ class CleanupMainTests(unittest.TestCase):
 
         def get(url, params=None, headers=None, timeout=None):
             if not url.endswith("/claims/by-labels"):
-                record = retirements[url.rsplit("/", 1)[1]]
+                claim_id = url.rsplit("/", 1)[1]
+                row = {"updated_at": (updated or {}).get(claim_id, "2026-01-01T00:00:00Z")}
+                record = (retirements or {}).get(claim_id)
                 if isinstance(record, int):
                     raise refused("GET", url, record)
-                return _Resp({"retirement": record} if record else {})
+                return _Resp({**row, "retirement": record} if record else row)
             return _Resp({"backlog": backlog, "resolved": resolved}[params["labels"]])
 
         def patch(url, json=None, headers=None, timeout=None):
@@ -197,7 +200,7 @@ class CleanupMainTests(unittest.TestCase):
     def test_only_a_stated_resolution_closes_an_item(self):
         for content, closed in [
             (f"Resolves {B1}: done", [B1]),
-            (f"Resolves {B1[:8]}: fixes the parser; the rest is filed as {B2[:8]}", [B1]),
+            (f"Resolves {B1[:8]}: fixes the parser; the rest is filed as {B2[:8]}", []),
             (f"Does not resolve {B2[:8]}", []),
             (f"Resolves the k-means portion of {B2[:8]}; the rest is open", []),
         ]:
@@ -208,6 +211,38 @@ class CleanupMainTests(unittest.TestCase):
                 self.assertEqual((rc, patched), (0, closed))
                 review = sections["Needs review — no single clear resolution"]
                 self.assertEqual(f"### `{B2}`" in review, B2[:8] in content)
+
+    def test_a_retracted_resolution_claim_closes_nothing(self):
+        rc, patched, sections = self._run(
+            ["--apply"], [_item(B1)], [_item(R1, content=f"Resolves {B1}", is_current=False)]
+        )
+        self.assertEqual((rc, patched), (0, []))
+        self.assertIn(B1, sections["Still open"])
+
+    def test_an_item_changed_after_the_resolution_claim_goes_to_review(self):
+        rc, patched, sections = self._run(
+            ["--apply"], [_item(B1)], [_item(R1, content=f"Resolves {B1}")],
+            updated={B1: "2026-01-02T00:00:00Z"},
+        )
+        self.assertEqual((rc, patched), (0, []))
+        review = sections["Needs review — no single clear resolution"]
+        self.assertIn(f"### `{B1}`", review)
+        self.assertIn("may have been reopened", review)
+
+    def test_a_resolution_naming_an_old_version_names_the_open_successor(self):
+        backlog = [_item(B1, is_current=False), _item(B2), _item(B3, is_current=False)]
+        rc, patched, sections = self._run(
+            ["--apply"], backlog, [_item(R1, content=f"Resolves {B1}")],
+            {B1: {"kind": "revision", "retired_into": B2},
+             B3: {"kind": "revision", "retired_into": B2}},
+        )
+        self.assertEqual((rc, patched), (0, [B1, B3]))
+        line, = [ln for ln in
+                 sections["Needs review — resolution names an old version"].splitlines() if ln]
+        self.assertEqual(
+            line, f"- `{B2}` is open; its old version `{B1}` is named by `{R1}`"
+        )
+        self.assertIn(B2, sections["Still open"])
 
     def test_a_superseded_item_is_patched_and_a_dedup_mark_is_not(self):
         # The row shapes the API returns: a replaced original carries no

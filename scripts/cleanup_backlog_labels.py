@@ -11,9 +11,11 @@ Walks every [backlog] claim, looks for a downstream resolution signal:
     way (a duplicate, a merge, a retraction, no record) goes to needs-review.
 
 Auto-patches unambiguous matches; buckets ambiguous ones (multiple resolution
-claims with conflicting narratives, prefix collisions among backlog UUIDs, or an
-item that is only named near a resolution word: a follow-up, a negated or a
-partial resolution) into a "needs-review" report.
+claims with conflicting narratives, prefix collisions among backlog UUIDs, an
+item that is only named near a resolution word, or one that changed after the
+resolution claim and so may have been reopened) into a "needs-review" report. A
+resolution claim naming an old version of an item is listed there with the open
+successor, which it does not close.
 
 Usage:
     python3 scripts/cleanup_backlog_labels.py            # dry-run, write report only
@@ -33,7 +35,12 @@ from pathlib import Path
 
 import httpx
 
-from reconcile_backlog_labels import match_resolutions
+from reconcile_backlog_labels import (
+    changed_since,
+    fetch_claim,
+    match_resolutions,
+    open_successor,
+)
 
 # PR-03: the token is MANDATORY now, not just for the PATCH.
 #
@@ -148,13 +155,7 @@ REPLACED_KINDS = {"revision", "replaced"}
 
 def fetch_retirement(base_url: str, claim_id: str) -> dict:
     """The claim's typed retirement record, or {} when it has none."""
-    r = httpx.get(
-        f"{base_url}/api/v1/claims/{claim_id}",
-        headers=AUTH_HEADERS,
-        timeout=30,
-    )
-    r.raise_for_status()
-    return r.json().get("retirement") or {}
+    return fetch_claim(base_url, claim_id).get("retirement") or {}
 
 
 def main() -> int:
@@ -179,18 +180,24 @@ def main() -> int:
           f"matched references to {len(matches_for_backlog)} backlog UUIDs")
 
     auto_patch: list[tuple[dict, dict]] = []
-    needs_review: list[tuple[dict, list[dict]]] = []
+    needs_review: list[tuple[dict, list[dict], str]] = []
+    old_version_named: list[tuple[dict, str, list[dict]]] = []
     still_open: list[dict] = []
     superseded: list[tuple[dict, dict]] = []
     retired_otherwise: list[tuple[dict, str]] = []
 
+    open_ids = {bc["id"] for bc in open_backlog if bc.get("is_current", True)}
     for bc in open_backlog:
+        matches = matches_for_backlog.get(bc["id"], [])
         if not bc.get("is_current", True):
             try:
                 retirement = fetch_retirement(args.base_url, bc["id"])
             except httpx.HTTPError as e:
                 retired_otherwise.append((bc, f"retirement record not read: {e}"))
                 continue
+            successor = open_successor(args.base_url, retirement, open_ids) if matches else None
+            if successor:
+                old_version_named.append((bc, successor, matches))
             kind = retirement.get("kind")
             if kind in REPLACED_KINDS:
                 superseded.append((bc, retirement))
@@ -199,15 +206,18 @@ def main() -> int:
                 how = kind or "no retirement record"
                 retired_otherwise.append((bc, f"{how}, into `{into}`" if into else how))
             continue
-        matches = matches_for_backlog.get(bc["id"], [])
         prefix_peers = backlog_by_prefix.get(bc["id"][:8].lower(), [])
         prefix_ambiguous = len(prefix_peers) > 1
         if not matches:
             still_open.append(bc)
         elif len(matches) == 1 and not prefix_ambiguous and bc["id"] not in unclear:
-            auto_patch.append((bc, matches[0]))
+            reason = changed_since(args.base_url, bc, matches[0])
+            if reason:
+                needs_review.append((bc, matches, reason))
+            else:
+                auto_patch.append((bc, matches[0]))
         else:
-            needs_review.append((bc, matches))
+            needs_review.append((bc, matches, ""))
 
     # 3. Apply (or report)
     failed: list[tuple[dict, str]] = []
@@ -250,9 +260,17 @@ def main() -> int:
         f.write(f"\n## Needs review — not current, not superseded ({len(retired_otherwise)})\n\n")
         for bc, how in retired_otherwise:
             f.write(f"- `{bc['id']}` ({how}): {bc['content'][:120].strip()}\n")
+        f.write(
+            f"\n## Needs review — resolution names an old version ({len(old_version_named)})\n\n"
+        )
+        for bc, successor, matches in old_version_named:
+            f.write(f"- `{successor}` is open; its old version `{bc['id']}` is named by "
+                    + ", ".join(f"`{rc['id']}`" for rc in matches) + "\n")
         f.write(f"\n## Needs review — no single clear resolution ({len(needs_review)})\n\n")
-        for bc, matches in needs_review:
+        for bc, matches, reason in needs_review:
             f.write(f"### `{bc['id']}`\n")
+            if reason:
+                f.write(f"- why: {reason}\n")
             f.write(f"- backlog: {bc['content'][:200].strip()}\n")
             for rc in matches:
                 f.write(f"- candidate `{rc['id']}`: {rc['content'][:200].strip()}\n")
