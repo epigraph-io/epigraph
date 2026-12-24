@@ -243,8 +243,10 @@ pub fn embedding_service_from_env() -> (
 /// row hidden by row security looks deleted. `drain_jobs` refuses to start on
 /// a login that does not satisfy `epigraph_bypass()`.
 ///
-/// A claim retired, sealed or deleted DURING the provider call is still
-/// `NotFound` from `generate_and_store`, a permanent failure.
+/// A claim retired, sealed or deleted DURING the provider call is refused by
+/// the store, which answers `NotFound`. The handler then reads the text again:
+/// `Ok(None)` is the same skip, an `Err` is retried, and a claim that still has
+/// text is a permanent failure, because something else refused the write.
 #[cfg(feature = "db")]
 pub struct ClaimEmbeddingJobService {
     scoped: std::sync::Arc<epigraph_db::ScopedPool>,
@@ -377,9 +379,9 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
         })?;
 
         // NOT `Ok(())`. A zero-row UPDATE here means the claim gained a vector,
-        // was sealed or was removed while the provider was being called. The
-        // first is a skip; for the others, reporting success would mark the
-        // job done and leave the vector missing with nothing recording why.
+        // was retired, sealed or removed while the provider was being called.
+        // The first is a skip; `NotFound` makes the handler read the claim
+        // again to tell the others from a refusal nothing explains.
         if !stored {
             let embedded =
                 epigraph_db::ClaimRepository::claim_has_embedding(&mut *conn, &bypass, claim_id)

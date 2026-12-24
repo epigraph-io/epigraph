@@ -130,8 +130,8 @@ async fn retryable(
 async fn an_error_a_later_run_would_hit_again_is_permanent() {
     let claim_id = Uuid::new_v4();
     for (name, error) in [
-        // `store_embedding_if_unsealed` wrote no row: the claim is sealed,
-        // retired or gone, and a re-run reads the same row.
+        // The store refused a claim that, read again, still has text: not a
+        // claim that left the population (that is a skip), so a failure.
         ("NotFound", EmbeddingJobError::NotFound { claim_id }),
         (
             "ClaimNotFound",
@@ -227,6 +227,94 @@ async fn a_payload_of_another_job_variant_is_permanent() {
     assert!(
         !err.should_retry(),
         "a payload that will never be an embedding job was retryable: {err}"
+    );
+}
+
+/// The store refuses every claim with `NotFound`; the text read answers a text
+/// before that and `reread` after it.
+struct RefusingStore {
+    reread: Result<Option<String>, EmbeddingJobError>,
+    refused: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl EmbeddingJobService for RefusingStore {
+    async fn get_claim_text(&self, _claim_id: Uuid) -> Result<Option<String>, EmbeddingJobError> {
+        if self.refused.load(std::sync::atomic::Ordering::SeqCst) {
+            self.reread.clone()
+        } else {
+            Ok(Some("text".to_string()))
+        }
+    }
+
+    async fn already_embedded(&self, _claim_id: Uuid) -> Result<bool, EmbeddingJobError> {
+        Ok(false)
+    }
+
+    async fn embedding_declined(&self, _claim_id: Uuid) -> Result<bool, EmbeddingJobError> {
+        Ok(false)
+    }
+
+    async fn generate_and_store(
+        &self,
+        claim_id: Uuid,
+        _text: &str,
+    ) -> Result<Vec<f32>, EmbeddingJobError> {
+        self.refused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Err(EmbeddingJobError::NotFound { claim_id })
+    }
+
+    fn dimension(&self) -> usize {
+        4
+    }
+
+    fn token_usage(&self) -> EmbeddingTokenUsage {
+        EmbeddingTokenUsage::default()
+    }
+}
+
+/// A store refusal is settled by a second text read: no text is a skip, a
+/// failed read is retried, and text that is still there is a permanent failure
+/// (something other than the population refused the claim).
+#[tokio::test]
+async fn a_refused_store_is_settled_by_reading_the_claim_again() {
+    async fn run(
+        claim_id: Uuid,
+        reread: Result<Option<String>, EmbeddingJobError>,
+    ) -> Result<serde_json::Value, JobError> {
+        ConfigurableEmbeddingHandler::new(Arc::new(RefusingStore {
+            reread,
+            refused: false.into(),
+        }))
+        .handle(&embedding_job(claim_id))
+        .await
+        .map(|r| r.output)
+    }
+    let claim_id = Uuid::new_v4();
+
+    let gone = run(claim_id, Ok(None)).await.expect("owed no vector");
+    assert_eq!(
+        gone,
+        serde_json::json!({"claim_id": claim_id, "skipped": "not_in_embedded_population"})
+    );
+
+    let unread = run(
+        claim_id,
+        Err(EmbeddingJobError::ApiError {
+            message: "connection reset".to_string(),
+        }),
+    )
+    .await
+    .expect_err("the second read could not run");
+    assert!(unread.should_retry(), "{unread:?}");
+
+    let still_there = run(claim_id, Ok(Some("text".to_string())))
+        .await
+        .expect_err("a claim that is still owed a vector has none");
+    assert!(
+        matches!(still_there, JobError::PermanentFailure { .. }),
+        "{still_there:?}"
     );
 }
 

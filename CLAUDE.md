@@ -456,8 +456,9 @@ for clause. The `drain_jobs` timer carries the job out
 whose claim already has a vector completes as an `already_embedded` skip
 without a provider call (and one whose claim is an opted-out workflow plan, as
 an `embed_opt_out` skip; see "Declared opt-out" above). A job whose claim left
-the embedded population before it ran (retired, sealed, telemetry, deleted)
-completes as a `not_in_embedded_population` skip; a text read that could not
+the embedded population before it ran (retired, sealed, telemetry, deleted),
+or was retired, sealed or deleted during the provider call, completes as a
+`not_in_embedded_population` skip; a text read that could not
 run is an error, retried and then `failed`. A skipped job does not come back,
 so a claim that re-enters the population is owed its vector by the path that
 put it back (first bullet below). A new write path that
