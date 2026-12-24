@@ -119,17 +119,15 @@ precomputed embedding-similarity snapshot from
 {"canonical_id": ...}`, the same act as MCP `mark_duplicate`: the duplicate is
 retired (`supersedes = canonical`, `is_current = false`, both embeddings
 nulled), gets its `same_as` identity edge carrying `properties.dedup` (so
-`unmark_duplicate` can reverse it and `label_dedup_index_view` reads it), and
-the administrative cascade moves its evidence, edges and mass functions onto
-the canonical with a revert record. The database connection is read-only; it
+`unmark_duplicate` can reverse it), and the administrative cascade moves its
+evidence, edges and mass functions onto the canonical with a revert record. The database connection is read-only; it
 only picks canonicals and skips retired members.
 
 Until 2026-10 the script marked with its own SQL (a raw `UPDATE claims` plus
 lossy re-pointing) and wrote no identity edge (rows carrying
 `properties->>'deduped_by' = 'fuzzy_dedup_claims'`). Once an operator's
 `backfill_dedup_identity_edges --apply` (epigraph-cli, dry run by default) has
-written the edge they are ordinary dedup records: the index view lists them,
-and `unmark_duplicate` makes the claim current again and restores nothing (that
+written the edge they are ordinary dedup records: `unmark_duplicate` makes the claim current again and restores nothing (that
 SQL kept no repair record; the answer says `legacy_mark`). A legacy mark the
 backfill cannot reconstruct is refused with the reason. An un-marked legacy
 claim keeps its `deduped` label; the script treats that label as a mark only

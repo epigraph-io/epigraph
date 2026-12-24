@@ -673,7 +673,6 @@ For the others, anything else is off.
 | `EPIGRAPH_MCP_RECONNECT_SECS` | `30` | Period of the federation health timer: an unhealthy extension is re-dialled, a healthy one has its tool list re-read (and is demoted if it no longer answers). |
 | `EPIGRAPH_MCP_EXTENSION_CALL_TIMEOUT_SECS` | `300` | Longest a proxied federated `tools/call` may take before the gateway abandons it and answers the caller with a timeout. |
 | `EPIGRAPH_MCP_TOKEN_EXCHANGE_URL` | unset | The kernel's absolute `/oauth/token` URL (https, or http to a loopback host; anything else is a boot error). An http URL naming `localhost` is dialled as `127.0.0.1`, never resolved. A loopback URL is dialled directly, whatever proxy the environment names; a remote https URL keeps the environment's proxy settings. Every federated `tools/call` exchanges the caller's bearer there for a token of at most five minutes whose audience is the extension's name, and forwards only that; the caller's own bearer never reaches an extension. Unset with extensions mounted: every federated call is refused (warned at boot). The extension must accept `aud = <its name>`. |
-| `EPIGRAPH_MCP_PROFILE_ROOT`, `EPIGRAPH_MCP_PROFILE_PIN`, `EPIGRAPH_LABEL_DEDUP_INDEX_FAMILIES` | unset | Label-dedup tool configuration (`crates/epigraph-mcp/src/tools/label_dedup.rs`). |
 | `EPIGRAPH_MCP_STDIO_DRAIN_SECS` | `120` | stdio, the HTTP listener, and the operator `ingest-document` CLI. After the client disconnects (or, for the CLI, after its walk returns), how long the process waits for work its tools detached (a `queued` document ingest, post-commit embedding) before exiting. On the HTTP listener it bounds the whole stop after SIGTERM or SIGINT, from the signal: the listener stops accepting, gives open requests up to 10 s, ends the MCP sessions still open (which closes a client's open SSE stream), then waits for that work. A connected client's stream therefore holds every restart for about 10 s, during which new connections are refused. Keep the unit's `TimeoutStopSec` above it (plus a few seconds), or systemd kills the process mid-drain. `0` exits at once and abandons that work. |
 | `EPIGRAPH_MCP_SIGNING_KEY_RECHECK_SECS` | `30` | How often, in seconds, the running server re-checks that the claim and edge verifiers still admit its signing key (clamped to 1..=300), on every transport. A key no longer admitted (revoked, rotated out, window closed), or whose recorded window ends within 5 s, logs the reason and exits 1 at once, without draining detached work. In the separate-signing-key mode the key is watched from boot (boot already refused an inadmissible one). With `--agent-key` there is no boot check: a key not admitted at startup is logged (WARN, "do not admit this signing key") and the server keeps serving, and the watch stops it only once a key it saw admitted loses admission, so after such a stop a restart on the same key serves again. To rotate, register the new key and restart onto it before retiring the old one, as for the API. |
 | `EPIGRAPH_MCP_LOG_PAYLOADS` | off | Lifts the INFO cap on `rmcp` logging, which then writes request and result bodies to the log. Local debugging only. |
@@ -1085,9 +1084,8 @@ the `unmark_duplicate` CLI and `backfill_evidence_type` require
 work.
 
 - An un-mark has no deferred form. The `unmark_duplicate` CLI is the only
-  process that completes one: MCP `unmark_duplicate`, HTTP
-  `POST /api/v1/claims/:id/undedup` and `revert_label_dedup` with marks refuse
-  on a request server.
+  process that completes one: MCP `unmark_duplicate` and HTTP
+  `POST /api/v1/claims/:id/undedup` refuse on a request server.
 - `drain_jobs` also refuses a connection that does not satisfy
   `epigraph_bypass()`, whether or not row security is active yet.
 - Each timer and the sweep take their own session advisory lock, so a

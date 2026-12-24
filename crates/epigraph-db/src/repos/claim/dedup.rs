@@ -9,7 +9,7 @@
 use super::*;
 
 impl ClaimRepository {
-    /// The label-dedup `index_view`: for each of `canonicals`, every claim
+    /// The duplicates of a claim (the index view): for each of `canonicals`, every claim
     /// marked a duplicate of it, down a chain (a duplicate of a duplicate, to
     /// [`MAX_DUPLICATE_CHAIN_DEPTH`]), through IN-FORCE dedup identity edges
     /// only (`same_as` carrying `properties.dedup`; a plain `same_as`, or the
@@ -37,7 +37,7 @@ impl ClaimRepository {
     ) -> Result<MarkedDuplicates, DbError> {
         if cap < 0 {
             return Err(DbError::InvalidData {
-                reason: format!("an index-view read needs a non-negative cap, got {cap}"),
+                reason: format!("a marked-duplicates read needs a non-negative cap, got {cap}"),
             });
         }
         if canonicals.is_empty() {
@@ -492,8 +492,7 @@ impl ClaimRepository {
     /// once and before the first mark, so the refusal names a change made
     /// since the caller's checks.
     ///
-    /// `FOR NO KEY UPDATE`, as [`Self::current_state_locked`]: it conflicts
-    /// with every retirement (an `UPDATE` of `supersedes` / `is_current`) and
+    /// `FOR NO KEY UPDATE`: it conflicts with every retirement (an `UPDATE` of `supersedes` / `is_current`) and
     /// not with another writer's foreign-key insert that references the row.
     ///
     /// Runs on the CALLER's stamped transaction. Under row security a lock
@@ -631,7 +630,7 @@ impl ClaimRepository {
     ///
     /// Before 2026-10 that script retired a duplicate with its own
     /// `UPDATE claims` and wrote no identity edge, so no reader of the dedup
-    /// identity (the index view [`Self::marked_duplicates_of`], the un-mark)
+    /// identity ([`Self::marked_duplicates_of`], the un-mark)
     /// sees the mark. Selected, and nothing else: a claim carrying the
     /// `deduped` label with `properties.deduped_by =`
     /// [`LEGACY_FUZZY_DEDUP_TOOL`], retired (`is_current = false`), whose
@@ -1220,23 +1219,6 @@ impl ClaimRepository {
         .bind(canon_uuid)
         .fetch_one(&mut *conn)
         .await?)
-    }
-
-    /// Whether THIS session's [`Self::mark_duplicate_act_attributed_conn`]
-    /// would pass the act's authority checks for `dup` onto `canonical`: the
-    /// same predicate as [`Self::session_may_unmark_conn`] (row security on
-    /// the duplicate, and FA04's attach rule for the canonical). A prediction
-    /// that writes nothing, for a planner showing which marks will apply;
-    /// FA07 and a concurrent change are left to the act.
-    ///
-    /// # Errors
-    /// `DbError::QueryFailed` on a failed query.
-    pub async fn session_may_mark_conn(
-        conn: &mut sqlx::PgConnection,
-        dup: ClaimId,
-        canonical: ClaimId,
-    ) -> Result<bool, DbError> {
-        Self::session_may_unmark_conn(conn, dup, canonical).await
     }
 
     /// Put back what a dedup repair did, from its [`DedupRevert`] record, along

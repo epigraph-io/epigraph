@@ -464,19 +464,9 @@ impl KeysetPosition {
     }
 }
 
-/// One row of [`ClaimRepository::list_all_by_labels_ordered_by_id`]: the
-/// fields a label-family planner reads, and nothing else.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
-pub struct LabelFamilyRow {
-    pub id: Uuid,
-    pub content: String,
-    pub labels: Vec<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
 /// One row of [`ClaimRepository::marked_duplicates_of`]: a claim marked a
-/// duplicate (at any depth) of `canonical`, with the fields a label-family
-/// planner reads.
+/// duplicate (at any depth) of `canonical`, with what it kept and the owners of
+/// both claims.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct MarkedDuplicateRow {
     pub canonical: Uuid,
@@ -1416,7 +1406,8 @@ pub struct LegacyIdentityBackfill {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DuplicateProvenance {
     /// The surface that marked it (`mark_duplicate`, `http:mark_duplicate`,
-    /// `sweep_semantic_duplicates`, `label_dedup`, ...).
+    /// `sweep_semantic_duplicates`, ...). A stored edge may also name
+    /// `label_dedup`, a tool this server no longer has.
     pub tool: String,
     /// Why the two claims are one: [`Self::RULE_CALLER_ASSERTED`],
     /// [`Self::RULE_EXACT_RESTATEMENT`], or a caller's own rule name.
@@ -6287,53 +6278,6 @@ impl ClaimRepository {
         Ok(live as usize == distinct.len())
     }
 
-    /// Each of `ids` the viewer reads, with whether it is current, LOCKED
-    /// `FOR NO KEY UPDATE` (in id order) until the caller's transaction ends.
-    ///
-    /// The locking twin of [`Self::are_all_current`], for a check that a later
-    /// write in the same transaction relies on (a dedup mark onto a canonical
-    /// that must stay current). Supersede, deprecate, consolidate and mark
-    /// retire a claim with a plain `UPDATE` (itself a `FOR NO KEY UPDATE`
-    /// lock), which this conflicts with: a retirement that has not committed
-    /// when this runs is waited for and its result read; one that starts
-    /// afterwards waits for the caller's commit. `FOR KEY SHARE` would not
-    /// conflict with it at all. `FOR SHARE` would, but two callers would then
-    /// both hold the row and deadlock when each goes on to `UPDATE` it (a
-    /// label-dedup unit relabels its canonical after marking onto it), where
-    /// `FOR NO KEY UPDATE` makes the second wait for the first and then read
-    /// its result. It does not conflict with `FOR KEY SHARE`, so a foreign-key
-    /// check against the row is not blocked.
-    ///
-    /// `is_current` is returned, not filtered on: under READ COMMITTED a row
-    /// retired while this waited is re-read and comes back `false`, rather
-    /// than vanishing. An id absent from the result is missing, invisible, or
-    /// not lockable by the session (a locking read takes the UPDATE row
-    /// policy, which admits only rows in the session's writable groups).
-    ///
-    /// # Errors
-    /// `DbError::QueryFailed`.
-    pub async fn current_state_locked<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        viewer: &crate::visibility::Viewer,
-        ids: &[uuid::Uuid],
-    ) -> Result<Vec<(uuid::Uuid, bool)>, DbError> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let sql = viewer.splice(
-            "SELECT id, COALESCE(is_current, true) FROM claims \
-             WHERE id = ANY($1) \
-             /* {VISIBILITY:claims} */ \
-             ORDER BY id FOR NO KEY UPDATE OF claims",
-            2,
-        );
-        let mut q = sqlx::query_as::<_, (uuid::Uuid, bool)>(&sql).bind(ids);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        Ok(q.fetch_all(executor).await?)
-    }
-
     /// Fetch `(id, content)` for a batch of claim ids, current rows only.
     ///
     /// Lightweight companion to the structural enrichment in
@@ -6707,69 +6651,6 @@ impl ClaimRepository {
         rows.into_iter()
             .map(|r| Ok((r.row.into_claim()?, r.labels)))
             .collect()
-    }
-
-    /// Every claim carrying ALL of `include` and NONE of `exclude`, in id
-    /// order, with no offset: a whole label family in one deterministic read.
-    ///
-    /// Returns at most `cap + 1` rows. A caller that receives more than `cap`
-    /// knows the family is larger than its cap and must treat the read as
-    /// truncated (the planner refuses to act on a prefix), which offset paging
-    /// over `created_at` could never tell it: a page boundary drifts under
-    /// concurrent writes.
-    ///
-    /// Viewer-scoped: rows the viewer cannot read are absent. Under forced
-    /// row security a group-private row is visible only on a connection
-    /// stamped from a viewer that reads its group, so call it on
-    /// `ScopedPool::read_as`.
-    ///
-    /// # Errors
-    /// `DbError::InvalidData` when `include` is empty (that would read every
-    /// claim) or `cap` is negative; `DbError::QueryFailed` on a database
-    /// failure.
-    #[instrument(skip(executor, viewer))]
-    pub async fn list_all_by_labels_ordered_by_id<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        viewer: &crate::visibility::Viewer,
-        include: &[String],
-        exclude: &[String],
-        current_only: bool,
-        cap: i64,
-    ) -> Result<Vec<LabelFamilyRow>, DbError> {
-        if include.is_empty() {
-            return Err(DbError::InvalidData {
-                reason: "a label-family read needs at least one include label; an empty set \
-                         would read every claim"
-                    .to_string(),
-            });
-        }
-        if cap < 0 {
-            return Err(DbError::InvalidData {
-                reason: format!("a label-family read needs a non-negative cap, got {cap}"),
-            });
-        }
-        let sql = viewer.splice(
-            r#"
-            SELECT c.id, c.content, COALESCE(c.labels, ARRAY[]::text[]) AS labels, c.created_at
-            FROM claims c
-            WHERE c.labels @> $1
-              AND ($2::text[] = '{}'::text[] OR NOT (c.labels && $2))
-              AND ($3 = false OR COALESCE(c.is_current, true) = true)
-              /* {VISIBILITY:c} */
-            ORDER BY c.id
-            LIMIT $4
-            "#,
-            5,
-        );
-        let mut q = sqlx::query_as::<_, LabelFamilyRow>(&sql)
-            .bind(include)
-            .bind(exclude)
-            .bind(current_only)
-            .bind(cap.saturating_add(1));
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        Ok(q.fetch_all(executor).await?)
     }
 
     /// List claims that have NEVER been touched by decomposition: claims that

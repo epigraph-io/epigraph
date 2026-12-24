@@ -3343,12 +3343,6 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
-        "session_may_mark_conn",
-        "READ. session_may_unmark_conn's predicate (the mark act's own authority), asked by a \
-         planner predicting which marks apply; projects one boolean, no tenant content.",
-    ),
-    (
-        "claim.rs",
         "reverse_marked_duplicate",
         "WRITE. The reversal's statements, unchecked; called only after the caller established \
          the privilege.",
