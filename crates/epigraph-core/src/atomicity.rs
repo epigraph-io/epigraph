@@ -408,6 +408,10 @@ const VALUE_LIST_IS_ONE_ASSERTION: bool = true;
 /// The assertions that `quantities` numbers in `text` amount to: 0 when they
 /// add none of their own ([`VALUE_LIST_IS_ONE_ASSERTION`]).
 fn quantity_assertions(text: &str, quantities: usize) -> usize {
+    // One or two make at most one assertion, which the sentence count holds.
+    if quantities < 3 {
+        return 0;
+    }
     if VALUE_LIST_IS_ONE_ASSERTION
         && cut_sentences(text, true)
             .iter()
