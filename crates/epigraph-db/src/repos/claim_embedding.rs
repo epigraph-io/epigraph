@@ -166,11 +166,12 @@ impl ClaimVectorRepository {
         Ok(q.fetch_optional(executor).await?)
     }
 
-    /// Store `vector` (a pgvector literal) for `claim` in `space`. `true` when
-    /// this call stored it; `false` when there was nothing to store: the claim
-    /// already has a vector there, or left the embedded population since its
-    /// text was read (retired, sealed, marked as telemetry, or made part of the
-    /// plan of a workflow that opted out of embedding).
+    /// Store `vector` (a pgvector literal), computed from `text`, for `claim` in
+    /// `space`. `true` when this call stored it; `false` when there was nothing
+    /// to store: the claim already has a vector there, no longer says `text`, or
+    /// left the embedded population since its text was read (retired, sealed,
+    /// marked as telemetry, or made part of the plan of a workflow that opted
+    /// out of embedding).
     ///
     /// The claim is locked in a statement of its own first, as in
     /// [`ClaimRepository::store_embedding_if_unsealed`](super::claim::ClaimRepository::store_embedding_if_unsealed),
@@ -184,11 +185,12 @@ impl ClaimVectorRepository {
     /// Returns `DbError` when 420's row guard refuses the row (the session does
     /// not write the claim's group, the space is retired, the vector has
     /// another dimension), when the claim does not exist, or when a query fails.
-    #[instrument(skip(conn, vector))]
+    #[instrument(skip(conn, text, vector))]
     pub async fn store_if_missing<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
         conn: A,
         claim: Uuid,
         space: Uuid,
+        text: &str,
         vector: &str,
     ) -> Result<bool, DbError> {
         let mut tx = conn.begin().await?;
@@ -209,7 +211,7 @@ impl ClaimVectorRepository {
              SELECT $1::uuid, $2::uuid, $3::vector \
               WHERE NOT EXISTS (SELECT 1 FROM claims \
                                  WHERE id = $1 \
-                                   AND ({EMBEDDABLE_POPULATION} \
+                                   AND (content = $4 AND {EMBEDDABLE_POPULATION} \
                                         AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM}) IS NOT TRUE) \
                 AND NOT EXISTS (SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = $1) \
              ON CONFLICT (claim_id, space_id) DO NOTHING"
@@ -217,6 +219,7 @@ impl ClaimVectorRepository {
         .bind(claim)
         .bind(space)
         .bind(vector)
+        .bind(text)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

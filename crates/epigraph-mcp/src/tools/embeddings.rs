@@ -134,20 +134,16 @@ pub struct BackfillEmbeddingsParams {
 /// The server's application pool is never named here
 /// (`tests/maintenance_tools_spend_only_the_session.rs`).
 ///
-/// # `store_embedding_if_unsealed`, chosen, not substituted
+/// # The store checks the claim again
 ///
-/// Each vector is stored with `ClaimRepository::store_embedding_if_unsealed`
-/// and the session's bypass viewer, NOT with `store_embedding`. That is a
-/// behavioural choice, and it is made because of the window. The read that
-/// selected a claim and the write that stores its vector are separated by a
-/// provider round trip, and inside it a claim can be SEALED or SUPERSEDED.
-/// `store_embedding_if_unsealed` takes the row lock first and re-checks
-/// `claim_encryption` and `is_current` against a snapshot that includes
-/// anything committed during the wait. `store_embedding` re-checks only the
-/// seal, and only against its own statement snapshot. A claim superseded during
-/// its own request therefore reports `failed` with "store matched no row" rather
-/// than receiving a vector CLAUDE.md says it must not carry. The bypass viewer
-/// renders its `{WRITABLE:c}` marker as nothing and binds nothing.
+/// Each vector is stored with `ClaimRepository::store_backfilled_embedding`, as
+/// the `embed_backfill` CLI does. The read of a text and the write of its
+/// vector are separated by a provider round trip, and inside it a claim can be
+/// edited, sealed, superseded, opted out or embedded by another writer. The
+/// store takes the row lock, then writes only while the claim still says the
+/// text that was sent and is still owed a vector. Any other claim reports
+/// `failed` with "store matched no row"; one that was edited is still owed a
+/// vector and is selected by the next run.
 ///
 /// # Each text is read just before it is sent
 ///
@@ -230,8 +226,8 @@ pub async fn backfill_embeddings(
         match server.embedder.generate(&content).await {
             Ok(vec) => {
                 let pgvec = epigraph_db::pgvector_literal(&vec);
-                match epigraph_db::ClaimRepository::store_embedding_if_unsealed(
-                    &mut *conn, viewer, claim_id, &pgvec,
+                match epigraph_db::ClaimRepository::store_backfilled_embedding(
+                    &mut *conn, viewer, claim_id, &content, &pgvec,
                 )
                 .await
                 {
@@ -241,8 +237,8 @@ pub async fn backfill_embeddings(
                         push_capped(
                             &mut errors,
                             format!(
-                                "{claim_id}: store matched no row (deleted, sealed or superseded \
-                                 since it was selected)"
+                                "{claim_id}: store matched no row (edited, embedded, deleted, \
+                                 sealed or superseded while it was being embedded)"
                             ),
                         );
                     }

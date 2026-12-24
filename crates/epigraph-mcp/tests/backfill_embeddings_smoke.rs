@@ -315,3 +315,64 @@ async fn a_claim_that_changes_after_the_selection_is_not_sent(pool: PgPool) {
     assert_eq!(sent.lock().expect("sent").len(), 1);
     assert_eq!((&body["embedded"], &body["failed"]), (&1.into(), &2.into()));
 }
+
+/// The store checks the text again: a claim edited while its text is at the
+/// provider gets no vector, and is reported as failed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_edited_during_its_request_is_not_stored(pool: PgPool) {
+    use std::sync::Arc;
+
+    let agent = insert_agent(&pool).await;
+    let edited = insert_unembedded_claim(&pool, agent).await;
+    let kept = insert_unembedded_claim(&pool, agent).await;
+    let options = (*pool.connect_options()).clone();
+    let generator = move |text: &str| {
+        if text.contains(&edited.to_string()) {
+            let options = options.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async {
+                        let mut conn = sqlx::ConnectOptions::connect(&options)
+                            .await
+                            .expect("connect");
+                        sqlx::query("UPDATE claims SET content = 'another text' WHERE id = $1")
+                            .bind(edited)
+                            .execute(&mut conn)
+                            .await
+                            .expect("edit the claim");
+                    });
+            })
+            .join()
+            .expect("join");
+        }
+        Ok(vec![0.01_f32; 1536])
+    };
+    let embedder = McpEmbedder::new(pool.clone(), None).with_generator(Arc::new(generator));
+    let server = build_server_with(pool.clone(), false, embedder);
+
+    let out = tools::embeddings::backfill_embeddings(
+        &server,
+        &mut fixture::scoped_pool(&pool)
+            .await
+            .maintenance_session(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+            .await
+            .expect("a maintenance session over the test database"),
+        BackfillEmbeddingsParams {
+            limit: Some(100),
+            dry_run: Some(false),
+        },
+    )
+    .await
+    .expect("run");
+    let body = parse(out);
+    assert_eq!((&body["embedded"], &body["failed"]), (&1.into(), &1.into()));
+    let embedded: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM claims WHERE embedding IS NOT NULL")
+            .fetch_all(&pool)
+            .await
+            .expect("embedded claims");
+    assert_eq!(embedded, [kept]);
+}
