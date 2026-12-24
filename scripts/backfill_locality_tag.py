@@ -3,7 +3,10 @@
 
 Phase 1b of issue #197. Run AFTER migration 045 is applied via Phase 1a deploy.
 
-Populates `mass_functions.locality_tag` for the ~279 894 BBAs written before the
+There is NO undo. Do a dry run first (the default), and take a backup before
+`--execute`.
+
+Populates `mass_functions.locality_tag` for the BBAs written before the
 column existed, using the same intra-source-evidence heuristic that
 `backfill_intra_source_evidence_discount.py` uses to decide which claims to
 discount. Unlike that script, this one does NOT mutate numeric reliability;
@@ -12,7 +15,9 @@ the tag and computes effective source_strength dynamically.
 
 Tags emitted:
   * `intra`   — claim has ≥1 evidence row whose `properties->>'doi'` matches
-                the DOI of the paper asserting the claim.
+                the DOI of the paper asserting the claim, over `asserts`
+                edges in force (`intra_source.intra_exists_sql`, which also
+                states how DOIs are compared and what it misses).
   * `cross`   — claim has evidence rows, but none of them are intra-source.
   * `unknown` — claim has no evidence rows (or whatever the default was);
                 left as-is, the column's default.
@@ -57,7 +62,6 @@ from maintenance_dsn import (
     require_maintenance_session,
     warn_unless_maintenance_session,
 )
-
 
 # Predicate fragments. The "intra" predicate matches BBAs whose claim has at
 # least one evidence row whose DOI matches the paper asserting the claim. The
@@ -119,6 +123,7 @@ SELECT COUNT(*) FROM mass_functions mf
 BUCKET_COUNTS_SQL = """
 SELECT locality_tag, COUNT(*)
   FROM mass_functions
+ WHERE retracted_at IS NULL
  GROUP BY locality_tag
 """
 
@@ -135,7 +140,7 @@ def column_exists(conn) -> bool:
 
 
 def current_bucket_counts(conn) -> dict[str, int]:
-    """Return {tag: count} for every distinct locality_tag value present."""
+    """Return {tag: live rows} for every distinct locality_tag value present."""
     with conn.cursor() as cur:
         cur.execute(BUCKET_COUNTS_SQL)
         rows = cur.fetchall()
@@ -193,7 +198,10 @@ def execute_backfill(conn) -> tuple[int, int]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n", 1)[0],
+        epilog="There is no undo: do a dry run first (the default), without --execute.",
+    )
     parser.add_argument(
         "--database-url",
         default=None,
@@ -201,7 +209,7 @@ def main() -> int:
     parser.add_argument(
         "--execute",
         action="store_true",
-        help="Commit the UPDATEs. Default is dry-run (no writes).",
+        help="Commit the UPDATEs; they cannot be undone. Default is dry-run (no writes).",
     )
     args = parser.parse_args()
     # No built-in default (backlog 62bdae04): with no flag and no
@@ -228,7 +236,7 @@ def main() -> int:
         return 2
 
     before = current_bucket_counts(conn)
-    print(f"retracted rows skipped: {scalar(conn, RETRACTED_SKIPPED_SQL)}")
+    print(f"retracted rows skipped (not in the tables below): {scalar(conn, RETRACTED_SKIPPED_SQL)}")
 
     if not args.execute:
         # Compute deltas WITHOUT writing. The cross delta mirrors the

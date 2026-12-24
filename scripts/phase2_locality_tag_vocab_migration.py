@@ -6,6 +6,9 @@ clauses that won't re-match on a second run. Do NOT fold into the binary's
 automatic migration sequence — this is a data migration that operates on
 historical row content the helper has now changed how it interprets.
 
+There is NO undo. Do a dry run first (the default), and take a backup before
+`--execute`.
+
 Two pieces of work:
 
 1. **locality_tag vocabulary expansion (Q3 decision).**
@@ -108,7 +111,7 @@ RELATIONSHIP_REWRITES: Dict[str, list[str]] = {
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--execute", action="store_true", help="commit the migration (default: dry-run)")
+    parser.add_argument("--execute", action="store_true", help="commit the migration; it cannot be undone (default: dry-run)")
     parser.add_argument(
         "--database-url",
         default=None,
@@ -145,16 +148,19 @@ def main() -> int:
                 return 1
 
             # Preview counts BEFORE.
-            cur.execute("SELECT locality_tag, COUNT(*) FROM mass_functions GROUP BY 1 ORDER BY 2 DESC")
-            print("== locality_tag distribution (before) ==")
+            cur.execute(
+                "SELECT locality_tag, COUNT(*) FROM mass_functions WHERE retracted_at IS NULL "
+                "GROUP BY 1 ORDER BY 2 DESC"
+            )
+            print("== locality_tag distribution (before, live rows) ==")
             for tag, count in cur.fetchall():
                 print(f"  {tag!r:35} {count}")
 
             cur.execute(
-                "SELECT evidence_type, COUNT(*) FROM mass_functions WHERE evidence_type IS NOT NULL "
+                "SELECT evidence_type, COUNT(*) FROM mass_functions WHERE evidence_type IS NOT NULL AND retracted_at IS NULL "
                 "GROUP BY 1 ORDER BY 2 DESC"
             )
-            print("== evidence_type distribution (before) ==")
+            print("== evidence_type distribution (before, live rows) ==")
             for et, count in cur.fetchall():
                 print(f"  {et!r:35} {count}")
 
@@ -198,15 +204,18 @@ def main() -> int:
                 print("\nCOMMITTED.")
                 # Preview AFTER.
                 with conn.cursor() as cur2:
-                    cur2.execute("SELECT locality_tag, COUNT(*) FROM mass_functions GROUP BY 1 ORDER BY 2 DESC")
-                    print("== locality_tag distribution (after) ==")
+                    cur2.execute(
+                        "SELECT locality_tag, COUNT(*) FROM mass_functions WHERE retracted_at IS NULL "
+                        "GROUP BY 1 ORDER BY 2 DESC"
+                    )
+                    print("== locality_tag distribution (after, live rows) ==")
                     for tag, count in cur2.fetchall():
                         print(f"  {tag!r:35} {count}")
                     cur2.execute(
-                        "SELECT evidence_type, COUNT(*) FROM mass_functions WHERE evidence_type IS NOT NULL "
+                        "SELECT evidence_type, COUNT(*) FROM mass_functions WHERE evidence_type IS NOT NULL AND retracted_at IS NULL "
                         "GROUP BY 1 ORDER BY 2 DESC"
                     )
-                    print("== evidence_type distribution (after) ==")
+                    print("== evidence_type distribution (after, live rows) ==")
                     for et, count in cur2.fetchall():
                         print(f"  {et!r:35} {count}")
             else:
