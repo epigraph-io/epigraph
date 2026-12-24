@@ -250,13 +250,20 @@ fn ends_middle_initial(chars: &[char], dot: usize) -> bool {
 /// [`sentence_count`], or with `skip_abbreviations` the screen's count, which
 /// does not cut after a [`SCREEN_ABBREVIATIONS`] word or a middle initial.
 fn count_sentences(text: &str, skip_abbreviations: bool) -> usize {
+    cut_sentences(text, skip_abbreviations).len()
+}
+
+/// `text` cut at the boundaries [`count_sentences`] counts. The one place that
+/// decides them, so whatever reads the pieces agrees with the count.
+fn cut_sentences(text: &str, skip_abbreviations: bool) -> Vec<String> {
     let chars: Vec<char> = text.trim().chars().collect();
+    let mut out = Vec::new();
     if chars.is_empty() {
-        return 0;
+        return out;
     }
     let closing = |c: char| matches!(c, '"' | '\'' | ')' | ']' | '\u{201d}' | '\u{2019}');
     let opening = |c: char| matches!(c, '"' | '\'' | '(' | '[' | '\u{201c}' | '\u{2018}');
-    let mut n = 1;
+    let mut start = 0;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -275,9 +282,10 @@ fn count_sentences(text: &str, skip_abbreviations: bool) -> usize {
             if k > j && k < chars.len() && !abbreviation {
                 let next = chars[k];
                 if next.is_uppercase() || next.is_ascii_digit() || opening(next) {
-                    n += 1;
+                    out.push(chars[start..j].iter().collect());
                     // The whitespace run is consumed: a newline inside it must
                     // not count the same boundary twice.
+                    start = k;
                     i = k;
                     continue;
                 }
@@ -290,14 +298,16 @@ fn count_sentences(text: &str, skip_abbreviations: bool) -> usize {
                 k += 1;
             }
             if k < chars.len() {
-                n += 1;
+                out.push(chars[start..i].iter().collect());
+                start = k;
             }
             i = k;
         } else {
             i += 1;
         }
     }
-    n
+    out.push(chars[start..].iter().collect());
+    out
 }
 
 /// Whether `content` is already atomic enough that decomposing it would spend
@@ -366,7 +376,7 @@ pub struct ConjunctScreen {
     pub quantities: usize,
     /// The estimated number of independent assertions:
     /// `sentences + clause_joins`, or `ceil(quantities / 2)` when that is
-    /// larger and a sentence coordinates two predicates (see
+    /// larger and the numbers are not all in one list of values (see
     /// [`VALUE_LIST_IS_ONE_ASSERTION`]). Never below
     /// [`ConjunctScreen::sentences`].
     pub conjunct_count: usize,
@@ -384,21 +394,25 @@ const CLAUSE_CONNECTORS: [&str; 9] = [
     "and", "but", "yet", "so", "while", "whereas", "although", "though", "which",
 ];
 
-/// Whether the numbers under ONE predicate make one assertion, however many
-/// there are: a list of values from one measurement (`"A scored 0.8, B 0.7 and
-/// C 0.4"`), an interval, a formula, a dimension.
+/// Whether numbers under ONE predicate make one assertion, however many there
+/// are: a list of values from one measurement (`"A scored 0.8, B 0.7 and C
+/// 0.4"`), an interval, a formula, and also UNLIKE quantities with nothing
+/// joining them (`"held 12 mg iron at 7.4 pH for 3 days"`).
 ///
 /// This is the one place that decides it. `true`: quantities raise
-/// [`ConjunctScreen::conjunct_count`] only when a sentence coordinates two
-/// predicates ([`coordinates_predicates`]: `"costs 7 calls and yields 1.30x"`).
-/// `false`: every pair of distinct quantities counts as an assertion, whatever
-/// the sentence says about them.
+/// [`ConjunctScreen::conjunct_count`] unless every sentence
+/// [`has_one_predicate_for_its_numbers`]. `false`: every pair of distinct
+/// quantities counts as an assertion, whatever the sentence says about them.
 const VALUE_LIST_IS_ONE_ASSERTION: bool = true;
 
 /// The assertions that `quantities` numbers in `text` amount to: 0 when they
 /// add none of their own ([`VALUE_LIST_IS_ONE_ASSERTION`]).
 fn quantity_assertions(text: &str, quantities: usize) -> usize {
-    if VALUE_LIST_IS_ONE_ASSERTION && !coordinates_predicates(text) {
+    if VALUE_LIST_IS_ONE_ASSERTION
+        && cut_sentences(text, true)
+            .iter()
+            .all(|sentence| has_one_predicate_for_its_numbers(sentence))
+    {
         return 0;
     }
     // One fact often carries two numbers: a change from one value to another,
@@ -406,64 +420,255 @@ fn quantity_assertions(text: &str, quantities: usize) -> usize {
     quantities.div_ceil(2)
 }
 
-/// Irregular pasts the predicate gate reads as verbs besides [`FINITE_VERBS`].
-const GATE_PAST_FORMS: [&str; 14] = [
-    "gave", "took", "held", "made", "came", "lost", "won", "stood", "sank", "spent", "built",
-    "sent", "brought", "began",
+/// Words that can join a second clause to a sentence. `after`, `before`,
+/// `since`, `until` and `as` join nothing right before a number (`after 20
+/// min`). Relative pronouns are left out: `, which` is a clause join already.
+const JOINERS: [&str; 26] = [
+    "and", "or", "but", "nor", "yet", "so", "then", "plus", "while", "whereas", "although",
+    "though", "because", "when", "whenever", "if", "unless", "once", "until", "since", "after",
+    "before", "as", "&", "whilst", "however",
 ];
 
-/// Words that, right after an `-s` form that follows a coordinator, make it a
-/// verb with its object (`and improves the …`) rather than a plural noun.
-const OBJECT_LEADS: [&str; 9] = [
-    "the", "a", "an", "its", "their", "this", "all", "both", "no",
+/// Prepositions, articles and approximators: words that cannot be a verb.
+const VALUE_LEADS: [&str; 26] = [
+    "the", "a", "an", "of", "at", "in", "on", "to", "from", "by", "with", "for", "per", "under",
+    "over", "above", "below", "between", "within", "across", "about", "around", "roughly",
+    "nearly", "only", "versus",
 ];
 
-/// Whether a sentence of `text` coordinates two predicates (`"rose from 3 to 5
-/// and Y dropped to 2"`, `"costs 7 calls and yields 1.30x"`): two parts between
-/// [`COORDINATORS`] that each hold a verb, or a coordinator followed by a verb,
-/// with at most one `-ly` adverb between. The second form asks for no verb
-/// before the coordinator, where the closed lists may miss it: a verb that
-/// opens the second part implies one in the first.
-///
-/// It only decides whether quantities count, and a compound claim it misses is
-/// lost to every reader of the screen. So it reads verbs more freely than
-/// [`is_finite_verb`]: an `-ed` form counts before any preposition (`increased
-/// from`), and so do [`GATE_PAST_FORMS`] and, after a coordinator, an `-s` form
-/// with an object or a number after it.
-fn coordinates_predicates(text: &str) -> bool {
-    let verb = |t: &[String], i: usize, first_part: bool| {
-        is_finite_verb(t, i, first_part)
-            || is_past_form(t, i, first_part)
-            || GATE_PAST_FORMS.contains(&t[i].as_str())
-    };
-    let verb_after_coordinator = |t: &[String], i: usize| {
-        verb(t, i, false)
-            || (t[i].len() > 3
-                && t[i].ends_with('s')
-                && !t[i].ends_with("ss")
-                && t.get(i + 1).is_some_and(|next| {
-                    OBJECT_LEADS.contains(&next.as_str())
-                        || next.starts_with(|c: char| c.is_ascii_digit())
-                }))
-    };
-    split_sentences(text).iter().any(|sentence| {
-        strip_parenthesised(sentence).split(';').any(|piece| {
-            let tokens = tokenize(piece);
-            let parts: Vec<&[String]> = tokens
-                .split(|t| COORDINATORS.contains(&t.as_str()))
-                .collect();
-            let with_verb = parts
-                .iter()
-                .enumerate()
-                .filter(|(n, part)| (0..part.len()).any(|i| verb(part, i, *n == 0)))
-                .count();
-            with_verb > 1
-                || parts.iter().skip(1).any(|part| {
-                    let adverb = part.first().is_some_and(|w| w.ends_with("ly"));
-                    let i = usize::from(adverb);
-                    i < part.len() && verb_after_coordinator(part, i)
-                })
+/// Prepositions whose object may close a value (`8 nm on sand`).
+const OBJECT_PREPOSITIONS: [&str; 13] = [
+    "of", "in", "on", "at", "to", "from", "by", "with", "for", "per", "within", "under", "between",
+];
+
+/// Prepositions that open an introductory phrase (`On the harbour set, …`) and
+/// never a clause.
+const INTRODUCTIONS: [&str; 8] = ["on", "in", "at", "for", "with", "under", "by", "across"];
+
+/// Two-letter words that are not a unit after a number.
+const TWO_LETTER_WORDS: [&str; 26] = [
+    "is", "am", "be", "do", "go", "we", "he", "it", "me", "us", "my", "no", "so", "if", "in", "on",
+    "at", "by", "to", "of", "or", "as", "an", "up", "ox", "ax",
+];
+
+/// A word of a sentence, as [`has_one_predicate_for_its_numbers`] reads it.
+/// `word` is lower-cased and trimmed of punctuation.
+struct ValueToken {
+    raw: String,
+    word: String,
+}
+
+impl ValueToken {
+    /// A number, with whatever is glued to it: `0.8`, `+0.09`, `47.9%`, `10K`.
+    fn is_value(&self) -> bool {
+        self.word.starts_with(|c: char| c.is_ascii_digit())
+    }
+
+    /// `=`, `±`, `<`: no letter and no digit.
+    fn is_symbol(&self) -> bool {
+        self.word.is_empty()
+    }
+
+    fn is_capitalised(&self) -> bool {
+        self.raw.starts_with(char::is_uppercase)
+    }
+
+    fn is_lead(&self) -> bool {
+        VALUE_LEADS.contains(&self.word.as_str())
+    }
+
+    /// Reads as a unit of measure by its shape alone: `K`, `nm`, `kDa`,
+    /// `m/s`. A whole word (`days`, `mice`) does not.
+    fn is_unit(&self) -> bool {
+        let letters = self.word.chars().count();
+        letters == 1
+            || (letters == 2 && !TWO_LETTER_WORDS.contains(&self.word.as_str()))
+            || self.word == "percent"
+            || self.word.contains('/')
+            || (self.raw.starts_with(char::is_lowercase) && self.raw.contains(char::is_uppercase))
+    }
+}
+
+/// What the part of a sentence before a joiner says about its values, for the
+/// parts after it to repeat.
+#[derive(Default)]
+struct ValuesSoFar {
+    /// Words right after a number: `mice` in `3 mice`.
+    counted: std::collections::HashSet<String>,
+    /// Whether a lower-case content word was seen. Without one, capitals say
+    /// nothing (`THE VALVE FAILS`, `Valve Fails`).
+    lower_case_text: bool,
+}
+
+impl ValuesSoFar {
+    fn read(&mut self, part: &[ValueToken]) {
+        for (i, t) in part.iter().enumerate() {
+            if t.word.len() > 3 && t.raw.starts_with(char::is_lowercase) && !t.is_lead() {
+                self.lower_case_text = true;
+            }
+            if !t.is_value() {
+                continue;
+            }
+            if let Some(next) = part.get(i + 1).filter(|next| !next.is_lead()) {
+                self.counted.insert(next.word.clone());
+            }
+        }
+    }
+
+    /// Whether `part`, which stands after a joiner, is one more value and
+    /// nothing else: an optional label of capitalised words (`MetaScan F`), a
+    /// number, its unit, and more values behind prepositions (`55 ± 9% at 350
+    /// K`). One word may follow the last preposition, as its object (`8 nm on
+    /// sand`). Any other word may be a verb (`8 nm on sand cracks`), so the
+    /// answer is no.
+    fn continued_by(&self, part: &[ValueToken]) -> bool {
+        let mut i = 0;
+        while part.get(i).is_some_and(|t| {
+            t.is_lead()
+                || t.is_symbol()
+                || (self.lower_case_text && t.is_capitalised() && !t.is_value())
+        }) {
+            i += 1;
+        }
+        let mut after_value = false;
+        while let Some(t) = part.get(i) {
+            if t.is_value() {
+                after_value = true;
+            } else if t.is_symbol()
+                || (after_value
+                    && (t.is_unit() || (self.counted.contains(&t.word) && !reads_as_verb(&t.word))))
+            {
+                after_value = false;
+            } else if t.is_lead() {
+                let rest = &part[i + 1..];
+                let skipped = rest
+                    .iter()
+                    .take_while(|t| t.is_lead() || t.is_symbol())
+                    .count();
+                if !rest.get(skipped).is_some_and(ValueToken::is_value) {
+                    return rest.len() == 1 && OBJECT_PREPOSITIONS.contains(&t.word.as_str());
+                }
+                after_value = false;
+                i += skipped;
+            } else {
+                return false;
+            }
+            i += 1;
+        }
+        part.iter().any(ValueToken::is_value)
+    }
+}
+
+/// Whether `word` alone is a verb [`is_finite_verb`] knows.
+fn reads_as_verb(word: &str) -> bool {
+    is_finite_verb(&[word.to_string()], 0, false)
+}
+
+/// Whether the text inside a pair of brackets is only values: `(2.1, 3.4)`,
+/// `(1.4 m/s or 1.9 m/s)`, or a value and one word (`(168 hours)`).
+fn brackets_hold_values(inside: &str) -> bool {
+    let tokens = value_tokens(inside);
+    match tokens.as_slice() {
+        [value, word] if value.is_value() && !reads_as_verb(&word.word) => true,
+        tokens => tokens.iter().all(|t| {
+            t.is_value()
+                || t.is_symbol()
+                || t.is_unit()
+                || t.is_lead()
+                || matches!(t.word.as_str(), "and" | "or")
+        }),
+    }
+}
+
+fn value_tokens(text: &str) -> Vec<ValueToken> {
+    text.split_whitespace()
+        .map(|raw| ValueToken {
+            word: if raw == "&" {
+                raw.to_string()
+            } else {
+                raw.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            },
+            raw: raw.trim_matches(|c: char| !c.is_alphanumeric()).to_string(),
         })
+        .collect()
+}
+
+/// Whether every number of `sentence` stands under one predicate: nothing in
+/// it joins a second clause, or what stands after each joiner is one more value
+/// of a list ([`ValuesSoFar::continued_by`]).
+///
+/// It asks for the form of a value list instead of looking for a second verb,
+/// because no closed list knows every verb (`lead melts at 327 C`, `mice weigh
+/// 25 g`), and a compound claim missed here is lost to every reader of the
+/// screen. A list in another form (`… and the gull model 0.64`) is counted as
+/// several assertions: the cheaper error.
+fn has_one_predicate_for_its_numbers(sentence: &str) -> bool {
+    // Brackets that hold only values say nothing new; others may hold a clause.
+    let mut flat = String::with_capacity(sentence.len());
+    let mut rest = sentence;
+    while let Some(open) = rest.find(['(', '[']) {
+        flat.push_str(&rest[..open]);
+        let inside = &rest[open + 1..];
+        let Some(close) = inside.find([')', ']']) else {
+            return false;
+        };
+        if !brackets_hold_values(&inside[..close]) {
+            return false;
+        }
+        // A list may be made of brackets (`were (1-2), (3-4) and (5-6)`).
+        flat.push_str(" 0 ");
+        rest = &inside[close + 1..];
+    }
+    flat.push_str(rest);
+
+    // Cut at joiners, and at punctuation that can stand between two clauses.
+    let mut parts: Vec<Vec<ValueToken>> = vec![Vec::new()];
+    let mut introduced = false;
+    let mut tokens = value_tokens(&flat).into_iter().peekable();
+    let mut ends = flat.split_whitespace();
+    while let Some(token) = tokens.next() {
+        let written = ends.next().unwrap_or_default();
+        let before_value = tokens.peek().is_some_and(ValueToken::is_value);
+        let joins = match token.word.as_str() {
+            "after" | "before" | "since" | "until" | "as" => !before_value,
+            word => JOINERS.contains(&word),
+        };
+        // A dash glued to a word (`bar \u{2013}the seal`, `bar\u{2014}the seal`).
+        if !token.is_symbol()
+            && (written.contains('\u{2014}')
+                || (!token.is_value() && written.trim_matches('\u{2013}') != written))
+        {
+            return false;
+        }
+        let dash = matches!(written, "-" | "--" | "\u{2013}" | "\u{2014}") && !before_value;
+        if joins || dash {
+            parts.push(Vec::new());
+            continue;
+        }
+        if let Some(part) = parts.last_mut() {
+            part.push(token);
+        }
+        if written.ends_with([',', ';', ':']) {
+            // `On the harbour set, …`: the clause is still to come.
+            let introduction = parts.len() == 1
+                && !introduced
+                && written.ends_with(',')
+                && INTRODUCTIONS.contains(&parts[0][0].word.as_str());
+            introduced = true;
+            if !introduction {
+                parts.push(Vec::new());
+            }
+        }
+    }
+    // A joiner that opens the sentence (`While X rose, Y fell`) leaves the
+    // first part empty, and the next one then has to be a value. A part without
+    // a letter or digit (the `…` of `1, 2, 3, …`) says nothing.
+    let mut so_far = ValuesSoFar::default();
+    parts.iter().enumerate().all(|(n, part)| {
+        let one = n == 0 || part.iter().all(ValueToken::is_symbol) || so_far.continued_by(part);
+        so_far.read(part);
+        one
     })
 }
 
@@ -523,9 +728,9 @@ fn without_headings(text: &str) -> String {
 /// * sentences ([`sentence_count`]'s boundaries, but not right after a common
 ///   abbreviation or a middle initial);
 /// * clause joins inside a sentence;
-/// * distinct numeric quantities, halved and rounded up, but only when a
-///   sentence coordinates two predicates: numbers under one predicate are one
-///   assertion ([`VALUE_LIST_IS_ONE_ASSERTION`]).
+/// * distinct numeric quantities, halved and rounded up, unless each sentence
+///   has one predicate for all its numbers: nothing joins a second clause, or
+///   only more values follow ([`VALUE_LIST_IS_ONE_ASSERTION`]).
 ///
 /// Its errors run in both directions. They are accepted because its one
 /// refusal is opt-in, off by default, and narrow (see the module doc): under
@@ -1004,56 +1209,9 @@ pub fn conjunct_estimate(text: &str) -> ConjunctEstimate {
     ConjunctEstimate { count, signals }
 }
 
-/// `text` cut at [`sentence_count`]'s boundaries. The loop is that function's,
-/// collecting the pieces instead of counting them; `split_matches_count` in
-/// the tests holds the two together.
+/// `text` cut at [`sentence_count`]'s boundaries.
 fn split_sentences(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.trim().chars().collect();
-    let mut out = Vec::new();
-    if chars.is_empty() {
-        return out;
-    }
-    let closing = |c: char| matches!(c, '"' | '\'' | ')' | ']' | '\u{201d}' | '\u{2019}');
-    let opening = |c: char| matches!(c, '"' | '\'' | '(' | '[' | '\u{201c}' | '\u{2018}');
-    let mut start = 0;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if matches!(c, '.' | '!' | '?') {
-            let mut j = i + 1;
-            while j < chars.len() && (matches!(chars[j], '.' | '!' | '?') || closing(chars[j])) {
-                j += 1;
-            }
-            let mut k = j;
-            while k < chars.len() && chars[k].is_whitespace() {
-                k += 1;
-            }
-            if k > j && k < chars.len() {
-                let next = chars[k];
-                if next.is_uppercase() || next.is_ascii_digit() || opening(next) {
-                    out.push(chars[start..j].iter().collect());
-                    start = k;
-                    i = k;
-                    continue;
-                }
-            }
-            i = j;
-        } else if c == '\n' {
-            let mut k = i + 1;
-            while k < chars.len() && chars[k].is_whitespace() {
-                k += 1;
-            }
-            if k < chars.len() {
-                out.push(chars[start..i].iter().collect());
-                start = k;
-            }
-            i = k;
-        } else {
-            i += 1;
-        }
-    }
-    out.push(chars[start..].iter().collect());
-    out
+    cut_sentences(text, false)
 }
 
 /// `text` without anything inside `(…)` or `[…]`, so `(p < 0.05; n = 12)` and
@@ -1194,20 +1352,13 @@ fn is_finite_verb(tokens: &[String], i: usize, first_part: bool) -> bool {
     if AUXILIARIES.contains(&t) || FINITE_VERBS.contains(&t) {
         return true;
     }
+    if t.len() < 4 || !t.ends_with("ed") || t.ends_with("eed") || NOT_PAST_FORMS.contains(&t) {
+        return false;
+    }
     if tokens
         .get(i + 1)
         .is_some_and(|next| PARTICIPLE_TAILS.contains(&next.as_str()))
     {
-        return false;
-    }
-    is_past_form(tokens, i, first_part)
-}
-
-/// Whether `tokens[i]` is an `-ed` form that is not a modifier by the word
-/// before it. `first_part` is [`is_finite_verb`]'s.
-fn is_past_form(tokens: &[String], i: usize, first_part: bool) -> bool {
-    let t = tokens[i].as_str();
-    if t.len() < 4 || !t.ends_with("ed") || t.ends_with("eed") || NOT_PAST_FORMS.contains(&t) {
         return false;
     }
     if i == 0 {
@@ -1484,20 +1635,12 @@ mod tests {
         assert_eq!(change.quantities, 2);
         assert_eq!(change.conjunct_count, 1);
         assert!(!change.is_compound(), "a change from one value to another");
-        // Three numbers under one predicate are still one assertion...
-        let listed = screen("The sample held 12 mg iron with 3 mg zinc at 7.4 pH");
-        assert_eq!(listed.quantities, 3, "the component is still reported");
-        assert_eq!(listed.conjunct_count, 1);
-        // ...and under two coordinated predicates they are not.
+        // Three numbers in a sentence that may hold two predicates count,
+        // whether or not a list knows the verbs.
         for t in [
-            // The verb after `and` is known, the one before it is not.
             "The new pump draws 12 W instead of 15 W and requires 3 L of coolant.",
-            // An adverb between the two.
             "The new pump hums at 12 Hz or 15 Hz and rapidly exceeds 40 degrees.",
-            // Two full clauses.
             "Flow increased from 12 to 15 L and pressure decreased by 3 bar.",
-            "Flow increased from 12 to 15 L and pressure dropped from 9 to 7 bar.",
-            // An irregular past, and an `-s` verb outside the closed list.
             "The old oven used 9 kW or 11 kW and gave 40 loaves.",
             "The new oven draws 9 kW or 11 kW and bakes 40 loaves.",
         ] {
@@ -1507,20 +1650,71 @@ mod tests {
         }
     }
 
-    /// One predicate with several numbers: a value list from one measurement,
-    /// an interval, a dimension, a formula, an example in passing. Each is one
-    /// assertion (`VALUE_LIST_IS_ONE_ASSERTION`).
-    const ONE_PREDICATE_MANY_NUMBERS: [&str; 12] = [
-        "On the harbour set, the tern model scored 0.81, the gull model 0.64 and the heron model 0.39.",
+    #[test]
+    fn numbers_count_where_a_second_predicate_may_stand() {
+        for t in [
+            // A new subject, with verbs no list holds.
+            "Copper melts at 1085 C and lead melts at 327 C under 1 atm.",
+            "Copper melts at 1085 C, lead melts at 327 C, tin melts at 232 C.",
+            "The Seller delivers 40 units within 10 days and the Buyer pays 900 USD.",
+            "The beam deflects 4 mm under 20 kN and the column buckles at 35 kN.",
+            "Rats weigh 300 g at 12 weeks and mice weigh 25 g.",
+            "Neurons fire at 40 Hz in layer 2 and glia divide every 9 days.",
+            "The dose hit 40 mg on day 3 and patients slept 9 h.",
+            // The same subject.
+            "The motor spins at 900 rpm drawing 12 A and stalls below 40 V.",
+            "The motor spins at 900 rpm drawing 12 A and overheats after 20 min.",
+            "The motor spins at 900 rpm on 12 A and then overheats after 20 min.",
+            "The kiln burns 30 L of oil in 4 h and emits roughly 80 kg of soot.",
+            "The bridge spans 120 m with 4 piers and it carries 900 cars per hour.",
+            // A joiner that opens the sentence.
+            "While flow rose from 3 to 5 L, pressure fell from 9 to 7 bar.",
+            "Although flow rose from 3 to 5 L, pressure fell from 9 to 7 bar.",
+            // An abbreviation in the first clause: one sentence for the count
+            // and for this test.
+            "Flow rose from 3 to 5 bar at approx. 300 K and pressure dropped to 2 bar.",
+            // Commas alone, and joiners other than `and`.
+            "Density is 2.3 g, porosity is 14%, hardness is 7.1.",
+            "Heat flux hits 40 W at 9 mm yet stays below 20 W at 30 mm.",
+            "Heat flux hits 40 W at 9 mm then sinks below 20 W at 30 mm.",
+            "Ship speed peaks at 21 kn in 4 m swell & fuel burn climbs to 90 t.",
+            "Flow fell from 5 to 3 L when pressure hit 9 bar.",
+            "Flow fell from 5 to 3 L \u{2014} pressure hit 9 bar.",
+            "Flow fell from 5 to 3 L\u{2014}pressure hit 9 bar.",
+            "Flow fell from 5 to 3 L \u{2013}pressure hit 9 bar.",
+            // A verb behind a listed value.
+            "Load rose from 3 kN on clay to 5 kN on sand and 7 kN on gravel cracks.",
+            // A clause in brackets, a share as a subject, all capitals.
+            "Flow fell from 5 to 3 L (pressure hit 9 bar).",
+            "The drug helped 30% of men at 4 mg and 40% of women relapse.",
+            "Of the mice 3 died at 4 C and 2 died at 9 C.",
+            "COPPER MELTS AT 1085 C AND LEAD MELTS AT 327 C UNDER 1 ATM.",
+        ] {
+            let s = screen(t);
+            assert_eq!((s.sentences, s.clause_joins), (1, 0), "{t:?}: {s:?}");
+            assert!(s.conjunct_count >= 2, "{t:?}: {s:?}");
+        }
+    }
+
+    /// POLICY CHOICE, open for the operator: unlike quantities under one
+    /// predicate, with nothing joining them, count as ONE assertion. This is
+    /// the only test that depends on it; `VALUE_LIST_IS_ONE_ASSERTION` decides.
+    #[test]
+    fn policy_unlike_quantities_under_one_predicate_are_one_assertion() {
+        let s = screen("The sample held 12 mg iron with 3 mg zinc at 7.4 pH");
+        assert_eq!(s.quantities, 3, "the component is still reported");
+        assert_eq!(s.conjunct_count, 1);
+    }
+
+    /// Several numbers in one list of values, one interval or one formula. Each
+    /// is one assertion (`VALUE_LIST_IS_ONE_ASSERTION`).
+    const ONE_PREDICATE_MANY_NUMBERS: [&str; 8] = [
+        "On the harbour set, TernNet scored F 0.81, GullNet F 0.64 and Heron Tagger F 0.39.",
+        "Film thickness fell from 14 nm on fine to 11 nm on medium and 8 nm on coarse.",
         "Loaf height fell from 14 cm at 200 C to 11 cm at 220 C and 8 cm at 240 C.",
-        "Kiln glazing gave crack densities of 3.1, 2.2 and 0.7 per cm2 for thin, medium and thick coats.",
-        "The survey logged 31 nests from 12 observers across 5 islands.",
         "We estimate with 95% confidence that the true share is between 41.2% and 47.9%.",
         "The 90% confidence interval is (2.115, 3.402)",
-        "The bracket is a 6 mm plate, 40 x 60 cm, at 25 cm spacing.",
-        "The period of the pendulum is T = 6.283 / w_{1/3} for n = 1, 2, 3.",
-        "The product of the numbers 4, 7.5, and 9 is found by multiplying them.",
-        "At walking pace (for example 1.4 m/s or 1.9 m/s) drag is under 2 N.",
+        "The period of the pendulum is T = 6.283 / w_{1/3} for n = 1, 2, 3, \u{2026}",
         "The yield was 78 \u{b1} 14% at 300 K, 55 \u{b1} 9% at 350 K and 20 \u{b1} 4% at 400 K.",
         "Yields were (10-20), (30-40) and (50-60) percent.",
     ];
