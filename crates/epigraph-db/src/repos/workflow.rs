@@ -3258,13 +3258,10 @@ impl WorkflowRepository {
         }
         // This projects `c.content` — claim TEXT, not a scalar — so it is a
         // first-class claim read and carries the viewer predicate on `c`.
-        // `$1` is the id array, so the viewer bind is `$2`.
-        //
-        // No `/* {EDGE_VISIBILITY:e} */`: the `edges` leg here has never
-        // carried a predicate, and PR-13 deliberately converted only the reads
-        // that already had one. Adding an edge filter needs its own
-        // JOIN-vs-WHERE reasoning and belongs to the tracked open finding
-        // `F-edges-unfiltered`, not to this merge.
+        // `$1` is the id array, so the viewer bind is `$2`. The `executes`
+        // edge carries the edge predicate, in the WHERE of an inner join: a
+        // step is in the answer only through an edge the viewer reads, as in
+        // `resolve_steps_to_heads`.
         let sql = viewer.splice(
             "SELECT e.source_id, c.id, c.content \
              FROM edges e \
@@ -3272,7 +3269,8 @@ impl WorkflowRepository {
              WHERE e.source_id = ANY($1) \
                AND e.relationship = 'executes' \
                AND (e.valid_to IS NULL OR e.valid_to > now()) \
-               AND (c.properties->>'level')::int = 2 /* {VISIBILITY:c} */ \
+               AND (c.properties->>'level')::int = 2 \
+               /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY e.source_id, \
                       CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                            THEN (e.properties->>'plan_index')::int \
@@ -3287,8 +3285,8 @@ impl WorkflowRepository {
         let rows: Vec<(Uuid, Uuid, String)> = q.fetch_all(&mut *conn).await?;
 
         // Then each workflow's `step_follows` chain (ruling R-38), as in
-        // `resolve_steps_to_heads`. The chain read DOES carry the edge
-        // predicate: it is new, and has no prior shape to preserve.
+        // `resolve_steps_to_heads`. The chain read carries the edge predicate
+        // too.
         let all_ids: Vec<Uuid> = rows.iter().map(|(_, id, _)| *id).collect();
         let follows = step_follows_among(&mut *conn, viewer, &all_ids).await?;
         let mut by_workflow: HashMap<Uuid, Vec<(Uuid, String)>> = HashMap::new();
