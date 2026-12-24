@@ -2790,6 +2790,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "workflow.rs",
+        "lock_plans_for_evolve",
+        "WRITE-PATH LOCK, not a disclosure: `lock_for_plan_edit`, id by id, on the plans whose \
+         step an `evolve_step` is about to replace, on the caller-stamped write transaction. The \
+         ids come from the act's own authority passes, and it returns nothing. Row security on \
+         that connection bounds the rows it can lock.",
+    ),
+    (
+        "workflow.rs",
         "lock_step_lineage_for_evolve",
         "WRITE-PATH LOCK (backlog bf2e9aa6), not a disclosure: the evolve's own `FOR UPDATE` of \
          the parent it is about to evolve, on the caller-stamped write transaction (the same row \
