@@ -497,7 +497,8 @@ impl ValueToken {
 /// parts after it to repeat.
 #[derive(Default)]
 struct ValuesSoFar {
-    /// Words right after a number: `mice` in `3 mice`.
+    /// Words right after a number: `mice` in `3 mice`. Not after a number that
+    /// is part of a name: `draws` in `Pump 1 draws` may be a verb.
     counted: std::collections::HashSet<String>,
     /// Whether a lower-case content word was seen. Without one, capitals say
     /// nothing (`THE VALVE FAILS`, `Valve Fails`).
@@ -510,7 +511,11 @@ impl ValuesSoFar {
             if t.word.len() > 3 && t.raw.starts_with(char::is_lowercase) && !t.is_lead() {
                 self.lower_case_text = true;
             }
-            if !t.is_value() {
+            let names_something = i > 0 && {
+                let before = &part[i - 1];
+                before.is_capitalised() && !before.is_lead()
+            };
+            if !t.is_value() || names_something {
                 continue;
             }
             if let Some(next) = part.get(i + 1).filter(|next| !next.is_lead()) {
@@ -1655,6 +1660,19 @@ mod tests {
     }
 
     #[test]
+    fn a_counted_noun_may_repeat_in_a_value_list() {
+        for t in [
+            "Yields fell in 3 plots at 4 C and 5 plots at 9 C.",
+            // `In` is capitalised, but `In 3` names nothing.
+            "In 3 plots at 4 C and 5 plots at 9 C.",
+        ] {
+            let s = screen(t);
+            assert!(s.quantities >= 3, "{t:?}: {s:?}");
+            assert_eq!(s.conjunct_count, 1, "{t:?}: {s:?}");
+        }
+    }
+
+    #[test]
     fn numbers_count_where_a_second_predicate_may_stand() {
         for t in [
             // A new subject, with verbs no list holds.
@@ -1686,6 +1704,10 @@ mod tests {
             "Flow fell from 5 to 3 L \u{2014} pressure hit 9 bar.",
             "Flow fell from 5 to 3 L\u{2014}pressure hit 9 bar.",
             "Flow fell from 5 to 3 L \u{2013}pressure hit 9 bar.",
+            // A numbered name as the subject, twice with the same verb.
+            "Pump 1 draws 5 kW at 3 bar and Pump 2 draws 9 kW.",
+            "Valve 3 leaks at 4 bar after 2 h and Valve 7 leaks at 9 bar.",
+            "Phase 2 costs 40 USD over 3 years and Phase 3 costs 90 USD.",
             // A verb behind a listed value.
             "Load rose from 3 kN on clay to 5 kN on sand and 7 kN on gravel cracks.",
             // A clause in brackets, a share as a subject, all capitals.
