@@ -4170,6 +4170,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          computed. A digest, never claim content.",
     ),
     (
+        "paper.rs",
+        "resolve_merged_conn",
+        "READ of one id through migration 406's SECURITY DEFINER `epigraph_paper_merged_into`, \
+         on the caller's stamped connection: the paper a merged paper's old id names now. The \
+         definer itself checks the session's read set against BOTH rows and answers NULL \
+         otherwise, which this fn returns as the id it was given, the same answer as for a \
+         paper never merged or an unknown id. No row or content.",
+    ),
+    (
         "agent.rs",
         "unlink_conn",
         "WRITE through migration 371's SECURITY DEFINER `epigraph_unlink_agent_identity` on the \

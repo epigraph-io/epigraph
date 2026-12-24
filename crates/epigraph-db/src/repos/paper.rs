@@ -660,6 +660,31 @@ impl PaperRepository {
         }))
     }
 
+    /// The paper `id` names today: the surviving row when `id` was merged into
+    /// another copy of its document (migration 406) and that merge still
+    /// stands, else `id` itself.
+    ///
+    /// `epigraph_paper_merged_into` decides who learns of a merge: only a
+    /// session that may read both the merged row and the survivor. For every
+    /// other session `id` comes back unchanged, exactly as for a paper never
+    /// merged or an unknown id, so a caller treats the two alike. Run it on the
+    /// caller's stamped connection: the stamp is what that check reads.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    pub async fn resolve_merged_conn(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+    ) -> Result<Uuid, DbError> {
+        // Runtime-checked, not `query!`: see `get_or_create`.
+        let survivor: Option<Uuid> =
+            sqlx::query_scalar("SELECT public.epigraph_paper_merged_into($1)")
+                .bind(id)
+                .fetch_one(conn)
+                .await?;
+        Ok(survivor.unwrap_or(id))
+    }
+
     /// The source licence recorded for a paper (migration 226), or `None`
     /// when none is recorded or no paper has this id. `None` means "unknown",
     /// which every caller must treat as all rights reserved. Ingest only READS

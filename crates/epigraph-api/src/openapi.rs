@@ -714,7 +714,9 @@ async fn create_hierarchical_edge_doc() {}
 /// when nothing is pending (a repeat included; nothing written). 403 with a
 /// coded reason when the definer refuses the caller (`CSG01`: no
 /// authenticated principal; `CSG02`: not the named agent nor its live
-/// operator), or without `claims:write`. The REST twin of MCP
+/// operator), or without `claims:write`. The id of a paper since merged into
+/// another copy of the document acts on that copy when the caller may read
+/// both, and `resolved_from` then holds the id asked for. The REST twin of MCP
 /// `countersign_authorship`.
 #[utoipa::path(
     post,

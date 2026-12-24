@@ -9,7 +9,9 @@ use crate::server::EpiGraphMcpFull;
 use crate::types::*;
 
 use epigraph_core::ClaimId;
-use epigraph_db::{ClaimRepository, EdgeEnd, EdgeRepository, EdgeRow, IncidentEdges};
+use epigraph_db::{
+    ClaimRepository, EdgeEnd, EdgeRepository, EdgeRow, IncidentEdges, PaperRepository,
+};
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -22,15 +24,22 @@ pub async fn get_neighborhood(
     viewer: &epigraph_db::visibility::Viewer,
     params: GetNeighborhoodParams,
 ) -> Result<CallToolResult, McpError> {
-    let node_id = parse_uuid(&params.node_id)?;
+    let asked_id = parse_uuid(&params.node_id)?;
     let limit = params.limit.unwrap_or(50).clamp(1, 200);
     let direction = params.direction.as_deref().unwrap_or("both");
+
+    let mut read = server.read_as(viewer, "get_neighborhood").await?;
+    // A merged paper's old id answers for the paper it was merged into
+    // (backlog 34864fb5), for a caller who may read both rows; for anyone else
+    // it stays an id with no edges, like an unknown one.
+    let node_id = PaperRepository::resolve_merged_conn(&mut read, asked_id)
+        .await
+        .map_err(internal_error)?;
 
     // The node's REAL endpoint type(s), read from the viewer-filtered edges
     // (backlog cdd8d097). The repo reads below key on `(id, type)`, and this
     // tool used to pass the literal "claim", so a paper, workflow or agent node
     // returned 0 edges.
-    let mut read = server.read_as(viewer, "get_neighborhood").await?;
     let node_types = EdgeRepository::endpoint_types(&mut *read, viewer, node_id)
         .await
         .map_err(internal_error)?;
@@ -92,6 +101,7 @@ pub async fn get_neighborhood(
 
     success_json(&NeighborhoodResponse {
         node_id: node_id.to_string(),
+        resolved_from: (node_id != asked_id).then(|| asked_id.to_string()),
         node_types,
         edge_count: edges.len(),
         edges,
@@ -124,7 +134,7 @@ pub async fn traverse(
     viewer: &epigraph_db::visibility::Viewer,
     params: TraverseParams,
 ) -> Result<CallToolResult, McpError> {
-    let start_id = parse_uuid(&params.start_id)?;
+    let asked_id = parse_uuid(&params.start_id)?;
     let max_depth = params.max_depth.unwrap_or(2).clamp(1, 4) as i32;
     let node_limit = params.limit.unwrap_or(50).clamp(1, 100) as usize;
     let min_truth = params.min_truth.unwrap_or(0.0);
@@ -156,6 +166,11 @@ pub async fn traverse(
     // served a partial walk that looked complete, and on a transaction-mode
     // read it also aborted the transaction the rest of the walk runs in.
     let mut read = server.read_as(viewer, "traverse").await?;
+    // As in `get_neighborhood`. Only the start node needs it: a merge moves the
+    // old paper's edges to the surviving one, so the walk meets the new id.
+    let start_id = PaperRepository::resolve_merged_conn(&mut read, asked_id)
+        .await
+        .map_err(internal_error)?;
     let start_types = EdgeRepository::endpoint_types(&mut *read, viewer, start_id)
         .await
         .map_err(internal_error)?;
@@ -336,6 +351,7 @@ pub async fn traverse(
 
     success_json(&TraverseResponse {
         start_id: start_id.to_string(),
+        resolved_from: (start_id != asked_id).then(|| asked_id.to_string()),
         nodes,
         edges,
         edges_omitted,
