@@ -6195,6 +6195,33 @@ mod definer_register_tests {
         // no other role holds EXECUTE.
         "epigraph_visibility_act_block",
         "epigraph_share_readers_losing",
+        // 476: the steps of the author widening, the author merge and its
+        // revert. Each runs as the maintenance owner of the act that calls it
+        // (`epigraph_widen_act_authors`, `epigraph_merge_authors` and
+        // `epigraph_revert_agent_merge`, all registered above); no other role
+        // holds EXECUTE.
+        "epigraph_author_widening_candidates",
+        "epigraph_author_edge_read",
+        "epigraph_author_credit_names",
+        "epigraph_author_narrower_reference",
+        "epigraph_author_name_key",
+        "epigraph_author_name_matches",
+        "epigraph_author_recorded_orcids",
+        "epigraph_author_orcid_nodes",
+        "epigraph_author_hold",
+        "epigraph_author_is_replaced",
+        "epigraph_agent_absorbed",
+        "epigraph_agents_kept_distinct",
+        "epigraph_author_edges_was",
+        "epigraph_author_edge_opens",
+        "epigraph_author_edge_ends_exist",
+        "epigraph_author_edges_settle",
+        "epigraph_author_declared_without_room",
+        "epigraph_author_set_scope",
+        "epigraph_author_move_edges",
+        "epigraph_merge_author_node",
+        "epigraph_author_follow_merge",
+        "epigraph_author_record_replay",
     ];
 
     /// `SECURITY DEFINER` bodies re-owned ONLY by migrations at or below 110,

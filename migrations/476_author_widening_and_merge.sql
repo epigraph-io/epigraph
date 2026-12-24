@@ -248,7 +248,7 @@ END $$;
 CREATE FUNCTION public.epigraph_author_widening_candidates(
     p_claims uuid[], p_papers uuid[], p_from uuid[])
 RETURNS TABLE (agent_id uuid, kind text)
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     WITH author AS (
         SELECT a.id FROM public.agents a
          WHERE a.scope_group_id = ANY (p_from)
@@ -297,7 +297,7 @@ $$;
 CREATE FUNCTION public.epigraph_author_edge_read(
     p_visibility text, p_owner uuid, p_co_owner uuid, p_groups uuid[])
 RETURNS boolean
-LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT COALESCE(p_groups IS NULL OR p_visibility = 'public'
                     OR (p_owner = ANY (p_groups)
                         AND (p_co_owner IS NULL OR p_co_owner = ANY (p_groups))), false)
@@ -308,7 +308,7 @@ $$;
 -- `AGENT_TARGET_AUTHORSHIP` of `claim_ingest.rs`, which a test compares.
 CREATE FUNCTION public.epigraph_author_credit_names()
 RETURNS text[]
-LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT ARRAY['asserts', 'authored', 'generated', 'attributed_to', 'authored_by',
                  'originated_by', 'amplified_by', 'generated_by', 'interpreted_by']
 $$;
@@ -327,7 +327,7 @@ $$;
 CREATE FUNCTION public.epigraph_author_narrower_reference(
     p_agent uuid, p_to_group uuid, p_groups uuid[])
 RETURNS boolean
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     WITH far AS (
         SELECT e.target_id AS id, e.target_type AS type, lower(e.relationship) AS rel
           FROM public.edges e
@@ -385,7 +385,7 @@ $$;
 -- person by name (309) is not asked here.
 CREATE FUNCTION public.epigraph_author_name_key(p_name text)
 RETURNS text
-LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT CASE WHEN k.k ~ '[[:alnum:]]' THEN k.k ELSE lower(btrim(p_name)) END
       FROM (SELECT regexp_replace(
                        regexp_replace(lower(btrim(p_name)), '\s+', '_', 'g'),
@@ -393,7 +393,7 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
 $$;
 CREATE FUNCTION public.epigraph_author_name_matches(p_agents uuid[], p_to_group uuid)
 RETURNS TABLE (agent_id uuid, other_agent_id uuid)
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT DISTINCT ON (n.id) n.id, o.id
       FROM (SELECT a.id, public.epigraph_author_name_key(a.display_name) AS k,
                    'organization' = ANY (a.labels) OR COALESCE(a.display_name LIKE 'org:%', false)
@@ -419,7 +419,7 @@ $$;
 -- somebody else. Here and below, only on edges that `p_groups` read.
 CREATE FUNCTION public.epigraph_author_recorded_orcids(p_agent uuid, p_groups uuid[])
 RETURNS text[]
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT COALESCE(array_agg(DISTINCT x.o ORDER BY x.o), ARRAY[]::text[])
       FROM (SELECT e.properties -> 'ingest_written' ->> 'author_orcid' AS o
               FROM public.edges e
@@ -434,7 +434,7 @@ $$;
 CREATE FUNCTION public.epigraph_author_orcid_nodes(
     p_orcids text[], p_to_group uuid, p_groups uuid[])
 RETURNS TABLE (orcid text, agent_id uuid, created_at timestamptz)
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT DISTINCT e.properties -> 'ingest_written' ->> 'author_orcid', a.id, a.created_at
       FROM public.edges e JOIN public.agents a ON a.id = e.source_id
      WHERE e.source_type = 'agent' AND e.relationship = 'authored' AND e.target_type = 'paper'
@@ -450,7 +450,7 @@ $$;
 -- Who is a principal is 475's rule, the one its guard on `agents` asks.
 CREATE FUNCTION public.epigraph_author_hold(p_agent uuid, p_groups uuid[])
 RETURNS text
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT CASE
         WHEN public.epigraph_agent_principal_reason(a.id) IS NOT NULL
             THEN 'principal'
@@ -467,7 +467,7 @@ $$;
 -- a later ingest could credit the removed author again.
 CREATE FUNCTION public.epigraph_author_is_replaced(p_agent uuid, p_groups uuid[])
 RETURNS boolean
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT EXISTS (
         SELECT 1 FROM public.edges e
           JOIN public.edges r ON r.target_id = e.target_id AND r.target_type = 'paper'
@@ -481,7 +481,7 @@ $$;
 -- The node and everything merged into it, at any depth.
 CREATE FUNCTION public.epigraph_agent_absorbed(p_agent uuid)
 RETURNS TABLE (agent_id uuid)
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     WITH RECURSIVE w(id) AS (
         SELECT p_agent
         UNION
@@ -494,7 +494,7 @@ $$;
 -- a pair is not joined through a third node either.
 CREATE FUNCTION public.epigraph_agents_kept_distinct(a uuid, b uuid)
 RETURNS boolean
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT EXISTS (
         SELECT 1 FROM public.agent_kept_distinct k
          WHERE k.ended_at IS NULL
@@ -509,7 +509,7 @@ $$;
 -- meet, or carries a declaration (406's selection).
 CREATE FUNCTION public.epigraph_author_edges_was(p_agents uuid[])
 RETURNS jsonb
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT COALESCE(jsonb_object_agg(m.id::text, jsonb_build_object(
                'n', m.n, 'v', m.visibility, 'g', m.owner_group_id, 'co', m.co_owner_group_id,
                'on_meet', m.dg IS NOT NULL
@@ -547,7 +547,7 @@ $$;
 CREATE FUNCTION public.epigraph_author_edge_opens(
     old_v text, old_g uuid, old_co uuid, new_v text, new_g uuid, new_co uuid)
 RETURNS boolean
-LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT old_v IS DISTINCT FROM 'public'
        AND new_co IS DISTINCT FROM '00000000-0000-0000-0000-00000000dead'::uuid
        AND (new_v = 'public'
@@ -560,7 +560,7 @@ $$;
 -- names `public`, which 001's validator needs.
 CREATE FUNCTION public.epigraph_author_edge_ends_exist(p_edge uuid)
 RETURNS boolean
-LANGUAGE sql STABLE SET search_path = public, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public, pg_temp AS $$
     SELECT public.validate_edge_reference(e.source_id, e.source_type)
        AND public.validate_edge_reference(e.target_id, e.target_type)
       FROM public.edges e WHERE e.id = p_edge
@@ -579,7 +579,7 @@ $$;
 -- Returns the number of edges changed.
 CREATE FUNCTION public.epigraph_author_edges_settle(p_was jsonb, p_node uuid, p_open uuid[])
 RETURNS bigint
-LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     WITH ep AS (
       SELECT e.id, e.declared_owner_group_id AS dg, e.declared_co_owner_group_id AS dco,
              j.w ->> 'v' AS ov, (j.w ->> 'g')::uuid AS og, (j.w ->> 'co')::uuid AS oco,
@@ -643,7 +643,7 @@ $$;
 -- reason: the move changes nothing for it.
 CREATE FUNCTION public.epigraph_author_declared_without_room(p_agent uuid, p_to_group uuid)
 RETURNS boolean
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     SELECT EXISTS (
         SELECT 1 FROM public.edges e
           CROSS JOIN LATERAL public.epigraph_node_tenancy(
@@ -673,7 +673,7 @@ $$;
 CREATE FUNCTION public.epigraph_author_set_scope(
     p_agent uuid, p_scope uuid, p_key bytea, p_seen jsonb)
 RETURNS void
-LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE v_rows bigint;
 BEGIN
     PERFORM pg_catalog.set_config('epigraph.author_widening_act',
@@ -702,7 +702,7 @@ END $$;
 CREATE FUNCTION public.epigraph_author_move_edges(
     p_merged uuid, p_into uuid, p_act text, p_seen jsonb)
 RETURNS jsonb
-LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_was jsonb;
     v_self uuid[];
@@ -884,7 +884,7 @@ CREATE FUNCTION public.epigraph_merge_author_node(
     p_merged uuid, p_into uuid, p_act text, p_basis text, p_orcid text, p_to_group uuid,
     p_reason text, p_seen jsonb)
 RETURNS uuid
-LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_principal uuid := public.epigraph_principal_id();
     v_from uuid;
@@ -955,7 +955,7 @@ END $$;
 -- Returns {into, merges}. The caller holds every row of the chain.
 CREATE FUNCTION public.epigraph_author_follow_merge(p_agent uuid, p_act text, p_seen jsonb)
 RETURNS jsonb
-LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_cur uuid := p_agent;
     v_merge uuid;
@@ -984,7 +984,7 @@ END $$;
 -- applied, `p_without` left out: each node at the end of its merges, once.
 CREATE FUNCTION public.epigraph_author_record_replay(p_record uuid, p_list jsonb, p_without uuid)
 RETURNS jsonb
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     WITH RECURSIVE w(n, id, hop) AS (
         SELECT j.n, j.v, 0 FROM jsonb_array_elements_text(p_list) WITH ORDINALITY j(v, n)
         UNION ALL
@@ -2133,12 +2133,12 @@ BEGIN
         'epigraph_agent_merged_into(uuid)',
         'epigraph_merge_authors(uuid, uuid, text)',
         'epigraph_revert_agent_merge(uuid, text)'] LOOP
+        IF v_maint THEN
+            EXECUTE 'ALTER FUNCTION public.' || f || ' OWNER TO epigraph_maintenance';
+        END IF;
         EXECUTE 'REVOKE EXECUTE ON FUNCTION public.' || f || ' FROM PUBLIC';
         IF v_app THEN
             EXECUTE 'REVOKE EXECUTE ON FUNCTION public.' || f || ' FROM epigraph_app';
-        END IF;
-        IF v_maint THEN
-            EXECUTE 'ALTER FUNCTION public.' || f || ' OWNER TO epigraph_maintenance';
         END IF;
     END LOOP;
     IF v_app THEN
