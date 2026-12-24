@@ -436,6 +436,123 @@ async fn one_principals_slow_endpoints_leave_room_for_another() {
     );
 }
 
+/// A delivery waiting to be retried holds no send slot: a principal whose
+/// failing endpoints would fill its share is still delivered to elsewhere.
+///
+/// The waits between attempts double from 100 ms, so the one after the seventh
+/// attempt is 6.4 s. The other delivery is published in that wait and must
+/// arrive in the first half of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_waiting_to_retry_holds_no_send_slot() {
+    const LAST_WAIT: std::time::Duration = std::time::Duration::from_millis(6400);
+    let pool = test_pool().await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "retry-wait").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "retry wait").await;
+
+    let sink = MockServer::start().await;
+    mount(&sink, SINK_A, 500, std::time::Duration::ZERO).await;
+    mount(&sink, SINK_B, 200, std::time::Duration::ZERO).await;
+    // Exactly the principal's share of the sends.
+    let failing: Vec<_> = (0..4)
+        .map(|_| sub_to(sink_url(&sink, SINK_A), agent))
+        .collect();
+    let store = store_of(&failing);
+
+    let bus: SharedEventBus = Arc::new(epigraph_events::EventBus::new(64));
+    let mut config = fast_config();
+    config.timeout = std::time::Duration::from_secs(10);
+    config.max_retries = 7;
+    let _dispatcher = start_webhook_dispatcher_with_egress(
+        &bus,
+        pool.clone(),
+        store.clone(),
+        config,
+        egress_resolving_to(&sink),
+    );
+    bus.publish(claim_submitted(claim, agent))
+        .await
+        .expect("publish");
+    let waiting = hits_until(&sink, std::time::Duration::from_secs(60), |h| h.0 >= 28).await;
+    assert_eq!(
+        waiting.0, 28,
+        "PREMISE: all four made their seventh attempt"
+    );
+
+    // The failing subscriptions stay registered, so they stay owed, but the
+    // second event selects only the working one.
+    {
+        let mut store = store.write().await;
+        for sub in &failing {
+            store.get_mut(&sub.id).expect("registered").event_types = vec!["no.such.event".into()];
+        }
+        let working = sub_to(sink_url(&sink, SINK_B), agent);
+        store.insert(working.id, working);
+    }
+    bus.publish(claim_submitted(claim, agent))
+        .await
+        .expect("publish");
+
+    let seen = hits_until(&sink, LAST_WAIT / 2, |h| h.1 > 0).await;
+    assert_eq!(
+        seen,
+        (28, 1),
+        "the working endpoint had to wait for the failing ones"
+    );
+}
+
+/// At most 256 events are prepared at once; more are dropped, not queued, and
+/// the room comes back once they are through.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_beyond_the_preparation_limit_are_dropped() {
+    let pool = test_pool().await;
+    let sink = MockServer::start().await;
+    mount(&sink, SINK_A, 200, std::time::Duration::ZERO).await;
+    // Four principals sharing the events, so that no principal is near its own
+    // limit of 100 pending deliveries.
+    let mut subs = Vec::new();
+    let mut events = Vec::new();
+    for i in 0..4 {
+        let label = format!("preparing-{i}");
+        let (agent, group) = fixture::seed_agent_with_group(&pool, &label).await;
+        // Private to its group: each event is owed to one principal.
+        let claim = fixture::seed_group_claim(&pool, agent, group, &label).await;
+        subs.push(sub_to(sink_url(&sink, SINK_A), agent));
+        events.push(claim_submitted(claim, agent));
+    }
+    let store = store_of(&subs);
+
+    let bus: SharedEventBus = Arc::new(epigraph_events::EventBus::new(1024));
+    let mut config = fast_config();
+    config.timeout = std::time::Duration::from_secs(10);
+    let _dispatcher = start_webhook_dispatcher_with_egress(
+        &bus,
+        pool.clone(),
+        store.clone(),
+        config,
+        egress_resolving_to(&sink),
+    );
+
+    // Preparing an event starts by reading the store, so nothing published
+    // while this is held gets any further.
+    let stalled = store.write().await;
+    for i in 0..300 {
+        bus.publish(events[i % events.len()].clone())
+            .await
+            .expect("publish");
+    }
+    drop(stalled);
+
+    let within = std::time::Duration::from_secs(60);
+    hits_until(&sink, within, |h| h.0 >= 256).await;
+    // Time for a 257th, if anything allowed it.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(hits(&sink).await.0, 256);
+
+    bus.publish(events[0].clone()).await.expect("publish");
+    let after = hits_until(&sink, within, |h| h.0 > 256).await;
+    assert_eq!(after.0, 257, "the room did not come back");
+}
+
 /// Deliveries beyond a principal's pending limit are reported as dropped, not
 /// queued.
 #[tokio::test(flavor = "multi_thread")]
