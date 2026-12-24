@@ -244,10 +244,28 @@ async fn stamp(conn: &mut sqlx::PgConnection, pool: &PgPool, agent: Uuid) {
 /// `agent` publicizes (`team` `None`) or shares `claims` on the application
 /// role; the act's author report.
 async fn act(pool: &PgPool, agent: Uuid, claims: &[Uuid], team: Option<Uuid>) -> Value {
+    act_reading(pool, agent, claims, team, None).await
+}
+
+/// [`act`], in a session whose readable groups are `reads` when given.
+async fn act_reading(
+    pool: &PgPool,
+    agent: Uuid,
+    claims: &[Uuid],
+    team: Option<Uuid>,
+    reads: Option<Uuid>,
+) -> Value {
     let p = pool.clone();
     let ids = claims.to_vec();
     let (n, report) = fixture::as_role(pool, "epigraph_app", |mut conn| async move {
         stamp(&mut conn, &p, agent).await;
+        if let Some(g) = reads {
+            sqlx::query("SELECT set_config('epigraph.group_ids', $1, false)")
+                .bind(g.to_string())
+                .execute(&mut *conn)
+                .await
+                .expect("narrow the readable groups");
+        }
         sqlx::query("BEGIN")
             .execute(&mut *conn)
             .await
@@ -1175,6 +1193,32 @@ async fn sharing_moves_the_author_or_merges_it_into_the_teams(pool: PgPool) {
     let r = act(&pool, a, &[e.claim], Some(team)).await;
     assert_eq!(outcome(&r, e.node), ("merged".into(), None, Some(d.node)));
     assert_eq!(n_edges(&edges_at(&pool, &[d.node]).await), 4);
+}
+
+/// The answer and the event name the other node only to a session that may read
+/// it. Mutation: drop the readable-groups filter from
+/// `epigraph_widen_act_authors`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_node_the_session_cannot_read_is_not_named(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-unread").await;
+    let team = team_of(&pool, a).await;
+    let held = doc(&pool, a, team, "aw-unread-t", None, "Ada Invented").await;
+    let blind = doc(&pool, a, ga, "aw-unread-1", None, "Ada Invented").await;
+    let r = act_reading(&pool, a, &[blind.claim], Some(team), Some(ga)).await;
+    assert_eq!(outcome(&r, blind.node), kept("name_match", None));
+    let ev = events(&pool, "author.widened").await;
+    assert_eq!(ev.len(), 1);
+    assert!(
+        !ev[0].to_string().contains(&held.node.to_string()),
+        "{}",
+        ev[0]
+    );
+
+    // The same act by a session that reads the team names it.
+    let n = node(&pool, Some(ga), "Ada Invented", "aw-unread-2").await;
+    let seen = doc_by(&pool, a, ga, "aw-unread-2", n, None, "Ada Invented").await;
+    let r = act(&pool, a, &[seen.claim], Some(team)).await;
+    assert_eq!(outcome(&r, seen.node), kept("name_match", Some(held.node)));
 }
 
 /// The team's node of this ORCID from before the ingest recorded ORCIDs has
