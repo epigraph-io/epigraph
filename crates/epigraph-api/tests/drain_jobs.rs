@@ -1980,3 +1980,258 @@ async fn an_outage_of_one_types_provider_does_not_stop_the_other_types(pool: PgP
         std::collections::BTreeMap::from([("drain_test_outage".to_string(), 2)])
     );
 }
+
+/// A claim superseded before the drain reached its job leaves the run clean:
+/// the job completes, nothing is listed in `failures`, and the exit code is 0.
+/// The successor's own job, in the same run, stores its vector, which shows
+/// the drain's login reads the rows (a hidden row would look deleted).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_superseded_before_its_job_ran_leaves_exit_0(pool: PgPool) {
+    let (agent, _group) = viewer_fixture::seed_agent_with_group(&pool, "drain-superseded").await;
+    let old = viewer_fixture::seed_public_claim(&pool, agent, "the first wording").await;
+    let (successor, _) = epigraph_db::ClaimRepository::supersede(
+        &pool,
+        epigraph_core::ClaimId::from_uuid(old),
+        "the second wording",
+        epigraph_core::TruthValue::new(0.7).expect("in range"),
+        "reworded before the drain ran",
+        epigraph_db::SupersedeActor::new(agent, epigraph_db::SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("supersede the claim");
+    assert_ne!(old, successor, "CALIBRATION");
+    let old_job = outbox_job_of(&pool, old).await;
+    let successor_job = outbox_job_of(&pool, successor).await;
+    assert_eq!(
+        job_state(&pool, old_job).await.0,
+        "pending",
+        "CALIBRATION: superseding a claim leaves its queued job in place"
+    );
+
+    let scoped = maintenance_scoped(&pool).await;
+    assert_maintenance_posture(&scoped).await;
+    let (runner, queue) = runner_on(&scoped, EmbeddingProviderKind::OpenAi);
+    let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+        .await
+        .expect("the drain ran");
+
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(
+        job_state(&pool, old_job).await,
+        ("completed".to_string(), None)
+    );
+    assert_eq!(job_state(&pool, successor_job).await.0, "completed");
+    assert!(!has_embedding(&pool, old).await);
+    assert!(
+        has_embedding(&pool, successor).await,
+        "the claim that is current must still be embedded"
+    );
+}
+
+/// A text read that cannot run is NOT a skip, even for a claim that is owed no
+/// vector: the drain does not know that yet. `claim_encryption` is renamed
+/// away, which only the text read uses (the two checks before it do not), so
+/// every attempt fails there: exit 1 each run, retried until the third attempt
+/// ends the job in `failed`. A second claim's job, read again once the table
+/// is back, embeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_text_read_is_retried_and_then_fails_loudly(pool: PgPool) {
+    async fn rename(pool: &PgPool, from: &str, to: &str) {
+        sqlx::query(&format!("ALTER TABLE public.{from} RENAME TO {to}"))
+            .execute(pool)
+            .await
+            .expect("rename the table");
+    }
+    let (agent, _group) = viewer_fixture::seed_agent_with_group(&pool, "drain-read-fails").await;
+    let given_up = viewer_fixture::seed_public_claim(&pool, agent, "read never works").await;
+    let given_up_job = outbox_job_of(&pool, given_up).await;
+
+    let scoped = maintenance_scoped(&pool).await;
+    let (runner, queue) = runner_on(&scoped, EmbeddingProviderKind::OpenAi);
+    rename(&pool, "claim_encryption", "claim_encryption_away").await;
+    for run in 1..=3 {
+        let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+            .await
+            .expect("the drain ran");
+        assert_eq!(report.exit_code(), 1, "run {run}: {report:?}");
+        assert_eq!(report.failures.len(), 1, "run {run}: {report:?}");
+        assert_eq!(report.failures[0].terminal, run == 3, "run {run}");
+        let (state, error) = job_state(&pool, given_up_job).await;
+        assert_eq!(state, if run == 3 { "failed" } else { "pending" });
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("text read failed")),
+            "run {run}: the job must fail at the text read, got {error:?}"
+        );
+        let_the_waits_pass(&pool).await;
+    }
+    rename(&pool, "claim_encryption_away", "claim_encryption").await;
+
+    let recovers = viewer_fixture::seed_public_claim(&pool, agent, "read works later").await;
+    let recovers_job = outbox_job_of(&pool, recovers).await;
+    rename(&pool, "claim_encryption", "claim_encryption_away").await;
+    let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+        .await
+        .expect("the drain ran");
+    assert_eq!(report.exit_code(), 1, "{report:?}");
+    rename(&pool, "claim_encryption_away", "claim_encryption").await;
+    let_the_waits_pass(&pool).await;
+    let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+        .await
+        .expect("the drain ran");
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(job_state(&pool, recovers_job).await.0, "completed");
+    assert!(has_embedding(&pool, recovers).await);
+}
+
+/// A provider that, while it is called for the claim whose text it holds, makes
+/// that claim leave the embedded population, then answers with a vector.
+struct RetiresDuringCall {
+    inner: epigraph_embeddings::MockProvider,
+    pool: PgPool,
+    agent: Uuid,
+    group: Uuid,
+    retired: Uuid,
+    sealed: Uuid,
+    deleted: Uuid,
+}
+
+#[epigraph_jobs::async_trait]
+impl epigraph_embeddings::EmbeddingService for RetiresDuringCall {
+    async fn generate(&self, text: &str) -> Result<Vec<f32>, epigraph_embeddings::EmbeddingError> {
+        match text {
+            "retired during the call" => {
+                epigraph_db::ClaimRepository::supersede(
+                    &self.pool,
+                    epigraph_core::ClaimId::from_uuid(self.retired),
+                    "the wording that replaced it",
+                    epigraph_core::TruthValue::new(0.7).expect("in range"),
+                    "reworded while the provider was called",
+                    epigraph_db::SupersedeActor::new(
+                        self.agent,
+                        epigraph_db::SupersedeTool::SupersedeClaim,
+                    ),
+                )
+                .await
+                .expect("supersede the claim");
+            }
+            "sealed during the call" => {
+                sqlx::query(
+                    "INSERT INTO group_key_epochs (group_id, epoch, status) \
+                     VALUES ($1, 0, 'active') ON CONFLICT DO NOTHING",
+                )
+                .bind(self.group)
+                .execute(&self.pool)
+                .await
+                .expect("seed the group key epoch the FK requires");
+                sqlx::query(
+                    "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, \
+                                                   encrypted_content) \
+                     VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+                )
+                .bind(self.sealed)
+                .bind(self.group)
+                .execute(&self.pool)
+                .await
+                .expect("seal the claim");
+            }
+            "deleted during the call" => {
+                sqlx::query("DELETE FROM claims WHERE id = $1")
+                    .bind(self.deleted)
+                    .execute(&self.pool)
+                    .await
+                    .expect("delete the claim");
+            }
+            _ => {}
+        }
+        self.inner.generate(text).await
+    }
+
+    async fn batch_generate(
+        &self,
+        texts: &[&str],
+    ) -> Result<Vec<Vec<f32>>, epigraph_embeddings::EmbeddingError> {
+        self.inner.batch_generate(texts).await
+    }
+
+    fn dimension(&self) -> usize {
+        self.inner.dimension()
+    }
+
+    fn token_usage(&self) -> epigraph_embeddings::TokenUsage {
+        self.inner.token_usage()
+    }
+
+    fn reset_token_usage(&self) {
+        self.inner.reset_token_usage();
+    }
+
+    async fn health_check(&self) -> Result<(), epigraph_embeddings::EmbeddingError> {
+        self.inner.health_check().await
+    }
+}
+
+/// A claim superseded, sealed or deleted WHILE the provider is called for it
+/// leaves the run clean: no vector is stored, its job completes and the drain
+/// exits 0. The provider makes each change itself, between the handler's text
+/// read and its store.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_retired_during_the_provider_call_leaves_exit_0(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "drain-mid-call").await;
+    let retired = viewer_fixture::seed_public_claim(&pool, agent, "retired during the call").await;
+    let sealed =
+        viewer_fixture::seed_group_claim(&pool, agent, group, "sealed during the call").await;
+    let deleted = viewer_fixture::seed_public_claim(&pool, agent, "deleted during the call").await;
+    let mut jobs = Vec::new();
+    for claim in [retired, sealed, deleted] {
+        jobs.push(outbox_job_of(&pool, claim).await);
+    }
+
+    let scoped = maintenance_scoped(&pool).await;
+    let queue = PostgresJobQueue::new(scoped.inner().clone());
+    let runner = jobs_drain::build_job_runner(
+        Arc::clone(&scoped),
+        Arc::new(queue.clone()),
+        Arc::new(RetiresDuringCall {
+            inner: epigraph_embeddings::MockProvider::new(
+                epigraph_embeddings::EmbeddingConfig::openai(1536),
+            ),
+            pool: pool.clone(),
+            agent,
+            group,
+            retired,
+            sealed,
+            deleted,
+        }),
+        EmbeddingProviderKind::OpenAi,
+    );
+    let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+        .await
+        .expect("the drain ran");
+
+    let (current, sealed_rows, deleted_rows): (bool, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT is_current FROM claims WHERE id = $1), \
+                (SELECT count(*) FROM claim_encryption WHERE claim_id = $2), \
+                (SELECT count(*) FROM claims WHERE id = $3)",
+    )
+    .bind(retired)
+    .bind(sealed)
+    .bind(deleted)
+    .fetch_one(&pool)
+    .await
+    .expect("read what the provider changed");
+    assert_eq!(
+        (current, sealed_rows, deleted_rows),
+        (false, 1, 0),
+        "CALIBRATION: the provider was called for each claim and changed it"
+    );
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    for job in jobs {
+        assert_eq!(job_state(&pool, job).await, ("completed".to_string(), None));
+    }
+    assert!(!has_embedding(&pool, retired).await);
+    assert!(!has_embedding(&pool, sealed).await);
+}

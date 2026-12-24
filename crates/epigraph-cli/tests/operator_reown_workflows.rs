@@ -46,6 +46,8 @@
 //! it and no tool can put it back). `security_events` is compared on its own:
 //! an applied run and an applied reversal each add exactly one row there.
 
+#[path = "fixtures/clustering_run.rs"]
+mod clustering_run;
 #[path = "fixtures/declared_edges.rs"]
 mod declared_edges;
 mod follower_fixture;
@@ -6277,4 +6279,183 @@ async fn a_reversal_keeps_a_narrowing_declared_meanwhile(pool: PgPool) {
     let both = [fx.target, fx.src];
     assert_eq!(de::groups_of(&pool, edge).await, de::want(&both, &both));
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A scheduled clustering run between the act and its reversal
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// How the plans moved before the clustering run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moved {
+    /// Public to public (`--visibility keep`).
+    Keep,
+    /// Public to the target's private rows (`--visibility group`).
+    Narrowed,
+    /// The source's private rows to the target's.
+    Private,
+}
+
+/// A plan moved with `how` between two clustering runs.
+struct Clustered {
+    fx: Fx,
+    dir: PathBuf,
+    manifest: PathBuf,
+    /// The snapshot from before the act, without the narrowing counter.
+    before: BTreeMap<String, Vec<String>>,
+    /// The tuple of a moved step before the act and after it.
+    prior: (Uuid, String),
+    post: (Uuid, String),
+    first: Uuid,
+    second: Uuid,
+}
+
+async fn moved_then_clustered(pool: &PgPool, how: Moved) -> Clustered {
+    let fx = if how == Moved::Narrowed {
+        seed_with(pool, Neighbour::Target).await
+    } else {
+        seed(pool).await
+    };
+    let dir = scratch_dir();
+    if how == Moved::Private {
+        narrowed(pool, &fx, &dir).await;
+    }
+    let first = clustering_run::run(pool).await;
+    let before = snapshot_sans_epoch(pool).await;
+    let prior = tenancy(pool, "claims", fx.s2).await;
+    let manifest = dir.join("m.jsonl");
+    let r = match how {
+        Moved::Keep => apply(pool, &fx, &dir, &manifest).await,
+        Moved::Narrowed => apply_to(pool, &fx, &dir, &manifest, fx.target, Some("group")).await,
+        Moved::Private => {
+            run_names(
+                pool,
+                &fx,
+                &dir,
+                &manifest,
+                &["alpha", "beta"],
+                fx.target,
+                None,
+                Some("3"),
+                PRIVATE,
+            )
+            .await
+        }
+    };
+    assert_eq!(r.code, 0, "{}", r.show());
+    let post = tenancy(pool, "claims", fx.s2).await;
+    let vis = if how == Moved::Keep {
+        "public"
+    } else {
+        "group"
+    };
+    assert_eq!(post, (fx.target, vis.to_string()), "PREMISE: S2 moved");
+    let second = clustering_run::run(pool).await;
+    for run in [first, second] {
+        clustering_run::assert_rows(pool, run, fx.s2, &post, "PREMISE").await;
+    }
+    Clustered {
+        fx,
+        dir,
+        manifest,
+        before,
+        prior,
+        post,
+        first,
+        second,
+    }
+}
+
+/// A clustering run after the act writes a row per claim that no manifest
+/// records. Those rows follow their claim: the reversal restores every
+/// recorded row, and the run's rows end on their claims' tuples.
+async fn a_run_after_the_act_does_not_refuse_the_reversal(pool: &PgPool, how: Moved) {
+    let m = moved_then_clustered(pool, how).await;
+    let after = (snapshot(pool).await, clustering_run::rows(pool).await);
+    let dry = reverse(pool, &m.manifest, false).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    let now = (snapshot(pool).await, clustering_run::rows(pool).await);
+    assert_eq!(now, after, "a dry reversal wrote");
+
+    let rev = reverse(pool, &m.manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert!(
+        rev.stdout
+            .contains("clustering row(s) written since followed their claim"),
+        "{}",
+        rev.show()
+    );
+    assert_eq!(
+        snapshot_sans_epoch(pool).await,
+        m.before,
+        "the reversal did not restore every row: {}",
+        rev.show()
+    );
+    for run in [m.first, m.second] {
+        clustering_run::assert_rows(pool, run, m.fx.s2, &m.prior, "reversed").await;
+    }
+
+    let done = clustering_run::rows(pool).await;
+    let again = reverse(pool, &m.manifest, true).await;
+    assert_eq!(again.code, 0, "{}", again.show());
+    assert_eq!(snapshot_sans_epoch(pool).await, m.before);
+    assert_eq!(clustering_run::rows(pool).await, done);
+    std::fs::remove_dir_all(&m.dir).ok();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_clustering_run_after_a_keep_move_does_not_refuse_the_reversal(pool: PgPool) {
+    a_run_after_the_act_does_not_refuse_the_reversal(&pool, Moved::Keep).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_clustering_run_after_a_narrowing_does_not_refuse_the_reversal(pool: PgPool) {
+    a_run_after_the_act_does_not_refuse_the_reversal(&pool, Moved::Narrowed).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_clustering_run_after_a_private_move_does_not_refuse_the_reversal(pool: PgPool) {
+    a_run_after_the_act_does_not_refuse_the_reversal(&pool, Moved::Private).await;
+}
+
+/// The retention sweep deleted the rows the act recorded: they are skipped and
+/// counted, and everything else is restored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn swept_clustering_rows_do_not_refuse_the_reversal(pool: PgPool) {
+    let m = moved_then_clustered(&pool, Moved::Keep).await;
+    clustering_run::sweep_every_run(&pool).await;
+    let rev = reverse(&pool, &m.manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert!(
+        rev.stdout
+            .contains("recorded row(s) no longer exist and were skipped"),
+        "{}",
+        rev.show()
+    );
+    assert_eq!(snapshot_sans_epoch(&pool).await, m.before);
+    std::fs::remove_dir_all(&m.dir).ok();
+}
+
+/// Only a clustering row that stands where its claim stands follows it. One
+/// on another tuple refuses the manifest, as any row written since does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_clustering_row_off_its_claims_tuple_refuses_the_reversal(pool: PgPool) {
+    let m = moved_then_clustered(&pool, Moved::Narrowed).await;
+    let elsewhere = (m.fx.other_team, "group".to_string());
+    for t in clustering_run::TABLES {
+        clustering_run::set_row(&pool, t, m.second, m.fx.s2, &elsewhere).await;
+        let there = snapshot(&pool).await;
+        let rev = reverse(&pool, &m.manifest, true).await;
+        assert_eq!(rev.code, 3, "{t}: {}", rev.show());
+        assert!(
+            line_with(&rev.stdout, "HELD\t", &[&m.fx.s2.to_string(), t]),
+            "{t}: {}",
+            rev.show()
+        );
+        assert_eq!(snapshot(&pool).await, there, "a refused reversal wrote");
+        clustering_run::set_row(&pool, t, m.second, m.fx.s2, &m.post).await;
+    }
+    let rev = reverse(&pool, &m.manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    std::fs::remove_dir_all(&m.dir).ok();
 }

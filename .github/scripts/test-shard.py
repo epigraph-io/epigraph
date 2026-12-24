@@ -231,6 +231,8 @@ WALKERS = {
     "crates/epigraph-db/tests/agent_name_disclosure_lint.rs": ("crates/*/src/*",),
     # No crate's src may name the session setting migration 440 retired.
     "crates/epigraph-db/tests/borrow_is_only_the_record.rs": ("crates/*/src/*",),
+    # Every older undo script, against the order 475-undo.sql states.
+    "crates/epigraph-db/tests/author_narrowing_475.rs": ("docs/runbooks/*",),
     "crates/epigraph-db/tests/belief_lint/mod.rs": ("crates/*/src/*", "scripts/*"),
     "crates/epigraph-db/tests/custodian_role.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/edge_writer_signing_ratchet.rs": ("crates/*/src/*",),

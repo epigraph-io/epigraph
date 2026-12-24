@@ -169,6 +169,14 @@ On the app role (`ScopedPool::connect_downgraded_for_tests(.., "epigraph_app")`)
   name-only authors as the owning group's own node for each name, on the walk's stamped
   transaction, never the public node; a public ingest is unchanged. No `agent.registered` event
   is published for a group node (the event log is listed to every reader).
+* The workflow ingest (`epigraph-ingest-executor`) does the same for a group plan's authors, and
+  finds the same node a document of that group does. A claim the group already credits to the
+  public node of the name keeps it, that claim only; the plan's other claims, public ones it
+  reuses included, have the group's node.
+* `POST /api/v1/claims/:id/provenance` gives a group claim's affiliation the group's own
+  organization node, and a public claim's the public one. It creates no author: it accepts only an
+  existing agent the caller is or operates. An affiliation written on a public organization node
+  before this stays there when the claim's provenance is posted again.
 * Reads: `find_agent`, `get_agent`, `GET /api/v1/agents/search` and `GET /api/v1/agents/:id`
   already read on the caller's stamped connection, so a stranger finds nothing and gets the
   unknown-id answer; `GET /api/v1/agents` now lists and counts on it too. A member's card reads
@@ -193,6 +201,10 @@ paper only while no other group's claim or edge references it. Until that lands,
 claim's `asserts` edge from a group paper stays the group's, and an application session cannot
 privatize a public paper at all (246's visibility guard).
 
+Since migration 474 the number `narrow_claims` reports for a claim that leaves public
+(`epigraph_narrowing_readers_losing`, 396) counts the agents every reader can read: a group's
+author nodes read nothing and are not in it.
+
 ### Still open
 
 * Author nodes on widening: a group author node is not yet widened or merged when its claims are
@@ -200,19 +212,14 @@ privatize a public paper at all (246's visibility guard).
   explicit link; a name-only match becomes a match candidate), and the narrowing rule for a
   public author node is open. Until then a publicized claim's `asserts` edge from a group author
   node stays the group's.
-* Other writers of name-derived author nodes still write public rows: the workflow ingest
-  executor (`epigraph-ingest-executor`, which can run under a declared tenancy) and
-  `POST /api/v1/claims/:id/provenance`.
 * The operator CLI's meet replicas were not re-checked against a scoped author node:
   `operator regroup` reads tier-A endpoint rows by type and any other endpoint through
   `epigraph_node_tenancy` (which has the arm); `tenancy_backfill`'s edge checks
-  (`MET_ENDPOINTS`, `settle_world_edges_with_private_endpoints`) and migration 368's
-  `epigraph_workflow_edges_follow` meet endpoint rows by type with no agent arm. Both only
-  narrow, so neither makes an edge public, but an edge from a group author node to a workflow
-  that moves to another group is re-met as that group's alone.
-* Migration 396's `epigraph_narrow_own_claims` audience estimate counts `public.agents` under
-  its definer, which now includes every group's author nodes: an instance-wide count, not a
-  per-group one.
-* Author nodes that earlier non-public ingests created stay public (405 re-scopes nothing).
+  (`MET_ENDPOINTS`, `settle_world_edges_with_private_endpoints`) meet endpoint rows by type with
+  no agent arm; they only narrow, so they make no edge public. (Migrations 368's and 406's edge
+  followers did the same until migration 475, which has both read `epigraph_node_tenancy`.)
+* Author nodes that earlier non-public ingests created stay public (405 re-scopes nothing) until
+  `epigraph-operator scope-authors` gives them to their group: it takes the nodes that only one
+  group's rows name, and lists and leaves the others (migration 475's guard holds the same rule).
 * Engine reads of `papers` (`edge_factor.rs`, `matching/source_key.rs`) run under the session
   they are given, so on an unstamped pool a group paper is invisible to them.

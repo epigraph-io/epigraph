@@ -181,7 +181,9 @@
 //! compare-and-swap per claim: a claim is restored only while it is still in
 //! the state this run left it; a recorded row that is in neither its prior nor
 //! its post state (nor the meet a partial reversal leaves an edge on), a row
-//! written after the act (the cascade would carry it into the source), a
+//! written after the act (the cascade would carry it into the source; a
+//! clustering run's row on its claim's own tuple follows the claim instead,
+//! see `tables::CLUSTERING_TABLES`), a
 //! neighbour that moved since, a claim, claim version, evidence row or edge
 //! sealed since (an edge only when the reversal would change its tuple; the
 //! run held every sealed edge it would have re-tupled), or an edge whose
@@ -2532,6 +2534,8 @@ struct RevOutcome {
     held: Vec<(Uuid, String)>,
     never_moved: usize,
     already: usize,
+    /// Clustering rows written since the act that followed their claim.
+    clustering_followed: usize,
     audit_written: bool,
 }
 
@@ -2693,6 +2697,14 @@ async fn reverse_batch(
     // ---- rows: the CAS; an unrecorded row would be carried into the source ----
     // A declared edge goes back by its declaration (see `declared`).
     let decl = declared::Restore::read(conn, attached.keys(), |k| res.prior_of(k).cloned()).await?;
+    // A clustering row written since stands on its claim's tuple and goes back
+    // with it (`tables::CLUSTERING_TABLES`).
+    let follows = |k: &RowKey, a: &Attached| {
+        !res.rows.contains_key(k)
+            && now
+                .get(&a.claim)
+                .is_some_and(|c| tables::follows_its_claim(a, (c.owner, &c.visibility)))
+    };
     let mut drift: BTreeMap<Uuid, String> = BTreeMap::new();
     for (k, a) in &attached {
         let cur = RowState::of(a);
@@ -2724,6 +2736,7 @@ async fn reverse_batch(
                     )
                 })
             }
+            None if follows(k, a) => None,
             None => Some(format!(
                 "{} {} is {cur} and was written after the regroup; restoring the claim would \
                  carry it into the source group, so not reversing",
@@ -3094,6 +3107,18 @@ async fn reverse_batch(
             Some(w) => w.clone(),
             None => match res.rows.get(k) {
                 Some(rec) => RowState::of_record(rec),
+                None if follows(k, a) => {
+                    out.clustering_followed += 1;
+                    let r = recs[&a.claim];
+                    RowState {
+                        tenancy: Tenancy {
+                            owner: r.owner_group_id,
+                            visibility: r.visibility.clone(),
+                            co_owner: None,
+                        },
+                        writer_owned: a.writer_owned,
+                    }
+                }
                 None => {
                     v.push(format!("{} {} is not recorded", k.0, k.1));
                     continue;
@@ -3318,6 +3343,7 @@ pub async fn reverse_manifest(
                 report.held.extend(o.held);
                 report.never_moved += o.never_moved;
                 report.already += o.already;
+                report.clustering_followed += o.clustering_followed;
                 for e in &o.settled_ids {
                     still_deferred.remove(e);
                 }

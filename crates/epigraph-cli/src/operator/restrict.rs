@@ -103,6 +103,9 @@
 //!   once every endpoint this manifest moved is back on its recorded prior;
 //!   until then it keeps the trigger's (narrow) meet and is counted as
 //!   deferred, and the batch that restores its last moved endpoint restores it.
+//! * A non-public row the manifest does not record was written since and holds
+//!   its claim. The exception is a clustering run's row on its claim's own
+//!   tuple (`tables::CLUSTERING_TABLES`): it follows the claim back.
 //!
 //! # Enforcement
 //!
@@ -1995,6 +1998,8 @@ pub struct RevOutcome {
     pub held: Vec<(Uuid, String)>,
     pub never_moved: usize,
     pub already: usize,
+    /// Clustering rows written since the act that followed their claim.
+    pub clustering_followed: usize,
     pub audit_written: bool,
 }
 
@@ -2098,6 +2103,14 @@ async fn reverse_batch(
     // ---- rows: the CAS; an unrecorded non-public row would be widened ----
     // A declared edge goes back by its declaration (see `declared`).
     let decl = declared::Restore::read(conn, attached.keys(), |k| res.prior_of(k).cloned()).await?;
+    // A clustering row written since stands on its claim's tuple and goes back
+    // with it (`tables::CLUSTERING_TABLES`).
+    let follows = |k: &RowKey, a: &Attached| {
+        !res.rows.contains_key(k)
+            && now
+                .get(&a.claim)
+                .is_some_and(|c| tables::follows_its_claim(a, (c.owner, &c.visibility)))
+    };
     let mut drift: BTreeMap<Uuid, String> = BTreeMap::new();
     for (k, a) in &attached {
         let cur = RowState::of(a);
@@ -2117,6 +2130,7 @@ async fn reverse_batch(
                     )
                 })
             }
+            None if follows(k, a) => None,
             None if a.tenancy.visibility != "public" => Some(format!(
                 "{} {} is {cur} and was written after the restriction; restoring the claim would \
                  copy public visibility onto it, so not reversing",
@@ -2375,6 +2389,20 @@ async fn reverse_batch(
             continue;
         };
         let Some(rec) = res.rows.get(k) else {
+            if follows(k, a) {
+                let r = recs[&a.claim];
+                if (got.tenancy.owner, &got.tenancy.visibility) != (r.owner_group_id, &r.visibility)
+                {
+                    v.push(format!(
+                        "{} {} ended as {got}, its claim is recorded as ({}, {})",
+                        k.0, k.1, r.owner_group_id, r.visibility
+                    ));
+                }
+                if a.tenancy.visibility != "public" && r.visibility == "public" {
+                    expect_gained.insert(k.clone());
+                }
+                out.clustering_followed += 1;
+            }
             continue;
         };
         // A declared edge's own check is `decl_violations`.
@@ -2618,6 +2646,7 @@ pub async fn reverse_manifest(
                 report.held.extend(o.held);
                 report.never_moved += o.never_moved;
                 report.already += o.already;
+                report.clustering_followed += o.clustering_followed;
                 for e in &o.settled_ids {
                     still_deferred.remove(e);
                 }

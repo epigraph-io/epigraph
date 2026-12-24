@@ -36,11 +36,21 @@
 --   * 406's `_sqlx_migrations` row. Delete it as well if 406 is to be
 --     re-applied by `epigraph-migrate`:
 --       DELETE FROM _sqlx_migrations WHERE version = 406;
+-- ORDER: after 475's undo (it REFUSES while 475 stands).
 -- AFTER IT: publicize and share move claims only, and a maintenance
 -- re-tenant may narrow any paper (the pre-406 behaviour). Idempotent.
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.epigraph_agents_narrowing_guard()') IS NOT NULL THEN
+        RAISE EXCEPTION '406-undo: migration 475 is in place. Run 475-undo.sql first; nothing '
+                        'was changed'
+              USING ERRCODE = '55000';
+    END IF;
+END $$;
 
 DO $$
 DECLARE v_pub text; v_share text; v_live bigint := 0;

@@ -7,8 +7,10 @@
 //!
 //! # Who may write it
 //!
-//! Every one of these edges has an agent endpoint, so migration 120 makes it
+//! On a public claim every one of these edges has only public ends, so it is
 //! world-owned: neither the claim's owner nor the writer could take it back.
+//! On a group's claim they are the group's, the affiliation too: its
+//! organization is then the group's own node (migration 405).
 //! An ATTRIBUTED_TO / AUTHORED pair puts the claim in the author's mouth. So,
 //! on ONE transaction stamped with the caller's viewer, and before anything
 //! is written:
@@ -34,12 +36,12 @@ use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use epigraph_core::Agent;
-use epigraph_crypto::did_key::{did_key_for_author, normalize_author_name};
-use epigraph_db::{AgentRepository, ClaimRepository, EdgeRepository};
+use epigraph_crypto::did_key::{author_name_identity, did_key_for_author, normalize_author_name};
+use epigraph_db::{AgentRepository, ClaimRepository, EdgeRepository, IngestAuthorRepository};
 
 // =============================================================================
 // REQUEST / RESPONSE TYPES
@@ -118,6 +120,22 @@ fn db_error(e: impl std::fmt::Display) -> ApiError {
     }
 }
 
+/// A failed write of a `what`: 403 when the database refused it.
+///
+/// The answer names no group: a public claim's organization has no owning
+/// group, and a missing table grant has the same SQLSTATE (`42501`) as a policy
+/// refusal. The database's own text, which tells the two apart, is logged.
+fn refused_or_failed(e: epigraph_db::DbError, what: &str) -> ApiError {
+    if crate::errors::db_is_insufficient_privilege(&e) {
+        tracing::warn!(what, error = %e, "the database refused a provenance write");
+        ApiError::Forbidden {
+            reason: format!("the database refused to write this {what}; nothing was written"),
+        }
+    } else {
+        db_error(e)
+    }
+}
+
 /// Attach author/source provenance to a claim.
 ///
 /// `POST /api/v1/claims/:id/provenance`
@@ -128,7 +146,8 @@ fn db_error(e: impl std::fmt::Display) -> ApiError {
 /// speak for; see the module doc. On
 /// success writes ATTRIBUTED_TO and AUTHORED for each author, AFFILIATED_WITH
 /// for each author's affiliation (creating the organization agent when it is
-/// absent) and the ingestion agent's WAS_ASSOCIATED_WITH, all or nothing.
+/// absent, as the owning group's own node when the claim is a group's) and the
+/// ingestion agent's WAS_ASSOCIATED_WITH, all or nothing.
 pub async fn set_provenance(
     ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
@@ -255,17 +274,11 @@ pub async fn set_provenance(
         }
     }
 
-    let refused = |e: epigraph_db::DbError| {
-        if crate::errors::db_is_insufficient_privilege(&e) {
-            crate::errors::write_refused("provenance edge")
-        } else {
-            db_error(e)
-        }
-    };
+    let refused = |e: epigraph_db::DbError| refused_or_failed(e, "provenance edge");
     let mut author_results: Vec<AuthorAgentResult> = Vec::new();
     let mut edges_created: usize = 0;
     // Track (affiliation_name → Vec<agent_uuid>) for AFFILIATED_WITH edges
-    let mut affiliation_map: HashMap<String, Vec<Uuid>> = HashMap::new();
+    let mut affiliation_map: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
 
     // ── 2. Each author: ATTRIBUTED_TO and AUTHORED ───────────────────────
     for (author, (id, did_str)) in request.authors.iter().zip(resolved) {
@@ -334,8 +347,30 @@ pub async fn set_provenance(
 
     // ── 3. Organizations: AFFILIATED_WITH from each (spoken-for) author ──
     let mut org_results: Vec<OrgAgentResult> = Vec::new();
-    for (aff_name, author_agent_ids) in &affiliation_map {
-        let (org_agent_id, org_created) = find_or_create_org_agent(&mut tx, aff_name).await?;
+    // Whose nodes the organizations are: a group claim's are its owning
+    // group's, a public claim's the public ones.
+    let claim_scope = if affiliation_map.is_empty() {
+        None
+    } else {
+        let tenancy = ClaimRepository::tenancy_of_conn(&mut tx, &viewer, &[claim_id])
+            .await
+            .map_err(db_error)?;
+        let Some((_, visibility, owner)) = tenancy.into_iter().next() else {
+            return Err(ApiError::NotFound {
+                entity: "claim".to_string(),
+                id: claim_id.to_string(),
+            });
+        };
+        (visibility != "public").then_some(owner)
+    };
+    // In one order for every request, by the name each node is keyed by and not
+    // by its spelling: of two requests creating the same nodes one then waits
+    // for the other, and neither for a node the other waits to create.
+    let mut affiliations: Vec<(&String, &Vec<Uuid>)> = affiliation_map.iter().collect();
+    affiliations.sort_by_cached_key(|(name, _)| org_node_name(claim_scope, name));
+    for (aff_name, author_agent_ids) in affiliations {
+        let (org_agent_id, org_created) =
+            find_or_create_org_agent(&mut tx, claim_scope, aff_name).await?;
         for &author_id in author_agent_ids {
             EdgeRepository::create_signed_conn(
                 &mut tx,
@@ -396,14 +431,35 @@ pub async fn set_provenance(
 // HELPERS
 // =============================================================================
 
-/// Find an existing organization agent by its deterministic public key, or
-/// create one, on the handler's stamped transaction.
+/// The name an organization's node is keyed by, in `claim_scope`'s group or
+/// (`None`) among the public nodes.
+fn org_node_name(claim_scope: Option<Uuid>, org_name: &str) -> String {
+    match claim_scope {
+        Some(_) => author_name_identity(org_name),
+        None => normalize_author_name(org_name),
+    }
+}
+
+/// Find an organization's agent, or create one, on the handler's stamped
+/// transaction.
+///
+/// With no `claim_scope` (a public claim) it is the public node under the
+/// name's deterministic public key. For a group's claim it is that group's own
+/// node: a public row and its `agent.registered` event show every reader the
+/// name, and an edge to the public node shows them the affiliation.
 ///
 /// Returns `(agent_id, created)`.
 async fn find_or_create_org_agent(
     conn: &mut sqlx::PgConnection,
+    claim_scope: Option<Uuid>,
     org_name: &str,
 ) -> Result<(Uuid, bool), ApiError> {
+    let refused = |e: epigraph_db::DbError| refused_or_failed(e, "organization");
+    if let Some(group) = claim_scope {
+        return AgentRepository::find_or_create_group_organization_conn(conn, group, org_name)
+            .await
+            .map_err(refused);
+    }
     let canonical = format!("org:{}", normalize_author_name(org_name));
 
     // The org's deterministic key. Only its PUBLIC half is used: the private
@@ -417,11 +473,74 @@ async fn find_or_create_org_agent(
     {
         return Ok((existing.id.into(), false));
     }
+    // Another request may be creating it: wait for that one, and look again.
+    let lock = IngestAuthorRepository::name_lock(None, &canonical);
+    IngestAuthorRepository::lock_identities_conn(&mut *conn, &[lock])
+        .await
+        .map_err(db_error)?;
+    if let Some(existing) = AgentRepository::get_by_public_key(&mut *conn, &public_key)
+        .await
+        .map_err(db_error)?
+    {
+        return Ok((existing.id.into(), false));
+    }
 
     let mut agent = Agent::new(public_key, Some(canonical));
     agent.labels = vec!["organization".to_string()];
     let created = AgentRepository::create_seed_derived_conn(conn, &agent)
         .await
-        .map_err(db_error)?;
+        .map_err(refused)?;
     Ok((created.id.into(), true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct FakeDbError(&'static str);
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("permission denied for table agents")
+        }
+    }
+    impl std::error::Error for FakeDbError {}
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            "permission denied for table agents"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.0))
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    /// Only `42501` is a 403, and its text claims no owning group and leaves
+    /// the database's text to the log.
+    #[test]
+    fn a_refused_write_is_a_403_that_names_no_group() {
+        let failed = |code| epigraph_db::DbError::QueryFailed {
+            source: sqlx::Error::Database(Box::new(FakeDbError(code))),
+        };
+        match refused_or_failed(failed("42501"), "organization") {
+            ApiError::Forbidden { reason } => assert_eq!(
+                reason,
+                "the database refused to write this organization; nothing was written"
+            ),
+            other => panic!("a refused write must be Forbidden: {other:?}"),
+        }
+        let other = refused_or_failed(failed("40P01"), "organization");
+        assert!(matches!(other, ApiError::DatabaseError { .. }), "{other:?}");
+    }
 }

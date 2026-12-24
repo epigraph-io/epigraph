@@ -376,7 +376,10 @@
 //!   another plan too, so its growth does not block this reversal);
 //! * a moved claim now executed by a workflow the run did not move;
 //! * a row attached to a moved claim, or an edge touching a moved claim or
-//!   workflow, that the run did not see (new evidence, a BBA, a new link);
+//!   workflow, that the run did not see (new evidence, a BBA, a new link). A
+//!   clustering run's row on its claim's own tuple is not growth: it follows
+//!   the claim back, and a recorded one the retention sweep deleted is
+//!   skipped (`tables::CLUSTERING_TABLES`);
 //! * a moved claim, a version of one, its evidence or a moved edge sealed
 //!   since (`claim_encryption`, `claim_version_encryption`,
 //!   `evidence_encryption`, `edge_encryption`).
@@ -5240,7 +5243,13 @@ pub async fn reverse_manifest(
             report.already += claim_ids.len();
             Ok(true)
         }
-        Ok(RevOutcome::Restored(by_table)) => {
+        Ok(RevOutcome::Restored {
+            by_table,
+            followed,
+            swept,
+        }) => {
+            report.clustering_followed += followed;
+            report.missing_rows += swept;
             if opts.apply {
                 tx.commit().await?;
             } else {
@@ -5276,7 +5285,13 @@ pub async fn reverse_manifest(
 enum RevOutcome {
     Held(Vec<(Uuid, String)>),
     Already(usize),
-    Restored(BTreeMap<String, usize>),
+    Restored {
+        by_table: BTreeMap<String, usize>,
+        /// Clustering rows written since the run that followed their claim.
+        followed: usize,
+        /// Recorded clustering rows the retention sweep has deleted.
+        swept: usize,
+    },
 }
 
 /// A row's full recorded state.
@@ -5382,6 +5397,7 @@ async fn reverse_tx(
     let mut held: Vec<(Uuid, String)> = Vec::new();
     let mut restore: Vec<&RowKey> = Vec::new();
     let mut already = 0usize;
+    let mut swept = 0usize;
     // A declared edge goes back by its declaration (see `declared`), also when
     // it followed an endpoint that moved since.
     let decl =
@@ -5403,6 +5419,8 @@ async fn reverse_tx(
             _ => None,
         };
         match current(k) {
+            // The retention sweep deleted it with its run: nothing to restore.
+            None if tables::is_clustering_table(&k.0) => swept += 1,
             None => held.push((anchor, format!("{} {} no longer exists", k.0, k.1))),
             Some(_) if shapes.is_some_and(|(a, b)| a != b) => held.push((
                 anchor,
@@ -5527,9 +5545,17 @@ async fn reverse_tx(
             format!("claim {c} is now also executed by workflow {w}, which this run did not move"),
         ));
     }
-    // A row on a moved claim that the run did not see.
+    // A row on a moved claim that the run did not see. A clustering row
+    // written since stands on its claim's tuple and goes back with it
+    // (`tables::CLUSTERING_TABLES`).
+    let follows = |k: &RowKey, a: &tables::Attached| {
+        !rec.knows(k)
+            && claims_now
+                .get(&a.claim)
+                .is_some_and(|c| tables::follows_its_claim(a, (c.owner, &c.visibility)))
+    };
     for (k, a) in &attached_now {
-        if !rec.knows(k) {
+        if !rec.knows(k) && !follows(k, a) {
             held.push((
                 a.claim,
                 format!(
@@ -5855,9 +5881,22 @@ async fn reverse_tx(
             v.push(format!("edge {} writer_group_id changed", e.id));
         }
     }
+    let mut followed = 0usize;
     for (k, a) in &attached_now {
         if !attached_after.contains_key(k) {
             v.push(format!("{} {} vanished", k.0, k.1));
+        } else if follows(k, a) {
+            followed += 1;
+            let claim = claims_after.get(&a.claim);
+            if attached_after.get(k).map(|r| &r.tenancy) != claim {
+                v.push(format!(
+                    "{} {} did not end on the tuple of its claim {}",
+                    k.0, k.1, a.claim
+                ));
+            }
+            if a.tenancy.visibility != PUBLIC && claim.is_some_and(|c| c.visibility == PUBLIC) {
+                expect_gained.insert(k.clone());
+            }
         } else if !rec.prior.contains_key(k)
             && attached_after.get(k).map(RowState::of) != Some(RowState::of(a))
         {
@@ -5929,7 +5968,11 @@ async fn reverse_tx(
     for k in &restore {
         *by_table.entry(k.0.clone()).or_default() += 1;
     }
-    Ok(RevOutcome::Restored(by_table))
+    Ok(RevOutcome::Restored {
+        by_table,
+        followed,
+        swept,
+    })
 }
 
 #[cfg(test)]

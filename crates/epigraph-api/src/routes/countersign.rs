@@ -26,6 +26,12 @@
 //! * 200 with `changed: []` and a `message` when nothing is pending (never
 //!   pending, already confirmed or declined, or a repeat): nothing written,
 //!   nothing audited. This is the MCP tool's answer, not a refusal.
+//!
+//! A paper id that was merged into another copy of the document (backlog
+//! 34864fb5) acts on that copy, for a caller who may read both rows; the
+//! answer then names the surviving paper in `paper_id` and the id asked for in
+//! `resolved_from`. For any other caller it is an id nothing is pending on,
+//! like an unknown one.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -77,7 +83,12 @@ pub struct CountersignedRowView {
 /// What the countersign did.
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CountersignAuthorshipResponse {
+    /// The paper acted on: the id in the path, or the paper it was merged into.
     pub paper_id: Uuid,
+    /// The id in the path, when it names a paper since merged into `paper_id`.
+    /// Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_from: Option<Uuid>,
     /// `confirm` or `decline`, normalised.
     pub decision: String,
     /// The rows changed; empty when nothing was pending.
@@ -99,7 +110,7 @@ pub async fn countersign_authorship(
     State(state): State<AppState>,
     // The MCP tool's scope (`scope_map.rs`).
     crate::middleware::bearer::RequireScopeWrite(_auth): crate::middleware::bearer::RequireScopeWrite,
-    Path(paper): Path<Uuid>,
+    Path(asked): Path<Uuid>,
     Json(body): Json<CountersignAuthorshipRequest>,
 ) -> Result<Json<CountersignAuthorshipResponse>, ApiError> {
     let decision = epigraph_db::CountersignDecision::parse(&body.decision).map_err(|e| {
@@ -113,6 +124,9 @@ pub async fn countersign_authorship(
     })?;
 
     let mut tx = state.write_as(&viewer, "countersign_authorship").await?;
+    let paper = epigraph_db::PaperRepository::resolve_merged_conn(&mut tx, asked)
+        .await
+        .map_err(ApiError::from)?;
     // A `CSG01` / `CSG02` refusal is `DbError::Refused { Authority }`, which
     // `ApiError::from` answers 403 with the definer's coded text.
     let rows = epigraph_db::CountersignRepository::countersign_conn(
@@ -131,6 +145,7 @@ pub async fn countersign_authorship(
     let message = rows.is_empty().then(|| NOTHING_PENDING_MESSAGE.to_string());
     Ok(Json(CountersignAuthorshipResponse {
         paper_id: paper,
+        resolved_from: (paper != asked).then_some(asked),
         decision: decision.as_str().to_string(),
         changed: rows
             .into_iter()

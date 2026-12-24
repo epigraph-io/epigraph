@@ -2485,9 +2485,12 @@ async fn a_sealed_claim_is_refused_a_vector_by_both_halves_of_the_restore(pool: 
     let service = restore_service(&scoped);
 
     // Half one: no text is handed out, so the provider is never called on a
-    // sealed row and the handler fails the job.
+    // sealed row and the handler completes the job as a skip.
     assert_eq!(
-        service.get_claim_text(claim).await,
+        service
+            .get_claim_text(claim)
+            .await
+            .expect("the read itself must succeed"),
         None,
         "a sealed claim must yield no text to embed"
     );

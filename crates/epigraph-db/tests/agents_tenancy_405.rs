@@ -201,6 +201,12 @@ async fn plain_scoped_insert(w: &AppWorld, group: Uuid, name: &str) -> Result<()
 async fn no_principal_is_ever_scoped(pool: PgPool) {
     let w = app_world(&pool).await;
     let principal = w.a.principal().expect("a");
+    // 475's guard refuses a principal before the row's own constraints are
+    // read (`author_narrowing_475.rs`); this test is about the constraints.
+    sqlx::query("ALTER TABLE agents DISABLE TRIGGER agents_narrowing_guard")
+        .execute(&pool)
+        .await
+        .expect("the constraints alone");
     for kind in ["ed25519", "derived"] {
         let err = sqlx::query(
             "UPDATE agents SET key_kind = $2, scope_group_id = $3, scoped_name_key = $4 \

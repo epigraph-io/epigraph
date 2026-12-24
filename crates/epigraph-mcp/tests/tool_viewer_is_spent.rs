@@ -878,11 +878,16 @@ fn call_spends_viewer(region: &str) -> bool {
 /// found nothing to fix. Do not add an entry to make the build pass. Read the
 /// call; if it reads something the caller may not read, give it the viewer.
 const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
-    // write: `CountersignRepository::countersign_conn`; opener: `scoped`.
+    // write: `CountersignRepository::countersign_conn`; opener: `scoped`; stamped:
+    // `PaperRepository::resolve_merged_conn`, as `get_neighborhood` below.
     (
         "agent_lookup.rs",
         "countersign_authorship",
-        &["CountersignRepository::countersign_conn", "scoped"],
+        &[
+            "CountersignRepository::countersign_conn",
+            "PaperRepository::resolve_merged_conn",
+            "scoped",
+        ],
     ),
     // opener: `scoped`.
     ("agent_lookup.rs", "find_agent", &["scoped"]),
@@ -1609,8 +1614,24 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the clock the
-    // neighbourhood's live-edge cut is taken at; it reads no row).
-    ("graph.rs", "get_neighborhood", &["EdgeRepository::db_now"]),
+    // neighbourhood's live-edge cut is taken at; it reads no row). stamped:
+    // `PaperRepository::resolve_merged_conn`, one id on the tool's own stamped
+    // read; migration 406's redirect answers it only to a session that may read
+    // both the merged paper and the surviving one.
+    (
+        "graph.rs",
+        "get_neighborhood",
+        &[
+            "EdgeRepository::db_now",
+            "PaperRepository::resolve_merged_conn",
+        ],
+    ),
+    // stamped: as `get_neighborhood` above, for the start node.
+    (
+        "graph.rs",
+        "traverse",
+        &["PaperRepository::resolve_merged_conn"],
+    ),
     // The viewer arrives inside `UnitContext` and is destructured. write:
     // `ClaimRepository::mark_duplicate_act_attributed_conn`, on the
     // author-stamped transaction, after `cross_owner`, `member_not_owned` and
