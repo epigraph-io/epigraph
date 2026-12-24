@@ -759,7 +759,8 @@ Then sign in through the browser and open a claim.
   restart does not sign every user out. The API may have rotated the token
   before its answer was lost, so housekeeping repeats such a refresh once a
   minute until the API answers: a new pair keeps the session, and a refusal
-  ends it.
+  ends it. A refresh the API clearly refused is not repeated: the session
+  lasts as long as the access token it holds.
 - **Absence, not blanking.** A row the viewer may not read is **absent** from
   the API's response — omitted from a list, or a 404 that is byte-identical to
   the one a nonexistent id gets. It is never returned blanked as

@@ -180,15 +180,25 @@ impl WriteGrant {
     }
 }
 
+/// What is known about the refresh token a session holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RefreshToken {
+    /// Upstream issued it and it has not been presented since.
+    Usable,
+    /// It was presented and no usable answer came, so upstream may have spent
+    /// it. Housekeeping presents it again (`super::end::settle_sessions`).
+    Unconfirmed,
+    /// Upstream refused it. It is not presented again, and the session ends
+    /// with the access token it holds.
+    Refused,
+}
+
 struct Entry {
     session: Session,
     /// Serialises refreshes for this session (single-flight, plan §3.3), and
     /// the revocation of its tokens once it has ended.
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
-    /// The refresh token was presented upstream and no new pair has been
-    /// stored since, so upstream may have spent it. Housekeeping settles such
-    /// a session (`super::end::settle_sessions`).
-    refresh_unconfirmed: bool,
+    refresh_token: RefreshToken,
     /// Set by [`SessionStore::end`]. An ended session is invisible to every
     /// request; the entry stays only until its tokens are revoked.
     ended_at: Option<Instant>,
@@ -236,7 +246,7 @@ impl SessionStore {
                 write: None,
             },
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            refresh_unconfirmed: false,
+            refresh_token: RefreshToken::Usable,
             ended_at: None,
         };
         self.write().insert(id.0.clone(), entry);
@@ -266,7 +276,7 @@ impl SessionStore {
                 e.session.access_token = access_token;
                 e.session.refresh_token = refresh_token;
                 e.session.expires_at = expires_at;
-                e.refresh_unconfirmed = false;
+                e.refresh_token = RefreshToken::Usable;
                 e.is_live()
             }
             None => false,
@@ -323,12 +333,17 @@ impl SessionStore {
         }
     }
 
-    /// Record that the refresh token is about to be presented upstream.
-    /// [`SessionStore::update_tokens`] clears it.
-    pub(super) fn mark_refresh_unconfirmed(&self, id: &SessionId) {
+    /// Record what became of the refresh token: `Unconfirmed` before it is
+    /// presented upstream, `Refused` when upstream said no.
+    /// [`SessionStore::update_tokens`] stores a usable one.
+    pub(super) fn set_refresh_token_state(&self, id: &SessionId, state: RefreshToken) {
         if let Some(e) = self.write().get_mut(&id.0) {
-            e.refresh_unconfirmed = true;
+            e.refresh_token = state;
         }
+    }
+
+    pub(super) fn refresh_token_state(&self, id: &SessionId) -> Option<RefreshToken> {
+        self.read().get(&id.0).map(|e| e.refresh_token)
     }
 
     fn ids_where(&self, wanted: impl Fn(&Entry) -> bool) -> Vec<SessionId> {
@@ -339,9 +354,18 @@ impl SessionStore {
             .collect()
     }
 
-    /// Live sessions whose last refresh was never answered with a new pair.
-    pub(super) fn refresh_unconfirmed(&self) -> Vec<SessionId> {
-        self.ids_where(|e| e.is_live() && e.refresh_unconfirmed)
+    /// Live sessions housekeeping has to settle: the last refresh got no
+    /// usable answer, or it was refused and the access token has now expired.
+    pub(super) fn refresh_unsettled(&self) -> Vec<SessionId> {
+        let now = Utc::now();
+        self.ids_where(|e| {
+            e.is_live()
+                && match e.refresh_token {
+                    RefreshToken::Usable => false,
+                    RefreshToken::Unconfirmed => true,
+                    RefreshToken::Refused => e.session.expires_at <= now,
+                }
+        })
     }
 
     /// Ended sessions whose tokens are still held.

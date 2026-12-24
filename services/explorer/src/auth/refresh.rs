@@ -8,7 +8,7 @@ use thiserror::Error;
 use tracing::Instrument;
 
 use super::oauth;
-use super::session::SessionId;
+use super::session::{RefreshToken, SessionId};
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -44,6 +44,8 @@ pub enum RefreshError {
 /// - **An unanswered exchange is remembered.** Upstream may have rotated the
 ///   token and the answer may be lost, so the session is marked until a new
 ///   pair is stored, and housekeeping settles it (`super::settle_sessions`).
+/// - **A refused token is not presented again.** Later calls report
+///   [`RefreshError::Rejected`] without calling upstream.
 /// - Never ends the session; the caller decides (the upstream client ends it
 ///   and reports `SessionExpired`).
 pub async fn refresh_session(
@@ -61,15 +63,27 @@ pub async fn refresh_session(
     if session.access_token != stale_access_token {
         return Ok(session.access_token);
     }
+    if state.sessions.refresh_token_state(id) == Some(RefreshToken::Refused) {
+        return Err(RefreshError::Rejected("already refused".into()));
+    }
 
     let task_state = state.clone();
     let task_id = id.clone();
     let exchange = async move {
         // Moved in here on purpose: the lock must outlive the caller.
         let _guard = guard;
-        task_state.sessions.mark_refresh_unconfirmed(&task_id);
-        let tokens = oauth::refresh_grant(&task_state, &session.refresh_token).await?;
-        if !task_state.sessions.update_tokens(
+        let sessions = &task_state.sessions;
+        sessions.set_refresh_token_state(&task_id, RefreshToken::Unconfirmed);
+        let tokens = match oauth::refresh_grant(&task_state, &session.refresh_token).await {
+            Ok(tokens) => tokens,
+            Err(e) => {
+                if matches!(e, RefreshError::Rejected(_)) {
+                    sessions.set_refresh_token_state(&task_id, RefreshToken::Refused);
+                }
+                return Err(e);
+            }
+        };
+        if !sessions.update_tokens(
             &task_id,
             tokens.access_token.clone(),
             tokens.refresh_token,

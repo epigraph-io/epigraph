@@ -86,9 +86,11 @@ fn is_settled(result: Result<(), oauth::TokenError>) -> bool {
 ///   token upstream has already spent. Refresh it again: a new pair keeps the
 ///   session, a refusal ends it, and no answer leaves it for the next round
 ///   (an API outage signs nobody out).
+/// - A session whose refresh token upstream refused ends once its access token
+///   has expired, without asking again.
 /// - An ended session whose tokens could not be revoked is tried again.
 pub async fn settle_sessions(state: &AppState) {
-    futures::stream::iter(state.sessions.refresh_unconfirmed())
+    futures::stream::iter(state.sessions.refresh_unsettled())
         .for_each_concurrent(HOUSEKEEPING_CONCURRENCY, |id| async move {
             settle_refresh(state, &id).await;
         })
@@ -106,7 +108,7 @@ async fn settle_refresh(state: &AppState, id: &SessionId) {
     };
     match refresh_session(state, id, &session.access_token).await {
         Err(e @ RefreshError::Rejected(_)) => {
-            tracing::info!(error = %e, "an unanswered refresh was refused when repeated; ending session");
+            tracing::info!(error = %e, "the session's refresh token was refused; ending session");
             end_session(state, id);
         }
         Err(e) => tracing::debug!(error = %e, "an unanswered refresh is still unanswered"),

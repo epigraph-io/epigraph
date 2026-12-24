@@ -1735,6 +1735,44 @@ async fn a_failed_refresh_is_repeated_and_the_session_survives_an_outage() {
     }
 }
 
+/// A clear refusal is final: the token is not presented again, by a request
+/// or by housekeeping. The session lasts as long as its access token.
+#[tokio::test]
+async fn a_refused_refresh_is_not_repeated() {
+    let app = app().await;
+    mount_revoke(&app, ResponseTemplate::new(200)).await;
+    any_token_call()
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&app.upstream)
+        .await;
+    mount_probe(&app, "a1", 200, 2).await;
+    let soon = Utc::now() + Duration::seconds(50);
+    let sid = app.state.sessions.create("a1".into(), "r1".into(), soon);
+
+    for _ in 0..2 {
+        let res = app.get_as("/explorer/bff/probe", &sid).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+        settle_sessions(&app.state).await;
+    }
+    assert!(app.state.sessions.get(&sid).is_some(), "still served");
+    assert_eq!(token_calls(&app).await, 1);
+
+    // The same with an access token that has run out: nobody has to come back
+    // for the session to end.
+    let past = Utc::now() - Duration::seconds(5);
+    let expired = app.state.sessions.create("b1".into(), "s1".into(), past);
+    assert!(matches!(
+        refresh_session(&app.state, &expired, "b1").await,
+        Err(RefreshError::Rejected(_))
+    ));
+    assert!(app.state.sessions.get(&expired).is_some());
+    settle_sessions(&app.state).await;
+    assert!(app.state.sessions.get(&expired).is_none(), "ended");
+    assert_eq!(token_calls(&app).await, 2);
+    let expected = pairs(&[("s1", "refresh_token")]);
+    assert_eq!(revoked_until(&app, 1).await, expected);
+}
+
 #[tokio::test]
 async fn housekeeping_evicts_expired_sign_in_state() {
     let app = app().await;
