@@ -20,7 +20,9 @@
 --
 -- WHAT IT LEAVES: every author node a run narrowed, its new key, and every edge
 -- as it stands; put the nodes back first with `reverse-scope-authors` if that
--- is wanted. 475's `_sqlx_migrations` row. Re-introducing any of it is a NEW
+-- is wanted. A node moved or made public while 475 is undone leaves its edges'
+-- tuples as they were, and a later re-apply re-meets none of them. 475's
+-- `_sqlx_migrations` row. Re-introducing any of it is a NEW
 -- migration, never a re-run of 475.
 --
 -- ORDER: run it BEFORE 470's, 406's, 405's and 368's undos, which refuse while
