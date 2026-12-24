@@ -654,7 +654,7 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
     // `generate_evidence_embedding`) were deleted.
     ("reasoning.rs", 2),
     // 1 -> 0, key removed (backlog 02962931): the signature clear is migration
-    // 443's `epigraph_revoke_claim_signature`, called on the caller's stamp.
+    // 477's `epigraph_revoke_claim_signature`, called on the caller's stamp.
     // The `sqlx::query!` macro write is not counted — see the note above.
     // 4 -> 2 (backlog 1e2315a9): `submit_packet`'s post-commit claim and
     // figure-evidence `UPDATE ... SET embedding` moved onto a transaction

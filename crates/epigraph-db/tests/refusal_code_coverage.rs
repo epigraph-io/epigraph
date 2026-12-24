@@ -315,7 +315,7 @@ const REDACTED: &[(&[&str], &str)] = &[
     ),
     (
         &["SGR01"],
-        "443's signature revocation on a session with no principal, or an elevated one, \
+        "477's signature revocation on a session with no principal, or an elevated one, \
          which the route's own scope check excludes; only SGR02 is mapped",
     ),
     (

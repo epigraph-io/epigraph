@@ -1,11 +1,11 @@
 #![cfg(feature = "db")]
 //! `POST /api/v1/claims/:id/revoke-signature` on the APPLICATION ROLE
-//! (backlog 02962931; migration 443).
+//! (backlog 02962931; migration 477).
 //!
 //! Both pools of the `AppState` are `epigraph_app`, so row security decides
-//! every write: the revocation works only because migration 443's definer
+//! every write: the revocation works only because migration 477's definer
 //! makes it. The handler is mounted on a router, so the arms do not depend on
-//! its Rust signature (before 443 they answer 500 or 404, nothing revoked).
+//! its Rust signature (before 477 they answer 500 or 404, nothing revoked).
 
 mod viewer_fixture;
 

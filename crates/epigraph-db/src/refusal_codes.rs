@@ -119,7 +119,7 @@ pub const ABR01: &str = "ABR01";
 /// on the server's stamp).
 pub const ABR02: &str = "ABR02";
 
-/// `SGR02: ` as `42501` (migration 443): the token carries
+/// `SGR02: ` as `42501` (migration 477): the token carries
 /// `claims:revoke-signature`, but its client record holds no live grant of it
 /// for the session's principal.
 pub const REVOKE_SIGNATURE_GRANT_REFUSED: &str = "SGR02";
@@ -401,7 +401,7 @@ pub const REGISTRY: &[RefusalCode] = &[
         answer: Answer::Route,
     },
     in_42501(ABR02, Answer::Route),
-    // Migration 443: the claim-signature revocation's grant check, answered
+    // Migration 477: the claim-signature revocation's grant check, answered
     // by its one route.
     in_42501(REVOKE_SIGNATURE_GRANT_REFUSED, Answer::Route),
     // Migrations 161, 268 and 276: the prompt history's reader.

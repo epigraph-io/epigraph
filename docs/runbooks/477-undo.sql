@@ -1,19 +1,19 @@
 -- ===================================================================
--- 443-undo.sql: take migration 443 (`epigraph_revoke_claim_signature`;
+-- 477-undo.sql: take migration 477 (`epigraph_revoke_claim_signature`;
 -- backlog 02962931) back out, in ONE transaction, on the migration
 -- (superuser) DSN.
 --
--- ORDER: roll the API binary back to a build before 443 FIRST. A 443 binary
+-- ORDER: roll the API binary back to a build before 477 FIRST. A 477 binary
 -- without the function fails every signature revocation (42883), nothing
 -- written.
 --
 -- WHAT GOES: the only path on which the application role revokes a claim
--- signature. A pre-443 binary revokes nothing there.
+-- signature. A pre-477 binary revokes nothing there.
 --
 -- WHAT IT LEAVES: every `claim_signature_revocations` and `security_events`
--- row, and every claim whose signature was revoked (still unsigned); 443's
+-- row, and every claim whose signature was revoked (still unsigned); 477's
 -- `_sqlx_migrations` row (delete it as well if `epigraph-migrate` is to
--- re-apply 443: DELETE FROM _sqlx_migrations WHERE version = 443;).
+-- re-apply 477: DELETE FROM _sqlx_migrations WHERE version = 477;).
 -- Idempotent.
 -- ===================================================================
 BEGIN;

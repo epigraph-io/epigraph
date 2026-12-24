@@ -1398,7 +1398,7 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `epigraph-api/tests/reasoning_analyze_scoped_read.rs`.
     // `routes/revoke_signature.rs` was 1 and is GONE, not zeroed (backlog
     // 02962931): the revocation runs on `AppState::write_as` through migration
-    // 443's `epigraph_revoke_claim_signature`.
+    // 477's `epigraph_revoke_claim_signature`.
     // `routes/search.rs` was 6 and is GONE, not zeroed: PR-29, conversion shard
     // 3. Two of the six were inline `sqlx::query*` statements in the handler
     // rather than repo calls; both kept their SQL where it was and changed only

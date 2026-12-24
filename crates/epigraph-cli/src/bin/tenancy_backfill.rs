@@ -2035,10 +2035,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // CLOSED — its UPDATE of the FORCEd `claims` is RLS-filtered and it raises
     // "not found" — so the stake is the admin path silently OFF.
     ("epigraph_admin_patch_claim", 111),
-    // 443, the scope-gated signature revocation. Deferred for 111's reason and
+    // 477, the scope-gated signature revocation. Deferred for 111's reason and
     // fails CLOSED the same way: under a non-bypassing owner its writes are
     // refused by the tenancy policies, so the stake is revocation silently OFF.
-    ("epigraph_revoke_claim_signature", 443),
+    ("epigraph_revoke_claim_signature", 477),
     // 112, the admin audit row for a write that needs no definer of its own
     // (batch H-b review, the workflow admin arm). Under a non-bypassing owner it
     // fails CLOSED: `security_events_append` refuses the row and the admin
@@ -4004,7 +4004,7 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_admin_borrow_caller(uuid)",
         true,
     ),
-    // 443: called by the request path on the caller's own stamp; it re-checks
+    // 477: called by the request path on the caller's own stamp; it re-checks
     // the grant on the token's client record itself.
     (
         "epigraph_revoke_claim_signature",

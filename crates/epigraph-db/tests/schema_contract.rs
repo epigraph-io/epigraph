@@ -1548,11 +1548,11 @@ async fn migration_111_admin_write_definer_is_owned_and_granted(pool: PgPool) {
     }
 }
 
-/// Migration 443 (backlog 02962931): the signature revocation's definer, same
+/// Migration 477 (backlog 02962931): the signature revocation's definer, same
 /// template as 111. The owner is pinned here and not behaviourally for 111's
 /// reason.
 #[sqlx::test(migrations = "../../migrations")]
-async fn migration_443_revoke_signature_definer_is_owned_and_granted(pool: PgPool) {
+async fn migration_477_revoke_signature_definer_is_owned_and_granted(pool: PgPool) {
     let signature = "public.epigraph_revoke_claim_signature(uuid, uuid, uuid, text, uuid, bytea)";
     let meta: Option<(bool, String, String, Option<String>)> = sqlx::query_as(
         "SELECT p.prosecdef, r.rolname::text, p.provolatile::text, p.proacl::text \
@@ -1563,7 +1563,7 @@ async fn migration_443_revoke_signature_definer_is_owned_and_granted(pool: PgPoo
     .fetch_optional(&pool)
     .await
     .expect("pg_proc lookup");
-    let (secdef, owner, vol, acl) = meta.expect("migration 443's definer must exist");
+    let (secdef, owner, vol, acl) = meta.expect("migration 477's definer must exist");
     assert!(secdef, "it must stay SECURITY DEFINER");
     assert_eq!(owner, "epigraph_maintenance", "its owner");
     assert_eq!(vol, "v", "it writes: VOLATILE");
