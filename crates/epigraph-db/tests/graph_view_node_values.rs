@@ -180,6 +180,50 @@ async fn neighborhood_nodes_name_the_lowest_frame_the_viewer_can_read(pool: PgPo
     assert_eq!(atoms, expected, "frames {f:?}");
 }
 
+// ── compound_id ──
+
+/// An atom of several compounds names the one with the lowest id, whatever
+/// order the edges were written in. Index scans are off, as above.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_atom_of_several_compounds_names_the_lowest_one(pool: PgPool) {
+    let (me, _) = seed_agent_with_group(&pool, "gnv-compound").await;
+    let viewer = Viewer::resolve(&pool, me).await.expect("resolve");
+    let atom = seed_public_claim(&pool, me, "gnv: a shared atom").await;
+    let mut compounds = Vec::new();
+    for i in 0..3 {
+        compounds.push(seed_public_claim(&pool, me, &format!("gnv: compound {i}")).await);
+    }
+    compounds.sort();
+    for compound in compounds.iter().rev() {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'decomposes_to')",
+        )
+        .bind(compound)
+        .bind(atom)
+        .execute(&pool)
+        .await
+        .expect("seed decomposes_to");
+    }
+    let neighborhood = neighborhood_of(&pool, &[atom]).await;
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    for off in [
+        "SET enable_indexscan = off",
+        "SET enable_indexonlyscan = off",
+        "SET enable_bitmapscan = off",
+    ] {
+        sqlx::query(off).execute(&mut *conn).await.expect(off);
+    }
+    let atoms = GraphViewRepository::neighborhood_atomic_nodes(&mut *conn, &viewer, neighborhood)
+        .await
+        .expect("neighborhood_atomic_nodes")
+        .into_iter()
+        .map(|n| (n.id, n.compound_id))
+        .collect::<Vec<_>>();
+    assert_eq!(atoms, vec![(atom, Some(compounds[0]))], "{compounds:?}");
+}
+
 // ── confidence ──
 
 /// A `properties.confidence` that is not a finite number reads as "no confidence": it

@@ -1070,7 +1070,8 @@ impl GraphViewRepository {
     /// Claim-level nodes belonging to one precomputed neighborhood.
     ///
     /// `compound_id` is a projected identifier, so its subquery walks only a
-    /// `decomposes_to` edge the viewer can read. `frame_id` is chosen
+    /// `decomposes_to` edge the viewer can read; of several compounds it names
+    /// the one with the lowest id. `frame_id` is chosen
     /// as in [`Self::neighborhood_compound_nodes`].
     ///
     /// # Errors
@@ -1088,7 +1089,7 @@ impl GraphViewRepository {
                    (SELECT e.source_id FROM edges e
                     WHERE e.target_id = c.id AND e.relationship = 'decomposes_to'
                       /* {EDGE_VISIBILITY:e} */
-                    LIMIT 1) AS compound_id,
+                    ORDER BY e.source_id LIMIT 1) AS compound_id,
                    c.pignistic_prob,
                    (SELECT cf.frame_id FROM claim_frames cf
                     WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
