@@ -14,7 +14,7 @@
 use rmcp::model::*;
 use uuid::Uuid;
 
-use crate::errors::{internal_error, invalid_params, McpError};
+use crate::errors::{internal_error, invalid_params, unit_interval, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::*;
 
@@ -32,6 +32,7 @@ pub async fn query_triples(
     params: QueryTriplesParams,
 ) -> Result<CallToolResult, McpError> {
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let min_confidence = unit_interval("min_confidence", params.min_confidence.unwrap_or(0.0))?;
 
     // Entities are keyed by `(canonical_name, type_top)`. A name without a type
     // cannot be resolved without guessing one, so it is refused.
@@ -92,7 +93,6 @@ pub async fn query_triples(
         }));
     }
 
-    let min_confidence = params.min_confidence.unwrap_or(0.0);
     let triples = TripleRepository::query(
         &mut *read,
         viewer,

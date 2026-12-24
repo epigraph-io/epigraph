@@ -458,6 +458,15 @@ pub const REGISTRY: &[RefusalCode] = &[
     // state refusal answered by `MassFunctionRepository::promote_hypothesis_bbas`
     // (its family's one caller); BPB01 to BPB03 stay database errors.
     prefix("BPB04", STATE),
+    // Migration 471: resolution claims. RSV01 to RSV05 are answered by
+    // `ResolutionRepository`, the definers' one caller. The rest are raised by
+    // triggers on `claims` and `challenges`, which any caller can reach.
+    prefix("RSV01", AUTHORITY), prefix("RSV02", AUTHORITY), prefix("RSV03", STATE),
+    prefix("RSV04", STATE), prefix("RSV05", AUTHORITY),
+    in_42501("RSV06", Answer::Guard(RefusalKind::Authority)),
+    in_42501("RSV07", Answer::Guard(RefusalKind::Authority)),
+    prefix("RSV08", Answer::Guard(RefusalKind::State)),
+    prefix("RSV09", Answer::Guard(RefusalKind::State)),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and
@@ -482,6 +491,8 @@ pub enum Family {
     Ail,
     /// `BPBnn`, migration 422: the promoted hypothesis's BBA move.
     Bpb,
+    /// `RSVnn`, migration 471: resolution claims.
+    Resolution,
 }
 
 impl Family {
@@ -495,6 +506,7 @@ impl Family {
             Self::Psd => "PSD",
             Self::Ail => "AIL",
             Self::Bpb => "BPB",
+            Self::Resolution => "RSV",
         }
     }
 
@@ -606,6 +618,13 @@ pub const CALLER_REFUSAL_CODES: &[&str] = &[
     // owning group (23514). epigraph_edges_declared_guard: an UPDATE that
     // would widen a declared edge (42501).
     "TEN07", "TEN08",
+    // Migration 470, epigraph_edges_declared_guard: a re-point whose new
+    // endpoints leave no room for the edge's declared groups (23514). The
+    // message names no id.
+    "TEN09",
+    // The same function: an UPDATE naming a group that is neither declared for
+    // the edge nor an endpoint's (23514). The message names no id.
+    "TEN10",
 ];
 
 /// The supersede architecture's caller-reachable refusal codes (SPEC section

@@ -581,6 +581,99 @@ async fn parallel_edges_list_each_claim_once_and_each_author_once_per_principal(
     assert_eq!(claims.len(), 1, "a claim listed twice");
 }
 
+/// One principal may hold several in-force `authored` edges for one author
+/// (two rows of a document merged into one). The author is listed once for
+/// that principal, from the edge not awaiting countersignature, and the row
+/// limit counts authors. Another principal's row stays its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_principals_parallel_edges_list_an_author_once_before_the_limit(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let paper = PaperRepository::get_or_create(
+        &mut pool.acquire().await.expect("acquire"),
+        "10.1234/parallel-authorship",
+        Some("Parallel authorship"),
+        None,
+        epigraph_core::TenancyDecl::instance_wide(),
+    )
+    .await
+    .expect("create paper");
+    let mut ids: Vec<uuid::Uuid> = Vec::new();
+    for name in [
+        "Ysolde Pemberton",
+        "Tomas Reyes",
+        "Ingester One",
+        "Ingester Two",
+    ] {
+        let agent = AgentRepository::create(&pool, &make_agent(Some(name)))
+            .await
+            .expect("create agent");
+        ids.push(agent.id.into());
+    }
+    let (twice, other, one, two) = (ids[0], ids[1], ids[2], ids[3]);
+    // (author, principal, position, awaiting countersignature, days old).
+    // `twice`'s oldest edge is pending; two later ones are not.
+    for (author, by, position, pending, days) in [
+        (twice, one, 0, true, 9),
+        (twice, one, 1, false, 5),
+        (twice, one, 2, false, 3),
+        (other, one, 3, false, 4),
+        (twice, two, 0, false, 1),
+    ] {
+        let mut props = serde_json::json!({
+            "position": position,
+            "ingest_written": {"tool": "ingest_document", "by": by.to_string()},
+        });
+        if pending {
+            props["pending_countersign"] = serde_json::json!(true);
+            props["ingested_by"] = serde_json::json!(by.to_string());
+        }
+        // Seeded as the merge leaves them, past the per-ingest write path.
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .expect("replica role");
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                relationship, properties, created_at, visibility, owner_group_id) \
+             VALUES ($1, 'agent', $2, 'paper', 'authored', $3, \
+                     now() - make_interval(days => $4), 'public', $5)",
+        )
+        .bind(author)
+        .bind(paper)
+        .bind(props)
+        .bind(days)
+        .bind(uuid::Uuid::nil())
+        .execute(&mut *tx)
+        .await
+        .expect("authored edge");
+        tx.commit().await.expect("commit");
+    }
+
+    let own = PaperRepository::list_authors_by(&pool, &viewer, paper, one, 2)
+        .await
+        .expect("list_authors_by");
+    let got: Vec<_> = own
+        .iter()
+        .map(|a| (a.agent_id, a.position, a.pending_countersign))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(twice, Some(1), false), (other, Some(3), false)],
+        "each author once, from the oldest edge not awaiting countersignature"
+    );
+
+    let all = PaperRepository::list_authors(&pool, &viewer, paper)
+        .await
+        .expect("list_authors");
+    let got: Vec<_> = all.iter().map(|a| (a.agent_id, a.written_by)).collect();
+    assert_eq!(
+        got,
+        vec![(twice, Some(two)), (twice, Some(one)), (other, Some(one))],
+        "one row per author and principal"
+    );
+}
+
 // --- Case-variant resolver prefixes (backlog f3a3ca54) ----------------------
 //
 // A legacy row keyed on a resolver URL whose PREFIX differs from the listed

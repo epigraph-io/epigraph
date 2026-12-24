@@ -202,3 +202,34 @@ async fn query_triples_refuses_a_name_without_a_type(pool: PgPool) {
         other => panic!("expected a 400 naming subject_type, got {other:?}"),
     }
 }
+
+/// A `min_confidence` outside `[0.0, 1.0]`, or `NaN`, is a 400 naming the field
+/// (backlog 98e15bc3). It was passed to the query, where a value above 1.0 (or
+/// `NaN`) matches nothing and a negative one filters nothing. The refusal comes
+/// before the entity lookup, so a name that resolves to nothing does not hide it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn query_triples_refuses_a_min_confidence_outside_the_unit_interval(pool: PgPool) {
+    seed_public_triple(&pool).await;
+    let unknown = Some(("no-such-entity", Some("Material")));
+
+    for subject in [None, unknown] {
+        for bad in [1.5, -0.1, f64::NAN] {
+            let mut req = request(subject, None);
+            req.min_confidence = Some(bad);
+            match query(&pool, req).await {
+                Err(ApiError::ValidationError { field, .. }) => {
+                    assert_eq!(field, "min_confidence", "for {bad}")
+                }
+                other => panic!("{bad} with subject {subject:?} must be refused, got {other:?}"),
+            }
+        }
+    }
+
+    // Both ends are accepted and mean what they say: the seeded triple is 0.9.
+    for (ok, count) in [(0.0, 1), (0.9, 1), (1.0, 0)] {
+        let mut req = request(None, None);
+        req.min_confidence = Some(ok);
+        let v = query(&pool, req).await.expect("a value in [0, 1]");
+        assert_eq!(v["count"], serde_json::json!(count), "for {ok}: {v}");
+    }
+}

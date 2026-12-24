@@ -129,6 +129,48 @@ pub const INGEST_WRITTEN_PROPERTY: &str = "ingest_written";
 /// whose ingest wrote the edge (the walk's write identity, a uuid string).
 pub const INGEST_WRITTEN_BY_FIELD: &str = "by";
 
+/// Members of the [`INGEST_WRITTEN_PROPERTY`] object on an author's
+/// `agent -authored-> paper` edge: the ingest's record of WHICH author the
+/// node it created is ([`AuthorRecord`]). Inside the marker, so migration
+/// 198's guard covers them: no application session can add or change one.
+pub const AUTHOR_ORCID_FIELD: &str = "author_orcid";
+/// The spelling an ORCID-matched author was ingested under (see
+/// [`AUTHOR_ORCID_FIELD`]).
+pub const AUTHOR_SPELLING_FIELD: &str = "author_spelling";
+/// The normalised name of an author known by name only (see
+/// [`AUTHOR_ORCID_FIELD`]).
+pub const AUTHOR_NAME_FIELD: &str = "author_name";
+/// Every member of the marker that says who the author is. The disclosure
+/// projection withholds exactly these
+/// (`crate::AgentDisclosureRepository::redact_authored_edges`), so a new
+/// `AUTHOR_*_FIELD` belongs here too; a unit test in this module refuses one
+/// that is missing.
+pub const AUTHOR_RECORD_FIELDS: [&str; 3] =
+    [AUTHOR_ORCID_FIELD, AUTHOR_SPELLING_FIELD, AUTHOR_NAME_FIELD];
+
+/// Who the document ingest recorded an author node to be, on the `authored`
+/// edge it writes from that node. Written only for a node the ingest itself
+/// created (`crate::IngestAuthorRepository` reads it back).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorRecord {
+    /// Matched on this canonical ORCID, spelled `spelling` in this document.
+    Orcid { orcid: String, spelling: String },
+    /// Known by this normalised name only.
+    Name { name: String },
+}
+
+impl AuthorRecord {
+    fn fields(&self) -> Vec<(&'static str, &str)> {
+        match self {
+            Self::Orcid { orcid, spelling } => vec![
+                (AUTHOR_ORCID_FIELD, orcid),
+                (AUTHOR_SPELLING_FIELD, spelling),
+            ],
+            Self::Name { name } => vec![(AUTHOR_NAME_FIELD, name)],
+        }
+    }
+}
+
 /// The transaction-local setting a writer declares to write
 /// [`INGEST_WRITTEN_PROPERTY`]. Migration 198's guard reads it.
 pub const INGEST_WRITTEN_SETTING: &str = "epigraph.ingest_written_edge";
@@ -303,6 +345,15 @@ pub fn ingest_written_marker(tool: &str, by: Uuid) -> serde_json::Value {
     serde_json::json!({ "tool": tool, INGEST_WRITTEN_BY_FIELD: by.to_string() })
 }
 
+/// [`ingest_written_marker`] with the author `record`'s fields.
+fn author_marker(tool: &str, by: Uuid, record: Option<&AuthorRecord>) -> serde_json::Value {
+    let mut marker = ingest_written_marker(tool, by);
+    for (field, value) in record.iter().flat_map(|r| r.fields()) {
+        marker[field] = serde_json::Value::String(value.to_string());
+    }
+    marker
+}
+
 /// Declare [`INGEST_WRITTEN_SETTING`] on `conn`'s transaction (`on`) or clear
 /// it (`off`). Only this module's writers and the document ingest's own
 /// record (`ClaimIngestRepository::record_signed_conn`, the one marked edge
@@ -318,6 +369,31 @@ pub(crate) async fn declare_ingest_written(
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// [`create_ingest_written_edge_if_absent_conn`] for a document's author:
+/// `agent -authored-> paper`, whose marker also carries `record`, the
+/// ingest's own statement of which author the node is. `None` for an author
+/// whose node the ingest did not create (an `agent_id`, or an earlier node
+/// kept only because this document already lists it).
+///
+/// # Errors
+/// As [`create_ingest_written_edge_if_absent_conn`].
+#[allow(clippy::too_many_arguments)]
+pub async fn create_ingest_author_edge_if_absent_conn(
+    conn: &mut sqlx::PgConnection,
+    key: Option<EdgeSigningKey<'_>>,
+    tool: &'static str,
+    by: Uuid,
+    agent_id: Uuid,
+    paper_id: Uuid,
+    properties: Option<serde_json::Value>,
+    record: Option<&AuthorRecord>,
+) -> Result<(EdgeRow, bool), DbError> {
+    write_ingest_edge_conn(
+        conn, key, tool, by, agent_id, "agent", paper_id, "paper", "authored", properties, record,
+    )
+    .await
 }
 
 /// Write one ingest edge, marked [`INGEST_WRITTEN_PROPERTY`] =
@@ -349,6 +425,37 @@ pub async fn create_ingest_written_edge_if_absent_conn(
     relationship: &str,
     properties: Option<serde_json::Value>,
 ) -> Result<(EdgeRow, bool), DbError> {
+    write_ingest_edge_conn(
+        conn,
+        key,
+        tool,
+        by,
+        source_id,
+        source_type,
+        target_id,
+        target_type,
+        relationship,
+        properties,
+        None,
+    )
+    .await
+}
+
+/// The one writer behind the two functions above.
+#[allow(clippy::too_many_arguments)]
+async fn write_ingest_edge_conn(
+    conn: &mut sqlx::PgConnection,
+    key: Option<EdgeSigningKey<'_>>,
+    tool: &'static str,
+    by: Uuid,
+    source_id: Uuid,
+    source_type: &str,
+    target_id: Uuid,
+    target_type: &str,
+    relationship: &str,
+    properties: Option<serde_json::Value>,
+    record: Option<&AuthorRecord>,
+) -> Result<(EdgeRow, bool), DbError> {
     use sqlx::Acquire;
     if !INGEST_WRITTEN_SHAPES
         .iter()
@@ -371,7 +478,7 @@ pub async fn create_ingest_written_edge_if_absent_conn(
     };
     props.insert(
         INGEST_WRITTEN_PROPERTY.to_string(),
-        serde_json::json!({ "tool": tool, INGEST_WRITTEN_BY_FIELD: by.to_string() }),
+        author_marker(tool, by, record),
     );
     // An author's `authored` edge is also the authorship the ingest records
     // (its pending `ingested_by`, a replacement's `replaces_author`):
@@ -428,8 +535,8 @@ pub async fn create_ingest_written_edge_if_absent_conn(
 /// (written before the marker existed), a separate record would never count:
 /// the readers count it beside `by`'s own marked row only, and list no
 /// unmarked author. The replacement is then written as `by`'s own marked
-/// `authored` row (`authored`, that row's properties, which carry the key),
-/// beside the unmarked one, which is left as it is. Not when an earlier row
+/// `authored` row (`authored`, that row's properties, which carry the key, and
+/// `record`, as [`create_ingest_author_edge_if_absent_conn`] writes it), beside the unmarked one, which is left as it is. Not when an earlier row
 /// stops `by`'s ingest ([`earlier_row_stops_ingest_sql`]: `by`'s own row
 /// declined or retracted, or anyone's row retracted): that authorship is
 /// never written again, and the separate record is written, which counts for
@@ -450,6 +557,7 @@ pub async fn record_author_replacement_signed_conn(
     replacing: Uuid,
     replaced: Uuid,
     authored: serde_json::Value,
+    record: Option<&AuthorRecord>,
 ) -> Result<Uuid, DbError> {
     use sqlx::Acquire;
     let mut sp = conn.begin().await?;
@@ -481,9 +589,12 @@ pub async fn record_author_replacement_signed_conn(
         crate::AUTHORED_REPLACES_KEY.to_string(),
         serde_json::Value::String(replaced.to_string()),
     );
+    // Which author the ingest recorded the node to be belongs to an authorship
+    // only, as on the ordinary `authored` row this one stands in for.
+    let record = record.filter(|_| relationship == "authored");
     props.insert(
         INGEST_WRITTEN_PROPERTY.to_string(),
-        ingest_written_marker(tool, by),
+        author_marker(tool, by, record),
     );
     declare_ingest_written(&mut sp, true).await?;
     declare_ingest_authorship(&mut sp, true).await?;
@@ -520,6 +631,30 @@ async fn declare_ingest_authorship(conn: &mut sqlx::PgConnection, on: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`AUTHOR_RECORD_FIELDS`] is what the disclosure projection withholds:
+    /// a field declared here, or written by an [`AuthorRecord`], that is not
+    /// in it fails this test.
+    #[test]
+    fn every_author_field_is_a_record_field() {
+        let declared: Vec<&str> = include_str!("ingest_written.rs")
+            .lines()
+            .filter_map(|l| l.strip_prefix("pub const AUTHOR_"))
+            .filter_map(|l| l.split_once("_FIELD: &str = \""))
+            .map(|(_, value)| value.trim_end_matches("\";"))
+            .collect();
+        assert_eq!(declared, AUTHOR_RECORD_FIELDS);
+
+        let (orcid, spelling, name) = ("o".to_string(), "s".to_string(), "n".to_string());
+        for record in [
+            AuthorRecord::Orcid { orcid, spelling },
+            AuthorRecord::Name { name },
+        ] {
+            for (field, _) in record.fields() {
+                assert!(AUTHOR_RECORD_FIELDS.contains(&field), "{field}");
+            }
+        }
+    }
 
     #[test]
     fn the_predicate_reads_the_reserved_key() {

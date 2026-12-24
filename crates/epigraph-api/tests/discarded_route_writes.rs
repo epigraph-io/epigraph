@@ -108,7 +108,6 @@ const REGISTER: &[(&str, usize)] = &[
     // (backlog 73d4f7ff). Both edges stay best-effort through a savepoint, a
     // form this register does not see: lowered because the `let _ =` write is
     // gone.
-    ("perspective.rs", 1),
     ("reasoning.rs", 3),
     // `spans.rs` (2) is gone: the span routes were deleted (backlog a9ef44ac).
     // The two `events` INSERTs after `store_workflow` and `deprecate_workflow`

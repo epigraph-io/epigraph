@@ -462,7 +462,7 @@ pub async fn create_evidence(
         let hash = blake3::hash(&content_hash);
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+            &viewer,
             auth,
             "evidence",
             evidence_id,
@@ -578,8 +578,9 @@ pub async fn update_evidence(
         });
     };
 
+    let mut tx = state.write_as(&viewer, "update_evidence").await?;
     let updated = epigraph_db::repos::EvidenceRepository::update_raw_content(
-        &state.db_pool,
+        &mut *tx,
         &viewer,
         id.into(),
         content,
@@ -594,13 +595,16 @@ pub async fn update_evidence(
             id: id.to_string(),
         });
     }
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the evidence update: {e}"),
+    })?;
 
     // Record provenance
     if let Some(axum::Extension(ref auth)) = auth_ctx {
         let hash = blake3::hash(id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+            &viewer,
             auth,
             "evidence",
             id,
@@ -809,7 +813,7 @@ pub async fn create_reasoning_trace(
     let hash = blake3::hash(trace_id.as_bytes());
     if let Err(e) = crate::middleware::provenance::record_provenance(
         &state,
-        crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+        &viewer,
         auth,
         "trace",
         trace_id,
@@ -888,8 +892,18 @@ pub struct CreateAnalysisResponse {
 /// Create a new analysis record with links to evidence and claims
 ///
 /// POST /api/v1/analyses
+///
+/// `claim_ids` are the claims the analysis concludes on, and whoever can read
+/// them can read the analysis (migration 472). Without any, it is readable to
+/// the caller's own group only.
+///
+/// # Errors
+/// `404` for a concluded claim the caller cannot read, as for a missing one;
+/// `403` when a concluded claim is private to a group the caller does not
+/// write.
 #[cfg(feature = "db")]
 pub async fn create_analysis(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Json(request): Json<CreateAnalysisRequest>,
@@ -927,28 +941,50 @@ pub async fn create_analysis(
 
     let claim_ids = request.claim_ids.unwrap_or_default();
 
-    // Persist analysis + edges atomically
+    // Persist analysis + edges atomically, on the caller's stamped
+    // transaction: the row policy admits the analysis only into a group the
+    // caller writes.
     // Its `concludes` / `interpreted_by` edges are attested at INSERT with the
     // API's own key (backlog dae795f8), `None` when this API has none
     // configured.
+    let failed = |e: epigraph_db::DbError| {
+        if super::experiment_loop::row_security_refused("create_analysis", &e) {
+            return crate::errors::write_refused("analysis");
+        }
+        ApiError::DatabaseError {
+            message: format!("Failed to persist analysis bundle: {e}"),
+        }
+    };
+    let mut tx = state.write_as(&viewer, "create_analysis").await?;
+    for claim_id in &claim_ids {
+        require_readable_claim(&mut tx, &viewer, *claim_id).await?;
+    }
     let analysis_id = AnalysisRepository::persist_bundle(
-        &state.db_pool,
+        &mut tx,
         state.edge_signing_key(),
         &analysis,
         &claim_ids,
         &request.input_evidence_ids,
     )
     .await
-    .map_err(|e| ApiError::DatabaseError {
-        message: format!("Failed to persist analysis bundle: {e}"),
-    })?;
+    .map_err(failed)?;
+    // Private claims of several groups put the row in the agent's own group,
+    // which the policy admits whoever writes theirs. Asked after the INSERT,
+    // whose stamp has locked the claims, so the answer is the one the row got.
+    if !epigraph_db::ClaimRepository::private_claims_not_writable_on_session(&mut tx, &claim_ids)
+        .await?
+        .is_empty()
+    {
+        return Err(crate::errors::write_refused("analysis"));
+    }
+    tx.commit().await.map_err(failed)?;
 
     // Record provenance
     if let Some(axum::Extension(ref auth)) = auth_ctx {
         let hash = blake3::hash(analysis_id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::PublicKindPool(&state.db_pool),
+            &viewer,
             auth,
             "analysis",
             analysis_id,
@@ -1009,17 +1045,16 @@ pub struct UpsertClusterRequest {
 /// read only the frame through the caller's viewer, so a `claims:admin` caller
 /// could bind a claim it cannot read (backlog 4815dcf7). Their siblings
 /// (`reassign_claim` here, `forget_convention` in `conventions.rs`) already read
-/// their claim through the viewer first; this is that read, on a stamped
-/// connection with the spliced predicate.
+/// their claim through the viewer first; this is that read, with the spliced
+/// predicate, on the stamped transaction the binding is written on.
 #[cfg(feature = "db")]
 async fn require_readable_claim(
-    state: &AppState,
+    conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::Viewer,
     id: Uuid,
 ) -> Result<(), ApiError> {
-    let mut read = state.read_as(viewer).await?;
     let visible =
-        epigraph_db::ClaimRepository::visible_claim_ids(&mut *read, viewer, &[id]).await?;
+        epigraph_db::ClaimRepository::visible_claim_ids(&mut *conn, viewer, &[id]).await?;
     if visible.contains(&id) {
         Ok(())
     } else {
@@ -1030,12 +1065,28 @@ async fn require_readable_claim(
     }
 }
 
+/// A claim's frame binding is owned by the claim's group, so row security's
+/// refusal of the write means the caller may not write for that group: 403.
+#[cfg(feature = "db")]
+fn claim_frame_refusal(e: epigraph_db::DbError) -> ApiError {
+    if crate::errors::db_is_insufficient_privilege(&e) {
+        crate::errors::write_refused("claim")
+    } else {
+        e.into()
+    }
+}
+
 /// Upsert a claim's cluster assignment
 ///
 /// POST /api/v1/clusters
 ///
-/// Creates or updates a cluster assignment via WITHIN_FRAME edges to a frame
-/// named after the cluster. If no frame exists for the cluster, creates one.
+/// Creates or updates the claim's `claim_frames` binding to a frame named
+/// after the cluster. If no frame exists for the cluster, creates one, in the
+/// same transaction, so a refused binding leaves no frame behind.
+///
+/// # Errors
+/// 404 for a claim the caller cannot read; 403, with nothing written, for a
+/// private claim whose group the caller cannot write.
 #[cfg(feature = "db")]
 pub async fn upsert_cluster(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1052,18 +1103,19 @@ pub async fn upsert_cluster(
         .0;
     crate::middleware::scopes::check_scopes(&auth, &["claims:admin"])?;
 
-    require_readable_claim(&state, &viewer, request.claim_id).await?;
+    let mut tx = state.write_as(&viewer, "upsert_cluster").await?;
+    require_readable_claim(&mut tx, &viewer, request.claim_id).await?;
 
     let frame_name = format!("cluster:{}", request.cluster_label);
 
     // Find or create the frame for this cluster
-    let frame = FrameRepository::get_by_name(&state.db_pool, &viewer, &frame_name).await?;
+    let frame = FrameRepository::get_by_name(&mut *tx, &viewer, &frame_name).await?;
     let frame_id = match frame {
         Some(f) => f.id,
         None => {
             // Create a minimal 2-hypothesis frame (required by constraint)
             let created = FrameRepository::create(
-                &state.db_pool,
+                &mut *tx,
                 &frame_name,
                 Some(&format!(
                     "Auto-created cluster frame for {}",
@@ -1080,14 +1132,19 @@ pub async fn upsert_cluster(
     };
 
     // Assign claim to frame (hypothesis_index 0 = "in cluster")
-    FrameRepository::assign_claim(&state.db_pool, request.claim_id, frame_id, Some(0)).await?;
+    FrameRepository::assign_claim(&mut *tx, request.claim_id, frame_id, Some(0))
+        .await
+        .map_err(claim_frame_refusal)?;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the frame assignment: {e}"),
+    })?;
 
     // Record provenance
     {
         let hash = blake3::hash(request.claim_id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+            &viewer,
             &auth,
             "claim",
             request.claim_id,
@@ -1138,6 +1195,10 @@ pub struct AssignClaimToFrameRequest {
 /// Assign a claim to a frame
 ///
 /// POST /api/v1/frames/:id/assign-claim
+///
+/// # Errors
+/// 404 for a frame or claim the caller cannot read; 403, with nothing written,
+/// for a private claim whose group the caller cannot write.
 #[cfg(feature = "db")]
 pub async fn assign_claim_to_frame(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1156,28 +1217,33 @@ pub async fn assign_claim_to_frame(
     crate::middleware::scopes::check_scopes(&auth, &["claims:admin"])?;
 
     // Verify frame exists
-    FrameRepository::get_by_id(&state.db_pool, &viewer, frame_id)
+    let mut tx = state.write_as(&viewer, "assign_claim_to_frame").await?;
+    FrameRepository::get_by_id(&mut *tx, &viewer, frame_id)
         .await?
         .ok_or_else(|| ApiError::NotFound {
             entity: "Frame".to_string(),
             id: frame_id.to_string(),
         })?;
-    require_readable_claim(&state, &viewer, request.claim_id).await?;
+    require_readable_claim(&mut tx, &viewer, request.claim_id).await?;
 
     FrameRepository::assign_claim(
-        &state.db_pool,
+        &mut *tx,
         request.claim_id,
         frame_id,
         request.hypothesis_index,
     )
-    .await?;
+    .await
+    .map_err(claim_frame_refusal)?;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the frame assignment: {e}"),
+    })?;
 
     // Record provenance
     {
         let hash = blake3::hash(request.claim_id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+            &viewer,
             &auth,
             "frame",
             frame_id,

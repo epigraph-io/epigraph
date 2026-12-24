@@ -15,11 +15,13 @@ from scripts import refine_clusters as R
 
 HAIKU = "claude-haiku-5-5"
 
+# The stub finds its files beside itself: the CLI's environment is an
+# allow-list, so no variable of the test's own would reach it.
 STUB = """#!/usr/bin/env python3
-import json, os, sys
-with open(os.environ["STUB_CLAUDE_LOG"], "w") as f:
-    json.dump(sys.argv[1:], f)
-sys.stdout.write(json.dumps({"result": os.environ["STUB_CLAUDE_ANSWER"]}))
+import json, pathlib, sys
+here = pathlib.Path(__file__).parent
+(here / "argv.json").write_text(json.dumps(sys.argv[1:]))
+sys.stdout.write(json.dumps({"result": (here / "answer.json").read_text()}))
 """
 
 
@@ -31,14 +33,12 @@ def cli(tmp_path, monkeypatch):
     exe = bindir / "claude"
     exe.write_text(STUB)
     exe.chmod(0o755)
-    log = tmp_path / "argv.json"
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("STUB_CLAUDE_LOG", str(log))
 
     def set_answer(answer):
-        monkeypatch.setenv("STUB_CLAUDE_ANSWER", json.dumps(answer))
+        (bindir / "answer.json").write_text(json.dumps(answer))
 
-    return set_answer, lambda: json.loads(log.read_text())
+    return set_answer, lambda: json.loads((bindir / "argv.json").read_text())
 
 
 def _model(argv):
@@ -54,11 +54,10 @@ def test_theme_labeller_runs_on_haiku(cli, tmp_path):
     assert _model(argv()) == HAIKU
 
 
-def test_subcluster_labeller_runs_on_haiku(cli, tmp_path, monkeypatch):
+def test_subcluster_labeller_runs_on_haiku(cli):
     set_answer, argv = cli
     set_answer({})
-    monkeypatch.setattr(R, "REFINE_RESULT_DIR", str(tmp_path / "refine"))
-    R.llm_label_subcluster(["a sample claim"], 0)
+    R.llm_label_subcluster(["a sample claim"])
     assert _model(argv()) == HAIKU
 
 

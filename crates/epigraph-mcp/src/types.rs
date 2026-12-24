@@ -918,24 +918,30 @@ pub struct QueryPaperParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct QueryClaimsByEvidenceParams {
     #[schemars(
-        description = "Evidence type: observation, computation, reference, testimony, document"
+        description = "Evidence type: observation, computation, reference, testimony, document, \
+                       figure, conversational, dataset. Another value is refused."
     )]
     pub evidence_type: String,
 
-    #[schemars(description = "Minimum evidence strength (0.0-1.0, default 0.0)")]
+    #[schemars(
+        description = "Minimum evidence strength (0.0-1.0, default 0.0). Above 0.0, only \
+                       evidence of the type with a strength recorded on its link to the claim \
+                       counts."
+    )]
     pub min_strength: Option<f64>,
 
     #[schemars(description = "Minimum truth value (0.0-1.0, default 0.0)")]
     pub min_truth: Option<f64>,
 
-    #[schemars(description = "Maximum results (default 20)")]
+    #[schemars(description = "Maximum results (default 20, at most 100), newest first")]
     pub limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct QueryClaimsByMethodologyParams {
     #[schemars(
-        description = "Methodology: statistical, deductive, inductive, abductive, analogical"
+        description = "Methodology: statistical, deductive, inductive, abductive, analogical, \
+                       observational. Another value is refused."
     )]
     pub methodology: String,
 
@@ -3406,13 +3412,25 @@ pub struct ResolveChallengeParams {
     pub challenge_id: String,
 
     #[schemars(
-        description = "Resolution status to set: under_review, accepted or rejected. A pending challenge may be accepted or rejected directly, and a settled one re-resolved."
+        description = "Resolution status to set: under_review, accepted or rejected. A pending challenge may be accepted or rejected directly. On one already resolved, accepted or rejected files a new resolution claim that challenges the earlier one, and under_review is refused."
     )]
     pub state: String,
 
     #[schemars(description = "Optional JSON object recording the resolution (e.g. the reason)")]
     #[serde(default)]
     pub resolution_details: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "The reasons for the decision: the text and reasoning of the resolution claim. Default: resolution_details.reason."
+    )]
+    #[serde(default)]
+    pub reasoning: Option<String>,
+
+    #[schemars(
+        description = "What the decision relies on, kept as the resolution claim's evidence. Default: `The challenge weighed: <id>.`, with the challenge's id."
+    )]
+    #[serde(default)]
+    pub evidence: Option<String>,
 }
 
 /// `withdraw_challenge`'s parameters. There is no challenger field, and an
@@ -4094,7 +4112,7 @@ pub struct QueryTriplesParams {
     )]
     pub object_type: Option<String>,
     #[schemars(
-        description = "Minimum triple confidence threshold, 0.0–1.0 (default 0.0 — no filtering)"
+        description = "Minimum triple confidence threshold, 0.0–1.0 (default 0.0 — no filtering). A value outside that range is refused."
     )]
     pub min_confidence: Option<f64>,
     #[schemars(description = "Maximum results (default 20)")]

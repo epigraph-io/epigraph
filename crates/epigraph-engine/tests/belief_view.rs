@@ -1428,12 +1428,12 @@ async fn a_candidate_edge_source_or_leaf_moves_no_compound_belief(pool: PgPool) 
 /// One negative sibling edge, and the design note's negative-edge
 /// variant: two independent .8 leaves (R-DEP Bel .64, Pl 1) with a1
 /// contradicts a2 (m .9). The edge's own frozen BBA on a2 is dropped and the
-/// pair meets the closed form once: K' = .576, Bel .64·.1/.424 = .151,
-/// Pl .1/.424 = .236. Two negative siblings have no closed form: the value is
+/// pair meets the edge's valuation once: K' = .576, Bel .64·.1/.424 = .151,
+/// Pl .1/.424 = .236. Two negative siblings are not combined: the value is
 /// the Fréchet envelope (floor .8·3 − 2 = .4, where R-DEP would give .512),
 /// labelled internally contested.
 #[sqlx::test(migrations = "../../migrations")]
-async fn one_negative_sibling_uses_the_closed_form_and_two_serve_the_envelope(pool: PgPool) {
+async fn one_negative_sibling_meets_its_valuation_and_two_serve_the_envelope(pool: PgPool) {
     let author = agent(&pool).await;
     let k = claim(&pool, author, "K").await;
     let (a1, a2) = (
@@ -1477,6 +1477,217 @@ async fn one_negative_sibling_uses_the_closed_form_and_two_serve_the_envelope(po
         v2.bel,
         v2.pl
     );
+}
+
+/// One stored row of a leaf for [`world_set_oracle`]: its masses on true, on
+/// false and on "outside the frame"; the rest is on the frame {true, false}.
+type LeafRow = [f64; 3];
+
+/// (Bel, Pl, NR, K) of "every leaf holds", by brute force over explicit world
+/// sets and nothing from `epigraph_ds`. Each leaf is true, false or outside
+/// the frame, a world is one choice per leaf, and every row is a mass on sets
+/// of worlds. `clauses` are `(leaves, m)`: mass `m` on "all of them in the
+/// frame and not all true", the rest on "all of them in the frame". The rows
+/// and clauses are intersected in every combination; the empty set is K and
+/// the rest is normalized.
+fn world_set_oracle(leaves: &[Vec<LeafRow>], clauses: &[(&[usize], f64)]) -> [f64; 4] {
+    const TRUE: usize = 0;
+    const FALSE: usize = 1;
+    const OUTSIDE: usize = 2;
+    let worlds = 3usize.pow(u32::try_from(leaves.len()).expect("few leaves"));
+    assert!(worlds <= 64, "the oracle holds a world set in 64 bits");
+    let at = |world: usize, leaf: usize| world / 3usize.pow(leaf as u32) % 3;
+    let set = |holds: &dyn Fn(usize) -> bool| {
+        (0..worlds)
+            .filter(|&w| holds(w))
+            .fold(0u64, |acc, w| acc | (1 << w))
+    };
+
+    let mut bodies: Vec<Vec<(f64, u64)>> = Vec::new();
+    for (leaf, rows) in leaves.iter().enumerate() {
+        for &[t, f, o] in rows {
+            bodies.push(vec![
+                (t, set(&|w| at(w, leaf) == TRUE)),
+                (f, set(&|w| at(w, leaf) == FALSE)),
+                (o, set(&|w| at(w, leaf) == OUTSIDE)),
+                (1.0 - t - f - o, set(&|w| at(w, leaf) != OUTSIDE)),
+            ]);
+        }
+    }
+    for (over, m) in clauses {
+        let framed = |w: usize| over.iter().all(|&l| at(w, l) != OUTSIDE);
+        let all_true = |w: usize| over.iter().all(|&l| at(w, l) == TRUE);
+        bodies.push(vec![
+            (*m, set(&|w| framed(w) && !all_true(w))),
+            (1.0 - m, set(&framed)),
+        ]);
+    }
+
+    let target = set(&|w| (0..leaves.len()).all(|l| at(w, l) == TRUE));
+    let refuted = set(&|w| (0..leaves.len()).any(|l| at(w, l) == FALSE));
+    let mut focal = vec![(1.0, set(&|_| true))];
+    for body in &bodies {
+        focal = focal
+            .iter()
+            .flat_map(|(m, s)| body.iter().map(move |(n, t)| (m * n, s & t)))
+            .filter(|(m, _)| *m > 0.0)
+            .collect();
+    }
+    let sum = |keep: &dyn Fn(u64) -> bool| -> f64 {
+        focal
+            .iter()
+            .filter(|(_, s)| *s != 0 && keep(*s))
+            .map(|(m, _)| m)
+            .sum()
+    };
+    let alive = sum(&|_| true);
+    [
+        sum(&|s| s & !target == 0) / alive,
+        sum(&|s| s & target != 0) / alive,
+        1.0 - sum(&|s| s & !refuted == 0) / alive,
+        1.0 - alive,
+    ]
+}
+
+/// One negative sibling edge is served by exact CDST, open-world mass
+/// included (backlog 3448371a): the derived Bel, Pl, NR and K equal the
+/// brute-force product frame, and the view says `exact`. The cases put `~` on
+/// the edge's source, on its target and on a leaf the edge does not touch,
+/// with and without a refutation of the compound as a whole (whose mass
+/// differs from the edge's strength), and with none at all. In the last one
+/// the refuting sibling RAISES Bel over the same compound without the edge:
+/// the sibling rules out the states where its leaves are outside the frame,
+/// and that mass is renormalized away. This is the ruled reading, so it is
+/// pinned here and not only computed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_negative_sibling_equals_the_brute_force_product_frame(pool: PgPool) {
+    struct Case {
+        what: &'static str,
+        /// The edge's relationship and its strength, from leaf 0 to leaf 1.
+        sibling: (&'static str, f64),
+        leaves: Vec<Vec<LeafRow>>,
+        /// Mass of the compound's own refutation (0 = none).
+        not_all: f64,
+    }
+    let cases = [
+        Case {
+            what: "no open-world mass",
+            sibling: ("contradicts", 0.9),
+            leaves: vec![
+                vec![[0.8, 0.0, 0.0]],
+                vec![[0.7, 0.1, 0.0]],
+                vec![[0.6, 0.0, 0.0]],
+            ],
+            not_all: 0.0,
+        },
+        Case {
+            what: "open world on the source and on the third leaf",
+            sibling: ("refutes", 0.8),
+            leaves: vec![
+                vec![[0.5, 0.0, 0.3]],
+                vec![[0.7, 0.0, 0.0]],
+                vec![[0.6, 0.1, 0.2]],
+            ],
+            not_all: 0.0,
+        },
+        Case {
+            what: "open world on the target and the third leaf, and a refuted whole",
+            sibling: ("contradicts", 0.9),
+            leaves: vec![
+                vec![[0.8, 0.0, 0.0]],
+                vec![[0.6, 0.0, 0.25]],
+                vec![[0.5, 0.0, 0.3]],
+            ],
+            not_all: 0.35,
+        },
+        Case {
+            what: "open world beside a second row of the same leaf",
+            sibling: ("refutes", 0.8),
+            leaves: vec![
+                vec![[0.5, 0.0, 0.3], [0.64, 0.0, 0.0]],
+                vec![[0.7, 0.0, 0.1]],
+                vec![[0.9, 0.0, 0.0]],
+            ],
+            not_all: 0.2,
+        },
+        Case {
+            what: "a refuting sibling that raises Bel",
+            sibling: ("refutes", 0.8),
+            leaves: vec![
+                vec![[0.15, 0.0, 0.85]],
+                vec![[0.9, 0.0, 0.0]],
+                vec![[0.8, 0.0, 0.0]],
+            ],
+            not_all: 0.0,
+        },
+    ];
+
+    let author = agent(&pool).await;
+    let outside = claim(&pool, author, "a source outside every compound").await;
+    for case in &cases {
+        let (k, leaves) = compound_of(&pool, author, case.what, case.leaves.len()).await;
+        for (&leaf, rows) in leaves.iter().zip(&case.leaves) {
+            for &[t, f, o] in rows {
+                let e = edge(&pool, outside, leaf, "supports").await;
+                let masses = serde_json::json!({"0": t, "1": f, "~0,1": o, "0,1": 1.0 - t - f - o});
+                store_edge_factor(&pool, e, leaf, masses).await;
+            }
+        }
+        if case.not_all > 0.0 {
+            refute(&pool, k, case.not_all).await;
+        }
+        let everyone: Vec<usize> = (0..leaves.len()).collect();
+        let mut clauses: Vec<(&[usize], f64)> = Vec::new();
+        if case.not_all > 0.0 {
+            clauses.push((&everyone, case.not_all));
+        }
+
+        // CALIBRATION: without the sibling edge the view equals the oracle.
+        let without = world_set_oracle(&case.leaves, &clauses);
+        let v = derive(&pool, k).await;
+        assert!(
+            near(v.bel, without[0], 1e-9) && near(v.pl, without[1], 1e-9),
+            "{}: before the edge, want {without:?}, got Bel {} Pl {}",
+            case.what,
+            v.bel,
+            v.pl
+        );
+
+        let (relationship, strength) = case.sibling;
+        let e = edge(&pool, leaves[0], leaves[1], relationship).await;
+        // The frozen row the edge wired onto its target, which the pair's
+        // valuation replaces: read as well, it would count the edge twice.
+        store_edge_factor(
+            &pool,
+            e,
+            leaves[1],
+            serde_json::json!({"1": 0.4, "0,1": 0.6}),
+        )
+        .await;
+        clauses.push((&[0, 1], strength));
+        let want = world_set_oracle(&case.leaves, &clauses);
+
+        let v = derive(&pool, k).await;
+        let d = v.derived.as_ref().expect("derived");
+        let got = [v.bel, v.pl, v.nr, d.conflict];
+        assert!(
+            got.iter().zip(&want).all(|(g, w)| near(*g, *w, 1e-9)),
+            "{}: [Bel, Pl, NR, K] must be {want:?}, got {got:?}",
+            case.what
+        );
+        assert!(d.exact, "{}: the exact value must say so", case.what);
+        assert!(!d.internally_contested, "{}: one sibling edge", case.what);
+
+        if case.what.ends_with("raises Bel") {
+            assert!(
+                v.bel > without[0] + 0.1,
+                "{}: Bel must rise from {}, got {}",
+                case.what,
+                without[0],
+                v.bel
+            );
+        }
+    }
 }
 
 /// Negative siblings as live data carries them, each with its frozen

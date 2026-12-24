@@ -493,7 +493,7 @@ async fn get_claims_for_analysis_orders_atoms_by_truth_then_compounds(pool: PgPo
         created_at: chrono::Utc::now(),
     };
     let analysis = AnalysisRepository::persist_bundle(
-        &pool,
+        &mut pool.acquire().await.expect("connection"),
         None,
         &record,
         &[atom_low, compound_high, atom_high],

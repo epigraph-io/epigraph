@@ -1,10 +1,7 @@
 //! E2E test for the pre-flight empty-content guard in `execute_workflow_ingest_plan`.
 //!
-//! Unlike `#[sqlx::test]` fixtures this test connects to the DATABASE_URL pool
-//! directly, so it works with a restricted user (no CREATE DATABASE needed).
-//! Run with:
-//!   DATABASE_URL=postgres://epigraph_dev:epigraph_dev@127.0.0.1:5432/epigraph \
-//!     cargo test -p epigraph-ingest-executor --test e2e_empty_content_guard
+//! A `#[sqlx::test]`, so it runs on its own database at this tree's migration
+//! head and never on the one `DATABASE_URL` names (backlog acffb2c4).
 
 use epigraph_ingest::common::schema::ThesisDerivation;
 use epigraph_ingest::workflow::builder::build_ingest_plan;
@@ -13,19 +10,9 @@ use epigraph_ingest::workflow::WorkflowExtraction;
 use epigraph_ingest_executor::error::IngestExecutorError;
 use epigraph_ingest_executor::execute_workflow_ingest_plan;
 
-fn pool_url() -> String {
-    std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://epigraph:epigraph@127.0.0.1:5432/epigraph".to_string())
-}
-
 /// Verify the pre-flight guard catches an empty thesis BEFORE any DB write.
-/// Connects directly to the live DB pool; works with the restricted dev user.
-#[tokio::test]
-async fn e2e_empty_thesis_rejected_before_db_write() {
-    let pool = sqlx::PgPool::connect(&pool_url())
-        .await
-        .expect("connect to dev DB");
-
+#[sqlx::test(migrations = "../../migrations")]
+async fn e2e_empty_thesis_rejected_before_db_write(pool: sqlx::PgPool) {
     let canonical = "e2e-guard-test-empty-thesis-xyzzy-000";
     let extraction = WorkflowExtraction {
         source: WorkflowSource {

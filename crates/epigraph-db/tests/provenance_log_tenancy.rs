@@ -372,10 +372,11 @@ async fn each_kind_takes_its_records_pair_whatever_the_writer_declared(pool: PgP
     .await
     .expect("group frame");
     let analysis: Uuid = sqlx::query_scalar(
-        "INSERT INTO analyses (analysis_type, method_description, agent_id) \
-         VALUES ('test', 'prov analysis', $1) RETURNING id",
+        "INSERT INTO analyses (analysis_type, method_description, agent_id, concluded_claim_ids) \
+         VALUES ('test', 'prov analysis', $1, ARRAY[$2]) RETURNING id",
     )
     .bind(w.member_agent)
+    .bind(w.private_claim)
     .fetch_one(&pool)
     .await
     .expect("analysis");
@@ -425,8 +426,8 @@ async fn each_kind_takes_its_records_pair_whatever_the_writer_declared(pool: PgP
     );
     assert_eq!(
         pair_of(&pool, "k-analysis").await,
-        public,
-        "analyses carry no tenancy"
+        group,
+        "an analysis carries its conclusion's pair (migration 472)"
     );
 }
 

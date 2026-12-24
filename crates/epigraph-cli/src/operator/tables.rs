@@ -290,7 +290,11 @@ async fn require_columns(
     Ok(())
 }
 
-async fn has_column(conn: &mut PgConnection, table: &str, col: &str) -> anyhow::Result<bool> {
+pub(super) async fn has_column(
+    conn: &mut PgConnection,
+    table: &str,
+    col: &str,
+) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
           WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2)",
@@ -931,10 +935,23 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// of the parents and their results, and each must afterwards carry its
 /// parent's pair. The experiment halves are a no-op before 426.
 ///
+/// Since migration 472 (backlog 75d6dd3c) an `analyses` row carries the pair its
+/// concluded claims decide, and 472's follow trigger derives it again when one
+/// of them changes its pair. The snapshot names the analyses that conclude on a
+/// parent, and the provenance rows about them; each analysis must afterwards
+/// carry what the derivation answers. That half is a no-op before 472.
+///
 /// Since migration 449 (backlog 770e32e0) an `evidence_embeddings` row carries
 /// its EVIDENCE row's pair, and 449's follow trigger on `evidence` re-stamps
 /// it when that pair changes. The snapshot names the rows of the parents'
 /// evidence. That half is a no-op before 449.
+///
+/// Since migration 471 (backlog 915dc064) the record of a resolution claim
+/// carries that claim's pair (`epigraph_claim_resolutions_follow`). The
+/// snapshot names the records of the resolutions among the parents: a batch
+/// moves a resolution as one of its own claims (`resolutions::Links`), so a
+/// record that changed for any other claim fails the census. A no-op before
+/// 471.
 #[derive(Debug, Default)]
 pub struct RunsFollow {
     /// Run id -> `(owner_group_id, visibility)` before the batch's first write.
@@ -958,6 +975,9 @@ pub struct RunsFollow {
     /// Experiment result id -> `(owner_group_id, visibility)` before the
     /// batch's first write; empty before migration 426.
     experiment_results_before: BTreeMap<Uuid, (Uuid, String)>,
+    /// Analysis id -> `(owner_group_id, visibility)` before the batch's first
+    /// write; empty before migration 472.
+    analyses_before: BTreeMap<Uuid, (Uuid, String)>,
     /// `(evidence id, space id)` -> `(owner_group_id, visibility)` of each
     /// evidence vector before the batch's first write; empty before migration
     /// 449.
@@ -967,6 +987,9 @@ pub struct RunsFollow {
     /// Table -> rows re-stamped in the steps already taken. The `*_before`
     /// maps then hold the pairs as the last of those steps left them.
     stepped: BTreeMap<&'static str, i64>,
+    /// Resolution claim id -> its record's `(owner_group_id, visibility)`
+    /// before the batch's first write; empty before migration 471.
+    resolutions_before: BTreeMap<Uuid, (Uuid, String)>,
 }
 
 /// A `provenance_log` row's `(owner_group_id, visibility, co_owner_group_id)`.
@@ -976,6 +999,8 @@ type ProvenancePair = (Uuid, String, Option<Uuid>);
 /// `$1` (claim or workflow ids) may re-tenant: the parents, their evidence
 /// and traces, and every edge with an endpoint among the parents or their
 /// evidence. Orphans are left out: no follow moves them.
+///
+/// [`PROVENANCE_OF_ANALYSES_SQL`] adds the rows about the analyses.
 const PROVENANCE_OF_PARENTS_SQL: &str = "\
     WITH ev AS (SELECT id FROM evidence WHERE claim_id = ANY($1)), \
          tr AS (SELECT id FROM reasoning_traces WHERE claim_id = ANY($1)), \
@@ -989,6 +1014,14 @@ const PROVENANCE_OF_PARENTS_SQL: &str = "\
          OR (p.record_type = 'evidence' AND p.record_id IN (SELECT id FROM ev)) \
          OR (p.record_type = 'trace' AND p.record_id IN (SELECT id FROM tr)) \
          OR (p.record_type = 'edge' AND p.record_id IN (SELECT id FROM ed)))";
+
+/// The `provenance_log` rows about the analyses that conclude on a claim of
+/// `$1`; only on a database with migration 472.
+const PROVENANCE_OF_ANALYSES_SQL: &str = "\
+    SELECT p.id, p.owner_group_id, p.visibility::text, p.co_owner_group_id \
+      FROM provenance_log p JOIN analyses a ON a.id = p.record_id \
+     WHERE p.tenancy_basis = 'record' AND p.record_type = 'analysis' \
+       AND a.concluded_claim_ids && $1";
 
 /// `provenance_log` rows by id with their record's CURRENT pair, or NULLs
 /// when the record no longer exists (or is of a kind a batch never moves), and
@@ -1117,13 +1150,35 @@ impl RunsFollow {
             } else {
                 Vec::new()
             };
-        let provenance: Vec<(Uuid, Uuid, String, Option<Uuid>)> =
+        let mut provenance: Vec<(Uuid, Uuid, String, Option<Uuid>)> =
             if has_column(conn, "provenance_log", "tenancy_basis").await? {
                 sqlx::query_as(PROVENANCE_OF_PARENTS_SQL)
                     .bind(parents)
                     .fetch_all(&mut *conn)
                     .await
                     .context("reading the provenance rows of the batch's parents")?
+            } else {
+                Vec::new()
+            };
+        // 472: an analysis follows the claims it concludes on, and the ledger
+        // rows about it follow the analysis.
+        let analyses: Vec<(Uuid, Uuid, String)> =
+            if has_column(conn, "analyses", "concluded_claim_ids").await? {
+                let rows: Vec<(Uuid, Uuid, String, Option<Uuid>)> =
+                    sqlx::query_as(PROVENANCE_OF_ANALYSES_SQL)
+                        .bind(parents)
+                        .fetch_all(&mut *conn)
+                        .await
+                        .context("reading the provenance rows of the batch's analyses")?;
+                provenance.extend(rows);
+                sqlx::query_as(
+                    "SELECT id, owner_group_id, visibility::text FROM analyses \
+                      WHERE concluded_claim_ids && $1",
+                )
+                .bind(parents)
+                .fetch_all(&mut *conn)
+                .await
+                .context("reading the analyses that conclude on the batch's parents")?
             } else {
                 Vec::new()
             };
@@ -1185,7 +1240,25 @@ impl RunsFollow {
             } else {
                 Vec::new()
             };
+        // 471: a resolution claim's record follows the claim.
+        let resolutions: Vec<(Uuid, Uuid, String)> =
+            if has_column(conn, "claim_resolutions", "owner_group_id").await? {
+                sqlx::query_as(
+                    "SELECT resolution_claim_id, owner_group_id, visibility::text \
+                       FROM claim_resolutions WHERE resolution_claim_id = ANY($1)",
+                )
+                .bind(parents)
+                .fetch_all(&mut *conn)
+                .await
+                .context("reading the resolution records of the batch's parents")?
+            } else {
+                Vec::new()
+            };
         Ok(Some(Self {
+            resolutions_before: resolutions
+                .into_iter()
+                .map(|(id, g, v)| (id, (g, v)))
+                .collect(),
             before: rows.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
             reports_before: reports.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
             provenance_before: provenance
@@ -1199,6 +1272,10 @@ impl RunsFollow {
                 .map(|(id, g, v)| (id, (g, v)))
                 .collect(),
             experiment_results_before: experiment_results
+                .into_iter()
+                .map(|(id, g, v)| (id, (g, v)))
+                .collect(),
+            analyses_before: analyses
                 .into_iter()
                 .map(|(id, g, v)| (id, (g, v)))
                 .collect(),
@@ -1249,12 +1326,17 @@ impl RunsFollow {
             "experiment_results",
             moved(&f.experiment_results_before, &now.experiment_results_before),
         );
+        add("analyses", moved(&f.analyses_before, &now.analyses_before));
         add(
             "evidence_embeddings",
             moved(
                 &f.evidence_embeddings_before,
                 &now.evidence_embeddings_before,
             ),
+        );
+        add(
+            "claim_resolutions",
+            moved(&f.resolutions_before, &now.resolutions_before),
         );
         // Before the maps are overwritten: afterwards nothing says the row moved
         // inside this batch. `provenance_apart` itself is not refreshed, which
@@ -1266,16 +1348,18 @@ impl RunsFollow {
                 .filter(|id| f.provenance_before.get(id) != now.provenance_before.get(id)),
         );
         f.before = now.before;
+        f.resolutions_before = now.resolutions_before;
         f.reports_before = now.reports_before;
         f.provenance_before = now.provenance_before;
         f.experiments_before = now.experiments_before;
         f.experiment_results_before = now.experiment_results_before;
+        f.analyses_before = now.analyses_before;
         f.evidence_embeddings_before = now.evidence_embeddings_before;
         Ok(())
     }
 
     /// Add the runs, reports, provenance rows, experiments, experiment
-    /// results and evidence vectors whose pair changed to `expected[<table>]`
+    /// results, analyses and evidence vectors whose pair changed to `expected[<table>]`
     /// (one UPDATE each per step, the closed steps plus whatever moved since
     /// the last), and return one violation per row that does not now carry its
     /// parent's pair.
@@ -1427,6 +1511,29 @@ impl RunsFollow {
                 &mut v,
             );
         }
+        if !self.analyses_before.is_empty() {
+            let ids: Vec<Uuid> = self.analyses_before.keys().copied().collect();
+            let rows: Vec<RowAndParentPair> = sqlx::query_as(
+                "SELECT a.id, a.owner_group_id, a.visibility::text, d.g, d.v::text \
+                   FROM analyses a \
+                  CROSS JOIN LATERAL public.epigraph_analysis_conclusion_tenancy( \
+                            a.concluded_claim_ids, a.agent_id, a.owner_group_id) d \
+                  WHERE a.id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await
+            .context("re-reading the analyses that conclude on the batch's parents")?;
+            tally(
+                &self.analyses_before,
+                rows,
+                "analyses",
+                ("the analysis", "what its conclusions decide"),
+                "472",
+                expected,
+                &mut v,
+            );
+        }
         if !self.evidence_embeddings_before.is_empty() {
             let ids: Vec<Uuid> = self
                 .evidence_embeddings_before
@@ -1463,6 +1570,29 @@ impl RunsFollow {
                     .or_default()
                     .1 += changed;
             }
+        }
+        if !self.resolutions_before.is_empty() {
+            let ids: Vec<Uuid> = self.resolutions_before.keys().copied().collect();
+            let rows: Vec<RowAndParentPair> = sqlx::query_as(
+                "SELECT r.resolution_claim_id, r.owner_group_id, r.visibility::text, \
+                        c.owner_group_id, c.visibility::text \
+                   FROM claim_resolutions r \
+                   LEFT JOIN claims c ON c.id = r.resolution_claim_id \
+                  WHERE r.resolution_claim_id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await
+            .context("re-reading the resolution records of the batch's parents")?;
+            tally(
+                &self.resolutions_before,
+                rows,
+                "claim_resolutions",
+                ("the record", "its resolution claim"),
+                "471",
+                expected,
+                &mut v,
+            );
         }
         Ok(v)
     }

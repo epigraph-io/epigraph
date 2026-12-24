@@ -62,6 +62,7 @@
 //! `fsync`ed after creation, BEFORE the write the records describe.
 
 use anyhow::{anyhow, bail, Context};
+use epigraph_db::EdgeOrigin;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -96,6 +97,11 @@ pub struct Record {
     /// follows the claim), so its reversal must put the recorded value back.
     /// `None` (absent) everywhere else.
     pub writer_owned: Option<bool>,
+    /// Only on the PRIOR record of a DECLARED edge: its declaration and its
+    /// endpoints' groups at the time, which say why its tuple named the groups
+    /// it did (see `declared`). Absent in a manifest written before it was
+    /// recorded; a reversal then knows only what the graph says now.
+    pub origin: Option<EdgeOrigin>,
 }
 
 impl Record {
@@ -122,6 +128,10 @@ impl Record {
         }
         if let Some(w) = self.writer_owned {
             v["writer_owned"] = json!(w);
+        }
+        if let Some(o) = &self.origin {
+            v["declared_group_ids"] = json!(o.declared);
+            v["endpoint_group_ids"] = json!(o.endpoints);
         }
         v
     }
@@ -160,6 +170,14 @@ impl Record {
                 None => None,
                 Some(Value::Bool(b)) => Some(*b),
                 Some(other) => bail!("writer_owned is {other}"),
+            },
+            origin: match (v.get("declared_group_ids"), v.get("endpoint_group_ids")) {
+                (None, None) => None,
+                (Some(d), Some(e)) => Some(EdgeOrigin {
+                    declared: serde_json::from_value(d.clone()).context("declared_group_ids")?,
+                    endpoints: serde_json::from_value(e.clone()).context("endpoint_group_ids")?,
+                }),
+                _ => bail!("a record has one of declared_group_ids and endpoint_group_ids: {v}"),
             },
         })
     }
@@ -474,6 +492,7 @@ mod tests {
             after: false,
             neighbour: false,
             writer_owned: None,
+            origin: None,
         };
         let j = edge.to_json();
         assert!(j.get("co_owner_group_id").is_some_and(Value::is_null));
@@ -495,6 +514,17 @@ mod tests {
         let j = wo.to_json();
         assert_eq!(j.get("writer_owned"), Some(&json!(true)));
         assert_eq!(Record::from_json(&j).unwrap(), wo);
+        let declared = Record {
+            origin: Some(EdgeOrigin {
+                declared: vec![Uuid::from_u128(1)],
+                endpoints: vec![],
+            }),
+            ..wo
+        };
+        let mut j = declared.to_json();
+        assert_eq!(Record::from_json(&j).unwrap(), declared);
+        j.as_object_mut().unwrap().remove("endpoint_group_ids");
+        assert!(Record::from_json(&j).is_err(), "half an origin");
     }
 
     #[test]
@@ -514,6 +544,7 @@ mod tests {
             after: false,
             neighbour: false,
             writer_owned: None,
+            origin: None,
         };
         assert_eq!(w.append(&[r.clone(), r.clone()]).unwrap(), 1);
         assert_eq!(w.append(&[r]).unwrap(), 0);
@@ -535,6 +566,7 @@ mod tests {
             after: false,
             neighbour: false,
             writer_owned: None,
+            origin: None,
         };
         serde_json::to_string(&r.to_json()).unwrap()
     }

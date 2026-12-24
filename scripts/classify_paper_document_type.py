@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 from typing import Optional
 
@@ -31,6 +30,7 @@ import psycopg2.extras
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _api_client import EpiGraphClient
 
+from lib.claude_cli import claude_cli_text
 from maintenance_dsn import maintenance_dsn
 
 
@@ -84,19 +84,7 @@ def fetch_first_l1_child(conn, parent_id: str) -> Optional[str]:
 
 def classify_via_claude(title: str, opening: str) -> dict:
     prompt = PROMPT_TEMPLATE.format(title=title, opening=opening[:2000])
-    proc = subprocess.run(
-        ["claude", "-p", prompt, "--output-format", "json"],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"claude CLI exit {proc.returncode}: {proc.stderr[:400]}")
-    envelope = json.loads(proc.stdout)
-    text = envelope.get("result") if isinstance(envelope, dict) else None
-    if not text:
-        raise RuntimeError(f"claude returned empty result: {envelope}")
+    text = claude_cli_text(prompt, timeout_secs=120)
     text = text.strip().strip("`").lstrip("json").strip()
     parsed = json.loads(text)
     if parsed.get("document_type") not in {"review", "frontier"}:

@@ -7,7 +7,9 @@
 //! same way, so the tool name each walk records is pinned too), the evidence,
 //! trace and DS row counts, and the spine response. The snapshot was recorded
 //! from the two separate walkers before they were folded, so the fold is held
-//! to "no behaviour change" rather than to a re-derivation of it.
+//! to "no behaviour change" rather than to a re-derivation of it. Since then
+//! the `authored` edge's marker also records which author it means
+//! (`author_name`, backlog def105f5).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -514,7 +516,7 @@ const AFTER_SPINE: &[&str] = &[
     r##"edge AGENT:Parity Author:agent -asserts-> L2:A level filter keeps the two walks from drifting apart:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document_spine"},"role":"author","source":"document_attribution"}"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L2:Spine ingests write structure only, and full ingests add atoms:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document_spine"},"role":"author","source":"document_attribution"}"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L2:The characterization pins every row the walks write:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document_spine"},"role":"author","source":"document_attribution"}"##,
-    r##"edge AGENT:Parity Author:agent -authored-> PAPER:paper signed=true props={"affiliations":[],"ingest_written":{"by":"INGESTER","tool":"ingest_document_spine"},"position":0,"role":"author"}"##,
+    r##"edge AGENT:Parity Author:agent -authored-> PAPER:paper signed=true props={"affiliations":[],"ingest_written":{"author_name":"parity_author","by":"INGESTER","tool":"ingest_document_spine"},"position":0,"role":"author"}"##,
     r##"edge EVIDENCE[L0:One walker serves both ingest levels]:evidence -supports-> L0:One walker serves both ingest levels:claim signed=true props={}"##,
     r##"edge EVIDENCE[L1:Background]:evidence -supports-> L1:Background:claim signed=true props={}"##,
     r##"edge EVIDENCE[L1:Method]:evidence -supports-> L1:Method:claim signed=true props={}"##,
@@ -573,7 +575,7 @@ const AFTER_SPINE_THEN_FULL: &[&str] = &[
     r##"edge AGENT:Parity Author:agent -asserts-> L3:Full ingests add atoms beneath the structure:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document"},"role":"author","source":"document_attribution"}"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L3:Spine ingests write structure only:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document"},"role":"author","source":"document_attribution"}"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L3:The characterization pins every row the walks write:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document"},"role":"author","source":"document_attribution"}"##,
-    r##"edge AGENT:Parity Author:agent -authored-> PAPER:paper signed=true props={"affiliations":[],"ingest_written":{"by":"INGESTER","tool":"ingest_document_spine"},"position":0,"role":"author"}"##,
+    r##"edge AGENT:Parity Author:agent -authored-> PAPER:paper signed=true props={"affiliations":[],"ingest_written":{"author_name":"parity_author","by":"INGESTER","tool":"ingest_document_spine"},"position":0,"role":"author"}"##,
     r##"edge EVIDENCE[L0:One walker serves both ingest levels]:evidence -supports-> L0:One walker serves both ingest levels:claim signed=true props={}"##,
     r##"edge EVIDENCE[L1:Background]:evidence -supports-> L1:Background:claim signed=true props={}"##,
     r##"edge EVIDENCE[L1:Method]:evidence -supports-> L1:Method:claim signed=true props={}"##,
@@ -653,7 +655,7 @@ const AFTER_FULL: &[&str] = &[
     r##"edge AGENT:Parity Author:agent -asserts-> L3:Full ingests add atoms beneath the structure:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document"},"role":"author","source":"document_attribution"}"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L3:Spine ingests write structure only:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document"},"role":"author","source":"document_attribution"}"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L3:The characterization pins every row the walks write:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document"},"role":"author","source":"document_attribution"}"##,
-    r##"edge AGENT:Parity Author:agent -authored-> PAPER:paper signed=true props={"affiliations":[],"ingest_written":{"by":"INGESTER","tool":"ingest_document"},"position":0,"role":"author"}"##,
+    r##"edge AGENT:Parity Author:agent -authored-> PAPER:paper signed=true props={"affiliations":[],"ingest_written":{"author_name":"parity_author","by":"INGESTER","tool":"ingest_document"},"position":0,"role":"author"}"##,
     r##"edge EVIDENCE[L0:One walker serves both ingest levels]:evidence -supports-> L0:One walker serves both ingest levels:claim signed=true props={}"##,
     r##"edge EVIDENCE[L1:Background]:evidence -supports-> L1:Background:claim signed=true props={}"##,
     r##"edge EVIDENCE[L1:Method]:evidence -supports-> L1:Method:claim signed=true props={}"##,

@@ -6,12 +6,13 @@
 //!
 //! 1. Unit tests for helper functions (no database required)
 //! 2. Mock-based tests for `JobQueue` trait compliance
-//! 3. Integration tests (require `DATABASE_URL`, skipped if not set)
+//! 3. Integration tests (`--features integration`): each is a `#[sqlx::test]`,
+//!    so it runs on its own migrated database, created from `DATABASE_URL`
 //!
 //! # Running Tests
 //!
 //! Unit/mock tests: `cargo test -p epigraph-jobs postgres_queue`
-//! Integration tests: `DATABASE_URL=postgres://... cargo test -p epigraph-jobs postgres_queue --features integration`
+//! Integration tests: `DATABASE_URL=postgres://... cargo test -p epigraph-jobs --test postgres_queue_tests --features integration`
 
 use epigraph_jobs::{InMemoryJobQueue, Job, JobId, JobQueue, JobState};
 use serde_json::json;
@@ -440,41 +441,19 @@ mod postgres_unit_tests {
 // Integration Tests (require DATABASE_URL)
 // ============================================================================
 
-/// Integration tests that require a real PostgreSQL database.
-/// These are gated behind the `integration` feature and require DATABASE_URL.
-///
-/// Run with:
-/// ```
-/// DATABASE_URL=postgres://user:pass@localhost/epigraph_test \
-///     cargo test -p epigraph-jobs postgres_queue_integration --features integration
-/// ```
+/// `PostgresJobQueue` against a real PostgreSQL database. Every test gets a
+/// private database at this tree's migration head (`#[sqlx::test]`), so none
+/// reads or empties the `jobs` table of the database `DATABASE_URL` names, and
+/// a missing `DATABASE_URL` fails instead of skipping (backlog acffb2c4).
 #[cfg(all(test, feature = "integration"))]
 mod integration_tests {
     use super::*;
     use epigraph_jobs::PostgresJobQueue;
     use sqlx::PgPool;
 
-    async fn get_test_pool() -> Option<PgPool> {
-        let url = std::env::var("DATABASE_URL").ok()?;
-        PgPool::connect(&url).await.ok()
-    }
-
-    async fn cleanup_jobs(pool: &PgPool) {
-        sqlx::query("DELETE FROM jobs")
-            .execute(pool)
-            .await
-            .expect("Failed to cleanup jobs table");
-    }
-
-    #[tokio::test]
-    async fn test_postgres_enqueue_and_get() {
-        let Some(pool) = get_test_pool().await else {
-            eprintln!("Skipping test: DATABASE_URL not set");
-            return;
-        };
-
-        cleanup_jobs(&pool).await;
-        let queue = PostgresJobQueue::new(pool.clone());
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_postgres_enqueue_and_get(pool: PgPool) {
+        let queue = PostgresJobQueue::new(pool);
 
         let job = Job::new("test_postgres", json!({"key": "value"}));
         let job_id = job.id;
@@ -490,19 +469,11 @@ mod integration_tests {
         assert_eq!(retrieved.job_type, "test_postgres");
         assert_eq!(retrieved.payload, json!({"key": "value"}));
         assert_eq!(retrieved.state, JobState::Pending);
-
-        cleanup_jobs(&pool).await;
     }
 
-    #[tokio::test]
-    async fn test_postgres_dequeue_with_locking() {
-        let Some(pool) = get_test_pool().await else {
-            eprintln!("Skipping test: DATABASE_URL not set");
-            return;
-        };
-
-        cleanup_jobs(&pool).await;
-        let queue = PostgresJobQueue::new(pool.clone());
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_postgres_dequeue_with_locking(pool: PgPool) {
+        let queue = PostgresJobQueue::new(pool);
 
         // Enqueue jobs
         let job1 = Job::new("job1", json!({}));
@@ -529,19 +500,11 @@ mod integration_tests {
         // Third dequeue should return None
         let dequeued3 = queue.dequeue().await;
         assert!(dequeued3.is_none());
-
-        cleanup_jobs(&pool).await;
     }
 
-    #[tokio::test]
-    async fn test_postgres_update_job() {
-        let Some(pool) = get_test_pool().await else {
-            eprintln!("Skipping test: DATABASE_URL not set");
-            return;
-        };
-
-        cleanup_jobs(&pool).await;
-        let queue = PostgresJobQueue::new(pool.clone());
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_postgres_update_job(pool: PgPool) {
+        let queue = PostgresJobQueue::new(pool);
 
         let mut job = Job::new("updateable", json!({}));
         let job_id = job.id;
@@ -555,19 +518,11 @@ mod integration_tests {
 
         let retrieved = queue.get(job_id).await.unwrap();
         assert_eq!(retrieved.state, JobState::Completed);
-
-        cleanup_jobs(&pool).await;
     }
 
-    #[tokio::test]
-    async fn test_postgres_pending_jobs() {
-        let Some(pool) = get_test_pool().await else {
-            eprintln!("Skipping test: DATABASE_URL not set");
-            return;
-        };
-
-        cleanup_jobs(&pool).await;
-        let queue = PostgresJobQueue::new(pool.clone());
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_postgres_pending_jobs(pool: PgPool) {
+        let queue = PostgresJobQueue::new(pool);
 
         // Create jobs with different states
         let pending1 = Job::new("pending1", json!({}));
@@ -587,19 +542,11 @@ mod integration_tests {
         let pending = queue.pending_jobs().await;
         assert_eq!(pending.len(), 2);
         assert!(pending.iter().all(|j| j.state == JobState::Pending));
-
-        cleanup_jobs(&pool).await;
     }
 
-    #[tokio::test]
-    async fn test_postgres_jobs_by_state() {
-        let Some(pool) = get_test_pool().await else {
-            eprintln!("Skipping test: DATABASE_URL not set");
-            return;
-        };
-
-        cleanup_jobs(&pool).await;
-        let queue = PostgresJobQueue::new(pool.clone());
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_postgres_jobs_by_state(pool: PgPool) {
+        let queue = PostgresJobQueue::new(pool);
 
         // Create jobs with different states
         let mut completed1 = Job::new("completed1", json!({}));
@@ -619,19 +566,11 @@ mod integration_tests {
         // Get completed jobs
         let completed = queue.jobs_by_state(JobState::Completed).await;
         assert_eq!(completed.len(), 2);
-
-        cleanup_jobs(&pool).await;
     }
 
-    #[tokio::test]
-    async fn test_postgres_count_by_state() {
-        let Some(pool) = get_test_pool().await else {
-            eprintln!("Skipping test: DATABASE_URL not set");
-            return;
-        };
-
-        cleanup_jobs(&pool).await;
-        let queue = PostgresJobQueue::new(pool.clone());
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_postgres_count_by_state(pool: PgPool) {
+        let queue = PostgresJobQueue::new(pool);
 
         // Create jobs
         for i in 0..5 {
@@ -641,7 +580,5 @@ mod integration_tests {
 
         let count = queue.count_by_state(JobState::Pending).await.unwrap();
         assert_eq!(count, 5);
-
-        cleanup_jobs(&pool).await;
     }
 }

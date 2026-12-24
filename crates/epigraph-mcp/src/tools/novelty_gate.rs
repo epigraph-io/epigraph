@@ -793,8 +793,9 @@ pub async fn corroborate(
     let flag_near_duplicate =
         neighbour_covers_write(ev.tenancy, Some((claim_visibility.as_str(), claim_owner)));
 
-    // May the caller attach at all? A writer of the claim's group, or a
-    // non-owner of a PUBLIC claim (migration 114). Asked of the session itself.
+    // May the caller attach at all? A writer of the claim's group, a non-owner
+    // of a PUBLIC claim (migration 114), or an operated agent on a public claim
+    // of a team its operator writes (392). Asked of the session itself.
     let writes_claim_group =
         epigraph_db::ClaimRepository::claims_not_writable_on_session(&mut tx, &[existing_id])
             .await
@@ -804,7 +805,11 @@ pub async fn corroborate(
         epigraph_db::repos::foreign_attach::is_foreign_public_claim(&mut tx, existing_id)
             .await
             .map_err(internal_error)?;
-    if !writes_claim_group && !foreign_public {
+    let operator_team =
+        epigraph_db::repos::foreign_attach::is_operator_team_public_claim(&mut tx, existing_id)
+            .await
+            .map_err(internal_error)?;
+    if !writes_claim_group && !foreign_public && !operator_team {
         return Ok(CorroborationOutcome::Refused {
             reason: REFUSED_NOT_WRITABLE,
             flag_near_duplicate,

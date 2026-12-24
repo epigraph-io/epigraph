@@ -195,9 +195,11 @@ pub async fn create_community(
         });
     }
 
-    let pool = &state.db_pool;
+    // One transaction stamped with the caller: the projected group, its epoch
+    // and its admin membership are admitted to the group's creator only.
+    let mut tx = state.write_as(&viewer, "create_community").await?;
     let row = epigraph_db::CommunityRepository::create(
-        pool,
+        &mut *tx,
         &request.name,
         request.description.as_deref(),
         Some(&request.governance_type),
@@ -219,12 +221,10 @@ pub async fn create_community(
     )
     .await?;
 
-    // Emit community.formed event, persisted (backlog 8fcc36a0: it used to go
-    // to an in-process store that nothing persisted). Best-effort after the
-    // write, on the pool the write used: a failed INSERT is logged and the
-    // community stands.
-    let _ = epigraph_db::EventRepository::publish_or_log(
-        pool,
+    // The community.formed event, best-effort under a savepoint: a failed
+    // INSERT is logged and the community stands.
+    epigraph_db::EventRepository::publish_or_log_conn(
+        &mut tx,
         "community.formed",
         None,
         &serde_json::json!({
@@ -234,6 +234,9 @@ pub async fn create_community(
         }),
     )
     .await;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the community: {e}"),
+    })?;
 
     Ok((StatusCode::CREATED, Json(community_to_response(row))))
 }

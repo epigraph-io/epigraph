@@ -1279,10 +1279,15 @@ impl AgentRepository {
     /// Update an agent's display name, labels, orcid, and ror_id
     ///
     /// # Errors
-    /// Returns `DbError::NotFound` if the agent doesn't exist.
+    /// Returns `DbError::NotFound` if the agent doesn't exist, or if row
+    /// security does not let this session update it (`agents_self_update`
+    /// admits an application session to its own principal's row only).
     /// Returns `DbError::QueryFailed` for other database errors.
-    #[instrument(skip(pool, agent))]
-    pub async fn update(pool: &PgPool, agent: &Agent) -> Result<Agent, DbError> {
+    #[instrument(skip(executor, agent))]
+    pub async fn update<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        agent: &Agent,
+    ) -> Result<Agent, DbError> {
         let id: Uuid = agent.id.into();
         let display_name = agent.display_name.as_deref();
 
@@ -1299,7 +1304,7 @@ impl AgentRepository {
             agent.orcid.as_deref(),
             agent.ror_id.as_deref(),
         )
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?;
 
         match row {
@@ -3290,6 +3295,10 @@ impl AgentIdentityLinkRepository {
     /// arms. A refusal here rolls the definer's row and audit back (a
     /// savepoint), so `conn` must be in a transaction.
     ///
+    /// `viewer` is the caller's, the one `conn` is stamped from. It cannot
+    /// widen the answer: only a PUBLIC author record of the ingest vouches for
+    /// a key that is not derived.
+    ///
     /// # Errors
     /// `DbError::Refused`: `Authority` for a caller that is not a live instance
     /// admin (AIL01); `Input` for a missing argument or blank reason (AIL02), an
@@ -3300,6 +3309,7 @@ impl AgentIdentityLinkRepository {
     /// any of them. `DbError::QueryFailed` otherwise.
     pub async fn link_conn(
         conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
         ingest: Uuid,
         human: Uuid,
         reason: &str,
@@ -3310,6 +3320,11 @@ impl AgentIdentityLinkRepository {
         // row the definer accepted, and a refusal there rolls the link and its
         // audit row back to the savepoint. A savepoint also refuses an
         // autocommit connection (25P01), where nothing could be rolled back.
+        //
+        // VISIBILITY-EXEMPT: WRITE path. The statements here are the savepoint
+        // and the definer, which decides on the caller's stamped transaction
+        // and returns the link it wrote; the one tenanted read, the author
+        // record, spends the viewer in `publicly_recorded_conn`.
         sqlx::query("SAVEPOINT epigraph_identity_link")
             .execute(&mut *conn)
             .await?;
@@ -3325,7 +3340,17 @@ impl AgentIdentityLinkRepository {
         .map_err(map_identity_link_error);
         let refused = match &linked {
             Err(_) => None,
-            Ok(_) => Self::author_key_refusal(&mut *conn, ingest).await?,
+            Ok(_) => {
+                // A node matched on ORCID (or whose name needs more than its
+                // key) has a random key: the ingest's own PUBLIC record says
+                // what it is. One only the caller's groups read does not
+                // count, so every caller is answered alike.
+                let recorded = crate::repos::IngestAuthorRepository::publicly_recorded_conn(
+                    &mut *conn, viewer, ingest,
+                )
+                .await?;
+                Self::author_key_refusal(&mut *conn, ingest, recorded).await?
+            }
         };
         if linked.is_err() || refused.is_some() {
             sqlx::query("ROLLBACK TO SAVEPOINT epigraph_identity_link")
@@ -3351,11 +3376,13 @@ impl AgentIdentityLinkRepository {
 
     /// The key arms of `AIL03` the definer cannot decide (no BLAKE3 in
     /// PostgreSQL): the record's key must be the document ingest's name- or
-    /// ORCID-derived author key of its stored name or ORCID, and never a
-    /// system role's legacy public-constant key. `Some(message)` refuses.
+    /// ORCID-derived author key of its stored name or ORCID, or the ingest must
+    /// have `recorded` the node as an author it created, and never a system
+    /// role's legacy public-constant key. `Some(message)` refuses.
     async fn author_key_refusal(
         conn: &mut sqlx::PgConnection,
         ingest: Uuid,
+        recorded: bool,
     ) -> Result<Option<String>, DbError> {
         let row: Option<(Vec<u8>, Option<String>, Option<String>)> =
             sqlx::query_as("SELECT public_key, display_name, orcid FROM agents WHERE id = $1")
@@ -3380,13 +3407,14 @@ impl AgentIdentityLinkRepository {
             name.as_deref(),
             orcid.as_deref(),
         );
-        if by_name || by_orcid {
+        if by_name || by_orcid || recorded {
             Ok(None)
         } else {
             Ok(Some(format!(
                 "AIL03: {ingest} has no name- or ORCID-derived author key (the document \
-                 ingest's did_key_for_author of its name or ORCID), so it is not a person \
-                 author record created by document ingest; nothing was changed"
+                 ingest's did_key_for_author of its name or ORCID) and no author record of \
+                 its ingest, so it is not a person author record created by document ingest; \
+                 nothing was changed"
             )))
         }
     }

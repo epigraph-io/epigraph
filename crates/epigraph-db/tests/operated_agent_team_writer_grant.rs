@@ -49,6 +49,18 @@
 //! * `the_definer_is_principal_bound_and_maintenance_owned`: no agent
 //!   argument (only a class list), owner `epigraph_maintenance`, pinned
 //!   search path, EXECUTE for the application role only;
+//! * `on_a_public_team_claim_the_attached_rows_are_the_teams` (migration 469):
+//!   with the two claims public, the evidence and each BBA shape above inherit
+//!   the team; a BBA under another id, a reasoning trace, an operator who only
+//!   reads the team, a retired link, an older snapshot, and an armed agent with
+//!   no declared scope of the row's class all keep 114's writer-owned row;
+//! * `an_attach_follows_a_claim_change_committed_while_it_ran` (469): with the
+//!   claim narrowed or moved to another team by a second session, the attach
+//!   waits and stores a row with the tenancy the committed claim calls for;
+//! * `a_bba_shape_392_does_not_admit_is_the_writers_own_row` (469): a seed or
+//!   an edge factor off 392's two shapes is stored writer-owned;
+//! * `the_469_undo_restores_the_writer_owned_row`: the undo restores 114's
+//!   body exactly, twice, and refuses over a body it does not know;
 //! * `the_392_undo_removes_the_arm`: the undo drops every policy, the guard
 //!   and the definer, the write is refused again, and a second run changes
 //!   nothing.
@@ -85,6 +97,10 @@
 //! * The edge-factor attribution arm removed:
 //!   `a_bba_is_filed_as_the_acting_agent_or_the_authors_seed` is refused the
 //!   edge's factor under its source claim's author.
+//! * Migration 469's arm (g) removed (114's body restored): the public-claim
+//!   test finds every row writer-owned.
+//! * 469's arm (g) admitting every `truth_value_seed` and `edge_factor` row:
+//!   the shape test's off-shape rows are refused by row security.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -1132,5 +1148,407 @@ async fn the_392_undo_removes_the_arm(pool: PgPool) {
     for write in ADMITTED {
         let r = agent_write(&pool, &w, write).await;
         assert_rls_refused(&r, &format!("after the undo: {write:?}"));
+    }
+}
+
+// ===========================================================================
+// Migration 469: public claims of the team
+// ===========================================================================
+
+/// Publish the two team claims with their owner kept, as the publicize
+/// definers do: the widening guard's setting is transaction-local.
+async fn publish(pool: &PgPool, w: &World) {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT set_config('epigraph.allow_declassify', 'yes', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("the publicize setting");
+    sqlx::query("UPDATE claims SET visibility = 'public' WHERE id = ANY($1)")
+        .bind([w.claim, w.claim2].as_slice())
+        .execute(&mut *tx)
+        .await
+        .expect("publish the team's claims");
+    tx.commit().await.expect("commit");
+}
+
+/// `(owner_group_id, writer_owned)` of the row `write` stores on a public team
+/// claim, as the operated agent, rolled back.
+async fn stored_as(pool: &PgPool, w: &World, isolation: &str, write: Write) -> (Uuid, bool) {
+    let mut conn = session(pool, "epigraph_app").await;
+    let own = [w.ag, w.hg];
+    stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &own).await;
+    conn.execute(format!("BEGIN ISOLATION LEVEL {isolation}").as_str())
+        .await
+        .expect("begin");
+    let r = run(&mut conn, w, w.agent, write).await;
+    assert_written(&r, &format!("{write:?} on a public claim"));
+    let row = match write {
+        Write::Evidence => sqlx::query_as(
+            "SELECT owner_group_id, writer_owned FROM evidence WHERE claim_id = $1 AND id <> $2",
+        )
+        .bind(w.claim)
+        .bind(w.evidence),
+        _ => sqlx::query_as(
+            "SELECT owner_group_id, writer_owned FROM mass_functions WHERE claim_id IN ($1, $2)",
+        )
+        .bind(w.claim)
+        .bind(w.claim2),
+    }
+    .fetch_one(&mut *conn)
+    .await
+    .expect("the stored row");
+    conn.execute("ROLLBACK").await.expect("rollback");
+    release(conn).await;
+    row
+}
+
+/// The rows 114's trigger stamps and 392's INSERT policies admit.
+const ATTACHED: [Write; 5] = [
+    Write::Evidence,
+    Write::Bba,
+    Write::EdgeBba,
+    Write::AuthorSeed,
+    Write::EdgeFactor,
+];
+
+async fn assert_writers_own(
+    pool: &PgPool,
+    w: &World,
+    isolation: &str,
+    writes: &[Write],
+    why: &str,
+) {
+    for &write in writes {
+        let (owner, writer_owned) = stored_as(pool, w, isolation, write).await;
+        assert!(
+            writer_owned && [w.ag, w.hg].contains(&owner),
+            "{why}: {write:?} is the writer's own row, got owner {owner}, \
+             writer_owned {writer_owned}"
+        );
+    }
+}
+
+async fn assert_teams(pool: &PgPool, w: &World, writes: &[Write], why: &str) {
+    for &write in writes {
+        assert_eq!(
+            stored_as(pool, w, "READ COMMITTED", write).await,
+            (w.team, false),
+            "{why}: {write:?} inherits the claim's team"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn on_a_public_team_claim_the_attached_rows_are_the_teams(pool: PgPool) {
+    let w = world(&pool).await;
+    publish(&pool, &w).await;
+    assert_teams(&pool, &w, &ATTACHED, "the operator administers the team").await;
+
+    // What 392 does not admit keeps 114's answer.
+    assert_writers_own(
+        &pool,
+        &w,
+        "READ COMMITTED",
+        &[Write::BbaAsOperator],
+        "a BBA filed under another id",
+    )
+    .await;
+    assert_writers_own(&pool, &w, "REPEATABLE READ", &ATTACHED, "an older snapshot").await;
+    let mut conn = session(&pool, "epigraph_app").await;
+    stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &[w.ag, w.hg]).await;
+    conn.execute("BEGIN").await.expect("begin");
+    let trace: (Uuid, bool) = sqlx::query_as(
+        "INSERT INTO reasoning_traces (claim_id, reasoning_type, confidence, explanation) \
+         VALUES ($1, 'inductive', 0.5, 'bc68d4f8') RETURNING owner_group_id, writer_owned",
+    )
+    .bind(w.claim)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("a reasoning trace on a public claim");
+    conn.execute("ROLLBACK").await.expect("rollback");
+    release(conn).await;
+    assert!(
+        trace.1 && trace.0 != w.team,
+        "a reasoning trace stays the writer's: {trace:?}"
+    );
+
+    // Armed (370): each row's own class, declared in the TEAM. The seeded
+    // rows' own groups are declared too, so 370's evidence door is not what
+    // decides.
+    arm_scopes(&pool).await;
+    for class in ["evidence_write", "edge_write"] {
+        declare_scope(&pool, w.agent, w.ag, class).await;
+        declare_scope(&pool, w.agent, w.hg, class).await;
+    }
+    assert_writers_own(&pool, &w, "READ COMMITTED", &ATTACHED, "armed, undeclared").await;
+    declare_scope(&pool, w.agent, w.team, "edge_write").await;
+    let (edge_half, evidence_half) = (
+        [Write::EdgeBba, Write::EdgeFactor],
+        [Write::Evidence, Write::Bba, Write::AuthorSeed],
+    );
+    assert_teams(&pool, &w, &edge_half, "edge_write declared").await;
+    assert_writers_own(
+        &pool,
+        &w,
+        "READ COMMITTED",
+        &evidence_half,
+        "edge_write only",
+    )
+    .await;
+    declare_scope(&pool, w.agent, w.team, "evidence_write").await;
+    assert_teams(&pool, &w, &ATTACHED, "both classes declared").await;
+
+    sqlx::query(
+        "UPDATE group_memberships SET role = 'reader' WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(w.team)
+    .bind(w.human)
+    .execute(&pool)
+    .await
+    .expect("demote the operator");
+    assert_writers_own(
+        &pool,
+        &w,
+        "READ COMMITTED",
+        &ATTACHED,
+        "an operator who reads",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE group_memberships SET role = 'admin' WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(w.team)
+    .bind(w.human)
+    .execute(&pool)
+    .await
+    .expect("promote the operator again");
+    assert_teams(&pool, &w, &ATTACHED, "the operator promoted again").await;
+    sqlx::query("UPDATE operator_links SET retired = true WHERE agent_id = $1")
+        .bind(w.agent)
+        .execute(&pool)
+        .await
+        .expect("retire the link");
+    assert_writers_own(&pool, &w, "READ COMMITTED", &ATTACHED, "a retired link").await;
+}
+
+/// Two sessions: the team changes the claim while the agent attaches to it.
+/// The attach waits for the change to commit, and the stored row follows the
+/// claim as it then is: narrowed to the team, the row is the team's and
+/// group-visible; moved to a team the operator does not write, the row is the
+/// writer's own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_attach_follows_a_claim_change_committed_while_it_ran(pool: PgPool) {
+    for narrowed in [true, false] {
+        for write in [Write::Evidence, Write::Bba] {
+            let w = world(&pool).await;
+            publish(&pool, &w).await;
+            let other = keyed_team(&pool).await;
+
+            let mut change = pool.begin().await.expect("begin the change");
+            let sql = if narrowed {
+                "UPDATE claims SET visibility = 'group' WHERE id = $1 AND $2::uuid IS NOT NULL"
+            } else {
+                "UPDATE claims SET owner_group_id = $2 WHERE id = $1"
+            };
+            let n = sqlx::query(sql)
+                .bind(w.claim)
+                .bind(other)
+                .execute(&mut *change)
+                .await
+                .expect("change the claim")
+                .rows_affected();
+            assert_eq!(n, 1, "PREMISE: the claim changed");
+
+            let mut conn = session(&pool, "epigraph_app").await;
+            stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &[w.ag, w.hg]).await;
+            let (r, waited) = tokio::join!(run(&mut conn, &w, w.agent, write), async {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                     WHERE datname = current_database() \
+                                       AND wait_event_type = 'Lock')",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("activity");
+                change.commit().await.expect("commit the change");
+                waiting
+            });
+            release(conn).await;
+            let what = format!("{write:?}, narrowed {narrowed}");
+            assert_written(&r, &what);
+
+            let (owner, visibility, writer_owned): (Uuid, String, bool) = match write {
+                Write::Evidence => sqlx::query_as(
+                    "SELECT owner_group_id, visibility::text, writer_owned FROM evidence \
+                      WHERE claim_id = $1 AND id <> $2",
+                )
+                .bind(w.claim)
+                .bind(w.evidence),
+                _ => sqlx::query_as(
+                    "SELECT owner_group_id, visibility::text, writer_owned FROM mass_functions \
+                      WHERE claim_id = $1",
+                )
+                .bind(w.claim),
+            }
+            .fetch_one(&pool)
+            .await
+            .expect("the stored row");
+            if narrowed {
+                assert_eq!(
+                    (owner, visibility.as_str(), writer_owned),
+                    (w.team, "group", false),
+                    "{what}: the row has the narrowed claim's tenancy"
+                );
+            } else {
+                assert!(
+                    writer_owned && [w.ag, w.hg].contains(&owner),
+                    "{what}: the row is the writer's own, got owner {owner}, \
+                     writer_owned {writer_owned}"
+                );
+            }
+            assert!(waited, "{what}: the attach waited for the change");
+        }
+    }
+}
+
+/// `truth_value_seed` and `edge_factor` rows in any shape other than the two
+/// 392's INSERT policy names stay storable on a public claim, as the writer's
+/// own row (114's answer), and are never the team's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bba_shape_392_does_not_admit_is_the_writers_own_row(pool: PgPool) {
+    let w = world(&pool).await;
+    publish(&pool, &w).await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "bc68d4f8-stranger").await;
+    let insert =
+        |source: Uuid, method: &'static str, slot: Option<Uuid>, evidence: Option<Uuid>| {
+            let (pool, w) = (&pool, &w);
+            async move {
+                let mut conn = session(pool, "epigraph_app").await;
+                stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &[w.ag, w.hg]).await;
+                conn.execute("BEGIN").await.expect("begin");
+                let r: Result<(Uuid, bool), sqlx::Error> = sqlx::query_as(
+                    "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses, \
+                                             combination_method, slot_kind, slot_id, evidence_id) \
+                 VALUES ($1, $2, $3, '{\"0\": 0.6, \"0,1\": 0.4}'::jsonb, $4, $5, $6, $7) \
+                 RETURNING owner_group_id, writer_owned",
+                )
+                .bind(w.claim2)
+                .bind(w.frame)
+                .bind(source)
+                .bind(method)
+                .bind(slot.map(|_| "edge"))
+                .bind(slot)
+                .bind(evidence)
+                .fetch_one(&mut *conn)
+                .await;
+                conn.execute("ROLLBACK").await.expect("rollback");
+                release(conn).await;
+                r
+            }
+        };
+    for (what, source, method, slot, evidence) in [
+        (
+            "a seed under another agent",
+            stranger,
+            "truth_value_seed",
+            None,
+            None,
+        ),
+        (
+            "the author's seed naming an evidence row",
+            w.human,
+            "truth_value_seed",
+            None,
+            Some(w.evidence),
+        ),
+        (
+            "an edge factor with no slot",
+            w.human,
+            "edge_factor",
+            None,
+            None,
+        ),
+        (
+            "an edge factor under another agent",
+            stranger,
+            "edge_factor",
+            Some(w.edge),
+            None,
+        ),
+    ] {
+        let (owner, writer_owned) = insert(source, method, slot, evidence)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: stored, got {e:?}"));
+        assert!(
+            writer_owned && [w.ag, w.hg].contains(&owner),
+            "{what}: the writer's own row, got owner {owner}, writer_owned {writer_owned}"
+        );
+    }
+    // The two shapes it does admit, through the same statement: the team's.
+    for (what, method, slot) in [
+        ("the author's seed", "truth_value_seed", None),
+        ("the edge's factor", "edge_factor", Some(w.edge)),
+    ] {
+        let row = insert(w.human, method, slot, None).await.expect(what);
+        assert_eq!(row, (w.team, false), "{what} inherits the team");
+    }
+}
+
+/// `(prosrc md5, owner, ACL, prosecdef, config)` of the attach trigger's body.
+async fn attach_body(pool: &PgPool) -> (String, String, String, bool, String) {
+    sqlx::query_as(
+        "SELECT md5(prosrc), proowner::regrole::text, proacl::text, prosecdef, proconfig::text \
+           FROM pg_proc WHERE oid = 'public.epigraph_attach_writer_owner()'::regprocedure",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("the attach trigger's function")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_469_undo_restores_the_writer_owned_row(pool: PgPool) {
+    let w = world(&pool).await;
+    publish(&pool, &w).await;
+    let with_469 = attach_body(&pool).await;
+    assert_teams(&pool, &w, &[Write::Evidence], "before the undo").await;
+
+    let undo = repo_text("docs/runbooks/469-undo.sql");
+    for pass in 1..=2 {
+        pool.execute(undo.as_str())
+            .await
+            .unwrap_or_else(|e| panic!("undo pass {pass}: {e}"));
+        let undone = attach_body(&pool).await;
+        // 114's body, as migration 469's own precondition names it.
+        assert_eq!(undone.0, "fc77fa399fe6595fbc3f92cabb61af6f", "pass {pass}");
+        assert_eq!(
+            (&undone.1, &undone.2, undone.3, &undone.4),
+            (&with_469.1, &with_469.2, with_469.3, &with_469.4),
+            "pass {pass}: owner, ACL, security and path are unchanged"
+        );
+    }
+    assert_writers_own(&pool, &w, "READ COMMITTED", &ATTACHED, "after the undo").await;
+
+    // 469 applies again over 114's body, and neither file touches another one.
+    let migration = repo_text("migrations/469_operator_team_public_attach_inherits.sql");
+    let transact = format!("BEGIN;\n{migration}\nCOMMIT;");
+    pool.execute(transact.as_str())
+        .await
+        .expect("469 re-applies");
+    assert_eq!(attach_body(&pool).await, with_469);
+    pool.execute(
+        "CREATE OR REPLACE FUNCTION public.epigraph_attach_writer_owner() RETURNS trigger \
+         LANGUAGE plpgsql SECURITY INVOKER SET search_path = public, pg_temp \
+         AS $$ BEGIN RETURN NEW; END $$",
+    )
+    .await
+    .expect("a later body");
+    let later = attach_body(&pool).await;
+    for (what, sql) in [("469", &transact), ("469-undo", &undo)] {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let r = conn.execute(sql.as_str()).await;
+        conn.execute("ROLLBACK").await.expect("rollback");
+        assert_eq!(code_of(&r).as_deref(), Some("55000"), "{what}: {r:?}");
+        assert_eq!(attach_body(&pool).await, later, "{what} changed nothing");
     }
 }

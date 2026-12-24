@@ -191,6 +191,9 @@ DECLARE t text;
           -- FORCEd by 426 with their tenancy columns, same precedent and reason.
           'experiments',
           'experiment_results',
+          -- ---- analyses (472) --------------------------------------------
+          -- FORCEd by 472 with its tenancy columns, same precedent and reason.
+          'analyses',
           -- ---- recorded claims:admin borrows (439) -----------------------
           -- FORCEd by 439 at creation, same precedent and reason.
           'admin_borrow_acts',
@@ -199,7 +202,9 @@ DECLARE t text;
           'experiment_entities',
           -- ---- per-space evidence vectors (449) --------------------------
           -- FORCEd by 449 at creation, same precedent and reason.
-          'evidence_embeddings'];
+          'evidence_embeddings',
+          -- Migration 471 (backlog 915dc064).
+          'claim_resolutions'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c
