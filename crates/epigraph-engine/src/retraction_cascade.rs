@@ -192,8 +192,8 @@ use uuid::Uuid;
 
 use epigraph_db::repos::claim::EdgeSourceInterval;
 use epigraph_db::{
-    ClaimRepository, DedupRepair, EdgeRepository, MassFunctionRepository, ScopedBeliefRepository,
-    SourcedEdgeBba,
+    ClaimRepository, DedupRepair, DivergenceRepository, EdgeRepository, MassFunctionRepository,
+    ScopedBeliefRepository, SourcedEdgeBba,
 };
 
 use crate::edge_factor::{
@@ -1667,7 +1667,10 @@ pub(crate) struct Downstream {
     /// The moved claims, then (a replay only) the claims whose cache changed
     /// since the act, reached from a moved one: where the walk starts.
     roots: Vec<Uuid>,
-    /// Every claim of the walk, `roots` included.
+    /// A replay only: the other claims a root's edges point at. The act may
+    /// have taken a BBA from one without changing its cache (a compound's).
+    fed: BTreeSet<Uuid>,
+    /// Every claim of the walk, `roots` and `fed` included.
     claims: BTreeSet<Uuid>,
     /// Whether the limit left out a claim whose cache changed since the act.
     capped: bool,
@@ -1695,15 +1698,20 @@ pub(crate) async fn lock_downstream(
             // no BBA behind to show the way (a source with nothing to give).
             let mut frontier = found.roots.clone();
             while !frontier.is_empty() {
-                let reached =
-                    EdgeRepository::targets_refolded_since(&mut *conn, viewer, &frontier, acted_at)
-                        .await?;
+                let reached = EdgeRepository::targets_with_refold_since(
+                    &mut *conn, viewer, &frontier, acted_at,
+                )
+                .await?;
                 frontier.clear();
-                for (target, relationship) in reached {
+                for (target, relationship, refolded) in reached {
                     if !carries_belief(&relationship) || found.claims.contains(&target) {
                         continue;
                     }
-                    if found.claims.len() >= moved.len() + limit {
+                    if !refolded {
+                        found.fed.insert(target);
+                        continue;
+                    }
+                    if found.roots.len() >= moved.len() + limit {
                         found.capped = true;
                         continue;
                     }
@@ -1735,6 +1743,7 @@ pub(crate) async fn lock_downstream(
         }
         first_step = false;
     }
+    found.claims.extend(&found.fed);
     let claims: Vec<Uuid> = found.claims.iter().copied().collect();
     lock_holders(&mut *conn, viewer, &claims).await?;
     for edge_id in edges {
@@ -1928,23 +1937,21 @@ pub(crate) async fn replay_widening(
     let done = cascade_after_widening(&mut *conn, viewer, &moved, &reach, walk)
         .await
         .map_err(failed)?;
-    // The stored scoped folds of the claims whose edge BBAs were replaced, by
-    // the act or here. (A moved claim's were written by the act.)
+    // What else is stored from the BBAs of the claims refolded here or since
+    // the act, or fed by one of those: it goes, as the act's definer does for a
+    // moved claim, and a scoped fold is written again where there is something
+    // to fold. (A moved claim not refolded here has the rows the act wrote.)
     let mut concerned = done.settled;
-    concerned.extend(
-        EdgeRepository::live_edge_bbas_sourced_by(&mut *conn, viewer, &reach.roots)
-            .await?
-            .into_iter()
-            .map(|r| r.holder_id),
-    );
-    concerned.extend(reach.roots.iter().copied());
-    for claim_id in concerned.into_iter().filter(|id| !moved.contains(id)) {
+    concerned.extend((reach.roots.iter().chain(&reach.fed)).filter(|id| !moved.contains(id)));
+    for claim_id in concerned {
         let keys: Vec<crate::scoped_belief::ScopeKey> =
             ScopedBeliefRepository::list_for_claim(&mut *conn, viewer, claim_id)
                 .await?
                 .into_iter()
                 .map(|r| (r.frame_id, r.scope_type, r.scope_id))
                 .collect();
+        ScopedBeliefRepository::delete_folds_of_claim(&mut *conn, claim_id).await?;
+        DivergenceRepository::delete_for_claim(&mut *conn, claim_id).await?;
         crate::scoped_belief::refresh_scoped_beliefs(&mut *conn, viewer, claim_id, &keys)
             .await
             .map_err(failed)?;

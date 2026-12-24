@@ -2490,30 +2490,31 @@ impl EdgeRepository {
         Ok(rows)
     }
 
-    /// The claims the in-force edges sourced at `sources` point at whose cached
-    /// belief changed at or after `since` (`claims.belief_folded_at`, migration
-    /// 415), each with the edge's relationship, edges without a BBA included.
+    /// The claims the in-force edges sourced at `sources` point at, each with
+    /// the edge's relationship and whether the claim's cached belief changed at
+    /// or after `since` (`claims.belief_folded_at`, migration 415). Edges
+    /// without a BBA are included.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer, sources))]
-    pub async fn targets_refolded_since<'e, E: sqlx::PgExecutor<'e>>(
+    pub async fn targets_with_refold_since<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
         sources: &[Uuid],
         since: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<(Uuid, String)>, DbError> {
+    ) -> Result<Vec<(Uuid, String, bool)>, DbError> {
         let sql = viewer.splice(
             &format!(
                 r#"
-            SELECT DISTINCT e.target_id, e.relationship
+            SELECT DISTINCT e.target_id, e.relationship,
+                   COALESCE(t.belief_folded_at >= $2, false)
             FROM edges e
             JOIN claims t ON t.id = e.target_id
             WHERE e.source_id = ANY($1)
               AND e.source_type = 'claim'
               AND e.target_type = 'claim'
               AND e.relationship <> 'supersedes'
-              AND t.belief_folded_at >= $2
               AND {EDGE_IN_FORCE}
               /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:t}} */
             ORDER BY 1, 2
@@ -2521,7 +2522,7 @@ impl EdgeRepository {
             ),
             3,
         );
-        let mut q = sqlx::query_as::<_, (Uuid, String)>(&sql)
+        let mut q = sqlx::query_as::<_, (Uuid, String, bool)>(&sql)
             .bind(sources)
             .bind(since);
         if let Some(g) = viewer.group_bind() {

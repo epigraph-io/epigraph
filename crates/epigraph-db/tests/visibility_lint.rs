@@ -5289,6 +5289,21 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "scoped_belief.rs",
+        "delete_folds_of_claim",
+        "DELETE of one claim's stored `ds_combined_beliefs` folds, returning a count. Its control \
+         is the table's FORCE'd RLS (077 tenancy, 115 owner-scoped DELETE, 126 elevated refusal) \
+         against the connection's GUCs. The one caller is the replay of a widening act, on the \
+         maintenance connection. Pinned by `epigraph-mcp/tests/\
+         claim_visibility_cascade_app_role.rs`.",
+    ),
+    (
+        "divergence.rs",
+        "delete_for_claim",
+        "DELETE of one claim's `ds_bayesian_divergence` records, returning a count. The control \
+         and the one caller are those of `scoped_belief.rs::delete_folds_of_claim`.",
+    ),
+    (
+        "scoped_belief.rs",
         "upsert",
         "INSERT INTO `ds_combined_beliefs` (ON CONFLICT on `(frame_id, claim_id, scope_type, \
          scope_id)` DO UPDATE); a WRITE with no FROM for a viewer splice. Its control is the \

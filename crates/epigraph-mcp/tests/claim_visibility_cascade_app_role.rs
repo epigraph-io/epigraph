@@ -72,7 +72,7 @@ use common::*;
 
 use epigraph_auth::{AuthContext, ClientType};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{MassFunctionRepository, ScopedPool, SessionGucMode};
+use epigraph_db::{DivergenceRepository, MassFunctionRepository, ScopedPool, SessionGucMode};
 use epigraph_engine::edge_factor::{
     auto_wire_ds_for_edge, ensure_binary_frame, recompute_claim_cached_belief,
     resolve_claim_validity_frame, EdgeFactorOutcome,
@@ -3316,6 +3316,167 @@ async fn the_replay_writes_a_downstream_claims_scoped_row_afresh(pool: PgPool) {
         served.push(numbers(&pool, &s, carol, t, true).await);
     }
     assert_eq!(served[0], served[1]);
+}
+
+/// What the replay cannot fold again for a claim downstream is gone, not left
+/// as it was: a key with no input, a scope the claim's readers may not read, a
+/// community that has an override by now, and the divergence record. That
+/// holds for a claim the act left, one it repaired, and a moved claim fed by
+/// the first. A community's own override is no fold of the claim's BBAs and
+/// stays, and so do the rows of a claim no moved one feeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_removes_the_stored_folds_it_cannot_write_again(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let ours = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "gone-admin").await;
+    let (carol, carols) = fixture::seed_agent_with_group(&pool, "gone-other").await;
+    add_member(&pool, ours, eve, "admin").await;
+    let (binary, _) = frames(&pool).await;
+    let open = lens(&pool, "open", carol).await;
+    let empty = lens(&pool, "no input", carol).await;
+    let closed = lens(&pool, "not public", carol).await;
+    sqlx::query("UPDATE perspectives SET owner_group_id = $2 WHERE id = $1")
+        .bind(closed)
+        .bind(carols)
+        .execute(&pool)
+        .await
+        .expect("own the perspective");
+    make_group_private(&pool, "perspectives", closed).await;
+    let masses = serde_json::json!({ binary.to_string(): { "0": 0.99, "0,1": 0.01 } });
+    let since = community_of(&pool, carols, &[open], Some(masses.clone())).await;
+    let own = community_of(&pool, carols, &[open], Some(masses)).await;
+    let mut worlds = Vec::new();
+    let mut wrong = Vec::new();
+    for mass in [0.9, 0.1] {
+        let name = |n: &str| format!("{n} {mass}");
+        let from = write(&pool, &s, eve, &name("moved"), "team", Some(ours)).await;
+        let left = write(&pool, &s, carol, &name("left"), "public", None).await;
+        let repaired = write(&pool, &s, eve, &name("repaired"), "public", None).await;
+        let fed = write(&pool, &s, eve, &name("moved too"), "team", Some(ours)).await;
+        let apart = write(&pool, &s, carol, &name("apart"), "public", None).await;
+        hide_input(&pool, &s, eve, from, mass).await;
+        for claim in [left, repaired, apart] {
+            let ev = fixture::seed_evidence(&pool, claim, "observation").await;
+            bba_under_lens(&pool, claim, binary, carol, open, ev, 0.7).await;
+            bba_under_lens(&pool, claim, binary, carol, closed, ev, 0.7).await;
+        }
+        wire_refutation(&pool, from, eve, left).await;
+        wire_refutation(&pool, from, eve, repaired).await;
+        wire_refutation(&pool, left, carol, fed).await;
+        for claim in [left, repaired, fed, apart] {
+            stale_scoped_row(&pool, claim, binary, "global", None).await;
+            for id in [open, empty, closed] {
+                stale_scoped_row(&pool, claim, binary, "perspective", Some(id)).await;
+            }
+            for id in [since, own] {
+                stale_scoped_row(&pool, claim, binary, "community", Some(id)).await;
+            }
+            DivergenceRepository::store(&pool, claim, binary, 0.15, 0.8, 0.4, None)
+                .await
+                .expect("a divergence record");
+        }
+        sqlx::query(
+            "UPDATE ds_combined_beliefs SET strategy_used = 'override' WHERE scope_id = $1",
+        )
+        .bind(own)
+        .execute(&pool)
+        .await
+        .expect("mark the override");
+
+        publicize(&pool, &s, eve, &[from, fed])
+            .await
+            .expect("publicized");
+        // What the act writes for a moved claim fed by one past its limit: a
+        // fold of that claim's earlier value.
+        let stale: Cache = (Some(0.15), Some(0.1), Some(0.2));
+        sqlx::query(
+            "UPDATE ds_combined_beliefs SET belief = 0.1, plausibility = 0.2, \
+                                            pignistic_prob = 0.15 \
+              WHERE claim_id = $1 AND scope_type = 'global'",
+        )
+        .bind(fed)
+        .execute(&pool)
+        .await
+        .expect("an earlier fold");
+        replay(&pool).await;
+
+        for (claim, kept) in [
+            (left, [1, 0, 0, 0, 1, 0]),
+            (repaired, [1, 0, 0, 0, 1, 0]),
+            // The act deleted all of a moved claim's; it has no BBA under a lens.
+            (fed, [0, 0, 0, 0, 0, 0]),
+            (apart, [1, 1, 1, 1, 1, 1]),
+        ] {
+            let mut rows = Vec::new();
+            for id in [open, empty, closed, since, own] {
+                rows.push(rows_at_scope(&pool, claim, id).await);
+            }
+            rows.push(divergence_rows(&pool, claim).await);
+            if rows != kept {
+                wrong.push(format!("{claim} of {mass}: {rows:?}, expected {kept:?}"));
+            }
+            let global = served_scoped(&pool, &s, carol, claim, "global", None).await;
+            if global.is_none_or(|g| same(&g, &stale) != (claim == apart)) {
+                wrong.push(format!("{claim} of {mass}: its global row"));
+            }
+        }
+        worlds.push([left, repaired, fed]);
+    }
+    for i in 0..3 {
+        let h = numbers(&pool, &s, carol, worlds[0][i], true).await;
+        let l = numbers(&pool, &s, carol, worlds[1][i], true).await;
+        if h != l {
+            wrong.push(format!("claim {i}: {h} against {l}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// The same for a compound the act took a BBA from: its cache stays, the moved
+/// claim gives it nothing any more, and its stored folds follow all the same.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_reaches_the_stored_folds_of_a_compound_that_lost_its_input(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "compound-author").await;
+    let (binary, _) = frames(&pool).await;
+    let from = write(&pool, &s, eve, "moved", "private", None).await;
+    drop_bbas(&pool, from).await;
+    hide_input(&pool, &s, eve, from, 0.9).await;
+    let compound = write(&pool, &s, eve, "a compound", "public", None).await;
+    let part = write(&pool, &s, eve, "its part", "public", None).await;
+    decompose(&pool, compound, part).await;
+    let edge = wire(&pool, from, eve, compound, "refutes").await;
+    stale_scoped_row(&pool, compound, binary, "global", None).await;
+    let empty = lens(&pool, "no input", eve).await;
+    stale_scoped_row(&pool, compound, binary, "perspective", Some(empty)).await;
+    DivergenceRepository::store(&pool, compound, binary, 0.15, 0.8, 0.4, None)
+        .await
+        .expect("a divergence record");
+    let folded_at = || async {
+        sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            "SELECT belief_folded_at FROM claims WHERE id = $1",
+        )
+        .bind(compound)
+        .fetch_one(&pool)
+        .await
+        .expect("when it was folded")
+    };
+    let before = folded_at().await;
+    publicize(&pool, &s, eve, &[from])
+        .await
+        .expect("publicized");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE slot_id = $1")
+        .bind(edge)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!((left, folded_at().await), (0, before), "PREMISE");
+    replay(&pool).await;
+    assert_eq!(rows_at_scope(&pool, compound, empty).await, 0);
+    assert_eq!(divergence_rows(&pool, compound).await, 0);
+    let stale: Cache = (Some(0.15), Some(0.1), Some(0.2));
+    let global = served_scoped(&pool, &s, eve, compound, "global", None).await;
+    assert!(global.is_some_and(|g| !same(&g, &stale)));
 }
 
 /// An act is followed up however long the replay was away, and counted until

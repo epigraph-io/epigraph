@@ -495,7 +495,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "retraction_cascade.rs",
         "replay_widening",
-        &["admin_cascade::widening_act"],
+        &[
+            "DivergenceRepository::delete_for_claim",
+            "ScopedBeliefRepository::delete_folds_of_claim",
+            "admin_cascade::widening_act",
+        ],
     ),
     // keyed: the write guard's whole-graph compound check (migration 193).
     (
