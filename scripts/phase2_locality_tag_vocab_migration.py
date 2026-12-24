@@ -58,6 +58,10 @@ Usage:
     # Commit:
     python3 scripts/phase2_locality_tag_vocab_migration.py --execute
 
+Retracted rows are kept for audit, so neither update touches them (migration
+184 refuses a rewrite of their tag, which would abort the run); each step
+counts the ones it skipped.
+
 Both updates run in a single transaction. If either fails the whole
 thing rolls back and the script exits 1.
 
@@ -85,6 +89,7 @@ RENAME_INTRA_SQL = """
 UPDATE mass_functions
    SET locality_tag = 'intra_self_cite'
  WHERE locality_tag = 'intra'
+   AND retracted_at IS NULL
 """
 
 # Path-3 backfill: relationship-string evidence_type → canonical key.
@@ -154,9 +159,14 @@ def main() -> int:
                 print(f"  {et!r:35} {count}")
 
             # Step 1: locality_tag 'intra' → 'intra_self_cite'.
-            cur.execute("SELECT COUNT(*) FROM mass_functions WHERE locality_tag = 'intra'")
-            intra_count = cur.fetchone()[0]
+            cur.execute(
+                "SELECT COUNT(*) FILTER (WHERE retracted_at IS NULL), COUNT(retracted_at) "
+                "FROM mass_functions WHERE locality_tag = 'intra'"
+            )
+            intra_count, retracted = cur.fetchone()
             print(f"\n[step 1] {intra_count} rows have locality_tag = 'intra'; will rename to 'intra_self_cite'")
+            if retracted:
+                print(f"         skipped {retracted} retracted rows")
             if args.execute:
                 cur.execute(RENAME_INTRA_SQL)
                 print(f"         UPDATED {cur.rowcount} rows")
@@ -165,16 +175,20 @@ def main() -> int:
             for canonical, sources in RELATIONSHIP_REWRITES.items():
                 # ANY ($1) lets us match multiple casings in one query.
                 cur.execute(
-                    "SELECT COUNT(*) FROM mass_functions WHERE evidence_type = ANY(%s)",
+                    "SELECT COUNT(*) FILTER (WHERE retracted_at IS NULL), COUNT(retracted_at) "
+                    "FROM mass_functions WHERE evidence_type = ANY(%s)",
                     (sources,),
                 )
-                n = cur.fetchone()[0]
+                n, retracted = cur.fetchone()
                 print(
                     f"[step 2] {n} rows with evidence_type in {sources!r} → '{canonical}'"
                 )
+                if retracted:
+                    print(f"         skipped {retracted} retracted rows")
                 if args.execute and n > 0:
                     cur.execute(
-                        "UPDATE mass_functions SET evidence_type = %s WHERE evidence_type = ANY(%s)",
+                        "UPDATE mass_functions SET evidence_type = %s "
+                        "WHERE evidence_type = ANY(%s) AND retracted_at IS NULL",
                         (canonical, sources),
                     )
                     print(f"         UPDATED {cur.rowcount} rows")

@@ -23,7 +23,8 @@ its BBAs, even the ones derived from cross-source evidence. The long-term fix
 is per-BBA provenance (`mass_functions.evidence_id` — Phase 3 in the plan).
 
 Idempotency: every UPDATE has a `WHERE locality_tag = 'unknown'` guard, so
-already-tagged rows are skipped. A re-run finds zero candidates. The forward
+already-tagged rows are skipped. A re-run finds zero candidates. Retracted
+rows are skipped too, and counted. The forward
 write path (Phase 1a) also emits tags directly, so newly-written BBAs are
 naturally excluded.
 
@@ -89,6 +90,7 @@ UPDATE_INTRA_SQL = f"""
 UPDATE mass_functions mf
    SET locality_tag = 'intra'
  WHERE mf.locality_tag = 'unknown'
+   AND mf.retracted_at IS NULL
    AND {INTRA_EXISTS_SQL}
 """
 
@@ -96,6 +98,7 @@ UPDATE_CROSS_SQL = f"""
 UPDATE mass_functions mf
    SET locality_tag = 'cross'
  WHERE mf.locality_tag = 'unknown'
+   AND mf.retracted_at IS NULL
    AND {ANY_EVIDENCE_EXISTS_SQL}
 """
 
@@ -106,13 +109,24 @@ UPDATE mass_functions mf
 DELTA_INTRA_SQL = f"""
 SELECT COUNT(*) FROM mass_functions mf
  WHERE mf.locality_tag = 'unknown'
+   AND mf.retracted_at IS NULL
    AND {INTRA_EXISTS_SQL}
 """
 
 DELTA_CROSS_SQL = f"""
 SELECT COUNT(*) FROM mass_functions mf
  WHERE mf.locality_tag = 'unknown'
+   AND mf.retracted_at IS NULL
    AND NOT {INTRA_EXISTS_SQL}
+   AND {ANY_EVIDENCE_EXISTS_SQL}
+"""
+
+# A retracted row is kept for audit and migration 184 refuses a rewrite of its
+# tag, so one in scope would abort the whole run. It is skipped and counted.
+RETRACTED_SKIPPED_SQL = f"""
+SELECT COUNT(*) FROM mass_functions mf
+ WHERE mf.locality_tag = 'unknown'
+   AND mf.retracted_at IS NOT NULL
    AND {ANY_EVIDENCE_EXISTS_SQL}
 """
 
@@ -228,6 +242,7 @@ def main() -> int:
         return 2
 
     before = current_bucket_counts(conn)
+    print(f"retracted rows skipped: {scalar(conn, RETRACTED_SKIPPED_SQL)}")
 
     if not args.execute:
         # Compute deltas WITHOUT writing. The cross delta mirrors the
