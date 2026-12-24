@@ -142,6 +142,20 @@ class WorkerDatabaseErrorTest(unittest.TestCase):
             with mock.patch.object(worker.psycopg2, "connect", return_value=conn):
                 self.assertIs(worker.psql_exec("UPDATE t SET a = 1"), expected)
 
+    def test_a_connection_lost_during_the_write_is_a_failed_write(self):
+        for step in ("execute", "commit"):
+            with self.subTest(step):
+                conn = mock.MagicMock()
+                cur = conn.cursor.return_value.__enter__.return_value
+                cur.rowcount = 1
+                broken = cur.execute if step == "execute" else conn.commit
+                broken.side_effect = psycopg2.OperationalError("server closed the connection")
+                # What psycopg2 answers on a connection it knows is closed.
+                conn.rollback.side_effect = psycopg2.InterfaceError("connection already closed")
+                with mock.patch.object(worker.psycopg2, "connect", return_value=conn):
+                    self.assertIs(worker.psql_exec("UPDATE t SET a = 1"), False)
+                conn.close.assert_called_once()
+
     def test_a_refused_connection_is_a_failed_status_write(self):
         with mock.patch.object(worker, "DATABASE_ADMIN_URL", self.closed):
             with self.assertRaises(worker.StatusWriteError):

@@ -143,8 +143,9 @@ def psql_exec(sql: str, params: tuple = ()) -> bool:
             log.error("the write matched no row (deleted, or hidden from this login)")
         return changed
     except psycopg2.Error as e:
+        # No rollback(): close() discards the transaction, and rollback() raises
+        # when the connection is already lost.
         log.error("psycopg2 exec error: %s", e)
-        conn.rollback()
         return False
     finally:
         conn.close()
