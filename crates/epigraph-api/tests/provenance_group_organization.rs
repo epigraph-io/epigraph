@@ -302,6 +302,50 @@ async fn each_group_and_the_public_have_their_own_organization_node(pool: PgPool
     );
 }
 
+/// A member through a role alone, with no membership row of its own: a writer
+/// attaches, a reader reads and attaches nothing, and both lose sight of the
+/// organization when the role ends.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_member_by_role_has_the_groups_organization_while_the_role_lasts(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (admin, _) = viewer_fixture::seed_human_operator(&pool, "org-role-admin").await;
+    let (writer, _) = viewer_fixture::seed_human_operator(&pool, "org-role-writer").await;
+    let (reader, _) = viewer_fixture::seed_human_operator(&pool, "org-role-reader").await;
+    let team = viewer_fixture::verb_team_group(&pool, "org-role-team", admin).await;
+    let mut assignments = Vec::new();
+    for (role, member_role, holder) in [
+        ("role:org-writer", "writer", writer),
+        ("role:org-reader", "reader", reader),
+    ] {
+        viewer_fixture::bind_new_role_to_group(&pool, role, team, member_role, true).await;
+        assignments.push(viewer_fixture::grant_role_now(&pool, role, holder).await);
+        assert!(
+            !viewer_fixture::has_unrevoked_row(&pool, team, holder).await,
+            "CALIBRATION: {role} alone makes the member"
+        );
+    }
+    operated_author(&pool, writer, "Idony Farrant").await;
+    operated_author(&pool, reader, "Corin Ashdown").await;
+    let claim = viewer_fixture::seed_group_claim(&pool, admin, team, "the team's claim").await;
+
+    let (org, created) = affiliate(&state, writer, claim, "Idony Farrant", ORG).await;
+    assert!(created);
+    for member in [admin, writer, reader] {
+        assert_eq!(seen(&state, member, org).await, [true; 3]);
+    }
+
+    let (status, body) = post(&state, reader, claim, "Corin Ashdown", &[ORG]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(affiliation_edges(&pool, org).await.len(), 1);
+
+    for assignment in assignments {
+        viewer_fixture::end_role_assignment(&pool, assignment).await;
+    }
+    for former in [writer, reader] {
+        assert_eq!(seen(&state, former, org).await, [false; 3]);
+    }
+}
+
 /// Requests that create the same organizations at once all succeed, for a
 /// group's claims and for public ones, however each lists and spells them.
 #[sqlx::test(migrations = "../../migrations")]
