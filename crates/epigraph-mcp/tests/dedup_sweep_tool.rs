@@ -1408,3 +1408,195 @@ async fn a_bad_cursor_is_refused_as_invalid_params(pool: PgPool) {
         assert_eq!(err.code.0, -32602, "{err:?}");
     }
 }
+
+// ---- A cluster across owner groups or visibilities is held ----
+
+/// Give `claim` this tenancy.
+async fn set_tenancy(pool: &PgPool, claim: Uuid, visibility: &str, owner: Uuid) {
+    sqlx::query("UPDATE claims SET visibility = $2, owner_group_id = $3 WHERE id = $1")
+        .bind(claim)
+        .bind(visibility)
+        .bind(owner)
+        .execute(pool)
+        .await
+        .expect("set tenancy");
+    let got: (String, Uuid) =
+        sqlx::query_as("SELECT visibility::text, owner_group_id FROM claims WHERE id = $1")
+            .bind(claim)
+            .fetch_one(pool)
+            .await
+            .expect("read tenancy");
+    assert_eq!(got, (visibility.to_string(), owner), "fixture tenancy");
+}
+
+/// An exact pair on its own axis, each half with the given tenancy:
+/// `(survivor, duplicate)`.
+async fn seed_pair(
+    pool: &PgPool,
+    axis: usize,
+    survivor: (&str, Uuid),
+    dup: (&str, Uuid),
+) -> (Uuid, Uuid) {
+    let (a1, a2) = (seed_agent(pool).await, seed_agent(pool).await);
+    let text = format!("tenancy pair {axis}");
+    let s = seed(pool, a1, &text, 0.9, &pgvec(axis, 0.0), &[]).await;
+    let d = seed(pool, a2, &text, 0.4, &pgvec(axis, 0.001), &[]).await;
+    set_tenancy(pool, s, survivor.0, survivor.1).await;
+    set_tenancy(pool, d, dup.0, dup.1).await;
+    (s, d)
+}
+
+/// The `(survivor, duplicates)` of each cluster, sorted.
+fn members(clusters: &serde_json::Value) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = clusters
+        .as_array()
+        .expect("a cluster list")
+        .iter()
+        .map(|c| {
+            let mut dups: Vec<String> = c["duplicates"]
+                .as_array()
+                .expect("duplicates")
+                .iter()
+                .map(|d| d.as_str().expect("id").to_string())
+                .collect();
+            dups.sort();
+            (c["survivor"].as_str().expect("id").to_string(), dups)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn sorted_pairs(pairs: &[(Uuid, Uuid)]) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<_> = pairs
+        .iter()
+        .map(|(s, d)| (s.to_string(), vec![d.to_string()]))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Pairs across owner groups, or with a non-public duplicate of a public
+/// survivor, are listed in `held_cross_group` and left as they are, in a dry
+/// run and in an executing one. Pairs within one owner group, seeded beside
+/// them, collapse in the same run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cluster_across_owner_groups_or_visibilities_is_held(pool: PgPool) {
+    let operator = acting_agent(&pool).await;
+    let (_, g1) = fixture::seed_agent_with_group(&pool, "sweep-hold-1").await;
+    let (_, g2) = fixture::seed_agent_with_group(&pool, "sweep-hold-2").await;
+    let held = [
+        seed_pair(&pool, 0, ("public", g1), ("public", g2)).await,
+        seed_pair(&pool, 10, ("group", g1), ("group", g2)).await,
+        seed_pair(&pool, 20, ("group", g1), ("public", g2)).await,
+        seed_pair(&pool, 30, ("public", g1), ("group", g1)).await,
+    ];
+    let collapsed = [
+        seed_pair(&pool, 40, ("public", g1), ("public", g1)).await,
+        seed_pair(&pool, 50, ("group", g1), ("group", g1)).await,
+        seed_pair(&pool, 60, ("group", g1), ("public", g1)).await,
+    ];
+
+    let dry = sweep_page(&pool, params(true)).await;
+    assert_eq!(members(&dry["held_cross_group"]), sorted_pairs(&held));
+    assert_eq!(members(&dry["clusters"]), sorted_pairs(&collapsed));
+
+    let applied = sweep_apply(&pool, operator).await;
+    let j = serde_json::to_value(&applied).expect("serialize the report");
+    for (s, d) in held {
+        assert_eq!(state_of(&pool, s).await, (Some(true), None, true), "{j}");
+        assert_eq!(state_of(&pool, d).await, (Some(true), None, true), "{j}");
+        assert_eq!(live_identity_edges(&pool, s, d).await, 0, "{j}");
+    }
+    for (s, d) in collapsed {
+        assert_eq!(state_of(&pool, d).await.1, Some(s), "{j}");
+        assert_eq!(state_of(&pool, d).await.0, Some(false), "{j}");
+    }
+    assert_eq!(members(&j["held_cross_group"]), sorted_pairs(&held));
+    assert_eq!(applied.pairs_marked, collapsed.len() as u64, "{j}");
+    assert!(applied.failures.is_empty(), "{j}");
+}
+
+/// One member of another owner group holds the whole cluster, its
+/// same-group duplicate included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_member_of_another_group_holds_the_whole_cluster(pool: PgPool) {
+    let operator = acting_agent(&pool).await;
+    let (_, g1) = fixture::seed_agent_with_group(&pool, "sweep-whole-1").await;
+    let (_, g2) = fixture::seed_agent_with_group(&pool, "sweep-whole-2").await;
+    let (survivor, same_group) = seed_pair(&pool, 0, ("public", g1), ("public", g1)).await;
+    let a3 = seed_agent(&pool).await;
+    let other = seed(&pool, a3, "tenancy pair 0", 0.3, &pgvec(0, 0.002), &[]).await;
+    set_tenancy(&pool, other, "public", g2).await;
+
+    let report = sweep_apply(&pool, operator).await;
+    assert_eq!(report.held_cross_group.len(), 1, "{report:?}");
+    assert_eq!(
+        report.held_cross_group[0].survivor,
+        survivor.to_string(),
+        "{report:?}"
+    );
+    assert_eq!(report.held_cross_group[0].duplicates.len(), 2, "{report:?}");
+    assert_eq!(report.pairs_marked, 0, "{report:?}");
+    for id in [survivor, same_group, other] {
+        assert_eq!(
+            state_of(&pool, id).await,
+            (Some(true), None, true),
+            "{report:?}"
+        );
+    }
+}
+
+/// The act checks the tenancy itself, with both claims locked, so a pair whose
+/// tenancy changed after the page was read is left as it is and reported. The
+/// change is made by the page's first collapse (a trigger), the earliest
+/// point between the read and the second pair's act.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_re_owned_after_the_page_was_read_is_not_collapsed(pool: PgPool) {
+    let operator = acting_agent(&pool).await;
+    let (_, g1) = fixture::seed_agent_with_group(&pool, "sweep-race-1").await;
+    let (_, g2) = fixture::seed_agent_with_group(&pool, "sweep-race-2").await;
+    let pairs = [
+        seed_pair(&pool, 0, ("public", g1), ("public", g1)).await,
+        seed_pair(&pool, 10, ("public", g1), ("public", g1)).await,
+    ];
+    // When one pair's duplicate is retired, the other pair's duplicate moves
+    // to the other group, whichever pair the sweep takes first.
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.test_reown() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+         BEGIN \
+           UPDATE public.claims SET owner_group_id = '{g2}' \
+            WHERE id = CASE NEW.id WHEN '{d0}' THEN '{d1}'::uuid ELSE '{d0}'::uuid END; \
+           RETURN NULL; \
+         END $f$; \
+         CREATE TRIGGER test_reown AFTER UPDATE OF is_current ON public.claims \
+         FOR EACH ROW WHEN (OLD.is_current AND NOT NEW.is_current) \
+         EXECUTE FUNCTION public.test_reown();",
+        d0 = pairs[0].1,
+        d1 = pairs[1].1,
+    ))
+    .execute(&pool)
+    .await
+    .expect("install the re-owning trigger");
+
+    let report = sweep_apply(&pool, operator).await;
+    assert_eq!(
+        report.clusters.len(),
+        2,
+        "calibration: the page read both pairs as one group's: {report:?}"
+    );
+    assert_eq!(report.pairs_marked, 1, "{report:?}");
+    let mut left = Vec::new();
+    for (_, d) in pairs {
+        if state_of(&pool, d).await == (Some(true), None, true) {
+            left.push(d);
+        }
+    }
+    assert_eq!(left.len(), 1, "one duplicate is untouched: {report:?}");
+    assert_eq!(report.failures.len(), 1, "{report:?}");
+    assert!(
+        report.failures[0].contains(&left[0].to_string())
+            && report.failures[0].contains("different owner groups"),
+        "{report:?}"
+    );
+}

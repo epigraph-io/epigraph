@@ -2124,7 +2124,7 @@ impl EpiGraphMcpFull {
                        earliest wins ties). MOVED: a request-serving MCP server holds no maintenance connection, so the call is refused with nothing written (JSON-RPC -32600, data.status=moved, not retryable) and names the operator CLI that runs it on the maintenance DSN: sweep_semantic_duplicates. DRY RUN BY DEFAULT. Exact restatements are \
                        collapsed via mark_duplicate when dry_run=false; clusters that merely \
                        resemble each other are returned as merge_candidates for \
-                       consolidate_claims so no wording is discarded. Resumable: pass each next_cursor back as after until it is null. The sweep sees every tenant's claims, so it can pair a duplicate that spans two groups. Requires scope claims:admin over HTTP (it reads and writes across every tenant)."
+                       consolidate_claims so no wording is discarded. Resumable: pass each next_cursor back as after until it is null. The sweep sees every tenant's claims, so it also finds a duplicate that spans two groups: that cluster is held, listed in held_cross_group and not collapsed. Requires scope claims:admin over HTTP (it reads and writes across every tenant)."
     )]
     async fn sweep_semantic_duplicates(
         &self,
