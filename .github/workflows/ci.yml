@@ -866,8 +866,10 @@ jobs:
         # against tests/cross_source/prompts_v1.md; without this step an edit
         # to build_validation_prompt stays green and the pre-registered
         # protocol silently stops describing the deployed verifier (backlog
-        # ba25c292). Pure string tests: no database, no API key.
-        run: cargo test -p epigraph-cli --features genai --locked --lib rerank::prompt
+        # ba25c292). `matching_client`, which turns the reranker's answers into
+        # the matcher's verdicts, is gated the same way and runs here too. Pure
+        # tests: no database, no API key.
+        run: cargo test -p epigraph-cli --features genai --locked --lib -- rerank::prompt matching_client
       - name: No-db lib-test build check
         # The "No-db build check" in `lint` is `cargo check` over lib+bins, so
         # it never compiles the `#[cfg(test)]` modules. Those are where the
