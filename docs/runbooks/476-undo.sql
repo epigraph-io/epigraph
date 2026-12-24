@@ -462,6 +462,7 @@ END $$;
 
 DROP FUNCTION IF EXISTS public.epigraph_author_widening_candidates(uuid[], uuid[], uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_author_edge_read(text, uuid, uuid, uuid[]);
+DROP FUNCTION IF EXISTS public.epigraph_author_credit_names();
 DROP FUNCTION IF EXISTS public.epigraph_author_narrower_reference(uuid, uuid, uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_author_name_key(text);
 DROP FUNCTION IF EXISTS public.epigraph_author_name_matches(uuid[], uuid);

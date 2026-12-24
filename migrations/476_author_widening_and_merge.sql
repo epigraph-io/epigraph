@@ -296,6 +296,16 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
                         AND (p_co_owner IS NULL OR p_co_owner = ANY (p_groups))), false)
 $$;
 
+-- What says that an agent wrote or made a claim or a document, lowercased, on
+-- whichever end the agent is: `AGENT_SOURCE_AUTHORSHIP` and
+-- `AGENT_TARGET_AUTHORSHIP` of `claim_ingest.rs`, which a test compares.
+CREATE FUNCTION public.epigraph_author_credit_names()
+RETURNS text[]
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT ARRAY['asserts', 'authored', 'generated', 'attributed_to', 'authored_by',
+                 'originated_by', 'amplified_by', 'generated_by', 'interpreted_by']
+$$;
+
 -- WHAT KEEPS AN AUTHOR OUT OF A SHARE. Anything at the far end of one of its
 -- edges in force that the team could not read: the group keeps its author. An
 -- organisation it is affiliated with does not count, being no work of its. A
@@ -303,7 +313,7 @@ $$;
 -- stays private.
 -- An ORGANISATION is asked on both acts, after the authors moved: everyone
 -- affiliated with it must be readable in the target, and so must every claim
--- and document they are credited on.
+-- and document they are credited on (`epigraph_author_credit_names`).
 -- Only rows and edges of `p_groups` count (NULL: all): the groups the act's
 -- claims left and those the session reads. Work of any other group changes
 -- neither the outcome nor the answer.
@@ -347,7 +357,7 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
                                   AND e.source_type IN ('claim', 'paper'))
          WHERE far.type = 'agent' AND far.rel = 'affiliated_with'
            AND EXISTS (SELECT 1 FROM org WHERE org.id = p_agent)
-           AND lower(e.relationship) IN ('asserts', 'authored', 'attributed_to')
+           AND lower(e.relationship) = ANY (public.epigraph_author_credit_names())
            AND (e.valid_to IS NULL OR e.valid_to > now())
            AND public.epigraph_author_edge_read(e.visibility, e.owner_group_id,
                                                 e.co_owner_group_id, p_groups)
@@ -2032,6 +2042,7 @@ BEGIN
     FOREACH f IN ARRAY ARRAY[
         'epigraph_author_widening_candidates(uuid[], uuid[], uuid[])',
         'epigraph_author_edge_read(text, uuid, uuid, uuid[])',
+        'epigraph_author_credit_names()',
         'epigraph_author_narrower_reference(uuid, uuid, uuid[])',
         'epigraph_author_name_key(text)',
         'epigraph_author_name_matches(uuid[], uuid)',

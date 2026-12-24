@@ -1376,6 +1376,65 @@ async fn an_organization_waits_for_every_claim_of_its_authors(pool: PgPool) {
     assert_eq!(outcome(&r, org), kept("narrower_reference", None));
 }
 
+/// Every spelling of authorship that the claim ingest knows holds an
+/// organization back, whatever its case, until that work is readable too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_organization_waits_for_every_spelling_of_authorship(pool: PgPool) {
+    use epigraph_db::{AGENT_SOURCE_AUTHORSHIP, AGENT_TARGET_AUTHORSHIP};
+    let names = AGENT_SOURCE_AUTHORSHIP
+        .iter()
+        .map(|r| (*r, true))
+        .chain(AGENT_TARGET_AUTHORSHIP.iter().map(|r| (*r, false)));
+    let mut opened_early = Vec::new();
+    for (i, (rel, agent_first)) in names.enumerate() {
+        let (a, ga) = fixture::seed_human_operator(&pool, &format!("aw-sp{i}")).await;
+        let (x, _) = fixture::seed_human_operator(&pool, &format!("aw-spx{i}")).await;
+        let org = organization(&pool, Some(ga), &format!("wexcombe_{i}")).await;
+        let first = fixture::seed_group_claim(&pool, a, ga, &format!("first {i}")).await;
+        let second = fixture::seed_group_claim(&pool, a, ga, &format!("second {i}")).await;
+        credited(&pool, x, first, None).await;
+        let rel = if i % 2 == 0 {
+            rel.to_string()
+        } else {
+            rel.to_uppercase()
+        };
+        let (agent, claim) = ((x, "agent"), (second, "claim"));
+        let (src, tgt) = if agent_first {
+            (agent, claim)
+        } else {
+            (claim, agent)
+        };
+        edge(&pool, src, tgt, &rel, json!({})).await;
+        let link = edge(&pool, agent, (org, "agent"), "AFFILIATED_WITH", json!({})).await;
+        let r = publicize(&pool, a, &[first]).await;
+        if outcome(&r, org) != kept("narrower_reference", None)
+            || reads(&pool, &[], "edges", &[link]).await != 0
+        {
+            opened_early.push(rel);
+        }
+    }
+    assert_eq!(opened_early, Vec::<String>::new());
+}
+
+/// The rule's names are the ingest's two lists.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_authorship_names_are_the_ingests(pool: PgPool) {
+    use epigraph_db::{AGENT_SOURCE_AUTHORSHIP, AGENT_TARGET_AUTHORSHIP};
+    let sql: Vec<String> = sqlx::query_scalar(
+        "SELECT n FROM unnest(public.epigraph_author_credit_names()) n ORDER BY n COLLATE \"C\"",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("names");
+    let mut rust: Vec<&str> = AGENT_SOURCE_AUTHORSHIP
+        .iter()
+        .chain(AGENT_TARGET_AUTHORSHIP)
+        .copied()
+        .collect();
+    rust.sort_unstable();
+    assert_eq!(sql, rust);
+}
+
 /// Shared work takes the organization into the team after its author, which it
 /// does not hold back; with other private work of the author's it stays.
 #[sqlx::test(migrations = "../../migrations")]
