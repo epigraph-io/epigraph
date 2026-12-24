@@ -281,18 +281,26 @@ enum Command {
         /// Group base key (hex, 32 bytes).
         /// Deprecated: prefer `--base-key-file`, which keeps the key out of the
         /// process list.
-        #[arg(long, required_unless_present = "base_key_file")]
+        #[arg(long)]
         base_key: Option<String>,
         /// File holding the `--base-key` value; `-` reads standard input.
-        #[arg(long, conflicts_with = "base_key")]
+        #[arg(
+            long,
+            required_unless_present = "base_key",
+            conflicts_with = "base_key"
+        )]
         base_key_file: Option<PathBuf>,
         /// The wrapping admin's Ed25519 secret key (hex, 32 bytes).
         /// Deprecated: prefer `--admin-secret-file`, which keeps the key out of the
         /// process list.
-        #[arg(long, required_unless_present = "admin_secret_file")]
+        #[arg(long)]
         admin_secret: Option<String>,
         /// File holding the `--admin-secret` value; `-` reads standard input.
-        #[arg(long, conflicts_with = "admin_secret")]
+        #[arg(
+            long,
+            required_unless_present = "admin_secret",
+            conflicts_with = "admin_secret"
+        )]
         admin_secret_file: Option<PathBuf>,
         /// The member's Ed25519 public key (hex, 32 bytes).
         #[arg(long)]
@@ -318,10 +326,14 @@ enum Command {
         /// This member's Ed25519 secret key (hex, 32 bytes).
         /// Deprecated: prefer `--member-secret-file`, which keeps the key out of the
         /// process list.
-        #[arg(long, required_unless_present = "member_secret_file")]
+        #[arg(long)]
         member_secret: Option<String>,
         /// File holding the `--member-secret` value; `-` reads standard input.
-        #[arg(long, conflicts_with = "member_secret")]
+        #[arg(
+            long,
+            required_unless_present = "member_secret",
+            conflicts_with = "member_secret"
+        )]
         member_secret_file: Option<PathBuf>,
         /// The wrapping admin's Ed25519 public key (hex, 32 bytes).
         #[arg(long)]
@@ -347,10 +359,14 @@ enum Command {
         /// Group base key (hex, 32 bytes).
         /// Deprecated: prefer `--base-key-file`, which keeps the key out of the
         /// process list.
-        #[arg(long, required_unless_present = "base_key_file")]
+        #[arg(long)]
         base_key: Option<String>,
         /// File holding the `--base-key` value; `-` reads standard input.
-        #[arg(long, conflicts_with = "base_key")]
+        #[arg(
+            long,
+            required_unless_present = "base_key",
+            conflicts_with = "base_key"
+        )]
         base_key_file: Option<PathBuf>,
         /// Epoch to derive for.
         #[arg(long)]
@@ -364,10 +380,14 @@ enum Command {
         /// The holder's Ed25519 secret key (hex, 32 bytes).
         /// Deprecated: prefer `--holder-secret-file`, which keeps the key out of the
         /// process list.
-        #[arg(long, required_unless_present = "holder_secret_file")]
+        #[arg(long)]
         holder_secret: Option<String>,
         /// File holding the `--holder-secret` value; `-` reads standard input.
-        #[arg(long, conflicts_with = "holder_secret")]
+        #[arg(
+            long,
+            required_unless_present = "holder_secret",
+            conflicts_with = "holder_secret"
+        )]
         holder_secret_file: Option<PathBuf>,
         /// The Ed25519 public key of whoever wrapped the holder's share.
         #[arg(long)]

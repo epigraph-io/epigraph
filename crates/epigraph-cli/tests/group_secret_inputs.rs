@@ -239,7 +239,15 @@ fn a_secret_is_given_exactly_once_and_a_bad_file_is_named_without_its_content() 
     };
 
     assert!(!epoch_key(&["--base-key", &key, "--base-key-file", file]).ok);
-    assert!(!epoch_key(&[]).ok);
+    // With neither, the error asks for the file option, not the deprecated one.
+    let neither = epoch_key(&[]);
+    assert!(
+        !neither.ok
+            && neither.stderr.contains("--base-key-file <BASE_KEY_FILE>")
+            && !neither.stderr.contains("--base-key <BASE_KEY>"),
+        "{}",
+        neither.stderr
+    );
 
     let absent = dir.path().join("absent");
     let absent = absent.to_str().expect("UTF-8 path");
