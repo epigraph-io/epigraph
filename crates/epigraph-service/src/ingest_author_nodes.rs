@@ -125,7 +125,11 @@ impl GroupAuthor {
     /// The `scoped_name_key` of the group's node.
     #[must_use]
     pub fn key(&self) -> [u8; 32] {
-        self.identity.group_key()
+        let orcid = match &self.identity {
+            Identity::Orcid(orcid) => Some(orcid.as_str()),
+            Identity::Name(_) => None,
+        };
+        group_author_key(orcid, &self.name)
     }
 
     /// The locks an ingest takes before it creates this author's node, in
