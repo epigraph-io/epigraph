@@ -4,8 +4,8 @@
 //! never sees a key**. This binary is the other end of that sentence. It reads
 //! a plan's seal manifest over HTTP, pads and encrypts every member of the
 //! §6.5.4 trusted computing base under a key derived locally, and posts the
-//! ciphertext back. Unseal is the mirror; reseal is an unseal under the retiring
-//! epoch's key followed by a seal under the new one.
+//! ciphertext back. Unseal is the mirror; reseal does both, one page at a time: an
+//! unseal under the retiring epoch's key, then a seal under the active one.
 //!
 //! # It talks HTTP, and holds no database connection
 //!
@@ -27,10 +27,31 @@
 //!
 //! `--base-key-hex` is accepted for scripting and is the wrong way to do this
 //! in production: an argument is visible in `ps` and in a shell history.
-//! `--base-key-file` reads the same 32 bytes from a file. Neither is a KMS;
+//! `--base-key-file` reads the same 32 bytes from a file; `reseal` takes its
+//! keys either way too (`--old-base-key-file`, `--new-base-key-file`).
+//! Neither is a KMS;
 //! §6.5.6's preferred custody is a KMS handle in
 //! `groups.properties->>'kms_key_ref'`, and wiring one is deployment-specific
 //! work this binary deliberately does not guess at.
+//!
+//! # Every key is given with its epoch
+//!
+//! `EPOCH=HEX` or `EPOCH=PATH`. The server says which epoch is active; only the
+//! key holder knows which epoch a key belongs to. With both, a key is never used
+//! at another epoch than its own, whatever happens to the group in between: a
+//! ciphertext made with a retiring key and labelled with the new epoch would open
+//! under neither. The keys that open content may be several, because a plan's
+//! claims can be sealed under more than one retired epoch.
+//!
+//! # A key is tried before it seals anything
+//!
+//! A mistyped key encrypts as well as a right one, and the text is gone when the
+//! typing is. So before a seal the client decrypts one ciphertext the group
+//! already holds at the active epoch. There is none at the first seal of an epoch,
+//! and nobody but the key holder can tell then; that seal wants the fingerprint
+//! `epigraph-group` printed with the key (`--first-use`). A check value stored on
+//! the server would leave the same gap at first use, and would put something
+//! derived from the key where the key is not supposed to be.
 //!
 //! # What the plaintext encoding is, and why it is JSON
 //!
@@ -41,11 +62,12 @@
 //! NULL as an empty string would fail `evidence`'s own consumers quietly, so
 //! the nullness rides inside the plaintext where the AAD authenticates it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
-use epigraph_crypto::{derive_epoch_key, EncryptedPayload};
+use epigraph_crypto::{base_key_fingerprint, derive_epoch_key, EncryptedPayload};
 use epigraph_privacy::{
     decrypt_content, encrypt_content, encryptor::FieldTag, pad, unpad, PAD_BUCKETS,
 };
@@ -74,37 +96,45 @@ enum Command {
         /// The plan.
         #[arg(long)]
         plan: Uuid,
-        /// The group base key, 64 hex characters.
+        /// The group base key and its epoch, `EPOCH=HEX` (64 hex characters).
         #[arg(
             long,
+            value_name = "EPOCH=HEX",
             env = "EPIGRAPH_GROUP_BASE_KEY",
             hide_env_values = true,
             conflicts_with = "base_key_file"
         )]
         base_key_hex: Option<String>,
-        /// A file holding the group base key as 64 hex characters.
-        #[arg(long)]
-        base_key_file: Option<std::path::PathBuf>,
+        /// The key's epoch and a file holding it as 64 hex characters.
+        #[arg(long, value_name = "EPOCH=PATH")]
+        base_key_file: Option<String>,
+        /// The key's fingerprint, as `epigraph-group` printed it. Needed for the
+        /// first seal of an epoch, when there is no ciphertext to try the key on.
+        #[arg(long, value_name = "FINGERPRINT")]
+        first_use: Option<String>,
     },
     /// Unseal a sealed plan: manifest, decrypt, commit the plaintext back.
     Unseal {
         /// The plan.
         #[arg(long)]
         plan: Uuid,
-        /// The group base key the content was sealed under.
+        /// A base key the content was sealed under and its epoch, `EPOCH=HEX`.
+        /// Repeat it, or separate with commas, for a plan sealed under several.
         #[arg(
             long,
+            value_name = "EPOCH=HEX",
+            value_delimiter = ',',
             env = "EPIGRAPH_GROUP_BASE_KEY",
-            hide_env_values = true,
-            conflicts_with = "base_key_file"
+            hide_env_values = true
         )]
-        base_key_hex: Option<String>,
-        /// A file holding that key.
-        #[arg(long)]
-        base_key_file: Option<std::path::PathBuf>,
+        base_key_hex: Vec<String>,
+        /// An epoch and a file holding its base key. Repeatable.
+        #[arg(long, value_name = "EPOCH=PATH")]
+        base_key_file: Vec<String>,
     },
-    /// Re-seal after a key rotation: unseal under the old base key, then seal
-    /// under the new one.
+    /// Re-seal after a key rotation, a page at a time: unseal under the retired
+    /// epochs' keys, then seal under the active one's. Run it again to finish a run
+    /// that stopped, with the key of the epoch that is active then.
     ///
     /// This is §6.7 point 3's ceremony, and it is the only thing that lets
     /// `groups.reseal_required_at` be cleared: rotation retires an epoch
@@ -114,12 +144,37 @@ enum Command {
         /// The plan.
         #[arg(long)]
         plan: Uuid,
-        /// The base key the content is currently sealed under.
-        #[arg(long, env = "EPIGRAPH_GROUP_OLD_BASE_KEY", hide_env_values = true)]
-        old_base_key_hex: String,
-        /// The base key to re-seal under.
-        #[arg(long, env = "EPIGRAPH_GROUP_BASE_KEY", hide_env_values = true)]
-        new_base_key_hex: String,
+        /// A base key the content is sealed under now and its epoch, `EPOCH=HEX`.
+        /// Repeat it, or separate with commas, when more than one epoch has
+        /// retired since the plan was sealed.
+        #[arg(
+            long,
+            value_name = "EPOCH=HEX",
+            value_delimiter = ',',
+            env = "EPIGRAPH_GROUP_OLD_BASE_KEY",
+            hide_env_values = true
+        )]
+        old_base_key_hex: Vec<String>,
+        /// An epoch and a file holding its base key. Repeatable.
+        #[arg(long, value_name = "EPOCH=PATH")]
+        old_base_key_file: Vec<String>,
+        /// The base key to re-seal under and its epoch, which must be the active
+        /// one, `EPOCH=HEX`.
+        #[arg(
+            long,
+            value_name = "EPOCH=HEX",
+            env = "EPIGRAPH_GROUP_BASE_KEY",
+            hide_env_values = true,
+            conflicts_with = "new_base_key_file"
+        )]
+        new_base_key_hex: Option<String>,
+        /// That epoch and a file holding its base key.
+        #[arg(long, value_name = "EPOCH=PATH")]
+        new_base_key_file: Option<String>,
+        /// The new key's fingerprint, as `epigraph-group` printed it. Needed for
+        /// the first seal of an epoch, when there is no ciphertext to try the key on.
+        #[arg(long, value_name = "FINGERPRINT")]
+        first_use: Option<String>,
     },
 }
 
@@ -165,6 +220,7 @@ struct ManifestEvidence {
 #[derive(Serialize, Debug)]
 struct SealCommitRequest {
     manifest_digest: String,
+    epoch: i32,
     items: Vec<SealCommitEntry>,
 }
 
@@ -195,13 +251,25 @@ struct CommitEvidence {
 #[derive(Deserialize, Debug)]
 struct UnsealManifest {
     next_cursor: Option<Uuid>,
+    active_epoch: Option<i32>,
+    seal_refusal: Option<String>,
+    left_open: Vec<Uuid>,
+    key_check: Option<KeyCheck>,
     items: Vec<UnsealManifestEntry>,
+}
+
+/// A ciphertext the group holds at its active epoch.
+#[derive(Deserialize, Debug)]
+struct KeyCheck {
+    claim_id: Uuid,
+    content_ct_b64: String,
 }
 
 #[derive(Deserialize, Debug)]
 struct UnsealManifestEntry {
     claim_id: Uuid,
     epoch: i32,
+    ciphertext_digest: String,
     pad_to: i32,
     content_ct_b64: String,
     labels_ct_b64: Option<String>,
@@ -212,12 +280,19 @@ struct UnsealManifestEntry {
 
 #[derive(Serialize, Debug)]
 struct UnsealCommitRequest {
+    /// Whether these claims are sealed again next. The server opens nothing for
+    /// a request that does not say.
+    reseal: bool,
     items: Vec<UnsealCommitEntry>,
 }
 
 #[derive(Serialize, Debug)]
 struct UnsealCommitEntry {
     claim_id: Uuid,
+    /// The ciphertext this text came from, as the manifest named it. The server
+    /// refuses the commit if the claim holds another one by then.
+    epoch: i32,
+    ciphertext_digest: String,
     content: String,
     content_hash_b64: String,
     labels: Vec<String>,
@@ -275,11 +350,18 @@ async fn run(cli: Cli) -> Result<String, String> {
             plan,
             base_key_hex,
             base_key_file,
+            first_use,
         } => {
-            let key = load_base_key(base_key_hex.as_deref(), base_key_file.as_deref())?;
-            let (claims, already) = seal_plan(&ctx, plan, &key).await?;
+            let key = sealing_key(
+                "base-key",
+                base_key_hex.as_deref(),
+                base_key_file.as_deref(),
+            )?;
+            check_sealing_key(&ctx, plan, &key, first_use.as_deref()).await?;
+            let sealed = seal_plan(&ctx, plan, &key, false).await?;
             Ok(format!(
-                "sealed {claims} claim(s); {already} already carried ciphertext"
+                "sealed {} claim(s); {} already carried ciphertext",
+                sealed.committed, sealed.already
             ))
         }
         Command::Unseal {
@@ -287,8 +369,8 @@ async fn run(cli: Cli) -> Result<String, String> {
             base_key_hex,
             base_key_file,
         } => {
-            let key = load_base_key(base_key_hex.as_deref(), base_key_file.as_deref())?;
-            let (claims, already) = unseal_plan(&ctx, plan, &key).await?;
+            let keys = opening_keys("base-key", &base_key_hex, &base_key_file)?;
+            let (claims, already) = unseal_plan(&ctx, plan, &keys).await?;
             Ok(format!(
                 "unsealed {claims} claim(s); {already} were already plaintext"
             ))
@@ -296,21 +378,22 @@ async fn run(cli: Cli) -> Result<String, String> {
         Command::Reseal {
             plan,
             old_base_key_hex,
+            old_base_key_file,
             new_base_key_hex,
+            new_base_key_file,
+            first_use,
         } => {
-            let old = parse_base_key(&old_base_key_hex)?;
-            let new = parse_base_key(&new_base_key_hex)?;
-            // ORDER MATTERS AND THERE IS A WINDOW. Between the unseal and the
-            // seal the plaintext is on the server. That window is unavoidable
-            // — the server cannot transcode a ciphertext it cannot read — and
-            // it is why §6.7 calls reseal an operator-initiated ceremony rather
-            // than an automatic consequence of rotation. Run it when you can
-            // watch it.
-            let (unsealed, _) = unseal_plan(&ctx, plan, &old).await?;
-            let (sealed, _) = seal_plan(&ctx, plan, &new).await?;
+            let old = opening_keys("old-base-key", &old_base_key_hex, &old_base_key_file)?;
+            let new = sealing_key(
+                "new-base-key",
+                new_base_key_hex.as_deref(),
+                new_base_key_file.as_deref(),
+            )?;
+            let done = reseal_plan(&ctx, plan, &old, &new, first_use.as_deref()).await?;
             Ok(format!(
-                "resealed: {unsealed} claim(s) unsealed under the old key, {sealed} re-sealed \
-                 under the new one"
+                "resealed {} claim(s) under the active epoch; {} were already sealed under it, \
+                 and {} left open by an earlier run were sealed first",
+                done.resealed, done.already_current, done.finished
             ))
         }
     }
@@ -374,21 +457,266 @@ async fn decode<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&body).map_err(|e| format!("{url}: unexpected response shape: {e}"))
 }
 
-/// Seal every page of a plan.
-async fn seal_plan(ctx: &Ctx, plan: Uuid, base_key: &[u8; 32]) -> Result<(usize, usize), String> {
+/// How many claims a re-seal opens at once. Smaller than a manifest page can be,
+/// because it bounds what is in plaintext on the server if the run stops.
+const RESEAL_PAGE: usize = 50;
+
+/// What a re-seal did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Resealed {
+    /// Claims moved from an older epoch to the active one.
+    resealed: usize,
+    /// Claims that were bound to the active epoch already.
+    already_current: usize,
+    /// Claims an earlier run had opened and not sealed.
+    finished: usize,
+}
+
+/// What one walk of the seal manifest did.
+#[derive(Debug, Default)]
+struct Sealed {
+    /// Claims this walk sealed.
+    committed: usize,
+    /// Claims that carried ciphertext already.
+    already: usize,
+    /// Every claim it posted: each carries ciphertext now.
+    claims: BTreeSet<Uuid>,
+}
+
+/// `ids`, comma separated, for a message.
+fn listed<'a>(ids: impl IntoIterator<Item = &'a Uuid>) -> String {
+    ids.into_iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Refuse a sealing key that is not the active epoch's, before it seals anything.
+///
+/// The epoch must match, the key must open a ciphertext the group already holds at
+/// that epoch, and where there is none `first_use` must be the key's fingerprint.
+async fn check_sealing_key(
+    ctx: &Ctx,
+    plan: Uuid,
+    key: &EpochKey,
+    first_use: Option<&str>,
+) -> Result<(), String> {
+    let page: UnsealManifest = ctx
+        .get(&manifest_path(plan, "unseal-manifest", None, "limit=1"))
+        .await?;
+    let waiting = if page.left_open.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". {} claim(s) an earlier re-seal opened are still in plaintext on the server",
+            page.left_open.len()
+        )
+    };
+    let active = page
+        .active_epoch
+        .ok_or("the target group has no active key epoch to seal under; nothing was sealed")?;
+    if active != key.epoch_i32()? {
+        return Err(format!(
+            "the key given is for epoch {}, and the group's active epoch is {active}; nothing was \
+             sealed{waiting}",
+            key.epoch
+        ));
+    }
+    let fingerprint = base_key_fingerprint(&key.base_key, key.epoch);
+    if first_use.is_some_and(|given| !given.trim().eq_ignore_ascii_case(&fingerprint)) {
+        return Err(format!(
+            "the key given for epoch {} has the fingerprint {fingerprint}, not the one --first-use \
+             names; nothing was sealed{waiting}",
+            key.epoch
+        ));
+    }
+    match &page.key_check {
+        Some(held) => open_sealed(
+            &held.content_ct_b64,
+            &derive_epoch_key(&key.base_key, key.epoch),
+            held.claim_id,
+            key.epoch,
+            FieldTag::Content,
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "the key given for epoch {} does not open what the group already sealed at that \
+                 epoch, so nothing was sealed{waiting}: {e}",
+                key.epoch
+            )
+        }),
+        None if first_use.is_some() => Ok(()),
+        None => Err(format!(
+            "nothing is sealed at epoch {} yet, so there is no ciphertext to try this key on, and \
+             text sealed under a mistyped key cannot be read again. The key given has the \
+             fingerprint {fingerprint}: if `epigraph-group` printed the same one when it made or \
+             unwrapped the key, add `--first-use {fingerprint}`. Nothing was sealed{waiting}",
+            key.epoch
+        )),
+    }
+}
+
+/// Move a plan's claims from the epochs they are sealed under to the active one.
+///
+/// # At most one page is open at a time
+///
+/// Between a claim's unseal and its seal its plaintext is on the server. That
+/// cannot be avoided, because the server cannot transcode a ciphertext it cannot
+/// read; what can be is opening the whole plan before sealing any of it. Each
+/// page is opened and sealed before the next is read.
+///
+/// # Nothing is opened that could not be sealed again
+///
+/// The server says so with every page (`seal_refusal`), and it is read before
+/// the page is opened. The page is also decrypted in full before it is posted,
+/// so a wrong or missing old key opens nothing.
+///
+/// # A rotation in the middle stops it
+///
+/// Every page is sealed at the epoch the new key belongs to, or not at all. The
+/// next run takes the newer epoch's key as the new one, and this one's with the
+/// old ones.
+///
+/// # A run that stopped is finished by running it again
+///
+/// The first step seals what an earlier re-seal opened and did not seal, and only
+/// that: a claim an admin unsealed for good stays open. A claim already bound to the
+/// active epoch is passed over.
+///
+/// # A claim left open is an error
+///
+/// The run fails, naming the claims, when it sealed fewer than it opened, and
+/// when the server still holds a claim an earlier run of this plan opened.
+async fn reseal_plan(
+    ctx: &Ctx,
+    plan: Uuid,
+    old_keys: &Keyring,
+    new_key: &EpochKey,
+    first_use: Option<&str>,
+) -> Result<Resealed, String> {
+    check_sealing_key(ctx, plan, new_key, first_use).await?;
+    let mut done = Resealed::default();
     let mut cursor: Option<Uuid> = None;
-    let (mut committed, mut already) = (0usize, 0usize);
+    // Before anything can refuse the run: these are open now, and whether the
+    // claims still sealed could be sealed again does not change that.
+    done.finished = seal_plan(ctx, plan, new_key, true).await?.committed;
+    loop {
+        let path = manifest_path(
+            plan,
+            "unseal-manifest",
+            cursor,
+            &format!("limit={RESEAL_PAGE}"),
+        );
+        let page: UnsealManifest = ctx.get(&path).await?;
+        if let Some(reason) = &page.seal_refusal {
+            return Err(format!(
+                "the server would not seal these claims again, so none of them was opened: \
+                 {reason}. {} claim(s) were re-sealed before this",
+                done.resealed
+            ));
+        }
+        let active = page.active_epoch.ok_or(
+            "the target group has no active key epoch to re-seal under; nothing was opened",
+        )?;
+        if active != new_key.epoch_i32()? {
+            return Err(format!(
+                "the group's active epoch is now {active}, and the new key is for epoch {}; no \
+                 claim was left open by this run. {} claim(s) were re-sealed before this",
+                new_key.epoch, done.resealed
+            ));
+        }
+        let stale: Vec<&UnsealManifestEntry> =
+            page.items.iter().filter(|i| i.epoch != active).collect();
+        done.already_current += page.items.len() - stale.len();
+        if !stale.is_empty() {
+            let opened = stale.len();
+            let body = open_items(old_keys, &stale, true)?;
+            // From this request on, an error leaves the page possibly open: a
+            // response can be lost after the server has applied the commit.
+            let resealed = async {
+                post_unseal(ctx, plan, &body).await?;
+                seal_plan(ctx, plan, new_key, true).await
+            };
+            let sealed = resealed.await.map_err(|e| {
+                format!(
+                    "{e}. Up to {opened} claim(s) of this plan may now be in plaintext on the \
+                     server, readable by the group: run the re-seal again to seal them, with the \
+                     active epoch's key as the new one"
+                )
+            })?;
+            let left: Vec<&Uuid> = stale
+                .iter()
+                .map(|i| &i.claim_id)
+                .filter(|id| !sealed.claims.contains(id))
+                .collect();
+            if !left.is_empty() {
+                return Err(format!(
+                    "{} of the {opened} claim(s) just opened were not sealed again and are in \
+                     plaintext on the server: {}. The server no longer serves them to this plan; \
+                     check who owns them",
+                    left.len(),
+                    listed(left)
+                ));
+            }
+            done.resealed += sealed.committed;
+        }
+
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+
+    let end: UnsealManifest = ctx
+        .get(&manifest_path(plan, "unseal-manifest", None, "limit=1"))
+        .await?;
+    if !end.left_open.is_empty() {
+        return Err(format!(
+            "re-sealed {} claim(s), but {} that an earlier re-seal of this plan opened are still \
+             in plaintext on the server: {}. The server no longer serves them to this plan; check \
+             who owns them",
+            done.resealed,
+            end.left_open.len(),
+            listed(&end.left_open)
+        ));
+    }
+    Ok(done)
+}
+
+/// Seal every page of a plan, or with `reseal_opened_only` just the claims a
+/// re-seal opened. A page the server serves for another epoch than the key's is
+/// refused before anything is encrypted.
+async fn seal_plan(
+    ctx: &Ctx,
+    plan: Uuid,
+    key: &EpochKey,
+    reseal_opened_only: bool,
+) -> Result<Sealed, String> {
+    let query = if reseal_opened_only {
+        "reseal_opened_only=true"
+    } else {
+        ""
+    };
+    let mut cursor: Option<Uuid> = None;
+    let mut done = Sealed::default();
+    let epoch = key.epoch;
+    let epoch_key = derive_epoch_key(&key.base_key, epoch);
 
     loop {
-        let path = manifest_path(plan, "seal-manifest", cursor);
+        let path = manifest_path(plan, "seal-manifest", cursor, query);
         let page: SealManifest = ctx.get(&path).await?;
         if page.items.is_empty() {
             break;
         }
-        let epoch = u32::try_from(page.epoch)
-            .map_err(|_| format!("the server reported a negative epoch: {}", page.epoch))?;
+        if page.epoch != key.epoch_i32()? {
+            return Err(format!(
+                "the group's active epoch is {}, and the key given is for epoch {epoch}; this page \
+                 was not sealed",
+                page.epoch
+            ));
+        }
         let pad_to = pad_bucket(page.pad_to)?;
-        let epoch_key = derive_epoch_key(base_key, epoch);
 
         let mut items = Vec::with_capacity(page.items.len());
         for item in &page.items {
@@ -468,17 +796,20 @@ async fn seal_plan(ctx: &Ctx, plan: Uuid, base_key: &[u8; 32]) -> Result<(usize,
             });
         }
 
+        let posted: Vec<Uuid> = items.iter().map(|i| i.claim_id).collect();
         let resp: CommitResponse = ctx
             .post(
                 &format!("/api/v1/admin/privatization/plans/{plan}/seal-commit"),
                 &SealCommitRequest {
                     manifest_digest: page.manifest_digest,
+                    epoch: key.epoch_i32()?,
                     items,
                 },
             )
             .await?;
-        committed += resp.committed;
-        already += resp.already_done;
+        done.committed += resp.committed;
+        done.already += resp.already_done;
+        done.claims.extend(posted);
 
         // The cursor advances even when the whole page was `already_done`, so a
         // re-run walks to the end instead of looping on the first page.
@@ -487,121 +818,23 @@ async fn seal_plan(ctx: &Ctx, plan: Uuid, base_key: &[u8; 32]) -> Result<(usize,
             None => break,
         }
     }
-    Ok((committed, already))
+    Ok(done)
 }
 
 /// Unseal every page of a plan.
-async fn unseal_plan(ctx: &Ctx, plan: Uuid, base_key: &[u8; 32]) -> Result<(usize, usize), String> {
+async fn unseal_plan(ctx: &Ctx, plan: Uuid, keys: &Keyring) -> Result<(usize, usize), String> {
     let mut cursor: Option<Uuid> = None;
     let (mut committed, mut already) = (0usize, 0usize);
 
     loop {
-        let path = manifest_path(plan, "unseal-manifest", cursor);
+        let path = manifest_path(plan, "unseal-manifest", cursor, "");
         let page: UnsealManifest = ctx.get(&path).await?;
         if page.items.is_empty() {
             break;
         }
 
-        let mut items = Vec::with_capacity(page.items.len());
-        for item in &page.items {
-            // THE ROW'S OWN EPOCH, not the group's active one. A rotation
-            // retires an epoch without re-encrypting anything, so a sealed row
-            // outlives the epoch it was sealed under and deriving from the
-            // active epoch would fail the GCM tag on every row.
-            let epoch = u32::try_from(item.epoch)
-                .map_err(|_| format!("claim {} reports a negative epoch", item.claim_id))?;
-            let pad_to = pad_bucket(item.pad_to)?;
-            let epoch_key = derive_epoch_key(base_key, epoch);
-
-            let content = String::from_utf8(open_field(
-                &item.content_ct_b64,
-                &epoch_key,
-                item.claim_id,
-                epoch,
-                FieldTag::Content,
-                pad_to,
-            )?)
-            .map_err(|e| format!("claim {}: content is not UTF-8: {e}", item.claim_id))?;
-
-            let labels: Vec<String> = match &item.labels_ct_b64 {
-                Some(ct) => open_json(
-                    ct,
-                    &epoch_key,
-                    item.claim_id,
-                    epoch,
-                    FieldTag::Labels,
-                    pad_to,
-                )?,
-                None => Vec::new(),
-            };
-            let properties: serde_json::Value = match &item.properties_ct_b64 {
-                Some(ct) => open_json(
-                    ct,
-                    &epoch_key,
-                    item.claim_id,
-                    epoch,
-                    FieldTag::Properties,
-                    pad_to,
-                )?,
-                None => serde_json::json!({}),
-            };
-
-            let mut versions = Vec::with_capacity(item.versions.len());
-            for v in &item.versions {
-                versions.push(UnsealCommitVersion {
-                    id: v.id,
-                    content: String::from_utf8(open_field(
-                        &v.ct_b64,
-                        &epoch_key,
-                        v.id,
-                        epoch,
-                        FieldTag::VersionContent,
-                        pad_to,
-                    )?)
-                    .map_err(|e| format!("version {}: content is not UTF-8: {e}", v.id))?,
-                });
-            }
-
-            let mut evidence = Vec::with_capacity(item.evidence.len());
-            for e in &item.evidence {
-                evidence.push(UnsealCommitEvidence {
-                    id: e.id,
-                    raw_content: open_json(
-                        &e.ct_b64,
-                        &epoch_key,
-                        e.id,
-                        epoch,
-                        FieldTag::EvidenceContent,
-                        pad_to,
-                    )?,
-                    properties: open_json(
-                        &e.props_ct_b64,
-                        &epoch_key,
-                        e.id,
-                        epoch,
-                        FieldTag::EvidenceProperties,
-                        pad_to,
-                    )?,
-                });
-            }
-
-            items.push(UnsealCommitEntry {
-                content_hash_b64: b64(blake3::hash(content.as_bytes()).as_bytes()),
-                claim_id: item.claim_id,
-                content,
-                labels,
-                properties,
-                versions,
-                evidence,
-            });
-        }
-
-        let resp: CommitResponse = ctx
-            .post(
-                &format!("/api/v1/admin/privatization/plans/{plan}/unseal-commit"),
-                &UnsealCommitRequest { items },
-            )
-            .await?;
+        let body = open_items(keys, &page.items.iter().collect::<Vec<_>>(), false)?;
+        let resp = post_unseal(ctx, plan, &body).await?;
         committed += resp.committed;
         already += resp.already_done;
 
@@ -611,6 +844,140 @@ async fn unseal_plan(ctx: &Ctx, plan: Uuid, base_key: &[u8; 32]) -> Result<(usiz
         }
     }
     Ok((committed, already))
+}
+
+/// Decrypt `entries` into the commit that restores them. Asks the server nothing.
+fn open_items(
+    keys: &Keyring,
+    entries: &[&UnsealManifestEntry],
+    reseal: bool,
+) -> Result<UnsealCommitRequest, String> {
+    let missing: BTreeSet<i32> = entries
+        .iter()
+        .map(|i| i.epoch)
+        .filter(|e| !u32::try_from(*e).is_ok_and(|e| keys.contains_key(&e)))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "this page holds claims sealed at epoch(s) {}, and no key was given for them; none of \
+             it was opened",
+            missing
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let mut items = Vec::with_capacity(entries.len());
+    for item in entries {
+        // THE ROW'S OWN EPOCH, not the group's active one. A rotation
+        // retires an epoch without re-encrypting anything, so a sealed row
+        // outlives the epoch it was sealed under and deriving from the
+        // active epoch would fail the GCM tag on every row.
+        let epoch = u32::try_from(item.epoch)
+            .map_err(|_| format!("claim {} reports a negative epoch", item.claim_id))?;
+        let pad_to = pad_bucket(item.pad_to)?;
+        let epoch_key = derive_epoch_key(&keys[&epoch], epoch);
+
+        let content = String::from_utf8(open_field(
+            &item.content_ct_b64,
+            &epoch_key,
+            item.claim_id,
+            epoch,
+            FieldTag::Content,
+            pad_to,
+        )?)
+        .map_err(|e| format!("claim {}: content is not UTF-8: {e}", item.claim_id))?;
+
+        let labels: Vec<String> = match &item.labels_ct_b64 {
+            Some(ct) => open_json(
+                ct,
+                &epoch_key,
+                item.claim_id,
+                epoch,
+                FieldTag::Labels,
+                pad_to,
+            )?,
+            None => Vec::new(),
+        };
+        let properties: serde_json::Value = match &item.properties_ct_b64 {
+            Some(ct) => open_json(
+                ct,
+                &epoch_key,
+                item.claim_id,
+                epoch,
+                FieldTag::Properties,
+                pad_to,
+            )?,
+            None => serde_json::json!({}),
+        };
+
+        let mut versions = Vec::with_capacity(item.versions.len());
+        for v in &item.versions {
+            versions.push(UnsealCommitVersion {
+                id: v.id,
+                content: String::from_utf8(open_field(
+                    &v.ct_b64,
+                    &epoch_key,
+                    v.id,
+                    epoch,
+                    FieldTag::VersionContent,
+                    pad_to,
+                )?)
+                .map_err(|e| format!("version {}: content is not UTF-8: {e}", v.id))?,
+            });
+        }
+
+        let mut evidence = Vec::with_capacity(item.evidence.len());
+        for e in &item.evidence {
+            evidence.push(UnsealCommitEvidence {
+                id: e.id,
+                raw_content: open_json(
+                    &e.ct_b64,
+                    &epoch_key,
+                    e.id,
+                    epoch,
+                    FieldTag::EvidenceContent,
+                    pad_to,
+                )?,
+                properties: open_json(
+                    &e.props_ct_b64,
+                    &epoch_key,
+                    e.id,
+                    epoch,
+                    FieldTag::EvidenceProperties,
+                    pad_to,
+                )?,
+            });
+        }
+
+        items.push(UnsealCommitEntry {
+            content_hash_b64: b64(blake3::hash(content.as_bytes()).as_bytes()),
+            claim_id: item.claim_id,
+            epoch: item.epoch,
+            ciphertext_digest: item.ciphertext_digest.clone(),
+            content,
+            labels,
+            properties,
+            versions,
+            evidence,
+        });
+    }
+
+    Ok(UnsealCommitRequest { reseal, items })
+}
+
+/// Post one unseal-commit.
+async fn post_unseal(
+    ctx: &Ctx,
+    plan: Uuid,
+    body: &UnsealCommitRequest,
+) -> Result<CommitResponse, String> {
+    ctx.post(
+        &format!("/api/v1/admin/privatization/plans/{plan}/unseal-commit"),
+        body,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -654,18 +1021,29 @@ fn open_field(
     field: FieldTag,
     pad_to: u32,
 ) -> Result<Vec<u8>, String> {
+    let padded = open_sealed(ct_b64, epoch_key, entity_id, epoch, field)?;
+    unpad(&padded, pad_to).map_err(|e| format!("unpadding {field:?} for {entity_id}: {e}"))
+}
+
+/// Decrypt one field and leave its padding on.
+fn open_sealed(
+    ct_b64: &str,
+    epoch_key: &[u8; 32],
+    entity_id: Uuid,
+    epoch: u32,
+    field: FieldTag,
+) -> Result<Vec<u8>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(ct_b64)
         .map_err(|e| format!("{field:?} for {entity_id} is not base64: {e}"))?;
     let payload = EncryptedPayload::from_bytes(&bytes)
         .map_err(|e| format!("{field:?} for {entity_id} is malformed: {e}"))?;
-    let padded = decrypt_content(&payload, epoch_key, entity_id, epoch, field).map_err(|e| {
+    decrypt_content(&payload, epoch_key, entity_id, epoch, field).map_err(|e| {
         format!(
             "decrypting {field:?} for {entity_id} at epoch {epoch} failed: {e}. A wrong base key, \
              a wrong epoch or a tampered row all land here"
         )
-    })?;
-    unpad(&padded, pad_to).map_err(|e| format!("unpadding {field:?} for {entity_id}: {e}"))
+    })
 }
 
 /// [`open_field`] parsed back out of JSON.
@@ -689,10 +1067,19 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn manifest_path(plan: Uuid, endpoint: &str, cursor: Option<Uuid>) -> String {
-    match cursor {
-        Some(c) => format!("/api/v1/admin/privatization/plans/{plan}/{endpoint}?cursor={c}"),
-        None => format!("/api/v1/admin/privatization/plans/{plan}/{endpoint}"),
+/// `query` is appended as it is; empty adds nothing.
+fn manifest_path(plan: Uuid, endpoint: &str, cursor: Option<Uuid>, query: &str) -> String {
+    let cursor = cursor.map(|c| format!("cursor={c}"));
+    let params: Vec<&str> = cursor
+        .as_deref()
+        .into_iter()
+        .chain((!query.is_empty()).then_some(query))
+        .collect();
+    let path = format!("/api/v1/admin/privatization/plans/{plan}/{endpoint}");
+    if params.is_empty() {
+        path
+    } else {
+        format!("{path}?{}", params.join("&"))
     }
 }
 
@@ -712,27 +1099,92 @@ fn pad_bucket(pad_to: i32) -> Result<u32, String> {
     Ok(value)
 }
 
-/// Read the group base key from a flag or a file.
-fn load_base_key(
-    hex_arg: Option<&str>,
-    file: Option<&std::path::Path>,
-) -> Result<[u8; 32], String> {
+/// A base key and the epoch it belongs to.
+struct EpochKey {
+    epoch: u32,
+    base_key: [u8; 32],
+}
+
+impl EpochKey {
+    /// The epoch as the API writes it.
+    fn epoch_i32(&self) -> Result<i32, String> {
+        i32::try_from(self.epoch).map_err(|_| format!("epoch {} is out of range", self.epoch))
+    }
+}
+
+/// The base keys that open content, by epoch.
+type Keyring = BTreeMap<u32, [u8; 32]>;
+
+/// Read the one key content is sealed under, from `--<flag>-hex` or
+/// `--<flag>-file`.
+fn sealing_key(flag: &str, hex_arg: Option<&str>, file: Option<&str>) -> Result<EpochKey, String> {
     match (hex_arg, file) {
-        (Some(h), None) => parse_base_key(h),
-        (None, Some(p)) => {
-            let contents = std::fs::read_to_string(p)
-                .map_err(|e| format!("reading the base key from {}: {e}", p.display()))?;
-            parse_base_key(contents.trim())
-        }
-        (None, None) => Err(
-            "supply the group base key with --base-key-hex or --base-key-file. The server does \
-             not have it and cannot supply it"
-                .to_string(),
-        ),
-        (Some(_), Some(_)) => {
-            Err("give the base key once: --base-key-hex or --base-key-file".to_string())
+        (Some(h), None) => key_from_hex(flag, h),
+        (None, Some(f)) => key_from_file(flag, f),
+        (None, None) => Err(no_key(flag)),
+        (Some(_), Some(_)) => Err(format!(
+            "give the base key once: --{flag}-hex or --{flag}-file"
+        )),
+    }
+}
+
+/// Read every key given to open content with.
+fn opening_keys(flag: &str, hex_args: &[String], files: &[String]) -> Result<Keyring, String> {
+    let mut keys = Keyring::new();
+    let given = hex_args
+        .iter()
+        .map(|h| key_from_hex(flag, h))
+        .chain(files.iter().map(|f| key_from_file(flag, f)));
+    for key in given {
+        let EpochKey { epoch, base_key } = key?;
+        if keys.insert(epoch, base_key).is_some_and(|k| k != base_key) {
+            return Err(format!(
+                "two different base keys were given for epoch {epoch}"
+            ));
         }
     }
+    if keys.is_empty() {
+        return Err(no_key(flag));
+    }
+    Ok(keys)
+}
+
+fn no_key(flag: &str) -> String {
+    format!(
+        "supply the group base key and its epoch with --{flag}-hex EPOCH=HEX or --{flag}-file \
+         EPOCH=PATH. The server does not have it and cannot supply it"
+    )
+}
+
+fn key_from_hex(flag: &str, arg: &str) -> Result<EpochKey, String> {
+    let (epoch, hex_str) = split_epoch(&format!("--{flag}-hex"), "HEX", arg)?;
+    Ok(EpochKey {
+        epoch,
+        base_key: parse_base_key(hex_str)?,
+    })
+}
+
+fn key_from_file(flag: &str, arg: &str) -> Result<EpochKey, String> {
+    let (epoch, path) = split_epoch(&format!("--{flag}-file"), "PATH", arg)?;
+    let contents = std::fs::read_to_string(path)
+        .map_err(|e| format!("reading the base key from {path}: {e}"))?;
+    Ok(EpochKey {
+        epoch,
+        base_key: parse_base_key(&contents)?,
+    })
+}
+
+/// Split `EPOCH=REST`. The message never repeats the argument, which may be a key.
+fn split_epoch<'a>(flag: &str, rest: &str, arg: &'a str) -> Result<(u32, &'a str), String> {
+    arg.split_once('=')
+        .and_then(|(epoch, value)| Some((epoch.trim().parse::<u32>().ok()?, value)))
+        .filter(|(epoch, _)| i32::try_from(*epoch).is_ok())
+        .ok_or_else(|| {
+            format!(
+                "{flag} (or its variable) takes EPOCH={rest}, the epoch number the key belongs to \
+                 first: `epigraph-group` prints it with the key"
+            )
+        })
 }
 
 fn parse_base_key(hex_str: &str) -> Result<[u8; 32], String> {
@@ -801,5 +1253,532 @@ mod tests {
         assert!(parse_base_key("00").is_err());
         assert!(parse_base_key("zz").is_err());
         assert_eq!(parse_base_key(&"ab".repeat(32)).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn a_base_key_is_read_with_its_epoch_from_a_flag_or_a_file() {
+        let path = std::env::temp_dir().join(format!("privatize-key-{}", Uuid::new_v4()));
+        std::fs::write(&path, format!("{}\n", "cd".repeat(32))).unwrap();
+        let file = format!("4={}", path.display());
+        let hex = format!("3={}", "ab".repeat(32));
+
+        let key = sealing_key("base-key", None, Some(&file)).ok().unwrap();
+        assert_eq!((key.epoch, key.base_key), (4, [0xcd; 32]));
+        let key = sealing_key("base-key", Some(&hex), None).ok().unwrap();
+        assert_eq!((key.epoch, key.base_key), (3, [0xab; 32]));
+        let missing = sealing_key("base-key", None, None).err().unwrap();
+        assert!(
+            missing.contains("--base-key-hex") && missing.contains("--base-key-file"),
+            "{missing}"
+        );
+        assert!(sealing_key("base-key", Some(&hex), Some(&file)).is_err());
+
+        // Several, from both; one epoch has one key.
+        let keys = opening_keys(
+            "old-base-key",
+            std::slice::from_ref(&hex),
+            std::slice::from_ref(&file),
+        )
+        .unwrap();
+        assert_eq!(
+            keys,
+            Keyring::from([(3, [0xab; 32]), (4, [0xcd; 32])]),
+            "each key at its own epoch"
+        );
+        let other = format!("3={}", "ef".repeat(32));
+        let err = opening_keys("old-base-key", &[hex.clone(), other], &[]).unwrap_err();
+        assert!(err.contains("epoch 3"), "{err}");
+        assert!(opening_keys("old-base-key", &[hex.clone(), hex], &[]).is_ok());
+        assert!(opening_keys("old-base-key", &[], &[]).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A key without its epoch is refused, and the message does not repeat it.
+    #[test]
+    fn a_key_given_without_its_epoch_is_refused_unprinted() {
+        let bare = "ab".repeat(32);
+        for arg in [bare.clone(), format!("x={bare}"), format!("-1={bare}")] {
+            let err = sealing_key("base-key", Some(&arg), None).err().unwrap();
+            assert!(err.contains("EPOCH=HEX"), "{err}");
+            assert!(!err.contains("abab"), "{err}");
+        }
+    }
+
+    #[test]
+    fn reseal_takes_each_key_from_a_file() {
+        let plan = Uuid::nil().to_string();
+        let common = [
+            "epigraph-privatize",
+            "--api",
+            "http://localhost",
+            "--token",
+            "t",
+            "reseal",
+            "--plan",
+            &plan,
+        ];
+        let cli = Cli::try_parse_from(common.iter().copied().chain([
+            "--old-base-key-file",
+            "0=/older",
+            "--old-base-key-file",
+            "1=/old",
+            "--new-base-key-file",
+            "2=/new",
+        ]))
+        .expect("every key from a file");
+        let Command::Reseal {
+            old_base_key_file,
+            new_base_key_file,
+            ..
+        } = cli.command
+        else {
+            panic!("not a reseal");
+        };
+        assert_eq!(old_base_key_file, ["0=/older", "1=/old"]);
+        assert_eq!(new_base_key_file.as_deref(), Some("2=/new"));
+        let both = Cli::try_parse_from(common.iter().copied().chain([
+            "--new-base-key-hex",
+            "2=ab",
+            "--new-base-key-file",
+            "2=/k",
+        ]));
+        assert_eq!(
+            both.map(|_| ()).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "the new key given twice"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The re-seal, against a server that holds one plan.
+    // -----------------------------------------------------------------------
+
+    const OLD: [u8; 32] = [1; 32];
+    const NEW: [u8; 32] = [2; 32];
+
+    fn old_keys() -> Keyring {
+        Keyring::from([(0, OLD)])
+    }
+
+    fn new_key() -> EpochKey {
+        EpochKey {
+            epoch: 1,
+            base_key: NEW,
+        }
+    }
+
+    /// `reseal_plan` from epoch 0 to epoch 1, with the new key's fingerprint given.
+    async fn reseal(ctx: &Ctx) -> Result<Resealed, String> {
+        let name = base_key_fingerprint(&NEW, 1);
+        reseal_plan(ctx, Uuid::nil(), &old_keys(), &new_key(), Some(&name)).await
+    }
+
+    /// One claim as the fake server holds it: its text, or its ciphertext and
+    /// the epoch that made it.
+    #[derive(Clone)]
+    enum Held {
+        Open(String),
+        Sealed { epoch: i32, ct_b64: String },
+    }
+
+    /// The half of the server a re-seal talks to.
+    #[derive(Default)]
+    struct Plan {
+        claims: std::collections::BTreeMap<Uuid, Held>,
+        active_epoch: i32,
+        refusal: Option<String>,
+        /// Refuse the n-th seal-commit from now (0 = the next), once.
+        fail_seal_in: Option<usize>,
+        /// Claims another group owns once they are open: neither manifest says
+        /// anything of them.
+        moved: BTreeSet<Uuid>,
+        /// Claims the seal manifest leaves out once they are open, while the
+        /// unseal manifest still counts them as left open.
+        withheld: BTreeSet<Uuid>,
+        /// The most claims that were in plaintext at one time.
+        most_open: usize,
+        unseal_commits: usize,
+        /// Make this the active epoch right after the next unseal-commit.
+        rotate_after_unseal: Option<i32>,
+    }
+
+    impl Plan {
+        fn open(&self) -> usize {
+            self.claims
+                .values()
+                .filter(|h| matches!(h, Held::Open(_)))
+                .count()
+        }
+    }
+
+    type Shared = std::sync::Arc<std::sync::Mutex<Plan>>;
+    type Params = axum::extract::Query<std::collections::HashMap<String, String>>;
+
+    fn page_of(q: &Params, matching: Vec<Uuid>, default: usize) -> (Vec<Uuid>, Option<Uuid>) {
+        let after = q.get("cursor").map(|c| c.parse::<Uuid>().unwrap());
+        let limit = q.get("limit").map_or(default, |l| l.parse().unwrap());
+        let ids: Vec<Uuid> = matching
+            .into_iter()
+            .filter(|id| after.is_none_or(|a| *id > a))
+            .take(limit)
+            .collect();
+        let next = (ids.len() == limit).then(|| *ids.last().unwrap());
+        (ids, next)
+    }
+
+    async fn seal_manifest(
+        axum::extract::State(plan): axum::extract::State<Shared>,
+        q: Params,
+    ) -> axum::Json<serde_json::Value> {
+        let plan = plan.lock().unwrap();
+        assert_eq!(
+            q.get("reseal_opened_only").map(String::as_str),
+            Some("true"),
+            "a re-seal reads only the claims it opened"
+        );
+        let open = |h: &Held| match h {
+            Held::Open(text) => Some(text.clone()),
+            Held::Sealed { .. } => None,
+        };
+        let matching = plan
+            .claims
+            .iter()
+            .filter(|(id, h)| {
+                open(h).is_some() && !plan.moved.contains(*id) && !plan.withheld.contains(*id)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let (ids, next) = page_of(&q, matching, 100);
+        axum::Json(serde_json::json!({
+            "epoch": plan.active_epoch,
+            "pad_to": 256,
+            "manifest_digest": "d",
+            "next_cursor": next,
+            "items": ids.iter().map(|id| serde_json::json!({
+                "claim_id": id,
+                "content": open(&plan.claims[id]),
+                "labels": [], "properties": {}, "versions": [], "evidence": [],
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
+    async fn seal_commit(
+        axum::extract::State(plan): axum::extract::State<Shared>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+        let mut plan = plan.lock().unwrap();
+        match plan.fail_seal_in {
+            Some(0) => {
+                plan.fail_seal_in = None;
+                return Err((axum::http::StatusCode::CONFLICT, "stale digest".into()));
+            }
+            Some(n) => plan.fail_seal_in = Some(n - 1),
+            None => {}
+        }
+        let epoch =
+            i32::try_from(body["epoch"].as_i64().expect("the commit names its epoch")).unwrap();
+        if epoch != plan.active_epoch {
+            return Err((axum::http::StatusCode::CONFLICT, "another epoch".into()));
+        }
+        let items = body["items"].as_array().unwrap();
+        for item in items {
+            plan.claims.insert(
+                item["claim_id"].as_str().unwrap().parse().unwrap(),
+                Held::Sealed {
+                    epoch,
+                    ct_b64: item["content_ct_b64"].as_str().unwrap().to_string(),
+                },
+            );
+        }
+        Ok(axum::Json(
+            serde_json::json!({"committed": items.len(), "already_done": 0}),
+        ))
+    }
+
+    async fn unseal_manifest(
+        axum::extract::State(plan): axum::extract::State<Shared>,
+        q: Params,
+    ) -> axum::Json<serde_json::Value> {
+        let plan = plan.lock().unwrap();
+        let matching = plan
+            .claims
+            .iter()
+            .filter(|(_, h)| matches!(h, Held::Sealed { .. }))
+            .map(|(id, _)| *id)
+            .collect();
+        let (ids, next) = page_of(&q, matching, 100);
+        let items: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let Held::Sealed { epoch, ct_b64 } = &plan.claims[id] else {
+                    unreachable!("filtered above");
+                };
+                serde_json::json!({
+                    "claim_id": id, "epoch": epoch, "pad_to": 256,
+                    "ciphertext_digest": ct_b64,
+                    "content_ct_b64": ct_b64,
+                    "labels_ct_b64": null, "properties_ct_b64": null,
+                    "versions": [], "evidence": [],
+                })
+            })
+            .collect();
+        axum::Json(serde_json::json!({
+            "next_cursor": next,
+            "active_epoch": plan.active_epoch,
+            "seal_refusal": plan.refusal,
+            "key_check": plan.claims.iter().find_map(|(id, h)| match h {
+                Held::Sealed { epoch, ct_b64 } if *epoch == plan.active_epoch => {
+                    Some(serde_json::json!({"claim_id": id, "content_ct_b64": ct_b64}))
+                }
+                _ => None,
+            }),
+            "left_open": plan.claims.iter()
+                .filter(|(id, h)| matches!(h, Held::Open(_)) && !plan.moved.contains(*id))
+                .map(|(id, _)| id).collect::<Vec<_>>(),
+            "items": items,
+        }))
+    }
+
+    async fn unseal_commit(
+        axum::extract::State(plan): axum::extract::State<Shared>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::Json<serde_json::Value> {
+        let mut plan = plan.lock().unwrap();
+        assert_eq!(body["reseal"], true, "a re-seal says that it is one");
+        let items = body["items"].as_array().unwrap();
+        for item in items {
+            let id: Uuid = item["claim_id"].as_str().unwrap().parse().unwrap();
+            let Held::Sealed { epoch, ct_b64 } = &plan.claims[&id] else {
+                panic!("{id} is open already");
+            };
+            assert_eq!(item["epoch"], *epoch, "the entry names its ciphertext");
+            assert_eq!(item["ciphertext_digest"], *ct_b64);
+            let text = item["content"].as_str().unwrap().to_string();
+            plan.claims.insert(id, Held::Open(text));
+        }
+        plan.unseal_commits += 1;
+        if let Some(epoch) = plan.rotate_after_unseal.take() {
+            plan.active_epoch = epoch;
+        }
+        plan.most_open = plan.most_open.max(plan.open());
+        axum::Json(serde_json::json!({"committed": items.len(), "already_done": 0}))
+    }
+
+    /// Serve `count` claims sealed under `OLD` at epoch 0, with epoch 1 active.
+    async fn serve(count: usize) -> (Ctx, Shared) {
+        let mut plan = Plan {
+            active_epoch: 1,
+            ..Plan::default()
+        };
+        let key = derive_epoch_key(&OLD, 0);
+        for n in 0..count {
+            let id = Uuid::new_v4();
+            let text = format!("claim {n}");
+            let ct = seal_field(text.as_bytes(), &key, id, 0, FieldTag::Content, 256).unwrap();
+            plan.claims.insert(
+                id,
+                Held::Sealed {
+                    epoch: 0,
+                    ct_b64: b64(&ct),
+                },
+            );
+        }
+        let shared = Shared::new(std::sync::Mutex::new(plan));
+        let base = "/api/v1/admin/privatization/plans/:id";
+        let app = axum::Router::new()
+            .route(
+                &format!("{base}/seal-manifest"),
+                axum::routing::get(seal_manifest),
+            )
+            .route(
+                &format!("{base}/seal-commit"),
+                axum::routing::post(seal_commit),
+            )
+            .route(
+                &format!("{base}/unseal-manifest"),
+                axum::routing::get(unseal_manifest),
+            )
+            .route(
+                &format!("{base}/unseal-commit"),
+                axum::routing::post(unseal_commit),
+            )
+            .with_state(shared.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = Ctx {
+            client: reqwest::Client::new(),
+            api: format!("http://{}", listener.local_addr().unwrap()),
+            token: "t".to_string(),
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (ctx, shared)
+    }
+
+    /// Every claim is sealed at epoch 1 and opens under `NEW` to its own text.
+    fn assert_all_resealed(shared: &Shared, count: usize) {
+        let plan = shared.lock().unwrap();
+        let key = derive_epoch_key(&NEW, 1);
+        let mut texts: Vec<String> = plan
+            .claims
+            .iter()
+            .map(|(id, held)| {
+                let Held::Sealed { epoch, ct_b64 } = held else {
+                    panic!("claim {id} was left open");
+                };
+                assert_eq!(*epoch, 1);
+                String::from_utf8(open_field(ct_b64, &key, *id, 1, FieldTag::Content, 256).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        texts.sort();
+        let mut want: Vec<String> = (0..count).map(|n| format!("claim {n}")).collect();
+        want.sort();
+        assert_eq!(texts, want);
+    }
+
+    #[tokio::test]
+    async fn a_reseal_opens_one_page_at_a_time() {
+        let count = 2 * RESEAL_PAGE + 7;
+        let (ctx, shared) = serve(count).await;
+        let done = reseal(&ctx).await.unwrap();
+        assert_eq!(done.resealed, count);
+        assert_eq!((done.already_current, done.finished), (0, 0));
+        assert_all_resealed(&shared, count);
+        assert_eq!(shared.lock().unwrap().most_open, RESEAL_PAGE);
+
+        // Run again, there is nothing left to open.
+        let again = reseal(&ctx).await.unwrap();
+        assert_eq!((again.resealed, again.already_current), (0, count));
+        assert_eq!(shared.lock().unwrap().unseal_commits, 3);
+    }
+
+    #[tokio::test]
+    async fn a_reseal_the_server_would_refuse_opens_nothing() {
+        let (ctx, shared) = serve(3).await;
+        shared.lock().unwrap().refusal = Some("this preview expired".to_string());
+        let err = reseal(&ctx).await.unwrap_err();
+        assert!(err.contains("this preview expired"), "{err}");
+        assert_eq!(shared.lock().unwrap().unseal_commits, 0);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_old_key_opens_nothing() {
+        let (ctx, shared) = serve(3).await;
+        let name = base_key_fingerprint(&NEW, 1);
+        let wrong = Keyring::from([(0, [9; 32])]);
+        reseal_plan(&ctx, Uuid::nil(), &wrong, &new_key(), Some(&name))
+            .await
+            .unwrap_err();
+        assert_eq!(shared.lock().unwrap().unseal_commits, 0);
+    }
+
+    #[tokio::test]
+    async fn a_reseal_that_stopped_is_finished_by_running_it_again() {
+        let count = 2 * RESEAL_PAGE + 7;
+        let (ctx, shared) = serve(count).await;
+        // The second page is opened and its seal refused.
+        shared.lock().unwrap().fail_seal_in = Some(1);
+        let err = reseal(&ctx).await.unwrap_err();
+        assert!(err.contains("run the re-seal again"), "{err}");
+        assert_eq!(
+            shared.lock().unwrap().open(),
+            RESEAL_PAGE,
+            "one page is open"
+        );
+
+        let done = reseal(&ctx).await.unwrap();
+        assert_eq!(done.finished, RESEAL_PAGE);
+        assert_eq!(done.resealed, 7);
+        assert_all_resealed(&shared, count);
+        assert_eq!(shared.lock().unwrap().most_open, RESEAL_PAGE);
+    }
+
+    /// What a stopped run left open is sealed before anything can refuse the run.
+    #[tokio::test]
+    async fn a_refused_reseal_still_seals_what_an_earlier_run_left_open() {
+        let (ctx, shared) = serve(3).await;
+        shared.lock().unwrap().fail_seal_in = Some(0);
+        reseal(&ctx).await.unwrap_err();
+        assert_eq!(shared.lock().unwrap().open(), 3, "CALIBRATION");
+        shared.lock().unwrap().refusal = Some("a claim changed hands".to_string());
+        let err = reseal(&ctx).await.unwrap_err();
+        assert!(err.contains("a claim changed hands"), "{err}");
+        assert_eq!(shared.lock().unwrap().open(), 0);
+        assert_eq!(shared.lock().unwrap().unseal_commits, 1);
+    }
+
+    /// A claim that was opened and not sealed fails the run and is named, on the
+    /// run that opened it and on every later one until it is sealed.
+    #[tokio::test]
+    async fn a_reseal_that_leaves_a_claim_open_fails_and_names_it() {
+        let (ctx, shared) = serve(3).await;
+        let left = *shared.lock().unwrap().claims.keys().nth(1).unwrap();
+        shared.lock().unwrap().withheld.insert(left);
+        for run in ["first", "second"] {
+            let err = reseal(&ctx).await.expect_err(run);
+            assert!(err.contains(&left.to_string()), "{run}: {err}");
+            let plan = shared.lock().unwrap();
+            for id in plan.claims.keys().filter(|id| **id != left) {
+                assert!(!err.contains(&id.to_string()), "{run}: {err}");
+            }
+        }
+        shared.lock().unwrap().withheld.clear();
+        reseal(&ctx).await.unwrap();
+        assert_all_resealed(&shared, 3);
+    }
+
+    /// A claim that changes owner between its unseal and its seal is named by the
+    /// run that opened it: no later manifest speaks of it, so that run is the only
+    /// one that can. The next run has nothing left to do.
+    #[tokio::test]
+    async fn a_claim_that_moves_while_it_is_open_is_named_by_that_run() {
+        let (ctx, shared) = serve(3).await;
+        let left = *shared.lock().unwrap().claims.keys().nth(1).unwrap();
+        shared.lock().unwrap().moved.insert(left);
+        let err = reseal(&ctx).await.unwrap_err();
+        assert!(err.contains(&left.to_string()), "{err}");
+        assert!(err.contains("plaintext"), "{err}");
+        let again = reseal(&ctx).await.expect("nothing of this group is open");
+        assert_eq!((again.resealed, again.already_current), (0, 2));
+    }
+
+    /// A rotation between a page's unseal and its seal stops the run before the
+    /// retiring key seals anything at the newer epoch.
+    #[tokio::test]
+    async fn a_rotation_in_the_middle_of_a_reseal_stops_it() {
+        let (ctx, shared) = serve(3).await;
+        shared.lock().unwrap().rotate_after_unseal = Some(2);
+        let err = reseal(&ctx).await.unwrap_err();
+        assert!(err.contains("active epoch is 2"), "{err}");
+        assert_eq!(
+            shared.lock().unwrap().open(),
+            3,
+            "opened, and not mis-sealed"
+        );
+
+        // The next run takes the newer epoch's key.
+        let newest = EpochKey {
+            epoch: 2,
+            base_key: [3; 32],
+        };
+        let name = base_key_fingerprint(&newest.base_key, 2);
+        let keys = Keyring::from([(0, OLD), (1, NEW)]);
+        let done = reseal_plan(&ctx, Uuid::nil(), &keys, &newest, Some(&name))
+            .await
+            .unwrap();
+        assert_eq!(done.finished, 3);
+        assert_eq!(shared.lock().unwrap().open(), 0);
+    }
+
+    /// Every retired epoch a page holds needs its key before the page is opened.
+    #[tokio::test]
+    async fn a_reseal_without_a_key_for_an_epoch_names_it_and_opens_nothing() {
+        let (ctx, shared) = serve(3).await;
+        let name = base_key_fingerprint(&NEW, 1);
+        let keys = Keyring::from([(7, OLD)]);
+        let err = reseal_plan(&ctx, Uuid::nil(), &keys, &new_key(), Some(&name))
+            .await
+            .unwrap_err();
+        assert!(err.contains("epoch(s) 0"), "{err}");
+        assert_eq!(shared.lock().unwrap().unseal_commits, 0);
     }
 }
