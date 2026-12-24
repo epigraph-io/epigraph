@@ -1323,7 +1323,7 @@ mod tests {
     fn a_key_argument_that_cannot_be_read_is_not_repeated() {
         let key = "ab".repeat(32);
         let path = std::env::temp_dir().join(format!("privatize-bad-{}", Uuid::new_v4()));
-        std::fs::write(&path, format!("{key}\nQ")).unwrap();
+        std::fs::write(&path, format!("{key}QQ")).unwrap();
         let in_file = sealing_key("base-key", None, Some(&format!("3={}", path.display())));
         std::fs::remove_file(&path).unwrap();
         for (flag, err) in [
@@ -1334,7 +1334,7 @@ mod tests {
             ),
             (
                 "--base-key-hex",
-                sealing_key("base-key", Some(&format!("3={key}Q")), None),
+                sealing_key("base-key", Some(&format!("3={key}QQ")), None),
             ),
             (
                 "--base-key-hex",
@@ -1678,6 +1678,40 @@ mod tests {
         let mut want: Vec<String> = (0..count).map(|n| format!("claim {n}")).collect();
         want.sort();
         assert_eq!(texts, want);
+    }
+
+    /// The address is an argument, so no request error repeats it: not a failed
+    /// connection, by either method, and not an answer that ends early.
+    #[tokio::test]
+    async fn a_request_error_does_not_repeat_the_server_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ctx = |origin: String| Ctx {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            api: format!("{origin}/in-the-address"),
+            token: "t".to_string(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cut_short = ctx(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\r\n\r\n") {
+                asked.push(conn.read_u8().await.unwrap());
+            }
+            conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{")
+                .await
+                .unwrap();
+        });
+        let closed = ctx("http://127.0.0.1:9".to_string());
+        for (said, got) in [
+            ("GET /p", closed.get::<serde_json::Value>("/p").await),
+            ("POST /p", closed.post("/p", &serde_json::json!({})).await),
+            ("response body", cut_short.get("/p").await),
+        ] {
+            let err = got.expect_err("no answer");
+            assert!(err.contains(said), "{err}");
+            assert!(!err.contains("in-the-address"), "{err}");
+        }
     }
 
     #[tokio::test]

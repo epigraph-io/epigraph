@@ -29,6 +29,7 @@ fn a_misplaced_key_is_refused_and_not_repeated() {
         let glued = format!("--base-key-hexx={e}");
         let good = format!("1={}", "ab".repeat(32));
         let glued_plan = format!("--plan={s}");
+        let address = format!("http://127.0.0.1:9/{s}");
         // Each with a word the message must still say.
         let cases: Vec<(&str, Vec<&str>, &str)> = vec![
             (PRIVATIZE, vec![s], "subcommand"),
@@ -67,6 +68,20 @@ fn a_misplaced_key_is_refused_and_not_repeated() {
                 PRIVATIZE,
                 vec!["--api", s, "seal", "--plan", PLAN, "--base-key-hex", &good],
                 "--api",
+            ),
+            // A valid address, so the refusal is the failed connection's.
+            (
+                PRIVATIZE,
+                vec![
+                    "--api",
+                    &address,
+                    "seal",
+                    "--plan",
+                    PLAN,
+                    "--base-key-hex",
+                    &good,
+                ],
+                "--api server",
             ),
             (GROUP, vec![s], "subcommand"),
             (
