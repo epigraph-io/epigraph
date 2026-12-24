@@ -1,16 +1,17 @@
 """DB arm: what the belief backfill scripts select, skip and repeat.
 
-Five operator scripts rewrite or seed `mass_functions`. These tests run them
+Five operator scripts select rows of `mass_functions`. These tests run them
 against a REAL migrated database, on the maintenance login (tests/db_roles.py),
 over fixture rows, and read the rows back:
 
-  * every one skips a RETRACTED row. Migration 184 refuses a rewrite of its
+  * every one that rewrites skips a RETRACTED row. Migration 184 refuses a rewrite of its
     strength or tag, so one in scope used to abort the whole run;
-  * backfill_source_strength.py writes only rows whose NULL cannot be
-    deliberate, and refuses to run while any row could be either;
-  * backfill_intra_source_evidence_discount.py applies a decimal per-frame
-    factor, discounts a row once however often it runs, and never commits
-    without the list of affected claims;
+  * backfill_source_strength.py only reports, and lists every NULL row no rule
+    can classify;
+  * backfill_intra_source_evidence_discount.py writes only labels whose writer
+    leaves the discount out, applies a decimal per-frame factor, discounts a row
+    once however often it runs, and never commits without the list of affected
+    claims;
   * migrate_provenance_bba.py fills a batch with pairs that will be written.
 
 Uses the CI-provisioned `_test` database and skips without it, the
@@ -24,6 +25,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import uuid
@@ -48,7 +50,7 @@ except ImportError:
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
-import backfill_source_strength as strength  # noqa: E402
+import backfill_intra_source_evidence_discount as discount  # noqa: E402
 import migrate_provenance_bba as mpb  # noqa: E402
 
 from tests import db_roles  # noqa: E402
@@ -74,7 +76,6 @@ class World:
         # The factor under test is pinned here, not read from the shipped file.
         self.calibration = tmp_path / "calibration.toml"
         self.calibration.write_text(
-            "[evidence_type_weights]\nempirical = 1.0\nlogical = 0.85\nconversational = 0.3\n"
             f"[evidence_locality]\nintra_evidence_locality_factor = {GLOBAL_FACTOR}\n"
         )
         self.agent = str(uuid.uuid4())
@@ -125,20 +126,22 @@ class World:
             (psycopg2.Binary(os.urandom(32)), claim, json.dumps({"doi": doi} if doi else {})),
         )
 
-    def intra_claim(self):
-        """A claim whose evidence cites the paper that asserts it."""
+    def intra_claim(self, paper="{doi}", cited="{doi}", link="NULL"):
+        """A claim whose evidence cites the paper that asserts it. `paper` and
+        `cited` are the two spellings of its DOI; `link` the edge's valid_to."""
         claim, doi = self.claim(), f"10.5555/backfills-db-{uuid.uuid4()}"
         self.cur.execute(
             "INSERT INTO papers (doi, title) VALUES (%s, 'backfills-db') RETURNING id::text AS id",
-            (doi,),
+            (paper.format(doi=doi),),
         )
         self.papers.append(self.cur.fetchone()["id"])
         self.cur.execute(
-            "INSERT INTO edges (source_id, target_id, source_type, target_type, relationship) "
-            "VALUES (%s, %s, 'paper', 'claim', 'asserts')",
+            "INSERT INTO edges "
+            "(source_id, target_id, source_type, target_type, relationship, valid_to) "
+            f"VALUES (%s, %s, 'paper', 'claim', 'asserts', {link})",
             (self.papers[-1], claim),
         )
-        self.evidence(claim, doi)
+        self.evidence(claim, cited.format(doi=doi))
         return claim
 
     def bba(self, claim, frame, *, retracted=False, method="auto_wire", strength=None,
@@ -251,50 +254,29 @@ def world(tmp_path):
 # --- backfill_source_strength.py ---------------------------------------------
 
 
-def test_strength_writes_only_rows_whose_null_is_old(world):
+def test_strength_reports_every_class_and_changes_nothing(world):
     frame = world.frame()
-    with_evidence, without = world.claim(), world.claim()
-    world.evidence(with_evidence)
-    legacy = world.bba(with_evidence, frame)
-    agent_only = world.bba(without, frame)
-    kept = {
+    rows = {
         "retracted": world.bba(world.claim(), frame, retracted=True),
         "typed": world.bba(world.claim(), frame, etype="empirical"),
         "baked": world.bba(world.claim(), frame, baked=True),
-        "deliberate or old": world.bba(world.claim(), frame, method="Dempster"),
-        "unlabelled": world.bba(world.claim(), frame, method=None),
+        # Before the column was filled, the auto-wire put the weight in the masses.
+        "auto_wire": world.bba(world.claim(), frame),
+        "Dempster": world.bba(world.claim(), frame, method="Dempster"),
+        "<no label>": world.bba(world.claim(), frame, method=None),
     }
-    # The same rows WITH evidence, so neither UPDATE may take them.
-    for claim in world.claims[2:]:
+    for claim in world.claims:
         world.evidence(claim)
-
-    conn = db_roles.connect_script(TEST_DSN)
-    try:
-        strength.execute_backfill(conn, strength.load_weight_map(world.calibration), 0.3)
-    finally:
-        conn.close()
-
-    assert world.get(legacy) == pytest.approx(0.85), "document evidence = the logical weight"
-    assert world.get(agent_only) == pytest.approx(0.3)
-    assert {name: world.get(row) for name, row in kept.items()} == dict.fromkeys(kept)
-
-
-def test_strength_refuses_and_lists_rows_it_cannot_classify(world):
-    frame = world.frame()
-    legacy = world.bba(world.claim(), frame)
-    unclear = world.bba(world.claim(), frame, method="Dempster")
+    undecidable = {"auto_wire", "Dempster", "<no label>"}
     out = world.tmp_path / "undecidable.tsv"
 
-    dry = world.run("backfill_source_strength.py", "--undecidable-out", out)
-    assert "--execute would refuse" in ok(dry)
-    assert unclear in out.read_text() and legacy not in out.read_text()
+    ok(world.run("backfill_source_strength.py", "--undecidable-out", out))
 
-    proc = world.run("backfill_source_strength.py", "--execute", "--undecidable-out", out)
-    assert proc.returncode == strength.EXIT_UNDECIDABLE, proc.stdout + proc.stderr
-    assert "REFUSED" in proc.stdout
-    assert unclear in out.read_text()
-    assert world.get(legacy) is None, "a refused run writes nothing, not even the clear rows"
-    assert world.get(unclear) is None
+    listed = {line.split("\t")[0]: line.split("\t")[2] for line in out.read_text().splitlines()}
+    assert {name: listed.get(row) for name, row in rows.items()} == {
+        name: name if name in undecidable else None for name in rows}
+    assert {name: world.get(row) for name, row in rows.items()} == dict.fromkeys(rows)
+    assert world.run("backfill_source_strength.py", "--execute").returncode == 2, "no such flag"
 
 
 # --- backfill_intra_source_evidence_discount.py ------------------------------
@@ -337,6 +319,79 @@ def test_discount_leaves_and_counts_a_value_the_global_factor_may_have_produced(
     assert world.get(clear) == pytest.approx(0.42)
 
 
+# What each writer's 1.0 means is in the script's docstring. None: no label.
+LABELS = ["auto_wire", "auto_cdst", None, "discount", "truth_value_seed", "edge_factor",
+          "propagated_from_neighbor", "propagated_from_parent", "Dempster"]
+
+
+@pytest.mark.parametrize("scope", ["1.0", "all"])
+def test_discount_writes_only_labels_whose_writer_left_it_out(world, scope):
+    rows = {m: world.bba(world.intra_claim(), world.frame(), method=m, strength=1.0)
+            for m in LABELS}
+    dry = ok(world.run("backfill_intra_source_evidence_discount.py", "--scope", scope,
+                       "--calibration", world.calibration))
+    assert all(world.get(r) == 1.0 for r in rows.values()), "a dry run writes nothing"
+    counted = dict(line.split() for line in dry.replace("<no label>", "None").splitlines()
+                   if line.startswith("    ") and len(line.split()) == 2)
+    for label in LABELS:
+        assert (int(counted.get(str(label), 0)) >= 1) == (label != "auto_wire"), (label, dry)
+    ok(world.discount("--scope", scope)[0])
+    assert {m: world.get(r) for m, r in rows.items()} == {
+        m: pytest.approx(0.3) if m == "auto_wire" else 1.0 for m in LABELS}
+
+
+def test_discount_refuses_a_frame_factor_that_is_not_a_discount(world):
+    grows = world.bba(world.intra_claim(), world.frame(1.5), strength=0.5)
+    fine = world.bba(world.intra_claim(), world.frame(), strength=0.5)
+    # A skipped row's frame does not stop the run.
+    world.bba(world.intra_claim(), world.frame(2.5), strength=0.5, method="discount")
+    proc, out = world.discount("--scope", "all")
+    assert proc.returncode == 1 and "REFUSED" in proc.stderr, proc.stdout + proc.stderr
+    assert "= 1.5" in proc.stderr and "2.5" not in proc.stderr
+    assert not out.exists()
+    assert (world.get(grows), world.get(fine)) == (0.5, 0.5)
+
+
+def test_discount_skips_a_frame_whose_factor_is_one(world):
+    claim = world.intra_claim()
+    row = world.bba(claim, world.frame(1), strength=0.85)
+    other = world.bba(world.intra_claim(), world.frame(), strength=0.85)
+    proc, out = world.discount()
+    assert "factor is 1" in ok(proc)
+    assert world.get(row) == 0.85 and claim not in out.read_text()
+    assert world.get(other) == pytest.approx(0.255)
+
+
+def test_a_global_factor_of_one_does_not_make_every_row_look_discounted(world):
+    row = world.bba(world.intra_claim(), world.frame(0.5), strength=0.85)
+    no_discount = world.tmp_path / "one.toml"
+    no_discount.write_text("[evidence_locality]\nintra_evidence_locality_factor = 1.0\n")
+    ok(world.discount("--calibration", no_discount)[0])
+    assert world.get(row) == pytest.approx(0.425)
+
+
+SAME_PAPER = [("{doi}", "https://doi.org/{doi}"), ("doi:{doi}", "{doi}/"),
+              ("{doi}", "DOI: http://DX.doi.org/{doi} "), ("https://ex.org/{doi}",) * 2]
+NOT_THE_PAPER = [("{doi}", "{doi}0"), ("unknown", "Unknown"),
+                 ("https://ex.org/a/{doi}", "https://ex.org/A/{doi}")]
+
+
+@pytest.mark.parametrize("paper, cited, link, intra", [
+    *((p, c, "NULL", True) for p, c in SAME_PAPER),
+    *((p, c, "NULL", False) for p, c in NOT_THE_PAPER),
+    ("{doi}", "{doi}", "now() + interval '1 day'", True),
+    ("{doi}", "{doi}", "now() - interval '1 day'", False),  # the link was retracted
+])
+def test_both_scripts_agree_on_what_an_intra_source_claim_is(world, paper, cited, link, intra):
+    claim = world.intra_claim(paper, cited, link)
+    row = world.bba(claim, world.frame(), strength=0.85)
+    world.bba(world.intra_claim(), world.frame(), strength=0.85)  # the run has work
+    ok(world.discount()[0])
+    ok(world.run("backfill_locality_tag.py", "--execute"))
+    assert world.get(row) == pytest.approx(0.255 if intra else 0.85)
+    assert world.get(row, "locality_tag") == ("intra" if intra else "cross")
+
+
 def test_discount_skips_a_retracted_row_and_finishes(world):
     frame = world.frame()
     live_claim = world.intra_claim()
@@ -361,6 +416,23 @@ def test_discount_commits_nothing_without_the_affected_claims_file(world):
     assert earlier.read_text() == "an earlier run's claims\n"
 
 
+def test_a_failed_affected_claims_write_leaves_no_file_behind(tmp_path, monkeypatch):
+    out = tmp_path / "affected.txt"
+
+    def disk_full(_fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(discount.os, "fsync", disk_full)
+    with pytest.raises(OSError):
+        discount.write_affected_claims(out, ["a-claim"])
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.undo()
+    discount.write_affected_claims(out, ["a-claim"])
+    with pytest.raises(FileExistsError):
+        discount.write_affected_claims(out, ["another"])
+    assert out.read_text().endswith("\na-claim\n") and list(tmp_path.iterdir()) == [out]
+
+
 # --- the two locality_tag scripts --------------------------------------------
 
 
@@ -370,9 +442,28 @@ def test_locality_tag_skips_retracted_rows_and_finishes(world):
     live = [world.bba(c, frame) for c in (intra, cross)]
     frame2 = world.frame()
     gone = [world.bba(c, frame2, retracted=True) for c in (intra, cross)]
-    assert "retracted rows skipped: 0" not in ok(world.run("backfill_locality_tag.py", "--execute"))
+    out = ok(world.run("backfill_locality_tag.py", "--execute"))
+    assert int(re.search(r"retracted rows skipped .*: (\d+)", out)[1]) >= 2
     assert [world.get(r, "locality_tag") for r in live] == ["intra", "cross"]
     assert [world.get(r, "locality_tag") for r in gone] == ["unknown", "unknown"]
+
+
+def test_locality_tag_dry_run_counts_what_a_run_would_write(world):
+    frame, intra, cross = world.frame(), world.intra_claim(), world.claim()
+    world.evidence(cross)
+
+    def would_write():
+        out = ok(world.run("backfill_locality_tag.py"))
+        return [int(re.search(rf"would set (\d+) rows to '{t}'", out)[1])
+                for t in ("intra", "cross")]
+
+    before = would_write()
+    live = [world.bba(c, frame) for c in (intra, cross)]
+    frame2 = world.frame()
+    for c in (intra, cross):
+        world.bba(c, frame2, retracted=True)
+    assert would_write() == [n + 1 for n in before]
+    assert [world.get(r, "locality_tag") for r in live] == ["unknown", "unknown"]
 
 
 def test_vocab_migration_skips_retracted_rows_and_finishes(world):
@@ -417,3 +508,22 @@ def test_provenance_batches_are_not_filled_by_pairs_that_write_nothing(world):
             conn.commit()
     finally:
         conn.close()
+
+
+def test_provenance_refuses_a_second_writing_run(world, tmp_path):
+    ids = ["--frame-ids", world.frame(), "--perspective-id", world.agent,
+           "--source-agent-id", world.agent, "--limit", "1"]
+    write = [*ids, "--execute", "--manifest", tmp_path / "m.jsonl"]
+    with world.cur.connection.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(hashtext('migrate_provenance_bba'))")
+        try:
+            blocked = world.run("migrate_provenance_bba.py", *write)
+            dry = world.run("migrate_provenance_bba.py", *ids)
+        finally:
+            cur.execute("SELECT pg_advisory_unlock(hashtext('migrate_provenance_bba'))")
+    free = world.run("migrate_provenance_bba.py", *write)
+    refusal = "another migrate_provenance_bba.py --execute is running"
+    assert blocked.returncode == 1 and refusal in blocked.stderr, blocked.stderr
+    # Both go on to the next check: the perspective does not exist.
+    assert refusal not in dry.stderr + free.stderr and free.returncode != 0
+    assert "perspective" in free.stdout + free.stderr
