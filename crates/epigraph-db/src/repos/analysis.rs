@@ -12,7 +12,7 @@
 
 use crate::errors::DbError;
 use crate::repos::claim_role::is_compound_sql;
-use crate::repos::edge::EdgeRepository;
+use crate::repos::edge::{EdgeRepository, EDGE_IN_FORCE};
 use crate::repos::edge_signature::EdgeSigningKey;
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
@@ -42,7 +42,8 @@ pub struct AnalysisRecord {
     pub inference_path: String,
     pub constraints: Option<String>,
     pub coverage_context: serde_json::Value,
-    /// The evidence it interpreted, from its `interpreted_by` edges.
+    /// The evidence it interpreted: the sources of its `interpreted_by` edges
+    /// in force that the reader can see, by first link, then by id.
     pub input_evidence_ids: Vec<Uuid>,
     pub agent_id: Uuid,
     pub properties: serde_json::Value,
@@ -80,22 +81,27 @@ struct ClaimSummaryRow {
     created_at: DateTime<Utc>,
 }
 
-/// The inputs of `analysis` (a column or a bind): the source of every current
-/// `evidence --interpreted_by--> analysis` edge, once each, by the edge's
-/// creation (backlog 6e68279f).
+/// The inputs of `analysis` (a column or a bind): the source of every
+/// `evidence --interpreted_by--> analysis` edge in force ([`EDGE_IN_FORCE`]: a
+/// link that ends later still counts), once each (backlog 6e68279f).
+///
+/// ORDER: by when the input was first linked, then by evidence id. Every link
+/// filed in one transaction carries that transaction's time, so the inputs of
+/// one request come back by id, not in the order the request listed them.
 ///
 /// `edge_filter` is appended to the `WHERE`: a viewer-taking read passes the
 /// `/* {EDGE_VISIBILITY:ie} */` marker, so an input edge the viewer cannot see
 /// is not reported; a viewer-less read passes `""` and the connection's own
 /// row security decides.
 fn input_links_sql(analysis: &str, edge_filter: &str) -> String {
+    let in_force = EDGE_IN_FORCE.replace("e.", "ie.");
     format!(
         "SELECT ie.source_id FROM edges ie \
           WHERE ie.target_id = {analysis} \
             AND ie.target_type = 'analysis' \
             AND ie.source_type = 'evidence' \
             AND ie.relationship = 'interpreted_by' \
-            AND ie.valid_to IS NULL \
+            AND {in_force} \
             {edge_filter} \
           GROUP BY ie.source_id \
           ORDER BY min(ie.created_at), ie.source_id"
@@ -213,7 +219,8 @@ impl AnalysisRepository {
     }
 
     /// The evidence an analysis interpreted: the source of every
-    /// `interpreted_by` edge onto it that `viewer` can see, once each.
+    /// `interpreted_by` edge in force onto it that `viewer` can see, once each,
+    /// by first link, then by id.
     pub async fn visible_input_ids<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
