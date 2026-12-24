@@ -140,8 +140,7 @@ impl EventRepository {
     /// refuses every other spelling, read as this function reads it
     /// (`epigraph_event_type_norm`: Unicode whitespace trimmed, lower-cased).
     /// A new reserved type needs its own database guard; this list does not
-    /// create one. `belief.updated` has none: the publish surfaces refuse it,
-    /// the database does not.
+    /// create one. `belief.updated` is reserved at the publish surfaces.
     pub const RESERVED_EVENT_TYPES: &'static [&'static str] =
         &[Self::ASSESSMENT_EVENT_TYPE, Self::BELIEF_UPDATED_EVENT_TYPE];
 
