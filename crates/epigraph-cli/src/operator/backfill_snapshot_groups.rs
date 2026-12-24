@@ -23,19 +23,29 @@
 //! * **All or nothing.** A line that matches no snapshot, or names a group
 //!   that is unknown, not active, or the world or seed group, is `REFUSED` and
 //!   nothing is written, under `--apply` too (exit 3).
+//! * **A line may not contradict a recorded group.** A line whose group differs
+//!   from one already recorded for that agent and folder is `REFUSED` unless
+//!   `--allow-group-mismatch` is given: the recorded group is the best evidence
+//!   of the right one.
+//! * **A line must give the snapshot a reader.** A line that would set a
+//!   snapshot whose agent has no human operator, or one who does not write the
+//!   group, is `REFUSED` unless `--allow-unreadable` is given. The group's kind
+//!   is printed.
 //! * **What stays admin-only is listed.** 388 has no place to record that a
 //!   snapshot is admin-only on purpose, so every group-less snapshot the list
 //!   does not cover is printed as `ADMIN-ONLY`.
 //! * **Who will read it is printed.** Each line names the agent's human
 //!   operator and whether that person writes the group, which is 388's test.
 //! * **Dry run by default**, the real statements rolled back; `--apply` needs
-//!   `--confirm-count N` (snapshots) and `--manifest-out` (a record of what
-//!   was set, fsynced before the commit).
-//! * **Audited.** One `operator.snapshot_groups_recorded` row per run.
+//!   `--confirm-count N` (snapshots), `--confirm-plan D` (the dry run's digest
+//!   of every snapshot, group and reader) and `--manifest-out` (a record of
+//!   what was set, fsynced before the commit).
+//! * **Audited.** One `operator.snapshot_groups_recorded` row per run, naming
+//!   the flags it ran with.
 
 use super::client_scope::Operator;
 use super::manifest::Writer;
-use super::reown_oauth_clients::validate_reason;
+use super::reown_oauth_clients::{mode, plan_digest, validate_reason};
 use super::write_scopes::{operator_json, LOCK_TIMEOUT};
 use super::{SEED, WORLD};
 use anyhow::{bail, Context};
@@ -114,49 +124,53 @@ pub struct Options {
     pub reason: String,
     pub apply: bool,
     pub confirm_count: Option<usize>,
+    pub confirm_plan: Option<String>,
     pub manifest_out: Option<PathBuf>,
+    /// Accept a line that contradicts a recorded group.
+    pub allow_group_mismatch: bool,
+    /// Accept a line whose snapshots no operator will read.
+    pub allow_unreadable: bool,
 }
 
 impl Options {
-    /// Read the list and refuse incomplete options, before any connection.
+    /// Refuse incomplete options, before any connection.
     ///
     /// # Errors
-    /// The list cannot be read or parsed; a bad reason; under `--apply`, no
-    /// `--confirm-count`, no `--manifest-out`, or a manifest path that exists.
-    pub fn load(
-        list: &Path,
-        reason: String,
-        apply: bool,
-        confirm_count: Option<usize>,
-        manifest_out: Option<PathBuf>,
-    ) -> anyhow::Result<Self> {
-        validate_reason(&reason)?;
-        if apply {
-            if confirm_count.is_none() {
-                bail!(
-                    "--apply needs --confirm-count N: the number of snapshots the dry run would \
-                     set, repeated back. A recorded group can never be changed or cleared"
-                );
-            }
-            match &manifest_out {
-                None => bail!("--apply needs --manifest-out FILE (the record of what was set)"),
-                Some(p) if p.exists() => bail!(
-                    "manifest {} exists; a manifest is never overwritten (choose a new path)",
-                    p.display()
-                ),
-                Some(_) => {}
-            }
+    /// A bad reason; under `--apply`, no `--confirm-count`, no
+    /// `--confirm-plan`, no `--manifest-out`, or a manifest path that exists.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        validate_reason(&self.reason)?;
+        if !self.apply {
+            return Ok(());
         }
-        let text =
-            std::fs::read_to_string(list).with_context(|| format!("reading {}", list.display()))?;
-        Ok(Self {
-            entries: parse_list(&text).with_context(|| list.display().to_string())?,
-            reason,
-            apply,
-            confirm_count,
-            manifest_out,
-        })
+        if self.confirm_count.is_none() {
+            bail!(
+                "--apply needs --confirm-count N: the number of snapshots the dry run would \
+                 set, repeated back. A recorded group can never be changed or cleared"
+            );
+        }
+        if self.confirm_plan.is_none() {
+            bail!("--apply needs --confirm-plan <the digest the dry run printed>");
+        }
+        match &self.manifest_out {
+            None => bail!("--apply needs --manifest-out FILE (the record of what was set)"),
+            Some(p) if p.exists() => bail!(
+                "manifest {} exists; a manifest is never overwritten (choose a new path)",
+                p.display()
+            ),
+            Some(_) => Ok(()),
+        }
     }
+}
+
+/// Read and parse the list file.
+///
+/// # Errors
+/// The file cannot be read, or [`parse_list`] refuses it.
+pub fn read_list(list: &Path) -> anyhow::Result<Vec<Entry>> {
+    let text =
+        std::fs::read_to_string(list).with_context(|| format!("reading {}", list.display()))?;
+    parse_list(&text).with_context(|| list.display().to_string())
 }
 
 /// One snapshot row.
@@ -175,12 +189,23 @@ pub struct Snapshot {
 pub struct Line {
     pub entry: Entry,
     pub group_name: String,
+    pub group_kind: String,
     /// The agent's human operator, if it has one.
     pub operator: Option<Uuid>,
     /// Whether that person writes the group, so reads the snapshots.
     pub operator_reads: bool,
     pub set: Vec<Snapshot>,
     pub already: Vec<Snapshot>,
+}
+
+impl Line {
+    /// Whether another group is recorded for this agent and folder.
+    #[must_use]
+    pub fn contradicts(&self) -> bool {
+        self.already
+            .iter()
+            .any(|s| s.group_id != Some(self.entry.group))
+    }
 }
 
 /// What a run found and did.
@@ -192,6 +217,10 @@ pub struct Outcome {
     /// Group-less snapshots the list does not cover.
     pub admin_only: Vec<Snapshot>,
     pub audit_event_id: Option<Uuid>,
+    /// What `--confirm-plan` repeats back.
+    pub digest: String,
+    /// Whether `--apply` was given.
+    pub apply: bool,
     /// Whether anything was committed.
     pub applied: bool,
     pub manifest: Option<PathBuf>,
@@ -219,7 +248,7 @@ impl Outcome {
 /// with no refused line, and when the snapshot count equals `confirm_count`.
 ///
 /// # Errors
-/// The count differs; the manifest cannot be written; a statement fails.
+/// The count or the plan digest differs; the manifest cannot be written; a statement fails.
 /// Nothing is committed then.
 pub async fn run(
     conn: &mut PgConnection,
@@ -235,9 +264,9 @@ pub async fn run(
         .context("setting lock_timeout")?;
 
     let group_ids: Vec<Uuid> = opts.entries.iter().map(|e| e.group).collect();
-    let groups: BTreeMap<Uuid, (String, String)> =
-        sqlx::query_as::<_, (Uuid, Option<String>, String)>(
-            "SELECT g.id, g.display_name::text, g.status::text FROM groups g \
+    let groups: BTreeMap<Uuid, (String, String, String)> =
+        sqlx::query_as::<_, (Uuid, Option<String>, String, String)>(
+            "SELECT g.id, g.display_name::text, g.status::text, g.kind::text FROM groups g \
               WHERE g.id = ANY($1) ORDER BY g.id FOR SHARE OF g",
         )
         .bind(&group_ids)
@@ -245,7 +274,7 @@ pub async fn run(
         .await
         .context("reading the groups")?
         .into_iter()
-        .map(|(id, name, status)| (id, (name.unwrap_or_default(), status)))
+        .map(|(id, name, status, kind)| (id, (name.unwrap_or_default(), status, kind)))
         .collect();
 
     let agents: Vec<Uuid> = opts.entries.iter().map(|e| e.agent).collect();
@@ -276,7 +305,7 @@ pub async fn run(
         } else {
             match groups.get(&e.group) {
                 None => Some("no group has this id".to_string()),
-                Some((_, s)) if s != "active" => Some(format!("the group is {s}, not active")),
+                Some((_, s, _)) if s != "active" => Some(format!("the group is {s}, not active")),
                 Some(_) if set.is_empty() && already.is_empty() => {
                     Some("no snapshot of this agent in this folder".to_string())
                 }
@@ -297,14 +326,49 @@ pub async fn run(
         .fetch_one(&mut *tx)
         .await
         .context("reading the agent's operator")?;
-        lines.push(Line {
+        let (group_name, _, group_kind) = groups[&e.group].clone();
+        let line = Line {
             entry: e.clone(),
-            group_name: groups[&e.group].0.clone(),
+            group_name,
+            group_kind,
             operator: human,
             operator_reads: reads,
             set,
             already,
-        });
+        };
+        let mut why = Vec::new();
+        if line.contradicts() && !opts.allow_group_mismatch {
+            let mut other: Vec<String> = line
+                .already
+                .iter()
+                .filter_map(|s| s.group_id)
+                .filter(|g| *g != e.group)
+                .map(|g| g.to_string())
+                .collect();
+            other.sort();
+            other.dedup();
+            why.push(format!(
+                "this agent and folder already have a snapshot recorded in {} \
+                 (--allow-group-mismatch records the listed group all the same)",
+                other.join(", ")
+            ));
+        }
+        if !line.set.is_empty() && !line.operator_reads && !opts.allow_unreadable {
+            why.push(format!(
+                "{} the {} group, so only admins would read the snapshot (--allow-unreadable \
+                 records it all the same)",
+                line.operator.map_or_else(
+                    || "the agent has no human operator to write".to_string(),
+                    |o| format!("the agent's operator {o} does not write")
+                ),
+                line.group_kind
+            ));
+        }
+        if why.is_empty() {
+            lines.push(line);
+        } else {
+            refused.push((e.clone(), why.join("; ")));
+        }
     }
 
     let covered: Vec<Uuid> = lines
@@ -322,7 +386,20 @@ pub async fn run(
     .await
     .context("listing the snapshots left with no group")?;
 
+    let digest = plan_digest(lines.iter().flat_map(|l| {
+        l.set.iter().map(|s| {
+            format!(
+                "{} {} {} {}",
+                s.id,
+                l.entry.group,
+                l.operator.map_or_else(String::new, |u| u.to_string()),
+                l.operator_reads
+            )
+        })
+    }));
     let mut out = Outcome {
+        digest,
+        apply: opts.apply,
         lines,
         refused,
         admin_only,
@@ -341,6 +418,15 @@ pub async fn run(
              was written. Re-run the dry run and confirm its count.",
             opts.confirm_count.unwrap_or_default(),
             out.count()
+        );
+    }
+    if opts.apply && opts.confirm_plan.as_deref() != Some(out.digest.as_str()) {
+        tx.rollback().await.context("rolling back")?;
+        bail!(
+            "--confirm-plan is not the digest of this run's snapshots, groups and readers ({}): \
+             they changed since the dry run. Nothing was written. Re-run the dry run and read \
+             its LINE and SET lines.",
+            out.digest
         );
     }
     if out.count() == 0 {
@@ -398,6 +484,8 @@ pub async fn run(
                 "operator": who,
                 "count": records.len(),
                 "snapshots": records,
+                "allow_group_mismatch": opts.allow_group_mismatch,
+                "allow_unreadable": opts.allow_unreadable,
                 "reason": reason,
             }),
             ip_address: client_addr,
@@ -424,6 +512,8 @@ pub async fn run(
             "kind": MANIFEST_KIND,
             "version": 1,
             "reversible": false,
+            "allow_group_mismatch": opts.allow_group_mismatch,
+            "allow_unreadable": opts.allow_unreadable,
             "reason": reason,
             "session_user": operator.session_user,
             "audit_event_id": audit_event_id,
@@ -441,7 +531,7 @@ pub async fn run(
 /// The report lines.
 #[must_use]
 pub fn describe(o: &Outcome) -> Vec<String> {
-    let mode = if o.applied { "APPLIED" } else { "DRY RUN" };
+    let mode = mode(o.apply, o.applied);
     let already: usize = o.lines.iter().map(|l| l.already.len()).sum();
     let mut out = vec![format!(
         "{mode}: backfill-snapshot-groups: {} snapshot(s) to set, {already} already set, {} \
@@ -453,11 +543,12 @@ pub fn describe(o: &Outcome) -> Vec<String> {
     for l in &o.lines {
         let e = &l.entry;
         out.push(format!(
-            "LINE\tagent={}\tfolder={:?}\tgroup={} {:?}\toperator={}\toperator_will_read={}",
+            "LINE\tagent={}\tfolder={:?}\tgroup={} {:?} kind={}\toperator={}\toperator_will_read={}",
             e.agent,
             e.folder,
             e.group,
             l.group_name,
+            l.group_kind,
             l.operator
                 .map_or_else(|| "-".to_string(), |u| u.to_string()),
             if l.operator_reads { "yes" } else { "no" }
@@ -518,8 +609,9 @@ pub fn describe(o: &Outcome) -> Vec<String> {
                     .to_string(),
             );
             out.push(format!(
-                "re-run with --apply --confirm-count {} --manifest-out FILE",
-                o.count()
+                "re-run with --apply --confirm-count {} --confirm-plan {} --manifest-out FILE",
+                o.count(),
+                o.digest
             ));
         }
     }

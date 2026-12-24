@@ -12,6 +12,10 @@
 //! included, and so is the operator's view of a group it only reads; a
 //! recorded group is reported and never changed; what the list does not cover
 //! is printed as admin-only; one line that cannot be applied stops the run.
+//! A line that contradicts a group recorded for the same agent and folder, or
+//! that gives the snapshot no reader, is refused unless its flag is given, and
+//! the audit row names the flags; a reader changed since the dry run stops the
+//! apply.
 
 mod viewer_fixture;
 
@@ -109,16 +113,37 @@ impl Bench {
         }
     }
 
-    fn apply(&self, lines: &[(Uuid, &str, Uuid)], count: &str, manifest: &str) -> Run {
+    /// The digest a dry run with these flags prints; `any` when it refuses.
+    fn plan(&self, lines: &[(Uuid, &str, Uuid)], flags: &[&str]) -> String {
+        let out = self.verb(lines, flags).out;
+        let d = out.split_once("--confirm-plan ").map_or("any", |x| x.1);
+        d.split_whitespace().next().expect("digest").to_string()
+    }
+
+    /// `--apply` with this count and the digest of a dry run just made.
+    fn apply(
+        &self,
+        lines: &[(Uuid, &str, Uuid)],
+        flags: &[&str],
+        count: &str,
+        manifest: &str,
+    ) -> Run {
+        let plan = self.plan(lines, flags);
+        self.apply_plan(lines, flags, count, &plan, manifest)
+    }
+
+    fn apply_plan(
+        &self,
+        lines: &[(Uuid, &str, Uuid)],
+        flags: &[&str],
+        count: &str,
+        plan: &str,
+        manifest: &str,
+    ) -> Run {
+        let args = ["--apply", "--confirm-count", count, "--confirm-plan", plan];
         self.verb(
             lines,
-            &[
-                "--apply",
-                "--confirm-count",
-                count,
-                "--manifest-out",
-                manifest,
-            ],
+            &[flags, &args[..], &["--manifest-out", manifest][..]].concat(),
         )
     }
 
@@ -142,6 +167,17 @@ async fn human(pool: &PgPool) -> Uuid {
 /// Register a snapshot of identity `key` in `folder`, as the attestor, with
 /// `rules of <folder>` as its group file: the agent.
 async fn snapshot(pool: &PgPool, key: [u8; 32], folder: &str, group: Option<Uuid>) -> Uuid {
+    snapshot_of(pool, key, folder, group, rules(folder)).await
+}
+
+/// [`snapshot`] of the state whose group file is `file`.
+async fn snapshot_of(
+    pool: &PgPool,
+    key: [u8; 32],
+    folder: &str,
+    group: Option<Uuid>,
+    file: Vec<u8>,
+) -> Uuid {
     let reg = IdentityRegistration {
         identity_pubkey: key,
         parent_agent_id: None,
@@ -150,10 +186,7 @@ async fn snapshot(pool: &PgPool, key: [u8; 32], folder: &str, group: Option<Uuid
         context_key: folder.into(),
         group_id: group,
         signing_pubkey: None,
-        parts: BTreeMap::from([(
-            "group_claude_md".to_string(),
-            PromptFile::Stored(rules(folder)),
-        )]),
+        parts: BTreeMap::from([("group_claude_md".to_string(), PromptFile::Stored(file))]),
         in_prompt: json!({"group_claude_md": true}),
         host_meta: json!({}),
     };
@@ -246,6 +279,30 @@ async fn reads(
     })
 }
 
+/// Whether `who` is served `file` from `agent`'s history.
+async fn served(pool: &PgPool, who: Uuid, agent: Uuid, file: &[u8]) -> bool {
+    let key = blake3::hash(file);
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        sqlx::query("SELECT set_config('epigraph.principal_id', $1, false)")
+            .bind(who.to_string())
+            .execute(&mut *conn)
+            .await
+            .expect("set principal");
+        let r = sqlx::query("SELECT 1 FROM public.epigraph_agent_prompt_history_blob($1, $2)")
+            .bind(agent)
+            .bind(key.as_bytes().as_slice())
+            .fetch_all(&mut *conn)
+            .await;
+        sqlx::query("SELECT set_config('epigraph.principal_id', '', false)")
+            .execute(&mut *conn)
+            .await
+            .expect("unset principal");
+        (conn, r)
+    })
+    .await
+    .is_ok_and(|rows| !rows.is_empty())
+}
+
 /// `(folder, group)` of every snapshot, by folder.
 async fn groups(pool: &PgPool) -> Vec<(String, Option<Uuid>)> {
     sqlx::query_as("SELECT context_key, group_id FROM agent_prompt_snapshots ORDER BY context_key")
@@ -299,6 +356,7 @@ async fn the_groups_operator_reads_the_snapshot_afterwards_and_an_outsider_canno
             "DRY RUN: backfill-snapshot-groups: 1 snapshot(s) to set, 0 already set, 0 line(s) \
              refused, 1 left admin-only",
             &format!("operator={operator}\toperator_will_read=yes"),
+            "\"the team\" kind=team",
             "folder=\"f-other\"\tnot covered by the list",
             "IRREVERSIBLE",
             "--confirm-count 1",
@@ -307,19 +365,26 @@ async fn the_groups_operator_reads_the_snapshot_afterwards_and_an_outsider_canno
     let m = bench.manifest();
     for (extra, why) in [
         (vec!["--apply", "--manifest-out", &m], "--confirm-count"),
-        (vec!["--apply", "--confirm-count", "1"], "--manifest-out"),
+        (
+            vec!["--apply", "--confirm-count", "1", "--manifest-out", &m],
+            "--confirm-plan",
+        ),
+        (
+            vec!["--apply", "--confirm-count", "1", "--confirm-plan", "x"],
+            "--manifest-out",
+        ),
     ] {
         bench.verb(&list, &extra).expect(1, &[why]);
     }
     bench
-        .apply(&list, "2", &m)
+        .apply(&list, &[], "2", &m)
         .expect(1, &["does not match the 1 snapshot(s)"]);
     assert_eq!(groups(&pool).await, first, "nothing written yet");
     assert!(trail(&pool).await.is_empty());
     assert!(!Path::new(&m).exists());
 
     bench
-        .apply(&list, "1", &m)
+        .apply(&list, &[], "1", &m)
         .expect(0, &["APPLIED: backfill-snapshot-groups: 1 snapshot(s)"]);
     assert_eq!(
         groups(&pool).await,
@@ -333,6 +398,9 @@ async fn the_groups_operator_reads_the_snapshot_afterwards_and_an_outsider_canno
     assert_eq!(rows.len(), 1, "one audit row per run");
     assert_eq!(rows[0]["count"], 1);
     assert_eq!(rows[0]["snapshots"][0]["group"], json!(team));
+    for flag in ["allow_group_mismatch", "allow_unreadable"] {
+        assert_eq!(rows[0][flag], false, "{flag}");
+    }
     assert_eq!(rows[0]["operator"]["session_user"], json!(bench.role));
     let record = std::fs::read_to_string(&m).expect("manifest");
     assert_eq!(record.lines().count(), 2, "{record}");
@@ -383,7 +451,8 @@ async fn a_recorded_group_is_reported_and_never_changed(pool: PgPool) {
     // The recorded one keeps its group beside a line that is applied; and the
     // group the operator only READS does not let it read the snapshot.
     let list = [(agent, "f-set", other), (agent, "f-read", other)];
-    bench.apply(&list, "1", &bench.manifest()).expect(
+    let flags = ["--allow-group-mismatch", "--allow-unreadable"];
+    bench.apply(&list, &flags, "1", &bench.manifest()).expect(
         0,
         &[
             "1 snapshot(s) to set, 1 already set",
@@ -405,8 +474,20 @@ async fn a_recorded_group_is_reported_and_never_changed(pool: PgPool) {
 
     // A second run has nothing to do and writes nothing.
     bench
-        .apply(&list, "0", &bench.manifest())
-        .expect(0, &["0 snapshot(s) to set, 2 already set", "nothing to do"]);
+        .apply_plan(
+            &list,
+            &flags,
+            "0",
+            &blake3::hash(b"").to_hex()[..16],
+            &bench.manifest(),
+        )
+        .expect(
+            0,
+            &[
+                "NOTHING WRITTEN: backfill-snapshot-groups: 0 snapshot(s) to set, 2 already set",
+                "nothing to do",
+            ],
+        );
     assert_eq!(trail(&pool).await.len(), 1);
     bench.done(&pool).await;
 }
@@ -417,11 +498,27 @@ async fn a_line_that_cannot_be_applied_stops_the_whole_run(pool: PgPool) {
     let team = fixture::verb_team_group(&pool, "the team", operator).await;
     let agent = snapshot(&pool, random32(), "f-team", None).await;
     let elsewhere = snapshot(&pool, random32(), "f-two", None).await;
+    link(&pool, agent, operator).await;
+    link(&pool, elsewhere, operator).await;
+    let closed = fixture::verb_team_group(&pool, "a closed team", operator).await;
+    sqlx::query("UPDATE groups SET status = 'suspended' WHERE id = $1")
+        .bind(closed)
+        .execute(&pool)
+        .await
+        .expect("suspend the group");
     let world = fixture::world_group(&pool).await;
     let bench = Bench::new(&pool, true).await;
     for (bad, why) in [
         ((elsewhere, "f-two", Uuid::new_v4()), "no group has this id"),
         ((elsewhere, "f-two", world), "world and seed groups"),
+        (
+            (elsewhere, "f-two", Uuid::from_u128(0xdead)),
+            "world and seed groups",
+        ),
+        (
+            (elsewhere, "f-two", closed),
+            "the group is suspended, not active",
+        ),
         (
             (elsewhere, "f-team", team),
             "no snapshot of this agent in this folder",
@@ -430,18 +527,159 @@ async fn a_line_that_cannot_be_applied_stops_the_whole_run(pool: PgPool) {
         let m = bench.manifest();
         for count in ["1", "2"] {
             bench
-                .apply(&[(agent, "f-team", team), bad], count, &m)
-                .expect(3, &["REFUSED", why, "nothing was written"]);
+                .apply(&[(agent, "f-team", team), bad], &[], count, &m)
+                .expect(
+                    3,
+                    &[
+                        "NOTHING WRITTEN: backfill-snapshot-groups",
+                        "REFUSED",
+                        why,
+                        "nothing was written",
+                    ],
+                );
         }
         assert!(!Path::new(&m).exists(), "{why}");
     }
 
     let outsider = Bench::new(&pool, false).await;
     outsider
-        .apply(&[(agent, "f-team", team)], "1", &outsider.manifest())
+        .apply(&[(agent, "f-team", team)], &[], "1", &outsider.manifest())
         .expect(1, &["epigraph_maintenance"]);
     assert!(groups(&pool).await.iter().all(|(_, g)| g.is_none()));
     assert!(trail(&pool).await.is_empty());
     outsider.done(&pool).await;
+    bench.done(&pool).await;
+}
+
+/// The usual shape: the host recorded the group of the newer state, the older
+/// has none. The recorded group is the best evidence of the older one's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_line_may_not_contradict_the_group_recorded_for_the_folder(pool: PgPool) {
+    let operator = human(&pool).await;
+    let other = human(&pool).await;
+    let recorded = fixture::verb_team_group(&pool, "the recorded team", other).await;
+    let listed = fixture::verb_team_group(&pool, "the listed team", operator).await;
+    let key = random32();
+    let (older, newer) = (b"older rules".to_vec(), b"newer rules".to_vec());
+    let agent = snapshot_of(&pool, key, "f", None, older.clone()).await;
+    snapshot_of(&pool, key, "f", Some(recorded), newer.clone()).await;
+    link(&pool, agent, operator).await;
+    let start = vec![("f".to_string(), None), ("f".to_string(), Some(recorded))];
+    let state = |mut g: Vec<(String, Option<Uuid>)>| {
+        g.sort();
+        g
+    };
+    assert_eq!(state(groups(&pool).await), start, "PREMISE");
+    let bench = Bench::new(&pool, true).await;
+    let line = [(agent, "f", listed)];
+
+    // Refused, and the other flag does not let it through.
+    for flags in [&[][..], &["--allow-unreadable"][..]] {
+        let m = bench.manifest();
+        let r = bench.apply_plan(&line, flags, "1", "any", &m);
+        r.expect(
+            3,
+            &["REFUSED", &recorded.to_string(), "--allow-group-mismatch"],
+        );
+        assert!(!Path::new(&m).exists());
+    }
+    assert_eq!(state(groups(&pool).await), start);
+    for file in [&older, &newer] {
+        assert!(!served(&pool, operator, agent, file).await, "before");
+    }
+
+    // One list cannot name two groups for the pair, whatever the flags.
+    bench
+        .verb(
+            &[(agent, "f", listed), (agent, "f", recorded)],
+            &["--allow-group-mismatch", "--allow-unreadable"],
+        )
+        .expect(1, &["is listed twice"]);
+
+    // With the flag it is recorded, and the audit row says so.
+    bench
+        .apply(&line, &["--allow-group-mismatch"], "1", &bench.manifest())
+        .expect(0, &["APPLIED", "1 already set", "NOT the listed group"]);
+    let mut want = vec![
+        ("f".to_string(), Some(listed)),
+        ("f".to_string(), Some(recorded)),
+    ];
+    want.sort();
+    assert_eq!(state(groups(&pool).await), want);
+    assert!(served(&pool, operator, agent, &older).await, "after");
+    assert!(!served(&pool, operator, agent, &newer).await, "after");
+    let rows = trail(&pool).await;
+    assert_eq!(rows[0]["allow_group_mismatch"], true);
+    assert_eq!(rows[0]["allow_unreadable"], false);
+    bench.done(&pool).await;
+}
+
+/// The only write is not used up on a group that gives the snapshot no reader.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_line_must_give_the_snapshot_a_reader(pool: PgPool) {
+    let (operator, own) = fixture::seed_human_operator(&pool, "a person").await;
+    let (_, unrelated) = fixture::seed_human_operator(&pool, "someone else").await;
+    let orphan = snapshot(&pool, random32(), "f-orphan", None).await;
+    let agent = snapshot(&pool, random32(), "f-own", None).await;
+    link(&pool, agent, operator).await;
+    let bench = Bench::new(&pool, true).await;
+    for (line, why) in [
+        ((orphan, "f-orphan", unrelated), "has no human operator"),
+        (
+            (agent, "f-own", unrelated),
+            "does not write the personal group",
+        ),
+    ] {
+        for flags in [&[][..], &["--allow-group-mismatch"][..]] {
+            bench
+                .apply_plan(&[line], flags, "1", "any", &bench.manifest())
+                .expect(3, &["REFUSED", why, "--allow-unreadable"]);
+        }
+    }
+    assert!(groups(&pool).await.iter().all(|(_, g)| g.is_none()));
+
+    // The operator's own personal group is a normal target.
+    assert!(!served(&pool, operator, agent, &rules("f-own")).await);
+    bench
+        .apply(&[(agent, "f-own", own)], &[], "1", &bench.manifest())
+        .expect(0, &["APPLIED", "kind=personal", "operator_will_read=yes"]);
+    assert!(served(&pool, operator, agent, &rules("f-own")).await);
+
+    // The flag lets the other through, and the audit row says so.
+    bench
+        .apply(
+            &[(orphan, "f-orphan", unrelated)],
+            &["--allow-unreadable"],
+            "1",
+            &bench.manifest(),
+        )
+        .expect(0, &["kind=personal", "operator=-\toperator_will_read=no"]);
+    let flags: Vec<Value> = trail(&pool)
+        .await
+        .into_iter()
+        .filter(|d| d["snapshots"][0]["agent"] == json!(orphan))
+        .map(|d| json!([d["allow_group_mismatch"], d["allow_unreadable"]]))
+        .collect();
+    assert_eq!(flags, [json!([false, true])]);
+    bench.done(&pool).await;
+}
+
+/// The same snapshot and count, another reader.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reader_changed_since_the_dry_run_stops_the_apply(pool: PgPool) {
+    let admin = human(&pool).await;
+    let team = fixture::verb_team_group(&pool, "the team", admin).await;
+    let agent = snapshot(&pool, random32(), "f", None).await;
+    let bench = Bench::new(&pool, true).await;
+    let (line, flags) = ([(agent, "f", team)], ["--allow-unreadable"]);
+    let plan = bench.plan(&line, &flags);
+    link(&pool, agent, admin).await;
+    bench
+        .apply_plan(&line, &flags, "1", &plan, &bench.manifest())
+        .expect(1, &["--confirm-plan is not the digest"]);
+    assert!(groups(&pool).await.iter().all(|(_, g)| g.is_none()));
+    bench
+        .apply(&line, &flags, "1", &bench.manifest())
+        .expect(0, &["APPLIED", "operator_will_read=yes"]);
     bench.done(&pool).await;
 }

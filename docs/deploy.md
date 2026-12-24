@@ -4133,16 +4133,27 @@ covers every group-less snapshot of that agent in that folder.
 
 1. `epigraph-operator backfill-snapshot-groups --list <file> --reason <text>`
    (dry run). Check every `LINE`: `operator_will_read=yes` means the agent's
-   human operator writes the group, and will read the snapshots once they are
-   recorded. `ALREADY-SET` snapshots are never changed. A line with an
-   unknown or inactive group, the world or seed group, or no matching
-   snapshot is `REFUSED`, and the run then writes nothing (exit 3).
-2. Read the `ADMIN-ONLY` lines: the snapshots the list does not cover. 388 has
+   human operator writes the group today, and will read the snapshots once they
+   are recorded. `kind` is the group's kind. `ALREADY-SET` snapshots are never
+   changed. A line with an unknown or inactive group, the world or seed group,
+   or no matching snapshot is `REFUSED`, and the run then writes nothing
+   (exit 3).
+2. Two more lines are `REFUSED` unless a flag accepts them, and the audit row
+   records the flag. A flag covers the whole list, so give such lines a list of
+   their own.
+   - The group differs from one already recorded for that agent and folder
+     (`--allow-group-mismatch`). The recorded group is the best evidence of the
+     right one: correct the line unless you know the folder changed hands.
+   - The agent has no human operator, or that person does not write the group,
+     so only admins would read the snapshot (`--allow-unreadable`).
+3. Read the `ADMIN-ONLY` lines: the snapshots the list does not cover. 388 has
    no place to record that one is admin-only on purpose, so note the decision
    where the run is recorded.
-3. The same with `--apply --confirm-count <N> --manifest-out <new file>`. One
-   transaction, one `operator.snapshot_groups_recorded` audit row. The
-   manifest is a record, not an undo.
+4. `umask 077`, then the same with
+   `--apply --confirm-count <N> --confirm-plan <digest> --manifest-out <new file>`,
+   both values from the dry run. The digest covers every snapshot, its group
+   and its reader. One transaction, one `operator.snapshot_groups_recorded`
+   audit row. The manifest is a record, not an undo.
 
 ## 10. Elevation (migrations 124–132)
 

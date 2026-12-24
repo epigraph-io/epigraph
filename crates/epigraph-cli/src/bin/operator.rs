@@ -262,7 +262,8 @@
 //!     epigraph-operator reown-oauth-clients --reverse --manifest owners-1.jsonl --reason TEXT \
 //!         [--apply]
 //!     epigraph-operator backfill-snapshot-groups --list snapshots.tsv --reason TEXT \
-//!         [--apply --confirm-count N --manifest-out snapshots-1.jsonl]
+//!         [--allow-group-mismatch] [--allow-unreadable] \
+//!         [--apply --confirm-count N --confirm-plan D --manifest-out snapshots-1.jsonl]
 //!     epigraph-operator approve-client (--client <uuid> | --client-id <string>) \
 //!         --scope S [--scope S ...] [--approved-by <uuid>] [--owner <uuid>] --reason TEXT [--apply]
 //!         (--owner is required for an agent client and refused otherwise: migration 348)
@@ -2110,11 +2111,11 @@ enum Command {
         /// Under a forward `--apply`, the dry run's count, repeated back.
         #[arg(long, conflicts_with = "reverse")]
         confirm_count: Option<usize>,
-        /// Under a forward `--apply`, the undo manifest to write (must not exist).
         /// Under a forward `--apply`, the dry run's digest of every old and new
         /// owner, repeated back.
         #[arg(long, conflicts_with = "reverse")]
         confirm_plan: Option<String>,
+        /// Under a forward `--apply`, the undo manifest to write (must not exist).
         #[arg(long, conflicts_with = "reverse")]
         manifest_out: Option<PathBuf>,
         /// Undo a run from its manifest instead (`--manifest`).
@@ -2129,7 +2130,10 @@ enum Command {
     /// 388), and no reverse verb exists. The agent's operator can read the
     /// snapshot from then on if that person writes the group. A snapshot that
     /// already has a group is reported and never changed; one the list does
-    /// not cover stays readable by admins only and is listed. One line that
+    /// not cover stays readable by admins only and is listed. A line that
+    /// contradicts a group already recorded for the same agent and folder, or
+    /// whose snapshots the agent's operator could not read, is refused unless
+    /// the matching `--allow-` flag is given. One line that
     /// cannot be applied stops the whole run (exit 3). Dry run (default) rolls
     /// back.
     BackfillSnapshotGroups {
@@ -2146,10 +2150,23 @@ enum Command {
         /// Under `--apply`, the dry run's snapshot count, repeated back.
         #[arg(long)]
         confirm_count: Option<usize>,
+        /// Under `--apply`, the dry run's digest of the snapshots, their groups
+        /// and their readers, repeated back.
+        #[arg(long)]
+        confirm_plan: Option<String>,
         /// Under `--apply`, where to write the record of what was set (must
         /// not exist).
         #[arg(long)]
         manifest_out: Option<PathBuf>,
+        /// Accept a line whose group differs from one already recorded for the
+        /// same agent and folder. Recorded in the audit row.
+        #[arg(long)]
+        allow_group_mismatch: bool,
+        /// Accept a line whose snapshots only admins would read: the agent has
+        /// no human operator, or that person does not write the group. Recorded
+        /// in the audit row.
+        #[arg(long)]
+        allow_unreadable: bool,
     },
     /// Arm migration 128's admin-scope switch: from then on every mint strips
     /// the admin-only scopes and every path that hands scopes out refuses
@@ -3419,6 +3436,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         reason,
         apply,
         confirm_count,
+        confirm_plan,
         manifest_out,
         ..
     } = &cli.command
@@ -3429,6 +3447,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             reason: reason.clone(),
             apply: *apply,
             confirm_count: *confirm_count,
+            confirm_plan: confirm_plan.clone(),
             manifest_out: manifest_out.clone(),
         };
         reown_oauth_clients::validate(&o)?;
@@ -3436,23 +3455,29 @@ async fn main_inner() -> anyhow::Result<i32> {
     } else {
         None
     };
-        confirm_plan,
     let snapshot_groups_opts = if let Command::BackfillSnapshotGroups {
         list,
         reason,
         apply,
         confirm_count,
+        confirm_plan,
         manifest_out,
+        allow_group_mismatch,
+        allow_unreadable,
     } = &cli.command
     {
-        Some(backfill_snapshot_groups::Options::load(
-            list,
+        let o = backfill_snapshot_groups::Options {
+            entries: backfill_snapshot_groups::read_list(list)?,
+            reason: reason.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
             confirm_plan: confirm_plan.clone(),
-            reason.clone(),
-            *apply,
-            *confirm_count,
-            manifest_out.clone(),
-        )?)
+            manifest_out: manifest_out.clone(),
+            allow_group_mismatch: *allow_group_mismatch,
+            allow_unreadable: *allow_unreadable,
+        };
+        o.validate()?;
+        Some(o)
     } else {
         None
     };
