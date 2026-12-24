@@ -134,7 +134,12 @@ async fn main() -> anyhow::Result<()> {
                 // `tenancy=warn` carries the walk's `tenancy.scoped_write` lines:
                 // an ingest that names no principal, and each claim the
                 // document's `labels` were withheld from.
-                "epigraph_cli=info,epigraph_service=info,tenancy=warn"
+                // `mcp.internal_error=error` carries the cause of a failure
+                // whose printed text is redacted (`caller_text`). `error` and
+                // not `warn`: this target's WARN lines are refusals the CLI
+                // prints, and add the database's DETAIL, which can quote the
+                // row.
+                "epigraph_cli=info,epigraph_service=info,tenancy=warn,mcp.internal_error=error"
                     .parse()
                     .unwrap()
             }),
