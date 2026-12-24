@@ -884,6 +884,8 @@ pub struct CreateAnalysisResponse {
     pub id: Uuid,
     pub analysis_type: String,
     pub agent_id: Uuid,
+    /// How many evidence rows the analysis is linked to as its inputs, of
+    /// those links the caller can see
     pub input_evidence_count: usize,
     pub claim_count: usize,
     pub created_at: String,
@@ -926,14 +928,13 @@ pub async fn create_analysis(
     }
 
     let now = chrono::Utc::now();
-    let analysis = epigraph_db::AnalysisRecord {
+    let analysis = epigraph_db::NewAnalysis {
         id: Uuid::new_v4(),
         analysis_type: request.analysis_type.clone(),
         method_description: request.method_description,
         inference_path: request.inference_path,
         constraints: request.constraints,
         coverage_context: request.coverage_context.unwrap_or(serde_json::json!({})),
-        input_evidence_ids: request.input_evidence_ids.clone(),
         agent_id: request.agent_id,
         properties: request.properties.unwrap_or(serde_json::json!({})),
         created_at: now,
@@ -977,6 +978,7 @@ pub async fn create_analysis(
     {
         return Err(crate::errors::write_refused("analysis"));
     }
+    let inputs = AnalysisRepository::visible_input_ids(&mut *tx, &viewer, analysis_id).await?;
     tx.commit().await.map_err(failed)?;
 
     // Record provenance
@@ -1005,7 +1007,7 @@ pub async fn create_analysis(
             id: analysis_id,
             analysis_type: request.analysis_type,
             agent_id: request.agent_id,
-            input_evidence_count: request.input_evidence_ids.len(),
+            input_evidence_count: inputs.len(),
             claim_count: claim_ids.len(),
             created_at: now.to_rfc3339(),
         }),
