@@ -440,6 +440,36 @@ pub struct Attached {
     pub preview: Option<String>,
 }
 
+/// The `derived[]` tables a scheduled clustering run writes: one row per
+/// current claim and run, computed from the graph and never edited, which the
+/// retention sweep deletes with its run.
+///
+/// Such rows come and go between an act and its reversal without anyone
+/// touching the claim. So a reversal lets one its manifest does not name
+/// follow the claim back ([`follows_its_claim`]), and does not miss one the
+/// manifest names that the sweep has deleted. `claim_clusters` is not one of
+/// them: its rows carry no run in their key and no scheduled job writes them.
+pub const CLUSTERING_TABLES: &[&str] =
+    &["claim_cluster_membership", "claim_neighborhood_membership"];
+
+/// Whether `table` is one of [`CLUSTERING_TABLES`].
+#[must_use]
+pub fn is_clustering_table(table: &str) -> bool {
+    CLUSTERING_TABLES.contains(&table)
+}
+
+/// Whether a row no manifest names may follow its claim in a reversal: a
+/// clustering row that stands exactly where its claim (`owner`, `visibility`)
+/// stands now, as the insert trigger stamps it. One on any other tuple was put
+/// there by something else, and the caller holds it like every other
+/// unrecorded row.
+#[must_use]
+pub fn follows_its_claim(row: &Attached, (owner, visibility): (Uuid, &str)) -> bool {
+    is_clustering_table(&row.table)
+        && row.tenancy.owner == owner
+        && row.tenancy.visibility == visibility
+}
+
 /// Map key: `(table, canonical pk)`.
 pub type RowKey = (String, String);
 

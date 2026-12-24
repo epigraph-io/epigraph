@@ -22,6 +22,8 @@
 //! tool can put it back). `security_events` is compared on its own: an applied
 //! run and an applied reversal each add exactly one row there.
 
+#[path = "fixtures/clustering_run.rs"]
+mod clustering_run;
 #[path = "fixtures/declared_edges.rs"]
 mod declared_edges;
 mod follower_fixture;
@@ -3165,4 +3167,126 @@ async fn a_reversal_counts_an_endpoints_change_it_waited_for(pool: PgPool) {
     assert_eq!(row(&pool, "claims", fx.a).await, publ(WORLD));
     let alone = [fx.target];
     assert_eq!(de::groups_of(&pool, edge).await, de::want(&alone, &alone));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A scheduled clustering run between the act and its reversal
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Restrict A after one clustering run, then run the clustering again.
+/// Returns the manifest, the snapshot from before the act and both run ids.
+async fn restricted_then_clustered(
+    pool: &PgPool,
+    fx: &Fx,
+    dir: &Path,
+) -> (PathBuf, BTreeMap<String, Vec<String>>, Uuid, Uuid) {
+    let first = clustering_run::run(pool).await;
+    let before = snapshot_sans_clustering(pool).await;
+    let ids = ids_file(dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let second = clustering_run::run(pool).await;
+    for run in [first, second] {
+        clustering_run::assert_rows(pool, run, fx.a, &grp(fx.target), "PREMISE").await;
+    }
+    (mf, before, first, second)
+}
+
+async fn snapshot_sans_clustering(pool: &PgPool) -> BTreeMap<String, Vec<String>> {
+    let mut s = snapshot(pool, true).await;
+    for t in clustering_run::TABLES {
+        s.remove(t).expect("a snapshot table");
+    }
+    s
+}
+
+/// A clustering run after a restriction writes a row per claim that no
+/// manifest records. Those rows follow their claim: the reversal restores the
+/// claim and every recorded row, and the run's rows end on the claim's tuple.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_clustering_run_after_the_act_does_not_hold_the_reversal(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let (mf, before, first, second) = restricted_then_clustered(&pool, &fx, &dir).await;
+
+    let moved = snapshot(&pool, false).await;
+    let dry = reverse(&pool, &[&mf], &[], false).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert_same(&moved, &snapshot(&pool, false).await, "dry reverse");
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert!(rv.stdout.contains("claims restored: 1"), "{}", rv.show());
+    assert!(
+        rv.stdout
+            .contains("2 clustering row(s) written since followed their claim"),
+        "{}",
+        rv.show()
+    );
+    assert_same(
+        &before,
+        &snapshot_sans_clustering(&pool).await,
+        "reversed after a clustering run",
+    );
+    for run in [first, second] {
+        clustering_run::assert_rows(&pool, run, fx.a, &publ(WORLD), "reversed").await;
+    }
+
+    let done = snapshot(&pool, false).await;
+    let again = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(again.code, 0, "{}", again.show());
+    assert_same(&done, &snapshot(&pool, false).await, "second reverse");
+}
+
+/// The retention sweep deleted the rows the act recorded: nothing is left to
+/// restore there, and the reversal goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn swept_clustering_rows_do_not_hold_the_reversal(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let (mf, before, _, _) = restricted_then_clustered(&pool, &fx, &dir).await;
+    clustering_run::sweep_every_run(&pool).await;
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_same(
+        &before,
+        &snapshot_sans_clustering(&pool).await,
+        "reversed after the sweep",
+    );
+}
+
+/// Only a clustering row that stands where its claim stands follows it. One
+/// on another tuple holds the claim, as any row written since does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_clustering_row_off_its_claims_tuple_holds_the_reversal(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let (mf, _, _, second) = restricted_then_clustered(&pool, &fx, &dir).await;
+    for t in clustering_run::TABLES {
+        clustering_run::set_row(&pool, t, second, fx.a, &grp(fx.k_group)).await;
+        let there = snapshot(&pool, false).await;
+        let rv = reverse(&pool, &[&mf], &[], true).await;
+        assert_eq!(rv.code, 3, "{t}: {}", rv.show());
+        assert!(
+            rv.stdout.contains(&format!("HELD\t{}\t{t} ", fx.a)),
+            "{t}: {}",
+            rv.show()
+        );
+        assert_same(&there, &snapshot(&pool, false).await, "a held reversal");
+        clustering_run::set_row(&pool, t, second, fx.a, &grp(fx.target)).await;
+    }
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
 }
