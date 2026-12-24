@@ -58,11 +58,25 @@ STATED = [
     (f"Resolves {_P1} (PR #12)", [B1]),
     (f"Resolves {_P1} in PR 12: merged.", [B1]),
     (f"Resolves {_P1} in commit 0a1b2c3d4e.", [B1]),
-    (f"Resolves {_P1}. The parser now reads both forms.", [B1]),
-    (f"The parser is fixed as part of the rewrite. Closes {_P1}.", [B1]),
-    # A mention starting at "Fixes" runs over the statement; both ids close.
-    (f"Fixes {_P1}. Closes {_P2}.", [B1, B2]),
-    (f"Fixes the parser. Closes {_P2}.", [B2]),
+    (f"\n**Resolves {_P1}.**\n", [B1]),
+]
+# A statement beside any other sentence: that sentence may qualify it.
+NOT_THE_WHOLE_CLAIM = [
+    (f"Resolves {_P2}. Awaiting merge.", 1),
+    (f"Resolves {_P2}. The scheduler still needs work.", 1),
+    (f"Resolves {_P2}. Phase 1 of 3.", 1),
+    (f"Resolves {_P2}. Rolled back on Monday.", 1),
+    (f"Resolves {_P2}. No, it failed in staging.", 1),
+    (f"Resolves {_P2} in PR 12. The PR was closed unmerged.", 1),
+    (f"Resolves {_P2}: merged. Deployment outstanding.", 1),
+    (f"Resolves {_P2}.\n\nAwaiting merge.", 1),
+    (f"Planned. Resolves {_P2}.", 1),
+    (f"It is false that this works. Resolves {_P2}.", 1),
+    # Probably true.
+    (f"Resolves {_P2}. The parser now reads both forms.", 1),
+    (f"The parser is fixed as part of the rewrite. Closes {_P2}.", 1),
+    (f"Fixes the parser. Closes {_P2}.", 1),
+    (f"Fixes {_P1}. Closes {_P2}.", 2),
 ]
 # (content, items sent to review); none of these closes anything.
 ONLY_NAMED = [
@@ -428,10 +442,21 @@ class ReconcilerMainTests(unittest.TestCase):
                     self.assertEqual(self._one_claim(content, *argv), (closed, 0))
 
     def test_an_item_that_is_only_named_goes_to_review_and_stays_open(self):
-        for content, review in ONLY_NAMED:
+        for content, review in ONLY_NAMED + NOT_THE_WHOLE_CLAIM:
             for argv in ((), ("--apply",)):
                 with self.subTest(content=content, argv=argv):
                     self.assertEqual(self._one_claim(content, *argv), ([], review))
+
+    def test_a_long_run_of_markup_is_not_part_of_a_statement(self):
+        """The runs of markup after the id are bounded, which keeps the match
+        linear. Asserted on the size accepted, not on the time taken. After a
+        bare id two runs meet, so 16 characters fit there and 8 elsewhere."""
+        for before, longest in (("", 16), (": done", 8), (".", 8)):
+            for size in (longest, longest + 1, 100_000):
+                with self.subTest(before=before, size=size):
+                    closed, review = self._one_claim(f"Resolves {_P1}{before}{'*' * size}")
+                    self.assertEqual((closed, review), ([B1], 0) if size == longest else ([], 1))
+        self.assertEqual(self._one_claim(f"Resolves {_P1}{'*' * 20_000}x"), ([], 1))
 
     def test_a_named_item_is_logged_with_the_reason(self):
         self._one_claim(f"Does not resolve {B2[:8]}")

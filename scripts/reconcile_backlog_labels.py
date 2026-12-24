@@ -9,10 +9,9 @@ for human triage.
 
 A match is unambiguous when exactly one [resolved] claim names the item, that
 claim STATES that it resolves it (`match_resolutions`: a plain "Resolves <id>."
-opening the claim or a sentence, and no word in the claim saying that work is
-left), and no other open item shares the 8-character prefix it used. An item
-named near a resolution word in any other wording goes to review and is never
-patched.
+is the whole claim), and no other open item shares the 8-character prefix it
+used. An item named near a resolution word in any other wording, or beside any
+other sentence, goes to review and is never patched.
 
 A resolution claim that is no longer current (retracted, replaced) is ignored.
 Two kinds of named item always go to review:
@@ -97,33 +96,21 @@ LISTED_RE = re.compile(
     re.IGNORECASE,
 )
 _CHANGE = r"(?:(?i:PR|pull[ \t]request)[ \t]*#?\d+|\#\d+|(?i:commit)[ \t]+[0-9a-f]{7,40})"
-# A STATEMENT that the item is resolved: the resolution word opens the claim, or
-# opens a sentence with a capital ("... parser. Closes <id>"), the id is its
-# direct object on the same line, with at most markup or words like "backlog
-# item" between, and the statement ENDS there. This is an allow-list: after the
-# id come at most the change that did it ("(PR #12)", "in PR 12", "in commit
-# <sha>") and a word for done (": done"), then a full stop or the end of the
-# claim. Anything else after the id may qualify it ("<id>'s parser half", "<id>
-# in staging", "<id>: step 1 of 3"), so it is only a mention.
+# A STATEMENT that the item is resolved is the WHOLE claim (`fullmatch`): the
+# resolution word, the id on the same line with at most markup or words like
+# "backlog item" between, then at most the change that did it ("(PR #12)", "in
+# PR 12", "in commit <sha>"), a word for done (": done") and a full stop. This is
+# an allow-list: any other text may qualify the statement, in the same sentence
+# ("<id>'s parser half", "<id>: step 1 of 3") or in one beside it ("Awaiting
+# merge."), so the id is then only a mention. The runs of markup after the id are
+# bounded: next to each other, unbounded ones take quadratic time on a long run.
 STATEMENT_RE = re.compile(
-    r"(?:\A[\s*_#]*(?i:resolves|supersedes|closes|fixes)"
-    r"|(?<=[.!])\s+[*_]*(?:Resolves|Supersedes|Closes|Fixes))"
+    r"[\s*_#]*(?i:resolves|supersedes|closes|fixes)"
     r"[ \t:*_`#(\[]+(?:(?i:the|open|backlog|item|claim|issue|bug)[ \t:*_`#(\[]+){0,4}"
-    rf"(?P<id>(?i:{_ID}))\b[*_`)\]]*"
+    rf"(?P<id>(?i:{_ID}))\b[*_`)\]]{{0,8}}"
     rf"(?:[ \t]+(?:\({_CHANGE}\)|(?i:in|by|via)[ \t]+{_CHANGE}))?"
     r"(?:[ \t]*:[ \t]*(?i:done|fixed|completed?|merged|implemented|shipped)\b)?"
-    r"[*_`]*(?:[.!][*_`]*(?=\s|\Z)|\s*\Z)"
-)
-# Words saying, in the rest of the claim, that work is left or that the
-# statement does not hold. Broad on purpose: a false hit costs a review line.
-UNFINISHED_RE = re.compile(
-    r"\bpartial(?:ly)?\b|\bpartly\b|(?<!as )\bparts?\b|\bportions?\b|\bhalf\b"
-    r"|\bremain(?:s|ing|der)?\b|\brest\b|\bunresolved\b|\bincomplete\b|\bunfinished\b"
-    r"|\bnot\b|\bcannot\b|n['\u2019]t\b|\bexcept\b|\bonly\b|\bunless\b|\buntil\b|\bonce\b"
-    r"|\bpending\b|\bblocked\b|\bto-?do\b|\bfollow-?\s?ups?\b|\bdraft\b|\bwip\b"
-    r"|\brevert(?:s|ed|ing)?\b|\bre-?open(?:s|ed|ing)?\b|\bstep\s+\w+\s+of\b"
-    r"|\b(?:is|are|still|stays?|left|leav(?:es?|ing)|keep(?:s|ing)?|kept)\s+(?:\w+\s+){0,2}open\b",
-    re.IGNORECASE,
+    r"[*_`]{0,8}(?:[.!][*_`]{0,8})?\s*"
 )
 RECON_WINDOW_DAYS = int(os.environ.get("RECON_WINDOW_DAYS", "7"))
 
@@ -150,16 +137,15 @@ def match_resolutions(
         if not rc.get("is_current", True):
             continue
         text = rc["content"]
-        # Two passes keyed by the id's position: a mention can start before a
-        # statement and swallow it ("Fixes the parser. Closes <id>").
-        found = {}
+        found = {}  # position of an id in the text -> the id
         for m in KEYWORD_RE.finditer(text):
             while m:
                 found[m.start(1)] = m.group(1).lower()
                 m = LISTED_RE.match(text, m.end())
-        stated = {m.start("id"): m.group("id").lower() for m in STATEMENT_RE.finditer(text)}
-        found.update(stated)
-        unfinished = bool(UNFINISHED_RE.search(text))
+        statement = STATEMENT_RE.fullmatch(text)
+        stated_at = statement.start("id") if statement else None
+        if statement:
+            found[stated_at] = statement.group("id").lower()
         for pos, token in found.items():
             if len(token) == 36:
                 named = [by_full[token]] if token in by_full else []
@@ -169,7 +155,7 @@ def match_resolutions(
                 claims = matches.setdefault(bc["id"], [])
                 if not any(c is rc for c in claims):
                     claims.append(rc)
-                if unfinished or pos not in stated:
+                if pos != stated_at:
                     unclear.add(bc["id"])
     return matches, unclear
 

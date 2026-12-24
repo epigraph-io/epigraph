@@ -118,16 +118,16 @@ A daily reconciler (`scripts/reconcile_backlog_labels.py`) scans for cases
 where someone filed a free-text "Resolves <UUID>" claim without using
 `resolve_backlog_item`, and back-fills the label patch. It patches only an item
 that one current claim plainly states it resolves: "Resolves <UUID>" (or Closes,
-Fixes, Supersedes) opens the claim or one of its sentences and ends there. After
-the id it accepts only the change ("(PR #12)", "in PR 12", "in commit <sha>"), a
-word for done (": done", ": fixed") and a full stop or the end of the claim, and
-no word elsewhere in the claim may suggest that work is left ("not", "except",
-"TODO", "remaining"). It is a wording check, not a proof: write one item per
-sentence, "Resolves <UUID>.", only when all of it is done.
+Fixes, Supersedes) is the whole text of the claim. After the id it accepts only
+the change ("(PR #12)", "in PR 12", "in commit <sha>"), a word for done
+(": done", ": fixed") and a full stop. Any further sentence, before or after,
+sends the item to review, because it may qualify the statement ("Awaiting
+merge."). It is a wording check, not a proof: write one claim per item,
+"Resolves <UUID>.", only when all of it is done.
 
 Everything else is logged for human triage at
-`docs/superpowers/reports/reconciler-needs-review.log`: any other wording near
-such a word, including every id of a list; several resolution claims for one
+`docs/superpowers/reports/reconciler-needs-review.log`: an item named near such
+a word in any other claim, including every id of a list; several resolution claims for one
 item; 8-char prefix collisions among open backlog UUIDs; an item that is no
 longer current (with the open item it leads to); and an item that changed after
 the resolution claim was written, which may have been reopened. The API keeps no

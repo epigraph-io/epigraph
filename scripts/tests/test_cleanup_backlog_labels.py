@@ -202,6 +202,7 @@ class CleanupMainTests(unittest.TestCase):
             (f"Resolves {B1}: done", [B1]),
             (f"Resolves {B1[:8]}: fixes the parser; the rest is filed as {B2[:8]}", []),
             (f"Does not resolve {B2[:8]}", []),
+            (f"Resolves {B2[:8]}. Awaiting merge.", []),
             (f"Resolves the k-means portion of {B2[:8]}; the rest is open", []),
         ]:
             with self.subTest(content=content):

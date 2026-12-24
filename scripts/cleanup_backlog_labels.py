@@ -12,8 +12,9 @@ Walks every [backlog] claim, looks for a downstream resolution signal:
 
 Auto-patches unambiguous matches; buckets ambiguous ones (multiple resolution
 claims with conflicting narratives, prefix collisions among backlog UUIDs, an
-item that is only named near a resolution word, or one that changed after the
-resolution claim and so may have been reopened) into a "needs-review" report. A
+item named in any other way than by a plain statement that is the whole claim, or
+one that changed after the resolution claim and so may have been reopened) into
+a "needs-review" report. A
 resolution claim naming an old version of an item is listed there with the open
 successor, which it does not close.
 
