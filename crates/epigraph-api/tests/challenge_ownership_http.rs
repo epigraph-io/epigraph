@@ -457,3 +457,60 @@ async fn an_exact_duplicate_of_an_open_challenge_is_409(
         assert_eq!(status, expected, "the first is {state}: {text}");
     }
 }
+
+/// A NUL character in a request body is the caller's error on every router: a
+/// 400 that says so, with nothing written, not a database fault. The escaped
+/// backslash that only looks like one is ordinary text, and a refusal decided
+/// before the body is read still comes first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_nul_in_a_request_body_is_400(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) {
+    let w = world(pool_opts, conn_opts).await;
+    let body =
+        |explanation: &str| json!({"challenge_type": "factual_error", "explanation": explanation});
+
+    let (status, text) = post_as(
+        &w,
+        w.stranger,
+        &["claims:write"],
+        w.public,
+        body("cut\u{0}short"),
+    )
+    .await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("NUL character"), "{text}");
+    assert!(rows(&w, w.public).await.is_empty(), "nothing written");
+
+    let (status, text) = post_as(
+        &w,
+        w.stranger,
+        &["claims:write"],
+        w.public,
+        body("the text \\u0000 is six characters"),
+    )
+    .await;
+    assert_eq!(status, 201, "{text}");
+
+    let client = reqwest::Client::new();
+    let unauthenticated = client
+        .post(format!(
+            "http://{}/api/v1/claims/{}/challenge",
+            w.addr, w.public
+        ))
+        .json(&body("cut\u{0}short"))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(unauthenticated.status().as_u16(), 401);
+
+    let form = client
+        .post(format!("http://{}/oauth/token", w.addr))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("grant_type=refresh_token&refresh_token=a%00b")
+        .send()
+        .await
+        .expect("request");
+    let status = form.status().as_u16();
+    let text = form.text().await.expect("body");
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("NUL character"), "{text}");
+}

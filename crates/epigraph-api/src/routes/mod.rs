@@ -1659,6 +1659,9 @@ pub fn create_router_with_extensions(
         .merge(protected)
         .merge(public)
         .merge(oauth)
+        .layer(middleware::from_fn(
+            crate::middleware::nul_body::refuse_nul_body,
+        ))
         .layer(DefaultBodyLimit::max(state.config.max_request_size))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2136,6 +2139,9 @@ pub fn create_router_with_extensions(
         .merge(protected)
         .merge(public)
         .merge(oauth)
+        .layer(middleware::from_fn(
+            crate::middleware::nul_body::refuse_nul_body,
+        ))
         .layer(DefaultBodyLimit::max(state.config.max_request_size))
         .layer(middleware::from_fn_with_state(
             state.clone(),
