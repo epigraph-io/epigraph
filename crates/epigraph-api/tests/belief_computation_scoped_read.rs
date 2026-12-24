@@ -84,7 +84,6 @@ use epigraph_api::routes::belief::{
     FrameClaimsQuery,
 };
 use epigraph_api::routes::computation::{belief_at_time, BeliefAtQuery};
-use epigraph_api::state::AppState;
 use split_state::split_state;
 use sqlx::PgPool;
 use uuid::Uuid;

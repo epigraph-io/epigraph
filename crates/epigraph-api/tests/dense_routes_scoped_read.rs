@@ -106,7 +106,6 @@ mod viewer_fixture;
 use axum::extract::{Path, Query, State};
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::routes::agents::{epistemic_profile, EpistemicProfileParams};
-use epigraph_api::state::AppState;
 use split_state::split_state;
 use sqlx::PgPool;
 use uuid::Uuid;
