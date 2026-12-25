@@ -256,7 +256,7 @@ const SCOPED_WRITES: &[Row] = &[
     row(
         "epigraph-cli",
         "matching_client.rs",
-        "verify_reporting",
+        "read_candidates",
         &["INSERT {table}"],
         "fills a temporary table of the pairs being checked, not a scoped table",
     ),
