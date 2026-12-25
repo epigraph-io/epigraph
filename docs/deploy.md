@@ -4222,7 +4222,7 @@ when they refuse a listed line, and nothing is written then.
 | Passkeys and elevation | `passkey-enroll`, `list-passkeys`, `revoke-passkey`, `end-elevation`, `list-elevations`, `verify-confirmations` |
 | OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes`, `reown-oauth-clients` (and its `--reverse`) |
 | Prompt history | `backfill-snapshot-groups` (no reversal) |
-| Data hygiene | `delete-frames`, `retire-repeated-edges` (reversed by `reverse-repeated-edges`) |
+| Data hygiene | `delete-frames`, `retire-repeated-edges` (reversed by `reverse-repeated-edges`), `retirement-drift` (read-only; exits 3 when a retirement record disagrees with the pointers and edges its act wrote) |
 
 **`retire-repeated-edges`: deploy first.** Before the first `--apply`, the API,
 the MCP server and every ingest binary must run a build that contains this verb.

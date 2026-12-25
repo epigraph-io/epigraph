@@ -147,6 +147,8 @@
 //!   class, HAND rows left for a person), batched, with a manifest and an
 //!   audit row (`operator.retirements_typed`); `reverse-retirement-types`
 //!   clears exactly what a manifest's run wrote.
+//! * `retirement-drift`: a read-only check that each typed record agrees with
+//!   the pointers and edges its act wrote (see [`retirement_drift`]).
 //!
 //! And a frame's belief tier (backlog 8773a687; see [`frame_belief_profile`]):
 //!
@@ -375,6 +377,7 @@ pub mod repeated_edges;
 pub mod resolutions;
 pub mod restrict;
 pub mod retire_link;
+pub mod retirement_drift;
 pub mod reverse;
 pub mod role_agent;
 pub mod role_restore;
