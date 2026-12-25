@@ -376,6 +376,8 @@ fn note_lock_conflict(mut e: McpError) -> McpError {
 /// challenge, a frame membership or a BBA) and answer a failed attach as their
 /// own failure. Each writes everything it reports on ONE transaction, so a
 /// lock conflict that ends the call left nothing behind.
+/// `batch_submit_claims` does so per entry, and answers per entry: a refused
+/// entry left nothing, and the entries that landed are reported beside it.
 ///
 /// Not here: a tool whose wiring is best-effort and answers success without it
 /// (`link_epistemic`, `batch_link_epistemic`, `decide_match_candidate`,
