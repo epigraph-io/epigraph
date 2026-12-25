@@ -1,13 +1,16 @@
 //! The workflow tools under migration 482 (backlog 63018764): a link out of a
 //! public claim belongs to the group that owns the claim, and whoever the plan
 //! gate admits still edits the plan. The chain links such an edit writes
-//! between the plan's own claims go through 482's definer; no other tool does.
+//! between the plan's own claims, and the one a mid-chain insert takes out, go
+//! through 482's definers; no other tool does.
 //!
 //! The server under test holds the APPLICATION role only. What these pin:
 //! * `add_step` and `improve_workflow_hierarchy` by the audited `claims:admin`
 //!   arm on a team's public plan: every link out of a claim is owned by that
 //!   claim's group;
 //! * a team writer edits on after a step another group owns;
+//! * a step inserted between two others, or put back after its removal, leaves
+//!   one unbroken chain, whoever owns the link it replaces;
 //! * a caller the gate refuses writes nothing;
 //! * `link_hierarchical` and `link_epistemic` between the same claims, by the
 //!   same admin, are refused `LNK01`.
@@ -144,10 +147,19 @@ type Link = (Uuid, String, String, Uuid, Uuid, bool, bool);
 
 impl Cast {
     async fn add(&self, who: Option<Uuid>, text: &str) -> Result<CallToolResult, McpError> {
+        self.add_at(who, text, None).await
+    }
+
+    async fn add_at(
+        &self,
+        who: Option<Uuid>,
+        text: &str,
+        position: Option<u32>,
+    ) -> Result<CallToolResult, McpError> {
         let params = AddStepParams {
             canonical_name: NAME.to_string(),
             step_text: text.to_string(),
-            position: None,
+            position,
         };
         match who {
             Some(agent) => {
@@ -195,6 +207,64 @@ impl Cast {
             .collect();
         out.sort();
         out
+    }
+
+    /// The steps in `step_follows` order, which must be one unbroken chain:
+    /// no step has two successors or two predecessors, and one walk meets
+    /// every link.
+    async fn chain(&self) -> Vec<String> {
+        let links: Vec<(String, String)> = sqlx::query_as(
+            "SELECT s.content, t.content FROM edges e \
+               JOIN claims s ON s.id = e.source_id JOIN claims t ON t.id = e.target_id \
+              WHERE e.relationship = 'step_follows'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .expect("the chain");
+        let next: std::collections::HashMap<_, _> = links.iter().cloned().collect();
+        assert_eq!(next.len(), links.len(), "one successor each: {links:?}");
+        let heads: Vec<_> = next
+            .keys()
+            .filter(|s| !next.values().any(|t| t == *s))
+            .collect();
+        let [head] = heads.as_slice() else {
+            panic!("one first step: {links:?}")
+        };
+        let mut out = vec![(*head).clone()];
+        while let Some(t) = next.get(out.last().expect("a step")) {
+            out.push(t.clone());
+        }
+        assert_eq!(out.len(), links.len() + 1, "one chain: {links:?}");
+        out
+    }
+
+    /// The removals 482's definer recorded: `(arm, source content, its owner)`.
+    async fn removals(&self) -> Vec<(String, String, Uuid)> {
+        sqlx::query_as(
+            "SELECT ev.details->>'arm', s.content, (ev.details->>'edge_owner')::uuid \
+               FROM security_events ev \
+               JOIN claims s ON s.id = (ev.details->>'source_claim_id')::uuid \
+              WHERE ev.event_type = 'workflows.plan_step_link_remove' ORDER BY ev.created_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .expect("removals")
+    }
+
+    /// The group that owns the step `content`.
+    async fn owner(&self, content: &str) -> Uuid {
+        sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE content = $1")
+            .bind(content)
+            .fetch_one(&self.pool)
+            .await
+            .expect("the step's owner")
+    }
+
+    /// A live admin member of the team.
+    async fn lead(&self) -> Uuid {
+        let (lead, _) = fixture::seed_human_operator(&self.pool, "m482-lead2").await;
+        fixture::verb_team_group_add(&self.pool, self.team, lead, "admin").await;
+        lead
     }
 
     async fn rows(&self) -> (i64, i64, i64, i64) {
@@ -284,15 +354,209 @@ async fn a_new_generation_by_the_admin_arm_links_from_the_teams_reused_claims(po
 async fn a_caller_the_plan_gate_refuses_writes_nothing(pool: PgPool) {
     let c = cast(pool).await;
     let before = c.rows().await;
-    let refused = c
-        .add(Some(c.outsider), "An outsider's step")
+    for position in [None, Some(1)] {
+        let refused = c
+            .add_at(Some(c.outsider), "An outsider's step", position)
+            .await
+            .expect_err("no writer of the plan's group");
+        assert!(
+            !refused.message.contains("LNK01"),
+            "the gate's: {refused:?}"
+        );
+        assert_eq!(c.rows().await, before);
+    }
+}
+
+/// A team writer, then a team admin, insert after a step the admin arm added,
+/// whose links are the admin's own group's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_teams_members_insert_after_a_step_another_group_owns(pool: PgPool) {
+    let c = cast(pool).await;
+    c.add(None, "X").await.expect("the admin appends");
+    c.add(Some(c.writer), "Y")
         .await
-        .expect_err("no writer of the plan's group");
-    assert!(
-        !refused.message.contains("LNK01"),
-        "the gate's: {refused:?}"
+        .expect("the writer appends");
+    let admins = c.owner("X").await;
+    assert_ne!(admins, c.team, "PREMISE: the link X -> Y is no team link");
+    c.add_at(Some(c.writer), "Between", Some(3))
+        .await
+        .expect("a team writer inserts between X and Y");
+    let removal = || ("owner_group_writer".to_string(), "X".to_string(), admins);
+    assert_eq!(
+        c.chain().await,
+        ["The first step", "The second step", "X", "Between", "Y"]
     );
-    assert_eq!(c.rows().await, before);
+    assert_eq!(c.removals().await, [removal()]);
+    let lead = c.lead().await;
+    c.add_at(Some(lead), "Led", Some(3))
+        .await
+        .expect("a team admin inserts after X too");
+    assert_eq!(
+        c.chain().await,
+        [
+            "The first step",
+            "The second step",
+            "X",
+            "Led",
+            "Between",
+            "Y"
+        ]
+    );
+    assert_eq!(c.removals().await, [removal(), removal()]);
+}
+
+/// The admin arm inserts before the step it appended, and between two steps
+/// the team ingested: both links are the team's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_admin_arm_inserts_after_the_teams_steps(pool: PgPool) {
+    let c = cast(pool).await;
+    c.add(None, "X").await.expect("the admin appends");
+    c.add_at(None, "Before X", Some(2))
+        .await
+        .expect("the admin inserts before its own step");
+    assert_eq!(
+        c.chain().await,
+        ["The first step", "The second step", "Before X", "X"]
+    );
+    let removal = |after: &str| ("admin".to_string(), after.to_string(), c.team);
+    assert_eq!(c.removals().await, [removal("The second step")]);
+    c.add_at(None, "Early", Some(1))
+        .await
+        .expect("the admin inserts between two team steps");
+    assert_eq!(
+        c.chain().await,
+        [
+            "The first step",
+            "Early",
+            "The second step",
+            "Before X",
+            "X"
+        ]
+    );
+    assert_eq!(
+        c.removals().await,
+        [removal("The second step"), removal("The first step")]
+    );
+}
+
+/// After the admin arm's new generation, the admin inserts between a step it
+/// kept from the team and its own next one. The pair both generations execute
+/// keeps its link.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_admin_arm_inserts_in_its_own_new_generation(pool: PgPool) {
+    let c = cast(pool).await;
+    tools::workflow_ingest::improve_workflow_hierarchy(
+        &c.server,
+        &c.admin_viewer,
+        ImproveWorkflowHierarchyParams {
+            parent_canonical_name: NAME.to_string(),
+            extraction: extraction(&["The first step", "The second step", "A third step"], 0),
+        },
+        Some(&c.admin),
+    )
+    .await
+    .expect("the admin improves the plan");
+    c.add_at(None, "Between", Some(2))
+        .await
+        .expect("the admin inserts before its own third step");
+    assert_eq!(
+        c.chain().await,
+        [
+            "The first step",
+            "The second step",
+            "Between",
+            "A third step"
+        ]
+    );
+    let removals = c.removals().await;
+    assert_eq!(removals.len(), 1, "{removals:?}");
+    assert_eq!(
+        (removals[0].1.as_str(), removals[0].2),
+        ("The second step", c.team)
+    );
+
+    let shared = c.links().await;
+    c.add_at(None, "Shared", Some(1))
+        .await
+        .expect("an insert between two steps the older generation shares");
+    let kept = c.links().await;
+    assert!(
+        shared.iter().all(|l| kept.iter().any(|k| k.0 == l.0)),
+        "no link of the older generation's chain is removed"
+    );
+    assert_eq!(c.removals().await.len(), 1);
+}
+
+/// A step put back elsewhere after its removal: the links of its old slot,
+/// one of the team's and one of the admin's group's, go first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_step_put_back_leaves_one_chain(pool: PgPool) {
+    let c = cast(pool).await;
+    c.add(None, "X").await.expect("the admin appends");
+    c.add(Some(c.writer), "Y")
+        .await
+        .expect("the writer appends");
+    let lead = c.lead().await;
+    let lineage: Uuid =
+        sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE content = 'X'")
+            .fetch_one(&c.pool)
+            .await
+            .expect("X's lineage");
+    let viewer = Viewer::resolve(&c.pool, lead).await.expect("viewer");
+    tools::step_ops::delete_step(
+        &c.server,
+        &viewer,
+        tools::step_ops::DeleteStepParams {
+            canonical_name: NAME.to_string(),
+            step_lineage_id: lineage.to_string(),
+        },
+        Some(&token(lead)),
+    )
+    .await
+    .expect("a team admin takes X out");
+    c.add(Some(c.writer), "X")
+        .await
+        .expect("the writer puts X back at the end");
+    assert_eq!(
+        c.chain().await,
+        ["The first step", "The second step", "Y", "X"]
+    );
+    assert!(
+        c.removals()
+            .await
+            .iter()
+            .any(|r| r.0 == "owner_group_writer" && r.1 == "X" && r.2 != c.team),
+        "X -> Y was the admin's group's"
+    );
+}
+
+/// A link its source's group does not own (written before 482) refuses the
+/// insert with nothing written, and the refusal says who can act.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_some_other_group_owns_refuses_the_insert(pool: PgPool) {
+    let c = cast(pool).await;
+    sqlx::query(
+        "UPDATE edges SET owner_group_id = m.group_id FROM group_memberships m \
+           JOIN groups g ON g.id = m.group_id AND g.kind = 'personal' \
+          WHERE m.agent_id = $1 AND relationship = 'step_follows'",
+    )
+    .bind(c.writer)
+    .execute(&c.pool)
+    .await
+    .expect("the link is its writer's, as before 482");
+    let before = c.rows().await;
+    let refused = c
+        .add_at(None, "Early", Some(1))
+        .await
+        .expect_err("the link is neither the admin's nor the step's group's");
+    assert!(
+        refused.message.contains("step_follows")
+            && refused
+                .message
+                .contains("ask a writer of the group that owns that edge"),
+        "{refused:?}"
+    );
+    assert_eq!(c.rows().await, before, "nothing written");
 }
 
 /// The admin arm is the workflow tools' alone: the same admin, linking two of
