@@ -7894,6 +7894,22 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
+- **489**: `retirement_cause_operator_provenance` (backlog de65d02f, partial). Completes 398's typed
+  retirement record with three nullable columns on `claims`. `retired_cause`: a revision is a
+  `correction`, an `update` or a `restatement`; a withdrawal was `withdrawn`, `refuted`, `expired`
+  or `deprecated`; no other kind has one (CHECK). `retired_on_behalf_of`: the operator the retirer
+  acted for by a live operator link, as it was at the act. `retired_provenance`: `live` or
+  `backfilled`. The last two are the database's word on an application session: 398's guard (440's
+  body) stamps them in the statement that retires the claim and later statements keep them; a
+  privileged session keeps what it supplies. 446's two functions cover the three as they do the
+  other four: SR02, SR04, the clearing on a reopen, and the reopen's audited prior record. Refuses
+  (55000, nothing changed) unless the three functions have 440's and 446's bodies. No row is
+  changed: a claim retired before 489 keeps the three NULL. The three CHECKs are NOT VALID.
+  Pinned by `epigraph-db/tests/retirement_record_489.rs`. **Deploy order:** BEFORE the binary built
+  with it (a supersession names `retired_cause`); an older binary keeps working. Undo:
+  `docs/runbooks/489-undo.sql`, before `446-undo.sql`, `440-undo.sql` and `398-undo.sql`.
+  **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
