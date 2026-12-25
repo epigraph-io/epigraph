@@ -244,6 +244,177 @@ async fn each_write_reports_whether_it_inserted_deduplicated_or_replaced(pool: P
     assert_eq!(other["deduplicated"], false, "{other}");
 }
 
+async fn listed(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim: Uuid,
+    frame: Uuid,
+) -> Vec<serde_json::Value> {
+    let params =
+        serde_json::from_value(serde_json::json!({ "claim_id": claim, "frame_id": frame }))
+            .expect("params");
+    let page = first_text(
+        &tools::ds::list_claim_bbas(server, viewer, params)
+            .await
+            .expect("list_claim_bbas"),
+    );
+    page["items"].as_array().expect("items").clone()
+}
+
+/// Backlog 5d0f3d49: an agent that lists a claim's BBAs before it submits can
+/// pick a perspective none of them holds, so its submission is `inserted` and
+/// the earlier BBA stays as it was. If it reuses the key anyway, the answer
+/// carries the overwritten BBA exactly as the listing showed it, and
+/// submitting that again restores it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn listing_the_bbas_first_avoids_a_replacement_and_a_replaced_bba_is_returned(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(pool.clone()).await;
+    let frame = ensure_binary_frame(&mut pool.acquire().await.unwrap(), &viewer)
+        .await
+        .unwrap();
+    let claim = insert_claim(&pool, "5d0f3d49: list before submitting").await;
+    let mut lenses = Vec::new();
+    for name in ["5d0f3d49 first lens", "5d0f3d49 second lens"] {
+        let created = first_text(
+            &tools::perspectives::create_perspective(
+                &server,
+                &viewer,
+                serde_json::from_value(serde_json::json!({ "name": name })).unwrap(),
+                None,
+            )
+            .await
+            .expect("create perspective"),
+        );
+        lenses.push(created["perspective_id"].as_str().unwrap().to_string());
+    }
+    let first_masses = serde_json::json!({"0": 0.7, "1": 0.1, "0,1": 0.2});
+    let first = submit(
+        &server,
+        &viewer,
+        claim,
+        frame,
+        first_masses,
+        Some(&lenses[0]),
+    )
+    .await;
+    assert!(first.get("replaced_bba").is_none(), "{first}");
+
+    let before = listed(&server, &viewer, claim, frame).await;
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(before[0]["mass_function_id"], first["mass_function_id"]);
+    let free = lenses
+        .iter()
+        .find(|l| before.iter().all(|b| b["perspective_id"] != l.as_str()))
+        .expect("a perspective no listed BBA uses");
+    let masses = serde_json::json!({"0": 0.4, "0,1": 0.6});
+    let second = submit(&server, &viewer, claim, frame, masses.clone(), Some(free)).await;
+    assert_eq!(second["write_outcome"], "inserted", "{second}");
+    let after = listed(&server, &viewer, claim, frame).await;
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[0], before[0], "the earlier BBA is as it was");
+
+    let replaced = submit(&server, &viewer, claim, frame, masses, Some(&lenses[0])).await;
+    assert_eq!(replaced["write_outcome"], "replaced", "{replaced}");
+    let prior = &replaced["replaced_bba"];
+    assert_eq!(prior, &before[0], "the BBA as it was listed");
+
+    let restored = submit(
+        &server,
+        &viewer,
+        claim,
+        frame,
+        prior["masses"].clone(),
+        prior["perspective_id"].as_str(),
+    )
+    .await;
+    assert_eq!(restored["write_outcome"], "replaced", "{restored}");
+    let row = listed(&server, &viewer, claim, frame)
+        .await
+        .into_iter()
+        .find(|b| b["mass_function_id"] == first["mass_function_id"])
+        .expect("the restored BBA");
+    for key in [
+        "perspective_id",
+        "masses",
+        "combination_method",
+        "evidence_type",
+        "source_strength",
+        "locality_tag",
+    ] {
+        assert_eq!(row[key], before[0][key], "{key} is restored");
+    }
+}
+
+/// The overwritten BBA is read data: a caller whose token carries the write
+/// scope but not `claims:read` is told `replaced` without it, and so is one
+/// that cannot read a source of that BBA. An `unchanged` answer has none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replaced_answer_needs_the_read_scope_to_carry_the_prior_bba(pool: PgPool) {
+    let server = make_server(pool.clone()).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "5d0f3d49-writer").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "5d0f3d49: scoped answer").await;
+    let auth = |scopes: &[&str]| epigraph_auth::AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: None,
+        client_type: epigraph_auth::ClientType::Agent,
+        scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    };
+    let reader = auth(&["claims:read", "evidence:write"]);
+    let writer = auth(&["evidence:write"]);
+    let viewer = tools::viewer::request_viewer(&server, Some(&reader))
+        .await
+        .expect("viewer");
+    let frame = ensure_binary_frame(&mut pool.acquire().await.unwrap(), &viewer)
+        .await
+        .unwrap();
+    let (_, other_group) = fixture::seed_agent_with_group(&pool, "5d0f3d49-other").await;
+    let hidden = fixture::seed_evidence(&pool, claim, "document").await;
+    sqlx::query("UPDATE evidence SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(hidden)
+        .bind(other_group)
+        .execute(&pool)
+        .await
+        .expect("narrow the evidence");
+    for (m, who, cites_hidden, outcome, shown) in [
+        (0.7, &reader, false, "inserted", false),
+        (0.7, &reader, false, "unchanged", false),
+        (0.6, &reader, false, "replaced", true),
+        (0.5, &writer, false, "replaced", false),
+        (0.4, &reader, true, "replaced", false),
+    ] {
+        if cites_hidden {
+            let cited =
+                sqlx::query("UPDATE mass_functions SET evidence_id = $2 WHERE claim_id = $1")
+                    .bind(claim)
+                    .bind(hidden)
+                    .execute(&pool)
+                    .await
+                    .expect("cite it");
+            assert_eq!(cited.rows_affected(), 1);
+        }
+        let params = serde_json::from_value(serde_json::json!({
+            "claim_id": claim, "frame_id": frame, "hypothesis_index": 0,
+            "masses": {"0": m, "0,1": 1.0 - m},
+        }))
+        .expect("params");
+        let out = first_text(
+            &tools::ds::submit_ds_evidence(&server, &viewer, params, Some(who))
+                .await
+                .expect("submit_ds_evidence"),
+        );
+        assert_eq!(out["write_outcome"], outcome, "{out}");
+        assert_eq!(out.get("replaced_bba").is_some(), shown, "{out}");
+    }
+}
+
 /// The contract an agent reads names the new fields, so a caller knows to
 /// look for them: the served description in short, its reference section in
 /// full.
@@ -256,6 +427,8 @@ fn submit_ds_evidence_description_names_the_write_outcome() {
         .expect("submit_ds_evidence is in the manifest and has a description");
     for needle in [
         "write_outcome is inserted, unchanged (deduplicated=true",
+        "replaced_bba is then the overwritten BBA",
+        "list_claim_bbas",
         "Details: docs/architecture/mcp-tool-reference.md#submit_ds_evidence",
     ] {
         assert!(d.contains(needle), "description lacks {needle:?}: {d}");
