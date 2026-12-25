@@ -3625,6 +3625,7 @@ impl ServerHandler for EpiGraphMcpFull {
             crate::errors::embedded_parameters_hint(&tool.input_schema, request.arguments.as_ref())
         });
 
+        let tool_name = request.name.clone();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let mut result = tools::viewer::with_admitted_delegation(
             admitted_delegation,
@@ -3670,7 +3671,11 @@ impl ServerHandler for EpiGraphMcpFull {
         // for an error built elsewhere (rmcp's argument refusal, a tool's own
         // `data` body). A federated answer returned above and is not touched:
         // a downstream's refusal reaches the caller unchanged.
-        answer.map_err(crate::errors::with_kind)
+        // Before that, an attach that lost a lock conflict is told to send the
+        // call again (`errors::ATTACH_TOOLS`).
+        answer.map_err(|e| {
+            crate::errors::with_kind(crate::errors::lock_conflict_answer(&tool_name, e))
+        })
     }
 
     async fn list_tools(

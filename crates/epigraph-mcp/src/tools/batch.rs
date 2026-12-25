@@ -114,7 +114,10 @@ pub async fn batch_submit_claims(
 /// the claim already holds also carries `refusal: "duplicate_evidence"` and the
 /// `claim_id`, both from that refusal's `data`.
 fn entry_error(index: usize, e: McpError) -> serde_json::Map<String, serde_json::Value> {
-    let e = crate::errors::with_kind(e);
+    let e = crate::errors::with_kind(crate::errors::lock_conflict_answer(
+        "batch_submit_claims",
+        e,
+    ));
     let field = |key: &str| {
         e.data
             .as_ref()
