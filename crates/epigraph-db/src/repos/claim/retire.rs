@@ -830,7 +830,8 @@ impl ClaimRepository {
     /// that is already retired, but an earlier mark could fold a deprecated
     /// step into another claim, which wrote the target into the step's own
     /// `supersedes` and left the marker in place. The vectors were nulled at
-    /// retirement; the caller re-embeds the revived claim.
+    /// retirement; the caller re-embeds the revived claim, and the job
+    /// migration 480's trigger queues carries it out if that is lost.
     ///
     /// # Errors
     /// Returns `DbError` if the statement fails, including a `42501` refusal

@@ -8720,15 +8720,15 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(pool, viewer, text, embedding_pgvector))]
-    pub async fn store_backfilled_embedding(
-        pool: &PgPool,
+    #[instrument(skip(conn, viewer, text, embedding_pgvector))]
+    pub async fn store_backfilled_embedding<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
         viewer: &crate::visibility::Viewer,
         id: Uuid,
         text: &str,
         embedding_pgvector: &str,
     ) -> Result<bool, DbError> {
-        let mut tx = pool.begin().await?;
+        let mut tx = conn.begin().await?;
 
         // The lock, as its own statement.
         sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")

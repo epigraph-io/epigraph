@@ -184,6 +184,7 @@ function | epigraph_elevation_sessions_guard_update() | owner=epigraph_maintenan
 function | epigraph_elevation_tickets_audit() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=92c303dd46eb7c325e1e24d239900ab4 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_elevation_tickets_guard_insert() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=97268ecc986014940a45eafe33b48114 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_elevation_tickets_guard_update() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=bcd427947fbcfd584f533884df182ba2 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_embedding_job_claim_id(p_payload jsonb) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=true | md5=2af0307dbcd3c7ec4e6346905735cd6e | config=search_path=pg_catalog, pg_temp | public_execute=true
 function | epigraph_embedding_space_immutable() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=5a0b8bc19f8a5bf056bdd0d40553f508 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_end_elevation(p_id uuid, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=0804df1f1537d15aedad135c8ebc2f18 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_end_elevations_on_assignment_revoke() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=30371fe407b32d1b6332e5f2d9b9b4dd | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -199,6 +200,7 @@ function | epigraph_enqueue_belief_recompute_bbas() | owner=epigraph_maintenance
 function | epigraph_enqueue_belief_recompute_edges() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=26adb4bba6ad6672421f5b78e7f036f2 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_enqueue_belief_recompute_frame() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=3538387e9c036543ce933f635598e7ff | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_enqueue_claim_embedding() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=3221cb7fcb30388b2bc31e6c23d3f3ba | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_enqueue_claim_embedding_on_return() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=8736fb58069ba84cfd2019956db6d3da | config=search_path=pg_catalog, pg_temp,enable_seqscan=off | public_execute=false
 function | epigraph_enrollment_anchor(p_enrollment uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=26c5b85fb86d65262ca92e88ab9e44e2 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_enrollment_for_ceremony(p_enrollment uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=c98e32b1105f75379f98536520842534 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_enrollment_pending(p_enrollment uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=aff9672ffe6abf04353fec150a271a2e | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -1334,6 +1336,7 @@ grant | function | epigraph_elevation_sessions_guard_update() | epigraph_mainten
 grant | function | epigraph_elevation_tickets_audit() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_elevation_tickets_guard_insert() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_elevation_tickets_guard_update() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_embedding_job_claim_id(p_payload jsonb) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_end_elevation(p_id uuid, p_reason text) | epigraph_app | EXECUTE
 grant | function | epigraph_end_elevation(p_id uuid, p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_end_elevations_on_assignment_revoke() | epigraph_maintenance | EXECUTE
@@ -1349,6 +1352,7 @@ grant | function | epigraph_enqueue_belief_recompute_bbas() | epigraph_maintenan
 grant | function | epigraph_enqueue_belief_recompute_edges() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_enqueue_belief_recompute_frame() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_enqueue_claim_embedding() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_enqueue_claim_embedding_on_return() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_enrollment_anchor(p_enrollment uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_enrollment_anchor(p_enrollment uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_enrollment_for_ceremony(p_enrollment uuid) | epigraph_app | EXECUTE
@@ -2077,6 +2081,7 @@ trigger | claims | claims_cascade_edges | enabled=O | CREATE TRIGGER claims_casc
 trigger | claims | claims_deactivate_factors | enabled=O | CREATE TRIGGER claims_deactivate_factors AFTER UPDATE OF is_current ON public.claims FOR EACH ROW EXECUTE FUNCTION deactivate_superseded_factors()
 trigger | claims | claims_declared_edges_follow | enabled=O | CREATE TRIGGER claims_declared_edges_follow AFTER UPDATE OF owner_group_id, visibility ON public.claims FOR EACH ROW WHEN (((old.owner_group_id IS DISTINCT FROM new.owner_group_id) OR ((old.visibility)::text IS DISTINCT FROM (new.visibility)::text))) EXECUTE FUNCTION epigraph_declared_edges_follow('claim')
 trigger | claims | claims_enqueue_embedding | enabled=O | CREATE CONSTRAINT TRIGGER claims_enqueue_embedding AFTER INSERT ON public.claims DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (((new.embedding IS NULL) AND (COALESCE(new.is_current, true) = true) AND (NOT ('telemetry'::text = ANY (new.labels))) AND ((new.properties ->> 'event'::text) IS NULL))) EXECUTE FUNCTION epigraph_enqueue_claim_embedding()
+trigger | claims | claims_enqueue_embedding_on_return | enabled=O | CREATE CONSTRAINT TRIGGER claims_enqueue_embedding_on_return AFTER UPDATE OF is_current, labels, properties ON public.claims DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (((new.embedding IS NULL) AND (COALESCE(new.is_current, true) = true) AND (NOT ('telemetry'::text = ANY (new.labels))) AND ((new.properties ->> 'event'::text) IS NULL) AND (((COALESCE(old.is_current, true) = true) AND (NOT ('telemetry'::text = ANY (old.labels))) AND ((old.properties ->> 'event'::text) IS NULL)) IS NOT TRUE))) EXECUTE FUNCTION epigraph_enqueue_claim_embedding_on_return()
 trigger | claims | claims_experiments_inherit_tenancy | enabled=O | CREATE TRIGGER claims_experiments_inherit_tenancy AFTER UPDATE OF owner_group_id, visibility ON public.claims FOR EACH ROW WHEN (((old.owner_group_id IS DISTINCT FROM new.owner_group_id) OR ((old.visibility)::text IS DISTINCT FROM (new.visibility)::text))) EXECUTE FUNCTION epigraph_claim_experiments_follow()
 trigger | claims | claims_external_identifiers_del | enabled=O | CREATE TRIGGER claims_external_identifiers_del AFTER DELETE ON public.claims FOR EACH ROW WHEN ((old.properties ? 'external'::text)) EXECUTE FUNCTION epigraph_sync_external_identifiers('claim')
 trigger | claims | claims_external_identifiers_ins | enabled=O | CREATE TRIGGER claims_external_identifiers_ins AFTER INSERT ON public.claims FOR EACH ROW WHEN ((new.properties ? 'external'::text)) EXECUTE FUNCTION epigraph_sync_external_identifiers('claim')

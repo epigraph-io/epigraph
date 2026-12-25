@@ -64,8 +64,8 @@ The rules a new store has to keep:
   evidence row whose content is sealed.
 - **Online recall is pinned to 1536** (`epigraph_engine::recall::ONLINE_RECALL_DIM`): online recall
   and search refuse every other dimension, because `embedding_3072` has no online writer.
-- **The outbox** (375): a claim that commits without a vector enqueues one `embedding_generation`
-  job, whose payload is `{"EmbeddingGeneration": {"claim_id": …}}`
+- **The outbox** (375, 480): a claim that commits without a vector, or that an UPDATE makes
+  embeddable again without one, enqueues one `embedding_generation` job, whose payload is `{"EmbeddingGeneration": {"claim_id": …}}`
   (`epigraph-jobs`, `embedding_generation_payload_shape_is_pinned`).
 - **Audits** (CLAUDE.md, "Auditing the gap"): `live_missing`, `stale_present` and
   `sealed_with_embedding` read `claims.embedding` and `claims.embedding_3072` by name.

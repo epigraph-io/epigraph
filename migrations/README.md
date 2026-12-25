@@ -7924,6 +7924,63 @@ the commit that closes it. No block is open.
   (section 0 has the definitions; it then takes no lock on those tables), or run it at a quiet moment.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
+- **479**: `claim_lock_for_attach_and_share` (backlog burndown M1222-140). An attach by a member of
+  the claim's group, and a share, take the claim row lock `epigraph_narrow_claims` and
+  `epigraph_publicize_claims` take, first and in id order. `epigraph_attach_writer_owner()` (469)
+  and the four-argument `epigraph_share_claims_with_team` (456), both md5-guarded (55000), are
+  re-stated. The attach trigger's arm (d) is decided on the claim row NEW
+  `epigraph_lock_writable_claim_for_attach(uuid)` has locked (a public claim, or one of a group the
+  session writes); NEW trigger `claim_frames_attach_lock` takes the same lock before a frame
+  assignment. The share first locks what it moves and the claims at the other end of the edges it
+  recomputes, and the public claims that the authors 476 takes along are credited on (NEW
+  `epigraph_share_lock_set`, not callable by the application; it calls 476's functions, and 479
+  refuses (55000) without them). It does so through NEW `epigraph_lock_claims_for_share`, which the
+  binary calls itself before a share with the claims downstream of it (`retraction_cascade::
+  lock_downstream`), so that both sets are locked by one id-ordered statement; a claim that joins
+  them later is locked without waiting, or the share is retried (`VIS04`). Publicize and narrow are
+  untouched, and so is what a share admits,
+  moves and answers. No row is changed. Pinned by
+  `epigraph-db/tests/claim_lock_order_479.rs`. **Deploy order:** with, or after, the binaries of
+  #1495, in which re-assessment locks the claim first. Undo:
+  `docs/runbooks/479-undo.sql` (md5-guarded, idempotent), BEFORE `476-undo.sql` (then 475's),
+  `469-undo.sql` and `456-undo.sql`. **Validated on throwaway databases only.**
+
+- **480**: `embedding_outbox_on_return`. 375's outbox for a claim an UPDATE makes embeddable again:
+  `claims_enqueue_embedding_on_return`, a CONSTRAINT trigger AFTER UPDATE OF `is_current`, `labels`,
+  `properties` ON `claims`, DEFERRABLE INITIALLY DEFERRED, FOR EACH ROW, WHEN the new row has no
+  vector and is in `EMBEDDABLE_POPULATION` (less its `claim_encryption` clause) and the old row was
+  not. Its function `epigraph_enqueue_claim_embedding_on_return()` (plpgsql, SECURITY DEFINER, owner
+  `epigraph_maintenance`, `SET search_path = pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC and
+  `epigraph_app`) re-reads the row at COMMIT under the whole const, so a sealed claim gets no job,
+  and writes 375's job row unless the claim has a pending one, which it then holds locked until
+  COMMIT and gives its spent retries back. The un-mark of a duplicate, the reuse of a step a
+  workflow deprecation retired, the
+  reversal of a withdrawal and the removal of `telemetry` or `properties.event` all go through it.
+  An UPDATE of no membership queues no trigger event. Index `jobs_pending_claim_embedding_idx`
+  (partial, on `jobs`) serves the pending-job look-up through
+  `epigraph_embedding_job_claim_id(jsonb)`, LEAKPROOF so that it can be an index condition under
+  `jobs`' row security (as 335; the runner must be a superuser, LKP03), and the trigger function sets `enable_seqscan = off` for
+  itself so that a plan cached while `jobs` was tiny still probes it. KEEP IN STEP with the const, as 375. Pinned by
+  `epigraph-db/tests/claims_embedding_outbox.rs`. **Numbers 476 to 479 are left to other open
+  changes; the gap is deliberate.** **Deploy order:** after 375, none against the binaries; the drain
+  must own `claims.embedding`, as for 375. The index build blocks writes to `jobs`, so claim inserts
+  too, for one scan of it: on a large `jobs` create that function first, then the index with
+  `CREATE INDEX CONCURRENTLY`; an index of that name that is INVALID or has another definition is
+  refused (55000). Claims
+  that came back earlier get no job: `embed_backfill` fills them. Undo: `docs/runbooks/480-undo.sql`.
+  **Validated on throwaway databases only.**
+- **484**: `operator_team_attach_lock` (backlog burndown M1222-179). An attach by an operated agent
+  on a claim of a team its human operator writes (392) takes the claim row lock 479 has a direct
+  member's attach take, and is decided on the locked row: evidence, BBAs, reasoning traces,
+  challenges and frame assignments. `epigraph_attach_writer_owner()` and
+  `epigraph_claim_frame_attach_lock()` (479), both md5-guarded (55000), are re-stated; they call NEW
+  `epigraph_lock_operator_claim_for_attach(uuid)` (a public claim, or one of a group the session or
+  its operator writes) when 479's locks find no claim of theirs. A claim that is private once locked
+  never reaches the arms that stamp the writer's own group. Which rows are admitted, a direct
+  member's attach and a maintenance session are unchanged. No row is changed. Pinned by
+  `epigraph-db/tests/operated_attach_lock_484.rs`. **Deploy order:** after 479, whose
+  order against the binaries it shares. Undo: `docs/runbooks/484-undo.sql` (md5-guarded, idempotent), BEFORE `479-undo.sql`.
+  **Validated on throwaway databases only.**
 - **498**: `revoke_claim_signature` (backlog 02962931).
   `POST /api/v1/claims/:id/revoke-signature` cleared the signature on an unstamped application
   transaction, which `claims_tenancy` refuses, so on the application role it revoked nothing. Adds
@@ -7964,39 +8021,6 @@ the commit that closes it. No block is open.
   binary back first). **Deploy order:** before the binary that serves `after`; without it only
   `after` requests fail. **Validated on a throwaway database when written.**
 
-- **479**: `claim_lock_for_attach_and_share` (backlog burndown M1222-140). An attach by a member of
-  the claim's group, and a share, take the claim row lock `epigraph_narrow_claims` and
-  `epigraph_publicize_claims` take, first and in id order. `epigraph_attach_writer_owner()` (469)
-  and the four-argument `epigraph_share_claims_with_team` (456), both md5-guarded (55000), are
-  re-stated. The attach trigger's arm (d) is decided on the claim row NEW
-  `epigraph_lock_writable_claim_for_attach(uuid)` has locked (a public claim, or one of a group the
-  session writes); NEW trigger `claim_frames_attach_lock` takes the same lock before a frame
-  assignment. The share first locks what it moves and the claims at the other end of the edges it
-  recomputes, and the public claims that the authors 476 takes along are credited on (NEW
-  `epigraph_share_lock_set`, not callable by the application; it calls 476's functions, and 479
-  refuses (55000) without them). It does so through NEW `epigraph_lock_claims_for_share`, which the
-  binary calls itself before a share with the claims downstream of it (`retraction_cascade::
-  lock_downstream`), so that both sets are locked by one id-ordered statement; a claim that joins
-  them later is locked without waiting, or the share is retried (`VIS04`). Publicize and narrow are
-  untouched, and so is what a share admits,
-  moves and answers. No row is changed. Pinned by
-  `epigraph-db/tests/claim_lock_order_479.rs`. **Deploy order:** with, or after, the binaries of
-  #1495, in which re-assessment locks the claim first. Undo:
-  `docs/runbooks/479-undo.sql` (md5-guarded, idempotent), BEFORE `476-undo.sql` (then 475's),
-  `469-undo.sql` and `456-undo.sql`. **Validated on throwaway databases only.**
-
-- **484**: `operator_team_attach_lock` (backlog burndown M1222-179). An attach by an operated agent
-  on a claim of a team its human operator writes (392) takes the claim row lock 479 has a direct
-  member's attach take, and is decided on the locked row: evidence, BBAs, reasoning traces,
-  challenges and frame assignments. `epigraph_attach_writer_owner()` and
-  `epigraph_claim_frame_attach_lock()` (479), both md5-guarded (55000), are re-stated; they call NEW
-  `epigraph_lock_operator_claim_for_attach(uuid)` (a public claim, or one of a group the session or
-  its operator writes) when 479's locks find no claim of theirs. A claim that is private once locked
-  never reaches the arms that stamp the writer's own group. Which rows are admitted, a direct
-  member's attach and a maintenance session are unchanged. No row is changed. Pinned by
-  `epigraph-db/tests/operated_attach_lock_484.rs`. **Deploy order:** after 479, whose
-  order against the binaries it shares. Undo: `docs/runbooks/484-undo.sql` (md5-guarded, idempotent), BEFORE `479-undo.sql`.
-  **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

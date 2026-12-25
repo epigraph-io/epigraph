@@ -3529,6 +3529,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // 475: an author node's edges re-met on its re-tenant (406's rule); it
     // refuses (42501, loud) rather than run RLS-filtered.
     ("epigraph_agent_edges_follow", 475),
+    // 480: 375's outbox for a claim an UPDATE makes embeddable again. Under a
+    // non-superuser non-member owner the job insert is refused 42501 at COMMIT,
+    // so the write that brought the claim back fails (loud).
+    ("epigraph_enqueue_claim_embedding_on_return", 480),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -5397,6 +5401,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_enqueue_claim_embedding()",
         false,
     ),
+    // 480: the same, for a claim an UPDATE makes embeddable again. Fired by its
+    // trigger only.
+    (
+        "epigraph_enqueue_claim_embedding_on_return",
+        "public.epigraph_enqueue_claim_embedding_on_return()",
+        false,
+    ),
     // 376: correcting a paper's document key, or marking it unresolved, is a
     // maintenance act; an app grant would let the request DSN move any
     // paper's key (the lookup ingest finds a paper and its licence by).
@@ -6493,6 +6504,10 @@ mod definer_register_tests {
         // `pg_catalog.lower(p_key)`, that `papers_doi_fold_idx` indexes. It
         // reads no table at all; its owner changes no answer.
         "epigraph_document_key_fold",
+        // 480: the LEAKPROOF accessor of an embedding job's claim id that
+        // `jobs_pending_claim_embedding_idx` indexes. It reads no table at
+        // all; its owner changes no answer.
+        "epigraph_embedding_job_claim_id",
         // 392 (backlog bc68d4f8): the operator-team column guard on `claims`
         // and the BBA source guard on `mass_functions`, AFTER UPDATE triggers
         // that must see the role the statement runs as (370's row-door

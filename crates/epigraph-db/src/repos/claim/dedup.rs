@@ -777,7 +777,8 @@ impl ClaimRepository {
     /// was itself marked a duplicate is refused (un-mark it first).
     ///
     /// The embeddings stay NULL: the caller re-embeds after commit
-    /// (best-effort, as every write path does), or a backfill does.
+    /// (best-effort, as every write path does), and the job migration 480's
+    /// trigger queued in this transaction carries it out if that is lost.
     ///
     /// # Errors
     /// `DbError::NotFound` for a missing claim; `DbError::QueryFailed` for a

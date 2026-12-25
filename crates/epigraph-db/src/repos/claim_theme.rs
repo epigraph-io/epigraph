@@ -1361,8 +1361,8 @@ impl ClaimThemeRepository {
 
     /// Assign one batch of unthemed claims to their nearest theme centroid.
     ///
-    /// Uses a CTE: find claims with embeddings but no theme_id, assign each
-    /// to the nearest theme centroid via pgvector `<=>`. Returns count assigned.
+    /// Uses a CTE: find current claims with embeddings but no theme_id, assign
+    /// each to the nearest theme centroid via pgvector `<=>`. Returns count assigned.
     /// Call in a loop until it returns 0. A batch takes the lowest ids first,
     /// so which claims a capped run places is determined, and
     /// [`Self::preview_unthemed_assignment`] can preview them.
@@ -1376,6 +1376,7 @@ impl ClaimThemeRepository {
                 SELECT id, embedding \
                 FROM claims \
                 WHERE embedding IS NOT NULL AND theme_id IS NULL \
+                  AND COALESCE(is_current, true) \
                 ORDER BY id \
                 LIMIT $1 \
             ), \
@@ -1402,7 +1403,7 @@ impl ClaimThemeRepository {
     }
 
     /// What [`Self::assign_unthemed_batch`] WOULD do, computed read-only: for
-    /// every claim with an embedding and no theme that `viewer` may read, the
+    /// every current claim with an embedding and no theme that `viewer` may read, the
     /// theme whose centroid is nearest (the same `<=>` ordering the writer
     /// uses), counted per theme, largest first. `limit` caps how many unthemed
     /// claims are looked at (`None`: all of them); with a cap they are the lowest
@@ -1427,6 +1428,7 @@ impl ClaimThemeRepository {
             "WITH unthemed AS ( \
                  SELECT c.embedding FROM claims c \
                   WHERE c.theme_id IS NULL AND c.embedding IS NOT NULL \
+                    AND COALESCE(c.is_current, true) \
                     /* {VISIBILITY:c} */ \
                   ORDER BY c.id \
                   LIMIT $1 \

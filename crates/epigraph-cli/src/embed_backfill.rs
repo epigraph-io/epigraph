@@ -366,8 +366,8 @@ async fn still_answers(provider: &dyn EmbeddingService) -> bool {
 ///
 /// The text is read here, not with the page, so a claim that was retired,
 /// sealed, opted out or marked as telemetry before its turn is not sent. One
-/// that leaves the population during its own request has been sent; its vector
-/// is not stored.
+/// that leaves the population or is edited during its own request has been sent;
+/// its vector is not stored, and an edited one is still owed one.
 ///
 /// `false` when the provider gave no answer (a timeout or a lost connection).
 async fn embed_and_store(
@@ -398,7 +398,7 @@ async fn embed_and_store(
             return !matches!(e, EmbeddingError::NetworkError(_));
         }
     };
-    match ClaimVectorRepository::store_if_missing(pool, claim, space, &vector).await {
+    match ClaimVectorRepository::store_if_missing(pool, claim, space, &text, &vector).await {
         Ok(true) => summary.written += 1,
         Ok(false) => summary.skipped += 1,
         Err(e) => {
