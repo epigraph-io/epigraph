@@ -852,6 +852,95 @@ pub async fn get_me(
     }))
 }
 
+/// Query parameters of `GET /api/v1/agents/author-naming`: exactly one of the
+/// two names the author.
+#[cfg(feature = "db")]
+#[derive(Deserialize, Debug)]
+pub struct AuthorNamingParams {
+    pub agent_id: Option<Uuid>,
+    /// Ed25519 public key (64 hex characters). It need not be registered.
+    pub public_key: Option<String>,
+}
+
+/// `GET /api/v1/agents/author-naming`: whether the caller may name the author.
+#[cfg(feature = "db")]
+#[derive(Serialize, Debug)]
+pub struct AuthorNamingResponse {
+    /// The registered agent, `null` when none the caller may see matches.
+    pub agent_id: Option<Uuid>,
+    /// `admitted`, `unbound` (the submit's `OPL01`) or `other_human` (`OPL02`).
+    pub verdict: &'static str,
+    /// Whether the caller itself is bound to a human operator. When it is not,
+    /// `unbound` is about the caller, whatever the author.
+    pub caller_bound: bool,
+}
+
+/// May the caller name this agent as a packet's author
+///
+/// GET /api/v1/agents/author-naming?public_key=<64 hex>
+/// GET /api/v1/agents/author-naming?agent_id=<uuid>
+///
+/// The author check of `POST /api/v1/submit/packet`, asked without a packet
+/// and without writing, so a client that writes as several agents
+/// (`ingest_git --pr-ingest`) can check all of them before its first write
+/// (backlog 95e46610). A public key no agent holds is answered as an agent it
+/// would be registered as: bound to no human, so `unbound` where the binding
+/// is enforced and `admitted` where it is not. Nothing is registered. An
+/// admitted author can still be refused for the group a packet lands in.
+///
+/// Same scope as the submit it stands for (`claims:write`).
+#[cfg(feature = "db")]
+pub async fn author_naming(
+    _scope: crate::middleware::bearer::RequireScopeWrite,
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    Query(params): Query<AuthorNamingParams>,
+) -> Result<Json<AuthorNamingResponse>, ApiError> {
+    let caller = viewer.principal().ok_or_else(|| ApiError::Unauthorized {
+        reason: "GET /api/v1/agents/author-naming needs a token that acts as an agent".into(),
+    })?;
+    // One stamped connection of the pool the submit's transaction comes from,
+    // so the operator-binding valve is the one that write would meet.
+    let mut read = scoped_read(&state, &viewer, "author_naming").await?;
+    let found = match (params.agent_id, params.public_key.as_deref()) {
+        (Some(id), None) => AgentRepository::get_by_id(&mut *read, AgentId::from_uuid(id)).await?,
+        (None, Some(key)) => {
+            let key = parse_public_key(key.trim())?;
+            AgentRepository::get_by_public_key(&mut *read, &key).await?
+        }
+        _ => {
+            return Err(ApiError::ValidationError {
+                field: "agent_id/public_key".to_string(),
+                reason: "give exactly one of agent_id and public_key".to_string(),
+            })
+        }
+    };
+    let agent_id = found.map(|a| Uuid::from(a.id));
+    // The nil id is no agent's, so it has no binding, as a new agent has none.
+    let author = agent_id.unwrap_or_else(Uuid::nil);
+    let caller_bound = AgentRepository::author_binding(&mut read, caller)
+        .await?
+        .is_some();
+    let verdict = match AgentRepository::author_naming(&mut read, Some(caller), author).await? {
+        epigraph_db::AuthorNaming::Unbound => "unbound",
+        epigraph_db::AuthorNaming::OtherHuman => "other_human",
+        // The claims trigger also asks the author's own binding, which the
+        // naming verdict skips for a caller that names itself.
+        epigraph_db::AuthorNaming::Admitted => {
+            match AgentRepository::require_bound_author(&mut read, author).await {
+                Ok(()) => "admitted",
+                Err(epigraph_db::DbError::OperatorLinkRequired { .. }) => "unbound",
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
+    Ok(Json(AuthorNamingResponse {
+        agent_id,
+        verdict,
+        caller_bound,
+    }))
+}
+
 /// Get an agent's reputation score
 ///
 /// GET /agents/:id/reputation

@@ -1057,6 +1057,8 @@ pub fn create_router_with_extensions(
         // The token's own agent (backlog 076e94cc); a static segment, so
         // `me` is not read as an `:id`.
         .route("/api/v1/agents/me", get(agents::get_me))
+        // The submit's author check, asked before a write (backlog 95e46610).
+        .route("/api/v1/agents/author-naming", get(agents::author_naming))
         .route(
             "/agents/:id",
             get(agents::get_agent).layer(middleware::from_fn(deprecated_unversioned_alias)),
