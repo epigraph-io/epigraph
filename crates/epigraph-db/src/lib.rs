@@ -158,7 +158,7 @@ pub use repos::{
     EpistemicEdgePairRow, EventCursor, EventQuery, EventRepository, EventRow, EvidenceAtTimeRow,
     EvidenceClaimLink, EvidenceDetailRow, EvidenceDirection, EvidenceEdge, EvidenceEdgeRow,
     EvidenceEncryptionRepository, EvidenceEncryptionRow, EvidenceListFilter, EvidenceListRow,
-    EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, EvolveStepResult,
+    EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, EvidenceToEmbed, EvolveStepResult,
     ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,
     FactorRepository, FigureClaimSearchResult, FlatPage, FlatRanking, FlatWorkflowClaim,
     FrameClaimBeliefHit, FrameRepository, GapChallengeRow, GraphExpansionHit, GraphViewRepository,

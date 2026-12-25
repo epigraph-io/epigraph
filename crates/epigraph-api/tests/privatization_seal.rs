@@ -2568,6 +2568,418 @@ async fn a_sealed_claim_is_refused_a_vector_by_both_halves_of_the_restore(pool: 
     );
 }
 
+/// An embedder that records what it is sent and, when it has no permit, waits
+/// inside the call so a test can change the row meanwhile.
+struct WatchedEmbedder {
+    inner: epigraph_embeddings::MockProvider,
+    seen: std::sync::Mutex<Vec<String>>,
+    called: tokio::sync::Notify,
+    permits: tokio::sync::Semaphore,
+}
+
+impl WatchedEmbedder {
+    fn new(permits: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inner: epigraph_embeddings::MockProvider::new(
+                epigraph_embeddings::EmbeddingConfig::openai(1536),
+            ),
+            seen: std::sync::Mutex::default(),
+            called: tokio::sync::Notify::new(),
+            permits: tokio::sync::Semaphore::new(permits),
+        })
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl epigraph_embeddings::EmbeddingService for WatchedEmbedder {
+    async fn generate(&self, text: &str) -> Result<Vec<f32>, epigraph_embeddings::EmbeddingError> {
+        self.seen.lock().expect("lock").push(text.to_string());
+        self.called.notify_one();
+        self.permits.acquire().await.expect("open").forget();
+        self.inner.generate(text).await
+    }
+
+    async fn batch_generate(
+        &self,
+        texts: &[&str],
+    ) -> Result<Vec<Vec<f32>>, epigraph_embeddings::EmbeddingError> {
+        self.inner.batch_generate(texts).await
+    }
+
+    fn dimension(&self) -> usize {
+        self.inner.dimension()
+    }
+
+    fn token_usage(&self) -> epigraph_embeddings::TokenUsage {
+        self.inner.token_usage()
+    }
+
+    fn reset_token_usage(&self) {
+        self.inner.reset_token_usage();
+    }
+
+    async fn health_check(&self) -> Result<(), epigraph_embeddings::EmbeddingError> {
+        self.inner.health_check().await
+    }
+}
+
+/// The evidence rows of `claim`, in id order, with whether each has a vector.
+async fn evidence_vectors(pool: &PgPool, claim: Uuid) -> Vec<(Uuid, bool)> {
+    sqlx::query_as("SELECT id, embedding IS NOT NULL FROM evidence WHERE claim_id = $1 ORDER BY id")
+        .bind(claim)
+        .fetch_all(pool)
+        .await
+        .expect("read the evidence vectors")
+}
+
+/// Run the restore of one evidence row's vector, its error as text.
+async fn restore_evidence(
+    service: &epigraph_api::embedding_restore::EvidenceEmbeddingRestoreService,
+    evidence: Uuid,
+) -> Result<epigraph_jobs::EvidenceEmbeddingOutcome, String> {
+    epigraph_jobs::EvidenceEmbeddingJobService::restore_evidence_embedding(service, evidence)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Give every evidence row of `claim` a vector.
+async fn give_evidence_vectors(pool: &PgPool, claim: Uuid) {
+    sqlx::query(
+        "UPDATE evidence SET embedding = array_fill(0.5::real, ARRAY[1536])::vector \
+          WHERE claim_id = $1",
+    )
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("give the evidence vectors");
+}
+
+/// A claim sealed and unsealed for good gets a vector back on itself and on each
+/// of its evidence rows once the queue is drained. A figure is embedded from its
+/// caption, as when it was submitted, and never from its image.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unsealed_claims_evidence_regains_its_vectors_when_the_queue_is_drained(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "the measured text").await;
+    sqlx::query(
+        "INSERT INTO papers (doi, title, licence, visibility, owner_group_id) \
+         VALUES ('10.0000/open', 'Open', 'CC-BY-4.0', 'public', \
+                 '00000000-0000-0000-0000-000000000000')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed a paper whose figures may be kept");
+    sqlx::query(
+        "INSERT INTO evidence (content_hash, evidence_type, raw_content, claim_id, properties) \
+         VALUES ($1, 'figure', 'aW1hZ2UgYnl0ZXM=', $2, $3)",
+    )
+    .bind(blake3::hash(b"aW1hZ2UgYnl0ZXM=").as_bytes().as_slice())
+    .bind(claim)
+    .bind(serde_json::json!({
+        "type": "figure", "doi": "10.0000/open", "mime_type": "image/png",
+        "caption": "the caption of the figure"
+    }))
+    .execute(&pool)
+    .await
+    .expect("seed a figure");
+    fx::give_embedding(&pool, claim).await;
+    give_evidence_vectors(&pool, claim).await;
+
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    seal_through_routes(&pool, &world, plan, 1).await;
+    unseal_through_routes(&pool, &world, plan, 1).await;
+    let bare = evidence_vectors(&pool, claim).await;
+    assert_eq!(bare.len(), 2, "PREMISE");
+    assert!(bare.iter().all(|(_, has)| !has), "CALIBRATION: {bare:?}");
+    assert_eq!(vectors(&pool, claim).await.0, None, "CALIBRATION");
+
+    let scoped = fx::scoped(&pool).await;
+    let queue = epigraph_jobs::PostgresJobQueue::new(pool.clone());
+    let embedder = WatchedEmbedder::new(100);
+    let runner = epigraph_api::jobs_drain::build_job_runner(
+        std::sync::Arc::clone(&scoped),
+        std::sync::Arc::new(queue.clone()),
+        embedder.clone(),
+        epigraph_api::embedding_restore::EmbeddingProviderKind::OpenAi,
+    );
+    let report =
+        epigraph_api::jobs_drain::drain(&runner, &queue, std::time::Duration::from_secs(600))
+            .await
+            .expect("drain");
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+
+    assert!(vectors(&pool, claim).await.0.is_some(), "the claim");
+    let restored = evidence_vectors(&pool, claim).await;
+    assert!(restored.iter().all(|(_, has)| *has), "{restored:?}");
+    let mut seen = embedder.seen();
+    seen.sort();
+    // The claim and its document evidence hold the same text.
+    assert_eq!(
+        seen,
+        [
+            "the caption of the figure",
+            "the measured text",
+            "the measured text"
+        ]
+    );
+}
+
+/// What changes while the provider is answering decides whether the vector is
+/// stored: it is computed from what the row was, so it is written only while the
+/// row still is that. A row owed no vector any more ends the job; one that
+/// changed is tried again, from its new state.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evidence_vector_is_stored_only_on_the_row_it_was_computed_from(pool: PgPool) {
+    use epigraph_api::embedding_restore::EvidenceEmbeddingRestoreService;
+    use epigraph_jobs::EvidenceEmbeddingOutcome as Outcome;
+
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let (_, narrower) = viewer_fixture::seed_agent_with_group(&pool, "narrower").await;
+    let scoped = fx::scoped(&pool).await;
+
+    for (change, ends) in [
+        ("nothing", None),
+        ("sealed again", Some("not_in_embedded_population")),
+        ("claim retired", Some("not_in_embedded_population")),
+        ("claim opted out", Some("not_in_embedded_population")),
+        ("vector landed", Some("already_embedded")),
+        ("narrowed", None),
+        ("edited", None),
+    ] {
+        let claim = seed_subject(&pool, &world, &format!("text before: {change}")).await;
+        let (evidence, _) = evidence_vectors(&pool, claim).await[0];
+        let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+        seal_through_routes(&pool, &world, plan, 1).await;
+        unseal_through_routes(&pool, &world, plan, 1).await;
+
+        let embedder = WatchedEmbedder::new(0);
+        let service =
+            EvidenceEmbeddingRestoreService::new(std::sync::Arc::clone(&scoped), embedder.clone());
+        let run = restore_evidence(&service, evidence);
+        let meanwhile = async {
+            embedder.called.notified().await;
+            match change {
+                "sealed again" => seal_through_routes(&pool, &world, plan, 1).await,
+                "claim retired" => {
+                    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+                        .bind(claim)
+                        .execute(&pool)
+                        .await
+                        .expect("retire");
+                }
+                "claim opted out" => opt_out_of_embedding(&pool, claim).await,
+                "vector landed" => give_evidence_vectors(&pool, claim).await,
+                "narrowed" => {
+                    re_own(
+                        &mut pool.acquire().await.expect("acquire"),
+                        &[claim],
+                        narrower,
+                    )
+                    .await;
+                }
+                "edited" => {
+                    sqlx::query("UPDATE evidence SET raw_content = 'text after' WHERE id = $1")
+                        .bind(evidence)
+                        .execute(&pool)
+                        .await
+                        .expect("edit");
+                }
+                _ => {}
+            }
+            embedder.permits.add_permits(1);
+        };
+        let (outcome, ()) = tokio::join!(run, meanwhile);
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT embedding::text FROM evidence WHERE id = $1")
+                .bind(evidence)
+                .fetch_one(&pool)
+                .await
+                .expect("read the vector");
+
+        if change == "nothing" {
+            assert_eq!(outcome, Ok(Outcome::Stored { dimension: 1536 }));
+            assert!(stored.is_some());
+            continue;
+        }
+        if let Some(why) = ends {
+            assert_eq!(outcome, Ok(Outcome::Skipped(why)), "{change}");
+            if change == "vector landed" {
+                assert!(stored.expect("kept").starts_with("[0.5,0.5,"), "{change}");
+            } else {
+                assert_eq!(stored, None, "{change}");
+            }
+            continue;
+        }
+        assert!(
+            matches!(&outcome, Err(e) if e.contains("changed while")),
+            "{change}: retried, got {outcome:?}"
+        );
+        assert_eq!(stored, None, "{change}");
+        embedder.permits.add_permits(1);
+        let again = restore_evidence(&service, evidence).await;
+        assert_eq!(again, Ok(Outcome::Stored { dimension: 1536 }), "{change}");
+        if change == "edited" {
+            assert_eq!(embedder.seen(), ["text before: edited", "text after"]);
+        }
+    }
+}
+
+/// Make `claim` part of the plan of a workflow that opted out of embedding.
+async fn opt_out_of_embedding(pool: &PgPool, claim: Uuid) {
+    let workflow = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, metadata, embed_opt_out) \
+         VALUES ($1, $2, 0, 'opted out', '{}'::jsonb, true)",
+    )
+    .bind(workflow)
+    .bind(format!("opted-out-{}", workflow.simple()))
+    .execute(pool)
+    .await
+    .expect("seed a workflow");
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, 'workflow', $3, 'claim', 'executes')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(workflow)
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("seed its executes edge");
+}
+
+/// Text the claim job would not send to the provider is not sent for the claim's
+/// evidence either: the job ends without a provider call.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_that_is_not_for_the_provider_is_never_sent_to_it(pool: PgPool) {
+    use epigraph_api::embedding_restore::EvidenceEmbeddingRestoreService;
+    use epigraph_jobs::EvidenceEmbeddingOutcome as Outcome;
+
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let embedder = WatchedEmbedder::new(100);
+    let service = EvidenceEmbeddingRestoreService::new(fx::scoped(&pool).await, embedder.clone());
+    let sql = |sql: &'static str, id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let done = sqlx::query(sql).bind(id).execute(&pool).await.expect(sql);
+            assert_eq!(done.rows_affected(), 1, "PREMISE: {sql}");
+        }
+    };
+    const OUTSIDE: &str = "not_in_embedded_population";
+    for (case, why) in [
+        ("sealed", OUTSIDE),
+        ("retired", OUTSIDE),
+        ("telemetry label", OUTSIDE),
+        ("telemetry event", OUTSIDE),
+        ("opted out", OUTSIDE),
+        ("deleted", OUTSIDE),
+        ("embedded", "already_embedded"),
+        ("blank", "no_text"),
+        ("no body", "no_text"),
+        ("figure without a caption", "no_text"),
+        ("image document", "no_text"),
+    ] {
+        let claim = seed_subject(&pool, &world, &format!("not for the provider: {case}")).await;
+        let (evidence, _) = evidence_vectors(&pool, claim).await[0];
+        match case {
+            "sealed" => {
+                let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+                seal_through_routes(&pool, &world, plan, 1).await;
+            }
+            "retired" => sql("UPDATE claims SET is_current = false WHERE id = $1", claim).await,
+            "telemetry label" => {
+                sql(
+                    "UPDATE claims SET labels = '{telemetry}' WHERE id = $1",
+                    claim,
+                )
+                .await;
+            }
+            "telemetry event" => {
+                sql(
+                    "UPDATE claims SET properties = '{\"event\":\"x\"}' WHERE id = $1",
+                    claim,
+                )
+                .await;
+            }
+            "opted out" => opt_out_of_embedding(&pool, claim).await,
+            "deleted" => sql("DELETE FROM evidence WHERE id = $1", evidence).await,
+            "embedded" => give_evidence_vectors(&pool, claim).await,
+            "blank" => {
+                sql(
+                    "UPDATE evidence SET raw_content = '  ' WHERE id = $1",
+                    evidence,
+                )
+                .await
+            }
+            "no body" => {
+                sql(
+                    "UPDATE evidence SET raw_content = NULL WHERE id = $1",
+                    evidence,
+                )
+                .await
+            }
+            "figure without a caption" => {
+                sql(
+                    "UPDATE evidence SET evidence_type = 'figure' WHERE id = $1",
+                    evidence,
+                )
+                .await;
+            }
+            _ => {
+                sql(
+                    "UPDATE evidence SET properties = '{\"mime_type\":\"image/png\"}' WHERE id = $1",
+                    evidence,
+                )
+                .await;
+            }
+        }
+        assert_eq!(
+            restore_evidence(&service, evidence).await,
+            Ok(Outcome::Skipped(why)),
+            "{case}"
+        );
+    }
+    assert_eq!(embedder.seen(), Vec::<String>::new());
+}
+
+/// The store waits for a change of the claim that is still in flight, and sees
+/// it: the claim's state is in another table than the vector, so only its lock
+/// makes the check current.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evidence_vector_waits_for_a_change_of_its_claim(pool: PgPool) {
+    use epigraph_api::embedding_restore::EvidenceEmbeddingRestoreService;
+    use epigraph_jobs::EvidenceEmbeddingOutcome as Outcome;
+
+    let world = fx::World::seed(&pool).await;
+    let claim = seed_subject(&pool, &world, "retired in flight").await;
+    let (evidence, _) = evidence_vectors(&pool, claim).await[0];
+    let mut change = pool.begin().await.expect("begin");
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(claim)
+        .execute(&mut *change)
+        .await
+        .expect("retire, uncommitted");
+
+    let service =
+        EvidenceEmbeddingRestoreService::new(fx::scoped(&pool).await, WatchedEmbedder::new(1));
+    let mut run = Box::pin(restore_evidence(&service, evidence));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(1500), &mut run).await;
+    assert!(early.is_err(), "the store did not wait: {early:?}");
+    change.commit().await.expect("the change commits first");
+    assert_eq!(
+        run.await,
+        Ok(Outcome::Skipped("not_in_embedded_population"))
+    );
+    assert!(!evidence_vectors(&pool, claim).await[0].1);
+}
+
 /// The runner actually registers the handler — asserted against the source of
 /// the one registration function and of the binary that calls it.
 ///
@@ -4175,6 +4587,134 @@ async fn a_reseal_opens_no_claim_sealed_under_another_groups_key(pool: PgPool) {
     );
 }
 
+/// Bind `claim`'s ciphertext to `group`'s key.
+async fn bind_ciphertext_to(pool: &PgPool, claim: Uuid, group: Uuid) {
+    let bound = sqlx::query("UPDATE claim_encryption SET group_id = $2 WHERE claim_id = $1")
+        .bind(claim)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("bind the ciphertext");
+    assert_eq!(bound.rows_affected(), 1, "PREMISE: the claim is sealed");
+}
+
+/// What a refused commit must leave alone: every claim's text, which group holds
+/// each ciphertext, and how many jobs and audit rows there are.
+async fn ceremony_state(pool: &PgPool) -> (Vec<(Uuid, String, Option<Uuid>)>, i64, i64) {
+    let claims = sqlx::query_as(
+        "SELECT c.id, c.content, ce.group_id FROM claims c \
+           LEFT JOIN claim_encryption ce ON ce.claim_id = c.id ORDER BY c.id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the claims");
+    let (jobs, audit) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM privatization_audit)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count the jobs and audit rows");
+    (claims, jobs, audit)
+}
+
+/// The commit is a `409` that names `foreign`, not `other_group`, not `kept`.
+fn assert_not_the_groups_seal(err: &ApiError, foreign: Uuid, kept: Uuid, other_group: Uuid) {
+    let ApiError::Conflict { reason } = err else {
+        panic!("expected a 409, got {err:?}");
+    };
+    assert_names_only_the_claim(reason, foreign, other_group);
+    assert!(!reason.contains(&kept.to_string()), "{reason}");
+}
+
+/// An unseal-commit counts a claim as already done only when it has no
+/// ciphertext. One sealed under another group's key refuses the whole request,
+/// alone or beside a claim this group can open, and nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unseal_commit_counts_only_claims_with_no_ciphertext_as_done(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let (plan, kept, foreign) = two_sealed(&pool, &world).await;
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "unseal-other").await;
+    make_keyed(&pool, other_group).await;
+    let manifest = fetch_unseal_manifest(&pool, &world, plan).await;
+    let body = |claims: &[Uuid]| {
+        let mut body = unseal_body(&manifest, false);
+        body.items.retain(|i| claims.contains(&i.claim_id));
+        assert_eq!(body.items.len(), claims.len());
+        body
+    };
+    bind_ciphertext_to(&pool, foreign, other_group).await;
+
+    let before = ceremony_state(&pool).await;
+    for batch in [vec![foreign], vec![kept, foreign]] {
+        let err = post_unseal_commit(&pool, &world, plan, body(&batch))
+            .await
+            .map(|r| (r.committed, r.already_done))
+            .expect_err("a claim sealed under another group's key is not done");
+        assert_not_the_groups_seal(&err, foreign, kept, other_group);
+        assert_eq!(ceremony_state(&pool).await, before, "something was written");
+    }
+
+    // The other case: the same claim opened twice is done the second time.
+    for want in [(1, 0), (0, 1)] {
+        let resp = post_unseal_commit(&pool, &world, plan, body(&[kept]))
+            .await
+            .expect("this group's own claim");
+        assert_eq!((resp.committed, resp.already_done), want);
+    }
+    // An open claim beside a foreign one is refused too.
+    post_unseal_commit(&pool, &world, plan, body(&[kept, foreign]))
+        .await
+        .map(|r| (r.committed, r.already_done))
+        .expect_err("still not done");
+    bind_ciphertext_to(&pool, foreign, world.target_group).await;
+    let resp = post_unseal_commit(&pool, &world, plan, body(&[kept, foreign]))
+        .await
+        .expect("one open, one to open");
+    assert_eq!((resp.committed, resp.already_done), (1, 1));
+}
+
+/// A seal-commit does not count a claim sealed under another group's key as
+/// already done either, although the target group owns the claim: the request is
+/// refused and nothing in it is sealed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_commit_does_not_count_another_groups_seal_as_done(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "seal-other").await;
+    make_keyed(&pool, other_group).await;
+    for beside_an_open_claim in [false, true] {
+        let foreign = seed_subject(&pool, &world, "sealed elsewhere").await;
+        let kept = seed_subject(&pool, &world, "still to be sealed").await;
+        let claims = if beside_an_open_claim {
+            vec![foreign, kept]
+        } else {
+            vec![foreign]
+        };
+        let plan = applied_seal_plan(&pool, &world, &claims).await;
+        seal_through_routes(&pool, &world, plan, claims.len()).await;
+        if beside_an_open_claim {
+            let mut open = unseal_body(&fetch_unseal_manifest(&pool, &world, plan).await, false);
+            open.items.retain(|i| i.claim_id == kept);
+            post_unseal_commit(&pool, &world, plan, open)
+                .await
+                .expect("open one of the two");
+        }
+        bind_ciphertext_to(&pool, foreign, other_group).await;
+
+        let manifest = fetch_seal_manifest(&pool, &world, plan)
+            .await
+            .expect("seal manifest");
+        assert_eq!(manifest.items.len(), claims.len(), "PREMISE");
+        let before = ceremony_state(&pool).await;
+        let err = post_seal_commit(&pool, &world, plan, seal_body(&manifest).await)
+            .await
+            .map(|r| (r.committed, r.already_done))
+            .expect_err("a claim sealed under another group's key is not done");
+        assert_not_the_groups_seal(&err, foreign, kept, other_group);
+        assert_eq!(ceremony_state(&pool).await, before, "something was written");
+    }
+}
+
 /// A request that does not say whether it is half of a re-seal does not parse.
 #[test]
 fn an_unseal_commit_says_whether_it_will_seal_again() {
@@ -4587,134 +5127,6 @@ async fn a_seal_that_lands_while_an_unseal_waits_is_seen(pool: PgPool) {
     let manifest = fetch_seal_manifest(&pool, &world, plan)
         .await
         .expect("seal manifest");
-/// Bind `claim`'s ciphertext to `group`'s key.
-async fn bind_ciphertext_to(pool: &PgPool, claim: Uuid, group: Uuid) {
-    let bound = sqlx::query("UPDATE claim_encryption SET group_id = $2 WHERE claim_id = $1")
-        .bind(claim)
-        .bind(group)
-        .execute(pool)
-        .await
-        .expect("bind the ciphertext");
-    assert_eq!(bound.rows_affected(), 1, "PREMISE: the claim is sealed");
-}
-
-/// What a refused commit must leave alone: every claim's text, which group holds
-/// each ciphertext, and how many jobs and audit rows there are.
-async fn ceremony_state(pool: &PgPool) -> (Vec<(Uuid, String, Option<Uuid>)>, i64, i64) {
-    let claims = sqlx::query_as(
-        "SELECT c.id, c.content, ce.group_id FROM claims c \
-           LEFT JOIN claim_encryption ce ON ce.claim_id = c.id ORDER BY c.id",
-    )
-    .fetch_all(pool)
-    .await
-    .expect("read the claims");
-    let (jobs, audit) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM privatization_audit)",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("count the jobs and audit rows");
-    (claims, jobs, audit)
-}
-
-/// The commit is a `409` that names `foreign`, not `other_group`, not `kept`.
-fn assert_not_the_groups_seal(err: &ApiError, foreign: Uuid, kept: Uuid, other_group: Uuid) {
-    let ApiError::Conflict { reason } = err else {
-        panic!("expected a 409, got {err:?}");
-    };
-    assert_names_only_the_claim(reason, foreign, other_group);
-    assert!(!reason.contains(&kept.to_string()), "{reason}");
-}
-
-/// An unseal-commit counts a claim as already done only when it has no
-/// ciphertext. One sealed under another group's key refuses the whole request,
-/// alone or beside a claim this group can open, and nothing is written.
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_unseal_commit_counts_only_claims_with_no_ciphertext_as_done(pool: PgPool) {
-    let world = fx::World::seed(&pool).await;
-    let (plan, kept, foreign) = two_sealed(&pool, &world).await;
-    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "unseal-other").await;
-    make_keyed(&pool, other_group).await;
-    let manifest = fetch_unseal_manifest(&pool, &world, plan).await;
-    let body = |claims: &[Uuid]| {
-        let mut body = unseal_body(&manifest, false);
-        body.items.retain(|i| claims.contains(&i.claim_id));
-        assert_eq!(body.items.len(), claims.len());
-        body
-    };
-    bind_ciphertext_to(&pool, foreign, other_group).await;
-
-    let before = ceremony_state(&pool).await;
-    for batch in [vec![foreign], vec![kept, foreign]] {
-        let err = post_unseal_commit(&pool, &world, plan, body(&batch))
-            .await
-            .map(|r| (r.committed, r.already_done))
-            .expect_err("a claim sealed under another group's key is not done");
-        assert_not_the_groups_seal(&err, foreign, kept, other_group);
-        assert_eq!(ceremony_state(&pool).await, before, "something was written");
-    }
-
-    // The other case: the same claim opened twice is done the second time.
-    for want in [(1, 0), (0, 1)] {
-        let resp = post_unseal_commit(&pool, &world, plan, body(&[kept]))
-            .await
-            .expect("this group's own claim");
-        assert_eq!((resp.committed, resp.already_done), want);
-    }
-    // An open claim beside a foreign one is refused too.
-    post_unseal_commit(&pool, &world, plan, body(&[kept, foreign]))
-        .await
-        .map(|r| (r.committed, r.already_done))
-        .expect_err("still not done");
-    bind_ciphertext_to(&pool, foreign, world.target_group).await;
-    let resp = post_unseal_commit(&pool, &world, plan, body(&[kept, foreign]))
-        .await
-        .expect("one open, one to open");
-    assert_eq!((resp.committed, resp.already_done), (1, 1));
-}
-
-/// A seal-commit does not count a claim sealed under another group's key as
-/// already done either, although the target group owns the claim: the request is
-/// refused and nothing in it is sealed.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_seal_commit_does_not_count_another_groups_seal_as_done(pool: PgPool) {
-    let world = fx::World::seed(&pool).await;
-    make_keyed(&pool, world.target_group).await;
-    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "seal-other").await;
-    make_keyed(&pool, other_group).await;
-    for beside_an_open_claim in [false, true] {
-        let foreign = seed_subject(&pool, &world, "sealed elsewhere").await;
-        let kept = seed_subject(&pool, &world, "still to be sealed").await;
-        let claims = if beside_an_open_claim {
-            vec![foreign, kept]
-        } else {
-            vec![foreign]
-        };
-        let plan = applied_seal_plan(&pool, &world, &claims).await;
-        seal_through_routes(&pool, &world, plan, claims.len()).await;
-        if beside_an_open_claim {
-            let mut open = unseal_body(&fetch_unseal_manifest(&pool, &world, plan).await, false);
-            open.items.retain(|i| i.claim_id == kept);
-            post_unseal_commit(&pool, &world, plan, open)
-                .await
-                .expect("open one of the two");
-        }
-        bind_ciphertext_to(&pool, foreign, other_group).await;
-
-        let manifest = fetch_seal_manifest(&pool, &world, plan)
-            .await
-            .expect("seal manifest");
-        assert_eq!(manifest.items.len(), claims.len(), "PREMISE");
-        let before = ceremony_state(&pool).await;
-        let err = post_seal_commit(&pool, &world, plan, seal_body(&manifest).await)
-            .await
-            .map(|r| (r.committed, r.already_done))
-            .expect_err("a claim sealed under another group's key is not done");
-        assert_not_the_groups_seal(&err, foreign, kept, other_group);
-        assert_eq!(ceremony_state(&pool).await, before, "something was written");
-    }
-}
-
 
     // The seal holds the claim's lock and waits here for the evidence row.
     let mut blocker = pool.begin().await.expect("begin");
@@ -4756,8 +5168,8 @@ async fn a_seal_commit_does_not_count_another_groups_seal_as_done(pool: PgPool) 
     assert_eq!(body.as_deref(), Some("added while the claim was open"));
 }
 
-/// A claim opened to be sealed again is not queued for the embedding provider; the
-/// same claim opened for good is.
+/// A claim opened to be sealed again is not queued for the embedding provider, nor
+/// is its evidence; the same claim opened for good is, with its evidence.
 #[sqlx::test(migrations = "../../migrations")]
 async fn only_an_unseal_for_good_queues_an_embedding(pool: PgPool) {
     let world = fx::World::seed(&pool).await;
@@ -4780,5 +5192,18 @@ async fn only_an_unseal_for_good_queues_an_embedding(pool: PgPool) {
         .await
         .expect("count the queued embeddings");
         assert_eq!(queued, want, "reseal: {reseal}");
+        let evidence_queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs j \
+               JOIN evidence e ON e.id::text = \
+                    j.payload #>> '{EvidenceEmbeddingGeneration,evidence_id}' \
+              WHERE j.job_type = 'evidence_embedding_generation' \
+                AND j.max_retries = $2 AND e.claim_id = $1",
+        )
+        .bind(claim)
+        .bind(epigraph_db::repos::privatization::EMBEDDING_RESTORE_JOB_ATTEMPTS)
+        .fetch_one(&pool)
+        .await
+        .expect("count the queued evidence embeddings");
+        assert_eq!(evidence_queued, want, "evidence, reseal: {reseal}");
     }
 }

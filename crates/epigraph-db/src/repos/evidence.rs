@@ -1,6 +1,7 @@
 //! Evidence repository for database operations
 
 use crate::errors::DbError;
+use crate::repos::claim::{EMBEDDABLE_POPULATION, NOT_EMBED_OPTED_OUT_PLAN_CLAIM};
 use crate::repos::edge_signature::EdgeSigningKey;
 use crate::repos::vector_scan::{
     begin_exact_vector_scan, begin_iterative_hnsw, exact_retry_or_first_pass,
@@ -32,6 +33,31 @@ impl EmbeddingSpace {
         id: uuid::uuid!("7275ad55-8832-471a-a56d-3ffe62e04846"),
         dimension: 1024,
     };
+}
+
+/// The text an evidence row (`e`) is embedded from. A figure's is its caption, as
+/// when it was submitted: its `raw_content` is the image itself.
+const EVIDENCE_EMBEDDING_TEXT: &str = "CASE \
+     WHEN e.evidence_type = 'figure' OR e.properties->>'mime_type' LIKE 'image/%' \
+     THEN e.properties->>'caption' ELSE e.raw_content END";
+
+/// An evidence row as it was when its text was read for the embedding provider.
+/// [`EvidenceRepository::store_restored_embedding`] writes only while the row
+/// still reads this way.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EvidenceToEmbed {
+    /// The evidence row.
+    pub id: Uuid,
+    /// The claim it is evidence for.
+    pub claim_id: Uuid,
+    /// The text to embed; `None` when the row has none.
+    pub text: Option<String>,
+    /// Whether `evidence.embedding` already holds a vector.
+    pub has_embedding: bool,
+    /// The row's visibility.
+    pub visibility: String,
+    /// The row's owning group.
+    pub owner_group_id: Option<Uuid>,
 }
 
 /// Repository for Evidence operations
@@ -1789,6 +1815,128 @@ impl EvidenceRepository {
         );
         let mut q = sqlx::query(&sql).bind(uuid).bind(embedding_pgvector);
         // Conditional: a `Bypass` viewer renders no `$3` to fill.
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        let result = q.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// The evidence row `id` as the `evidence_embedding_generation` job embeds
+    /// it, or `None` when its text is not for the embedding provider.
+    ///
+    /// The rule is the claim job's, asked of the row's claim: the claim is
+    /// current, not telemetry, not sealed
+    /// ([`EMBEDDABLE_POPULATION`](super::claim::EMBEDDABLE_POPULATION)) and not
+    /// part of a workflow plan that opted out of embedding
+    /// ([`NOT_EMBED_OPTED_OUT_PLAN_CLAIM`]). The row itself must carry no
+    /// ciphertext either.
+    ///
+    /// Maintenance only: a row hidden by row security would read as absent, and
+    /// a hidden opt-out as no opt-out.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn evidence_for_embedding<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<Option<EvidenceToEmbed>, DbError> {
+        debug_assert!(viewer.is_bypass(), "reads every workflow's opt-out");
+        let sql = viewer.splice(
+            &format!(
+                "SELECT e.id, e.claim_id, {EVIDENCE_EMBEDDING_TEXT} AS text, \
+                        e.embedding IS NOT NULL AS has_embedding, \
+                        e.visibility::text AS visibility, e.owner_group_id \
+                   FROM evidence e \
+                  WHERE e.id = $1 \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM evidence_encryption ee WHERE ee.evidence_id = e.id \
+                    ) \
+                    AND EXISTS ( \
+                        SELECT 1 FROM claims WHERE claims.id = e.claim_id \
+                           AND {EMBEDDABLE_POPULATION} AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
+                    ) \
+                    /* {{VISIBILITY:e}} */"
+            ),
+            2,
+        );
+        let mut q = sqlx::query_as::<_, EvidenceToEmbed>(&sql).bind(id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?)
+    }
+
+    /// Store the vector computed from `read` on its evidence row, only while
+    /// the row is still what was read and still has no vector.
+    ///
+    /// The provider was called between that read and this write. Everything
+    /// that could have changed is therefore asked again here, under the claim's
+    /// and the row's locks: the row and its claim are unsealed, the claim is
+    /// still one whose text may be embedded
+    /// ([`Self::evidence_for_embedding`]'s rule), the text is the same, and the
+    /// row has the same claim, owner and visibility.
+    ///
+    /// The claim is locked first and the row second, the order a seal takes
+    /// them in. Each lock is a statement of its own, so the `UPDATE`'s snapshot
+    /// includes whatever committed during the wait
+    /// ([`Self::store_embedding_as`] says why that matters).
+    ///
+    /// # Returns
+    /// `true` when the vector was written. After a `false`, read the row again
+    /// to tell why.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn, viewer, read, embedding_pgvector), fields(evidence_id = %read.id))]
+    pub async fn store_restored_embedding(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        read: &EvidenceToEmbed,
+        embedding_pgvector: &str,
+    ) -> Result<bool, DbError> {
+        debug_assert!(viewer.is_bypass(), "reads every workflow's opt-out");
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR SHARE")
+            .bind(read.claim_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        sqlx::query("SELECT 1 FROM evidence WHERE id = $1 FOR UPDATE")
+            .bind(read.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+        let sql = viewer.splice_write(
+            &format!(
+                "UPDATE evidence AS e SET embedding = $2::vector \
+                  WHERE e.id = $1 \
+                    AND e.embedding IS NULL \
+                    AND e.claim_id = $3 \
+                    AND ({EVIDENCE_EMBEDDING_TEXT}) IS NOT DISTINCT FROM $4 \
+                    AND e.visibility::text = $5 \
+                    AND e.owner_group_id IS NOT DISTINCT FROM $6 \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM evidence_encryption ee WHERE ee.evidence_id = e.id \
+                    ) \
+                    AND EXISTS ( \
+                        SELECT 1 FROM claims WHERE claims.id = e.claim_id \
+                           AND {EMBEDDABLE_POPULATION} AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
+                    ) \
+                    /* {{WRITABLE:e}} */"
+            ),
+            7,
+        );
+        let mut q = sqlx::query(&sql)
+            .bind(read.id)
+            .bind(embedding_pgvector)
+            .bind(read.claim_id)
+            .bind(read.text.as_deref())
+            .bind(&read.visibility)
+            .bind(read.owner_group_id);
+        // Conditional: a `Bypass` viewer renders no `$7` to fill.
         if let Some(w) = viewer.writable_bind() {
             q = q.bind(w);
         }

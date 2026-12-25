@@ -32,12 +32,15 @@ use epigraph_jobs::{
     privatization::{
         PrivatizationApplyHandler, PrivatizationResealHandler, PrivatizationRevertHandler,
     },
-    ConfigurableEmbeddingHandler, JobError, JobQueue, JobRunner, JobState, PostgresJobQueue,
+    ConfigurableEmbeddingHandler, EvidenceEmbeddingHandler, JobError, JobQueue, JobRunner,
+    JobState, PostgresJobQueue,
 };
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::embedding_restore::{ClaimEmbeddingJobService, EmbeddingProviderKind};
+use crate::embedding_restore::{
+    ClaimEmbeddingJobService, EmbeddingProviderKind, EvidenceEmbeddingRestoreService,
+};
 
 /// A job left in `running` longer than this is reaped at the start of a run.
 /// It exceeds the 45-minute statement timeout, so a job that is legitimately
@@ -106,6 +109,12 @@ pub const PROVIDER_FAILURES_BEFORE_PAUSE: u32 = 3;
 /// owning provider; `epigraph-cli reembed` does not restore them (it writes
 /// `embedding_3072`).
 ///
+/// `evidence_embedding_generation`, which `unseal-commit` queues once per
+/// restored evidence row, is registered under the same condition and for the
+/// same reason: `evidence.embedding` holds the same provider's vectors. An
+/// instance that passes `--cancel-pending embedding_generation` needs
+/// `--cancel-pending evidence_embedding_generation` too if it unseals claims.
+///
 /// # The privatization handlers are registered together
 ///
 /// An unregistered privatization job type would leave a plan mid-flight
@@ -139,19 +148,23 @@ pub fn build_job_runner(
     ))));
     if provider.may_restore_claim_embeddings() {
         runner.register_handler(Arc::new(ConfigurableEmbeddingHandler::new(Arc::new(
-            ClaimEmbeddingJobService::new(Arc::clone(&handler_scoped), embedder),
+            ClaimEmbeddingJobService::new(Arc::clone(&handler_scoped), Arc::clone(&embedder)),
+        ))));
+        runner.register_handler(Arc::new(EvidenceEmbeddingHandler::new(Arc::new(
+            EvidenceEmbeddingRestoreService::new(Arc::clone(&handler_scoped), embedder),
         ))));
         tracing::info!(
             provider = provider.as_str(),
-            "embedding_generation handler registered; unsealed claims regain claims.embedding"
+            "embedding_generation and evidence_embedding_generation handlers registered; \
+             unsealed claims and their evidence regain their vectors"
         );
     } else {
         tracing::warn!(
             provider = provider.as_str(),
-            "embedding_generation NOT registered: this provider must not write \
-             claims.embedding. Unsealed claims keep NULL vectors until \
-             `embed_backfill` runs with an owning provider; their pending jobs \
-             wait (exit 4) until cancelled with `--cancel-pending`"
+            "embedding_generation and evidence_embedding_generation NOT registered: this \
+             provider must not write claims.embedding or evidence.embedding. \
+             Unsealed claims keep NULL vectors until `embed_backfill` runs with an owning \
+             provider; their pending jobs wait (exit 4) until cancelled with `--cancel-pending`"
         );
     }
     runner

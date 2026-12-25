@@ -7156,6 +7156,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "store_embedding_in_space_as",
         &["sqlx::query(SELECT).fetch_optional"],
     ),
+    // write: the claim's `FOR SHARE` and the row's `FOR UPDATE` locks before the `{WRITABLE}`
+    // update; they return nothing.
+    (
+        "evidence.rs",
+        "store_restored_embedding",
+        &[
+            "sqlx::query(SELECT).fetch_optional",
+            "sqlx::query(SELECT).fetch_optional",
+        ],
+    ),
     // write: the previous content hash, read inside the write's own transaction and only
     // compared; and the tenancy dedup probe after the `{WRITABLE}` update.
     (

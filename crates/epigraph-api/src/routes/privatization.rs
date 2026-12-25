@@ -2855,7 +2855,7 @@ pub async fn unseal_manifest(
 
 /// `POST /api/v1/admin/privatization/plans/:id/unseal-commit`.
 ///
-/// # It enqueues an embedding job per restored claim, and that is ops F14
+/// # It enqueues an embedding job per restored claim and evidence row (ops F14)
 ///
 /// The seal destroyed the vector; unseal cannot recreate it, and
 /// `find_claims_needing_embeddings` is `ORDER BY created_at LIMIT $1` with no
@@ -2901,13 +2901,11 @@ pub async fn unseal_manifest(
 /// against the ciphertext it stored. That is precisely why the scoping
 /// predicates carry the whole weight.
 ///
-/// **One job per CLAIM and not per evidence row.**
-/// `EpiGraphJob::EmbeddingGeneration` carries `claim_id` only, and
-/// `privatization_plan_items` has no evidence-kinded row for a per-evidence job
-/// to name. The evidence half of ops F14 is therefore deferred, with an owner,
-/// rather than silently reported as done. It is a functional gap and not a
-/// confidentiality one — the seal nulled the vector, which is the safe
-/// direction.
+/// **The evidence rows have a job of their own.** The seal nulled
+/// `evidence.embedding` too, and no backfill fills that column, so each evidence
+/// row of a restored claim is queued as an `EvidenceEmbeddingGeneration`. The
+/// rows are the ones this commit's full cover names, so the frozen item set
+/// stays claims only.
 ///
 /// # Errors
 ///
@@ -3058,9 +3056,9 @@ pub async fn unseal_commit(
     // EVERYTHING READ FROM HERE ON IS READ UNDER THE CLAIMS' LOCKS, which a seal
     // takes too: what the checks see is what the restore replaces.
     PrivatizationRepository::lock_claims_for_seal_conn(&mut tx, &claim_ids)
-    refuse_if_sealed_for_another_group(&mut tx, plan.target_group_id, &claim_ids, "opened").await?;
         .await
         .map_err(plan_write_error)?;
+    refuse_if_sealed_for_another_group(&mut tx, plan.target_group_id, &claim_ids, "opened").await?;
 
     // 3. Each claim still holds the ciphertext its entry was decrypted from, and
     //    the entry covers every row of it. A claim that is absent carries no
@@ -3122,10 +3120,18 @@ pub async fn unseal_commit(
     // A re-seal seals these claims again next, so their text is not queued for the
     // embedding provider.
     let to_embed: &[Uuid] = if body.reseal { &[] } else { &restored };
-    for claim_id in to_embed {
-        let job = epigraph_jobs::EpiGraphJob::EmbeddingGeneration {
+    let evidence_to_embed = items
+        .iter()
+        .filter(|i| to_embed.contains(&i.claim_id))
+        .flat_map(|i| &i.evidence)
+        .map(|e| epigraph_jobs::EpiGraphJob::EvidenceEmbeddingGeneration { evidence_id: e.id });
+    let jobs = to_embed
+        .iter()
+        .map(|claim_id| epigraph_jobs::EpiGraphJob::EmbeddingGeneration {
             claim_id: *claim_id,
-        };
+        })
+        .chain(evidence_to_embed);
+    for job in jobs {
         let payload = serde_json::to_value(&job).map_err(|e| {
             tracing::error!(target: "tenancy.privatization", error = %e, "embedding job payload");
             ApiError::InternalError {
@@ -3184,12 +3190,6 @@ pub async fn unseal_commit(
 // HELPERS (db feature)
 // =============================================================================
 
-/// Why `claim_ids` could not be sealed again under `plan` if they were opened
-/// now, or `None` if they could. The answer names the claims and never the group
-/// that holds one now.
-#[cfg(feature = "db")]
-async fn reseal_refusal(
-    conn: &mut sqlx::PgConnection,
 /// Refuse a commit that names a claim sealed under another group's key than
 /// `group_id`'s. `done` is what the commit would have done to the claims. The
 /// answer names the claims and says nothing of which group holds the key.
@@ -3222,6 +3222,12 @@ async fn refuse_if_sealed_for_another_group(
     })
 }
 
+/// Why `claim_ids` could not be sealed again under `plan` if they were opened
+/// now, or `None` if they could. The answer names the claims and never the group
+/// that holds one now.
+#[cfg(feature = "db")]
+async fn reseal_refusal(
+    conn: &mut sqlx::PgConnection,
     plan: &epigraph_db::repos::privatization::PlanRow,
     active_epoch: Option<i32>,
     claim_ids: &[Uuid],

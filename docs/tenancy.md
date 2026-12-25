@@ -2769,7 +2769,9 @@ a future change to any of these tables can be checked against it.
 | `claims.properties` | → `'{}'::jsonb`; ciphertext to `claim_encryption.encrypted_properties` | yes |
 | `claim_versions.content` | → sentinel; ciphertext to `claim_version_encryption` | yes |
 | `evidence.raw_content` | → `'[sealed]'`; ciphertext to `evidence_encryption` | yes |
-| `evidence.embedding`, `evidence.embedding_3072` | → `NULL` | **not restored** — see the gap below |
+| `evidence.embedding` | → `NULL` | via an enqueued `evidence_embedding_generation` job per row, under the same condition as `claims.embedding` |
+| `evidence.embedding_3072` | → `NULL` | **not restored** — see the gap below |
+| `evidence_embeddings` (per-space vectors, migration 449) | rows **DELETED** | **no** |
 | `evidence.properties` | → `'{}'`; ciphertext to `evidence_encryption.encrypted_properties` | yes |
 | `triples`, `entity_mentions`, `experiment_entity_mentions`, `reasoning_traces`, `challenges`, `experiment_triples` | rows **DELETED** | **no** — re-extraction is a separate, explicit operation |
 | `harvester_fragments.content_text`, `.context_window` (before migration 354 only) | blanked, including a fragment cited by claims outside the plan | **no, and not recoverable** — the fragment text *is* the source. Since 354 the table is dropped and the seal has no such step. |
@@ -2837,7 +2839,7 @@ group; no more than one page is ever in that state.
   claim's lock. A claim sealed again since is a `409` and keeps its newer text. This
   holds for a plain `unseal` too.
 - **An opened page is not embedded.** The unseal half of a re-seal queues no
-  `embedding_generation` job, so the text does not go to the embedding provider in
+  embedding job, for a claim or its evidence, so the text does not go to the embedding provider in
   between. A claim left open that way has no vector until it is sealed and then
   unsealed for good, or a backfill reaches it.
 - **A claim that changed hands is not opened.** The refusal covers a page with a
@@ -2900,14 +2902,18 @@ claim still changes group, and its encrypted evidence with it, except to a group
 holds a plaintext row on it: that move is refused (`EVS02`). Unseal the claim, move it,
 and seal it again.
 
-#### Three known gaps in what unseal restores, stated rather than left to be found
+#### Known gaps in what unseal restores, stated rather than left to be found
 
-A plain unseal enqueues one `embedding_generation` job per restored **claim**. Three
-things that does not amount to:
+A plain unseal enqueues one `embedding_generation` job per restored claim and one
+`evidence_embedding_generation` job per restored evidence row. The evidence job sends
+a row's `raw_content` to the provider (a figure's caption instead) under the claim job's
+rule, asked of the row's claim: current, not telemetry, not sealed, not in a workflow
+plan that opted out. It stores the vector only while the row's text, claim, owner and
+visibility are what it read. What the two do not amount to:
 
-- **The handler is registered CONDITIONALLY.**
+- **The handlers are registered CONDITIONALLY.**
   `crates/epigraph-api/src/jobs_drain.rs::build_job_runner` does register a
-  handler for that job type, so the enqueued job is a restoration rather than
+  handler for each job type, so the enqueued job is a restoration rather than
   a marker — but only in the `drain_jobs` timer binary (since D9 the server
   runs no job runner, so an instance without the drain timer drains nothing),
   and only where the configured embedding provider is the one that owns
@@ -2927,15 +2933,15 @@ things that does not amount to:
   reports `paused_provider_unavailable`), or that its `drain_jobs` timer is not
   running, which is a deployment signal rather than a
   missing-code one.
-- **It does not name an evidence row.** The job payload carries a claim id and
-  there is no evidence-shaped variant, so an unsealed evidence row keeps NULL
-  vectors until a backfill reaches it.
-- **It does not restore `embedding_3072` on either table.** That column is
-  written by `epigraph-cli reembed`, which is a separate operation from the job.
+- **No backfill fills `evidence.embedding`.** Evidence unsealed before this job
+  existed, or whose job was cancelled, keeps a NULL vector until an
+  `EvidenceEmbeddingGeneration` job is queued for it (`enqueue_job`).
+- **They do not restore `embedding_3072` on either table.** That column is
+  written by `epigraph-cli reembed`, which is a separate operation from the jobs.
 
-All three are functional gaps and none is a confidentiality one — the seal nulled
+These are functional gaps and none is a confidentiality one — the seal nulled
 the vectors, which is the safe direction. An operator who wants full recall back
-after an unseal runs `epigraph-cli reembed`.
+after an unseal also runs `epigraph-cli reembed`.
 
 ### A plan stranded in `applying` or `reverting`
 
@@ -3026,6 +3032,9 @@ content leaves the deployment (backlog 51280ea2).
   when it is configured.
 - The MCP server's embedder (`crates/epigraph-service/src/embed.rs`) is OpenAI only, with no mock
   fallback. It embeds the claims its write tools create, in every group.
+- An unseal for good queues the restored evidence too: the job drain sends each row's text (a
+  figure's caption, never its image) under the claim's rule
+  (`EvidenceRepository::evidence_for_embedding`).
 - Once sealed, a claim's text is no longer sent: its `content` is a stub, and the embedding job
   refuses to hand a sealed claim's text to the provider
   (`ClaimRepository::claim_text_for_embedding`). Text embedded before the seal was sent then.

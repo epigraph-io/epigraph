@@ -506,7 +506,9 @@ What the trigger does not cover, so the path itself must:
   `embedding_generation` handler, and since 375 every new claim adds a job it
   will never claim: its drain must run with
   `drain_jobs --cancel-pending embedding_generation` on every run, or every run
-  exits 4 (`docs/deploy.md`, the `drain_jobs` row).
+  exits 4 (`docs/deploy.md`, the `drain_jobs` row). The evidence job an unseal
+  queues, `evidence_embedding_generation`, is gated the same way and is a type
+  of its own to cancel there.
 
 CLI claim writers go through `ClaimRepository`, never their own `INSERT INTO claims`. Exemption: maintenance-DSN operator bins classified `one-shot` or `admin` (the README's ceremony class) in `crates/epigraph-cli/README.md` may use reviewed SQL. `crates/epigraph-cli/tests/readme_bin_classification.rs` enforces the class half: it fails on a claim INSERT in the production code of `crates/epigraph-cli/src` (`tests/` and `#[cfg(test)]` module bodies are not scanned) unless the file is the root source of a `[[bin]]` classified `one-shot` or `admin`. That such a bin runs on the maintenance DSN is checked in review, not by the scan.
 The canonical CLI claim writer is `crates/epigraph-cli/src/bin/hypothesis.rs::create`,
