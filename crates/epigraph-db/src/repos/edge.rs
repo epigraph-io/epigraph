@@ -690,6 +690,7 @@ impl EdgeRepository {
         valid_from: Option<chrono::DateTime<chrono::Utc>>,
         valid_to: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Uuid, DbError> {
+        crate::relation_types::check(relationship, source_type, target_type)?;
         let properties = properties.unwrap_or(serde_json::json!({}));
         let relationship = canonical_relationship(relationship);
 
@@ -1670,6 +1671,7 @@ impl EdgeRepository {
             tx.commit().await?;
             return Ok((row, true));
         }
+        crate::relation_types::check(relationship, source_type, target_type)?;
         let row = sqlx::query!(
             r#"
             INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties, valid_from, valid_to)
@@ -1934,6 +1936,7 @@ impl EdgeRepository {
                     .is_some(),
             );
         }
+        crate::relation_types::check(relationship, "claim", "claim")?;
         let result = sqlx::query(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
                                 relationship, properties)
@@ -2076,6 +2079,7 @@ impl EdgeRepository {
             }
             return Self::symmetric_in_force_id(conn, a, b, relationship).await;
         }
+        crate::relation_types::check(relationship, endpoint_type, endpoint_type)?;
         // In force only (migration 120): a retracted link asserted again is a
         // new edge, never a silent `false` onto the retracted row. 091's
         // `edges_alternative_of_symmetric_uniq` covers `valid_to IS NULL` rows
@@ -2232,6 +2236,7 @@ impl EdgeRepository {
             }
             return Self::symmetric_in_force_oriented(conn, a, b, relationship).await;
         }
+        crate::relation_types::check(relationship, "claim", "claim")?;
         // In force only (migration 120), as `create_symmetric_if_absent_returning_conn`:
         // a retracted link asserted again is a new edge (and the belief wiring
         // keyed on it attaches to a row in force), never a silent
@@ -2398,6 +2403,7 @@ impl EdgeRepository {
             }
             return Self::symmetric_in_force_row(conn, a, b, relationship).await;
         }
+        crate::relation_types::check(relationship, "claim", "claim")?;
 
         // In force only (migration 120), as the other link-tool forms: a
         // retracted edge asserted again is a new edge.

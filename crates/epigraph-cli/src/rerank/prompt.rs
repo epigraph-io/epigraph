@@ -323,6 +323,20 @@ mod tests {
         }
     }
 
+    /// The reranker INSERTs its claim -> claim edge itself, outside the edge
+    /// repository's registry check, so no name it accepts may be a relation
+    /// the registry refuses between claims.
+    #[test]
+    fn no_accepted_relationship_is_refused_between_claims() {
+        for rel in VALID_RELATIONSHIPS {
+            assert_eq!(
+                epigraph_core::relation_registry::write_refusal(rel, "claim", "claim"),
+                None,
+                "{rel}"
+            );
+        }
+    }
+
     #[test]
     fn test_build_prompt_truncates_long_content() {
         let long_content = "A".repeat(500);
