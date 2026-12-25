@@ -590,6 +590,7 @@ async fn follow_log(
             actor_id: None, // not part of the public filter
             group_id: filter.group_id,
             cursor: None,
+            max_version: None,
             limit: limit as i64,
         },
         after,
