@@ -77,7 +77,8 @@ pub const EVENT_BELIEF: &str = "cascade.belief_rederived";
 /// recomputed and left unbacked, and its error texts, which can name claims
 /// the triggering principal cannot read. Agent-less for the same reason as
 /// [`EVENT_APPLIED_IDS`]; names the belief row in `details.belief_event_id`
-/// and the applied row in `details.applied_event_id`.
+/// and the applied row in `details.applied_event_id`. That of a widening act is
+/// read on the maintenance connection only (migration 499).
 pub const EVENT_BELIEF_IDS: &str = "cascade.belief_rederived_ids";
 
 /// `security_events.event_type` of a pending cascade an operator retired
@@ -92,7 +93,8 @@ pub const EVENT_RETIRED: &str = "cascade.retired";
 /// finished: what the passes so far leave to the next one
 /// ([`WideningProgress`]). Written in the transaction of the pass, on the
 /// maintenance connection only. It names claims the act's caller may not read,
-/// so its `agent_id` is NULL, and it answers no pending cascade.
+/// so its `agent_id` is NULL and only the maintenance connection reads it
+/// (migration 499), and it answers no pending cascade.
 pub const EVENT_CONTINUED: &str = "cascade.widening_continued";
 
 /// `security_events.event_type` of one batch of a privatization plan's revert

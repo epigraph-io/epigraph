@@ -567,3 +567,172 @@ async fn a_revert_locks_what_it_will_refold_before_its_own_claims(pool: PgPool) 
     holder.rollback().await.expect("rollback");
     task.await.expect("the revert finishes");
 }
+
+/// How many `security_events` rows that spell one of `claims` an application
+/// session stamped as `agent` reads, and how many rows it reads in all.
+async fn events_read(app: &ScopedPool, pool: &PgPool, agent: Uuid, claims: &[Uuid]) -> (i64, i64) {
+    let viewer = epigraph_db::visibility::Viewer::resolve(pool, agent)
+        .await
+        .expect("viewer");
+    let mut conn = app.acquire_as(&viewer).await.expect("stamped connection");
+    let spelled: Vec<String> = claims.iter().map(|c| format!("%{c}%")).collect();
+    sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE details::text LIKE ANY ($1)), count(*) \
+           FROM security_events",
+    )
+    .bind(spelled)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("read security events as the application role")
+}
+
+/// The replay's own records of the claims it repaired are read on the
+/// maintenance connection only (migration 499), whether it follows a plan's
+/// revert or a publicize: by no member or admin of the claims' group, by no
+/// custodian, the plan's own actor included, and by no stranger. They read
+/// what they read before otherwise. The end undoes 499: a custodian outside
+/// the group then reads the records, and the others still none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_application_session_reads_the_claims_a_repair_names(pool: PgPool) {
+    use epigraph_db::repos::admin_cascade::{
+        unwalked_widening_acts, EVENT_BELIEF_IDS, EVENT_CONTINUED,
+    };
+    use epigraph_engine::admin_cascade::{apply_after_widening, CascadeCause, CascadeTrigger};
+
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let agent = world.actor;
+    let (stranger, _) = viewer_fixture::seed_agent_with_group(&pool, "stranger").await;
+    let (outside, _) = viewer_fixture::seed_agent_with_group(&pool, "outside custodian").await;
+    viewer_fixture::make_custodian(&pool, outside).await;
+    let (member, _) = viewer_fixture::seed_agent_with_group(&pool, "member").await;
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(world.target_group)
+    .bind(member)
+    .execute(&pool)
+    .await
+    .expect("a member of the target group");
+    let group_admin = fx::add_admin(&pool, world.target_group, "group admin").await;
+    let readers = [
+        ("stranger", stranger),
+        ("member", member),
+        ("group admin", group_admin),
+        ("actor", agent),
+        ("custodian outside the group", outside),
+    ];
+
+    let mut named = Vec::new();
+    for by_revert in [true, false] {
+        let x = claim(&pool, agent, &format!("moved {by_revert}")).await;
+        let plan = hold(&pool, &world, &scoped, &[x]).await;
+        evidence(&pool, x, agent, "1", 0.9, true).await;
+        refold(&pool, x).await;
+        let y = viewer_fixture::seed_group_claim(
+            &pool,
+            agent,
+            world.target_group,
+            &format!("downstream {by_revert}"),
+        )
+        .await;
+        let z = viewer_fixture::seed_group_claim(
+            &pool,
+            agent,
+            world.target_group,
+            &format!("further down {by_revert}"),
+        )
+        .await;
+        for c in [y, z] {
+            evidence(&pool, c, agent, "0", 0.6, false).await;
+            refold(&pool, c).await;
+        }
+        let mut conn = pool.acquire().await.expect("acquire");
+        wire(&mut conn, &pool, agent, y, z).await;
+        drop(conn);
+        refold(&pool, z).await;
+        let mut open = pool.begin().await.expect("begin");
+        wire(&mut open, &pool, agent, x, y).await;
+        if by_revert {
+            revert(&pool, &world, &scoped, plan, &[x], 50).await;
+        } else {
+            fx::publicize(&pool, &world, x).await;
+            refold(&pool, x).await;
+        }
+        open.commit().await.expect("commit the wire");
+
+        let (_scoped, bypass) = viewer_fixture::bypass(&pool).await;
+        let mut conn = pool.acquire().await.expect("acquire");
+        let acts = unwalked_widening_acts(&mut *conn, 10, &[])
+            .await
+            .expect("the act");
+        assert_eq!(acts.len(), 1, "PREMISE");
+        // One claim to a pass, so that the first leaves the rest to a next one.
+        let trigger = CascadeTrigger::new(CascadeCause::Widening, None, None, acts[0].0, None);
+        apply_after_widening(&mut conn, &bypass, &trigger, 1).await;
+        drop(conn);
+        replay(&pool).await;
+        for event in [EVENT_CONTINUED, EVENT_BELIEF_IDS] {
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM security_events \
+                  WHERE event_type = $1 AND details::text LIKE ANY ($2)",
+            )
+            .bind(event)
+            .bind(vec![format!("%{y}%"), format!("%{z}%")])
+            .fetch_one(&pool)
+            .await
+            .expect("the records");
+            assert!(rows > 0, "PREMISE: {event} names a claim downstream");
+        }
+        // The publicize's own audit row names the claim it made public.
+        named.extend([y, z]);
+        if by_revert {
+            named.push(x);
+        }
+    }
+
+    let app = ScopedPool::connect_downgraded_for_tests(
+        &viewer_fixture::database_url_for(&pool).await,
+        epigraph_db::SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("a pool on the application role");
+    let mut read = Vec::new();
+    for (who, id) in readers {
+        read.push((who, events_read(&app, &pool, id, &named).await));
+    }
+    assert!(
+        read.iter().all(|(_, (naming, _))| *naming == 0),
+        "no application session reads a claim the repair names: {read:?}"
+    );
+    assert!(
+        read[3].1 .1 > 0 && read[4].1 .1 > 0,
+        "CALIBRATION: a custodian reads the other events: {read:?}"
+    );
+
+    let undo = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/499-undo.sql"
+    ))
+    .expect("the undo");
+    for _ in 0..2 {
+        sqlx::raw_sql(&undo).execute(&pool).await.expect("undo 499");
+    }
+    let mut read = Vec::new();
+    for (who, id) in readers {
+        read.push((who, events_read(&app, &pool, id, &named).await.0 > 0));
+    }
+    assert_eq!(
+        read,
+        [
+            ("stranger", false),
+            ("member", false),
+            ("group admin", false),
+            ("actor", true),
+            ("custodian outside the group", true),
+        ],
+        "CALIBRATION: the policy is what keeps the records"
+    );
+}

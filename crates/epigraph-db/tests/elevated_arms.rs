@@ -1224,6 +1224,51 @@ async fn no_custodian_session_reads_a_seals_touched_theme_record(pool: PgPool) {
     );
 }
 
+/// Migration 499 (backlog wave M1222-245): no custodian's application session,
+/// elevated or not, reads the two rows that keep the claims a widening act's
+/// repair names. It reads the same record of another cause, and the counts.
+///
+/// Verified to fail without 499.
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_custodian_session_reads_the_claims_a_widening_repair_names(pool: PgPool) {
+    use epigraph_db::repos::admin_cascade::{EVENT_APPLIED, EVENT_BELIEF_IDS, EVENT_CONTINUED};
+    let p = holder(&pool, "widening-record-p", 23).await;
+    let mut ids = Vec::new();
+    for (event_type, details) in [
+        (EVENT_CONTINUED, serde_json::json!({ "cause": "widening" })),
+        (EVENT_BELIEF_IDS, serde_json::json!({ "cause": "widening" })),
+        (EVENT_BELIEF_IDS, serde_json::json!({ "cause": "dedup" })),
+        (EVENT_BELIEF_IDS, serde_json::json!({})),
+        (EVENT_APPLIED, serde_json::json!({ "cause": "widening" })),
+    ] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO security_events (event_type, agent_id, success, details) \
+             VALUES ($1, NULL, true, $2) RETURNING id",
+        )
+        .bind(event_type)
+        .bind(details)
+        .fetch_one(&pool)
+        .await
+        .expect("an unattributed event");
+        ids.push(id);
+    }
+    let s = scoped(&pool).await;
+    let live = session(&pool, &p).await;
+    let (elevated, plain) = viewers(&pool, &p, live).await;
+
+    let mut conn = app_conn(&s, &plain).await;
+    let unarmed = read_events(&mut conn, &ids).await;
+    release(conn).await;
+    set_switch(&pool, true).await;
+    let mut conn = app_conn(&s, &elevated).await;
+    let armed_elevated = read_events(&mut conn, &ids).await;
+    release(conn).await;
+    assert_eq!(
+        (unarmed, armed_elevated),
+        (vec![0, 0, 1, 1, 1], vec![0, 0, 1, 1, 1])
+    );
+}
+
 // =====================================================================
 // ADM02 follows the admin-scope switch (plan EL-10)
 // =====================================================================

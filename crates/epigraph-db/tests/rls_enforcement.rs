@@ -2025,6 +2025,23 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              session arm beside it (`epigraph_bypass()`), i.e. the maintenance session.",
         ),
         (
+            "security_events_widening_repair_read",
+            "cascade.widening_continued",
+            "499's RESTRICTIVE read policy: its row-only arm (the event type is neither \
+             `cascade.widening_continued` nor a `cascade.belief_rederived_ids` of cause \
+             `widening`) says WHICH rows the restriction applies to, and grants nothing. A \
+             restrictive policy is AND-ed with the permissive `security_events_read` and \
+             `security_events_elevated_read`, so every other row still needs one of their session \
+             arms; those two also need the session arm beside it (`epigraph_bypass()`), i.e. the \
+             maintenance session.",
+        ),
+        (
+            "security_events_widening_repair_read",
+            "IS DISTINCT FROM 'widening'",
+            "499's RESTRICTIVE read policy, the rest of the row-only arm above: a \
+             `cascade.belief_rederived_ids` row of another cause is not restricted.",
+        ),
+        (
             "security_events_seal_themes_privileged",
             "privatization.seal_themes_touched",
             "445's RESTRICTIVE insert policy: the same row-only arm, for the same reason. It is \
