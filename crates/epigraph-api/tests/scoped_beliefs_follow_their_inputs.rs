@@ -477,6 +477,85 @@ async fn the_route_holds_no_membership_row_while_it_waits_for_the_community(
     assert!(stored(&w, claim, "community", w.community).await.is_some());
 }
 
+/// The submitter's own membership ends while its submission waits for the
+/// removal: the community it has left gets no row from it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_submission_that_waited_for_its_own_removal_writes_no_community_row(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let claim = claim_with_the_leavers_bba(&w, "own").await;
+    let removal = leave_on(&w.scoped, &w.pool, w.stays, w.community, w.stays_view).await;
+    let route = submit(&w, claim);
+    assert!(
+        blocked_or_done(&w.pool, 1, &route).await,
+        "the route never waited for the removal"
+    );
+    removal.commit().await.expect("commit the removal");
+    finish(route, "the submission").await;
+
+    assert_eq!(
+        stored(&w, claim, "community", w.community).await,
+        None,
+        "a community the submitter has left gets no row from it"
+    );
+    assert!(
+        stored(&w, claim, "perspective", w.stays_view)
+            .await
+            .is_some(),
+        "its own row is written"
+    );
+}
+
+/// The submitter is outside the community's group, so row security hides the
+/// `groups` row from its session: the membership rows alone hold the removal
+/// off.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_removal_waits_for_a_submitter_outside_the_communitys_group(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let revoked = sqlx::query(
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(w.community)
+    .bind(w.stays)
+    .execute(&w.pool)
+    .await
+    .expect("take the submitter out of the group")
+    .rows_affected();
+    assert_eq!(revoked, 1, "CALIBRATION: it was in the group");
+    let claim = claim_with_the_leavers_bba(&w, "outside").await;
+    let gate = hold_the_community_write(&w, claim).await;
+    let route = submit(&w, claim);
+    assert!(
+        blocked_or_done(&w.pool, 1, &route).await,
+        "the route never reached the community's row"
+    );
+
+    let (scoped, pool) = (app_role_scoped(&w.pool).await, w.pool.clone());
+    let (agent, community, view) = (w.leaves, w.community, w.leaves_view);
+    let removal = tokio::spawn(async move {
+        leave_on(&scoped, &pool, agent, community, view)
+            .await
+            .commit()
+            .await
+            .expect("commit the removal");
+    });
+    blocked_or_done(&w.pool, 2, &removal).await;
+    gate.rollback().await.expect("open the gate");
+    finish(route, "the submission").await;
+    finish(removal, "the removal").await;
+
+    assert_eq!(
+        stored(&w, claim, "community", w.community).await,
+        None,
+        "the community's row counts a member that left"
+    );
+}
+
 /// Every BBA of both scopes is narrowed to a group while the claim stays
 /// public, so neither scope has a row the stored beliefs may fold: the next
 /// submission takes the two stored rows away instead of leaving them as they
