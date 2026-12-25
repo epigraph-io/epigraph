@@ -7,7 +7,6 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-#[macro_use]
 mod common;
 
 use common::*;
@@ -40,9 +39,8 @@ async fn server_agent_uuid(pool: &PgPool, signer_seed: [u8; 32]) -> Uuid {
         .expect("server agent must exist")
 }
 
-#[tokio::test]
-async fn memorize_with_tags_populates_claims_labels() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn memorize_with_tags_populates_claims_labels(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
 
@@ -85,9 +83,8 @@ async fn memorize_with_tags_populates_claims_labels() {
     );
 }
 
-#[tokio::test]
-async fn memorize_resubmit_accumulates_labels() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn memorize_resubmit_accumulates_labels(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
 
@@ -148,9 +145,8 @@ async fn memorize_resubmit_accumulates_labels() {
     );
 }
 
-#[tokio::test]
-async fn memorize_without_tags_leaves_labels_empty() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn memorize_without_tags_leaves_labels_empty(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
 

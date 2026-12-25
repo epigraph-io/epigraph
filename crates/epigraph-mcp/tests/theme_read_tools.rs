@@ -9,20 +9,12 @@
 //! deserialisation path an MCP client takes, including the `#[serde(default)]`
 //! on every optional field.
 //!
-//! ## Shared-database discipline
+//! ## Database
 //!
-//! `test_pool_or_skip!` hands back a pool onto whatever `DATABASE_URL` names —
-//! a SHARED scratch DB, unlike `epigraph-db`'s `#[sqlx::test]`, which gets a
-//! throwaway. Two consequences shape every fixture below:
-//!
-//!  1. Each test mints a run-unique `label_prefix`, asserts only on its OWN
-//!     rows, and never on a corpus-wide total or "the first theme".
-//!  2. Themes are deleted on the way out. `recall_temporal`'s
-//!     `no_leak_s6_diverse_themes` depends on the corpus having few or no
-//!     themes, so leaked theme rows would break a sibling rather than this
-//!     file.
+//! Each test has a private `#[sqlx::test]` database. Each mints a run-unique
+//! `label_prefix`, asserts only on its OWN rows, and never on a corpus-wide
+//! total or "the first theme".
 
-#[macro_use]
 mod common;
 
 #[path = "viewer_fixture.rs"]
@@ -106,9 +98,8 @@ fn themes_of(body: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-#[tokio::test]
-async fn list_themes_reports_live_membership_and_pages_deterministically() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn list_themes_reports_live_membership_and_pages_deterministically(pool: PgPool) {
     let server = common::build_test_server(pool.clone());
     let viewer = fixture::public_viewer(&pool).await;
     let agent = seed_agent(&pool).await;
@@ -200,9 +191,8 @@ async fn list_themes_reports_live_membership_and_pages_deterministically() {
     cleanup(&pool, &[hot, cold]).await;
 }
 
-#[tokio::test]
-async fn get_theme_returns_member_ids_without_content() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn get_theme_returns_member_ids_without_content(pool: PgPool) {
     let server = common::build_test_server(pool.clone());
     let viewer = fixture::public_viewer(&pool).await;
     let agent = seed_agent(&pool).await;
@@ -275,9 +265,8 @@ async fn get_theme_returns_member_ids_without_content() {
     cleanup(&pool, &[theme]).await;
 }
 
-#[tokio::test]
-async fn get_theme_rejects_ambiguous_and_unresolvable_selectors() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn get_theme_rejects_ambiguous_and_unresolvable_selectors(pool: PgPool) {
     let server = common::build_test_server(pool.clone());
     let viewer = fixture::public_viewer(&pool).await;
     let agent = seed_agent(&pool).await;

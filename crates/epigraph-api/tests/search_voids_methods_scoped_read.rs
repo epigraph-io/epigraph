@@ -17,11 +17,10 @@
 //! The brief asks for filtered-session coverage of each of the converted
 //! files, which this has: every arm below names the route it drives, and no
 //! route is left to be inferred from another's. It is one FILE because
-//! [`split_state`] is the instrument and `F-PR28-viewer-fixture-duplication` is
-//! open — copying it into three test files would be a third and fourth hand-sync
-//! of the same fixture, which is the thing that finding asks the next shard not
-//! to do. The seeding helpers are file-local for the same reason: neither copy
-//! of `viewer_fixture.rs` was edited.
+//! [`split_state`], the instrument, had a copy per file when this was written.
+//! It now has one definition for the crate (`split_state/mod.rs`, closing
+//! `F-SHARD6-A2`), as `viewer_fixture.rs` has for the workspace (closing
+//! `F-PR28-viewer-fixture-duplication`).
 //!
 //! # THE AUTHORITY TRAP, AND WHAT THIS FILE DOES ABOUT IT
 //!

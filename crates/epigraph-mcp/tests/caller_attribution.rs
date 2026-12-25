@@ -173,7 +173,8 @@ async fn a_foreign_event_actor_is_refused_over_http(pool: PgPool) {
 /// 4a7f90f8), written inside its slot transaction. A caller who could file one
 /// could make it a slot's "previous record" and re-attribute the next real
 /// overwrite, so it is refused on BOTH transports, even acted by the caller
-/// itself, in any padding or case, with nothing written. An ordinary type
+/// itself, in any padding or case, with nothing written. `belief.updated`, the
+/// evidence route's record of a moved cache, is held to the same. An ordinary type
 /// still publishes afterwards, so the refusal is about the type.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_reserved_event_type_is_refused_on_every_transport(pool: PgPool) {
@@ -181,7 +182,13 @@ async fn a_reserved_event_type_is_refused_on_every_transport(pool: PgPool) {
     let (caller, token, viewer) = seed_caller(&pool, &["claims:write"]).await;
     let public = fixture::public_viewer(&pool).await;
 
-    for spelling in ["claim.assessed", " claim.assessed\n", "CLAIM.assessed"] {
+    for spelling in [
+        "claim.assessed",
+        " claim.assessed\n",
+        "CLAIM.assessed",
+        "belief.updated",
+        " Belief.Updated\n",
+    ] {
         let err = tools::events::publish_event(
             &server,
             &viewer,
@@ -189,21 +196,22 @@ async fn a_reserved_event_type_is_refused_on_every_transport(pool: PgPool) {
             Some(&token),
         )
         .await
-        .expect_err("an OAuth caller must not file the assess route's record");
+        .expect_err("an OAuth caller must not file a server record");
         assert!(err.message.contains("is reserved"), "{}", err.message);
 
         let err = tools::events::publish_event(&server, &public, event(spelling, None), None)
             .await
-            .expect_err("stdio must not file the assess route's record either");
+            .expect_err("stdio must not file a server record either");
         assert!(err.message.contains("is reserved"), "{}", err.message);
     }
     let filed: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM events \
-          WHERE lower(btrim(event_type, E' \\t\\n\\r')) = 'claim.assessed'",
+          WHERE lower(btrim(event_type, E' \\t\\n\\r')) \
+                IN ('claim.assessed', 'belief.updated')",
     )
     .fetch_one(&pool)
     .await
-    .expect("count assessment records");
+    .expect("count reserved records");
     assert_eq!(filed, 0, "nothing a caller published was written");
 
     tools::events::publish_event(

@@ -76,6 +76,9 @@ impl RetractCacheBefore {
     /// cannot read the BBA (the retraction then answers "not found", writing
     /// nothing).
     ///
+    /// Takes the claim's row lock ([`lock_claim_of_bba`]), so the retraction
+    /// and its refold run apart from any other writer of the claim's belief.
+    ///
     /// # Errors
     /// A database read.
     pub async fn read(
@@ -89,6 +92,9 @@ impl RetractCacheBefore {
         else {
             return Ok(None);
         };
+        MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, row.claim_id)
+            .await
+            .map_err(|e| format!("lock claim: {e}"))?;
         let owner =
             MassFunctionRepository::cache_owner_frame_for_claim(&mut *conn, viewer, row.claim_id)
                 .await
@@ -107,6 +113,30 @@ impl RetractCacheBefore {
             had_cache,
         }))
     }
+}
+
+/// Lock the claim that holds BBA `mass_function_id`
+/// ([`MassFunctionRepository::lock_claim_for_refold`]), on the transaction
+/// that will retract or un-retract the BBA and before it does: the claim's row
+/// first, then the BBA's, the order every other writer of both takes. A BBA
+/// `viewer` cannot read locks nothing (the act then answers "not found").
+///
+/// # Errors
+/// A database read.
+pub async fn lock_claim_of_bba(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    mass_function_id: Uuid,
+) -> Result<(), String> {
+    if let Some(row) = MassFunctionRepository::get_by_id(&mut *conn, viewer, mass_function_id)
+        .await
+        .map_err(|e| format!("get_by_id: {e}"))?
+    {
+        MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, row.claim_id)
+            .await
+            .map_err(|e| format!("lock claim: {e}"))?;
+    }
+    Ok(())
 }
 
 /// What [`refresh_cache_after_retract`] did to the claim's cache.

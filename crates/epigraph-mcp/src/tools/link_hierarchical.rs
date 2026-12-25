@@ -17,6 +17,8 @@
 //! - both endpoints must exist and be readable; their types default to
 //!   `"claim"`, are validated against the `entity_types` registry, and must be
 //!   a pair the relationship admits ([`endpoint_types_for`]),
+//! - an edge with a workflow at either end asks for `claims:write` over HTTP
+//!   beside the tool's `edges:write` (`require_workflow_edge_scope`),
 //! - a workflow SOURCE requires authority over that workflow
 //!   (`require_workflow_authority`, the gate `add_step` uses), and the write
 //!   is recorded as that gate's writes are. A step-claim source of `invokes`
@@ -221,6 +223,11 @@ pub async fn do_link_hierarchical(
     let target_id = parse_uuid(&params.target_claim_id)?;
     let source_type = params.source_type.as_deref().unwrap_or("claim");
     let target_type = params.target_type.as_deref().unwrap_or("claim");
+    crate::tools::workflow_authority::require_workflow_edge_scope(
+        auth,
+        "link_hierarchical",
+        [source_type, target_type],
+    )?;
 
     // Tight allow-list — narrower than VALID_RELATIONSHIPS on purpose. New
     // entries must come from `HIERARCHICAL_RELATIONSHIPS` or

@@ -1418,11 +1418,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write (a lock): `WorkflowRepository::lock_step_lineage_for_evolve` locks the parent's step
     // row and takes its lineage's advisory lock on the evolve's own write transaction, between
     // two viewer-threaded `require_lineage_authority` passes (backlog bf2e9aa6); it returns
-    // nothing.
+    // nothing. Nor does `lock_plans`, which takes the plan lock `add_step` and `delete_step`
+    // take for the plans each of those passes admitted, on the same transaction.
     (
         "evolve_step.rs",
         "require_lineage_authority_locked",
-        &["WorkflowRepository::lock_step_lineage_for_evolve"],
+        &[
+            "WorkflowRepository::lock_step_lineage_for_evolve",
+            "lock_plans",
+            "lock_plans",
+        ],
     ),
     // authority: `check_explicit_author_ids`.
     (

@@ -129,10 +129,9 @@ use std::path::{Path, PathBuf};
 ///
 /// Read "4 → 0" as **all four COUNTED statements**, which is the only thing
 /// this lint measures. `measure_inline_claim_content_reads` matches the
-/// `tier_a` *claim-content* column set and nothing else, so inline reads survive
-/// in `edges.rs::claim_provenance` that it has never counted and still does not:
-/// two `SELECT target_id FROM edges …` projections, which are edge columns and
-/// no content.
+/// `tier_a` *claim-content* column set and nothing else. The edge reads of
+/// `claim_provenance` and `get_evidence`, which it never counted, are in
+/// `EvidenceRepository` too (`cited_evidence_ids`, `linked_claim_id`).
 ///
 /// **A fourth statement in the same file, enumerated so this paragraph does not
 /// under-count its own subject.** `edges.rs::propagate_to_dependents` runs

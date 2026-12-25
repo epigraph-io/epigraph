@@ -247,6 +247,8 @@ async fn run(
     }
 }
 
+/// `experiment design` without `--llm`: the hypothesis, its experiments, and
+/// each method with its evidence score. A failed read fails the command.
 async fn design_skeleton(
     pool: &sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,
@@ -272,8 +274,12 @@ async fn design_skeleton(
                         pool, viewer, method.id,
                     )
                     .await
-                    .ok();
-                    let score = evidence.map(|e| e.avg_belief).unwrap_or(0.0);
+                    // Reported, not scored: a 0 here would read as a gap in
+                    // the literature.
+                    .map_err(|e| {
+                        format!("cannot read the evidence for method {}: {e}", method.name)
+                    })?;
+                    let score = evidence.avg_belief;
                     let gap = if score < 0.3 { " [GAP]" } else { "" };
                     println!(
                         "  Method: {} ({}){}",
@@ -396,4 +402,71 @@ async fn analyze(
     println!("Precision ratio: {:.4}", mass.precision_ratio);
 
     Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../../epigraph-db/tests/viewer_fixture.rs"]
+mod viewer_fixture;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::PgPool;
+
+    /// `experiment design` reports an evidence read that fails. It scores a
+    /// method only from a read that answered: the first run, over the same
+    /// rows, succeeds.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn design_reports_a_failed_evidence_read(pool: PgPool) {
+        let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "design-read").await;
+        let hypothesis: Uuid = sqlx::query_scalar(
+            "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                                 visibility, owner_group_id) \
+             VALUES (gen_random_uuid(), 'a designed hypothesis', sha256('design-read'), 0.5, $1, \
+                     true, 'public', $2) RETURNING id",
+        )
+        .bind(agent)
+        .bind(group)
+        .fetch_one(&pool)
+        .await
+        .expect("seed the hypothesis");
+        let method: Uuid = sqlx::query_scalar(
+            "INSERT INTO methods (id, name, canonical_name, technique_type, source_claim_ids) \
+             VALUES (gen_random_uuid(), 'tip scan', 'tip scan', 'measurement', $1) RETURNING id",
+        )
+        .bind(vec![hypothesis])
+        .fetch_one(&pool)
+        .await
+        .expect("seed the method");
+        epigraph_db::ExperimentRepository::create(
+            &pool,
+            hypothesis,
+            agent,
+            Some(&[method]),
+            None,
+            None,
+        )
+        .await
+        .expect("seed the experiment");
+        let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+
+        design_skeleton(&pool, &viewer, hypothesis)
+            .await
+            .expect("the design of a readable plan");
+
+        // Only the evidence read names this column.
+        sqlx::query("ALTER TABLE claims RENAME COLUMN pignistic_prob TO pignistic_prob_gone")
+            .execute(&pool)
+            .await
+            .expect("break the evidence read");
+        let refused = design_skeleton(&pool, &viewer, hypothesis)
+            .await
+            .expect_err("a failed evidence read is not a score")
+            .to_string();
+        assert!(
+            refused.contains("cannot read the evidence for method tip scan")
+                && refused.contains("pignistic_prob"),
+            "the report names the method and the failure: {refused}"
+        );
+    }
 }

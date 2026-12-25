@@ -97,6 +97,30 @@ fn recall_with_context_description_says_which_lists_a_non_paragraph_hit_gets() {
     }
 }
 
+/// The coverage fields share their names with `recall`'s but count embedded
+/// candidates only, so both texts must say so, and when they are absent.
+#[test]
+fn recall_with_context_description_states_the_coverage_fields_and_their_limits() {
+    let d = recall_with_context_description();
+    for needle in [
+        "n_total_candidates counts embedded candidates with similarity >= 0.40",
+        "never text-only matches",
+        "all three are absent with diverse=true",
+    ] {
+        assert!(d.contains(needle), "description lacks {needle:?}: {d}");
+    }
+    let s = reference_section("recall_with_context");
+    for needle in [
+        "The count is dense only",
+        "All three fields are absent with `diverse=true`",
+    ] {
+        assert!(
+            s.contains(needle),
+            "the reference section lacks {needle:?}: {s}"
+        );
+    }
+}
+
 /// The `## {tool}` section of `docs/architecture/mcp-tool-reference.md` (up to
 /// the next `## ` heading), whitespace collapsed so a re-wrap does not move a
 /// needle. Since the description trim of backlog 12244c11 the served

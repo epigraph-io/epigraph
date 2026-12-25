@@ -60,7 +60,7 @@ allowed_domains   = ["example.com"]
 # and grant it per-client through the admin approval route.
 default_scopes = [
   "claims:read", "claims:write",
-  "evidence:submit",
+  "evidence:submit", "evidence:write",
   "edges:read", "edges:write",
   "agents:read", "agents:write",
   "groups:read", "groups:write",
@@ -78,7 +78,7 @@ default_scopes = [
 # jwks_url       = "https://your-team.cloudflareaccess.com/cdn-cgi/access/certs"
 # audience_env   = "CF_ACCESS_AUD"
 # auto_provision = true
-# default_scopes = ["claims:read", "claims:write", "evidence:submit"]
+# default_scopes = ["claims:read", "claims:write", "evidence:submit", "evidence:write", "edges:read", "edges:write"]
 # # Authorized external users. The same fail-closed gate applies to EVERY
 # # provider: both lists empty means nobody provisions (and, under
 # # EPIGRAPH_ENV=production, the server refuses to boot) unless

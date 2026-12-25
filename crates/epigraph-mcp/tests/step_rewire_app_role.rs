@@ -802,3 +802,323 @@ async fn two_concurrent_deletes_of_adjacent_steps_leave_one_chain(pool: PgPool) 
     );
     assert!(waited, "the second delete did not wait for the first");
 }
+
+/// Whether a backend of this test's database waits for a lock while it runs a
+/// statement that contains `statement`, polled until one does or `done` is set
+/// (deadline 30 s).
+async fn waits_in(pool: &PgPool, statement: &str, done: &std::sync::atomic::AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND strpos(query, $1) > 0)",
+        )
+        .bind(statement)
+        .fetch_one(pool)
+        .await
+        .expect("pg_stat_activity");
+        if waiting {
+            return true;
+        }
+        if done.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// The statement `WorkflowRepository::lock_for_plan_edit` runs.
+const PLAN_LOCK: &str = "epigraph_workflow_lock_readable";
+
+/// [`legacy_workflow`] with a fourth step `server`'s agent added, so its agent
+/// may evolve that one. Returns the workflow and the fourth step's claim.
+async fn plan_with_own_last_step(pool: &PgPool, server: &EpiGraphMcpFull) -> (Legacy, Uuid) {
+    let wf = legacy_workflow(pool).await;
+    submitted_by(pool, &wf, server).await;
+    let added = first_text(
+        &epigraph_mcp::tools::step_ops::add_step(
+            server,
+            &stdio_viewer(server).await,
+            AddStepParams {
+                canonical_name: wf.name.clone(),
+                step_text: "the fourth step".to_string(),
+                position: None,
+            },
+            None,
+        )
+        .await
+        .expect("add_step"),
+    );
+    let last = parse_uuid_field(&added, "step_claim_id");
+    (wf, last)
+}
+
+async fn evolve(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    parent: Uuid,
+) -> Result<Uuid, rmcp::model::ErrorData> {
+    epigraph_mcp::tools::evolve_step::evolve_step(
+        server,
+        viewer,
+        serde_json::from_value(serde_json::json!({
+            "parent_id": parent.to_string(),
+            "content": "the fourth step, revised",
+            "edge_type": "supersedes",
+        }))
+        .expect("EvolveStepParams"),
+        None,
+    )
+    .await
+    .map(|r| parse_uuid_field(&first_text(&r), "claim_id"))
+}
+
+/// The plan after `s2` was deleted and `last` evolved: `s2` is out, `s1` links
+/// to the last slot, and `last` was superseded.
+async fn assert_both_landed(pool: &PgPool, wf: &Legacy, last: Uuid, head: Uuid) {
+    let mut conn = pool.acquire().await.expect("conn");
+    let order = epigraph_ingest_executor::workflow_steps::ordered_steps(&mut conn, wf.id)
+        .await
+        .expect("order");
+    assert_eq!(order.len(), 3, "one step left the plan: {order:?}");
+    assert_eq!(order[..2], [wf.steps[0].0, wf.steps[1].0]);
+    assert!(order[2] == last || order[2] == head, "{order:?}");
+    assert!(
+        successors(pool, wf.steps[1].0).await.contains(&order[2]),
+        "the chain split: nothing links the second step to the last"
+    );
+    let current: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM claims WHERE is_current AND step_lineage_id = \
+           (SELECT step_lineage_id FROM claims WHERE id = $1)",
+    )
+    .bind(last)
+    .fetch_all(pool)
+    .await
+    .expect("lineage heads");
+    assert_eq!(current, vec![head], "the evolve's claim is the one head");
+}
+
+/// `evolve_step` takes the plan lock `delete_step` takes, delete first: the
+/// delete has not committed when the evolve arrives, so the evolve waits on
+/// the plan, and both land.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evolve_waits_for_a_delete_in_the_same_plan(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (wf, last) = plan_with_own_last_step(&pool, &server).await;
+    let viewer = stdio_viewer(&server).await;
+
+    let mut delete = pool.begin().await.expect("the delete's transaction");
+    epigraph_ingest_executor::delete_step(&mut delete, None, &wf.name, wf.steps[2].1)
+        .await
+        .expect("delete s2");
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let evolved = async {
+        let r = evolve(&server, &viewer, last).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    let commit = async {
+        let waited = waits_in(&pool, PLAN_LOCK, &done).await;
+        // It waits there before it takes the step: an evolve that took the
+        // plan only after the step would hold this row here.
+        let step_free: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE SKIP LOCKED")
+                .bind(last)
+                .fetch_optional(&pool)
+                .await
+                .expect("probe the parent's row");
+        delete.commit().await.expect("commit the delete");
+        (waited, step_free.is_some())
+    };
+    let (head, (waited, step_free)) = tokio::join!(evolved, commit);
+    let head = head.expect("evolve the last step");
+    assert!(waited, "the evolve did not wait on the plan");
+    assert!(step_free, "the evolve locked the step before the plan");
+    assert_both_landed(&pool, &wf, last, head).await;
+}
+
+/// The other order: the evolve holds the plan and has not committed (it is
+/// stopped at the parent's row, which a third connection holds) when the
+/// delete arrives, so the delete waits on the plan, and both land. An evolve
+/// that locked the step before the plan would hold neither here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_delete_waits_for_an_evolve_in_the_same_plan(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (wf, last) = plan_with_own_last_step(&pool, &server).await;
+    let viewer = stdio_viewer(&server).await;
+
+    let mut hold = pool.begin().await.expect("the holder's transaction");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(last)
+        .execute(&mut *hold)
+        .await
+        .expect("hold the parent's row");
+
+    let evolve_done = std::sync::atomic::AtomicBool::new(false);
+    let delete_done = std::sync::atomic::AtomicBool::new(false);
+    let evolved = async {
+        let r = evolve(&server, &viewer, last).await;
+        evolve_done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    let deleted = async {
+        let stopped = waits_in(&pool, "COALESCE(c.step_lineage_id, c.id)", &evolve_done).await;
+        let r = epigraph_mcp::tools::step_ops::delete_step(
+            &server,
+            &viewer,
+            DeleteStepParams {
+                canonical_name: wf.name.clone(),
+                step_lineage_id: wf.steps[2].1.to_string(),
+            },
+            None,
+        )
+        .await;
+        delete_done.store(true, std::sync::atomic::Ordering::SeqCst);
+        (stopped, r)
+    };
+    let release = async {
+        let waited = waits_in(&pool, PLAN_LOCK, &delete_done).await;
+        hold.commit().await.expect("release the parent's row");
+        waited
+    };
+    let (head, (stopped, deleted), waited) = tokio::join!(evolved, deleted, release);
+    let head = head.expect("evolve the last step");
+    deleted.expect("delete s2");
+    assert!(stopped, "the evolve never reached the parent's row");
+    assert!(waited, "the delete did not wait on the plan");
+    assert_both_landed(&pool, &wf, last, head).await;
+}
+
+/// Wait until the call that sets `done` waits (in `statement`) for the row
+/// `other` holds ([`holding`]), then ask on `other` for the plan that call
+/// already holds. PostgreSQL ends the call: `other` never looks for a
+/// deadlock.
+async fn close_a_cycle(
+    pool: &PgPool,
+    mut other: sqlx::Transaction<'static, sqlx::Postgres>,
+    statement: &str,
+    plan: Uuid,
+    done: &std::sync::atomic::AtomicBool,
+) {
+    assert!(
+        waits_in(pool, statement, done).await,
+        "the call never reached the held row"
+    );
+    sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+        .bind(plan)
+        .execute(&mut *other)
+        .await
+        .expect("the other transaction gets the plan when the call gives way");
+    other.rollback().await.expect("rollback");
+}
+
+/// A transaction that holds `table`'s row `held` and never looks for a
+/// deadlock.
+async fn holding(
+    pool: &PgPool,
+    table: &str,
+    held: Uuid,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut other = pool.begin().await.expect("the other transaction");
+    sqlx::query("SET LOCAL deadlock_timeout = '120s'")
+        .execute(&mut *other)
+        .await
+        .expect("deadlock_timeout");
+    sqlx::query(&format!("SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE"))
+        .bind(held)
+        .execute(&mut *other)
+        .await
+        .expect("hold the row");
+    other
+}
+
+/// `evolve_step` and `delete_step` answer a call PostgreSQL ended as a
+/// deadlock with a coded, retryable refusal that names no row, and the same
+/// call then succeeds. The REST twin answers 409
+/// (`evolve_step_lineage_authority.rs`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_step_write_ended_by_a_deadlock_answers_a_retryable_refusal(pool: PgPool) {
+    // The server's sessions look for a deadlock only after 5 s of waiting, so
+    // the cycle is closed before they do and the call is the one ended.
+    let db: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .expect("current_database");
+    sqlx::query(&format!(
+        "ALTER DATABASE \"{db}\" SET deadlock_timeout = '5s'"
+    ))
+    .execute(&pool)
+    .await
+    .expect("set deadlock_timeout");
+    let server = app_role_server(&pool).await;
+    let (wf, last) = plan_with_own_last_step(&pool, &server).await;
+    let viewer = stdio_viewer(&server).await;
+    let retryable = |e: rmcp::model::ErrorData| {
+        assert_eq!(e.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{e:?}");
+        assert_eq!(e.message, epigraph_db::DEADLOCK_RETRY);
+        assert_eq!(
+            e.data,
+            Some(serde_json::json!({
+                "error": "deadlock", "kind": "conflict", "retryable": true,
+            }))
+        );
+    };
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let other = holding(&pool, "claims", last).await;
+    let call = async {
+        let r = evolve(&server, &viewer, last).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    let (r, ()) = tokio::join!(
+        call,
+        close_a_cycle(
+            &pool,
+            other,
+            "COALESCE(c.step_lineage_id, c.id)",
+            wf.id,
+            &done
+        )
+    );
+    retryable(r.expect_err("the evolve gave way"));
+    let head = evolve(&server, &viewer, last).await.expect("the retry");
+
+    let delete = || {
+        epigraph_mcp::tools::step_ops::delete_step(
+            &server,
+            &viewer,
+            DeleteStepParams {
+                canonical_name: wf.name.clone(),
+                step_lineage_id: wf.steps[2].1.to_string(),
+            },
+            None,
+        )
+    };
+    let executes: Uuid = sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'executes'",
+    )
+    .bind(wf.id)
+    .bind(wf.steps[2].0)
+    .fetch_one(&pool)
+    .await
+    .expect("the step's executes edge");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let other = holding(&pool, "edges", executes).await;
+    let call = async {
+        let r = delete().await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    let (r, ()) = tokio::join!(
+        call,
+        close_a_cycle(&pool, other, "epigraph_retire_plan_members", wf.id, &done)
+    );
+    retryable(r.expect_err("the delete gave way"));
+    delete().await.expect("the retry");
+    assert_both_landed(&pool, &wf, last, head).await;
+}

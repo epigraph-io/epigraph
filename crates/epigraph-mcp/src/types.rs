@@ -1940,7 +1940,9 @@ pub struct UpdateResponse {
     /// evidence and its BBA are the caller's own rows (owned by the caller's
     /// group, public), the claim's DS belief cache (`belief` / `plausibility`
     /// / `pignistic_prob` below) is recombined over every writer's mass
-    /// functions, and the claim ROW's `truth_value` stays the owner's.
+    /// functions, and the claim ROW's `truth_value` stays the owner's. `false`
+    /// also over HTTP with a token that lacks `claims:write`: the evidence, its
+    /// BBA and the cache are written, and a warning names the scope.
     pub truth_written: bool,
     /// `"claim_owner"` when the caller could write the claim (the evidence
     /// inherits the claim's owner, as before), `"writer"` when it attached to a
@@ -2533,7 +2535,7 @@ impl BatchLinkMode {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BatchLinkEpistemicParams {
     #[schemars(
-        description = "The edges, 1 to 1000, each {source_claim_id, target_claim_id, relationship, properties?} exactly as link_epistemic takes them, written in input order on one transaction. Before any write every row is checked; a row is rejected, with link_epistemic's text for the same request, for a missing or unreadable claim, an invalid relationship or spelling, a self-loop, a reserved property key, a refused compound contradiction target, a repeat of an earlier row (contradicts / corroborates in both directions is one edge) or a shifted_to pair in both directions. The response is {mode, dry_run, committed, totals {requested, created, existing, rejected, failed, belief_wired, refolds}, results (one per edge in input order: status created / existing / rejected / failed, and link_epistemic's edge_id, owned_by_caller, belief_wired, belief_wired_reason, belief_target_claim_id, partial_contradiction_risk, or error), targets (each recomputed claim's belief after the batch)}. Each touched target's belief is recomputed once, after its last edge (earlier only when a later edge reads it as its source), so the result equals the same link_epistemic calls made one by one."
+        description = "The edges, 1 to 1000, each {source_claim_id, target_claim_id, relationship, properties?} exactly as link_epistemic takes them, written on one transaction in target-id order (a row that reads another row's target keeps its input order with it). Before any write every row is checked; a row is rejected, with link_epistemic's text for the same request, for a missing or unreadable claim, an invalid relationship or spelling, a self-loop, a reserved property key, a refused compound contradiction target, a repeat of an earlier row (contradicts / corroborates in both directions is one edge) or a shifted_to pair in both directions. The response is {mode, dry_run, committed, totals {requested, created, existing, rejected, failed, belief_wired, refolds}, results (one per edge in input order: status created / existing / rejected / failed, and link_epistemic's edge_id, owned_by_caller, belief_wired, belief_wired_reason, belief_target_claim_id, partial_contradiction_risk, or error), targets (each recomputed claim's belief after the batch)}. Each touched target's belief is recomputed once, after its last edge (earlier only when a later edge reads it as its source), so the result equals the same link_epistemic calls made one by one."
     )]
     pub edges: Vec<BatchLinkEpistemicEdge>,
 

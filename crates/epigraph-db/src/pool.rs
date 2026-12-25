@@ -1662,7 +1662,7 @@ impl ScopedPool {
             dedicated_maintenance_pool = self.maintenance.is_some(),
             "maintenance connection issued"
         );
-        Ok((MaintenanceConn(conn, PhantomData), MaintenanceLease::new()))
+        Ok((MaintenanceConn(conn, PhantomData), MaintenanceLease::new(r)))
     }
 
     /// The maintenance escape hatch as ONE value: the privileged connection and
@@ -1683,37 +1683,11 @@ impl ScopedPool {
     /// nobody spends. The `SystemReason` is still recorded there, so the bypass
     /// metric is unchanged.
     ///
-    /// RE-MEASURED 2026-09-18, AND THE PREVIOUS REVISION OF THIS PARAGRAPH WAS
-    /// WRONG. It read "every remaining production caller of
-    /// [`Self::unscoped_for_maintenance`] — the privatization job's four sites —
-    /// really does mint no viewer", under the flag *MEASURED, because an
-    /// enumeration is a claim*. A false enumeration published under that word is
-    /// worse than no enumeration, so it is corrected here rather than quietly
-    /// dropped.
-    ///
-    /// [`Self::unscoped_for_maintenance`] has **eight** call sites under
-    /// `crates/*/src/` — excluding its own `pub async fn` line, and excluding
-    /// the fifteen `#[sqlx::test]` fixture sites, which are the other
-    /// population and are not production. **Four** of the eight mint a viewer,
-    /// and one of those four is THIS FUNCTION, two lines below, whose mint is
-    /// the sanctioned pairing and is the entire point of the constructor.
-    ///
-    /// So, stated the way the original paragraph meant it: **seven callers
-    /// other than this constructor, of which four are the privatization job's
-    /// and really do mint no viewer** — that half of the claim reproduces —
-    /// **and three do mint one**. Those three lie outside what
-    /// [`MaintenanceSession`] can guarantee. They are registered as `F-SBC-A1`
-    /// in `docs/tenancy/progress.json` with their locations and owner; the
-    /// analysis is held outside this repository.
-    ///
-    /// The constructor-exclusion clause is spelled out because without it the
-    /// stated scope and the stated number disagree, and a reviewer re-running
-    /// the obvious grep gets a different answer — which in THIS paragraph,
-    /// whose subject is a false enumeration, would be the same defect twice.
-    ///
-    /// `privatization.rs::rescan_for_drift_inner` was converted to this
-    /// constructor in the batch that wrote the original paragraph; that part is
-    /// unchanged and still true.
+    /// The production callers of [`Self::unscoped_for_maintenance`] other than
+    /// this constructor are the privatization job's, and they mint no viewer.
+    /// Every production site that spends a bypass viewer goes through here, and
+    /// [`Viewer::system`] lends the viewer from its lease, so a site that did
+    /// not would still hold a borrow rather than a free-standing viewer.
     ///
     /// # Errors
     /// Propagates [`Self::unscoped_for_maintenance`]:
@@ -1725,8 +1699,7 @@ impl ScopedPool {
         r: SystemReason,
     ) -> Result<MaintenanceSession<'_>, DbError> {
         let (conn, lease) = self.unscoped_for_maintenance(r).await?;
-        let viewer = Viewer::system(&lease, r);
-        Ok(MaintenanceSession::new(conn, viewer))
+        Ok(MaintenanceSession::new(conn, lease))
     }
 
     /// The plan §0.5 boot probe: prove session GUCs survive between statements
@@ -2068,13 +2041,13 @@ impl std::ops::DerefMut for MaintenanceConn<'_> {
 /// session, so the borrow checker still refuses to let it outlive one. Both
 /// halves are pinned by the doctests below.
 ///
-/// **What it does not make structural, stated rather than implied.** This type
-/// governs the viewer IT owns. It is not the only way an unrestricted viewer
-/// can be obtained in this crate's public API, and the sites that obtain one
-/// another way are registered as `F-SBC-A1` in `docs/tenancy/progress.json`
-/// with their locations and owner; the analysis is held outside this
-/// repository. Nor does it govern the SPEND: which pool a viewer's statements
-/// run on is a separate key, and that one is `no_hybrid_bypass_spend.rs`.
+/// The other way to an unrestricted viewer, [`Viewer::system`] over a lease
+/// from [`ScopedPool::unscoped_for_maintenance`], lends a borrow as well (its
+/// doctests pin that), so no public path yields an owned one.
+///
+/// **What it does not make structural, stated rather than implied.** It does
+/// not govern the SPEND: which pool a viewer's statements run on is a separate
+/// key, and that one is `no_hybrid_bypass_spend.rs`.
 ///
 /// # Why [`Self::split`] exists rather than a `DerefMut` to the connection
 ///
@@ -2171,13 +2144,14 @@ impl std::ops::DerefMut for MaintenanceConn<'_> {
 /// `crates/epigraph-db/tests/detached_viewer_authority.rs::an_unrestricted_viewer_cannot_be_detached`.
 pub struct MaintenanceSession<'a> {
     conn: MaintenanceConn<'a>,
-    viewer: Viewer,
+    /// Owns the bypass viewer; [`Viewer::system`] lends it.
+    lease: MaintenanceLease,
 }
 
 impl std::fmt::Debug for MaintenanceSession<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MaintenanceSession")
-            .field("viewer", &self.viewer)
+            .field("viewer", self.viewer())
             .finish_non_exhaustive()
     }
 }
@@ -2186,14 +2160,14 @@ impl<'a> MaintenanceSession<'a> {
     /// Crate-private, like [`MaintenanceLease::new`]: the only mint is
     /// [`ScopedPool::maintenance_session`], so there is no way to pair an
     /// arbitrary connection with a bypass viewer from outside this crate.
-    pub(crate) fn new(conn: MaintenanceConn<'a>, viewer: Viewer) -> Self {
-        Self { conn, viewer }
+    pub(crate) fn new(conn: MaintenanceConn<'a>, lease: MaintenanceLease) -> Self {
+        Self { conn, lease }
     }
 
     /// The bypass viewer, BY REFERENCE. It cannot outlive this session.
     #[must_use]
     pub fn viewer(&self) -> &Viewer {
-        &self.viewer
+        Viewer::system(&self.lease)
     }
 
     /// The privileged connection, for a statement that needs no viewer.
@@ -2204,7 +2178,7 @@ impl<'a> MaintenanceSession<'a> {
     /// Both halves at once, as disjoint borrows — the shape almost every repo
     /// call needs. See the type doc for why this is not a `DerefMut`.
     pub fn split(&mut self) -> (&mut PgConnection, &Viewer) {
-        (&mut self.conn.0, &self.viewer)
+        (&mut self.conn.0, Viewer::system(&self.lease))
     }
 
     /// Refuse unless THIS session's connection can actually spend the bypass

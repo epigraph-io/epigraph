@@ -360,3 +360,65 @@ async fn a_readable_claim_the_caller_cannot_write_is_refused(pool: PgPool) {
         "nothing written"
     );
 }
+
+/// `request` on `claim`, citing `cited` as input claims.
+fn citing(claim: Uuid, cited: &[Uuid]) -> CreateReasoningTraceRequest {
+    let inputs: Vec<_> = cited
+        .iter()
+        .map(|id| serde_json::json!({"type": "claim", "id": id}))
+        .collect();
+    CreateReasoningTraceRequest {
+        inputs: Some(serde_json::Value::Array(inputs)),
+        ..request(claim, None)
+    }
+}
+
+/// Every claim the inputs cite is read as the caller, not only the claim the
+/// trace explains: an unreadable one answers exactly as a missing one, with
+/// nothing written, even behind a readable one. Readable ones are stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cited_input_claim_the_caller_cannot_read_answers_as_a_missing_one(pool: PgPool) {
+    let w = world(pool, "trace-inputs").await;
+    let (_, hidden_group) = seed_agent_with_group(&w.pool, "trace-inputs-hidden").await;
+    let hidden = group_claim_of(&w.pool, w.other, hidden_group).await;
+    let own = group_claim_of(&w.pool, w.caller, w.caller_group).await;
+    let missing = Uuid::new_v4();
+    let post = |cited: Vec<Uuid>| {
+        let (pool, state) = (w.pool.clone(), w.state.clone());
+        let (caller, claim) = (w.caller, w.claim);
+        async move {
+            create_reasoning_trace(
+                viewer(&pool, caller).await,
+                State(state),
+                auth(caller),
+                Json(citing(claim, &cited)),
+            )
+            .await
+        }
+    };
+
+    let unreadable = rendered(post(vec![own, hidden]).await, hidden).await;
+    let absent = rendered(post(vec![own, missing]).await, missing).await;
+    assert_eq!(unreadable.0, 404, "{unreadable:?}");
+    assert_eq!(unreadable, absent, "the two must be indistinguishable");
+    assert!(
+        traces_on(&w.pool, w.claim).await.is_empty(),
+        "nothing written"
+    );
+
+    let (status, _) = post(vec![own])
+        .await
+        .unwrap_or_else(|e| panic!("a readable cited claim: {e:?}"));
+    assert_eq!(status.as_u16(), 201);
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT properties->'inputs' FROM reasoning_traces WHERE claim_id = $1")
+            .bind(w.claim)
+            .fetch_one(&w.pool)
+            .await
+            .expect("stored inputs");
+    assert_eq!(
+        stored,
+        serde_json::json!([{"type": "claim", "id": own}]),
+        "the cited claim is kept as the trace's input"
+    );
+}

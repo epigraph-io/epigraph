@@ -230,16 +230,25 @@ async fn a_key_kind_declaration_is_checked_and_never_rewrites_a_row(pool: PgPool
     assert_eq!(stored(&pool, &key).await, ("ed25519".to_string(), 1));
 }
 
-/// The route writes on the raw application pool, which in production is the
-/// non-bypassing `epigraph_app` login, not the superuser the tests above run
-/// on. The seed-derived insert must pass row security there (migration 077's
+/// The route writes on the caller's stamped transaction, whose login in
+/// production is the non-bypassing `epigraph_app`, not the superuser the tests
+/// above run on. The seed-derived insert must pass row security there (migration 077's
 /// `agents_provision` refuses only `derived`), or every author registration
 /// would fail and `ingest_literature` only warns.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_seed_derived_declaration_is_stored_on_the_application_role(pool: PgPool) {
     let auth = caller(&pool).await;
     let app_pool = viewer_fixture::downgraded_pool(&pool, "epigraph_app").await;
-    let state = AppState::with_db(app_pool, ApiConfig::default());
+    let mut state = AppState::with_db(app_pool, ApiConfig::default());
+    state.scoped = Some(
+        epigraph_db::ScopedPool::connect_downgraded_for_tests(
+            &viewer_fixture::database_url_for(&pool).await,
+            epigraph_db::SessionGucMode::Session,
+            "epigraph_app",
+        )
+        .await
+        .expect("app-role ScopedPool"),
+    );
     let seed = "10.0000/example.0003:Cy Example";
     let author = key_of(seed);
     let (status, body) = post_on(state, &pool, &auth, declared(seed, "Cy Example")).await;

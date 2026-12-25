@@ -1115,6 +1115,86 @@ impl EvidenceRepository {
         Ok(q.fetch_optional(executor).await?)
     }
 
+    /// The claim a stored edge links evidence `evidence_id` to, as `viewer`
+    /// reads the edge, the evidence and the claim; `None` when there is none.
+    ///
+    /// The canonical edge runs `evidence -> claim`
+    /// ([`Self::link_to_claims_signed_conn`]). Older rows may hold only a
+    /// `claim -> evidence` edge, so both directions resolve.
+    ///
+    /// Evidence can be linked to several claims, so the links present at read
+    /// time are ranked: an edge in force before a retired one, then the claim
+    /// the row is filed on (`evidence.claim_id`), then the canonical direction,
+    /// then the oldest edge (id breaks a tie). The rank orders the links; it
+    /// does not pin the answer, which follows the links as they change.
+    ///
+    /// Backs the `claim_id` of `GET /api/v1/evidence/:id`.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn linked_claim_id<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        evidence_id: Uuid,
+    ) -> Result<Option<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT c.id \
+             FROM edges ed \
+             JOIN evidence ev ON ev.id = $1 \
+             JOIN claims c ON c.id = CASE WHEN ed.source_type = 'claim' \
+                                          THEN ed.source_id ELSE ed.target_id END \
+             WHERE ((ed.source_id = $1 AND ed.source_type = 'evidence' \
+                     AND ed.target_type = 'claim') \
+                 OR (ed.target_id = $1 AND ed.target_type = 'evidence' \
+                     AND ed.source_type = 'claim')) \
+               /* {EDGE_VISIBILITY:ed} */ /* {VISIBILITY:ev} */ /* {VISIBILITY:c} */ \
+             ORDER BY (ed.valid_to IS NULL OR ed.valid_to > now()) DESC, \
+                      (c.id = ev.claim_id) DESC, \
+                      (ed.source_type = 'evidence') DESC, \
+                      ed.created_at ASC, ed.id ASC \
+             LIMIT 1",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(evidence_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?)
+    }
+
+    /// The evidence claim `claim_id` cites through a `claim -> evidence` edge,
+    /// one id per edge, oldest edge first, as `viewer` reads the edge and the
+    /// evidence.
+    ///
+    /// Backs `GET /api/v1/claims/:id/provenance`.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn cited_evidence_ids<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<Vec<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT ev.id \
+             FROM edges ed \
+             JOIN evidence ev ON ev.id = ed.target_id \
+             WHERE ed.source_id = $1 \
+               AND ed.source_type = 'claim' \
+               AND ed.target_type = 'evidence' \
+               /* {EDGE_VISIBILITY:ed} */ /* {VISIBILITY:ev} */ \
+             ORDER BY ed.created_at ASC, ed.id ASC",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
+    }
+
     /// The link of each evidence row attached to each of `claim_ids`, keyed by
     /// claim, in evidence `created_at` order, deduplicated per claim. A claim
     /// with no linked evidence has no entry.

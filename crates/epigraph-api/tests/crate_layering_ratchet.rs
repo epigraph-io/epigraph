@@ -55,6 +55,15 @@
 //!    workspace member's dependency tables are read, dev-dependencies
 //!    included.
 //!
+//! 5. **`epigraph-privacy` enters a server's build** (backlog 0c22c62a). That
+//!    crate is the CLIENT half of the seal: it handles group keys and
+//!    plaintext, which a server never holds. It must stay out of the normal
+//!    and build dependency closure of every crate in [`SERVERS`], followed
+//!    through each workspace member on the way. Dev-dependencies are not
+//!    followed, because they link into no binary: the API's and the database
+//!    crate's tests play the client with it. An optional dependency counts,
+//!    since a feature can turn it on.
+//!
 //! A count BELOW its ceiling, or a ceiling whose file is gone, does not fail.
 //! It prints "lower the ceiling" so the step that removed a reference
 //! lowers the number in the same change.
@@ -64,6 +73,8 @@
 //! [`a_renamed_or_aliased_front_end_fails`] and
 //! [`a_kernel_crate_that_depends_on_an_atlas_crate_fails`] feed them synthetic
 //! input and prove that each kind of violation is caught.
+//! [`a_client_only_crate_moved_out_of_dev_dependencies_fails`] does so on the
+//! real manifests, with the one line moved.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -117,6 +128,12 @@ const ATLAS_DEPENDENTS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// The crates that build a server binary (check 5).
+const SERVERS: &[&str] = &["epigraph-api", "epigraph-mcp"];
+
+/// The client-side sealing crate, which no server may link (check 5).
+const CLIENT_ONLY: &str = "epigraph-privacy";
+
 /// Per-file ceilings on the references a front end's source makes to another
 /// front end's crate (see the module doc for what counts). Measured on the
 /// tree that added this test; lower an entry when a move removes references,
@@ -131,6 +148,11 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     // `epigraph_service::{ingest, claims_read, alternative_sets}`.)
     // (ingest_document.rs: 5 -> 3 -> 0, entry deleted. Backlog ac09c8d7 gave
     // it its own walk host over `epigraph_service::{Ctx, embed}`.)
+    // A `#[cfg(test)]` module of the `ingest_git` binary: it runs a whole
+    // signed `--pr-ingest` against the real API router (state, edge signer,
+    // router). It calls the binary's private items, so it cannot live under
+    // `tests/`, where test-only composition is not counted.
+    ("crates/epigraph-cli/src/bin/ingest_git/signed_run.rs", 3),
     ("crates/epigraph-cli/src/bin/ingest_git/tests.rs", 1),
     ("crates/epigraph-cli/src/bin/ingest_literature.rs", 1),
     ("crates/epigraph-cli/src/bin/privatize.rs", 1),
@@ -293,6 +315,42 @@ fn atlas_violations(manifests: &[(String, String)], workspace_deps: &toml::Table
         }
     }
     violations
+}
+
+/// How `root`'s normal and build dependencies reach `target` through the
+/// workspace members in `manifests`, as `a -> b [table] -> c [table]`, or `None`
+/// when they do not (check 5). A dependency on a crate outside the workspace
+/// ends its path: a published crate cannot depend on a workspace member.
+fn linked_path(
+    root: &str,
+    target: &str,
+    manifests: &[(String, Value)],
+    workspace_deps: &toml::Table,
+) -> Option<String> {
+    let mut seen = vec![root.to_string()];
+    let mut queue = vec![(root.to_string(), root.to_string())];
+    while let Some((from, path)) = queue.pop() {
+        let Some((_, manifest)) = manifests.iter().find(|(name, _)| *name == from) else {
+            continue;
+        };
+        for (table, deps) in dependency_tables(manifest) {
+            if table.ends_with("dev-dependencies") {
+                continue;
+            }
+            for (key, spec) in deps {
+                let to = package_of(key, spec, workspace_deps);
+                let path = format!("{path} -> {to} [{table}]");
+                if to == target {
+                    return Some(path);
+                }
+                if !seen.contains(&to) {
+                    seen.push(to.clone());
+                    queue.push((to, path));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Every front-end dependency in `manifests` declared under a key that is not
@@ -486,6 +544,50 @@ fn only_the_atlas_and_its_front_ends_depend_on_the_atlas_crates() {
     );
 }
 
+/// [`member_manifests`], parsed.
+fn parsed_member_manifests() -> Vec<(String, Value)> {
+    member_manifests()
+        .into_iter()
+        .map(|(name, text)| {
+            let manifest =
+                toml::from_str(&text).unwrap_or_else(|e| panic!("parse {name}'s Cargo.toml: {e}"));
+            (name, manifest)
+        })
+        .collect()
+}
+
+#[test]
+fn no_server_links_the_client_side_sealing_crate() {
+    let workspace_deps = workspace_dependencies(&read(&workspace_root().join("Cargo.toml")));
+    let manifests = parsed_member_manifests();
+    let path = |root: &str, target: &str| linked_path(root, target, &manifests, &workspace_deps);
+
+    // Non-vacuity: the walk finds the crate where it is linked on purpose (the
+    // operator CLI's `epigraph-group`), and leaves each server's own manifest.
+    assert!(
+        path("epigraph-cli", CLIENT_ONLY).is_some(),
+        "epigraph-cli links {CLIENT_ONLY}, so the walk must find it"
+    );
+    for server in SERVERS {
+        assert!(
+            path(server, "epigraph-interfaces").is_some(),
+            "the walk from {server} reaches no kernel crate, so it proves nothing"
+        );
+    }
+
+    let violations: Vec<String> = SERVERS
+        .iter()
+        .filter_map(|server| path(server, CLIENT_ONLY))
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "{CLIENT_ONLY} is the client half of the seal and must not be linked into a \
+         server (backlog 0c22c62a):\n{}\n\nA test that has to play the client declares \
+         it under [dev-dependencies].",
+        violations.join("\n")
+    );
+}
+
 #[test]
 fn no_front_end_dependency_is_renamed() {
     let root = workspace_root();
@@ -606,6 +708,62 @@ fn a_kernel_crate_that_depends_on_an_atlas_crate_fails() {
     ] {
         let v = check(from, manifest);
         assert!(v.is_empty(), "{from}: {manifest}\n{v:?}");
+    }
+}
+
+/// Check 5 catches the real line moved out of `[dev-dependencies]`: in the
+/// API's own manifest and in the database crate's, which both servers link, into
+/// each table that reaches a binary. Left where it is, or moved to a
+/// target-specific dev table, it passes.
+#[test]
+fn a_client_only_crate_moved_out_of_dev_dependencies_fails() {
+    let workspace_deps = workspace_dependencies(&read(&workspace_root().join("Cargo.toml")));
+    let reached = |owner: &str, table: &[&str]| -> Vec<&str> {
+        let mut manifests = parsed_member_manifests();
+        let (_, manifest) = manifests
+            .iter_mut()
+            .find(|(name, _)| name == owner)
+            .expect("a workspace member");
+        let line = manifest["dev-dependencies"]
+            .as_table_mut()
+            .expect("dev-dependencies")
+            .remove(CLIENT_ONLY)
+            .unwrap_or_else(|| panic!("{owner} no longer dev-depends on {CLIENT_ONLY}"));
+        let mut at = manifest.as_table_mut().expect("a manifest");
+        for key in table {
+            at = at
+                .entry(*key)
+                .or_insert_with(|| Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .expect("a table");
+        }
+        at.insert(CLIENT_ONLY.to_string(), line);
+        SERVERS
+            .iter()
+            .copied()
+            .filter(|s| linked_path(s, CLIENT_ONLY, &manifests, &workspace_deps).is_some())
+            .collect()
+    };
+    for table in [
+        &["dependencies"][..],
+        &["build-dependencies"],
+        &["target", "cfg(unix)", "dependencies"],
+        &["target", "cfg(unix)", "build-dependencies"],
+    ] {
+        assert_eq!(
+            reached("epigraph-api", table),
+            ["epigraph-api"],
+            "{table:?}"
+        );
+        assert_eq!(reached("epigraph-db", table), SERVERS, "{table:?}");
+    }
+    for table in [
+        &["dev-dependencies"][..],
+        &["target", "cfg(unix)", "dev-dependencies"],
+    ] {
+        for owner in ["epigraph-api", "epigraph-db"] {
+            assert!(reached(owner, table).is_empty(), "{owner} {table:?}");
+        }
     }
 }
 

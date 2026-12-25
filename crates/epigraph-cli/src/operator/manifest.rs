@@ -65,7 +65,7 @@ use anyhow::{anyhow, bail, Context};
 use epigraph_db::EdgeOrigin;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -256,17 +256,13 @@ impl Writer {
     /// # Errors
     /// The file exists, or a write or `fsync` fails.
     pub fn create_new(path: &Path, header: &Value) -> anyhow::Result<Self> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .with_context(|| {
-                format!(
-                    "creating manifest {} (it must not exist: a manifest is never overwritten, \
+        let file = super::create_private(path).with_context(|| {
+            format!(
+                "creating manifest {} (it must not exist: a manifest is never overwritten, \
                      so a resumed run needs a new path)",
-                    path.display()
-                )
-            })?;
+                path.display()
+            )
+        })?;
         let mut w = Self {
             file,
             path: path.to_path_buf(),
@@ -478,6 +474,17 @@ fn read_inner(path: &Path, allow_truncated_tail: bool) -> anyhow::Result<Manifes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Owner-only whatever the umask: the file names rows of every group.
+    #[test]
+    fn the_manifest_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("op-manifest-{}.jsonl", Uuid::new_v4()));
+        Writer::create_new(&path, &json!({"v": 1})).expect("create");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn records_round_trip_and_the_co_owner_is_edges_only() {
