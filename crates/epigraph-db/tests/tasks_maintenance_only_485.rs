@@ -147,7 +147,9 @@ async fn the_maintenance_role_keeps_the_table(pool: PgPool) {
 
 /// 475's rule runs as the maintenance role, which FORCE binds: without the
 /// policy's definer arm it would stop seeing the assignment, and an agent that
-/// is a principal only through a task could be scoped to a group.
+/// is a principal only through a task could be scoped to a group. Asked from an
+/// application session, because on a superuser or maintenance one the policy's
+/// session arm admits the read and the definer arm is not measured.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_assignment_still_makes_its_agent_a_principal(pool: PgPool) {
     const REASON: &str = "SELECT epigraph_agent_principal_reason($1)";
@@ -158,10 +160,21 @@ async fn an_assignment_still_makes_its_agent_a_principal(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .expect("plain agent");
+    // No application session holds EXECUTE; granted here to reach the frame.
+    sqlx::query("GRANT EXECUTE ON FUNCTION epigraph_agent_principal_reason(uuid) TO epigraph_app")
+        .execute(&pool)
+        .await
+        .expect("grant execute");
+    let app = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let session_arm: bool = sqlx::query_scalar("SELECT epigraph_bypass()")
+        .fetch_one(&app)
+        .await
+        .expect("session arm");
+    assert!(!session_arm, "CALIBRATION: only the definer arm can admit");
     let reason = || async {
         sqlx::query_scalar::<_, Option<String>>(REASON)
             .bind(agent)
-            .fetch_one(&pool)
+            .fetch_one(&app)
             .await
             .expect("principal reason")
     };
