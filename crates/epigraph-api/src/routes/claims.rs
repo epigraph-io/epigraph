@@ -4264,7 +4264,7 @@ mod db_tests {
             visibility: None,
         };
 
-        let result = create_claim_core(&state, &viewer, Some(&auth), request).await;
+        let result = create_claim_core(&state, &viewer, Some(&auth), request, false).await;
         match result {
             Err(ApiError::Forbidden { reason }) => {
                 assert!(
@@ -4350,7 +4350,7 @@ mod db_tests {
                 derived_from: None,
                 visibility: None,
             };
-            let result = create_claim_core(&state, &viewer, None, request).await;
+            let result = create_claim_core(&state, &viewer, None, request, false).await;
             assert!(
                 matches!(result, Err(ApiError::Unauthorized { .. })),
                 "{what}: a call with no AuthContext must be refused Unauthorized \
