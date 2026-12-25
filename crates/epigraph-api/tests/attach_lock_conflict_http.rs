@@ -5,7 +5,7 @@
 //! so PostgreSQL may end it to let the other act through (`40P01`), or end its
 //! wait in a session that sets a `lock_timeout` (`55P03`). Every route of
 //! `ATTACH_ROUTES` answers that as publish and share do: 409 with
-//! `LOCK_CONFLICT_RETRY`, and nothing written.
+//! `LOCK_CONFLICT_RETRY` and the code `lock_conflict`, and nothing written.
 //!
 //! The per-route table raises each SQLSTATE from a trigger on the attached
 //! tables, then sends the same requests with the trigger gone and expects each
@@ -429,8 +429,15 @@ async fn calls(pool: &PgPool, app: &Router, agent: Uuid, group: Uuid) -> Vec<Cal
     ]
 }
 
+/// The whole answer, as a client reads it.
 fn is_retry(status: u16, body: &Value, reason: &str) -> bool {
-    status == 409 && body["error"] == "Conflict" && body["details"]["reason"] == reason
+    status == 409
+        && *body
+            == json!({
+                "error": "Conflict",
+                "message": format!("Conflict: {reason}"),
+                "details": { "reason": reason, "code": "lock_conflict", "retryable": true },
+            })
 }
 
 /// Every attach route answers a lost lock conflict with the retryable refusal
@@ -473,7 +480,11 @@ async fn every_attach_route_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool
             let (status, got) = send(&app, agent, method, path, body).await;
             let own = sqlstate == "40P01" && OWN_DEADLOCK_ANSWER.contains(route);
             let ok = match sqlstate {
-                "XX000" => status == 500 && !got.to_string().contains(message),
+                "XX000" => {
+                    status == 500
+                        && !got.to_string().contains(message)
+                        && !got.to_string().contains("lock_conflict")
+                }
                 _ if own => is_retry(status, &got, DEADLOCK_RETRY),
                 _ => is_retry(status, &got, LOCK_CONFLICT_RETRY),
             };
@@ -510,9 +521,56 @@ async fn another_routes_lock_conflict_keeps_its_answer(pool: PgPool) {
     let (status, got) = send(&app, agent, &Method::POST, "/api/v1/edges", &body).await;
     assert_eq!(status, 500, "{got}");
     assert!(!got.to_string().contains("deadlock"), "{got}");
+    assert!(!got.to_string().contains("lock_conflict"), "{got}");
     no_fault(&pool).await;
     let (status, got) = send(&app, agent, &Method::POST, "/api/v1/edges", &body).await;
     assert!((200..300).contains(&status), "CALIBRATION: {status} {got}");
+}
+
+/// A 409 of an attach route for any other reason has no code: this challenge
+/// was withdrawn.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_attach_routes_other_conflict_carries_no_code(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "alc-other").await;
+    let claim = fixture::seed_group_claim(&pool, agent, group, "settled target").await;
+    let post = Method::POST;
+    let (filed, body) = send(
+        &app,
+        agent,
+        &post,
+        &format!("/api/v1/claims/{claim}/challenge"),
+        &json!({ "challenge_type": "factual_error", "explanation": "to be withdrawn" }),
+    )
+    .await;
+    assert!(filed < 300, "{filed} {body}");
+    let challenge: Uuid = sqlx::query_scalar("SELECT id FROM challenges WHERE claim_id = $1")
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the challenge");
+    let (withdrawn, body) = send(
+        &app,
+        agent,
+        &post,
+        &format!("/api/v1/challenges/{challenge}/withdraw"),
+        &json!({}),
+    )
+    .await;
+    assert!(withdrawn < 300, "{withdrawn} {body}");
+    let (status, got) = send(
+        &app,
+        agent,
+        &post,
+        &format!("/api/v1/challenges/{challenge}/resolve"),
+        &json!({ "state": "rejected" }),
+    )
+    .await;
+    assert_eq!(status, 409, "{got}");
+    assert_eq!(got["error"], "Conflict", "{got}");
+    assert!(got["details"]["reason"].is_string(), "{got}");
+    assert!(got["details"].get("code").is_none(), "{got}");
+    assert!(got["details"].get("retryable").is_none(), "{got}");
 }
 
 async fn evidence_rows(pool: &PgPool, claim: Uuid) -> i64 {

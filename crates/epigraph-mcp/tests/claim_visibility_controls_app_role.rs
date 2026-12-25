@@ -2017,6 +2017,9 @@ async fn a_share_that_lost_a_deadlock_asks_for_a_retry(pool: PgPool) {
         .expect_err("the act was the victim");
     assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{err:?}");
     assert!(err.message.contains("retry"), "{err:?}");
+    let data = err.data.clone().expect("the refusal's data");
+    assert_eq!(data["code"], "lock_conflict", "{err:?}");
+    assert_eq!(data["retryable"], true, "{err:?}");
     for id in [a, b] {
         assert_eq!(
             tenancy(&pool, "claims", id).await,

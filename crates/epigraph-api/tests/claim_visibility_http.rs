@@ -994,6 +994,8 @@ async fn a_narrowing_that_lost_a_deadlock_answers_409_retry(pool: PgPool) {
     let (status, body) = deadlock::as_victim(&pool, [a, b], narrow()).await;
     assert_eq!(status, 409, "{body}");
     assert!(body.to_string().contains("retry"), "{body}");
+    assert_eq!(body["details"]["code"], "lock_conflict", "{body}");
+    assert_eq!(body["details"]["retryable"], true, "{body}");
     assert_eq!(tenancy(&pool, a).await, ("group".to_string(), t));
     let (status, body) = narrow().await;
     assert_eq!(status, 200, "{body}");

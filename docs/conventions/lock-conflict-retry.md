@@ -1,0 +1,62 @@
+# A write that lost a lock conflict: code `lock_conflict`
+
+Two writes that touch the same claims can wait for each other. The database
+then stops one of them and lets the other through. When the one it stopped
+kept nothing, its caller is told to send it again, with a code to recognise
+the answer by. The words of the message may change; the code does not.
+
+## REST
+
+A `409` with `details.code` `lock_conflict` and `details.retryable` `true`:
+
+```json
+{
+  "error": "Conflict",
+  "message": "Conflict: another change to the same claims was running at the same time, so the database stopped this one; nothing was changed: retry the call",
+  "details": {
+    "code": "lock_conflict",
+    "reason": "another change to the same claims was running at the same time, so the database stopped this one; nothing was changed: retry the call",
+    "retryable": true
+  }
+}
+```
+
+Any other `409` (a claim that is not current, a challenge that is settled) has
+no such code, and sending the same request again gets the same answer.
+
+## MCP
+
+A JSON-RPC error with code `-32600` (`INVALID_REQUEST`), and the same two
+fields in its `data`:
+
+```json
+{
+  "code": -32600,
+  "message": "another change to the same claims was running at the same time, so the database stopped this one; nothing was changed: retry the call",
+  "data": { "kind": "conflict", "code": "lock_conflict", "retryable": true }
+}
+```
+
+`resolve_challenge` and `withdraw_challenge` have other words for a deadlock,
+and their `data` also names the challenge. `batch_submit_claims` answers per
+entry: a refused entry has `code` and `retryable` beside its `error` and
+`kind`, nothing of that entry was kept, and that entry alone can be sent again.
+
+## What a client does
+
+Compare the code, not the status, the message or the kind. On `lock_conflict`,
+send the same call again after a short pause, a bounded number of times.
+
+## Who answers it
+
+- every REST route that attaches a row to a claim
+  (`crates/epigraph-api/src/middleware/attach_conflict.rs`, `ATTACH_ROUTES`)
+  and every such tool (`crates/epigraph-mcp/src/errors.rs`, `ATTACH_TOOLS`),
+  for a deadlock and for a wait that passed the session's `lock_timeout`;
+- the acts that settle a dispute (resolve or withdraw a challenge, resolve a
+  conflict) and those that publish, share or narrow claims, for a deadlock.
+
+Any other route or tool answers a lost lock conflict as the server fault it is
+to it. The code and the sentences it goes with are defined once, in
+`crates/epigraph-core/src/lock_conflict.rs`. A path that may already have
+committed part of its work must not use them.

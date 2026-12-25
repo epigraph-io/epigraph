@@ -499,16 +499,10 @@ impl From<sqlx::Error> for DbError {
     }
 }
 
-/// What a caller is told of [`DbError::is_deadlock`].
-pub const DEADLOCK_RETRY: &str = "another change to the same claims was in progress and this one \
-                                  gave way; nothing was written; retry";
-
-/// What a caller is told when PostgreSQL stopped its write to resolve a lock
-/// conflict and the whole write was rolled back
-/// ([`lock_conflict_refusal`]).
-pub const LOCK_CONFLICT_RETRY: &str =
-    "another change to the same claims was running at the same time, so the database stopped this \
-     one; nothing was changed: retry the call";
+// What a caller is told of [`DbError::is_deadlock`] and by
+// [`lock_conflict_refusal`]. Defined with the code both answers carry, in the
+// crate that also builds without a database.
+pub use epigraph_core::lock_conflict::{DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
 
 /// The refusal that says [`LOCK_CONFLICT_RETRY`]: the state refusal the
 /// publish and share acts answer a lost lock conflict with.

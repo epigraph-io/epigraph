@@ -247,7 +247,10 @@ pub struct ErrorResponse {
     pub error: String,
     /// Human-readable error description
     pub message: String,
-    /// Optional structured error details
+    /// Optional structured error details. A 409 whose `details.code` is
+    /// `lock_conflict` (with `details.retryable` true) lost a lock conflict:
+    /// nothing was changed, and the same request can be sent again. No other
+    /// 409 carries that code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
 }

@@ -5,8 +5,8 @@
 //! so PostgreSQL may end it to let the other act through (`40P01`), or end its
 //! wait in a session that sets a `lock_timeout` (`55P03`). Every tool of
 //! `ATTACH_TOOLS` answers that as `publicize_claims` and
-//! `share_claims_with_team` do: `LOCK_CONFLICT_RETRY`, kind `conflict`, and
-//! nothing written.
+//! `share_claims_with_team` do: `LOCK_CONFLICT_RETRY`, kind `conflict`, code
+//! `lock_conflict`, and nothing written.
 //!
 //! The table raises each SQLSTATE from a trigger on the attached tables, then
 //! sends the same calls with the trigger gone and expects each to succeed, so
@@ -283,7 +283,7 @@ async fn calls(
 fn is_retry(e: &ErrorData) -> bool {
     e.code == ErrorCode::INVALID_REQUEST
         && e.message == LOCK_CONFLICT_RETRY
-        && e.data == Some(json!({ "kind": "conflict", "code": null }))
+        && e.data == Some(json!({ "kind": "conflict", "code": "lock_conflict", "retryable": true }))
 }
 
 /// Whether `got` is the answer `tool` owes for a fault of `sqlstate`.
@@ -293,22 +293,33 @@ fn right_answer(tool: &str, sqlstate: &str, got: &Result<Value, ErrorData>) -> b
         let Ok(batch) = got else { return false };
         let text = batch.to_string();
         return if sqlstate == "XX000" {
-            text.contains("\"internal\"") && !text.contains(LOCK_CONFLICT_RETRY)
-        } else {
-            text.contains(LOCK_CONFLICT_RETRY)
-                && text.contains("\"conflict\"")
+            text.contains("\"internal\"")
+                && !text.contains(LOCK_CONFLICT_RETRY)
                 && !text.contains("lock_conflict")
+                && !text.contains("retryable")
+        } else {
+            batch["error_details"]
+                == json!([{ "index": 0, "error": LOCK_CONFLICT_RETRY, "kind": "conflict",
+                            "code": "lock_conflict", "retryable": true }])
         };
     }
     let Err(e) = got else { return false };
     match (tool, sqlstate) {
         (_, "XX000") => {
             e.code == ErrorCode::INTERNAL_ERROR
-                && e.data.as_ref().is_none_or(|d| d["lock_conflict"].is_null())
+                && e.data.as_ref().is_some_and(|d| {
+                    d["kind"] == "internal"
+                        && d["code"].is_null()
+                        && d.get("retryable").is_none()
+                        && d.get("lock_conflict").is_none()
+                })
         }
-        // It had its own words for a deadlock, with a retry flag.
+        // It had its own words for a deadlock; the code and flag are the same.
         ("resolve_challenge", "40P01") => {
-            e.message == DEADLOCK_RETRY && e.data.as_ref().is_some_and(|d| d["retryable"] == true)
+            e.message == DEADLOCK_RETRY
+                && e.data
+                    .as_ref()
+                    .is_some_and(|d| d["code"] == "lock_conflict" && d["retryable"] == true)
         }
         _ => is_retry(e),
     }
