@@ -12,6 +12,7 @@
 //! ```
 
 use epigraph_cli::text::prefix_on_char_boundary;
+use epigraph_db::repos::edge::EDGE_IN_FORCE_UNALIASED;
 use epigraph_engine::{ReasoningClaim, ReasoningEdge, ReasoningEngine};
 use sqlx::Row;
 use std::collections::HashMap;
@@ -61,14 +62,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Loaded {} claims", claims.len());
 
     // -----------------------------------------------------------------------
-    // Load claim-to-claim edges
+    // Load the claim-to-claim edges in force
     // -----------------------------------------------------------------------
-    let edge_rows = sqlx::query(
+    let edge_rows = sqlx::query(&format!(
         "SELECT source_id, target_id, relationship, properties \
          FROM edges \
-         WHERE source_type = 'claim' AND target_type = 'claim' \
+         WHERE source_type = 'claim' AND target_type = 'claim' AND {EDGE_IN_FORCE_UNALIASED} \
          ORDER BY relationship",
-    )
+    ))
     .fetch_all(&pool)
     .await?;
 
