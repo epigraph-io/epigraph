@@ -57,6 +57,13 @@ impl Encoding {
     }
 }
 
+/// Whether the body is JSON by its media type (`application/json` or
+/// `application/*+json`, in any case). `/oauth/token` and `/oauth/revoke` parse
+/// by this too, so a body is scanned as what it is parsed as.
+pub(crate) fn is_json(headers: &HeaderMap) -> bool {
+    Encoding::of(headers) == Some(Encoding::Json)
+}
+
 /// Finds the spelling across chunk boundaries.
 struct Scanner {
     encoding: Encoding,
@@ -204,6 +211,7 @@ mod tests {
             Some(Encoding::Form)
         );
         assert_eq!(of("application/octet-stream"), None);
+        assert_eq!(of("application/jsonlines"), None);
         assert_eq!(Encoding::of(&HeaderMap::new()), None);
     }
 }

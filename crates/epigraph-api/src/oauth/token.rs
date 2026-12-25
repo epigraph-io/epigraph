@@ -26,7 +26,7 @@
 use axum::{
     body::Bytes,
     extract::State,
-    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use chrono::{Duration, Utc};
@@ -41,11 +41,7 @@ use crate::state::AppState;
 /// Defaults to form-encoded when the Content-Type is absent, per the spec.
 #[cfg(feature = "db")]
 fn parse_token_request(headers: &HeaderMap, body: &[u8]) -> Result<TokenRequest, ApiError> {
-    let ct = headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if ct.starts_with("application/json") {
+    if crate::middleware::nul_body::is_json(headers) {
         serde_json::from_slice(body).map_err(|e| ApiError::BadRequest {
             message: format!("invalid JSON token request: {e}"),
         })

@@ -7,7 +7,7 @@
 use axum::{
     body::Bytes,
     extract::State,
-    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
 };
 use serde::Deserialize;
 
@@ -32,11 +32,7 @@ pub struct RevokeRequest {
 /// 6749 section 5.2's `{"error":"invalid_request","error_description":..}`
 /// (400), the code a standards-following client keys on.
 fn parse_revoke_request(headers: &HeaderMap, body: &[u8]) -> Result<RevokeRequest, ApiError> {
-    let ct = headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if ct.starts_with("application/json") {
+    if crate::middleware::nul_body::is_json(headers) {
         serde_json::from_slice(body).map_err(|e| invalid_request(format!("invalid JSON: {e}")))
     } else {
         serde_urlencoded::from_bytes(body)

@@ -575,3 +575,49 @@ async fn a_nul_in_a_request_body_is_400(pool_opts: PgPoolOptions, conn_opts: PgC
         }
     }
 }
+
+/// `/oauth/token` and `/oauth/revoke` read a JSON body by its media type
+/// whatever its case, and by the same rule the NUL check uses.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_oauth_endpoints_read_the_media_type_in_any_case(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let post = |path: &str, content_type: &str, body: &'static str| {
+        let request = reqwest::Client::new()
+            .post(format!("http://{}/oauth/{path}", w.addr))
+            .header("content-type", content_type)
+            .body(body);
+        async move {
+            let response = request.send().await.expect("request");
+            let status = response.status().as_u16();
+            (status, response.text().await.expect("body"))
+        }
+    };
+    for content_type in [
+        "application/json",
+        "Application/JSON; charset=utf-8",
+        "application/vnd.example+json",
+    ] {
+        let (status, text) = post("revoke", content_type, r#"{"token":"unknown"}"#).await;
+        assert_eq!(status, 200, "{content_type}: {text}");
+
+        let (_, text) = post("token", content_type, r#"{"grant_type":"no-such-grant"}"#).await;
+        assert!(!text.contains("form-encoded"), "{content_type}: {text}");
+
+        for (path, body) in [
+            ("revoke", r#"{"token":"a\u0000b"}"#),
+            (
+                "token",
+                r#"{"grant_type":"client_credentials","client_id":"a\u0000b"}"#,
+            ),
+            // A form is not JSON whatever it is called, so this never reaches
+            // the database.
+            ("token", "grant_type=client_credentials&client_id=a%00b"),
+        ] {
+            let (status, text) = post(path, content_type, body).await;
+            assert_eq!(status, 400, "{path} {content_type} {body}: {text}");
+        }
+    }
+}
