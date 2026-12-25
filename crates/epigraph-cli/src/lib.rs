@@ -53,6 +53,8 @@ pub mod key_input;
 #[cfg(feature = "genai")]
 pub mod matching_client;
 #[cfg(feature = "db")]
+pub mod model_dependence_census;
+#[cfg(feature = "db")]
 pub mod operator;
 pub mod quiet_args;
 #[cfg(feature = "db")]

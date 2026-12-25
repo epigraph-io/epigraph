@@ -127,6 +127,7 @@ pub mod hypothesis_loop;
 pub mod interval_bp;
 pub mod lifecycle;
 pub mod matching;
+pub mod model_dependence;
 pub mod promotion;
 pub mod propagation;
 pub mod reasoning;

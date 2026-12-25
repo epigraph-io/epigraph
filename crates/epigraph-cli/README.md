@@ -55,6 +55,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `atlas_naming` | admin | Hand-run LLM naming of one Atlas map's groups. |
 | `cache_owner_audit` | one-shot | Read-only measurement for the cache-owner repair (backlog `d33a5c9f`). |
 | `hypothesis_fold_census` | one-shot | Read-only census of hypotheses whose belief is not one fold on their status frame, run before any recompute (backlog `4146768d`). |
+| `model_dependence_census` | one-shot | Read-only census of agent assessments by the model behind them, with a dry-run refold of the claims they share under a model-family grouping (backlog `c308b118`). Changes no belief. |
 | `belief_shadow_report` | one-shot | Read-only report of served beliefs beside the atom-fold derivation, for the atom-level belief cutover review. |
 | `supersede_belief_delta` | one-shot | Read-only dry-run belief delta of the supersede belief fixes. |
 | `r131_factor_mint` | one-shot | Mints the missing BP factors of factorless claim-to-claim `corroborates`/`refutes` edges (backlog `5094766c`). |
