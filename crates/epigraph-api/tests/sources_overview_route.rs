@@ -33,6 +33,10 @@ use uuid::Uuid;
 use viewer_fixture::{database_url_for, downgraded_pool};
 
 async fn app_role_state(pool: &PgPool) -> AppState {
+    app_role_state_in(pool, SessionGucMode::Session).await
+}
+
+async fn app_role_state_in(pool: &PgPool, mode: SessionGucMode) -> AppState {
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(pool)
@@ -43,10 +47,9 @@ async fn app_role_state(pool: &PgPool) -> AppState {
         "epigraph_app holds BYPASSRLS: every arm here is vacuous"
     );
     let url = database_url_for(pool).await;
-    let scoped =
-        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
-            .await
-            .expect("app-role ScopedPool");
+    let scoped = ScopedPool::connect_downgraded_for_tests(&url, mode, "epigraph_app")
+        .await
+        .expect("app-role ScopedPool");
     let raw = downgraded_pool(pool, "epigraph_app").await;
     let mut state = AppState::with_db(raw, ApiConfig::default());
     state.scoped = Some(scoped);
@@ -1156,10 +1159,113 @@ async fn the_binding_is_looked_up_once_per_claim(pool: PgPool) {
         .await
         .expect("the page");
         assert_eq!(page.sources.len(), 3);
+        assert!(!page.people_unavailable);
         let after: i64 = sqlx::query_scalar(CALLS)
             .fetch_one(&mut *tx)
             .await
             .expect("calls after");
         assert_eq!(after - before, 60, "analyzed: {analyzed}");
+    }
+}
+
+/// Put `body` in front of the binding look-up of `agent`.
+async fn wrap_the_binding(pool: &PgPool, agent: Uuid, body: &str) {
+    sqlx::query(&format!(
+        "CREATE OR REPLACE FUNCTION public.epigraph_operator_bound_at(p_agent uuid, \
+                                                                      p_at timestamptz) \
+         RETURNS uuid LANGUAGE plpgsql STABLE SECURITY DEFINER \
+         SET search_path = pg_catalog, pg_temp AS $$ \
+         BEGIN \
+             IF p_agent = '{agent}'::uuid THEN {body} END IF; \
+             RETURN public.fixture_bound_at(p_agent, p_at); \
+         END $$"
+    ))
+    .execute(pool)
+    .await
+    .expect("wrap the look-up");
+    sqlx::query(
+        "GRANT EXECUTE ON FUNCTION public.epigraph_operator_bound_at(uuid, timestamptz) \
+         TO epigraph_app",
+    )
+    .execute(pool)
+    .await
+    .expect("grant");
+}
+
+/// People that cannot be looked up in time cost the page its people and
+/// nothing else: the same sources and counts, a flag, and the connection as it
+/// was. Any other failure of the look-up still fails the read. On a session
+/// connection and inside a transaction, where a cancelled statement would
+/// otherwise abort the rest of the read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_slow_look_up_of_people_costs_the_page_its_people_only(pool: PgPool) {
+    let (reader, _) = agent(&pool, "reader-fixture").await;
+    let operator = agent(&pool, "Operator Fixture").await;
+    viewer_fixture::make_human_operator(&pool, operator.0).await;
+    let (slow, _) = agent(&pool, "slow-fixture").await;
+    let (quick, _) = agent(&pool, "quick-fixture").await;
+    let t = theme(&pool, "slow-theme").await;
+    for a in [slow, quick] {
+        retired_link(&pool, a, operator, 10).await;
+        let c = filed(&pool, a, t, &format!("claim of {a}"), 30).await;
+        // A web source: read after the people, on the same connection.
+        linked_evidence(&pool, c, "https://example.org/page").await;
+    }
+    sqlx::query(
+        "ALTER FUNCTION public.epigraph_operator_bound_at(uuid, timestamptz) \
+         RENAME TO fixture_bound_at",
+    )
+    .execute(&pool)
+    .await
+    .expect("set the look-up aside");
+    wrap_the_binding(&pool, slow, "NULL;").await;
+    let with_people = format!("theme_id={t}&include_people=true");
+    let viewer = epigraph_db::Viewer::resolve(&pool, reader)
+        .await
+        .expect("resolve the reader");
+
+    for mode in [SessionGucMode::Session, SessionGucMode::Transaction] {
+        let state = app_role_state_in(&pool, mode).await;
+        wrap_the_binding(&pool, slow, "NULL;").await;
+        let (_, plain) = get(&state, reader, &format!("theme_id={t}")).await;
+        assert_eq!(plain["sources"].as_array().expect("sources").len(), 3);
+        let (status, whole) = get(&state, reader, &with_people).await;
+        assert_eq!(status, StatusCode::OK, "{whole}");
+        assert!(whole.get("people_unavailable").is_none(), "{whole}");
+        assert_eq!(whole["sources"][0]["people"][0]["id"], json!(operator.0));
+
+        wrap_the_binding(&pool, slow, "PERFORM pg_sleep(60);").await;
+        let (status, late) = get(&state, reader, &with_people).await;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {late}");
+        assert_eq!(late["people_unavailable"], json!(true), "{mode:?}: {late}");
+        assert_eq!(late["sources"], plain["sources"], "{mode:?}");
+
+        let mut read = state.read_as(&viewer).await.expect("stamped read");
+        let before = show_statement_timeout(&mut read).await;
+        let page = epigraph_db::SourceOverviewRepository::page_bounded(
+            &mut read,
+            &viewer,
+            &epigraph_db::SourceQuery {
+                scope: epigraph_db::SourceScope::Theme(t),
+                kind: None,
+                after: None,
+                limit: 50,
+                people: true,
+            },
+            epigraph_db::SOURCES_OVERVIEW_STATEMENT_TIMEOUT,
+        )
+        .await
+        .expect("the page without its people");
+        assert!(page.people_unavailable);
+        assert_eq!(show_statement_timeout(&mut read).await, before, "{mode:?}");
+        read.commit().await.expect("finish the read");
+
+        wrap_the_binding(&pool, slow, "RAISE EXCEPTION 'fixture';").await;
+        let (status, body) = get(&state, reader, &with_people).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{mode:?}: {body}"
+        );
     }
 }
