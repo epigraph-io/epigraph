@@ -7,21 +7,23 @@
 //!   `scripts/evidential_clustering.py`, `scripts/refine_clusters.py`). The
 //!   seal replaces it with the scripts' own placeholder, `cluster-<id>`, which
 //!   `scripts/label_themes_llm.py` treats as "not labelled yet". The row stays,
-//!   so a label a script writes later lands as usual. A label is kept only when
+//!   so a label a script writes later lands as usual; the operator's one-off
+//!   pass replaces such a label when its run holds a sealed claim. A label is kept only when
 //!   the members it was written from are known and none is sealed ([`UNTRACED`]):
 //!   `scripts/project_to_themes.py` is its one reader, and the LLM pass after a
 //!   projection names a placeholder from the theme's public members.
 //! * `claim_cluster_membership` (015) and `claim_neighborhood_membership` (026)
 //!   hold one row per claim and graph run. The seal deletes the sealed claims'
 //!   rows of every run, as it takes them out of their theme. The nightly run
-//!   leaves sealed claims out (`ClusterRunRepository::louvain_claim_nodes`; the
-//!   neighbourhood pass reads theme members, and a sealed claim has no theme),
-//!   and places an unsealed claim again.
+//!   leaves sealed claims out (`ClusterRunRepository::louvain_claim_nodes`, and
+//!   the neighbourhood pass's member read, whatever theme the claim has), and
+//!   places an unsealed claim again.
 //! * `graph_neighborhoods.label` (026) is a name `label_themes_llm.py
 //!   --neighborhoods` writes from members' text. A neighbourhood's members are
 //!   written once, with it, so the membership row is the link: the label goes
-//!   back to the script's placeholder, `neighborhood-<..>`, before the row is
-//!   deleted.
+//!   back to a placeholder of the clustering job's form ([`NEIGHBORHOOD_PLACEHOLDER`])
+//!   before the row is deleted. `GraphViewRepository::theme_neighborhoods`
+//!   returns it numbered by position, as it does every unnamed neighbourhood.
 //!
 //! `claim_clusters` (the k-means membership) is READ here, to find the labels,
 //! as `PrivatizationRepository::sealed_only_cluster_centroids_conn` reads it to
@@ -41,6 +43,10 @@ use crate::errors::DbError;
 /// deleted. Named in the seal preview (`routes::privatization::SEAL_DESTROYS`).
 pub const SEAL_DELETE_MAP_TABLES: &[&str] =
     &["claim_cluster_membership", "claim_neighborhood_membership"];
+
+/// The label a neighbourhood gets when its name is cleared: one the graph
+/// route re-emits by position (`^neighborhood-[0-9]+$`), the same for all.
+pub const NEIGHBORHOOD_PLACEHOLDER: &str = "neighborhood-0";
 
 /// The label a cluster gets when its stored one is cleared, over
 /// `cluster_labels l`.
@@ -80,7 +86,7 @@ const UNTRACED: &str = "\
 /// Over `graph_neighborhoods h`: a sealed claim of `$1` (NULL for all) is a
 /// member of a neighbourhood that has a name.
 const NAMED_WITH_SEALED_MEMBER: &str = "\
-    h.label NOT LIKE 'neighborhood-%' \
+    h.label !~ '^neighborhood-[0-9]+$' \
     AND EXISTS (SELECT 1 FROM public.claim_neighborhood_membership m \
                   JOIN public.claim_encryption ce ON ce.claim_id = m.claim_id \
                  WHERE m.neighborhood_id = h.id \
@@ -88,15 +94,23 @@ const NAMED_WITH_SEALED_MEMBER: &str = "\
 
 /// Over `cluster_labels l`: the label holds the excerpt the labelling scripts
 /// take of a claim of `$1` (`substring(content for 100)`, joined by `"; "`,
-/// after `evidential_clustering`'s `DS: `), matched as a whole excerpt.
+/// with or without `evidential_clustering`'s `DS: ` before it), matched as a
+/// whole excerpt.
 /// `claim_clusters` is `UNIQUE (claim_id)`, so this is how a label of an
 /// EARLIER run is found. It reads `claims.content`, so it runs before the seal
 /// blanks the claim.
 const QUOTES_CLAIM: &str = "\
     EXISTS (SELECT 1 FROM public.claims c \
              WHERE c.id = ANY($1::uuid[]) AND btrim(c.content) <> '' \
-               AND strpos('; ' || regexp_replace(l.label, '^DS: ', '') || '; ', \
-                          '; ' || substring(c.content for 100) || '; ') > 0)";
+               AND (strpos('; ' || l.label || '; ', \
+                           '; ' || substring(c.content for 100) || '; ') > 0 \
+                    OR strpos('; ' || regexp_replace(l.label, '^DS: ', '') || '; ', \
+                              '; ' || substring(c.content for 100) || '; ') > 0))";
+
+/// Over `cluster_labels l`: a name `refine_clusters.py` stored for a split of
+/// a run that holds a sealed claim. It is typed after reading the members of
+/// the whole split, so a sealed member of any sibling cluster counts.
+const REFINED: &str = "l.label LIKE 'Refined: %'";
 
 /// The map rows sealed claims have, or had until a call here cleared them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -130,8 +144,9 @@ pub struct SealMapRowsRepository;
 
 impl SealMapRowsRepository {
     /// Replace with the placeholder the stored labels of the clusters `sealed`
-    /// belong to, any stored label that quotes one of them, and any whose
-    /// source members cannot be told ([`UNTRACED`]).
+    /// belong to, any stored label that quotes one of them, any [`REFINED`]
+    /// name of a run that holds a sealed claim, and any whose source members
+    /// cannot be told ([`UNTRACED`]).
     ///
     /// The seal calls it after its `claim_encryption` INSERT and BEFORE it
     /// blanks `claims.content`, which [`QUOTES_CLAIM`] reads.
@@ -146,7 +161,8 @@ impl SealMapRowsRepository {
         sqlx::query(&format!(
             "UPDATE public.cluster_labels l SET label = {PLACEHOLDER} \
               WHERE l.label <> {PLACEHOLDER} \
-                AND ({HAS_SEALED_MEMBER} OR {QUOTES_CLAIM} OR {UNTRACED})"
+                AND ({HAS_SEALED_MEMBER} OR {QUOTES_CLAIM} OR {UNTRACED} \
+                     OR ({REFINED} AND {HAS_SEALED_IN_RUN}))"
         ))
         .bind(sealed)
         .execute(&mut *conn)
@@ -169,7 +185,7 @@ impl SealMapRowsRepository {
     ) -> Result<(Vec<Uuid>, Vec<(&'static str, u64)>), DbError> {
         let mut neighborhoods: Vec<Uuid> = sqlx::query_scalar(&format!(
             "UPDATE public.graph_neighborhoods h \
-                SET label = 'neighborhood-' || left(h.id::text, 8) \
+                SET label = '{NEIGHBORHOOD_PLACEHOLDER}' \
               WHERE {NAMED_WITH_SEALED_MEMBER} RETURNING h.id"
         ))
         .bind(claims)

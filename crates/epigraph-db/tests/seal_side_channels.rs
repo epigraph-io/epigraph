@@ -3571,8 +3571,9 @@ async fn a_seal_replaces_the_stored_labels_of_its_claims_clusters(pool: PgPool) 
     let alone = seed_sealable_claim(&pool, &world, &text).await;
     let beside = seed_sealable_claim(&pool, &world, "the beta result").await;
     place_in_cluster(&pool, alone, 0).await;
+    let prefixed = seed_sealable_claim(&pool, &world, "DS: the epsilon result").await;
     place_in_cluster(&pool, beside, 1).await;
-    for (content, cluster) in [("c1", 1), ("c2", 2), ("c3", 3), ("c4", 4)] {
+    for (content, cluster) in [("c1", 1), ("c2", 2), ("c3", 3), ("c4", 4), ("c5", 5)] {
         let readable = seed_sealable_claim(&pool, &world, content).await;
         place_in_cluster(&pool, readable, cluster).await;
     }
@@ -3588,6 +3589,8 @@ async fn a_seal_replaces_the_stored_labels_of_its_claims_clusters(pool: PgPool) 
         (3, "DS: the beta result; the delta result".into(), 1),
         // Shares words with a sealed claim, quotes none.
         (4, "the beta result of another study".into(), 1),
+        // The claim's own text starts with the script's prefix.
+        (5, "DS: the epsilon result; the delta result".into(), 1),
     ] {
         store_cluster_label(&pool, (CLUSTER_RUN, cluster), &label, members, 0).await;
     }
@@ -3595,8 +3598,9 @@ async fn a_seal_replaces_the_stored_labels_of_its_claims_clusters(pool: PgPool) 
     let items = [
         seal_payload(&pool, alone).await,
         seal_payload(&pool, beside).await,
+        seal_payload(&pool, prefixed).await,
     ];
-    assert_eq!(commit_seal(&pool, &world, &items).await.len(), 2);
+    assert_eq!(commit_seal(&pool, &world, &items).await.len(), 3);
 
     assert_eq!(
         cluster_labels(&pool, CLUSTER_RUN).await,
@@ -3605,7 +3609,8 @@ async fn a_seal_replaces_the_stored_labels_of_its_claims_clusters(pool: PgPool) 
             "cluster-1",
             "cluster-2",
             "cluster-3",
-            "the beta result of another study"
+            "the beta result of another study",
+            "cluster-5"
         ],
     );
 }
@@ -3613,19 +3618,27 @@ async fn a_seal_replaces_the_stored_labels_of_its_claims_clusters(pool: PgPool) 
 /// A seal also replaces the labels whose source members `claim_clusters` no
 /// longer tells: those of a superseded run, of a cluster split since its label
 /// was written (whatever it still holds), and of a cluster with fewer members
-/// than its label records. A label of the newest write whose members are all
-/// there and readable stays.
+/// than its label records, or none. So does a name `refine_clusters.py` stored
+/// for a sibling of the sealed claim's cluster. Another label of the newest
+/// write whose members are all there and readable stays.
 ///
 /// Verified to fail: without `UNTRACED` all three survive; without its "no
 /// newer label" half, the split parent's survives; without its member count,
-/// the short cluster's survives.
+/// the short cluster's survives; without that count's floor of one, the empty
+/// cluster's; without the seal's `REFINED` arm, the refined sibling's.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_seal_replaces_the_labels_whose_source_members_cannot_be_told(pool: PgPool) {
     let world = seed_world(&pool).await;
     let sealed = seed_sealable_claim(&pool, &world, "moved by the split").await;
     // Cluster 0 was split: `sealed` went to 10, one member stayed.
     place_in_cluster(&pool, sealed, 10).await;
-    for (content, cluster) in [("stayed", 0), ("s1", 11), ("s2", 12), ("s3", 12)] {
+    for (content, cluster) in [
+        ("stayed", 0),
+        ("s1", 11),
+        ("s2", 12),
+        ("s3", 12),
+        ("s4", 14),
+    ] {
         let readable = seed_sealable_claim(&pool, &world, content).await;
         place_in_cluster(&pool, readable, cluster).await;
     }
@@ -3637,6 +3650,8 @@ async fn a_seal_replaces_the_labels_whose_source_members_cannot_be_told(pool: Pg
     store_cluster_label(&pool, (CLUSTER_RUN, 10), "First Child", 1, 0).await;
     store_cluster_label(&pool, (CLUSTER_RUN, 11), "Short Child", 2, 0).await;
     store_cluster_label(&pool, (CLUSTER_RUN, 12), "Readable Child", 2, 0).await;
+    store_cluster_label(&pool, (CLUSTER_RUN, 13), "Empty Child", 0, 0).await;
+    store_cluster_label(&pool, (CLUSTER_RUN, 14), "Refined: Sibling", 1, 0).await;
 
     let items = [seal_payload(&pool, sealed).await];
     assert_eq!(commit_seal(&pool, &world, &items).await, vec![sealed]);
@@ -3644,16 +3659,25 @@ async fn a_seal_replaces_the_labels_whose_source_members_cannot_be_told(pool: Pg
     assert_eq!(cluster_labels(&pool, superseded).await, ["cluster-0"]);
     assert_eq!(
         cluster_labels(&pool, CLUSTER_RUN).await,
-        ["cluster-0", "cluster-10", "cluster-11", "Readable Child"],
+        [
+            "cluster-0",
+            "cluster-10",
+            "cluster-11",
+            "Readable Child",
+            "cluster-13",
+            "cluster-14"
+        ],
     );
 }
 
 /// A seal deletes the sealed claim's graph cluster and neighbourhood rows of
-/// EVERY run, and no other claim's, and the name of each of its neighbourhoods
-/// becomes the placeholder; another neighbourhood keeps its name.
+/// EVERY run, and no other claim's (a claim sealed earlier included), and the
+/// name of each of its neighbourhoods becomes the placeholder; another
+/// neighbourhood keeps its name.
 ///
 /// Verified to fail: without the seal's graph step both runs' rows stay;
-/// without its label statement the names stay.
+/// without its label statement the names stay; without the claim list on the
+/// DELETE the earlier claim's later rows go too.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_seal_takes_its_claims_off_the_graph_map(pool: PgPool) {
     let world = seed_world(&pool).await;
@@ -3663,19 +3687,25 @@ async fn a_seal_takes_its_claims_off_the_graph_map(pool: PgPool) {
     place_on_map(&pool, &[sealed, kept]).await;
     place_on_map(&pool, &[kept]).await;
     assert_eq!(map_rows(&pool, sealed).await, (2, 2), "CALIBRATION");
+    // Sealed first, and placed by a run that read it before that.
+    let earlier = seed_sealable_claim(&pool, &world, "sealed before").await;
+    let items = [seal_payload(&pool, earlier).await];
+    assert_eq!(commit_seal(&pool, &world, &items).await, vec![earlier]);
+    place_on_map(&pool, &[earlier]).await;
 
     let items = [seal_payload(&pool, sealed).await];
     assert_eq!(commit_seal(&pool, &world, &items).await, vec![sealed]);
+    assert_eq!(map_rows(&pool, earlier).await, (1, 1));
 
     assert_eq!(map_rows(&pool, sealed).await, (0, 0));
     assert_eq!(map_rows(&pool, kept).await, (3, 3));
     let named: Vec<(bool, i64)> = sqlx::query_as(
         "SELECT h.label = 'all', count(*) FROM graph_neighborhoods h \
-          WHERE h.label = 'all' OR h.label = 'neighborhood-' || left(h.id::text, 8) \
+          WHERE h.label = 'all' OR h.label = 'neighborhood-0' \
           GROUP BY 1 ORDER BY 1",
     )
     .fetch_all(&pool)
     .await
     .expect("read the neighbourhood labels");
-    assert_eq!(named, [(false, 2), (true, 1)]);
+    assert_eq!(named, [(false, 2), (true, 2)]);
 }
