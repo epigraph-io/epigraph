@@ -575,6 +575,17 @@ async fn a_stored_link_is_answered_before_its_relationship_is_judged(pool: PgPoo
         .execute(&w.pool)
         .await
         .expect("retire it");
+    let hidden = w.seed_link(w.one, w.added, "enables", None).await;
+    let sealed: String = sqlx::query_scalar(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $2 WHERE id = $1 \
+         RETURNING visibility::text",
+    )
+    .bind(hidden)
+    .bind(w.n_g)
+    .fetch_one(&w.pool)
+    .await
+    .expect("another group's private link");
+    assert_eq!(sealed, "group", "PREMISE");
     let z = act(w.z_client);
     for any_state in [true, false] {
         assert_eq!(
@@ -592,7 +603,7 @@ async fn a_stored_link_is_answered_before_its_relationship_is_judged(pool: PgPoo
     );
     for (what, target, any_state) in [
         ("the retired link again", w.phase, false),
-        ("a new link", w.added, true),
+        ("a link the caller cannot read", w.added, true),
     ] {
         assert_eq!(
             w.link(w.z, w.wf, (w.one, target, "enables"), z, any_state)
@@ -607,7 +618,7 @@ async fn a_stored_link_is_answered_before_its_relationship_is_judged(pool: PgPoo
             .await,
         Err(("WFO07".into(), "42501".into()))
     );
-    assert_eq!(w.written().await, (2, 0), "nothing written");
+    assert_eq!(w.written().await, (3, 0), "nothing written");
 
     let viewer = Viewer::resolve(&w.pool, w.z).await.expect("resolve");
     let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
