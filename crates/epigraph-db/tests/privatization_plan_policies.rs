@@ -38,8 +38,9 @@ use viewer_fixture as fixture;
 
 use epigraph_db::repos::claim::KeysetPosition;
 use epigraph_db::repos::privatization::{
-    ClosureDirection, ClosureRequest, NewPlan, PrivatizationRepository, SelectedClaim,
-    SelectionError, SelectionRefusal, UnfilteredSelection, MAX_NODE_CAP, MAX_TRAVERSAL_DEPTH,
+    ClosureDirection, ClosureRequest, NewPlan, PlanItemFilter, PrivatizationRepository,
+    SelectedClaim, SelectionError, SelectionRefusal, UnfilteredSelection, MAX_NODE_CAP,
+    MAX_TRAVERSAL_DEPTH,
 };
 use epigraph_db::visibility::Viewer;
 
@@ -80,9 +81,16 @@ async fn a_plan_persists_on_maintenance_and_reads_back_for_the_target_groups_adm
         "the stored digest must be the one the selection computed; an apply echoes it"
     );
 
-    let items = PrivatizationRepository::load_plan_items_conn(&mut conn, frozen.plan_id, 0, 100)
-        .await
-        .expect("load_plan_items");
+    let everything = PlanItemFilter::default();
+    let items = PrivatizationRepository::load_plan_items_conn(
+        &mut conn,
+        frozen.plan_id,
+        everything,
+        0,
+        100,
+    )
+    .await
+    .expect("load_plan_items");
     assert_eq!(items.len(), 2, "the frozen item set reads back complete");
     assert!(
         items
@@ -161,10 +169,16 @@ async fn an_instance_admin_who_does_not_administer_the_target_group_reads_no_pla
         "instance:admin alone must not reach another admin's plan"
     );
     assert!(
-        PrivatizationRepository::load_plan_items_conn(&mut conn, frozen.plan_id, 0, 100)
-            .await
-            .expect("load_plan_items")
-            .is_empty(),
+        PrivatizationRepository::load_plan_items_conn(
+            &mut conn,
+            frozen.plan_id,
+            PlanItemFilter::default(),
+            0,
+            100
+        )
+        .await
+        .expect("load_plan_items")
+        .is_empty(),
         "instance:admin alone must not reach the frozen item set — it is a complete index of \
          every entity the plan would privatize"
     );
@@ -568,9 +582,15 @@ async fn every_rendering_primitive_names_only_what_the_reader_can_read_under_the
     let mut rows_seen = Vec::new();
     let mut named = Vec::new();
     for offset in 0..8 {
-        let page = PrivatizationRepository::load_plan_items_conn(&mut conn, plan_id, offset, 1)
-            .await
-            .expect("load_plan_items_conn under the policy");
+        let page = PrivatizationRepository::load_plan_items_conn(
+            &mut conn,
+            plan_id,
+            PlanItemFilter::default(),
+            offset,
+            1,
+        )
+        .await
+        .expect("load_plan_items_conn under the policy");
         if page.is_empty() {
             break;
         }

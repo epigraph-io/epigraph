@@ -73,7 +73,12 @@
 //! key chosen by the caller. A response field and a query parameter are the
 //! same surface as `sample` for this purpose, and an id that may only be
 //! counted may not appear in either. `PrivatizationRepository::load_plan_items_conn`
-//! carries the argument for why an offset is sound over this particular table.
+//! carries the argument for why a position is sound over this particular table.
+//!
+//! **The item filters (`state`, `kind`, `depth`) narrow that count with the
+//! page.** So a caller can learn how many unreadable items are in one state or
+//! at one depth, as the per-plan totals (`items_by_state`, the preview's
+//! `by_depth`) already say, and never which entities they are.
 //!
 //! **The two manifest routes are the carve-out, and they are a carve-out from
 //! the rule's rationale rather than an exception to it.** `seal_manifest` and
@@ -247,11 +252,17 @@ pub struct PlanListQuery {
 
 /// `GET /api/v1/admin/privatization/plans/:id/items` query.
 ///
-/// §6.5.7 also lists `state`, `kind` and `depth` filters on this row; this build
-/// serves `limit` and `cursor` only, and the divergence is recorded in
-/// `docs/tenancy/progress.json` under `plan_corrections`.
+/// The filters combine with AND. A value no item can have is a `400`, not an
+/// empty page, so a misspelt state cannot read as "nothing pending".
 #[derive(Deserialize, Debug, Default)]
 pub struct PlanItemQuery {
+    /// Only items in this state: `pending`, `applied`, `skipped`, `failed` or
+    /// `reverted`.
+    pub state: Option<String>,
+    /// Only items of this kind: `claim` or `evidence`.
+    pub kind: Option<String>,
+    /// Only items exactly this many hops from their nearest seed (0 = a seed).
+    pub depth: Option<i32>,
     /// Page size, clamped to `MAX_PAGE`.
     pub limit: Option<i64>,
     /// Opaque cursor from a previous page's `next_cursor`. A POSITION in the
@@ -665,7 +676,8 @@ pub struct AuditEvent {
 /// `GET /plans/:id/items` body.
 #[derive(Serialize, Debug)]
 pub struct PlanItemsResponse {
-    /// Items the actor can read, with a content preview.
+    /// Items matching the filters that the actor can read, with a content
+    /// preview.
     pub items: Vec<PlanItem>,
     /// **A COUNT** of items on this page the actor cannot read (sec F7).
     pub not_visible_to_actor: i64,
@@ -1585,8 +1597,9 @@ pub async fn get_plan(
 ///
 /// # Errors
 ///
-/// `401` no auth context; `403` any of FINAL-PLAN §6.6's four conditions;
-/// `404` no such plan, or one the caller may not read; `500` a database fault.
+/// `400` a malformed `cursor` or a filter value no item can have; `401` no auth
+/// context; `403` any of FINAL-PLAN §6.6's four conditions; `404` no such plan,
+/// or one the caller may not read; `500` a database fault.
 #[cfg(feature = "db")]
 pub async fn get_plan_items(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1605,10 +1618,11 @@ pub async fn get_plan_items(
     };
 
     let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    let offset = match params.cursor.as_deref() {
+    let after = match params.cursor.as_deref() {
         None => 0,
         Some(c) => parse_cursor(c)?,
     };
+    let filter = item_filter(&params)?;
 
     let mut read = state.read_as(&viewer).await.map_err(scoped_read_error)?;
     let plan = PrivatizationRepository::load_plan_conn(&mut read, plan_id)
@@ -1636,7 +1650,8 @@ pub async fn get_plan_items(
 
     let mut read = state.read_as(&viewer).await.map_err(scoped_read_error)?;
     let rows =
-        PrivatizationRepository::load_plan_items_conn(&mut read, plan_id, offset, limit).await?;
+        PrivatizationRepository::load_plan_items_conn(&mut read, plan_id, filter, after, limit)
+            .await?;
 
     // The rendering pass. `rows` carries every entity id on the page; only the
     // ids `visible_previews` returns may be spoken aloud.
@@ -1656,10 +1671,8 @@ pub async fn get_plan_items(
     // actor may only be permitted to COUNT into the response — the exact
     // property the `None` arm below and this module's header are about.
     let next_cursor = if i64::try_from(rows.len()).unwrap_or(i64::MAX) == limit {
-        Some(format!(
-            "{CURSOR_PREFIX}{}",
-            offset.saturating_add(i64::try_from(rows.len()).unwrap_or(0))
-        ))
+        rows.last()
+            .map(|last| format!("{CURSOR_PREFIX}{}", last.position))
     } else {
         None
     };
@@ -4226,8 +4239,8 @@ fn summarise(row: epigraph_db::repos::privatization::PlanRow) -> PlanSummary {
 #[cfg(feature = "db")]
 const CURSOR_PREFIX: &str = "o:";
 
-/// `o:<offset>` — a POSITION in `load_plan_items_conn`'s frozen, totally
-/// ordered item set.
+/// `o:<position>` — a POSITION in `load_plan_items_conn`'s frozen, totally
+/// ordered item set, counted over the whole set whatever the request filters by.
 ///
 /// # It carries no entity id, in EITHER direction
 ///
@@ -4238,8 +4251,8 @@ const CURSOR_PREFIX: &str = "o:";
 /// `not_visible_to_actor` figure as the answer. Positions cannot express that
 /// question.
 ///
-/// A negative offset is a Postgres error rather than an empty page, so it is
-/// refused here as a 400 rather than reaching the statement as a 500.
+/// A negative position is one this route never issued, so it is refused rather
+/// than served as the first page.
 ///
 /// # Errors
 ///
@@ -4249,11 +4262,44 @@ fn parse_cursor(cursor: &str) -> Result<i64, ApiError> {
     let digits = cursor
         .strip_prefix(CURSOR_PREFIX)
         .ok_or_else(malformed_cursor)?;
-    let offset: i64 = digits.parse().map_err(|_| malformed_cursor())?;
-    if offset < 0 {
+    let position: i64 = digits.parse().map_err(|_| malformed_cursor())?;
+    if position < 0 {
         return Err(malformed_cursor());
     }
-    Ok(offset)
+    Ok(position)
+}
+
+/// The item page's filter, with every value checked against what an item can
+/// hold.
+///
+/// # Errors
+///
+/// `400` for a `state` or `kind` outside the vocabulary, or a negative `depth`.
+#[cfg(feature = "db")]
+fn item_filter(
+    params: &PlanItemQuery,
+) -> Result<epigraph_db::repos::privatization::PlanItemFilter<'_>, ApiError> {
+    use epigraph_db::repos::privatization::{PlanItemFilter, PLAN_ITEM_KINDS, PLAN_ITEM_STATES};
+    for (name, value, allowed) in [
+        ("state", params.state.as_deref(), PLAN_ITEM_STATES),
+        ("kind", params.kind.as_deref(), PLAN_ITEM_KINDS),
+    ] {
+        if value.is_some_and(|v| !allowed.contains(&v)) {
+            return Err(ApiError::BadRequest {
+                message: format!("unknown `{name}`; one of {}", allowed.join(", ")),
+            });
+        }
+    }
+    if params.depth.is_some_and(|d| d < 0) {
+        return Err(ApiError::BadRequest {
+            message: "`depth` must not be negative".to_string(),
+        });
+    }
+    Ok(PlanItemFilter {
+        state: params.state.as_deref(),
+        kind: params.kind.as_deref(),
+        depth: params.depth,
+    })
 }
 
 /// The refusal of a `cursor` neither list here issued.

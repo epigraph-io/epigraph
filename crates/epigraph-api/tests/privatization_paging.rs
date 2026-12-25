@@ -8,12 +8,14 @@
 #[path = "privatization_fixture.rs"]
 mod fx;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use epigraph_api::errors::ApiError;
 use epigraph_api::middleware::bearer::ViewerExtractor;
-use epigraph_api::routes::privatization::{list_plans, PlanListQuery, PlanListResponse};
+use epigraph_api::routes::privatization::{
+    get_plan_items, list_plans, PlanItemQuery, PlanItemsResponse, PlanListQuery, PlanListResponse,
+};
 use epigraph_db::repos::claim::KeysetPosition;
 use epigraph_db::visibility::Viewer;
 use fx::viewer_fixture;
@@ -216,4 +218,189 @@ async fn a_foreign_plan_cursor_is_refused(pool: PgPool) {
     plans(&pool, &state, &world, &format!("cursor={good}"))
         .await
         .expect("a well-formed cursor is served");
+}
+
+// ===========================================================================
+// GET /plans/:id/items
+// ===========================================================================
+
+async fn page(
+    pool: &PgPool,
+    state: &epigraph_api::AppState,
+    world: &fx::World,
+    plan: Uuid,
+    raw: &str,
+) -> Result<PlanItemsResponse, ApiError> {
+    get_plan_items(
+        viewer(pool, world).await,
+        State(state.clone()),
+        Some(axum::Extension(fx::auth_for(world.actor))),
+        Path(plan),
+        query::<PlanItemQuery>(raw),
+    )
+    .await
+    .map(|Json(body)| body)
+}
+
+async fn set_item(pool: &PgPool, plan: Uuid, claim: Uuid, state: &str, depth: i32) {
+    let done = sqlx::query(
+        "UPDATE privatization_plan_items SET state = $3, depth = $4 \
+          WHERE plan_id = $1 AND entity_id = $2",
+    )
+    .bind(plan)
+    .bind(claim)
+    .bind(state)
+    .bind(depth)
+    .execute(pool)
+    .await
+    .expect("set the item");
+    assert_eq!(done.rows_affected(), 1);
+}
+
+/// Each filter narrows on its own column, they combine with AND, and an item
+/// the actor cannot read is counted within the filter and named by nothing:
+/// not an item, not a cursor.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_item_filters_narrow_the_page_and_its_count(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let mut readable = Vec::new();
+    for text in ["one", "two", "three"] {
+        readable.push(
+            viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, text).await,
+        );
+    }
+    let (outsider, elsewhere) =
+        viewer_fixture::seed_agent_with_group(&pool, "paging-elsewhere").await;
+    let hidden = viewer_fixture::seed_group_claim(&pool, outsider, elsewhere, "not yours").await;
+    let mut seeds = readable.clone();
+    seeds.push(hidden);
+    let (plan, _) = fx::create_plan(&pool, &world, &seeds).await;
+    set_item(&pool, plan, readable[0], "pending", 0).await;
+    set_item(&pool, plan, readable[1], "applied", 0).await;
+    set_item(&pool, plan, readable[2], "applied", 1).await;
+    set_item(&pool, plan, hidden, "applied", 1).await;
+    // No selection produces an evidence item today; the column admits one.
+    let evidence = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO privatization_plan_items (plan_id, kind, entity_id, depth, via, \
+             before_visibility, before_owner_group_id, before_had_embedding) \
+         VALUES ($1, 'evidence', $2, 2, 'seed', 'group', $3, false)",
+    )
+    .bind(plan)
+    .bind(evidence)
+    .bind(world.target_group)
+    .execute(&pool)
+    .await
+    .expect("add an evidence item");
+    let state = fx::split_state(&pool).await;
+
+    // (filter, the readable items it serves, how many it only counts)
+    let cases: [(&str, &[usize], i64); 10] = [
+        ("", &[0, 1, 2], 2),
+        ("state=pending", &[0], 1),
+        ("state=applied", &[1, 2], 1),
+        ("state=failed", &[], 0),
+        ("kind=claim", &[0, 1, 2], 1),
+        ("kind=evidence", &[], 1),
+        ("depth=0", &[0, 1], 0),
+        ("depth=1", &[2], 1),
+        ("state=applied&depth=0", &[1], 0),
+        ("state=pending&kind=claim&depth=0", &[0], 0),
+    ];
+    for (filter, serves, counts) in cases {
+        let mut expected: Vec<Uuid> = serves.iter().map(|i| readable[*i]).collect();
+        expected.sort_unstable();
+        for limit in [1, 2, 100] {
+            let mut named = Vec::new();
+            let mut counted = 0;
+            let mut cursor = String::new();
+            for turn in 0.. {
+                assert!(turn < 10, "`{filter}`: the walk must terminate");
+                let raw = format!("limit={limit}&{filter}{cursor}");
+                let body = page(&pool, &state, &world, plan, &raw)
+                    .await
+                    .unwrap_or_else(|e| panic!("`{raw}` must be served: {e:?}"));
+                let text = serde_json::to_string(&body).expect("serializes");
+                for id in [hidden, evidence] {
+                    assert!(
+                        !text.contains(&id.to_string()) && !text.contains(&id.simple().to_string()),
+                        "`{raw}` names an item the actor cannot read: {text}"
+                    );
+                }
+                named.extend(body.items.iter().map(|i| i.id));
+                counted += body.not_visible_to_actor;
+                match body.next_cursor {
+                    Some(token) => cursor = format!("&cursor={token}"),
+                    None => break,
+                }
+            }
+            assert_eq!(named, expected, "`{filter}` at limit {limit}");
+            assert_eq!(counted, counts, "`{filter}` at limit {limit}: the count");
+        }
+    }
+}
+
+/// An apply that moves items out of the filter between two pages makes the
+/// walk skip none of the rest.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_state_filtered_walk_skips_nothing_while_items_change_state(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let mut claims = Vec::new();
+    for text in ["one", "two", "three", "four"] {
+        claims.push(
+            viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, text).await,
+        );
+    }
+    let (plan, _) = fx::create_plan(&pool, &world, &claims).await;
+    claims.sort_unstable();
+    let state = fx::split_state(&pool).await;
+
+    let mut seen = Vec::new();
+    let mut cursor = String::new();
+    for turn in 0.. {
+        assert!(turn < 10, "the walk must terminate");
+        let raw = format!("state=pending&limit=1{cursor}");
+        let body = page(&pool, &state, &world, plan, &raw)
+            .await
+            .expect("the page must be served");
+        for item in &body.items {
+            seen.push(item.id);
+            set_item(&pool, plan, item.id, "applied", 0).await;
+        }
+        match body.next_cursor {
+            Some(token) => cursor = format!("&cursor={token}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen, claims, "every item pending at the start is served");
+}
+
+/// A filter value no item can have is refused, so that a misspelling does not
+/// read as "no such items".
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_impossible_item_filter_is_refused(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let claim =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "one").await;
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    let state = fx::split_state(&pool).await;
+    for (raw, names) in [
+        ("state=Pending", "state"),
+        ("state=", "state"),
+        ("kind=edge", "kind"),
+        ("depth=-1", "depth"),
+    ] {
+        let err = page(&pool, &state, &world, plan, raw)
+            .await
+            .expect_err("no item can match");
+        assert!(
+            matches!(&err, ApiError::BadRequest { message } if message.contains(names)),
+            "`{raw}`: expected a refusal naming `{names}`, got {err:?}"
+        );
+    }
+    for item_state in ["pending", "applied", "skipped", "failed", "reverted"] {
+        page(&pool, &state, &world, plan, &format!("state={item_state}"))
+            .await
+            .unwrap_or_else(|e| panic!("`{item_state}` is an item state: {e:?}"));
+    }
 }
