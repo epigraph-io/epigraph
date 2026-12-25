@@ -48,7 +48,7 @@ use crate::routes::versioning::{
 #[cfg(feature = "db")]
 use crate::routes::workflows::{
     EvolveStepRequest, EvolveStepResponse, HierarchicalSearchResponse, HierarchicalWorkflowResult,
-    LineageHeadResult, ReportOutcomeRequest, ResolvedStepResult, StepExecution,
+    LineageHeadResult, PlanGapsResult, ReportOutcomeRequest, ResolvedStepResult, StepExecution,
 };
 // Without `db` the `routes::workflows` module is compiled out, but the
 // `#[derive(OpenApi)]` schema list below cannot itself carry a cfg. Empty
@@ -66,6 +66,8 @@ mod workflow_schema_stubs {
     #[derive(utoipa::ToSchema)]
     pub struct LineageHeadResult {}
     #[derive(utoipa::ToSchema)]
+    pub struct PlanGapsResult {}
+    #[derive(utoipa::ToSchema)]
     pub struct ReportOutcomeRequest {}
     #[derive(utoipa::ToSchema)]
     pub struct ResolvedStepResult {}
@@ -77,7 +79,7 @@ use epigraph_ingest::workflow::schema::{Phase, Step, WorkflowExtraction, Workflo
 #[cfg(not(feature = "db"))]
 use workflow_schema_stubs::{
     EvolveStepRequest, EvolveStepResponse, HierarchicalSearchResponse, HierarchicalWorkflowResult,
-    LineageHeadResult, ReportOutcomeRequest, ResolvedStepResult, StepExecution,
+    LineageHeadResult, PlanGapsResult, ReportOutcomeRequest, ResolvedStepResult, StepExecution,
 };
 
 /// EpiGraph API OpenAPI specification
@@ -183,6 +185,7 @@ use workflow_schema_stubs::{
             HierarchicalWorkflowResult,
             ResolvedStepResult,
             LineageHeadResult,
+            PlanGapsResult,
             LinkHierarchicalRequest,
             LinkHierarchicalResponse,
             CountersignAuthorshipRequest,

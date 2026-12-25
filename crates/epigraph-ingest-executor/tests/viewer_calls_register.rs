@@ -313,6 +313,8 @@ fn the_per_call_scanner_sees_the_whole_executor_viewer_surface() {
             ("workflow.rs", "reused_with_another_tenancy"),
             ("workflow_match.rs", "matching_workflow_conn"),
             ("workflow_plan.rs", "frozen_plan"),
+            // One call, viewed (`plan_gap_edges(conn, viewer, ..)`).
+            ("workflow_plan.rs", "plan_gaps"),
         ],
         "the executor's viewer-holding fns changed: review the new fn's calls"
     );

@@ -1020,6 +1020,10 @@ impl GraphViewRepository {
     /// atom from the response, and its absence would tell the viewer a hidden
     /// edge exists.
     ///
+    /// The two probes also require the claim at the edge's other end to be
+    /// readable: a compound the viewer cannot read is not served, so its atom
+    /// is served as standalone rather than not at all.
+    ///
     /// `frame_id` is the lowest of the claim's frames whose `claim_frames` row
     /// the viewer can read, as in [`Self::theme_neighborhoods`].
     ///
@@ -1053,8 +1057,8 @@ impl GraphViewRepository {
             standalone_nodes AS (
                 SELECT a.claim_id AS id
                 FROM atoms a
-                WHERE NOT EXISTS (SELECT 1 FROM edges e WHERE e.target_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */)
-                  AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.source_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */)
+                WHERE NOT EXISTS (SELECT 1 FROM edges e JOIN claims pc ON pc.id = e.source_id WHERE e.target_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:pc} */)
+                  AND NOT EXISTS (SELECT 1 FROM edges e JOIN claims cc ON cc.id = e.target_id WHERE e.source_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cc} */)
             )
             SELECT c.id, COALESCE(c.content, c.id::text) AS label, 'compound'::text AS kind,
                    cn.atom_count, c.pignistic_prob,
@@ -1226,8 +1230,8 @@ impl GraphViewRepository {
     /// [`Self::neighborhood_compound_nodes`] makes, so it is written the same
     /// way: the same `atoms` CTE, a compound is the source of a readable
     /// `decomposes_to` edge onto a readable atom, and a standalone is a readable
-    /// atom with no readable `decomposes_to` edge either way (the predicate
-    /// sits INSIDE each `NOT EXISTS`, per the module doc). Classified over
+    /// atom with no readable `decomposes_to` edge to a readable claim either way
+    /// (both predicates sit INSIDE each `NOT EXISTS`, per the module doc). Classified over
     /// unfiltered `edges`, an atom whose only parent edge is hidden was a
     /// standalone in `nodes` but in neither set here, so its readable edges
     /// were dropped and their absence disclosed the hidden parent.
@@ -1267,8 +1271,8 @@ impl GraphViewRepository {
             neighborhood_standalones AS (
                 SELECT a.claim_id AS id
                 FROM atoms a
-                WHERE NOT EXISTS (SELECT 1 FROM edges p WHERE p.target_id = a.claim_id AND p.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:p} */)
-                  AND NOT EXISTS (SELECT 1 FROM edges ch WHERE ch.source_id = a.claim_id AND ch.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ch} */)
+                WHERE NOT EXISTS (SELECT 1 FROM edges p JOIN claims pc ON pc.id = p.source_id WHERE p.target_id = a.claim_id AND p.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:p} */ /* {VISIBILITY:pc} */)
+                  AND NOT EXISTS (SELECT 1 FROM edges ch JOIN claims cc ON cc.id = ch.target_id WHERE ch.source_id = a.claim_id AND ch.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ch} */ /* {VISIBILITY:cc} */)
             ),
             compound_universe AS (
                 SELECT id FROM neighborhood_compounds UNION SELECT id FROM neighborhood_standalones

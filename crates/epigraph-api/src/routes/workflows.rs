@@ -401,6 +401,11 @@ pub struct HierarchicalWorkflowResult {
     pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_steps: Option<Vec<ResolvedStepResult>>,
+    /// `resolve_to_latest` only: how much of the plan behind `resolved_steps`
+    /// the caller is not shown. Absent when the caller sees none of the plan's
+    /// `executes` edges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_gaps: Option<PlanGapsResult>,
     /// `resolve_to_latest` only: this row is its lineage's head, the highest
     /// `generation` of its `canonical_name` (what `improve_workflow_hierarchy`
     /// builds on). The head of every matched lineage is always returned.
@@ -414,6 +419,20 @@ pub struct HierarchicalWorkflowResult {
     /// whatever its `truth_value`. It is returned anyway, so this says so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lineage_head_deprecated: Option<bool>,
+}
+
+/// Counts within [`HierarchicalWorkflowResult`] of what `resolved_steps` may
+/// lack, equal to the same-named counts of `GET /api/v1/workflows/:id/plan`.
+/// All zero does not prove the list complete.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct PlanGapsResult {
+    /// Plan items whose claim the caller cannot read.
+    pub hidden_count: u64,
+    /// Indices missing from the plan's `plan_index` sequence, at any level. A
+    /// removed step leaves one too: see `retracted_edges`.
+    pub plan_index_gaps: u64,
+    /// Plan items removed from the plan.
+    pub retracted_edges: u64,
 }
 
 /// Per-step resolution result within [`HierarchicalWorkflowResult`].
@@ -1757,6 +1776,7 @@ pub async fn find_workflow_hierarchical(
                 truth_value: r.truth_value,
                 retired_at: r.retired_at,
                 resolved_steps: None,
+                plan_gaps: None,
             }
         })
         .collect();
@@ -1773,7 +1793,20 @@ pub async fn find_workflow_hierarchical(
             .map_err(|e| ApiError::InternalError {
                 message: format!("resolve_to_latest failed: {e}"),
             })?;
+        let mut gaps_by_workflow =
+            epigraph_ingest_executor::workflow_plan::plan_gaps(&mut read, &viewer, &workflow_ids)
+                .await
+                .map_err(|e| ApiError::InternalError {
+                    message: format!("resolve_to_latest failed: {e}"),
+                })?;
         for w in &mut workflows {
+            w.plan_gaps = gaps_by_workflow
+                .remove(&w.workflow_id)
+                .map(|g| PlanGapsResult {
+                    hidden_count: g.hidden_count,
+                    plan_index_gaps: g.plan_index_gaps,
+                    retracted_edges: g.retracted_edges,
+                });
             let resolved = resolved_by_workflow
                 .remove(&w.workflow_id)
                 .unwrap_or_default();

@@ -2770,6 +2770,11 @@ pub struct FindWorkflowResult {
     pub workflow_id: String,
     pub goal: String,
     pub steps: Vec<String>,
+    /// Hierarchical results only (absent for flat workflow claims): how much
+    /// of the plan behind `steps` the caller is not shown, in the counts
+    /// `get_workflow_plan` reports. All zero does not prove `steps` complete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_gaps: Option<epigraph_ingest::workflow::frozen_plan::PlanGaps>,
     pub truth_value: f64,
     pub similarity: f64,
     pub use_count: i64,

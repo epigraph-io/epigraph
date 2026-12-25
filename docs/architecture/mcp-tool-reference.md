@@ -2113,6 +2113,18 @@ Not found when no such workflow exists or when you can see none of its
 executes edges (e.g. a plan whose items are all private to a group you are not
 in; a mixed public/private plan reads with gaps).
 
+**The same counts beside a step list.** `find_workflow` (hierarchical results)
+and `find_workflow_hierarchical` with `resolve_to_latest=true` (and its REST
+twin) list the level-2 steps the caller can read, numbered as listed. Each such
+list comes with `plan_gaps`: `hidden_count`, `plan_index_gaps` and
+`retracted_edges`, equal to this read's for the same caller. They count plan
+items at every level, so a gap may be a phase or an operation, and a removed
+step's index is a gap that `retracted_edges` explains. They give no position
+and no id. All zero does not prove the list complete, for the reason
+`digest_echo` does not: an item missing from the end of the plan, or an
+unindexed one whose edge the caller cannot see, raises no count. `plan_gaps` is
+absent where this read answers not found.
+
 **A plan with no `plan_index` at all.** When no `executes` edge the caller sees
 carries a `plan_index` (a workflow stored without them) and at least one live
 target is readable, `items` is empty, every live readable edge is counted in
