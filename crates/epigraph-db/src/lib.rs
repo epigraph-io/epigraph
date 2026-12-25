@@ -86,9 +86,10 @@ pub use corroborated_act::{
     CORROBORATED_ACT_ONLY_REFUSAL, CORROBORATED_RELATIONSHIP,
 };
 pub use errors::{
-    DbError, RefusalKind, DEADLOCK_RETRY, OPERATOR_LINK_FIX, OPERATOR_LINK_REQUIRED,
-    OPERATOR_SCOPE_REFUSED, PERSONAL_GROUP_NOT_OWNED, PERSONAL_MEMBERSHIP_REVOKED,
-    ROLE_HOLDER_REQUIRED,
+    is_lock_conflict, lock_conflict_refusal, names_lock_conflict, DbError, RefusalKind,
+    DEADLOCK_RETRY, LOCK_CONFLICT_DETAIL, LOCK_CONFLICT_RETRY, OPERATOR_LINK_FIX,
+    OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED, PERSONAL_GROUP_NOT_OWNED,
+    PERSONAL_MEMBERSHIP_REVOKED, ROLE_HOLDER_REQUIRED,
 };
 pub use label_validation::{
     check_label_bounds, reject_unexpanded_labels, MAX_LABELS_PER_CLAIM, MAX_LABEL_CHARS,
@@ -211,8 +212,8 @@ pub use repos::{
     INGEST_WRITTEN_SHAPES, OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
 };
 pub use repos::{
-    preview_refusal, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo, PrivateReason,
-    ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,
+    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo,
+    PrivateReason, ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,
 };
 pub use repos::{
     record_standing_refusal, AssertedCredential, CeremonyTicket, Confirmation, ElevationCeremony,

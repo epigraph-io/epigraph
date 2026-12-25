@@ -1407,10 +1407,8 @@ pub(crate) async fn wire_attached_evidence_in_tx(
     )
     .await
     .map_err(|e| {
-        // Logged as well as returned. The reply is designed text
-        // (`internal_error_text`, which does not log), so without this a
-        // dropped wire here would never reach the server log, and its cause
-        // reaches only the log. #497 added this warn so that one log query
+        // The reply is designed text and the cause reaches only the log.
+        // #497 added this warn so that one log query
         // ("ds auto-wire failed") finds every dropped wire, whichever tool
         // dropped it; `submit_claim`'s path emits the same prefix with the same
         // `claim_id`/`tool` fields. The wording differs because the outcome
@@ -1420,7 +1418,7 @@ pub(crate) async fn wire_attached_evidence_in_tx(
             tool,
             "ds auto-wire failed: {e}. Rolled back; nothing from this submission was stored"
         );
-        crate::errors::internal_error_text(ds_wire_failure_message(&e))
+        crate::errors::internal_error_logged(ds_wire_failure_message(&e), &e)
     })?;
 
     // The claim's Beta-Bernoulli track and its DS-vs-Bayesian divergence row

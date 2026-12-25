@@ -377,6 +377,10 @@ everything in terms of that set.
   * Not 080's `epigraph_content_lineage_hull`: that reads every group's rows, so its answer and
     its size would tell the caller about revisions they may not read, and it takes no lock. 456's
     walk reads the source group's rows only and locks each round before it reads the next.
+    Since 479 the act first locks, in one id-ordered statement, everything the walk will reach
+    and the claims at the other end of the edges it recomputes, and the public claims that the
+    authors 476 takes along are credited on, as a narrowing or a publicize locks its own claims.
+    The claims downstream of the share (section 4.6) are locked in that same statement.
   * No truncation: the call is refused (`VIS03`) past 500 rows in all. The undo works from the
     audit row's `claim_ids`, which names every moved revision, and never re-walks the hull.
 
@@ -680,6 +684,7 @@ The roles:
 | `harvester_sources` | **moved by the act's body (new)** when all its fragments now agree, using 173's derivation rule; otherwise held (`source-mixed`) and reported | same | otherwise a harvested source stays private while all its claims are public |
 | cached belief on the moved claim (`claims.belief` / `plausibility` / `pignistic_prob`, `ds_combined_beliefs`, `ds_bayesian_divergence`) | **recomputed by the act (new)** | **recomputed by the act (new)** | see "The DS cache" below |
 | `papers`, structural `authored` / `processed_by` edges | widened with the claims (406): in place, or merged into the public row of its key, once nothing the paper references stays private; otherwise untouched | likewise, into the team (or merged into the team's row of its key) | 2.5; migration 406 |
+| group author nodes (`agents.scope_group_id`) of the moved claims and documents | widened, or merged into the public node with the same recorded ORCID; a name match is kept and reported (476) | likewise into the team, and only when everything the node touches is readable by the team | [papers-tenancy-followup.md](papers-tenancy-followup.md), section 8 |
 | `experiments`, `experiment_results` | follow the hypothesis claim (426) | follow | 2.4; the database does it, the act adds nothing |
 | `counterfactual_scenarios`, `learning_events`, `match_candidates` | untouched | untouched | exempt (2.4) |
 

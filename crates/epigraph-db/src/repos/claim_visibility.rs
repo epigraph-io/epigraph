@@ -218,6 +218,38 @@ pub struct VisibilityActOutcome {
     pub revision_of: Option<Uuid>,
 }
 
+/// What a widening act did with one author record of the claims it moved and
+/// of the documents that moved with them (migration 476), from
+/// [`ClaimRepository::author_outcomes_conn`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuthorOutcome {
+    /// The author record.
+    pub agent_id: Uuid,
+    /// `widened`: its name is now readable to the new audience. `merged`: it
+    /// had the same ORCID as `other_agent_id`, which its papers and claims now
+    /// name. `kept`: left as it was, for the reason in `why`.
+    pub outcome: String,
+    /// Why it was kept: `principal`, `organisation`, `conflicting_orcid`,
+    /// `author_replacement`, `narrower_reference`, `name_match`,
+    /// `kept_distinct`, `identity_held` or `declared_edge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The other author record concerned, when the caller may read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_agent_id: Option<Uuid>,
+    /// The name of a `widened` record, which the new audience can now read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// The edges of this record that somebody can read after the act and could
+    /// not before, as far as the caller may read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges_opened: Vec<Uuid>,
+    /// The merge moved this record's link to a person (371) to
+    /// `other_agent_id`; said only to a caller that person is named to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity_link_moved: bool,
+}
+
 impl VisibilityActOutcome {
     /// The user-facing reason for a refused outcome (`refused_*`), as the
     /// act's refusal message words it; `None` for an outcome the act accepts
@@ -379,12 +411,7 @@ pub fn deadlock_as_retry(e: DbError) -> DbError {
 /// The refusal of [`deadlock_as_retry`].
 #[must_use]
 pub fn deadlock_refusal() -> DbError {
-    DbError::Refused {
-        kind: RefusalKind::State,
-        message: "another change to the same claims was running at the same time, so the \
-                  database stopped this one; nothing was changed: retry the call"
-            .to_string(),
-    }
+    crate::errors::lock_conflict_refusal()
 }
 
 /// Whether a widening act's refusal is about the claim's STATE (a conflict the
@@ -1172,6 +1199,45 @@ impl ClaimRepository {
         outcomes_or_refusal("share_claims_with_team", rows, &["shared"])
     }
 
+    /// Lock, in one id-ordered statement, every claim that
+    /// [`Self::share_with_team_conn`] with these arguments locks and those of
+    /// `also` the session reads (migration 479,
+    /// `epigraph_lock_claims_for_share`). Call it before anything in the
+    /// transaction locks a claim. For a call the act would refuse as a whole
+    /// it locks nothing; the act then says why.
+    ///
+    /// On a database without 479 it does nothing: that share locks its own
+    /// claims only.
+    ///
+    /// # Errors
+    /// As [`Self::share_with_team_conn`]: `State` for `VIS04` (retry), `Input`
+    /// for `VIS03`.
+    pub async fn lock_for_share_conn(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+        group_id: Uuid,
+        hull: bool,
+        also: &[Uuid],
+    ) -> Result<(), DbError> {
+        let there: bool = sqlx::query_scalar(
+            "SELECT to_regprocedure(\
+               'public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])') IS NOT NULL",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if there {
+            sqlx::query("SELECT public.epigraph_lock_claims_for_share($1, $2, $3, $4)")
+                .bind(claim_ids)
+                .bind(group_id)
+                .bind(hull)
+                .bind(also)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_vis_error)?;
+        }
+        Ok(())
+    }
+
     /// Narrow the caller's own claims, or take back the caller's own act
     /// (migrations 396 and 455, `epigraph_narrow_claims`): `to` [`NarrowTo::Group`] takes public claims
     /// back to their group, [`NarrowTo::Private`] takes team claims back to
@@ -1254,6 +1320,62 @@ impl ClaimRepository {
         hull: bool,
     ) -> Result<Vec<VisibilityActOutcome>, DbError> {
         preview_conn(conn, claim_ids, Some((group_id, hull))).await
+    }
+
+    /// Forget the author report of an earlier act in this transaction, so
+    /// [`Self::author_outcomes_conn`] answers for the next one only.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the statement fails.
+    pub async fn clear_author_outcomes_conn(conn: &mut PgConnection) -> Result<(), DbError> {
+        sqlx::query("SELECT pg_catalog.set_config('epigraph.author_widening_report', '', true)")
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// What the widening act that just ran on this transaction did with the
+    /// authors (migration 476's report, in the act's order). The names are
+    /// read on the caller's own session, so one it may not read is left out.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if a read fails; `DbError::InvalidData` for a
+    /// report that is not the act's.
+    pub async fn author_outcomes_conn(
+        conn: &mut PgConnection,
+    ) -> Result<Vec<AuthorOutcome>, DbError> {
+        let report: Option<String> = sqlx::query_scalar(
+            "SELECT NULLIF(pg_catalog.current_setting('epigraph.author_widening_report', true), '')",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        let Some(report) = report else {
+            return Ok(Vec::new());
+        };
+        let mut authors: Vec<AuthorOutcome> =
+            serde_json::from_str(&report).map_err(|e| DbError::InvalidData {
+                reason: format!("epigraph.author_widening_report: {e}"),
+            })?;
+        let widened: Vec<Uuid> = authors
+            .iter()
+            .filter(|a| a.outcome == "widened")
+            .map(|a| a.agent_id)
+            .collect();
+        if !widened.is_empty() {
+            let names: std::collections::HashMap<Uuid, Option<String>> =
+                sqlx::query_as::<_, (Uuid, Option<String>)>(
+                    "SELECT id, display_name FROM agents WHERE id = ANY($1)",
+                )
+                .bind(&widened)
+                .fetch_all(&mut *conn)
+                .await?
+                .into_iter()
+                .collect();
+            for a in &mut authors {
+                a.display_name = names.get(&a.agent_id).cloned().flatten();
+            }
+        }
+        Ok(authors)
     }
 
     /// Saved revisions of `claim_ids` (the `supersedes` neighbours and the
@@ -1438,6 +1560,9 @@ mod tests {
                  so the database stopped this one; nothing was changed: retry the call",
             ),
             ("40001", "could not serialize access", "QueryFailed"),
+            ("40001", "AGM12: x", "Refused(State): AGM12: x"),
+            ("P0001", "AGM12: x", "QueryFailed"),
+            ("22023", "AGM11: x", "QueryFailed"),
             ("P0001", "x VIS01: x", "QueryFailed"),
             ("OPL02", "OPL02: x", "OperatorScopeRefused: OPL02: x"),
             ("P0001", "PVS01: x", "QueryFailed"),

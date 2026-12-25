@@ -25,6 +25,17 @@ descriptions to tighter caps (1,500 per tool and 100,000 in total on
 descriptions; where a description still leaves out part of its pre-trim
 text, the tool's section keeps that text verbatim.
 
+## The `data` of an error
+
+Every tool error carries `data` with `kind` (`forbidden`, `not_found`,
+`conflict`, `invalid`, `unavailable` or `internal`) and `code` (a refusal code,
+or null). One code is an instruction to the client: `lock_conflict`, with
+`retryable: true` beside it, says that the database stopped the call over a
+lock another change held, that nothing was changed, and that the same call can
+be sent again. Recognise it by the code, not by the words or the kind. The
+exact answers, and which tools give them, are in
+[`docs/conventions/lock-conflict-retry.md`](../conventions/lock-conflict-retry.md).
+
 ## ingest_document_inline
 
 Ingests a hierarchical `DocumentExtraction` (thesis -> sections -> paragraphs
@@ -903,6 +914,28 @@ undo_no_reader_loses}], revisions_left_behind}`: the last
 names saved revisions of these claims the wider audience still reads. To take a
 share back whole, pass every id in its `undo.claim_ids`.
 
+## publicize_claims
+
+**Authors, here and in `share_claims_with_team`.** Both acts take the ingest author records of what they move along (migration 476), and both list
+them, also on a dry run, as `authors: [{agent_id, outcome, why?, other_agent_id?,
+display_name?, edges_opened?, identity_link_moved?}]`:
+
+- `widened`: the new audience can now read this author record, name included.
+  `display_name` is that name.
+- `merged`: the audience's own record with the same ORCID, `other_agent_id`, took over its edges.
+  `get_agent` with the old id answers that record, to a caller who may read both.
+- `kept`: nothing changed, and `why` says what stopped it. `name_match`: the audience has a record
+  of the same name and no ORCID says they are one person, so readers outside your group see no
+  author on the claim. The other values are listed in
+  [papers-tenancy-followup.md](../tenancy/papers-tenancy-followup.md), section 8.
+
+`edges_opened` lists the edges at that record which somebody can read after the act and could not
+before: authorships, and an affiliation once everything the organization's authors are credited on
+may be read there. Every other relation keeps its readers. `identity_link_moved: true`: the merge
+moved the record's link to a person along. `other_agent_id`, the edges and the link are given only
+when you can read them, and work you cannot read never changes an outcome. Taking the act back with
+`narrow_claims` does not take a widened or merged author back.
+
 ## find_agent
 
 The mechanics behind the card fields `find_agent` describes. The description
@@ -976,7 +1009,8 @@ readers that human is named to (else its placeholder); null once retired or
 revoked; model and prompt are not on the card), linked_identities (on a
 person, shown to readers it is named to: ingest author records an admin linked
 to it, each folded into its result; get_agent still returns a record's own
-card), created_at, and counts (authored_papers: papers it authored, not
+card, except that the id of a record merged into another one answers that
+other record), created_at, and counts (authored_papers: papers it authored, not
 awaiting its countersignature; pending_authored_papers: papers an ingester
 named it on that await its countersignature, with no other authorship;
 asserted_claims: claims it filed plus those an ingest naming it as an author
@@ -2544,8 +2578,10 @@ was wired, and the deduplicated block when the entry matched an existing
 claim, as submit_claim documents), or {index, status: 'error', error, kind,
 code}, error_details carrying the same {index, error, kind, code} (error the
 message, kind one of forbidden, not_found, conflict, invalid, unavailable,
-internal, code the refusal code or null). An entry that repeats an earlier
-entry of the same batch, or an existing claim, is reported with deduplicated
+internal, code the refusal code or null). An entry the database stopped over a
+lock has code 'lock_conflict' and also carries retryable: true: nothing of it
+was written, and that entry alone can be sent again. An entry that repeats an
+earlier entry of the same batch, or an existing claim, is reported with deduplicated
 rather than as a new insert; its inputs_applied / inputs_discarded name only
 fields the entry supplied, so an omitted (defaulted) methodology or
 confidence appears in neither. A refused entry (an unknown methodology or

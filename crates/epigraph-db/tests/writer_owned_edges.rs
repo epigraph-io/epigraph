@@ -1519,6 +1519,24 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
         "447's path; the undo files state the older one"
     );
 
+    let undo_484 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/484-undo.sql"
+    ))
+    .expect("read 484's undo");
+    sqlx::raw_sql(&undo_484)
+        .execute(&pool)
+        .await
+        .expect("484's undo applies first");
+    let undo_479 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/479-undo.sql"
+    ))
+    .expect("read 479's undo");
+    sqlx::raw_sql(&undo_479)
+        .execute(&pool)
+        .await
+        .expect("479's undo applies next");
     let undo_456 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/456-undo.sql"
@@ -1527,7 +1545,7 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
     sqlx::raw_sql(&undo_456)
         .execute(&pool)
         .await
-        .expect("456's undo applies first");
+        .expect("456's undo applies next");
     let undo_455 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/455-undo.sql"
@@ -1940,6 +1958,11 @@ async fn the_trigger_and_the_reown_carry_the_writer_rule_and_the_one_scope(pool:
     assert_eq!(
         referencing,
         vec![
+            // Migration 476's author widening and merge re-meet the edges on
+            // an author record with publicize's rule: one helper recomputes
+            // an edge's meet, the other reads whether it sat on it.
+            "epigraph_author_edges_settle".to_string(),
+            "epigraph_author_edges_was".to_string(),
             "epigraph_edges_tenancy".to_string(),
             // Migration 396's narrowing act re-meets the edges on the narrowed
             // evidence with the same rule as publicize, so it reads the scope.

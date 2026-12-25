@@ -66,6 +66,8 @@
 //! as it was for the maintenance replay to finish, normally within two
 //! minutes; the act's answer does not mention it. All claims the walk may
 //! touch are locked in id order, then their edges, before the act updates any.
+//! A share's definer also locks the claims next to the moved ones (migration
+//! 479), so for a share the two sets are locked together, in one statement.
 //!
 //! # Scoped beliefs
 //!
@@ -284,13 +286,13 @@ use std::collections::{HashMap, HashSet};
 
 use epigraph_db::errors::RefusalKind;
 use epigraph_db::{
-    ClaimRepository, DbError, EdgeRepository, EvidenceRepository, HypothesisRepository,
-    ScopedBeliefRepository, VisibilityActOutcome,
+    AuthorOutcome, ClaimRepository, DbError, EdgeRepository, EvidenceRepository,
+    HypothesisRepository, ScopedBeliefRepository, VisibilityActOutcome,
 };
 pub use epigraph_db::{NarrowOutcome, NarrowTo};
 use uuid::Uuid;
 
-use crate::retraction_cascade::{self, Downstream, WideningWalk};
+use crate::retraction_cascade::{self, Downstream, ShareToLock, WideningWalk};
 use crate::scoped_belief::{self, ScopeKey};
 
 /// Why [`publicize_claims`] or [`share_claims_with_team`] did not complete.
@@ -339,7 +341,7 @@ pub async fn publicize_claims(
     reason: &str,
 ) -> Result<Vec<VisibilityActOutcome>, VisibilityActError> {
     let scoped = scoped_keys(&mut *conn, viewer, claim_ids).await?;
-    let reach = reach_of(&mut *conn, viewer, claim_ids).await?;
+    let reach = reach_of(&mut *conn, viewer, claim_ids, None).await?;
     let outcomes = ClaimRepository::publicize_conn(&mut *conn, claim_ids, reason).await?;
     refold_moved(
         &mut *conn,
@@ -381,7 +383,12 @@ pub async fn share_claims_with_team(
         claim_ids.to_vec()
     };
     let scoped = scoped_keys(&mut *conn, viewer, &taken).await?;
-    let reach = reach_of(&mut *conn, viewer, &taken).await?;
+    let share = ShareToLock {
+        claim_ids,
+        group_id,
+        hull,
+    };
+    let reach = reach_of(&mut *conn, viewer, &taken, Some(share)).await?;
     let outcomes =
         ClaimRepository::share_with_team_conn(&mut *conn, claim_ids, group_id, reason, hull)
             .await?;
@@ -475,19 +482,27 @@ async fn scoped_keys(
 }
 
 /// Lock the claims the act may write, and their edges, before its definer
-/// updates any ([`retraction_cascade::lock_downstream`]). An act over
+/// updates any ([`retraction_cascade::lock_downstream`]); for a `share`, in one
+/// statement with the claims its definer locks. An act over
 /// [`MAX_ACT_CLAIMS`] is refused by the definer, so nothing is locked for it.
 async fn reach_of(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     claim_ids: &[Uuid],
+    share: Option<ShareToLock<'_>>,
 ) -> Result<Downstream, VisibilityActError> {
     if claim_ids.len() > MAX_ACT_CLAIMS {
         return Ok(Downstream::default());
     }
     Ok(
-        retraction_cascade::lock_downstream(&mut *conn, viewer, claim_ids, WideningWalk::Act)
-            .await?,
+        retraction_cascade::lock_downstream(
+            &mut *conn,
+            viewer,
+            claim_ids,
+            WideningWalk::Act,
+            share,
+        )
+        .await?,
     )
 }
 
@@ -1254,6 +1269,10 @@ pub struct ActReport {
     /// stayed in their group ([`PlanEffects::revisions_left_behind`] on a dry
     /// run).
     pub revisions_left_behind: Vec<Uuid>,
+    /// What happened to the authors of the moved claims and of the documents
+    /// that moved with them, or on a dry run what would: a `widened` author's
+    /// name becomes readable to the new audience. An undo leaves it so.
+    pub authors: Vec<AuthorOutcome>,
     /// A dry run whose act would go ahead; `false` when it would be refused
     /// or has nothing to move, and after an act.
     would_act: bool,
@@ -1289,7 +1308,8 @@ impl ActReport {
 }
 
 /// How to take a widening act back inside the undo window: the
-/// `narrow_claims` call that reverses it. A widened paper stays widened.
+/// `narrow_claims` call that reverses it. A widened paper stays widened, and
+/// so does a widened or merged author ([`ActReport::authors`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Undo {
     /// `narrow_claims`' `to`.
@@ -1312,7 +1332,7 @@ async fn done(
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     plan: Option<VisibilityPlan>,
-    results: Vec<VisibilityActOutcome>,
+    (results, authors): (Vec<VisibilityActOutcome>, Vec<AuthorOutcome>),
 ) -> Result<ActReport, VisibilityActError> {
     let moved: Vec<Uuid> = results
         .iter()
@@ -1332,6 +1352,7 @@ async fn done(
         results,
         undo,
         revisions_left_behind,
+        authors,
         would_act: false,
     })
 }
@@ -1587,12 +1608,13 @@ pub async fn act(
     dry_run: bool,
 ) -> Result<ActReport, VisibilityActError> {
     if let (ActTarget::Ids(ids), false) = (target, dry_run) {
-        let results = apply(&mut *conn, viewer, act, ids, reason).await?;
-        return done(conn, viewer, act, None, results).await;
+        let ran = apply(&mut *conn, viewer, act, ids, reason).await?;
+        return done(conn, viewer, act, None, ran).await;
     }
     let planned = plan(&mut *conn, viewer, act, target).await?;
     if dry_run {
         let mut planned = planned;
+        let mut authors = Vec::new();
         let would_act = !planned.capped
             && !planned.claims.is_empty()
             && (matches!(target, ActTarget::Selection(_)) || planned.boundaries.is_empty());
@@ -1605,7 +1627,7 @@ pub async fn act(
             planned.effects = Some(if movers.is_empty() {
                 PlanEffects::default()
             } else {
-                trial(
+                let (effects, would_move) = trial(
                     &mut *conn,
                     viewer,
                     act,
@@ -1613,7 +1635,9 @@ pub async fn act(
                     &movers,
                     reason,
                 )
-                .await?
+                .await?;
+                authors = would_move;
+                effects
             });
         }
         return Ok(ActReport {
@@ -1622,6 +1646,7 @@ pub async fn act(
             results: Vec::new(),
             undo: None,
             revisions_left_behind: Vec::new(),
+            authors,
         });
     }
     if planned.capped {
@@ -1673,8 +1698,8 @@ pub async fn act(
             })
             .into());
     }
-    let results = apply(&mut *conn, viewer, act, &planned.named_ids(), reason).await?;
-    done(conn, viewer, act, Some(planned), results).await
+    let ran = apply(&mut *conn, viewer, act, &planned.named_ids(), reason).await?;
+    done(conn, viewer, act, Some(planned), ran).await
 }
 
 /// Run the act on `ids` (the whole plan, exactly what the act would be
@@ -1682,8 +1707,9 @@ pub async fn act(
 /// `movers` (the planned claims it would move) through the caller's viewer
 /// before and after, and roll the savepoint back whatever happened: the dry
 /// run's report of what the act would do to them ([`PlanEffects`]), naming
-/// no group the caller is not in. An act that would fail fails the dry run
-/// with the same error, with nothing changed.
+/// no group the caller is not in, and what the act would do to the authors. An
+/// act that would fail fails the dry run with the same error, with nothing
+/// changed.
 async fn trial(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1691,7 +1717,7 @@ async fn trial(
     ids: &[Uuid],
     movers: &[Uuid],
     reason: &str,
-) -> Result<PlanEffects, VisibilityActError> {
+) -> Result<(PlanEffects, Vec<AuthorOutcome>), VisibilityActError> {
     let limit = i64::try_from(MAX_EFFECT_ROWS + 1).unwrap_or(i64::MAX);
     let edges_before =
         EdgeRepository::tenancy_incident_to_claims(&mut *conn, viewer, movers, limit).await?;
@@ -1715,6 +1741,7 @@ async fn trial(
         edges: edges_after,
         evidence: evidence_after,
         revisions_left_behind,
+        authors,
     } = ran?;
 
     let mut out = PlanEffects {
@@ -1768,7 +1795,7 @@ async fn trial(
             });
         }
     }
-    Ok(out)
+    Ok((out, authors))
 }
 
 /// Whether an edge's audience may grow from `before` to `after`: it becomes
@@ -1796,6 +1823,7 @@ struct Trial {
     edges: Vec<epigraph_db::IncidentEdgeTenancy>,
     evidence: Vec<epigraph_db::EvidenceTenancy>,
     revisions_left_behind: Vec<Uuid>,
+    authors: Vec<AuthorOutcome>,
 }
 
 /// [`trial`]'s act on `ids` and its reads of `movers` after, inside the
@@ -1809,7 +1837,7 @@ async fn trial_body(
     reason: &str,
     limit: i64,
 ) -> Result<Trial, VisibilityActError> {
-    apply(&mut *conn, viewer, act, ids, reason).await?;
+    let (_, authors) = apply(&mut *conn, viewer, act, ids, reason).await?;
     let edges =
         EdgeRepository::tenancy_incident_to_claims(&mut *conn, viewer, movers, limit).await?;
     let evidence =
@@ -1820,22 +1848,27 @@ async fn trial_body(
         edges,
         evidence,
         revisions_left_behind,
+        authors,
     })
 }
 
+/// The act, and what it did with the authors.
 async fn apply(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     ids: &[Uuid],
     reason: &str,
-) -> Result<Vec<VisibilityActOutcome>, VisibilityActError> {
-    match act {
-        WideningAct::Publicize => publicize_claims(conn, viewer, ids, reason).await,
+) -> Result<(Vec<VisibilityActOutcome>, Vec<AuthorOutcome>), VisibilityActError> {
+    ClaimRepository::clear_author_outcomes_conn(&mut *conn).await?;
+    let results = match act {
+        WideningAct::Publicize => publicize_claims(&mut *conn, viewer, ids, reason).await?,
         WideningAct::ShareWithTeam { group_id, hull } => {
-            share_claims_with_team(conn, viewer, ids, group_id, reason, hull).await
+            share_claims_with_team(&mut *conn, viewer, ids, group_id, reason, hull).await?
         }
-    }
+    };
+    let authors = ClaimRepository::author_outcomes_conn(&mut *conn).await?;
+    Ok((results, authors))
 }
 
 #[cfg(test)]
@@ -1857,6 +1890,7 @@ mod tests {
             results: Vec::new(),
             undo: None,
             revisions_left_behind: Vec::new(),
+            authors: Vec::new(),
             would_act: false,
         };
         let hint = |capped| report(capped).next_step(true).expect("a dry run");
@@ -1875,6 +1909,7 @@ mod tests {
             results: Vec::new(),
             undo: None,
             revisions_left_behind: Vec::new(),
+            authors: Vec::new(),
             would_act: true,
         };
         let text = preview.next_step(true).expect("a dry run");

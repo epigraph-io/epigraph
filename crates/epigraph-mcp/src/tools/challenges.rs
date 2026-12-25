@@ -521,16 +521,17 @@ pub async fn resolve_challenge(
 /// [`challenge_settled`].
 pub const CHALLENGE_WITHDRAWAL_RULE: &str = "challenge_withdrawal_is_the_challengers_own_act";
 
-/// The one answer here that is worth sending again.
+/// The one answer here that is worth sending again, with the code of every
+/// lost lock conflict.
 fn challenge_deadlock(challenge_id: uuid::Uuid) -> McpError {
+    let mut data = serde_json::Map::new();
+    data.insert("error".into(), "deadlock".into());
+    data.insert("challenge_id".into(), challenge_id.to_string().into());
+    epigraph_core::lock_conflict::mark(epigraph_db::DEADLOCK_RETRY, &mut data);
     McpError {
         code: ErrorCode::INVALID_REQUEST,
         message: std::borrow::Cow::from(epigraph_db::DEADLOCK_RETRY),
-        data: Some(serde_json::json!({
-            "error": "deadlock",
-            "challenge_id": challenge_id,
-            "retryable": true,
-        })),
+        data: Some(data.into()),
     }
 }
 

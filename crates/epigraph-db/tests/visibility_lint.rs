@@ -2506,6 +2506,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_visibility.rs",
+        "clear_author_outcomes_conn",
+        "SETs migration 476's transaction-local report setting to empty before a widening act, \
+         so that the act's own answer is what is read. Reads and writes no table.",
+    ),
+    (
+        "claim_visibility.rs",
+        "author_outcomes_conn",
+        "READ of migration 476's transaction setting, the ids the widening act that just ran on \
+         this transaction reported, and of `agents.display_name` for the author records it \
+         widened. `agents` has no `visibility` column; its row security on the act's \
+         caller-STAMPED transaction leaves out a group's record the caller may not read. \
+         `epigraph_engine::visibility_act::apply` is the only caller.",
+    ),
+    (
+        "claim_visibility.rs",
         "set_agent_default_conn",
         "WRITE through 209's definer `epigraph_set_agent_default_group` on a STAMPED \
          transaction: one agent's `default_group_id` / `default_private`, authority decided in the \
@@ -2570,6 +2585,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE through 206's definer `epigraph_share_claims_with_team` on a STAMPED \
          transaction: as `publicize_conn`, classified against the session's readable groups, \
          the principal's home group and its writable teams, all or nothing, audited.",
+    ),
+    (
+        "claim_visibility.rs",
+        "lock_for_share_conn",
+        "LOCK through 479's definer `epigraph_lock_claims_for_share` on a STAMPED transaction: \
+         the claims `share_with_team_conn` locks, for the calls it could admit, and of the ids \
+         the caller passes those the session's own groups read. It answers nothing.",
     ),
     (
         "claim_visibility.rs",
@@ -4589,6 +4611,13 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "UPDATE by id of `activities` (no visibility or owner_group_id column, no row \
          security), so there is no predicate to splice. routes/activities.rs first checks that \
          the caller speaks for the activity's agent, on the same stamped transaction.",
+    ),
+    (
+        "agent.rs",
+        "merged_into",
+        "READ through migration 476's app-callable definer `epigraph_agent_merged_into(agent)`: \
+         one agent id, only when the stamped session may read both author records. No corpus \
+         row; the caller then reads the answered id on the same stamped connection.",
     ),
     (
         "agent.rs",

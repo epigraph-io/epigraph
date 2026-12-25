@@ -510,15 +510,21 @@ pub async fn create_agent(
 /// profile: both decided by migration 309's `epigraph_agent_disclosure` on the
 /// caller's stamped connection (`epigraph_db::AgentDisclosureRepository`, the
 /// rule `get_public_profile` and `find_agent` apply). An unnamed human
-/// answers 200 like any agent; its id is never withheld.
+/// answers 200 like any agent; its id is never withheld. An author record that
+/// was merged into another (migration 476) answers with the other one, to a
+/// caller who may read both.
 #[cfg(feature = "db")]
 pub async fn get_agent(
     State(state): State<AppState>,
     ViewerExtractor(viewer): ViewerExtractor,
     Path(id): Path<Uuid>,
 ) -> Result<Json<AgentResponse>, ApiError> {
-    let agent_id = AgentId::from_uuid(id);
     let mut read = scoped_read(&state, &viewer, "get_agent").await?;
+    // A merged author record answers as the one it was merged into.
+    let id = AgentRepository::merged_into(&mut *read, id)
+        .await?
+        .unwrap_or(id);
+    let agent_id = AgentId::from_uuid(id);
 
     // `agents` is `USING (true)` (migration 077 section 9): the stamp narrows
     // no row here; it is what the profile-visibility read below needs.

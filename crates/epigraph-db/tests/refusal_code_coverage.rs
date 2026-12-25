@@ -369,6 +369,20 @@ const REDACTED: &[(&[&str], &str)] = &[
          that changed while the act ran, answered as QueryFailed (not a retryable \
          State refusal like VIS04)",
     ),
+    // Migration 476: the author widening, merge and revert (backlog 34864fb5).
+    (
+        &[
+            "AGM01", "AGM02", "AGM03", "AGM04", "AGM05", "AGM06", "AGM07", "AGM08", "AGM09",
+            "AGM10",
+        ],
+        "migration 476's named author merge and merge revert definers, reached only by a \
+         maintenance SESSION over SQL (`merge-authors` prints the message as it is); no Rust arm",
+    ),
+    (
+        &["AGM11"],
+        "migration 476's author step of the publicize / share acts: a shape check the acts \
+         never fail (they pass a fixed act)",
+    ),
 ];
 
 /// The registry: the reviewed message-code lists and the custom SQLSTATEs

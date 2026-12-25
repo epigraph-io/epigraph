@@ -476,6 +476,14 @@ pub const REGISTRY: &[RefusalCode] = &[
     in_42501("RSV07", Answer::Guard(RefusalKind::Authority)),
     prefix("RSV08", Answer::Guard(RefusalKind::State)),
     prefix("RSV09", Answer::Guard(RefusalKind::State)),
+    // Migration 476: an author record changed while a publicize or a share ran.
+    // Nothing was changed; a retry reads the new state. Its other codes are a
+    // maintenance session's.
+    RefusalCode {
+        code: "AGM12",
+        carrier: Carrier::Prefix { sqlstate: Some("40001") },
+        answer: Answer::Guard(RefusalKind::State),
+    },
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and

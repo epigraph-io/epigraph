@@ -85,9 +85,9 @@ Added to:
     is itself confidential;
   * the `doi:<doi>` label a non-public ingest adds to a converged public claim it may write.
 
-  Publicizing or sharing the claims does not yet widen or merge the paper row: a publicized
-  claim's `asserts` edge from a group paper stays the group's. The design and what remains are
-  in [papers-tenancy-followup.md](papers-tenancy-followup.md).
+  Publicizing or sharing the claims takes the paper row along once none of its claims stays behind
+  (migration 406), and the author records of what moved (migration 476). The rules and what
+  remains are in [papers-tenancy-followup.md](papers-tenancy-followup.md).
 
   **A non-public ingest's claim ids are scope-derived** (backlog 8f56a641; the scheme is the
   module doc of `crates/epigraph-ingest/src/common/ids.rs`, "Scope-derived ids"). A `public`
@@ -548,7 +548,9 @@ Share and publicize **preview by default** (MCP and REST alike): the act runs on
 * REST `POST /api/v1/claims/publicize`, `POST /api/v1/claims/share-with-team`,
   `PUT /api/v1/agents/me/default-group` and (209) `PUT /api/v1/agents/:id/default-group`, with
   the same bodies and the `claims:write` scope, on
-  `AppState::write_as`. Refusals map by kind: 400 input, 403 authority, 409 state. A claim the
+  `AppState::write_as`. Refusals map by kind: 400 input, 403 authority, 409 state. An act that
+  lost a deadlock, or a share that met a late claim another change holds, is a 409 with the code `lock_conflict`
+  (`docs/conventions/lock-conflict-retry.md`): nothing moved, send it again. A claim the
   caller cannot read is 404, exactly as a missing one.
 
 Repo wrappers: `ClaimRepository::publicize_conn`, `share_with_team_conn` and

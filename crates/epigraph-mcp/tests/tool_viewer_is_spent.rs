@@ -892,8 +892,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // opener: `scoped`.
     ("agent_lookup.rs", "find_agent", &["scoped"]),
-    // opener: `scoped`.
-    ("agent_lookup.rs", "get_agent", &["scoped"]),
+    // stamped: `AgentRepository::merged_into` on the connection `read_as(viewer)`
+    // stamped (migration 476's definer names the other record only to a session
+    // that may read both); opener: `scoped`.
+    (
+        "agent_lookup.rs",
+        "get_agent",
+        &["AgentRepository::merged_into", "scoped"],
+    ),
     // opener: `scoped`, whose `begin_as(viewer)` stamps the transaction;
     // `link_conn` takes the viewer itself.
     ("agent_lookup.rs", "link_agent_identity", &["scoped"]),

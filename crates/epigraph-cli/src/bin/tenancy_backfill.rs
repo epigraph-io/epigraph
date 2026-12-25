@@ -3286,6 +3286,20 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // and `edges` are RLS-filtered: it refuses (PTM05) or leaves edges
     // unmoved, counted in its report (loud).
     ("epigraph_revert_paper_merge", 406),
+    // 476: the widening acts' author step. Under a non-member owner its reads
+    // of `agents` and `edges` are RLS-filtered: it misses a candidate (fail
+    // CLOSED: the author node stays private) or refuses the act (42501, loud).
+    ("epigraph_widen_act_authors", 476),
+    // 476: the merged-author redirect. Under a non-maintenance owner it holds
+    // no privilege on `agent_merges` (42501, loud); under one that does and
+    // is not a member it reads only the session's agents (fail CLOSED: an old
+    // id resolves to nothing).
+    ("epigraph_agent_merged_into", 476),
+    // 476: the operator's named merge and the merge revert. Under a
+    // non-member owner their writes of `agents` and `edges` are RLS-filtered:
+    // they refuse, or leave edges unmoved, counted in their report (loud).
+    ("epigraph_merge_authors", 476),
+    ("epigraph_revert_agent_merge", 476),
     // 417 (backlog d24e7189), the factor mint 217's edge trigger now calls
     // and the trigger that mints a factor when a candidate edge or endpoint is
     // committed. Both write `factors`, on which the application role holds no
@@ -3391,6 +3405,19 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_analysis_conclusion_tenancy", 472),
     ("epigraph_analysis_inherit_tenancy", 472),
     ("epigraph_claim_analyses_follow", 472),
+    // 479, the claim lock an attach on a claim of the session's own groups
+    // takes, the claims a share locks, and their lock. All read the FORCEd `claims`
+    // through `epigraph_definer_bypass()` (the owner). Under a non-member owner
+    // the first still finds and locks what the session may read and write; the
+    // others do not name, and so do not lock, the claims of other groups at the
+    // far end of an edge: fail OPEN (quiet).
+    ("epigraph_lock_writable_claim_for_attach", 479),
+    ("epigraph_share_lock_set", 479),
+    ("epigraph_lock_claims_for_share", 479),
+    // 484, the same lock for an attach on a claim of a team the session's
+    // operator writes (392). Under a non-member owner it still finds and locks
+    // what the session may read and update.
+    ("epigraph_lock_operator_claim_for_attach", 484),
     // 449 (backlog 770e32e0), the per-space evidence vector store's row guard,
     // its commit-time seal check, its stamp and its follow. Each reads or
     // writes the FORCEd `evidence`, `evidence_encryption` and
@@ -4623,6 +4650,31 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)",
         true,
     ),
+    // 479: the attach trigger runs as the writing session, so without the grant
+    // every attach a member makes is 42501. The share's lock set names claims
+    // of any group, so only 479's own lock calls it; the binary calls that lock
+    // before a share, so without the grant every share is 42501.
+    (
+        "epigraph_lock_writable_claim_for_attach",
+        "public.epigraph_lock_writable_claim_for_attach(uuid)",
+        true,
+    ),
+    // 484: called by the same triggers, so the same grant.
+    (
+        "epigraph_lock_operator_claim_for_attach",
+        "public.epigraph_lock_operator_claim_for_attach(uuid)",
+        true,
+    ),
+    (
+        "epigraph_share_lock_set",
+        "public.epigraph_share_lock_set(uuid[], uuid, boolean)",
+        false,
+    ),
+    (
+        "epigraph_lock_claims_for_share",
+        "public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])",
+        true,
+    ),
     // 209: the private-default read runs on every claim write that names
     // no visibility (a missing grant is 42501 on every default write); the
     // setter is the API, MCP and operator-CLI default surface.
@@ -5503,6 +5555,33 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_revert_paper_merge(uuid, text)",
         false,
     ),
+    // 476: called only from the paper step's maintenance-owned frame; an app
+    // grant would let the request DSN widen any group's author record.
+    (
+        "epigraph_widen_act_authors",
+        "public.epigraph_widen_act_authors(uuid[], uuid[], uuid[], uuid, text, text)",
+        false,
+    ),
+    // 476: a merged author's old id resolves through it on the request DSN,
+    // for a caller who may read both rows.
+    (
+        "epigraph_agent_merged_into",
+        "public.epigraph_agent_merged_into(uuid)",
+        true,
+    ),
+    // 476: merging two author records by name and reverting a merge are
+    // maintenance acts; an app grant would let the request DSN re-point the
+    // edges of any author record.
+    (
+        "epigraph_merge_authors",
+        "public.epigraph_merge_authors(uuid, uuid, text)",
+        false,
+    ),
+    (
+        "epigraph_revert_agent_merge",
+        "public.epigraph_revert_agent_merge(uuid, text)",
+        false,
+    ),
     // 410: the custodial frame delete. A maintenance verb (`delete-frames`);
     // the request DSN must never delete frames for a custodian.
     (
@@ -6367,6 +6446,9 @@ mod definer_register_tests {
         "epigraph_session_is_privileged_writer",
         // 114: the writer-owned attach trigger and the writer-owner guard.
         "epigraph_attach_writer_owner",
+        // 479: the frame assignment's lock trigger. It calls the attach lock as
+        // the writing session and returns the row unchanged.
+        "epigraph_claim_frame_attach_lock",
         "epigraph_writer_owner_guard",
         // 115: the owner-immutability guard.
         "epigraph_owner_immutable_guard",
@@ -6423,6 +6505,33 @@ mod definer_register_tests {
         // no other role holds EXECUTE.
         "epigraph_visibility_act_block",
         "epigraph_share_readers_losing",
+        // 476: the steps of the author widening, the author merge and its
+        // revert. Each runs as the maintenance owner of the act that calls it
+        // (`epigraph_widen_act_authors`, `epigraph_merge_authors` and
+        // `epigraph_revert_agent_merge`, all registered above); no other role
+        // holds EXECUTE.
+        "epigraph_author_widening_candidates",
+        "epigraph_author_edge_read",
+        "epigraph_author_credit_names",
+        "epigraph_author_narrower_reference",
+        "epigraph_author_name_key",
+        "epigraph_author_name_matches",
+        "epigraph_author_recorded_orcids",
+        "epigraph_author_orcid_nodes",
+        "epigraph_author_hold",
+        "epigraph_author_is_replaced",
+        "epigraph_agent_absorbed",
+        "epigraph_agents_kept_distinct",
+        "epigraph_author_edges_was",
+        "epigraph_author_edge_opens",
+        "epigraph_author_edge_ends_exist",
+        "epigraph_author_edges_settle",
+        "epigraph_author_declared_without_room",
+        "epigraph_author_set_scope",
+        "epigraph_author_move_edges",
+        "epigraph_merge_author_node",
+        "epigraph_author_follow_merge",
+        "epigraph_author_record_replay",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.

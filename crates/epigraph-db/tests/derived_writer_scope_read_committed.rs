@@ -512,7 +512,10 @@ async fn writer_scope_catalog(
     .expect("catalog row")
 }
 
-/// After `docs/runbooks/475-undo.sql` (475 re-states 406's edge follower),
+/// After `docs/runbooks/484-undo.sql` (484 re-states 479's attach trigger),
+/// `docs/runbooks/479-undo.sql` (479 re-states 456's share),
+/// `docs/runbooks/476-undo.sql` (476 re-states 406's paper step),
+/// `docs/runbooks/475-undo.sql` (475 re-states 406's edge follower),
 /// `docs/runbooks/456-undo.sql` (456 re-states 455's share),
 /// `docs/runbooks/455-undo.sql` (455 re-states share, publicize and
 /// narrow), `docs/runbooks/430-undo.sql` (430
@@ -531,14 +534,26 @@ async fn writer_scope_catalog(
 async fn the_256_undo_restores_166s_writer_scope(pool: PgPool) {
     let undo = repo_text("docs/runbooks/256-undo.sql");
     let migration = repo_text("migrations/256_derived_writer_scope_read_committed.sql");
+    sqlx::raw_sql(&repo_text("docs/runbooks/484-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("484's undo applies first of all (484 re-states 479's attach trigger)");
+    sqlx::raw_sql(&repo_text("docs/runbooks/479-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("479's undo applies first (479 re-states 456's share)");
+    sqlx::raw_sql(&repo_text("docs/runbooks/476-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("476's undo applies next (476 re-states 406's paper step)");
     sqlx::raw_sql(&repo_text("docs/runbooks/475-undo.sql"))
         .execute(&pool)
         .await
-        .expect("475's undo applies first of all (475 re-states 406's follower)");
+        .expect("475's undo applies next (475 re-states 406's follower)");
     sqlx::raw_sql(&repo_text("docs/runbooks/456-undo.sql"))
         .execute(&pool)
         .await
-        .expect("456's undo applies first (456 re-states 455's share, newest first)");
+        .expect("456's undo applies next (456 re-states 455's share)");
     sqlx::raw_sql(&repo_text("docs/runbooks/455-undo.sql"))
         .execute(&pool)
         .await

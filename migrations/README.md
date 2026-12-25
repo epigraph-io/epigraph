@@ -7855,6 +7855,37 @@ the commit that closes it. No block is open.
   function a trigger of 472 calls, and before 426's and 421's, since it restores their bodies). **Deploy order:** migrate, then restart on the binary without a
   pause (`docs/deploy.md`, row 472, has the repair of an analysis recorded in between). **Validated
   on a throwaway database when written.**
+- **476**: `author_widening_and_merge` (backlog 34864fb5, the author half of 406's widening). At
+  the end of `epigraph_widen_act_papers` (406's body plus one call; md5 precondition, 55000) both
+  widening acts take along the group author nodes (405) of the claims and documents they moved
+  (`epigraph_widen_act_authors`): a node with an ORCID the target scope already has is MERGED into
+  that node, one with only a name match is kept and reported, any other is widened in place. Only
+  its authorships open; every edge that did is in the answer. An
+  organization they are affiliated with follows in place, once all its authors' work may be read
+  there. The ORCID is the one an ingest recorded on the node's `authored` edge, never `agents.orcid`, and one the session can
+  read. Three
+  rules have one small function each and can be changed alone: which authors follow
+  (`epigraph_author_widening_candidates`), what keeps one out of a share
+  (`epigraph_author_narrower_reference`), what counts as the same name
+  (`epigraph_author_name_matches`). A merge moves every edge (ingest marker and signature
+  kept), re-meets it, closes parallels, moves the 371 links,
+  rewrites the ingest records' author lists, keeps the merged row in its group under a retired
+  key, and leaves one `agent_merges` row. `epigraph_agent_merged_into(agent)` (application
+  EXECUTE) resolves a merged id for a caller who may read both rows.
+  `epigraph_revert_agent_merge(merge, reason)` puts everything back and records the pair in
+  `agent_kept_distinct`, which stops every later automatic merge of the two, also through a third
+  node; `epigraph_merge_authors(canonical, duplicate, reason)` is a person naming both, and ends
+  the mark. Both maintenance only; refusals AGM01-AGM12. The two tables hold no application
+  privilege and are on `rls_enforcement.rs::NO_APP_SELECT`. The act's answer about the authors is
+  the transaction setting `epigraph.author_widening_report`; `epigraph.author_widening_act` is the
+  declaration around each change of a node's scope. Registered in `tenancy_backfill`'s
+  deferred-definer and EXECUTE registers. Pinned by `epigraph-db/tests/author_widening_476.rs` and,
+  as the application role, `epigraph-mcp/tests/author_widening_app_role.rs`. Undo:
+  `docs/runbooks/476-undo.sql` (binary first; refuses while 479 is in place, whose undo runs
+  before it, and while a merge is not reverted or a pair is kept distinct; before the undos of
+  475, 472, 470, 456, 455, 406, 405 and 368). **Deploy order:** migrate before
+  the binary, whose `get_agent` calls `epigraph_agent_merged_into`. **Validated on a throwaway
+  database when written.**
 
 - **474**: `narrowing_estimate_skips_group_author_nodes` (backlog 34864fb5, in part).
   `epigraph_narrowing_readers_losing(boolean, uuid, uuid)` (396), the number `narrow_claims`
@@ -7932,6 +7963,40 @@ the commit that closes it. No block is open.
   and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/499-undo.sql` (roll the
   binary back first). **Deploy order:** before the binary that serves `after`; without it only
   `after` requests fail. **Validated on a throwaway database when written.**
+
+- **479**: `claim_lock_for_attach_and_share` (backlog burndown M1222-140). An attach by a member of
+  the claim's group, and a share, take the claim row lock `epigraph_narrow_claims` and
+  `epigraph_publicize_claims` take, first and in id order. `epigraph_attach_writer_owner()` (469)
+  and the four-argument `epigraph_share_claims_with_team` (456), both md5-guarded (55000), are
+  re-stated. The attach trigger's arm (d) is decided on the claim row NEW
+  `epigraph_lock_writable_claim_for_attach(uuid)` has locked (a public claim, or one of a group the
+  session writes); NEW trigger `claim_frames_attach_lock` takes the same lock before a frame
+  assignment. The share first locks what it moves and the claims at the other end of the edges it
+  recomputes, and the public claims that the authors 476 takes along are credited on (NEW
+  `epigraph_share_lock_set`, not callable by the application; it calls 476's functions, and 479
+  refuses (55000) without them). It does so through NEW `epigraph_lock_claims_for_share`, which the
+  binary calls itself before a share with the claims downstream of it (`retraction_cascade::
+  lock_downstream`), so that both sets are locked by one id-ordered statement; a claim that joins
+  them later is locked without waiting, or the share is retried (`VIS04`). Publicize and narrow are
+  untouched, and so is what a share admits,
+  moves and answers. No row is changed. Pinned by
+  `epigraph-db/tests/claim_lock_order_479.rs`. **Deploy order:** with, or after, the binaries of
+  #1495, in which re-assessment locks the claim first. Undo:
+  `docs/runbooks/479-undo.sql` (md5-guarded, idempotent), BEFORE `476-undo.sql` (then 475's),
+  `469-undo.sql` and `456-undo.sql`. **Validated on throwaway databases only.**
+
+- **484**: `operator_team_attach_lock` (backlog burndown M1222-179). An attach by an operated agent
+  on a claim of a team its human operator writes (392) takes the claim row lock 479 has a direct
+  member's attach take, and is decided on the locked row: evidence, BBAs, reasoning traces,
+  challenges and frame assignments. `epigraph_attach_writer_owner()` and
+  `epigraph_claim_frame_attach_lock()` (479), both md5-guarded (55000), are re-stated; they call NEW
+  `epigraph_lock_operator_claim_for_attach(uuid)` (a public claim, or one of a group the session or
+  its operator writes) when 479's locks find no claim of theirs. A claim that is private once locked
+  never reaches the arms that stamp the writer's own group. Which rows are admitted, a direct
+  member's attach and a maintenance session are unchanged. No row is changed. Pinned by
+  `epigraph-db/tests/operated_attach_lock_484.rs`. **Deploy order:** after 479, whose
+  order against the binaries it shares. Undo: `docs/runbooks/484-undo.sql` (md5-guarded, idempotent), BEFORE `479-undo.sql`.
+  **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

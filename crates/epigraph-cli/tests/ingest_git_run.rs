@@ -223,6 +223,51 @@ async fn a_packet_accepted_on_a_retry_is_submitted() {
     assert_eq!(r.code, Some(0), "{}", r.show());
 }
 
+/// The server's 409 for a submission the database stopped over a lock is
+/// tried again, by its code; any other 409 is not, whatever it says.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_lock_conflict_409_is_tried_again() {
+    let marked =
+        |code: &str| serde_json::json!({ "reason": "any words", "code": code, "retryable": true });
+    for (details, counted, code) in [
+        (
+            marked(epigraph_core::lock_conflict::LOCK_CONFLICT_CODE),
+            "1 submitted, 0 skipped, 0 failed, 1 total",
+            0,
+        ),
+        (
+            marked("another_code"),
+            "0 submitted, 0 skipped, 1 failed, 1 total",
+            1,
+        ),
+        (
+            serde_json::json!({ "reason": epigraph_db::LOCK_CONFLICT_RETRY }),
+            "0 submitted, 0 skipped, 1 failed, 1 total",
+            1,
+        ),
+    ] {
+        let api = MockServer::start().await;
+        stub_registration(&api).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/submit/packet"))
+            .respond_with(
+                ResponseTemplate::new(409)
+                    .set_body_json(serde_json::json!({ "error": "Conflict", "details": details })),
+            )
+            .up_to_n_times(1)
+            .mount(&api)
+            .await;
+        stub_submit_ok(&api).await;
+        stub_edges(&api, 201).await;
+        let repo = Repo::new();
+        repo.empty_commit("feat(x): one commit");
+
+        let r = repo.run(&["--endpoint", &api.uri()]);
+        assert!(r.stdout.contains(counted), "{details}: {}", r.show());
+        assert_eq!(r.code, Some(code), "{details}: {}", r.show());
+    }
+}
+
 /// The claim is stored but the edge that records which run made it is
 /// refused: the refusal is shown and the exit status is 1.
 #[tokio::test(flavor = "multi_thread")]
