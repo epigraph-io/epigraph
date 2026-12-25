@@ -1014,7 +1014,7 @@ replay timer applies it.
 
 **Reading it back.** `get_claim` on a retracted claim returns
 `is_current = false` and a `retirement` object: `kind` (`"retraction"`),
-`retired_at`, and `retired_into` (the retracting claim) only when the caller
+`retired_at`, `provenance` when recorded, and `retired_into` (the retracting claim) only when the caller
 may read that claim; a public retracted claim may point at a claim private to
 a group, and its id is not disclosed outside it. The typed record is the
 authority. The `retracted_by` edge is its traversable copy, and a later
@@ -2479,6 +2479,28 @@ edge_id, relationship, role (a compound's cached belief folds its own BBAs),
 truth_value and its cached belief, plausibility and pignistic_prob;
 belief_cascade.targets names only those the cascade found a BBA or cache to
 repair. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim.
+
+**`cause`** says why in one word: `correction` (the default: the old claim was
+wrong), `update` (it was right, and what it describes changed) or
+`restatement` (the same, reworded). Any other value is refused with nothing
+written. It is recorded only: the act, its edges, its cascade and every belief
+are the same whichever is given. The HTTP twin,
+`POST /api/v1/claims/{id}/supersede`, takes the same optional field.
+
+**What it records.** On the old claim: `retired_kind = 'revision'`,
+`retired_into` = the new claim, `retired_by`, `retired_at`, `retired_cause`,
+and, stamped by the database, `retired_provenance = 'live'` and
+`retired_on_behalf_of` = the operator the caller acts for by a live operator
+link, if any. On the `supersedes` edge, new claim -> old claim: `reason` as
+written, and the cause as `kind`. An edge is answered only to a reader of both
+its ends, so neither the reason nor the new claim's id reaches a reader of the
+old claim alone.
+
+**Reading it back.** `get_claim` on the old claim returns `is_current = false`
+and a `retirement` object: `kind`, `retired_at`, `retired_into` only when the
+caller may read that claim, and, when recorded, `cause` and `provenance`
+(`live`, or `backfilled` for a record typed after the act). It does not answer
+who retired the claim or for whom.
 
 **A borrow this server's agent cannot use.** A `claims:admin` caller that does
 not write the claim's group acts as this server's agent. When the database
