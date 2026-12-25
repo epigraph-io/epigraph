@@ -145,15 +145,87 @@ def test_refining_a_cluster_the_run_does_not_hold_fails_and_names_the_run_that_d
     assert code == 1 and "No run has it" in err
 
 
-def test_discovery_on_a_run_with_no_assignment_names_the_missing_step(capsys):
-    """A --seed-only run is the newest run and has no claim_clusters rows."""
-    conn = _Conn(lambda sql: [(None,)] if "percentile_cont" in sql else
-                 [(0,)] if "SELECT count(*)" in sql else [])
+# -- discovery, against the database -----------------------------------------
+
+def _seed_run(db, run_id, age_hours):
+    with db.cursor() as cur:
+        cur.execute("INSERT INTO cluster_centroids (cluster_run_id, cluster_id, umap_centroid, "
+                    "claim_count, created_at) VALUES (%s, 0, %s::vector, 0, "
+                    "now() - make_interval(hours => %s))",
+                    (run_id, json.dumps([0.0] * 32), age_hours))
+    db.commit()
+
+
+def _assign(db, agent, run_id, age_hours, distances=(0.4,)):
+    with db.cursor() as cur:
+        for i, distance in enumerate(distances):
+            content = f"discover-{run_id}-{i}"
+            cur.execute("INSERT INTO claims (content, content_hash, truth_value, agent_id) "
+                        "VALUES (%s, sha256(%s::bytea), 0.5, %s) RETURNING id",
+                        (content, content, agent))
+            cur.execute("INSERT INTO claim_clusters (claim_id, cluster_id, centroid_distance, "
+                        "second_centroid_dist, boundary_ratio, silhouette_score, cluster_run_id, "
+                        "computed_at) VALUES (%s, 0, %s, 0.5, 0.8, 0.2, %s, "
+                        "now() - make_interval(hours => %s))",
+                        (cur.fetchone()[0], distance, run_id, age_hours))
+    db.commit()
+
+
+def _refusal(conn, run_id, capsys, **kwargs):
     with pytest.raises(SystemExit) as exit_:
-        C.discover_new_clusters(conn, NEWEST_SEEDED)
+        C.discover_new_clusters(conn, run_id, **kwargs)
     assert exit_.value.code == 1
-    err = capsys.readouterr().err
-    assert NEWEST_SEEDED in err and "--assign-only" in err
+    return capsys.readouterr().err
+
+
+def test_discovery_on_the_newest_seeded_run_names_the_missing_step(
+        db, script_db, seed_agent, capsys):
+    """A --seed-only run is the newest run; the assignments are the previous run's."""
+    _seed_run(db, OLDER_ASSIGNED, 5)
+    _assign(db, seed_agent, OLDER_ASSIGNED, 4)
+    _seed_run(db, NEWEST_SEEDED, 1)
+    err = _refusal(script_db, NEWEST_SEEDED, capsys)
+    assert f"--assign-only --run-id {NEWEST_SEEDED}" in err
+
+
+def test_discovery_on_a_run_a_later_seed_replaced_suggests_no_assignment(
+        db, script_db, seed_agent, capsys):
+    _seed_run(db, OLDER_ASSIGNED, 5)
+    _seed_run(db, NEWEST_SEEDED, 2)
+    _assign(db, seed_agent, NEWEST_SEEDED, 1)
+    err = _refusal(script_db, OLDER_ASSIGNED, capsys)
+    assert f"replaced by run {NEWEST_SEEDED}" in err and "--assign-only" not in err
+
+    # Replaced although the later run has no assignment either.
+    with db.cursor() as cur:
+        cur.execute("DELETE FROM claim_clusters")
+    db.commit()
+    err = _refusal(script_db, OLDER_ASSIGNED, capsys)
+    assert f"replaced by run {NEWEST_SEEDED}" in err and "--assign-only" not in err
+
+
+def test_discovery_on_a_run_whose_claims_were_all_refined_suggests_no_assignment(
+        db, script_db, seed_agent, capsys):
+    """A refined run has assignments and no centroids, so the base run is
+    still the newest set of centroids."""
+    refined = "aaaaaaaa-0000-0000-0000-000000000003"
+    _seed_run(db, NEWEST_SEEDED, 2)
+    _assign(db, seed_agent, refined, 1)
+    err = _refusal(script_db, NEWEST_SEEDED, capsys)
+    assert f"replaced by run {refined}" in err and "--assign-only" not in err
+
+
+def test_discovery_after_an_assignment_that_found_no_claim_does_not_repeat_it(capsys):
+    conn = _Conn(lambda sql: [(None,)] if "percentile_cont" in sql else [])
+    err = _refusal(conn, NEWEST_SEEDED, capsys, just_assigned=True)
+    assert "no claim has an embedding" in err and "--assign-only" not in err
+
+
+def test_discovery_accepts_a_threshold_of_zero(db, script_db, seed_agent):
+    _seed_run(db, NEWEST_SEEDED, 2)
+    _assign(db, seed_agent, NEWEST_SEEDED, 1, distances=(0.0, 0.0))
+    assert C.discover_new_clusters(script_db, NEWEST_SEEDED) == {
+        "threshold": 0.0, "outlier_count": 0, "outlier_distribution": []}
 
 
 def test_discovery_reports_the_outliers_of_an_assigned_run():
