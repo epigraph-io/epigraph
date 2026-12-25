@@ -58,7 +58,7 @@
 
 use rmcp::model::*;
 
-use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
+use crate::errors::{db_caller_error, internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::{LinkEpistemicBelief, LinkEpistemicParams, LinkEpistemicResponse};
 
@@ -362,6 +362,9 @@ pub(crate) struct UpsertedLink {
 ///
 /// Either arm attests the edge it INSERTS with this server's key
 /// (R-49/R-50); a dedup hit returns the existing edge unchanged.
+///
+/// A link from a public claim whose owning group the caller does not write
+/// for is the database's `LNK01`, a denial (`db_caller_error`).
 pub(crate) async fn upsert_link_edge(
     conn: &mut sqlx::PgConnection,
     edge_key: epigraph_db::repos::EdgeSigningKey<'_>,
@@ -378,7 +381,7 @@ pub(crate) async fn upsert_link_edge(
             link.properties.clone().unwrap_or(serde_json::json!({})),
         )
         .await
-        .map_err(internal_error)?;
+        .map_err(db_caller_error)?;
         Ok(UpsertedLink {
             edge_id: upsert.edge_id,
             was_created: upsert.was_created,
@@ -399,7 +402,7 @@ pub(crate) async fn upsert_link_edge(
             None,
         )
         .await
-        .map_err(internal_error)?;
+        .map_err(db_caller_error)?;
         Ok(UpsertedLink {
             edge_id: edge_row.id,
             was_created,

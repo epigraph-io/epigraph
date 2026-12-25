@@ -559,14 +559,16 @@ async fn the_propagation_skips_a_dependent_the_caller_cannot_write(pool: PgPool)
 /// an edge into ANOTHER group's public claim stores a BBA owned by the
 /// CALLER's group, public, and seeds the target's empty cache on
 /// `binary_truth` (migration 114). The BBA is credited to the SOURCE claim's
-/// author, not to the caller, also when that author is a third party in yet
-/// another group.
+/// author, not to the caller, also when that author is a third party from yet
+/// another group. The source claim is the caller's group's each time: since
+/// migration 482 only its owning group's writers link from it
+/// (`claim_link_source_owned_http.rs` pins the refusal).
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_edge_into_another_groups_public_claim_stores_a_writer_owned_bba(pool: PgPool) {
     let state = production_state(&pool).await;
     let (member, member_group) = seed_agent_with_group(&pool, "autowire-writer").await;
     let (world, world_group) = seed_agent_with_group(&pool, "autowire-world").await;
-    let (third, third_group) = seed_agent_with_group(&pool, "autowire-third").await;
+    let (third, _) = seed_agent_with_group(&pool, "autowire-third").await;
     let interval = |claim: Uuid| {
         sqlx::query(
             "UPDATE claims SET belief = 0.8, plausibility = 0.9, pignistic_prob = 0.85 \
@@ -604,8 +606,16 @@ async fn an_edge_into_another_groups_public_claim_stores_a_writer_owned_bba(pool
         "the other group's empty cache is seeded on binary_truth: BetP {betp:?} on {frame:?}"
     );
 
-    // A third party's public source into the member's own claim.
-    let third_source = seed(&pool, third, third_group, "public", "autowire third source").await;
+    // A public source of the member's group that a third party authored, into the
+    // member's own claim.
+    let third_source = seed(
+        &pool,
+        third,
+        member_group,
+        "public",
+        "autowire third source",
+    )
+    .await;
     interval(third_source)
         .execute(&pool)
         .await

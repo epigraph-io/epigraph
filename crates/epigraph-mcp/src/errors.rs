@@ -753,6 +753,16 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
         {
             denied(db.message().to_string())
         }
+        // Migration 482's LNK01 (a link from a public claim whose owning group
+        // the session does not write for): a denial, in the database's own
+        // coded words, which name no group.
+        e if e.is_source_claim_link_refusal() => match e {
+            epigraph_db::DbError::Refused { kind, message } => refused(kind, message),
+            other => internal_error(other),
+        },
+        // WFO08: the caller's payload asks for a plan write the definers do not
+        // make; the text names what they take.
+        e if e.is_plan_shape_refusal() => invalid_params(e.to_string()),
         other => internal_error(other),
     }
 }
@@ -760,7 +770,9 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
 /// Map an ingest-executor error for the caller: migration 105's two
 /// personal-group refusals (`DbError::is_personal_group_refusal`), carried as
 /// `IngestExecutorError::Repository`, take [`db_caller_error`]'s
-/// `INVALID_REQUEST`, as they do on every other tool. Everything else stays
+/// `INVALID_REQUEST`, as they do on every other tool, and so do 370's `AGS01`
+/// and 482's `LNK01`; `WFO08` (what the plan definers do not write) is its
+/// `INVALID_PARAMS`. Everything else stays
 /// `INTERNAL_ERROR`, prefixed with `context`.
 ///
 /// The executor reaches the definer through `default_decl_for_author` (the
@@ -773,7 +785,10 @@ pub fn executor_caller_error(
 ) -> McpError {
     match e {
         epigraph_ingest_executor::IngestExecutorError::Repository(db)
-            if db.is_write_authority_refusal() || db.is_agent_scope_refusal() =>
+            if db.is_write_authority_refusal()
+                || db.is_agent_scope_refusal()
+                || db.is_source_claim_link_refusal()
+                || db.is_plan_shape_refusal() =>
         {
             db_caller_error(db)
         }

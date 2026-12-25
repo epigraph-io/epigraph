@@ -161,9 +161,13 @@
 //!      pair, so an atom the model returns identically (and `if_not_exists`
 //!      hands back) gets no second edge beside a hidden one, also under
 //!      `--redecompose --include-decomposed`;
-//!    * it only reads the parent (a world-owned public claim, or another
-//!      group's): the definer answers nothing, and the run decomposes the
-//!      parent again, as before. Where the hidden edge points at a private
+//!    * it only reads the parent and a group owns it: the run cannot write a
+//!      link from it (migration 482, `LNK01`), so selection skips it before
+//!      any model call (`skipped_parent_not_written`) and `--apply-plan`
+//!      refuses its line (`ParentNotWritten`). The maintenance path decomposes
+//!      such parents;
+//!    * it only reads the parent and the world owns it: the definer answers
+//!      nothing, and the run decomposes the parent again, as before. Where the hidden edge points at a private
 //!      atom, the result is a second set of public atoms. Where it points at
 //!      a PUBLIC atom and the model returns the same text, `if_not_exists`
 //!      returns that same atom, and the edge dedup probe
@@ -1593,10 +1597,12 @@ fn report_selection(
     let atomic = count(|w| matches!(w, Ineligible::LooksAtomic { .. }));
     let judged = count(|w| matches!(w, Ineligible::JudgedAtomic));
     let unseen = count(|w| matches!(w, Ineligible::DecomposedOutOfView));
+    let not_written = count(|w| matches!(w, Ineligible::ParentNotWritten));
     eprintln!(
         "selection: priority={priority:?}{} scanned={} chosen={} skipped_backlog={backlog} \
          skipped_looks_atomic={atomic} skipped_judged_atomic={judged} \
-         skipped_not_public={not_public} skipped_decomposed_unseen={unseen}",
+         skipped_not_public={not_public} skipped_decomposed_unseen={unseen} \
+         skipped_parent_not_written={not_written}",
         if explicit { " (ids-file order)" } else { "" },
         sel.scanned,
         sel.chosen.len(),

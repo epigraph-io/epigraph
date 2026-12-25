@@ -445,8 +445,8 @@ async fn a_world_owned_row_is_not_deletable_from_the_app_role(pool: PgPool) {
 // ===========================================================================
 
 /// W owns a public claim P. Another public (world) claim Q links to and from
-/// it, so both edges are world-owned (070 stamps an edge between two public
-/// endpoints `('public', world)`), and X has attached evidence to P. W deletes
+/// it (seeded with no writer: P -> Q is its source claim's group's, W's, by
+/// migration 482, and Q -> P the world's), and X has attached evidence to P. W deletes
 /// P: the claim goes, X's evidence goes with it (FK cascade), and BOTH edges go
 /// -- including Q -> P, whose source W cannot write, because the node-delete
 /// trigger runs as a definer now. Before 115 that trigger ran as the invoker and
@@ -460,15 +460,15 @@ async fn an_owner_deletes_its_own_claim_and_every_edge_pointing_at_it(pool: PgPo
     let q_claim = fixture::seed_public_claim(&pool, author, "a world claim").await;
     let q_to_p = fixture::seed_edge(&pool, q_claim, p_claim).await;
     let p_to_q = fixture::seed_edge(&pool, p_claim, q_claim).await;
-    for e in [q_to_p, p_to_q] {
+    for (e, want) in [(q_to_p, WORLD), (p_to_q, w_group)] {
         let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM edges WHERE id = $1")
             .bind(e)
             .fetch_one(&pool)
             .await
             .expect("edge owner");
         assert_eq!(
-            owner, WORLD,
-            "fixture shape: a public-public edge is world-owned"
+            owner, want,
+            "fixture shape: a public-public edge is its source claim's group's"
         );
     }
     assert_app_role_does_not_bypass(&pool).await;
@@ -499,9 +499,9 @@ async fn an_owner_deletes_its_own_claim_and_every_edge_pointing_at_it(pool: PgPo
 /// legacy edge, or one written without a principal) is deletable by NO
 /// application session: not by the writer of its source claim, not by the
 /// writer of its target, not by a bystander. Only a privileged session removes
-/// it. An edge a writer wrote between two public claims is that writer's, so
-/// the SOURCE claim's writer cannot delete another writer's edge either, and
-/// the edge's own writer can. A group-owned edge is deletable by its owner's
+/// it. An edge a writer wrote from a world-owned public claim is that writer's,
+/// so the TARGET claim's writer cannot delete it either, and the edge's own
+/// writer can. A group-owned edge is deletable by its owner's
 /// writers, as before.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_world_owned_edge_is_deletable_by_no_application_session(pool: PgPool) {
@@ -515,6 +515,14 @@ async fn a_world_owned_edge_is_deletable_by_no_application_session(pool: PgPool)
     let out_edge = fixture::seed_edge(&pool, mine, world).await;
     let in_edge = fixture::seed_edge(&pool, world, mine).await;
     let group_edge = fixture::seed_edge(&pool, world, private).await;
+    // A legacy edge from W's claim: written before migration 482, which gives
+    // a new one to W's group and leaves the old ones as they are.
+    sqlx::query("UPDATE edges SET owner_group_id = $2 WHERE id = $1")
+        .bind(out_edge)
+        .bind(WORLD)
+        .execute(&pool)
+        .await
+        .expect("a world-owned legacy edge");
     let owners: Vec<Uuid> = sqlx::query_scalar(
         "SELECT owner_group_id FROM edges WHERE id = ANY($1) ORDER BY array_position($1, id)",
     )
@@ -537,17 +545,17 @@ async fn a_world_owned_edge_is_deletable_by_no_application_session(pool: PgPool)
             stamp(&mut conn, &p, w).await;
             let w_in = delete_by_id(&mut conn, "edges", in_edge).await;
             let w_out = delete_by_id(&mut conn, "edges", out_edge).await;
-            // Z links FROM W's claim: Z's edge, whose source W writes.
+            // Z links a world claim TO W's claim: Z's edge, whose target W writes.
             stamp(&mut conn, &p, z).await;
             let z_edge: Uuid = sqlx::query_scalar(
                 "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
                  VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
             )
-            .bind(mine)
             .bind(world)
+            .bind(mine)
             .fetch_one(&mut *conn)
             .await
-            .expect("Z links from W's claim");
+            .expect("Z links to W's claim");
             stamp(&mut conn, &p, w).await;
             let w_on_z = delete_by_id(&mut conn, "edges", z_edge).await;
             let w_group_edge = delete_by_id(&mut conn, "edges", group_edge).await;
@@ -567,7 +575,7 @@ async fn a_world_owned_edge_is_deletable_by_no_application_session(pool: PgPool)
     );
     assert_eq!(
         w_on_z, 0,
-        "the source claim's writer cannot delete another writer's edge"
+        "the target claim's writer cannot delete another writer's edge"
     );
     assert_eq!(z_on_z, 1, "the edge's own writer deletes it");
     assert_eq!(w_group_edge, 1, "W deletes an edge its group owns");

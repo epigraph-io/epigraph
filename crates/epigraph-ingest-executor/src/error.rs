@@ -209,14 +209,15 @@ pub enum IngestExecutorError {
     /// write (a planless row the walk refills): the plan's `executes` edges
     /// are the plan group's (migration 413), so they go through migration
     /// 414's definer, which re-checks the caller's live workflow authority in
-    /// the database and refused it (`WFO07`, or `WFO01` / `WFO09`, all 42501).
-    /// The entry point's gate admitted the caller over the row, so this is the
-    /// gate and the database disagreeing (a link or grant that ended between
+    /// the database and refused it (`WFO07`, or `WFO01` / `WFO09`, all 42501);
+    /// or 482's definer did, for a link from a reused plan claim. The entry
+    /// point's gate admitted the caller over the row, so this is the gate and
+    /// the database disagreeing (a link or grant that ended between
     /// the two, or a defect). Nothing was written.
     #[error(
         "workflow {canonical_name:?} generation {generation}: the database found no live \
-         workflow authority of the calling agent {caller} over it, so its plan's executes \
-         edges were not written. Nothing was written"
+         workflow authority of the calling agent {caller} over it, so its plan's edges \
+         were not written. Nothing was written"
     )]
     PlanMemberRefused {
         canonical_name: String,

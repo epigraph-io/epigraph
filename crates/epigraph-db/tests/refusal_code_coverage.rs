@@ -315,12 +315,11 @@ const REDACTED: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "WFO01", "WFO02", "WFO03", "WFO04", "WFO05", "WFO06", "WFO07", "WFO08", "WFO09",
+            "WFO01", "WFO02", "WFO03", "WFO04", "WFO05", "WFO06", "WFO07", "WFO09",
         ],
         "the workflow outcome record, workflow lock, admin deprecate, plan membership \
          retirement (`delete_step` answers WFO05's 42501 as StepNotWritable) and 414's plan \
-         membership write (`add_step` answers WFO07's and WFO09's 42501 as PlanMemberRefused; \
-         WFO08's 22023 is a shape the executor never sends)",
+         membership write (`add_step` answers WFO07's and WFO09's 42501 as PlanMemberRefused)",
     ),
     // Migration 376: the paper key and metadata correction definers, reached only by a
     // maintenance or superuser SESSION over SQL (the application role holds

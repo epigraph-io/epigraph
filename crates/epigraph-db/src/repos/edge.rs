@@ -1100,6 +1100,126 @@ impl EdgeRepository {
         Ok(result)
     }
 
+    /// Remove the `step_follows` link(s) `source_id -> target_id` of plan
+    /// `workflow_id` that the source claim's group owns, through migration
+    /// 482's SECURITY DEFINER `epigraph_remove_plan_step_link`: the twin of
+    /// [`Self::create_plan_claim_link_signed_conn`], on the same live workflow
+    /// authority and the same rule for the source. It withdraws the edge-keyed
+    /// BBAs as [`Self::withdraw_edge_bbas_conn`] does and records the act.
+    /// Returns how many it removed; a link another group owns is not counted.
+    ///
+    /// For `add_step`'s rewire only, after the workflow gate and after the
+    /// links the session itself may delete are gone.
+    ///
+    /// # Errors
+    /// The definer's refusal (`WFO01` / `WFO07` / `LNK01` / `AGS01`, 42501;
+    /// `WFO08`, 22023: a claim outside the plan, a source with no team, or a
+    /// pair another workflow row executes), nothing removed.
+    pub async fn remove_plan_step_link_conn(
+        conn: &mut sqlx::PgConnection,
+        workflow_id: Uuid,
+        source_id: Uuid,
+        target_id: Uuid,
+        admin: Option<crate::repos::edge_signature::PlanMemberAdminAct>,
+    ) -> Result<u64, DbError> {
+        let removed: i64 =
+            sqlx::query_scalar("SELECT public.epigraph_remove_plan_step_link($1, $2, $3, $4, $5)")
+                .bind(workflow_id)
+                .bind(source_id)
+                .bind(target_id)
+                .bind(admin.map(|a| a.client_id))
+                .bind(admin.map(|a| a.token_jti))
+                .fetch_one(&mut *conn)
+                .await?;
+        Ok(u64::try_from(removed).unwrap_or(0))
+    }
+
+    /// One link a workflow edit writes between two claims of plan `workflow_id`
+    /// (`decomposes_to`, `step_follows`, `phase_follows`, or a cross-reference
+    /// of a workflow extraction): the ordinary INSERT on the caller's stamp
+    /// wherever row security admits it. Where it would refuse with `LNK01`
+    /// (both claims public, the source owned by a team or person this session
+    /// does not write for, migration 482), the link goes through 482's SECURITY
+    /// DEFINER `epigraph_add_plan_claim_link`, which re-checks the session
+    /// principal's live workflow authority (a writer of the plan's owner
+    /// group, or, with `admin`, the audited `claims:admin` arm) and that the
+    /// source is the plan's own claim, and stamps the source claim's group.
+    ///
+    /// For the workflow tools' own plan edits only, after the workflow gate and
+    /// after both ends' `executes` edges are written. Never for a link tool,
+    /// whose `LNK01` stands.
+    ///
+    /// The dedup is [`Self::create_if_not_exists_signed_conn`]'s, or with
+    /// `any_state` [`Self::create_if_absent_including_retracted_signed_conn`]'s.
+    /// Returns the row and whether it was written.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` carrying the definer's refusal (`WFO07`: no live
+    /// workflow authority; `LNK01`: the source is not the plan's own claim;
+    /// `WFO08`: an end outside the plan; `WFO01` / `WFO09` / `AGS01`), nothing
+    /// written; otherwise as [`Self::create_signed_conn`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_plan_claim_link_signed_conn(
+        conn: &mut sqlx::PgConnection,
+        key: Option<EdgeSigningKey<'_>>,
+        workflow_id: Uuid,
+        source_id: Uuid,
+        target_id: Uuid,
+        relationship: &str,
+        properties: serde_json::Value,
+        admin: Option<crate::repos::edge_signature::PlanMemberAdminAct>,
+        any_state: bool,
+    ) -> Result<(EdgeRow, bool), DbError> {
+        let refused = !Self::link_sources_not_written(&mut *conn, &[source_id])
+            .await?
+            .is_empty()
+            // VISIBILITY-EXEMPT: the write path's own test of the target's
+            // visibility; a link to a private claim is that claim's group's.
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1 AND visibility = 'public')",
+            )
+            .bind(target_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        if refused {
+            return crate::repos::edge_signature::insert_plan_claim_link_by_definer_conn(
+                conn,
+                key,
+                workflow_id,
+                new_attestation(
+                    source_id,
+                    "claim",
+                    target_id,
+                    "claim",
+                    relationship,
+                    properties,
+                    None,
+                ),
+                admin,
+                any_state,
+            )
+            .await;
+        }
+        Self::create_if_absent_conn(
+            conn,
+            key,
+            if any_state {
+                DedupProbe::AnyState
+            } else {
+                DedupProbe::InForce
+            },
+            source_id,
+            "claim",
+            target_id,
+            "claim",
+            relationship,
+            Some(properties),
+            None,
+            None,
+        )
+        .await
+    }
+
     /// [`Self::create_if_absent_including_retracted_conn`] on a pool.
     ///
     /// # Errors
@@ -1360,6 +1480,41 @@ impl EdgeRepository {
               WHERE public.epigraph_decomposition_exists(p.id) IS TRUE",
         )
         .bind(parents)
+        .fetch_all(executor)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// The members of `claims` from which this session cannot write a link to
+    /// another public claim: public, owned by a real group, and that group not
+    /// one the session, or its live human operator (migration 392), writes
+    /// (migration 482, `LNK01`). For a batch writer that
+    /// would otherwise pay for work the database then refuses. Empty on a
+    /// privileged session. Run it on a connection stamped for the session that
+    /// will write.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    pub async fn link_sources_not_written<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        claims: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, DbError> {
+        if claims.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        // VISIBILITY-EXEMPT: keyed on the caller's own ids and public rows
+        // only; it answers which of them the session's writable groups own.
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT c.id FROM claims c \
+              WHERE c.id = ANY($1) AND c.visibility = 'public' \
+                AND c.owner_group_id NOT IN ('00000000-0000-0000-0000-000000000000'::uuid, \
+                                             '00000000-0000-0000-0000-00000000dead'::uuid) \
+                AND (c.owner_group_id = ANY (public.epigraph_writable_groups())) IS NOT TRUE \
+                AND (c.owner_group_id = \
+                     ANY (public.epigraph_session_operator_teams(NULL::text[]))) IS NOT TRUE \
+                AND NOT public.epigraph_bypass()",
+        )
+        .bind(claims)
         .fetch_all(executor)
         .await?;
         Ok(rows.into_iter().collect())
@@ -1710,7 +1865,7 @@ impl EdgeRepository {
 
     /// [`Self::create_symmetric_if_absent`] on a connection the caller owns,
     /// so a matcher promotion can write its edge on the SAME transaction as
-    /// the candidate's status flip (`MatchCandidateRepo::promote_if_pending`).
+    /// the candidate's status flip (`MatchCandidateRepo::promote_if_pending_conn`).
     /// The pool-taking function above delegates here, so there is one INSERT.
     ///
     /// Same any-state dedup as the pool form (no `EDGE_IN_FORCE` clause): a

@@ -363,7 +363,7 @@ pub async fn decide_match_candidate(
 
             // The status flip and the edge write are ONE transaction, and the
             // flip is conditional on the row still being `pending` with the
-            // verdict read above (`MatchCandidateRepo::promote_if_pending`).
+            // verdict read above (`MatchCandidateRepo::promote_if_pending_conn`).
             // The early `reject_if_decided` above is a read-then-gate check
             // that two concurrent decides can both pass; this is what decides
             // the race, so a reject that commits first is never overwritten, a
@@ -396,7 +396,7 @@ pub async fn decide_match_candidate(
                 props,
             )
             .await
-            .map_err(internal_error)?;
+            .map_err(crate::errors::db_caller_error)?;
             refuse_if_lost_race(candidate_id, outcome)?;
             tx.commit().await.map_err(internal_error)?;
         }

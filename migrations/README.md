@@ -7894,6 +7894,33 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
+- **482**: `public_claim_links_source_owned` (backlog 63018764, ruling 88a74b48). An edge between two
+  public claims is owned by the group that owns its SOURCE claim, so any writer of that group creates,
+  patches and retires it. Until now it was its writer's (120). NEW `epigraph_edge_claim_source_owner`
+  states the rule; 413's `epigraph_edges_tenancy` and 455's `epigraph_publicize_claims`, both
+  md5-guarded, are re-stated to read it. NEW BEFORE INSERT trigger `edges_tenancy_source_claim_guard`
+  (SECURITY INVOKER): a session that does not write for the source claim's group is refused `LNK01`
+  (42501), and nothing is written; an agent whose human operator writes the team is admitted, by 392's
+  INSERT policy, but only a writer of the team patches or retires the link. NEW SECURITY DEFINER
+  `epigraph_add_plan_claim_link`: a workflow edit's link out of a plan claim its caller does not write
+  for. It re-checks 435's edit authority (`WFO07`), takes only two public claims in force in that plan
+  (`WFO08`) whose source is the plan's own (else `LNK01`) and a relationship from its list (a public link already stored is
+  answered first, in any relationship; `WFO08` reaches the caller as an input error), stamps the
+  source claim's group and writes one `workflows.plan_claim_link_write` audit row. NEW SECURITY DEFINER
+  `epigraph_remove_plan_step_link`: its twin for the `step_follows` link a mid-chain insert replaces,
+  under the same authority and source rule. It deletes only links the source claim's group owns, never
+  a pair another workflow row executes too, withdraws the belief rows keyed on the link, and writes one
+  `workflows.plan_step_link_remove` audit row per link. Unchanged: a world-owned source claim (the writer's
+  group, as 120), who may edit a workflow, that by any other path only a link's owner retires it,
+  every edge with an evidence, synthesis or workflow end, `epigraph_edge_source_owned`, `writer_group_id`,
+  and every visibility. **No backfill**: no row is rewritten. Pinned by
+  `epigraph-db/tests/claim_link_source_owned_482.rs` and `workflow_plan_claim_link_482.rs`. **Deploy
+  order:** migrate, then the binary: a 482 binary's privatization apply and revert, and some workflow
+  edits, call the new functions (`42883` without them); an older binary on
+  a 482 database answers `LNK01` without its class and fails a whole document ingest that meets it.
+  Undo: `docs/runbooks/482-undo.sql`, after rolling the binaries back and BEFORE `455-undo.sql` and
+  `413-undo.sql`, which refuse (55000) while 482 stands. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

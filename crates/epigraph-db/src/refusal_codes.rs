@@ -178,6 +178,22 @@ pub const CLAIM_VERSIONS_FROZEN: &str = "CVF01";
 /// refusal of the name on the generic writers.
 pub const CORROBORATED_SOURCE_REFUSED: &str = "COR02";
 
+/// `LNK01: ` as `42501` (migration 482): a session inserted a link between two
+/// public claims whose SOURCE claim belongs to a group it does not write (the
+/// link would be that group's). Raised by a trigger any edge INSERT can reach,
+/// so it is answered for every caller as an authority refusal
+/// ([`Answer::Guard`]); [`DbError::is_source_claim_link_refusal`] names it for
+/// a batch writer that leaves out the one link and goes on.
+pub const SOURCE_CLAIM_LINK_REFUSED: &str = "LNK01";
+
+/// `WFO08: ` as `22023` (migrations 414, 435 and 482): a workflow edit asked
+/// the plan definers for a membership or a link they do not write (a claim
+/// outside the plan, or a new link in a relationship not on 482's list, which
+/// the text names with the accepted ones). The caller's payload to fix, so it
+/// is answered as an input refusal ([`Answer::Guard`]);
+/// [`DbError::is_plan_shape_refusal`] names it.
+pub const PLAN_SHAPE_REFUSED: &str = "WFO08";
+
 /// `AGS02: ` (migrations 356 and 370, SQLSTATE `55000`): the agent-scope
 /// guard and maintenance verbs refuse a scope row (a human or role node as
 /// the agent, a back-dated `valid_from`, a role attachment that is not live).
@@ -428,6 +444,16 @@ pub const REGISTRY: &[RefusalCode] = &[
     in_42501(CLAIM_VERSIONS_FROZEN, Answer::Guard(RefusalKind::Authority)),
     // Migration 438: the same for a CORROBORATED edge. Only as 42501.
     in_42501(CORROBORATED_SOURCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
+    // Migration 482: a link from a public claim of a group the session does
+    // not write, by any statement. Only as 42501.
+    in_42501(SOURCE_CLAIM_LINK_REFUSED, Answer::Guard(RefusalKind::Authority)),
+    // Migrations 414, 435 and 482: what the plan definers do not write. Only
+    // as 22023.
+    RefusalCode {
+        code: PLAN_SHAPE_REFUSED,
+        carrier: Carrier::Prefix { sqlstate: Some("22023") },
+        answer: Answer::Guard(RefusalKind::Input),
+    },
     // Migrations 356 and 370: the agent-scope guard's refusal, answered by
     // the operator CLI that calls the maintenance verbs (`agent-scopes`).
     prefix(AGENT_SCOPE_GUARD_REFUSED, Answer::Route),
@@ -519,7 +545,7 @@ impl Family {
 }
 
 /// The code `message` opens with, `"CODE: ..."`.
-fn message_code(message: &str) -> Option<&str> {
+pub(crate) fn message_code(message: &str) -> Option<&str> {
     message.split_once(": ").map(|(code, _)| code)
 }
 

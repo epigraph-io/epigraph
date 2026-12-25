@@ -3657,7 +3657,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "create_symmetric_if_absent_conn",
         "WRITE. `create_symmetric_if_absent` on a caller's connection, so a matcher promotion \
          writes its edge on the same transaction as the candidate's status flip \
-         (`MatchCandidateRepo::promote_if_pending`); the pool form delegates here. One \
+         (`MatchCandidateRepo::promote_if_pending_conn`); the pool form delegates here. One \
          INSERT ... WHERE NOT EXISTS (any-state dedup), authorised by edges_tenancy's WITH CHECK.",
     ),
     (
@@ -4036,6 +4036,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "edge_signature.rs",
         "insert_plan_members_by_definer_conn",
         "WRITE through migration 414's SECURITY DEFINER `epigraph_add_plan_member`: one public plan `executes` edge, attested at INSERT (the digest and v1 signature computed here, bound by the definer), re-made once over the stored row if the database rewrote a column. The definer re-checks the session principal's live workflow authority and stamps the plan's group; it returns only the row it wrote, so there is no read for a viewer to filter.",
+    ),
+    (
+        "edge_signature.rs",
+        "insert_plan_claim_link_by_definer_conn",
+        "WRITE through migration 482's SECURITY DEFINER `epigraph_add_plan_claim_link`: one link between two of a plan's own claims, attested at INSERT as above. The definer re-checks the session principal's live workflow authority and stamps the source claim's group; it returns only the row it wrote or the public link already there.",
+    ),
+    (
+        "edge.rs",
+        "remove_plan_step_link_conn",
+        "WRITE through migration 482's SECURITY DEFINER `epigraph_remove_plan_step_link`: the `step_follows` link a mid-chain `add_step` takes out. The definer re-checks the session principal's live workflow authority; it returns only how many links it removed.",
+    ),
+    (
+        "edge.rs",
+        "create_plan_claim_link_signed_conn",
+        "WRITE PATH. A workflow edit's chain link: the ordinary signed INSERT, or 482's definer where the source claim's group is not the session's. Its one read asks only whether the target is public, to choose between them.",
     ),
     (
         "edge.rs",
@@ -4971,6 +4986,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          returns the database clock so `get_neighborhood` and `patch_edge` judge an edge's \
          `valid_to` against the same clock `EDGE_IN_FORCE` and the BBA withdrawal compare it \
          with, on the read connection or the patch's own transaction.",
+    ),
+    (
+        "edge.rs",
+        "link_sources_not_written",
+        "READ, `claims`, of public rows only, keyed on the caller's own ids: it answers which of \
+         them belong to a group the SESSION does not write (migration 482, `LNK01`), the question \
+         the edges guard asks, so a viewer's readable groups would be the wrong set. Its caller, \
+         `decompose_claims`, passes the connection its writes are stamped on.",
     ),
     (
         "edge.rs",
