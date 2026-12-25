@@ -109,9 +109,10 @@ fn scope_authors_help_says_when_to_run_it_and_what_it_leaves_out() {
     }
 }
 
-/// The operator must read, before an apply, which binaries go live first.
+/// The operator must read, before an apply, which binaries go live first, when
+/// to run it and what to do after a batch failed.
 #[test]
-fn retire_repeated_edges_help_names_the_deploy_order() {
+fn retire_repeated_edges_help_names_the_deploy_order_and_the_rerun() {
     let out = Command::new(BIN)
         .args(["retire-repeated-edges", "--help"])
         .env_remove("DATABASE_URL")
@@ -119,11 +120,13 @@ fn retire_repeated_edges_help_names_the_deploy_order() {
         .expect("spawn epigraph-operator");
     let help = String::from_utf8_lossy(&out.stdout);
     let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        words.contains(
-            "Before the first `--apply`, every binary that writes edges (API, MCP, ingest) must \
-             run this build or a later one"
-        ),
-        "{help}"
-    );
+    for said in [
+        "Before the first `--apply`, every binary that writes edges (API, MCP, ingest) must run \
+         this build or a later one",
+        "Run it when supersessions are quiet",
+        "Exit 2 means the run stopped at a failed batch, which the output names; the batches before \
+         it stand. Take a new dry run and apply its list with a new manifest",
+    ] {
+        assert!(words.contains(said), "{said:?}\n{help}");
+    }
 }

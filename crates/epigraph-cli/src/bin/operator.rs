@@ -2242,7 +2242,10 @@ enum Command {
     /// `--apply` retires the ids of `--list`. Nothing is deleted. Before the
     /// first `--apply`, every binary that writes edges (API, MCP, ingest) must
     /// run this build or a later one: an older one does not record a fact again
-    /// once a row of it is retired. Reversed by
+    /// once a row of it is retired. Run it when supersessions are quiet: both
+    /// lock the same edges. Exit 2 means the run stopped at a failed batch,
+    /// which the output names; the batches before it stand. Take a new dry run
+    /// and apply its list with a new manifest; keep both manifests. Reversed by
     /// `reverse-repeated-edges --manifest`.
     RetireRepeatedEdges {
         /// A relationship, exactly as stored (repeatable): authored, AUTHORED,

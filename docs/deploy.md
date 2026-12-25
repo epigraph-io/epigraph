@@ -4038,6 +4038,11 @@ Such a build reads a retired repeat as history while its copy is in force; an
 older one counts the retired row, and a later ingest of that fact records
 nothing and reports no error. The dry run is safe at any time.
 
+Run the apply when supersessions are quiet: both lock the same edges. Exit 2
+means the run stopped at a failed batch, which the output names; the batches
+before it stand. Take a new dry run, apply its list with a new
+`--manifest-out`, and keep both manifests, because each reverses its own run.
+
 **`grant-role`: measure, then pick the variant.** The database decides which
 flags a grant needs, and a runbook cannot know in advance:
 
