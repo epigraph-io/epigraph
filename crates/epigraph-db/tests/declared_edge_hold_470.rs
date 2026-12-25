@@ -1725,6 +1725,7 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
         ("457", repo_file("docs/runbooks/457-undo.sql")),
         ("421", repo_file("docs/runbooks/421-undo.sql")),
         ("449", repo_file("docs/runbooks/449-undo.sql")),
+        ("491", repo_file("docs/runbooks/491-undo.sql")),
         ("420", repo_file("docs/runbooks/420-undo.sql")),
         ("413", repo_file("docs/runbooks/413-undo.sql")),
         ("406", repo_file("docs/runbooks/406-undo.sql")),
