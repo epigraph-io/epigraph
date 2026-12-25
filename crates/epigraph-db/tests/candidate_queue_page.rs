@@ -1,10 +1,11 @@
-//! The review queue read, page by page (backlog d24e7189; migration 492).
+//! The review queue read, page by page (backlog d24e7189; migrations 490, 492).
 //!
 //! `CandidateStateRepository::list_queue` pages candidate claims and edges
 //! together, oldest first. Pinned here: a walk returns every candidate once
 //! whatever the page size, rows created in the same instant included; `kind`
-//! narrows a page to one table; and the shipped statement's edge arm reads
-//! 492's partial index under `edges`' row security, in order, without a sort.
+//! narrows a page to one table; and each arm of the shipped statement reads
+//! its partial index (490's on `claims`, 492's on `edges`) under that table's
+//! row security, in order, without a sort.
 //! The plan is read under `SET ROLE epigraph_app`: on the superuser pool row
 //! security never applies.
 
@@ -130,8 +131,18 @@ async fn a_walk_returns_every_candidate_once_in_order(pool: PgPool) {
 /// the statement's keyset, order or literal state moved out of the arm.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_edge_arm_reads_492s_index_in_order_under_row_security(pool: PgPool) {
-    let (author, _) = fixture::seed_agent_with_group(&pool, "queue-plan").await;
-    let viewer = Viewer::resolve(&pool, author).await.expect("viewer");
+    arm_reads_its_index(&pool, CandidateKind::Edge, "idx_edges_candidate_queue").await;
+}
+
+/// The claims twin, on 490's index.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_claim_arm_reads_490s_index_in_order_under_row_security(pool: PgPool) {
+    arm_reads_its_index(&pool, CandidateKind::Claim, "idx_claims_candidate_queue").await;
+}
+
+async fn arm_reads_its_index(pool: &PgPool, kind: CandidateKind, index: &str) {
+    let (author, _) = fixture::seed_agent_with_group(pool, "queue-plan").await;
+    let viewer = Viewer::resolve(pool, author).await.expect("viewer");
     let mut conn = pool.acquire().await.expect("acquire");
     for stmt in ["SET ROLE epigraph_app", "SET enable_seqscan = off"] {
         sqlx::query(stmt)
@@ -143,11 +154,10 @@ async fn the_edge_arm_reads_492s_index_in_order_under_row_security(pool: PgPool)
         created_at: chrono::Utc::now(),
         id: Uuid::new_v4(),
     };
-    let kind = Some(CandidateKind::Edge);
     let (page, statements) = statement_log::capture(CandidateStateRepository::list_queue(
         &mut conn,
         &viewer,
-        kind,
+        Some(kind),
         Some(after),
         50,
     ))
@@ -168,15 +178,15 @@ async fn the_edge_arm_reads_492s_index_in_order_under_row_security(pool: PgPool)
         .bind(50_i64)
         .bind(after.created_at)
         .bind(after.id)
-        .bind("edge")
+        .bind(kind.as_str())
         .bind(viewer.group_bind().expect("a scoped viewer"))
         .fetch_all(&mut *conn)
         .await
         .expect("explain the queue's statement");
     let at = plan
         .iter()
-        .position(|l| l.contains("idx_edges_candidate_queue"))
-        .unwrap_or_else(|| panic!("492's index is not used:\n{}", plan.join("\n")));
+        .position(|l| l.contains(index))
+        .unwrap_or_else(|| panic!("{index} is not used:\n{}", plan.join("\n")));
     assert!(
         plan[at].contains("Index Scan using"),
         "an ordered index scan:\n{}",
