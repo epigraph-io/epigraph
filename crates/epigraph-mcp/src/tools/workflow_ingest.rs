@@ -231,6 +231,10 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
     // acts' alone.
     epigraph_ingest::common::schema::refuse_corroborated_relationships(&extraction.relationships)
         .map_err(invalid_params)?;
+    // A relation the registry enforces between other types cannot join two
+    // claims (backlog 0bd0d926).
+    epigraph_ingest::common::schema::refuse_wrong_typed_relationships(&extraction.relationships)
+        .map_err(invalid_params)?;
     // A relationship path that names no phase, step or operation would be
     // skipped by the plan builder without a word (backlog cb063a98).
     epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(
@@ -988,6 +992,10 @@ async fn ingest_goal_match(
     // Ownership spec P4: a `CORROBORATED` relationship is the re-assertion
     // acts' alone.
     epigraph_ingest::common::schema::refuse_corroborated_relationships(&extraction.relationships)
+        .map_err(invalid_params)?;
+    // A relation the registry enforces between other types cannot join two
+    // claims (backlog 0bd0d926).
+    epigraph_ingest::common::schema::refuse_wrong_typed_relationships(&extraction.relationships)
         .map_err(invalid_params)?;
     epigraph_ingest::common::schema::refuse_author_agent_ids(&extraction.source.authors)
         .map_err(invalid_params)?;

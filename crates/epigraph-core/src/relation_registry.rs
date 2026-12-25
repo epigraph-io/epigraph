@@ -2,7 +2,7 @@
 //! what it connects, whether it moves belief, its PROV-O term and whether it
 //! is a structural verb (backlog 0bd0d926).
 //!
-//! Migrations 416 and 438 mirror [`REGISTRY`] in `public.relation_registry` for
+//! Migrations 416, 438 and 500 mirror [`REGISTRY`] in `public.relation_registry` for
 //! future SQL readers (none reads it yet: 175 and 386 keep their own lists);
 //! `epigraph-db/tests/relation_registry_416.rs` fails when the two differ,
 //! and checks 386's belief movers against [`RelationSpec::moves_belief`] in
@@ -24,23 +24,31 @@
 //!   `based_on`, `associated_with`, `tests_hypothesis`. None moves belief or
 //!   mints a factor;
 //! * `CORROBORATED`, the act-only record of an agent re-asserting a claim
-//!   (migration 438). Registration describes it; it admits no writer.
+//!   (migration 438). Registration describes it; it admits no writer;
+//! * `OPERATED_BY` and `MANUFACTURED_BY`, between two agents (migration 500).
+//!   Two acts write `OPERATED_BY`: recording an operator link, and the MCP
+//!   server's auth-lineage edge from its own agent to an authenticated caller.
+//!
+//! `refines` and `derived_from` are not registered.
 //!
 //! An unregistered relationship is unconstrained: [`admits`] returns `true`
 //! and [`write_refusal`] returns `None` for it.
 //!
 //! # Enforcement
 //!
-//! * Writers: [`write_refusal`] refuses a wrong-typed edge for a relation
-//!   with [`RelationSpec::enforced_on_write`] set. It is set on the
-//!   relations this registry introduced (`used`, `based_on`), which had no
-//!   writer before it, and today only `POST /api/v1/edges` (the one writer
-//!   of either) calls it; and on `CORROBORATED`, whose endpoint types the
-//!   database enforces on every stamped session (migration 438, `COR02`).
+//! * Writers: [`check_write`] refuses a wrong-typed edge for a relation
+//!   with [`RelationSpec::enforced_on_write`] set, and names one of any other
+//!   registered relation for the writer to report. Every edge INSERT of
+//!   `epigraph-db`'s edge repository asks it (`epigraph_db`'s private
+//!   `relation_types` module, which also lists the writers outside it), so
+//!   the MCP tools, the ingests and the engine follow it; `POST
+//!   /api/v1/edges` asks [`write_refusal`] first, to answer before it looks
+//!   an endpoint up. Enforced today: every registered relation with typed ends
+//!   but `generated`, which is report-only. The endpoint types of
+//!   `CORROBORATED` are enforced by the database on every stamped session too
+//!   (migration 438, `COR02`).
 //!   `None` from [`write_refusal`] is not permission to write: an act-only
-//!   name is refused by `is_act_only_corroborated` first. A reused verb keeps its existing writers' shapes
-//!   until they are measured; the MCP and ingest writers do not consult the
-//!   registry yet.
+//!   name is refused by `is_act_only_corroborated` first.
 //! * Readers: only the PROV-O export (`epigraph_engine::export::prov`) drops
 //!   an edge [`admits`] refuses today, whether or not writes are enforced, so
 //!   a wrong-typed row already stored is not exported as the relation it
@@ -118,6 +126,17 @@ const EPISTEMIC: RelationSpec = RelationSpec {
     enforced_on_write: false,
 };
 
+/// A structural verb from one agent to another, with no PROV-O term.
+const BETWEEN_AGENTS: RelationSpec = RelationSpec {
+    name: "",
+    domain: Endpoint::OneOf(&["agent"]),
+    range: Endpoint::OneOf(&["agent"]),
+    moves_belief: false,
+    prov_term: None,
+    verb_event: true,
+    enforced_on_write: true,
+};
+
 /// Every registered relation, sorted by name.
 pub const REGISTRY: &[RelationSpec] = &[
     // Agent -> a claim it re-asserted without writing it. Being registered
@@ -133,6 +152,18 @@ pub const REGISTRY: &[RelationSpec] = &[
         verb_event: true,
         enforced_on_write: true,
     },
+    // Instrument agent -> the organization agent that made it.
+    RelationSpec {
+        name: crate::edge::relationships::MANUFACTURED_BY,
+        ..BETWEEN_AGENTS
+    },
+    // Software agent or instrument -> the person who operates it. Written
+    // when an operator link is recorded and as the MCP server's auth-lineage
+    // edge (`record_auth_lineage`); the edge routes refuse the name.
+    RelationSpec {
+        name: crate::edge::relationships::OPERATED_BY,
+        ..BETWEEN_AGENTS
+    },
     // Activity -> the agent it was carried out by or for. Written by the
     // literature ingest and the claim ingest as activity -> agent.
     RelationSpec {
@@ -142,7 +173,7 @@ pub const REGISTRY: &[RelationSpec] = &[
         moves_belief: false,
         prov_term: Some("prov:wasAssociatedWith"),
         verb_event: true,
-        enforced_on_write: false,
+        enforced_on_write: true,
     },
     // Artifact -> the artifact it was derived from (role: derivation). The
     // observation -> artifact form waits for the observation kind.
@@ -215,7 +246,7 @@ pub const REGISTRY: &[RelationSpec] = &[
         moves_belief: false,
         prov_term: None,
         verb_event: true,
-        enforced_on_write: false,
+        enforced_on_write: true,
     },
     // Activity or run -> an artifact it used, or the instrument agent it ran
     // on.
@@ -245,12 +276,26 @@ pub fn admits(relationship: &str, source_type: &str, target_type: &str) -> bool 
     lookup(relationship).is_none_or(|s| s.domain.admits(source_type) && s.range.admits(target_type))
 }
 
-/// Why a writer must refuse the edge `source_type -[relationship]-> target_type`,
-/// or `None` to accept it. Only a relation with
-/// [`RelationSpec::enforced_on_write`] is ever refused.
+/// What a writer does with an edge, by [`check_write`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteCheck {
+    /// The registry admits the edge, or does not register its relationship.
+    Admitted,
+    /// Outside the registry, for a relation not enforced on write yet: write
+    /// the edge and report the reason.
+    Reported(String),
+    /// Outside the registry, for a relation with
+    /// [`RelationSpec::enforced_on_write`]: write nothing.
+    Refused(String),
+}
+
+/// Whether a writer writes, writes and reports, or refuses the edge
+/// `source_type -[relationship]-> target_type`.
 #[must_use]
-pub fn write_refusal(relationship: &str, source_type: &str, target_type: &str) -> Option<String> {
-    let spec = lookup(relationship).filter(|s| s.enforced_on_write)?;
+pub fn check_write(relationship: &str, source_type: &str, target_type: &str) -> WriteCheck {
+    let Some(spec) = lookup(relationship) else {
+        return WriteCheck::Admitted;
+    };
     let end = |kind: &str, end: Endpoint, got: &str| {
         (!end.admits(got)).then(|| {
             format!(
@@ -260,7 +305,23 @@ pub fn write_refusal(relationship: &str, source_type: &str, target_type: &str) -
             )
         })
     };
-    end("source", spec.domain, source_type).or_else(|| end("target", spec.range, target_type))
+    match end("source", spec.domain, source_type).or_else(|| end("target", spec.range, target_type))
+    {
+        None => WriteCheck::Admitted,
+        Some(reason) if spec.enforced_on_write => WriteCheck::Refused(reason),
+        Some(reason) => WriteCheck::Reported(reason),
+    }
+}
+
+/// Why a writer must refuse the edge `source_type -[relationship]-> target_type`,
+/// or `None` to accept it. Only a relation with
+/// [`RelationSpec::enforced_on_write`] is ever refused.
+#[must_use]
+pub fn write_refusal(relationship: &str, source_type: &str, target_type: &str) -> Option<String> {
+    match check_write(relationship, source_type, target_type) {
+        WriteCheck::Refused(reason) => Some(reason),
+        WriteCheck::Admitted | WriteCheck::Reported(_) => None,
+    }
 }
 
 /// The relations that move belief.
@@ -356,11 +417,41 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_verb_is_read_typed_but_not_write_refused() {
-        assert!(!admits("associated_with", "claim", "claim"));
-        assert!(write_refusal("associated_with", "claim", "claim").is_none());
-        assert!(admits("associated_with", "activity", "agent"));
-        assert!(!admits("tests_hypothesis", "claim", "claim"));
+    fn a_wrong_typed_edge_is_refused_or_reported_by_the_specs_flag() {
+        for (rel, source, target) in [
+            ("used", "claim", "claim"),
+            ("based_on", "source_artifact", "claim"),
+            ("tests_hypothesis", "claim", "claim"),
+            ("associated_with", "claim", "agent"),
+            ("OPERATED_BY", "agent", "claim"),
+            ("MANUFACTURED_BY", "claim", "agent"),
+        ] {
+            assert!(matches!(
+                check_write(rel, source, target),
+                WriteCheck::Refused(_)
+            ));
+        }
+        let WriteCheck::Reported(reason) = check_write("generated", "evidence", "claim") else {
+            panic!("an unenforced relation is reported, not refused or passed over");
+        };
+        assert!(reason.contains("source of type activity"), "{reason}");
+        for (rel, source, target) in [
+            ("tests_hypothesis", "experiment", "claim"),
+            ("associated_with", "activity", "agent"),
+            ("OPERATED_BY", "agent", "agent"),
+            ("MANUFACTURED_BY", "agent", "agent"),
+            ("used", "activity", "agent"),
+            ("supports", "agent", "claim"),
+            ("refines", "claim", "evidence"),
+        ] {
+            assert_eq!(check_write(rel, source, target), WriteCheck::Admitted);
+        }
+    }
+
+    #[test]
+    fn generated_is_read_typed_but_not_write_refused() {
+        assert!(!admits("generated", "evidence", "claim"));
+        assert!(write_refusal("generated", "evidence", "claim").is_none());
         assert!(admits("generated", "span", "claim"));
     }
 
