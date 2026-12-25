@@ -172,7 +172,9 @@ pub async fn supersede_claim(
 ///    (`claims_tenancy`'s WITH CHECK: the stamp, the caller's own or the
 ///    borrowed server agent's, does not write the claim's owner group), with
 ///    the HTTP route's words ([`SUPERSEDE_GROUP_WRITE_REFUSED`]);
-/// 3. [`ClaimActRefusal::CodedDenial`] and [`ClaimActRefusal::Other`] through
+/// 3. the act's own [`epigraph_db::DbError::Refused`] (the claim is sealed, or
+///    already superseded) through [`crate::errors::refused`];
+/// 4. [`ClaimActRefusal::CodedDenial`] and [`ClaimActRefusal::Other`] through
 ///    [`crate::errors::db_caller_error`], which keeps a coded refusal's code,
 ///    names OPL01 / OPL02 / ROL01 and `WriteRefused` as denials, and keeps a
 ///    fault a fault.
@@ -296,7 +298,14 @@ fn claim_act_refusal(
             );
             caller_denial(SUPERSEDE_GROUP_WRITE_REFUSED.to_string())
         }
-        ClaimActRefusal::CodedDenial | ClaimActRefusal::Other => crate::errors::db_caller_error(e),
+        ClaimActRefusal::CodedDenial | ClaimActRefusal::Other => match e {
+            // The act's own refusal (a sealed claim, SEAL01; a claim already
+            // superseded) is the caller's to act on; HTTP answers it 409.
+            epigraph_db::DbError::Refused { kind, message } => {
+                crate::errors::refused(kind, message)
+            }
+            e => crate::errors::db_caller_error(e),
+        },
         ClaimActRefusal::DeployFault => internal_error(e),
     }
 }

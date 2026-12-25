@@ -2360,6 +2360,8 @@ pub async fn evolve_step(
         e @ (epigraph_db::DbError::InvalidData { .. } | epigraph_db::DbError::Conflict { .. }) => {
             ApiError::from(e)
         }
+        // `supersedes` on a sealed step (SEAL01): a 409 with its reason.
+        e @ epigraph_db::DbError::Refused { .. } => ApiError::from(e),
         // A `supersedes` parent whose retire changed no row (backlog
         // d34f5096): a denial, 403 as `From<DbError>` maps it, not a server
         // fault. Defensive: the claims tenancy policy refuses an unwritable

@@ -250,7 +250,9 @@ pub struct VersionHistoryResponse {
 ///   owning group (authorship alone is not enough) and lacks `claims:admin`
 /// - 404 Not Found: Claim does not exist, or the caller cannot read it (the two
 ///   are indistinguishable)
-/// - 409 Conflict: the claim is already superseded (operator ruling R-55)
+/// - 409 Conflict: the claim is already superseded (operator ruling R-55), or
+///   it is sealed (`SEAL01`): a sealed claim is superseded only by an encrypted
+///   successor, and this route stores its replacement in plaintext
 /// - 201 Created: New claim created successfully
 #[cfg(feature = "db")]
 #[utoipa::path(

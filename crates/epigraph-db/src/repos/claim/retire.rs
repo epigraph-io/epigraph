@@ -10,6 +10,47 @@
 
 use super::*;
 
+/// Refuse to supersede `claim` with a plaintext successor while it is current
+/// and sealed (it has a `claim_encryption` row): a sealed claim is superseded
+/// only by an encrypted successor, and neither act that calls this
+/// (`supersede_act_conn`, `evolve_step_conn`) stores one.
+///
+/// Runs under the claim's row lock and as its own statement: a seal locks the
+/// claim before it writes its row
+/// (`PrivatizationRepository::seal_claims_conn`), so one that committed first
+/// is seen here and one that comes later waits for the act. A claim that is
+/// not current is left to the act, which says so.
+///
+/// A session that may write the claim sees the row: row security shows it to
+/// the sealing group's members, and migration 232 keeps that group the claim's
+/// owner group.
+///
+/// # Errors
+/// `DbError::Refused` of kind `State`, its message opening with `SEAL01`.
+pub(super) async fn refuse_sealed_predecessor(
+    conn: &mut sqlx::PgConnection,
+    claim: Uuid,
+) -> Result<(), DbError> {
+    let sealed: bool = sqlx::query_scalar(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read guards the mutation it precedes, not a disclosure to a caller.
+        SELECT EXISTS (SELECT 1 FROM claims c JOIN claim_encryption e ON e.claim_id = c.id
+                        WHERE c.id = $1 AND c.is_current)"#,
+    )
+    .bind(claim)
+    .fetch_one(&mut *conn)
+    .await?;
+    if sealed {
+        return Err(DbError::Refused {
+            kind: crate::RefusalKind::State,
+            message: format!(
+                "SEAL01: claim {claim} is sealed, and a sealed claim is superseded only by an \
+                 encrypted successor; unseal it first"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// The agent that PERFORMS a supersession, and the write path it came through
 /// (backlog 73085534; ownership P3, backlog 3d02368f).
 ///
@@ -308,8 +349,11 @@ impl ClaimRepository {
     /// with no entity signer).
     ///
     /// # Errors
-    /// As [`Self::supersede_conn`], without its privilege requirement, and
-    /// `DbError::InvalidData` if a stored edge cannot be attested.
+    /// As [`Self::supersede_conn`], without its privilege requirement;
+    /// `DbError::InvalidData` if a stored edge cannot be attested; and
+    /// `DbError::Refused` of kind `State` (`SEAL01`) for a sealed claim, whose
+    /// replacement would be stored in plaintext ([`refuse_sealed_predecessor`]),
+    /// before anything is written.
     pub async fn supersede_act_conn(
         conn: &mut sqlx::PgConnection,
         key: Option<EdgeSigningKey<'_>>,
@@ -328,6 +372,7 @@ impl ClaimRepository {
             .bind(old_uuid)
             .execute(&mut *conn)
             .await?;
+        refuse_sealed_predecessor(&mut *conn, old_uuid).await?;
 
         // Retire the old claim and read the labels the replacement carries in
         // ONE statement. `AND is_current` is what makes two concurrent

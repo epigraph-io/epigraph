@@ -42,7 +42,7 @@ use epigraph_engine::admin_cascade::{CascadeCause, CascadeTrigger};
 use http_body_util::BodyExt;
 use sqlx::PgPool;
 use uuid::Uuid;
-use viewer_fixture::{database_url_for, downgraded_pool, seed_agent_with_group};
+use viewer_fixture::{database_url_for, downgraded_pool, seed_agent_with_group, seed_group_claim};
 
 /// `write_refused("claim")`'s words: the group-write denial both transports
 /// give a stamp that does not write the claim's group.
@@ -671,4 +671,81 @@ async fn a_rol01_supersede_is_a_coded_403(pool: PgPool) {
         .await
         .unwrap_or_else(|e| panic!("CONTROL: A now holds the role: {e:?}"));
     assert!(!is_current(&pool, claim).await, "CONTROL: it landed");
+}
+
+/// Seal `claim` under `group`'s epoch 0, as the superuser: the ciphertext row
+/// alone, the content left as it is, so what the act answers is that row.
+async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seal");
+}
+
+async fn unseal(pool: &PgPool, claim: Uuid) {
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(claim)
+        .execute(pool)
+        .await
+        .expect("unseal");
+}
+
+/// A sealed claim is superseded only by an encrypted successor, and this route
+/// stores plaintext: 409 `SEAL01` with nothing written, on the application
+/// role. A member who only reads the group keeps the authority 403. Once
+/// unsealed, the same writer supersedes the same claim, and a sealed claim
+/// that is no longer current keeps the "already superseded" answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claim_is_superseded_only_by_an_encrypted_successor(pool: PgPool) {
+    let (writer, group) = seed_agent_with_group(&pool, "seal-writer").await;
+    let (reader, _) = seed_agent_with_group(&pool, "seal-reader").await;
+    add_member(&pool, group, reader, "reader").await;
+    let claim = seed_group_claim(&pool, writer, group, "a sealed finding").await;
+    seal(&pool, claim, group).await;
+    let state = app_role_state(&pool).await;
+
+    let refused = http_supersede(&pool, &state, writer, &["claims:write"], claim)
+        .await
+        .expect_err("a sealed claim is not superseded in plaintext");
+    let (status, reason) = rendered(refused).await;
+    assert_eq!(status, 409, "{reason}");
+    assert!(
+        reason.starts_with("SEAL01: ") && reason.contains(&claim.to_string()),
+        "{reason}"
+    );
+    assert_nothing_written(&pool, claim, "sealed").await;
+
+    let refused = http_supersede(&pool, &state, reader, &["claims:write"], claim)
+        .await
+        .expect_err("a reader supersedes nothing");
+    let (status, reason) = rendered(refused).await;
+    assert_eq!(status, 403, "{reason}");
+    assert_nothing_written(&pool, claim, "sealed, a reader").await;
+
+    unseal(&pool, claim).await;
+    http_supersede(&pool, &state, writer, &["claims:write"], claim)
+        .await
+        .expect("control: the unsealed claim is superseded");
+    assert_eq!(successors(&pool, claim).await, 1);
+
+    seal(&pool, claim, group).await;
+    let refused = http_supersede(&pool, &state, writer, &["claims:write"], claim)
+        .await
+        .expect_err("already superseded");
+    let (status, reason) = rendered(refused).await;
+    assert_eq!(status, 409, "{reason}");
+    assert!(reason.contains("already been superseded"), "{reason}");
 }

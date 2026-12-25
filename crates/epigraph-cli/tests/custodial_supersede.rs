@@ -1511,3 +1511,53 @@ async fn a_successor_not_credited_to_the_custodian_rolls_the_act_back(pool: PgPo
     assert_eq!(deferred_count(&pool).await, deferred_before, "no deferral");
     assert!(acts(&pool).await.is_empty(), "no custodial record");
 }
+
+/// A sealed claim is superseded only by an encrypted successor, and this verb
+/// stores plaintext: refused (exit 1) with `SEAL01` and nothing written. The
+/// same run revises the claim once it is unsealed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claim_is_not_revised_in_plaintext(pool: PgPool) {
+    let (a, group) = fixture::seed_human_operator(&pool, "custodian-seal").await;
+    let assignment = fixture::make_custodian(&pool, a).await.to_string();
+    let claim = fixture::seed_group_claim(&pool, a, group, "a sealed finding").await;
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("seal");
+    let mut args = supersede_args(&claim.to_string(), &assignment, &a.to_string(), true);
+    args.push("--allow-owned".to_string());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let refused = run_op(&pool, &args).await;
+    assert_eq!(refused.code, 1, "{}", refused.show());
+    assert!(
+        refused.stderr.contains("SEAL01") && refused.stderr.contains("Nothing was changed"),
+        "{}",
+        refused.show()
+    );
+    assert!(current(&pool, claim).await, "nothing retired");
+    assert!(acts(&pool).await.is_empty(), "no act recorded");
+    assert_eq!(deferred_count(&pool).await, 0, "nothing deferred");
+
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(claim)
+        .execute(&pool)
+        .await
+        .expect("unseal");
+    let applied = run_op(&pool, &args).await;
+    assert_eq!(applied.code, 0, "control: unsealed: {}", applied.show());
+    assert!(!current(&pool, claim).await);
+}

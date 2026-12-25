@@ -727,3 +727,71 @@ async fn a_rol01_supersede_is_a_coded_invalid_request(pool: PgPool) {
         .unwrap_or_else(|e| panic!("CONTROL: A now holds the role: {e:?}"));
     assert!(!is_current(&pool, s.x_claim).await, "CONTROL: it landed");
 }
+
+/// Seal `claim` under `group`'s epoch 0, as the superuser: the ciphertext row
+/// alone, the content left as it is, so what the act answers is that row.
+async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seal");
+}
+
+async fn unseal(pool: &PgPool, claim: Uuid) {
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(claim)
+        .execute(pool)
+        .await
+        .expect("unseal");
+}
+
+/// A sealed claim is superseded only by an encrypted successor, and this tool
+/// stores plaintext: `INVALID_REQUEST`, kind `conflict`, code `SEAL01`, with
+/// nothing written, on the application role. Once unsealed, the same writer supersedes the
+/// same claim, and a sealed claim that is no longer current is "already
+/// superseded", the caller's error as well.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claim_is_superseded_only_by_an_encrypted_successor(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let (writer, group) = fixture::seed_agent_with_group(&pool, "seal-writer").await;
+    let claim = fixture::seed_group_claim(&pool, writer, group, "a sealed finding").await;
+    seal(&pool, claim, group).await;
+
+    let err = supersede_as(&pool, &server, writer, claim)
+        .await
+        .expect_err("a sealed claim is not superseded in plaintext");
+    assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert_eq!(
+        err.data,
+        Some(serde_json::json!({ "kind": "conflict", "code": "SEAL01" })),
+        "{err:?}"
+    );
+    assert!(err.message.contains(&claim.to_string()), "{err:?}");
+    assert_nothing_written(&pool, claim, "sealed").await;
+
+    unseal(&pool, claim).await;
+    supersede_as(&pool, &server, writer, claim)
+        .await
+        .expect("control: the unsealed claim is superseded");
+    assert_eq!(successors(&pool, claim).await, 1);
+
+    seal(&pool, claim, group).await;
+    let err = supersede_as(&pool, &server, writer, claim)
+        .await
+        .expect_err("already superseded");
+    assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert!(err.message.contains("already been superseded"), "{err:?}");
+}

@@ -2400,6 +2400,12 @@ refuses that agent's write to the group too, the call answers
 Supersede the claim as an agent that writes the group, or through the
 operator's audited `custodial-supersede` on the maintenance connection.
 
+**A sealed claim.** A sealed claim is superseded only by an encrypted
+successor, and this tool stores its replacement in plaintext, so it answers
+`INVALID_REQUEST` with `data.kind="conflict"` and `data.code="SEAL01"`, and
+nothing is written. Unseal the claim first. `evolve_step` with `supersedes`
+answers a sealed step the same way.
+
 `dependents` is computed on every path, whether the cascade was applied or
 deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`
 (a compound's cached belief folds its own BBAs), `truth_value` and the cached

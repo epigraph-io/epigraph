@@ -9329,6 +9329,9 @@ impl ClaimRepository {
     ///   parent's locked read does not return (row security hides it).
     /// - `DbError::Conflict` for `supersedes` on a parent that is no longer
     ///   current.
+    /// - `DbError::Refused` of kind `State` (`SEAL01`) for `supersedes` on a
+    ///   sealed parent, as in [`Self::supersede_act_conn`]. `revises`
+    ///   supersedes nothing and is not refused.
     /// - `DbError::WriteRefused` for `supersedes` when the retire of a parent
     ///   the locked read returned changed no row (for example a trigger
     ///   skipped it), and for either edge type when the lineage back-fill of
@@ -9418,6 +9421,8 @@ impl ClaimRepository {
             });
         }
         if edge_type == "supersedes" {
+            // Under the parent's row lock, taken by the read above.
+            retire::refuse_sealed_predecessor(&mut *tx, parent_uuid).await?;
             // Retire the predecessor BEFORE any other write (the lineage
             // back-fill, the successor, its edge), and refuse when the retire
             // changed nothing (backlog d34f5096). An UPDATE that changes no

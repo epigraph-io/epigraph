@@ -2788,6 +2788,11 @@ plaintext is one `pg_dump` away.
   plan cannot be reverted to `public` until every one of its items has been
   unsealed. A sealed claim can never be declassified: the database refuses it
   with `42501` and there is no override.
+- **A plaintext revision is refused.** `supersede_claim` (HTTP and MCP), the
+  operator's `custodial-supersede`, an external-identity import whose content
+  changed, and `evolve_step` with `supersedes` refuse a sealed claim with
+  `SEAL01` (HTTP 409) and write nothing: a sealed claim is superseded only by an
+  encrypted successor, and those paths store plaintext. Unseal the claim first.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored
   length so a one-byte and a two-hundred-byte plaintext are indistinguishable at
   `pad_to=256`; a nine-kilobyte one is still distinguishable from both.

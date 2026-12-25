@@ -3224,13 +3224,22 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          (nulling both vectors) and returns what the replacement inherits, then the replacement \
          INSERT, the `supersedes` edge and the actor's `AUTHORED` edge; authorised by \
          claims_tenancy's / edges_tenancy's USING and WITH CHECK. A row lock of the old claim \
-         runs first and returns nothing to the caller. Its one read runs only when \
+         runs first and returns nothing to the caller, then \
+         refuse_sealed_predecessor (its own entry). Its other read runs only when \
          that UPDATE matched no row: `SELECT is_current` of the old claim under the caller's \
          row security, to classify the refusal. No row is NotFound, so a claim the caller \
          cannot read refuses exactly as a missing one; a readable retired claim is the State \
          refusal (already superseded) and a readable current one is WriteRefused, both about \
          a row the caller can already read. It projects one boolean, never row content \
          (supersede_concurrency.rs pins all three).",
+    ),
+    (
+        "claim.rs",
+        "refuse_sealed_predecessor",
+        "WRITE path: one boolean, under the claim's row lock, on the transaction of the act that \
+         is about to supersede it (supersede_act_conn, evolve_step_conn): is the claim current \
+         and sealed. Read under the caller's row security, so it says nothing of a claim or a \
+         seal the caller cannot read.",
     ),
     (
         "claim.rs",
