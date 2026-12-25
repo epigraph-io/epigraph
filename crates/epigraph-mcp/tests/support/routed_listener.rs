@@ -23,7 +23,15 @@ pub async fn listener(pool: &PgPool) -> String {
         StreamableHttpServerConfig, StreamableHttpService,
     };
     use std::sync::Arc;
-    let scoped = crate::fixture::scoped_pool(pool).await;
+    // Both pools connect as the application role, so row security decides
+    // every read and write of the call.
+    let scoped = epigraph_db::ScopedPool::connect_downgraded_for_tests(
+        &crate::fixture::database_url_for(pool).await,
+        epigraph_db::SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
     let app = crate::fixture::downgraded_pool(pool, "epigraph_app").await;
     let revocation = Arc::new(epigraph_mcp::auth::DbAccessTokenRevocation::new(
         app.clone(),

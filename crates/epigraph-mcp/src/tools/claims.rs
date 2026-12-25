@@ -1505,9 +1505,9 @@ pub async fn update_with_evidence(
     // The claim ROW (its labels, its truth_value) is written under
     // `claims:write`, as on REST (PATCH /api/v1/claims/:id and .../labels),
     // over and above the tool's own `evidence:write`. Stdio carries no token
-    // and has no scope gate. Labels are refused here, before any write
-    // (`write_identity` below may provision the caller's group); the
-    // truth_value write is left out and reported.
+    // and has no scope gate. Labels are refused here, before anything of the
+    // request is resolved or written; the truth_value write is left out and
+    // reported.
     let may_write_claim = auth.is_none_or(|a| a.has_scope("claims:write"));
     if !params.labels.is_empty() && !may_write_claim {
         return Err(crate::errors::denied(

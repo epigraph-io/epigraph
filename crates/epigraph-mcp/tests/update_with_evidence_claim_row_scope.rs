@@ -85,20 +85,57 @@ async fn labels_without_claims_write_are_refused_before_any_write(pool: PgPool) 
     let claim = public_claim(&pool, owner, group).await;
     let before = stored(&pool, claim).await;
     let url = listener(&pool).await;
+    let evidence_only = token(owner, &["claims:read", "evidence:write"]);
+    let labelled = args(claim, "with labels", &["probe-label"]);
+    // The scope is asked before the rest of the request is looked at, the write
+    // identity included: a call that is also malformed gets the scope answer.
+    let mut malformed = labelled.clone();
+    malformed["evidence_type"] = "no-such-evidence-type".into();
 
-    let refused = call(
-        &url,
-        &token(owner, &["claims:read", "evidence:write"]),
-        "update_with_evidence",
-        args(claim, "with labels", &["probe-label"]),
-    )
-    .await;
+    for arguments in [labelled, malformed.clone()] {
+        let refused = call(&url, &evidence_only, "update_with_evidence", arguments).await;
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("requires scope 'claims:write' to add labels"),
+            "{refused}"
+        );
+        assert_eq!(stored(&pool, claim).await, before, "nothing written");
+    }
+
+    malformed["labels"] = serde_json::json!([]);
+    let refused = call(&url, &evidence_only, "update_with_evidence", malformed).await;
     let message = refused["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains("requires scope 'claims:write' to add labels"),
-        "{refused}"
+        message.contains("no-such-evidence-type"),
+        "CALIBRATION: past the check, the malformed part is what is refused: {refused}"
     );
-    assert_eq!(stored(&pool, claim).await, before, "nothing written");
+}
+
+/// The listener's writes run as the application role: row security makes
+/// another agent's evidence its own, and leaves the claim row to its owner,
+/// even with `claims:write`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_of_another_agent_keeps_its_row(pool: PgPool) {
+    let (owner, group) = fixture::seed_agent_with_group(&pool, "routed-evidence-owner").await;
+    let (other, _) = fixture::seed_agent_with_group(&pool, "routed-evidence-other").await;
+    let claim = public_claim(&pool, owner, group).await;
+    let before = stored(&pool, claim).await;
+    let url = listener(&pool).await;
+
+    let served = reply(
+        &call(
+            &url,
+            &token(other, &["claims:read", "claims:write", "evidence:write"]),
+            "update_with_evidence",
+            args(claim, "from another agent", &[]),
+        )
+        .await,
+    );
+    let after = stored(&pool, claim).await;
+    assert_eq!(served["evidence_owner"], "writer", "{served}");
+    assert_eq!(served["truth_written"], false, "{served}");
+    assert_eq!(after.truth_value, before.truth_value, "{served}");
+    assert_eq!(after.evidence, before.evidence + 1, "{served}");
 }
 
 /// Evidence the claim already holds is refused by name, with the scope or
