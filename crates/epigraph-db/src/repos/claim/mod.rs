@@ -20,7 +20,7 @@ mod retire;
 mod search;
 
 pub use retire::{SupersedeActor, SupersedeTool};
-pub use search::HybridCandidates;
+pub use search::{EmbeddingPage, HybridCandidates};
 
 /// A claim's cached `(belief, plausibility, open_world_mass)`, each NULL when
 /// never combined: what [`ClaimRepository::edge_source_interval`] returns.
@@ -4885,10 +4885,46 @@ impl ClaimRepository {
         since: Option<DateTime<Utc>>,
         scope: EmbeddingSeedScope,
     ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
-        let column = match dim {
-            1536 => "embedding",
-            3072 => "embedding_3072",
-            _ => {
+        Self::search_by_embedding_page_conn(
+            conn,
+            viewer,
+            None,
+            query_embedding_pgvector,
+            dim,
+            limit,
+            paper_doi_filter,
+            since,
+            scope,
+        )
+        .await
+        .map(|page| page.hits)
+    }
+
+    /// [`Self::search_by_embedding_since_conn`], or the same search over
+    /// `space`'s vectors when one is given (`dim` then selects nothing, and the
+    /// query vector must be from that space), returning the page together with
+    /// whether its exact retry timed out ([`EmbeddingPage`]), for a caller that
+    /// reports how complete the page is (backlog 8c511f13).
+    ///
+    /// # Errors
+    /// As [`Self::search_by_embedding_since`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_by_embedding_page_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        space: Option<&StoredSpace>,
+        query_embedding_pgvector: &str,
+        dim: u32,
+        limit: i64,
+        paper_doi_filter: Option<&str>,
+        since: Option<DateTime<Utc>>,
+        scope: EmbeddingSeedScope,
+    ) -> Result<EmbeddingPage, DbError> {
+        let source = match (space, dim) {
+            (Some(space), _) => VectorSource::Space(space),
+            (None, 1536) => VectorSource::Column("embedding"),
+            (None, 3072) => VectorSource::Column("embedding_3072"),
+            (None, _) => {
                 return Err(DbError::InvalidData {
                     reason: format!("unsupported centroid_dim: {dim} (must be 1536 or 3072)"),
                 });
@@ -4897,7 +4933,7 @@ impl ClaimRepository {
         Self::search_by_embedding_from(
             conn,
             viewer,
-            VectorSource::Column(column),
+            source,
             query_embedding_pgvector,
             limit,
             paper_doi_filter,
@@ -4907,36 +4943,7 @@ impl ClaimRepository {
         .await
     }
 
-    /// [`Self::search_by_embedding_since_conn`] over `space`'s vectors. The
-    /// query vector must be from the same space.
-    ///
-    /// # Errors
-    /// As [`Self::search_by_embedding_since`].
-    #[allow(clippy::too_many_arguments)]
-    pub async fn search_by_embedding_in_space_since_conn(
-        conn: &mut sqlx::PgConnection,
-        viewer: &crate::visibility::Viewer,
-        space: &StoredSpace,
-        query_embedding_pgvector: &str,
-        limit: i64,
-        paper_doi_filter: Option<&str>,
-        since: Option<DateTime<Utc>>,
-        scope: EmbeddingSeedScope,
-    ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
-        Self::search_by_embedding_from(
-            conn,
-            viewer,
-            VectorSource::Space(space),
-            query_embedding_pgvector,
-            limit,
-            paper_doi_filter,
-            since,
-            scope,
-        )
-        .await
-    }
-
-    /// The one flat kNN statement behind both, reading `source`.
+    /// The one flat kNN statement behind them all, reading `source`.
     #[allow(clippy::too_many_arguments)]
     async fn search_by_embedding_from(
         conn: &mut sqlx::PgConnection,
@@ -4947,7 +4954,7 @@ impl ClaimRepository {
         paper_doi_filter: Option<&str>,
         since: Option<DateTime<Utc>>,
         scope: EmbeddingSeedScope,
-    ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
+    ) -> Result<EmbeddingPage, DbError> {
         let (from, vector, present) = (
             source.relation_sql(),
             source.vector_sql(),
@@ -5055,10 +5062,20 @@ impl ClaimRepository {
             let mut tx = begin_exact_vector_scan(&mut *conn).await?;
             let retried = build!().fetch_all(&mut *tx).await;
             tx.rollback().await?;
-            return exact_retry_or_first_pass(retried, rows, "search_by_embedding_since_conn");
+            // Any error but the retry's timeout propagates below, so on the
+            // `Ok` path an error here means the first pass's rows came back.
+            let exact_retry_timed_out = retried.is_err();
+            let hits = exact_retry_or_first_pass(retried, rows, "search_by_embedding_since_conn")?;
+            return Ok(EmbeddingPage {
+                hits,
+                exact_retry_timed_out,
+            });
         }
 
-        Ok(rows)
+        Ok(EmbeddingPage {
+            hits: rows,
+            exact_retry_timed_out: false,
+        })
     }
 
     /// Search **current** claims by embedding similarity across **all levels**.
