@@ -4558,6 +4558,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          paper never merged or an unknown id. No row or content.",
     ),
     (
+        "paper.rs",
+        "requires_title",
+        "READ of `pg_catalog.pg_attribute` only: whether this database's `papers.title` is NOT \
+         NULL. Names no row of any table, so there is nothing to filter. Called \
+         by the operator's split-paper dry run.",
+    ),
+    (
         "agent.rs",
         "unlink_conn",
         "WRITE through migration 371's SECURITY DEFINER `epigraph_unlink_agent_identity` on the \
