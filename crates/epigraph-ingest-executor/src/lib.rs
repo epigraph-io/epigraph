@@ -51,7 +51,7 @@ pub use workflow::{
 };
 pub use workflow_match::{
     lineage_name_taken_conn, matching_workflow_conn, WorkflowGoalMatch, WorkflowGoalQuery,
-    STORE_WORKFLOW_MATCH_THRESHOLD,
+    MAX_CANDIDATES, STORE_WORKFLOW_MATCH_THRESHOLD,
 };
 pub use workflow_steps::{
     add_step, add_step_as, delete_step, AddStepResult, DeleteStepResult, StepOpError,

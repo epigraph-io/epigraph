@@ -11,7 +11,8 @@
 use epigraph_core::TenancyDecl;
 use epigraph_db::visibility::Viewer;
 use epigraph_ingest_executor::{
-    matching_workflow_conn, WorkflowGoalMatch, WorkflowGoalQuery, STORE_WORKFLOW_MATCH_THRESHOLD,
+    matching_workflow_conn, WorkflowGoalMatch, WorkflowGoalQuery, MAX_CANDIDATES,
+    STORE_WORKFLOW_MATCH_THRESHOLD,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -96,6 +97,19 @@ async fn stored(
 
 /// What storing `goal` under the unused name `new-plan` would match.
 async fn matched(pool: &PgPool, who: &Caller, goal: &str) -> Option<WorkflowGoalMatch> {
+    let mut tx = pool.begin().await.expect("begin");
+    let found = matched_on(&mut tx, pool, who, goal).await;
+    tx.rollback().await.expect("rollback");
+    found
+}
+
+/// [`matched`] on `conn`, with whatever `conn` has set.
+async fn matched_on(
+    conn: &mut sqlx::PgConnection,
+    pool: &PgPool,
+    who: &Caller,
+    goal: &str,
+) -> Option<WorkflowGoalMatch> {
     let viewer = Viewer::resolve(pool, who.agent).await.expect("viewer");
     let declared: TenancyDecl =
         serde_json::from_value::<epigraph_ingest::workflow::WorkflowTenancy>(serde_json::json!({
@@ -104,9 +118,8 @@ async fn matched(pool: &PgPool, who: &Caller, goal: &str) -> Option<WorkflowGoal
         }))
         .expect("tenancy")
         .decl();
-    let mut tx = pool.begin().await.expect("begin");
-    let found = matching_workflow_conn(
-        &mut tx,
+    matching_workflow_conn(
+        conn,
         &viewer,
         who.agent,
         Some(declared),
@@ -117,9 +130,7 @@ async fn matched(pool: &PgPool, who: &Caller, goal: &str) -> Option<WorkflowGoal
         },
     )
     .await
-    .expect("match");
-    tx.rollback().await.expect("rollback");
-    found
+    .expect("match")
 }
 
 /// One stored goal at similarity 0.99, one query: does it match?
@@ -281,4 +292,128 @@ async fn a_lineage_is_judged_by_the_hit_and_by_its_head(pool: PgPool) {
         found.is_none(),
         "matched through a goal with another number: {found:?}"
     );
+}
+
+/// `n` lineages of a numbered series, all at similarity 0.99.
+async fn stored_series(pool: &PgPool, who: &Caller, n: i64) {
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, visibility, \
+                                owner_group_id, goal_embedding) \
+         SELECT gen_random_uuid(), 'series-' || g, 0, 'Water plant ' || g, 'group', $1, \
+                $2::vector \
+           FROM generate_series(1, $3) g",
+    )
+    .bind(who.group)
+    .bind(epigraph_db::pgvector_literal(&vector_at(0.99)))
+    .bind(n)
+    .execute(pool)
+    .await
+    .expect("seed the series");
+}
+
+/// After [`MAX_CANDIDATES`] ruled-out candidates the answer is no match; one
+/// fewer, and the valid candidate behind them is found.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_match_beyond_the_candidate_bound_is_not_found(pool: PgPool) {
+    assert_eq!(MAX_CANDIDATES, 1000, "the documented bound");
+    let who = caller(&pool).await;
+    stored_series(&pool, &who, MAX_CANDIDATES).await;
+    let goal = "Give plant 5000 water";
+    let valid = stored(&pool, &who, "valid", 0, None, "Water plant 5000", 0.92).await;
+    let found = matched(&pool, &who, goal).await;
+    assert!(found.is_none(), "read past the bound: {found:?}");
+
+    sqlx::query("UPDATE workflows SET goal_embedding = NULL WHERE canonical_name = 'series-1'")
+        .execute(&pool)
+        .await
+        .expect("take one candidate out");
+    assert_eq!(
+        matched(&pool, &who, goal).await.map(|m| m.id),
+        Some(valid),
+        "the last candidate within the bound"
+    );
+}
+
+/// Scans of the vector index on `workflows.goal_embedding` in this
+/// transaction.
+async fn goal_index_scans(conn: &mut sqlx::PgConnection) -> i64 {
+    sqlx::query_scalar(
+        "SELECT pg_stat_get_xact_numscans('idx_workflows_goal_embedding'::regclass)::bigint",
+    )
+    .fetch_one(conn)
+    .await
+    .expect("index scan count")
+}
+
+/// The candidates are read exactly, not through the approximate vector index,
+/// on a table large enough for the planner to prefer that index, and even on
+/// a session that penalises every other plan. Nothing is left set on it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_match_never_reads_the_approximate_index(pool: PgPool) {
+    let who = caller(&pool).await;
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, visibility, \
+                                owner_group_id, goal_embedding) \
+         SELECT gen_random_uuid(), 'other-' || g, 0, 'Other plan ' || g, 'group', $1, \
+                ARRAY(SELECT (random() - 0.5 + 0 * g + 0 * d)::real \
+                        FROM generate_series(1, 1536) d)::vector \
+           FROM generate_series(1, 3000) g",
+    )
+    .bind(who.group)
+    .execute(&pool)
+    .await
+    .expect("seed unrelated plans");
+    let valid = stored(&pool, &who, "valid", 0, None, "Water 12 plants", 0.92).await;
+    sqlx::query("ANALYZE workflows")
+        .execute(&pool)
+        .await
+        .expect("analyze");
+
+    let nearest = format!(
+        "SELECT id FROM workflows WHERE goal_embedding IS NOT NULL \
+         ORDER BY goal_embedding <=> '{}'::vector LIMIT 10",
+        epigraph_db::pgvector_literal(&vector_at(1.0))
+    );
+    let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN (COSTS OFF) {nearest}"))
+        .fetch_all(&pool)
+        .await
+        .expect("explain");
+    assert!(
+        plan.iter()
+            .any(|l| l.contains("idx_workflows_goal_embedding")),
+        "calibration: the planner does not prefer the index here: {plan:?}"
+    );
+
+    let mut tx = pool.begin().await.expect("begin");
+    for setting in ["enable_seqscan", "enable_bitmapscan", "enable_sort"] {
+        sqlx::query(&format!("SET LOCAL {setting} = off"))
+            .execute(&mut *tx)
+            .await
+            .expect("penalise every other plan");
+    }
+    sqlx::query(&nearest)
+        .execute(&mut *tx)
+        .await
+        .expect("nearest");
+    let before = goal_index_scans(&mut tx).await;
+    assert!(before > 0, "calibration: an index scan is not counted");
+    let timeout = "SELECT current_setting('statement_timeout')";
+    let timeout_before: String = sqlx::query_scalar(timeout)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("timeout");
+
+    let found = matched_on(&mut tx, &pool, &who, "Give 12 plants water").await;
+    assert_eq!(found.map(|m| m.id), Some(valid));
+    assert_eq!(
+        goal_index_scans(&mut tx).await,
+        before,
+        "the match read the approximate index"
+    );
+    let timeout_after: String = sqlx::query_scalar(timeout)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("timeout");
+    assert_eq!(timeout_after, timeout_before, "the read left a setting");
+    tx.rollback().await.expect("rollback");
 }

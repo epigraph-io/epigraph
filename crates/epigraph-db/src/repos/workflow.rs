@@ -182,6 +182,15 @@ pub struct ScoredHierarchicalWorkflowRow {
     pub similarity: f64,
 }
 
+/// One row [`WorkflowRepository::goal_match_candidates`] returns.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct GoalMatchCandidate {
+    pub canonical_name: String,
+    pub goal: String,
+    /// `1 - cosine_distance` against the query embedding.
+    pub similarity: f64,
+}
+
 /// One workflow reference touching a workflow, as
 /// [`WorkflowRepository::references_of_conn`] reads it: the structural,
 /// belief-neutral `invokes`, `depends_on`, `related_to` (MCP
@@ -3199,6 +3208,64 @@ impl WorkflowRepository {
             );
         }
         Ok(rows)
+    }
+
+    /// The live workflow rows whose goal is at least `min_similarity` cosine
+    /// similar to the query, nearest first, at most `limit`: what the
+    /// store-time goal match considers (backlog b8dfc935).
+    ///
+    /// Exact at any table size. The distance of every readable row is computed
+    /// in a MATERIALIZED CTE that neither orders nor limits, so the IVFFlat
+    /// index on `goal_embedding` cannot serve it, whatever the planner's
+    /// settings; an approximate scan leaves out rows whose list it did not
+    /// read, and a missing row here is a missed match. The statement runs
+    /// under the exact scan's timeout ([`begin_bounded_scan`]), in a
+    /// transaction rolled back, so nothing is set on the caller's session. A
+    /// timeout is an error: there is no first pass to fall back to.
+    ///
+    /// Viewer-scoped on the `workflows` row, as
+    /// [`Self::search_hierarchical_by_embedding_scored`].
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] if the database query fails.
+    pub async fn goal_match_candidates(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        query_embedding_pgvector: &str,
+        min_truth: f64,
+        min_similarity: f64,
+        limit: i64,
+    ) -> Result<Vec<GoalMatchCandidate>, DbError> {
+        // `distance < 'NaN'`: a zero vector has no direction, and NaN sorts
+        // above every number.
+        let sql = viewer.splice(
+            "WITH scored AS MATERIALIZED ( \
+             SELECT w.id, w.canonical_name, w.goal, \
+                    (w.goal_embedding <=> $1::vector)::float8 AS distance \
+               FROM workflows w \
+              WHERE w.goal_embedding IS NOT NULL \
+                AND w.truth_value >= $2 \
+                AND w.retired_at IS NULL \
+                /* {VISIBILITY:w} */ ) \
+             SELECT canonical_name, goal, (1 - distance)::float8 AS similarity \
+               FROM scored \
+              WHERE distance < 'NaN'::float8 AND 1 - distance >= $3 \
+              ORDER BY distance, id \
+              LIMIT $4",
+            5,
+        );
+        let mut q = sqlx::query_as::<_, GoalMatchCandidate>(&sql)
+            .bind(query_embedding_pgvector)
+            .bind(min_truth)
+            .bind(min_similarity)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let mut tx = begin_bounded_scan(&mut *conn).await?;
+        let fetched = q.fetch_all(&mut *tx).await;
+        tx.rollback().await?;
+        Ok(fetched?)
     }
 
     /// [`Self::search_hierarchical_by_embedding_scored`] in `space`.
