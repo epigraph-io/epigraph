@@ -15,8 +15,10 @@
 //!
 //! This drives the sampler's exact composition — repo read → `Family`
 //! `get_or_create` → `.set()` → registry encode — against real rows. What it
-//! does NOT cover is the `tokio::spawn` + `interval` wrapper in
-//! `bin/server.rs`, which has no logic beyond the loop.
+//! does NOT run is the `tokio::spawn` + `interval` wrapper in
+//! `bin/server.rs`, which has no logic beyond the loop; that the loop calls
+//! each sampler is read from its source, in
+//! [`the_server_loop_calls_every_sampler`].
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -277,4 +279,204 @@ async fn the_sampler_invents_no_series_for_a_table_it_has_never_seen(pool: PgPoo
         series_lines(&scrape(&metrics)).is_empty(),
         "with no rows at all there must still be NO series, on any pass"
     );
+}
+
+// ===========================================================================
+// `epigraph_groups_reseal_required`: every group of the instance is counted,
+// and a count that was not taken is `-1`. Every sample below runs as the API's
+// own role, `epigraph_app`, with no principal stamped.
+// ===========================================================================
+
+/// An unstamped pool on the application role, checked to be one: a pool that
+/// silently kept the table owner's session would make these tests vacuous.
+async fn application_pool(pool: &PgPool) -> PgPool {
+    let app = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let (session, current, principal): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT session_user::text, current_user::text, \
+                NULLIF(current_setting('epigraph.principal_id', true), '')",
+    )
+    .fetch_one(&app)
+    .await
+    .expect("read the session");
+    assert_eq!(
+        (session.as_str(), current.as_str(), principal),
+        ("epigraph_app", "epigraph_app", None),
+        "CALIBRATION: the sampler's session is the unstamped application role"
+    );
+    app
+}
+
+/// Set `group`'s mark to `days` days ago, or clear it.
+async fn mark(pool: &PgPool, group: uuid::Uuid, days: Option<i32>) {
+    let n = sqlx::query(
+        "UPDATE groups SET reseal_required_at = now() - make_interval(days => $2) WHERE id = $1",
+    )
+    .bind(group)
+    .bind(days)
+    .execute(pool)
+    .await
+    .expect("mark the group")
+    .rows_affected();
+    assert_eq!(n, 1, "one group row marked");
+}
+
+/// The gauge as a scrape shows it.
+fn reseal_gauge(metrics: &Metrics) -> i64 {
+    let body = scrape(metrics);
+    let line = body
+        .lines()
+        .find(|l| l.starts_with("epigraph_groups_reseal_required "))
+        .unwrap_or_else(|| panic!("no epigraph_groups_reseal_required series in:\n{body}"));
+    line.rsplit(' ').next().unwrap().parse().expect("a number")
+}
+
+/// Two overdue groups of two different agents are both counted; a recent mark
+/// and an unmarked group are not; and the gauge comes down with the table.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reseal_gauge_counts_every_overdue_group_and_no_recent_one(pool: PgPool) {
+    let app = application_pool(&pool).await;
+    let metrics = Metrics::new();
+    let mut sampler = TenancyGaugeSampler::new();
+    let (_, overdue) = fixture::seed_agent_with_group(&pool, "overdue-a").await;
+    let (_, long_overdue) = fixture::seed_agent_with_group(&pool, "overdue-b").await;
+    let (_, recent) = fixture::seed_agent_with_group(&pool, "recent").await;
+    let (_, _unmarked) = fixture::seed_agent_with_group(&pool, "unmarked").await;
+    mark(&pool, overdue, Some(8)).await;
+    mark(&pool, long_overdue, Some(40)).await;
+    mark(&pool, recent, Some(6)).await;
+
+    assert_eq!(reseal_gauge(&metrics), -1, "not sampled yet");
+    sampler
+        .sample_reseal_required(&app, &metrics)
+        .await
+        .expect("sample");
+    assert_eq!(
+        reseal_gauge(&metrics),
+        2,
+        "both overdue groups are counted, whoever they belong to; the recent mark and the \
+         unmarked group are not"
+    );
+
+    mark(&pool, overdue, None).await;
+    mark(&pool, long_overdue, None).await;
+    sampler
+        .sample_reseal_required(&app, &metrics)
+        .await
+        .expect("sample");
+    assert_eq!(
+        reseal_gauge(&metrics),
+        0,
+        "a measured zero is exported as zero"
+    );
+}
+
+/// A failed read exports `-1`, not zero and not the previous value, and the
+/// next good sample puts the count back.
+///
+/// The read is broken by migration 498's undo, so this is also an API built
+/// with 498 on a database without it. The good sample first matters: the
+/// gauge starts at `-1`, so a fresh `Metrics` would show `-1` whatever the
+/// sampler did.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_reseal_read_exports_unknown_and_recovers(pool: PgPool) {
+    let app = application_pool(&pool).await;
+    let metrics = Metrics::new();
+    let mut sampler = TenancyGaugeSampler::new();
+    let (_, group) = fixture::seed_agent_with_group(&pool, "overdue").await;
+    mark(&pool, group, Some(8)).await;
+
+    sampler
+        .sample_reseal_required(&app, &metrics)
+        .await
+        .expect("sample");
+    assert_eq!(reseal_gauge(&metrics), 1, "CALIBRATION: a good sample");
+
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/498-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("undo 498");
+    sampler
+        .sample_reseal_required(&app, &metrics)
+        .await
+        .expect_err("the caller learns of the failure, to log it");
+    assert_eq!(
+        reseal_gauge(&metrics),
+        -1,
+        "a count that was not taken is unknown"
+    );
+
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/498_groups_reseal_overdue_count.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("re-apply 498");
+    sampler
+        .sample_reseal_required(&app, &metrics)
+        .await
+        .expect("sample");
+    assert_eq!(reseal_gauge(&metrics), 1, "the next good sample is shown");
+}
+
+/// A definer whose owner is not a member of the maintenance role returns no
+/// count: the gauge shows `-1` and the log says why.
+#[tracing_test::traced_test]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reseal_count_not_taken_is_exported_as_unknown_and_logged(pool: PgPool) {
+    let app = application_pool(&pool).await;
+    let metrics = Metrics::new();
+    let mut sampler = TenancyGaugeSampler::new();
+    let (_, group) = fixture::seed_agent_with_group(&pool, "overdue").await;
+    mark(&pool, group, Some(8)).await;
+    sampler
+        .sample_reseal_required(&app, &metrics)
+        .await
+        .expect("sample");
+    assert_eq!(reseal_gauge(&metrics), 1, "CALIBRATION: a good sample");
+    let warning = "epigraph_groups_reseal_overdue() returned no count";
+    assert!(
+        !logs_contain(warning),
+        "CALIBRATION: a good sample logs none"
+    );
+
+    // An owner that is not a member of `epigraph_maintenance`.
+    sqlx::query("ALTER FUNCTION public.epigraph_groups_reseal_overdue() OWNER TO epigraph_app")
+        .execute(&pool)
+        .await
+        .expect("re-own the definer");
+    sampler
+        .sample_reseal_required(&app, &metrics)
+        .await
+        .expect("an unmeasured count is an answer, not a failed read");
+    assert_eq!(
+        reseal_gauge(&metrics),
+        -1,
+        "a count that was not taken is unknown"
+    );
+    assert!(
+        logs_contain(warning),
+        "the sampler returns Ok here, so this warning is the only explanation of the -1"
+    );
+}
+
+/// The server's sampling loop calls all three samplers. A sampler nobody
+/// calls leaves its gauge at the start value, and no test above would notice.
+#[test]
+fn the_server_loop_calls_every_sampler() {
+    let code: String = include_str!("../src/bin/server.rs")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let (_, sampling) = code
+        .split_once("TenancyGaugeSampler::new();loop{ticker.tick().await;")
+        .expect("the sampling loop of bin/server.rs");
+    for call in [
+        "sampler.sample(&sampler_pool,&sampler_metrics).await",
+        "sampler.sample_reseal_required(&sampler_pool,&sampler_metrics).await",
+        "sampler.sample_canary(&canary_state,&sampler_metrics).await",
+    ] {
+        assert!(sampling.contains(call), "the loop no longer calls `{call}`");
+    }
 }

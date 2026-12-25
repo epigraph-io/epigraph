@@ -7894,6 +7894,18 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
+- **498**: `groups_reseal_overdue_count`. NEW definer `epigraph_groups_reseal_overdue()`: how many
+  groups of the instance have a `reseal_required_at` more than seven days old, the number the
+  `epigraph_groups_reseal_required` gauge shows. It counts every group and returns that one number:
+  no id, no per-group answer, and no argument (the seven days are in the body and do not depend on
+  session settings). It returns NULL, not a count, when its owner is not a member of
+  `epigraph_maintenance`; the gauge shows that, and a failed read, as `-1`. The NULL does not cover a
+  later change to the policies on `groups`. EXECUTE for `epigraph_app` only. No row is changed. Pinned by
+  `epigraph-db/tests/groups_reseal_overdue_498.rs` and `epigraph-api/tests/tenancy_gauge.rs`.
+  **Deploy order:** none; a new API below 498 serves and shows `-1`, an older API never calls it.
+  Undo: `docs/runbooks/498-undo.sql` (idempotent), in any order. **Validated on a throwaway database
+  when written.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
