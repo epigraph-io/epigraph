@@ -7900,12 +7900,14 @@ the commit that closes it. No block is open.
   whatever columns `source_artifacts` has: one without `agent_id` names no agent, and every other error
   is still raised. 475's body is edited in place, that one arm only; a body without the arm is refused
   (55000, nothing changed). `evidence_signature_requires_signer`, added NOT VALID where it is missing:
-  new and changed rows are checked, old rows are not read. On a database built from 001 only the
+  new and changed rows are checked, old rows are not read; a CHECK of that name with another rule is
+  refused (55000). On a database built from 001 only the
   function changes. No row is changed. A later migration that re-states the function starts from the
   body this one leaves (`md5(prosrc)` `f71658877ca57507c79c9f4e53cb898a`). Pinned by
   `epigraph-db/tests/older_tables_478.rs` and `epigraph-cli/tests/older_tables_verbs.rs`.
   **Deploy order:** BEFORE a binary that compares `edges.prov_type`. Undo: `docs/runbooks/478-undo.sql`
-  (leaves the column). **Validated on throwaway databases only.**
+  (leaves the column), after 494's undo and that of any later migration that re-states the function;
+  it refuses (55000) a body that is not 478's or 475's. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

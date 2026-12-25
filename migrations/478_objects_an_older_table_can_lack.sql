@@ -26,6 +26,8 @@
 --    every later INSERT and UPDATE is checked, old rows are neither read nor
 --    changed. An old row that breaks the rule can be deleted but not updated
 --    (23514), so count them first (docs/deploy.md, row 478).
+--    A CHECK of that name with another rule is refused (55000): the guarantee
+--    would be false, and the migrator's default log hides a WARNING.
 --    `evidence.signer_id` is ON DELETE SET NULL, so an agent that signed
 --    evidence cannot be deleted while the rule stands. No route, tool or
 --    operator verb deletes an agent, and a database built from 001 has always
@@ -40,8 +42,8 @@
 -- EXCLUSIVE on `evidence` and `edges`, each only if it changes, until this file
 -- commits. Both are catalog changes (no scan, no rewrite), so the time does not
 -- grow with the tables. Reads and writes queue behind the wait for a lock, at
--- most the 3 s `lock_timeout` for each; then the file fails, changes nothing
--- and can be run again at a quiet moment.
+-- most the 3 s `lock_timeout` for each; then the file fails and changes nothing.
+-- To retry, start the migrator again at a quiet moment.
 --
 -- DEPLOY: BEFORE a binary that compares `edges.prov_type`; an older binary does
 -- not read the column. UNDO: `docs/runbooks/478-undo.sql`.
@@ -51,11 +53,24 @@ SET LOCAL lock_timeout = '3s';
 -- 3. The evidence rule. First, so that the two locks are taken in the order in
 --    which a writer of both tables takes them.
 DO $$
+DECLARE
+    -- 001's rule as PostgreSQL prints it.
+    c_rule CONSTANT text := '(((signature IS NULL) AND (signer_id IS NULL)) OR '
+                            '((signature IS NOT NULL) AND (signer_id IS NOT NULL)))';
+    v_rule text;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
-                    WHERE c.conrelid = 'public.evidence'::regclass
-                      AND c.contype = 'c'
-                      AND c.conname = 'evidence_signature_requires_signer') THEN
+    SELECT pg_catalog.pg_get_expr(c.conbin, c.conrelid) INTO v_rule
+      FROM pg_catalog.pg_constraint c
+     WHERE c.conrelid = 'public.evidence'::regclass
+       AND c.contype = 'c'
+       AND c.conname = 'evidence_signature_requires_signer';
+    IF v_rule <> c_rule THEN
+        RAISE EXCEPTION '478: the CHECK evidence_signature_requires_signer on evidence states '
+                        'another rule: %; nothing was changed', v_rule
+            USING ERRCODE = '55000',
+                  HINT = 'Rename or drop that constraint, then start the migrator again.';
+    END IF;
+    IF v_rule IS NULL THEN
         ALTER TABLE public.evidence
             ADD CONSTRAINT evidence_signature_requires_signer
             CHECK (((signature IS NULL) AND (signer_id IS NULL))

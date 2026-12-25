@@ -85,6 +85,20 @@ async fn undo(pool: &PgPool) {
     exec(pool, &repo_file("docs/runbooks/478-undo.sql")).await;
 }
 
+/// The undo refuses with 55000. The file opens its own transaction, which the
+/// refusal leaves aborted.
+async fn undo_refuses(pool: &PgPool) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    let err = sqlx::raw_sql(&repo_file("docs/runbooks/478-undo.sql"))
+        .execute(&mut *conn)
+        .await;
+    assert_eq!(code(err), "55000");
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *conn)
+        .await
+        .expect("rollback");
+}
+
 /// `edges.prov_type`: type, NOT NULL, has a default.
 async fn column(pool: &PgPool) -> Option<(String, bool, bool)> {
     sqlx::query_as(
@@ -347,23 +361,68 @@ async fn a_later_body_is_edited_and_an_unknown_one_refused(pool: PgPool) {
     let err = migrate_to(&pool, 478).await.expect_err("an unknown body");
     assert!(err.to_string().contains("478: "), "{err}");
     assert_eq!(function(&pool).await, before);
-    let mut conn = pool.acquire().await.expect("acquire");
-    let err = sqlx::raw_sql(&repo_file("docs/runbooks/478-undo.sql"))
-        .execute(&mut *conn)
-        .await;
-    assert_eq!(code(err), "55000");
-    // The file opened its own transaction, which the refusal left aborted.
-    sqlx::raw_sql("ROLLBACK")
-        .execute(&mut *conn)
-        .await
-        .expect("rollback");
-    drop(conn);
+    undo_refuses(&pool).await;
     assert_eq!(function(&pool).await, before);
 
     exec(&pool, &def.replace("'a role node'", "'a role''s node'")).await;
     migrate_to(&pool, 478).await.expect("478 applies");
     let (body, _) = function(&pool).await;
     assert!(body.contains("'a role''s node'") && body.contains(") absent"));
+    // The later body holds 478's arm, and is still not 478's to undo.
+    undo_refuses(&pool).await;
+    assert_eq!(function(&pool).await.0, body);
+}
+
+/// The undo refuses before it drops anything: on an older database, where 478
+/// made the CHECK, a later body of the function keeps both.
+#[sqlx::test(migrations = false)]
+async fn the_undo_leaves_a_later_body_and_the_check_alone(pool: PgPool) {
+    older_database(&pool, 478).await;
+    let body_478: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('public.epigraph_agent_principal_reason(uuid)'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("definition");
+    let later = body_478.replace("'a role node'", "'a role''s node'");
+    assert_ne!(later, body_478, "PREMISE: a later body");
+    exec(&pool, &later).await;
+    let node = plain_node(&pool).await;
+    let before = (function(&pool).await, rule(&pool).await);
+    undo_refuses(&pool).await;
+    assert_eq!((function(&pool).await, rule(&pool).await), before);
+    assert_eq!(reason(&pool, node).await.expect("still answers"), None);
+
+    // The later migration's undo returns 478's body; then the file runs.
+    exec(&pool, &body_478).await;
+    undo(&pool).await;
+    assert_eq!(rule(&pool).await, None);
+}
+
+/// A CHECK that has the name and not the rule stops 478, which changes nothing.
+#[sqlx::test(migrations = false)]
+async fn a_check_of_that_name_with_another_rule_is_refused(pool: PgPool) {
+    older_database(&pool, 477).await;
+    exec(
+        &pool,
+        &format!("ALTER TABLE evidence ADD CONSTRAINT {RULE} CHECK (true)"),
+    )
+    .await;
+    let before = (function(&pool).await, rule(&pool).await);
+    let err = migrate_to(&pool, 478).await.expect_err("another rule");
+    assert!(
+        err.to_string().contains("states another rule: true"),
+        "{err}"
+    );
+    assert_eq!((function(&pool).await, rule(&pool).await), before);
+    assert_eq!(column(&pool).await, None);
+    exec(
+        &pool,
+        &format!("ALTER TABLE evidence DROP CONSTRAINT {RULE}"),
+    )
+    .await;
+    migrate_to(&pool, 478).await.expect("478 applies");
+    assert!(column(&pool).await.is_some());
 }
 
 /// Tables in use: 478 gives up after its 3 s `lock_timeout`, records and
