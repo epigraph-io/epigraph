@@ -1123,6 +1123,78 @@ async fn a_tenancy_other_than_group_or_public_is_refused(pool: PgPool) {
     );
 }
 
+/// Items of one workflow with the same text are one claim, so a step or phase
+/// repeated in a row, a step with its phase's text, and a relationship between
+/// two such items would each need an edge from a claim to itself. The payload
+/// is refused as the caller's, naming the items, with nothing written. A text
+/// repeated further apart still ingests, as one plan item.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_item_that_would_follow_itself_is_refused(pool: PgPool) {
+    let w = world(&pool).await;
+    let name = "acme-repeated-item";
+    let base = || extraction(name, 0, &[&[], &[], &[]]);
+    let step = |i: usize| json!(format!("{name} step {i}"));
+
+    let mut steps = base();
+    steps["phases"][0]["steps"][2]["compound"] = step(1);
+    let mut phases = base();
+    phases["phases"] = json!([phases["phases"][0], phases["phases"][0]]);
+    let mut own_phase = base();
+    own_phase["phases"][0]["steps"][1]["compound"] = own_phase["phases"][0]["summary"].clone();
+    let mut related = base();
+    related["phases"][0]["steps"][2]["compound"] = step(0);
+    related["relationships"] = json!([{
+        "source_path": "phases[0].steps[0]",
+        "target_path": "phases[0].steps[2]",
+        "relationship": "supports",
+    }]);
+    let before = row_counts(&pool).await;
+    for (what, body, named) in [
+        (
+            "step_follows",
+            steps,
+            ["phases[0].steps[1]", "phases[0].steps[2]"],
+        ),
+        ("phase_follows", phases, ["phases[0]", "phases[1]"]),
+        (
+            "decomposes_to",
+            own_phase,
+            ["phases[0]", "phases[0].steps[1]"],
+        ),
+        (
+            "supports",
+            related,
+            ["phases[0].steps[0]", "phases[0].steps[2]"],
+        ),
+    ] {
+        let expected = format!(
+            "{what} edge would join a claim to itself: {} and {}.",
+            named[0], named[1]
+        );
+        let (status, answer) = w.api.ingest(&token(w.h, WRITE_SCOPES), &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {answer}");
+        assert!(answer.to_string().contains(&expected), "{what}: {answer}");
+        let refused = stdio_ingest_refused(&w.c_server, mcp_params(body, Some(w.g))).await;
+        assert_eq!(
+            refused.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{what}: {refused:?}"
+        );
+        assert!(refused.message.contains(&expected), "{what}: {refused:?}");
+        assert_eq!(
+            row_counts(&pool).await,
+            before,
+            "{what}: something was written"
+        );
+    }
+
+    let mut apart = base();
+    apart["phases"][0]["steps"][2]["compound"] = step(0);
+    let out = w.api.ingest_ok(&token(w.h, WRITE_SCOPES), &apart).await;
+    let plan = plan_ids(&pool, uuid_of(&out["workflow_id"])).await;
+    assert_eq!(plan.len(), 3, "the phase and two distinct steps: {plan:?}");
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // reused_items
 // ─────────────────────────────────────────────────────────────────────────────

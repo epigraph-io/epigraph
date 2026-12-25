@@ -907,7 +907,8 @@ pub struct CreateAnalysisResponse {
 /// the caller's own group only.
 ///
 /// # Errors
-/// `404` for a concluded claim the caller cannot read, as for a missing one;
+/// `404` for a concluded claim or an input evidence the caller cannot read, as
+/// for a missing one;
 /// `403` when a concluded claim is private to a group the caller does not
 /// write.
 #[cfg(feature = "db")]
@@ -966,6 +967,22 @@ pub async fn create_analysis(
     let mut tx = state.write_as(&viewer, "create_analysis").await?;
     for claim_id in &claim_ids {
         require_readable_claim(&mut tx, &viewer, *claim_id).await?;
+    }
+    let readable = epigraph_db::EvidenceRepository::visible_ids(
+        &mut *tx,
+        &viewer,
+        &request.input_evidence_ids,
+    )
+    .await?;
+    if let Some(id) = request
+        .input_evidence_ids
+        .iter()
+        .find(|id| !readable.contains(id))
+    {
+        return Err(ApiError::NotFound {
+            entity: "Evidence".to_string(),
+            id: id.to_string(),
+        });
     }
     let analysis_id = AnalysisRepository::persist_bundle(
         &mut tx,

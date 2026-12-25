@@ -895,6 +895,11 @@ pub fn executor_caller_error(
         e @ epigraph_ingest_executor::IngestExecutorError::ConfidenceOutOfRange(_) => {
             invalid_params(format!("{context}: {e}"))
         }
+        // Two items with the same text where an edge would join them: the
+        // caller's payload error, naming the items.
+        e @ epigraph_ingest_executor::IngestExecutorError::RepeatedItem { .. } => {
+            invalid_params(format!("{context}: {e}"))
+        }
         // A generation-0 payload naming a parent it could never link
         // (backlog 26a436c6): the caller's payload error.
         e @ epigraph_ingest_executor::IngestExecutorError::GenerationZeroNamesParent { .. } => {
