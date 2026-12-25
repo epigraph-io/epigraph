@@ -11,6 +11,8 @@
 //! real ones. The drain runs as `drain_jobs` builds it, on a pool downgraded
 //! to `epigraph_maintenance`. The superuser fixture pool only seeds and reads.
 
+#[path = "fixtures/clustering_run.rs"]
+mod clustering_run;
 #[path = "../../epigraph-api/tests/privatization_fixture.rs"]
 mod fx;
 
@@ -62,10 +64,15 @@ fn operator(args: &[&str], dsn: &str) -> Run {
 
 /// A fresh NOSUPERUSER login in `epigraph_maintenance`: its DSN.
 async fn maintenance_login(pool: &PgPool) -> String {
+    login_in(pool, "epigraph_maintenance").await
+}
+
+/// A fresh login that is a member of `group_role` and nothing more.
+async fn login_in(pool: &PgPool, group_role: &str) -> String {
     let url = viewer_fixture::database_url_for(pool).await;
     let role = format!("priv_maint_{}", Uuid::new_v4().simple());
     sqlx::query(&format!(
-        "CREATE ROLE {role} LOGIN PASSWORD 'probe-only' NOSUPERUSER IN ROLE epigraph_maintenance"
+        "CREATE ROLE {role} LOGIN PASSWORD 'probe-only' NOSUPERUSER IN ROLE {group_role}"
     ))
     .execute(pool)
     .await
@@ -518,6 +525,234 @@ async fn the_centroid_pass_lists_by_default_and_deletes_only_as_the_table_owner(
         run_id.to_string()
     );
     assert_eq!(events[0]["deleted"][0]["cluster_id"], 0);
+}
+
+/// `clear-sealed-map-rows` (backlog 06cdffaa), for claims sealed before the
+/// seal did this itself: without `--apply` it reports on the maintenance login
+/// and writes nothing; a blank `--reason` is refused; as the table owner it
+/// replaces the labels of a run with a sealed member, a label whose source
+/// members cannot be told, and the sealed claim's neighbourhood name, deletes
+/// the sealed claim's graph rows, and writes one audit row that counts each; a
+/// label of the newest run, whose members are all readable, stays; a second
+/// run finds nothing.
+///
+/// Verified to fail: with the dry run routed to the clear, the label is
+/// already a placeholder after the first run; with the audit row's write
+/// removed, no `operator.sealed_map_rows_cleared` row exists; without
+/// `UNTRACED` the superseded run's label is neither reported nor replaced.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let sealed =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "sealed").await;
+    let beside =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "beside").await;
+    let other =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "other").await;
+    let newest_member =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "newest").await;
+    let run_id = clustering_run::run(&pool).await;
+    let (superseded, newest) = (Uuid::new_v4(), Uuid::new_v4());
+    for (claim, run, cluster) in [
+        (sealed, run_id, 0),
+        (beside, run_id, 0),
+        (other, run_id, 1),
+        (newest_member, newest, 0),
+    ] {
+        sqlx::query(
+            "INSERT INTO claim_clusters (claim_id, cluster_id, centroid_distance, \
+                second_centroid_dist, boundary_ratio, silhouette_score, cluster_run_id) \
+             VALUES ($1, $2, 0.1, 0.2, 0.5, 0.5, $3)",
+        )
+        .bind(claim)
+        .bind(cluster)
+        .bind(run)
+        .execute(&pool)
+        .await
+        .expect("seed the k-means membership");
+    }
+    sqlx::query(
+        "INSERT INTO cluster_labels (cluster_run_id, cluster_id, label, sample_count, created_at) \
+         VALUES ($1, 0, 'sealed; beside', 2, now() - interval '1 hour'), \
+                ($1, 1, 'other', 1, now() - interval '1 hour'), \
+                ($2, 0, 'Superseded Name', 1, now() - interval '2 hours'), \
+                ($3, 0, 'Newest Name', 1, now())",
+    )
+    .bind(run_id)
+    .bind(superseded)
+    .bind(newest)
+    .execute(&pool)
+    .await
+    .expect("seed the labels");
+    fx::encrypt_claim(&pool, sealed, world.target_group).await;
+    // Another team's map, which drew the claim while it was public.
+    let team: Uuid = sqlx::query_scalar(
+        "INSERT INTO groups (display_name, did_key, public_key, kind) \
+         VALUES ('map team', 'did:epigraph:team:map', $1, 'team') RETURNING id",
+    )
+    .bind(vec![0x37u8; 32])
+    .fetch_one(&pool)
+    .await
+    .expect("seed the map's team");
+    sqlx::query(
+        "WITH r AS (INSERT INTO atlas_map_runs (owner_group_id, visibility, finished_at, algo, \
+                        map_epoch, public_epoch, map_left_epoch, public_left_epoch, level_count) \
+                    VALUES ($1, 'group', now(), 'test', 0, 0, 0, 0, 1) RETURNING id), \
+              t AS (INSERT INTO claim_themes (label) VALUES ('atlas theme') RETURNING id) \
+         INSERT INTO atlas_map_levels (run_id, owner_group_id, visibility, hierarchy, group_id, \
+                                       theme_id, level, schema_version, payload) \
+         SELECT r.id, $1, 'group', 'meaning', gen_random_uuid(), t.id, 0, 1, $2 FROM r, t",
+    )
+    .bind(team)
+    .bind(
+        serde_json::json!({"kind": "leaf", "name": "Drawn", "needs_naming": false, "nodes": [
+            {"kind": "claim", "id": sealed, "label": "sealed"},
+            {"kind": "claim", "id": other, "label": "other"},
+        ]}),
+    )
+    .execute(&pool)
+    .await
+    .expect("seed the Atlas run");
+    // (the leaf's labels and its name, the map's departure counter)
+    let atlas = || async {
+        sqlx::query_as::<_, (serde_json::Value, i64)>(
+            "SELECT jsonb_path_query_array(l.payload, '$.nodes[*].label') \
+                      || jsonb_build_array(l.payload->'name'), \
+                    COALESCE((SELECT e.left_n FROM readable_set_epochs e \
+                               WHERE e.owner_group_id = l.owner_group_id), 0) \
+               FROM atlas_map_levels l",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("the Atlas leaf")
+    };
+    let atlas_before = atlas().await;
+
+    // (labels by name, neighbourhood name last; sealed claim's graph rows;
+    // everyone else's graph rows)
+    let state = || async {
+        let labels: Vec<String> = sqlx::query_scalar(
+            "SELECT label FROM (SELECT label, created_at, cluster_id FROM cluster_labels UNION ALL \
+               SELECT CASE WHEN label LIKE 'neighborhood-%' THEN 'neighborhood-' ELSE label END, \
+                      'infinity', 0 FROM graph_neighborhoods) l ORDER BY created_at, cluster_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("labels");
+        let (mine, rest): (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE claim_id = $1), count(*) FILTER (WHERE claim_id <> $1) \
+               FROM (SELECT claim_id FROM claim_cluster_membership UNION ALL \
+                     SELECT claim_id FROM claim_neighborhood_membership) m",
+        )
+        .bind(sealed)
+        .fetch_one(&pool)
+        .await
+        .expect("graph rows");
+        (labels, mine, rest)
+    };
+    let before = state().await;
+    assert_eq!(before.1, 2, "CALIBRATION: one row in each table");
+    let verb = |reason: &'static str, apply: bool| {
+        let mut args = vec!["privatization", "clear-sealed-map-rows", "--reason", reason];
+        if apply {
+            args.push("--apply");
+        }
+        args
+    };
+    let label_line = format!("SEALED-MEMBER-LABEL\trun={run_id}\tcluster=0");
+
+    let maint = maintenance_login(&pool).await;
+    let listed = operator(&verb(REASON, false), &maint);
+    assert_eq!(listed.code, 0, "{}", listed.show());
+    for line in [
+        label_line.as_str(),
+        &format!("SEALED-MEMBER-LABEL\trun={run_id}\tcluster=1"),
+        &format!("UNTRACED-LABEL\trun={superseded}\tcluster=0"),
+        "DRY RUN: found 2 cluster label(s)\n",
+        "DRY RUN: found 1 cluster label(s) whose source members cannot be told",
+        "DRY RUN: found 1 neighborhood label(s)",
+        "DRY RUN: found 1 claim_cluster_membership row(s)",
+        "DRY RUN: found 1 claim_neighborhood_membership row(s)",
+        "DRY RUN: found 1 Atlas document(s)",
+    ] {
+        assert!(listed.stdout.contains(line), "{line}: {}", listed.show());
+    }
+    let owner = viewer_fixture::database_url_for(&pool).await;
+    let blank = operator(&verb("  ", true), &owner);
+    assert_eq!(blank.code, 1, "{}", blank.show());
+    // A login that row security filters is refused, not answered in part.
+    let app = operator(&verb(REASON, false), &login_in(&pool, "epigraph_app").await);
+    assert_eq!(app.code, 1, "{}", app.show());
+    assert!(
+        app.show()
+            .contains("is not a member of epigraph_maintenance"),
+        "{}",
+        app.show()
+    );
+    assert_eq!(state().await, before, "nothing was written so far");
+    assert_eq!(atlas().await, atlas_before);
+
+    let cleared = operator(&verb(REASON, true), &owner);
+    assert_eq!(cleared.code, 0, "{}", cleared.show());
+    assert!(
+        cleared.stdout.contains(&format!("REPLACED {label_line}")),
+        "{}",
+        cleared.show()
+    );
+    assert_eq!(
+        state().await,
+        (
+            [
+                "cluster-0",
+                "cluster-0",
+                "cluster-1",
+                "Newest Name",
+                "neighborhood-"
+            ]
+            .map(String::from)
+            .to_vec(),
+            0,
+            before.2
+        ),
+        "the readable run's label and the other claims' graph rows stay"
+    );
+    assert_eq!(
+        atlas().await,
+        (
+            serde_json::json!(["(no text)", "other", null]),
+            atlas_before.1 + 1
+        )
+    );
+    let events: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT details FROM security_events WHERE event_type = $1")
+            .bind(epigraph_cli::operator::privatization::MAP_ROWS_EVENT)
+            .fetch_all(&pool)
+            .await
+            .expect("read the audit rows");
+    assert_eq!(events.len(), 1, "one audit row: {events:?}");
+    assert_eq!(events[0]["reason"], REASON);
+    assert_eq!(events[0]["labels_replaced"], 2);
+    assert_eq!(events[0]["untraced_labels_replaced"], 1);
+    assert_eq!(events[0]["neighborhood_labels_replaced"], 1);
+    assert_eq!(events[0]["atlas_levels_cleared"], 1);
+    assert_eq!(
+        events[0]["memberships_deleted"],
+        serde_json::json!({"claim_cluster_membership": 1, "claim_neighborhood_membership": 1})
+    );
+
+    let again = operator(&verb(REASON, false), &owner);
+    assert!(
+        again.stdout.contains("found 0 cluster label(s)\n")
+            && again.stdout.contains("found 0 cluster label(s) whose")
+            && again.stdout.contains("found 0 neighborhood label(s)")
+            && again.stdout.contains("found 0 claim_cluster_membership")
+            && again.stdout.contains("found 0 Atlas document(s)")
+            && again
+                .stdout
+                .contains("found 0 claim_neighborhood_membership"),
+        "{}",
+        again.show()
+    );
 }
 
 /// The revert verb's thresholds are the route's (`instance_authz`), which

@@ -285,6 +285,7 @@
 //!     epigraph-operator privatization revert --plan <uuid> --actor <uuid> --assignment <uuid> \
 //!         --reason TEXT [--apply --plan-digest b3:<hex>]
 //!     epigraph-operator privatization purge-sealed-centroids --reason TEXT [--apply]
+//!     epigraph-operator privatization clear-sealed-map-rows --reason TEXT [--apply]
 //!     epigraph-operator agent-scopes list --agent <uuid> [--include-revoked]
 //!     epigraph-operator agent-scopes grant --agent <uuid> --group <uuid> --class C [--class C ...] \
 //!         --reason TEXT [--valid-from <RFC3339>] [--valid-to <RFC3339>] \
@@ -845,8 +846,9 @@ enum Command {
     /// Recover a privatization plan (backlog bb682f72): `abort` a running or
     /// stranded one (`drain_jobs` exit 5), then `revert` it; or
     /// `purge-sealed-centroids`, the one-off pass for cluster centroids an
-    /// earlier seal left (backlog 06cdffaa). Each is a dry run without
-    /// `--apply`.
+    /// earlier seal left (backlog 06cdffaa); or `clear-sealed-map-rows`, the
+    /// same for cluster labels and map membership rows. Each is a dry run
+    /// without `--apply`.
     Privatization {
         #[command(subcommand)]
         action: PrivatizationAction,
@@ -2940,6 +2942,26 @@ enum PrivatizationAction {
         #[arg(long)]
         reason: String,
         /// Delete them. Without it, they are only listed.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// List (or, with `--apply`, replace with placeholders) the stored labels
+    /// of clustering runs that hold a sealed claim, the cluster labels whose
+    /// source members cannot be told, and the names of sealed claims' graph
+    /// neighbourhoods; and count (or delete) sealed claims' graph cluster and
+    /// neighbourhood membership rows and the stored Atlas documents that hold
+    /// a sealed claim's text, or a name in a run that drew one (`--apply` takes
+    /// both out; those maps are then served again after the next Atlas nightly,
+    /// which names them again). Each applied run replaces
+    /// every label of a run that holds a sealed claim, also a newer one:
+    /// relabel afterwards. The dry run needs the maintenance login; run
+    /// `--apply` as the table owner. An applied run writes one
+    /// `operator.sealed_map_rows_cleared` audit row.
+    ClearSealedMapRows {
+        /// Why; recorded in the audit row.
+        #[arg(long)]
+        reason: String,
+        /// Clear them. Without it, they are only reported.
         #[arg(long)]
         apply: bool,
     },
@@ -5129,6 +5151,33 @@ async fn main_inner() -> anyhow::Result<i32> {
                     if apply { "deleted" } else { "DRY RUN: found" },
                     rows.len()
                 );
+                Ok(0)
+            }
+            PrivatizationAction::ClearSealedMapRows { reason, apply } => {
+                let rows = privatization::clear_sealed_map_rows(&mut conn, apply, &reason).await?;
+                let done = if apply { "REPLACED " } else { "" };
+                for (kind, labels) in [
+                    ("SEALED-MEMBER-LABEL", &rows.labels),
+                    ("UNTRACED-LABEL", &rows.untraced_labels),
+                ] {
+                    for (run, cluster) in labels {
+                        println!("{done}{kind}\trun={run}\tcluster={cluster}");
+                    }
+                }
+                for id in &rows.neighborhoods {
+                    println!("{done}SEALED-MEMBER-NEIGHBORHOOD-LABEL\tneighborhood={id}");
+                }
+                let verb = if apply { "cleared" } else { "DRY RUN: found" };
+                println!("{verb} {} cluster label(s)", rows.labels.len());
+                println!(
+                    "{verb} {} cluster label(s) whose source members cannot be told",
+                    rows.untraced_labels.len()
+                );
+                println!("{verb} {} neighborhood label(s)", rows.neighborhoods.len());
+                for (table, n) in &rows.memberships {
+                    println!("{verb} {n} {table} row(s)");
+                }
+                println!("{verb} {} Atlas document(s)", rows.atlas_levels);
                 Ok(0)
             }
         },

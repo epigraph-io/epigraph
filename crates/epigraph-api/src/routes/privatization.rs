@@ -351,7 +351,8 @@ pub struct SideEffects {
 /// The tables a `mode='seal'` plan empties of rows, named in the preview.
 ///
 /// Kept beside [`SideEffects`] rather than aliased to the repo layer's
-/// `SEAL_DELETE_TABLES` and `SEAL_DELETE_EVIDENCE_TABLES`, because these are
+/// `SEAL_DELETE_TABLES`, `SEAL_DELETE_EVIDENCE_TABLES` and
+/// `seal_map_rows::SEAL_DELETE_MAP_TABLES`, because these are
 /// two different statements: those are what the mutation DOES, this one is what
 /// the operator is TOLD. A single shared constant would make them agree by
 /// construction and therefore stop saying anything about the consent surface.
@@ -374,6 +375,8 @@ pub const SEAL_DESTROYS: &[&str] = &[
     "experiment_triples",
     "evidence_embeddings",
     "claim_embeddings",
+    "claim_cluster_membership",
+    "claim_neighborhood_membership",
 ];
 
 /// The tables of [`SEAL_DESTROYS`] whose writer-owned rows a seal KEEPS, as the
@@ -406,7 +409,10 @@ pub const SEAL_BLANKS_RESOLUTIONS: &str = "every resolution claim about a sealed
 /// What a seal costs that a restrict does not.
 const SEAL_NOT_SERVER_REVERSIBLE: &str = "a seal is not server-reversible: the server holds no \
      key, so only a key-holding admin can unseal, and until every item is unsealed this plan \
-     cannot be reverted";
+     cannot be reverted. The stored cluster labels, graph neighbourhood names and Atlas map text \
+     made from a sealed claim are replaced with placeholders, with every name in the stored Atlas \
+     maps that drew it, which an unseal does not undo, and those maps and the group's are served \
+     again after their next nightly build";
 
 /// `counts` in the preview.
 #[derive(Serialize, Debug)]

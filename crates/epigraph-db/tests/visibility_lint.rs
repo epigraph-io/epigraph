@@ -4172,6 +4172,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "atlas_map.rs",
+        "lock_all_maps_for_publish",
+        "NO TENANT ROW READ. Takes lock_map_for_publish's lock for every `groups` row that can \
+         have a map, for a seal on the maintenance connection; it returns nothing.",
+    ),
+    (
+        "atlas_map.rs",
         "lock_map_for_build",
         "NO ROW READ. Takes the session-level `pg_advisory_lock` on the same key as \
          lock_map_for_publish, so an operator build and the nightly's publish of one map \
@@ -4349,6 +4355,53 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `epigraph-operator frame-belief-profile set`, which takes a connection so the write, \
          404's queued recompute and the read-back that refuses a write which queued nothing \
          share ONE transaction. No viewer filter to splice.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_labels_at_seal_conn",
+        "WRITE: replaces `cluster_labels.label`, a table with no tenancy column and no policy, with \
+         a placeholder for the clusters of the claims a seal just sealed. Called only by \
+         `seal_claims_conn` inside its maintenance transaction. It returns nothing; a viewer-filtered answer would leave the label of a cluster whose \
+         members the viewer cannot read.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_graph_rows_conn",
+        "WRITE: replaces the labels of sealed claims' `graph_neighborhoods` rows and DELETEs those \
+         claims' `claim_cluster_membership` and `claim_neighborhood_membership` rows; it returns \
+         neighbourhood ids and counts. Called by `seal_claims_conn`, \
+         bounded to the claims it sealed, and by `clear_sealed_conn`, both on the maintenance \
+         connection. Which rows go depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_text_conn",
+        "WRITE, through `clear_atlas_runs`, plus the maps' `readable_set_epochs` counters; it \
+         returns a count. Called by `seal_claims_conn`, bounded to the runs that drew the claims it \
+         sealed, and by `clear_sealed_conn`, both on the maintenance connection. Which runs go \
+         depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_runs",
+        "WRITE. Private body of `clear_atlas_text_conn` and `clear_atlas_run_since_conn`: replaces \
+         sealed nodes' labels and every name in the `atlas_map_levels` documents, and the naming \
+         record in `atlas_map_runs.params`, of runs that drew a sealed claim; it returns owner ids. \
+         Which runs go depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "find_sealed_conn",
+        "READ, corpus-wide maintenance enumerator behind the operator's dry run: `(run, cluster)` \
+         pairs of `cluster_labels` rows, `graph_neighborhoods` ids and two row counts, no text, \
+         no claim id. It has no caller \
+         to scope by, and must report exactly what `clear_sealed_conn` would clear.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_sealed_conn",
+        "WRITE: the operator's one-off pass under `--apply` on the maintenance DSN, over every sealed \
+         claim. It clears what `find_sealed_conn` reports and returns the same shape.",
     ),
 ];
 
@@ -7220,6 +7273,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "pool::read_statement_timeout",
             "pool::restore_statement_timeout",
         ],
+    ),
+    // write: the publisher's own unpublished run, cleared in the transaction that publishes it, for
+    // the claims `claim_encryption` holds, whoever asks. It returns nothing to the caller. The
+    // counter read before it takes the viewer.
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_run_since_conn",
+        &["Self::clear_atlas_runs"],
     ),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     (

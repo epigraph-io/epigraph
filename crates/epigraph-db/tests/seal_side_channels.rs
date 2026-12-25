@@ -38,11 +38,13 @@
 
 mod viewer_fixture;
 
+use epigraph_db::repos::atlas_map::{AtlasHierarchy, AtlasMap, LevelDoc, NewMapRun};
 use epigraph_db::repos::privatization::{
     seal_manifest_evidence_properties, split_unsealed_evidence_properties, PrivatizationRepository,
     SealCommitEvidence, SealCommitItem, SealCommitVersion, UnsealCommitEvidence, UnsealCommitItem,
     UnsealCommitVersion, SEALED_EVIDENCE_CONTENT_HASH_KEY,
 };
+use epigraph_db::AtlasMapRepository;
 use epigraph_privacy::{encryptor::FieldTag, pad, unpad};
 use sqlx::PgPool;
 use std::process::Command;
@@ -3460,4 +3462,544 @@ async fn the_one_off_pass_finds_and_deletes_centroids_left_by_an_earlier_seal(po
             .expect("the delete");
     assert_eq!(deleted, vec![(CLUSTER_RUN, 0)]);
     assert_eq!(clusters_with_a_centroid(&pool).await, vec![1]);
+}
+
+// =========================================================================
+// The claim map: stored cluster labels and membership rows (backlog 06cdffaa)
+// =========================================================================
+
+/// Store `label` for cluster `cluster` of clustering run `run`, written
+/// `minutes_ago` from `members` claims. A script writes a run's (or a split's)
+/// labels in one transaction, so labels written together share a time.
+async fn store_cluster_label(
+    pool: &PgPool,
+    (run, cluster): (Uuid, i32),
+    label: &str,
+    members: i32,
+    minutes_ago: i32,
+) {
+    sqlx::query(
+        "INSERT INTO cluster_labels (cluster_run_id, cluster_id, label, sample_count, created_at) \
+         VALUES ($1, $2, $3, $4, timestamptz '2026-01-01' - make_interval(mins => $5))",
+    )
+    .bind(run)
+    .bind(cluster)
+    .bind(label)
+    .bind(members)
+    .bind(minutes_ago)
+    .execute(pool)
+    .await
+    .expect("store the cluster label");
+}
+
+/// The labels of clustering run `run`, by cluster id.
+async fn cluster_labels(pool: &PgPool, run: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT label FROM cluster_labels WHERE cluster_run_id = $1 ORDER BY cluster_id",
+    )
+    .bind(run)
+    .fetch_all(pool)
+    .await
+    .expect("read the labels")
+}
+
+/// One graph run holding `claims` in one cluster and one neighbourhood.
+async fn place_on_map(pool: &PgPool, claims: &[Uuid]) {
+    let (run, cluster, hood) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO graph_cluster_runs (run_id, cluster_count) VALUES ($1, 1)")
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("seed the run");
+    sqlx::query("INSERT INTO graph_clusters (id, run_id, label, size) VALUES ($1, $2, 'all', 2)")
+        .bind(cluster)
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("seed the graph cluster");
+    sqlx::query(
+        "WITH t AS (INSERT INTO claim_themes (label) VALUES ('map theme') RETURNING id) \
+         INSERT INTO graph_neighborhoods (id, run_id, theme_id, label, size) \
+         SELECT $1, $2, t.id, 'all', 2 FROM t",
+    )
+    .bind(hood)
+    .bind(run)
+    .execute(pool)
+    .await
+    .expect("seed the neighbourhood");
+    for (table, column, to) in [
+        ("claim_cluster_membership", "cluster_id", cluster),
+        ("claim_neighborhood_membership", "neighborhood_id", hood),
+    ] {
+        sqlx::query(&format!(
+            "INSERT INTO {table} (claim_id, run_id, {column}) \
+             SELECT c, $2, $3 FROM unnest($1::uuid[]) c"
+        ))
+        .bind(claims)
+        .bind(run)
+        .bind(to)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("seed {table}: {e}"));
+    }
+}
+
+/// `claim`'s row counts in the graph map's two membership tables.
+async fn map_rows(pool: &PgPool, claim: Uuid) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM claim_cluster_membership WHERE claim_id = $1), \
+                (SELECT count(*) FROM claim_neighborhood_membership WHERE claim_id = $1)",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("count the map rows")
+}
+
+/// A seal replaces the stored label of every cluster the sealed claim belongs
+/// to (alone or beside an unsealed member) and of another cluster whose label
+/// quotes it; a label written with them whose members are all readable stays.
+///
+/// Verified to fail: without the seal's label step the first two survive; with
+/// `HAS_SEALED_MEMBER` requiring every member sealed, the mixed cluster's
+/// label survives; without `QUOTES_CLAIM`, the two quoting labels survive;
+/// matching the excerpt without its separators replaces the last one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_replaces_the_stored_labels_of_its_claims_clusters(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    // Longer than the 100 characters a label takes of a claim, and holding the
+    // label's own separator.
+    let text = format!("the alpha result; {}", "measured twice ".repeat(12));
+    let alone = seed_sealable_claim(&pool, &world, &text).await;
+    let beside = seed_sealable_claim(&pool, &world, "the beta result").await;
+    place_in_cluster(&pool, alone, 0).await;
+    let prefixed = seed_sealable_claim(&pool, &world, "DS: the epsilon result").await;
+    place_in_cluster(&pool, beside, 1).await;
+    for (content, cluster) in [("c1", 1), ("c2", 2), ("c3", 3), ("c4", 4), ("c5", 5)] {
+        let readable = seed_sealable_claim(&pool, &world, content).await;
+        place_in_cluster(&pool, readable, cluster).await;
+    }
+    let excerpt: String = text.chars().take(100).collect();
+    for (cluster, label, members) in [
+        (0, excerpt.clone(), 1),
+        (1, "beta and gamma results".into(), 2),
+        (
+            2,
+            format!("the gamma result; {excerpt}; the delta result"),
+            1,
+        ),
+        (3, "DS: the beta result; the delta result".into(), 1),
+        // Shares words with a sealed claim, quotes none.
+        (4, "the beta result of another study".into(), 1),
+        // The claim's own text starts with the script's prefix.
+        (5, "DS: the epsilon result; the delta result".into(), 1),
+    ] {
+        store_cluster_label(&pool, (CLUSTER_RUN, cluster), &label, members, 0).await;
+    }
+
+    let items = [
+        seal_payload(&pool, alone).await,
+        seal_payload(&pool, beside).await,
+        seal_payload(&pool, prefixed).await,
+    ];
+    assert_eq!(commit_seal(&pool, &world, &items).await.len(), 3);
+
+    assert_eq!(
+        cluster_labels(&pool, CLUSTER_RUN).await,
+        [
+            "cluster-0",
+            "cluster-1",
+            "cluster-2",
+            "cluster-3",
+            "the beta result of another study",
+            "cluster-5"
+        ],
+    );
+}
+
+/// A seal also replaces the labels whose source members `claim_clusters` no
+/// longer tells: those of a superseded run, of a cluster split since its label
+/// was written (whatever it still holds), and of a cluster with fewer members
+/// than its label records, or none. So does a name `refine_clusters.py` stored
+/// for a sibling of the sealed claim's cluster. Another label of the newest
+/// write whose members are all there and readable stays.
+///
+/// Verified to fail: without `UNTRACED` all three survive; without its "no
+/// newer label" half, the split parent's survives; without its member count,
+/// the short cluster's survives; without that count's floor of one, the empty
+/// cluster's; without the seal's `REFINED` arm, the refined sibling's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_replaces_the_labels_whose_source_members_cannot_be_told(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let sealed = seed_sealable_claim(&pool, &world, "moved by the split").await;
+    // Cluster 0 was split: `sealed` went to 10, one member stayed.
+    place_in_cluster(&pool, sealed, 10).await;
+    for (content, cluster) in [
+        ("stayed", 0),
+        ("s1", 11),
+        ("s2", 12),
+        ("s3", 12),
+        ("s4", 14),
+    ] {
+        let readable = seed_sealable_claim(&pool, &world, content).await;
+        place_in_cluster(&pool, readable, cluster).await;
+    }
+    // Names, as the LLM or the operator writes them: they quote no claim.
+    let superseded = Uuid::new_v4();
+    store_cluster_label(&pool, (superseded, 0), "Superseded Name", 1, 50).await;
+    // The assign phase refreshes `sample_count`, so the count alone looks whole.
+    store_cluster_label(&pool, (CLUSTER_RUN, 0), "Parent Name", 1, 40).await;
+    store_cluster_label(&pool, (CLUSTER_RUN, 10), "First Child", 1, 0).await;
+    store_cluster_label(&pool, (CLUSTER_RUN, 11), "Short Child", 2, 0).await;
+    store_cluster_label(&pool, (CLUSTER_RUN, 12), "Readable Child", 2, 0).await;
+    store_cluster_label(&pool, (CLUSTER_RUN, 13), "Empty Child", 0, 0).await;
+    store_cluster_label(&pool, (CLUSTER_RUN, 14), "Refined: Sibling", 1, 0).await;
+
+    let items = [seal_payload(&pool, sealed).await];
+    assert_eq!(commit_seal(&pool, &world, &items).await, vec![sealed]);
+
+    assert_eq!(cluster_labels(&pool, superseded).await, ["cluster-0"]);
+    assert_eq!(
+        cluster_labels(&pool, CLUSTER_RUN).await,
+        [
+            "cluster-0",
+            "cluster-10",
+            "cluster-11",
+            "Readable Child",
+            "cluster-13",
+            "cluster-14"
+        ],
+    );
+}
+
+/// A seal deletes the sealed claim's graph cluster and neighbourhood rows of
+/// EVERY run, and no other claim's (a claim sealed earlier included), and the
+/// name of each of its neighbourhoods becomes the placeholder; another
+/// neighbourhood keeps its name.
+///
+/// Verified to fail: without the seal's graph step both runs' rows stay;
+/// without its label statement the names stay; without the claim list on the
+/// DELETE the earlier claim's later rows go too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_takes_its_claims_off_the_graph_map(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let sealed = seed_sealable_claim(&pool, &world, "leaves the map").await;
+    let kept = seed_sealable_claim(&pool, &world, "stays on the map").await;
+    place_on_map(&pool, &[sealed, kept]).await;
+    place_on_map(&pool, &[sealed, kept]).await;
+    place_on_map(&pool, &[kept]).await;
+    assert_eq!(map_rows(&pool, sealed).await, (2, 2), "CALIBRATION");
+    // Sealed first, and placed by a run that read it before that.
+    let earlier = seed_sealable_claim(&pool, &world, "sealed before").await;
+    let items = [seal_payload(&pool, earlier).await];
+    assert_eq!(commit_seal(&pool, &world, &items).await, vec![earlier]);
+    place_on_map(&pool, &[earlier]).await;
+
+    let items = [seal_payload(&pool, sealed).await];
+    assert_eq!(commit_seal(&pool, &world, &items).await, vec![sealed]);
+    assert_eq!(map_rows(&pool, earlier).await, (1, 1));
+
+    assert_eq!(map_rows(&pool, sealed).await, (0, 0));
+    assert_eq!(map_rows(&pool, kept).await, (3, 3));
+    let named: Vec<(bool, i64)> = sqlx::query_as(
+        "SELECT h.label = 'all', count(*) FROM graph_neighborhoods h \
+          WHERE h.label = 'all' OR h.label = 'neighborhood-0' \
+          GROUP BY 1 ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the neighbourhood labels");
+    assert_eq!(named, [(false, 2), (true, 2)]);
+}
+
+/// The two documents of a stored Atlas run, by level: the theme's group and
+/// its one leaf, which draws `nodes` (`(kind, id, label)`). Every place that
+/// repeats a level's name holds `name`.
+fn atlas_docs(
+    leaf: Uuid,
+    nodes: &[(&str, Uuid, &str)],
+    name: Option<&str>,
+) -> [serde_json::Value; 2] {
+    let nodes: Vec<_> = nodes
+        .iter()
+        .map(|(kind, id, label)| serde_json::json!({"kind": kind, "id": id, "label": label}))
+        .collect();
+    let unnamed = name.is_none();
+    [
+        serde_json::json!({
+            "kind": "group", "name": name, "needs_naming": unnamed, "breadcrumbs": [],
+            "children": [{"id": leaf, "name": name, "needs_naming": unnamed, "x": 0.5}],
+            "targets": [{"level_id": leaf, "name": name}],
+        }),
+        serde_json::json!({
+            "kind": "leaf", "name": name, "needs_naming": unnamed, "nodes": nodes,
+            "breadcrumbs": [{"depth": 0, "name": name}],
+            "outgoing": [{"count": 2, "target": {"level_id": leaf, "name": name}}],
+        }),
+    ]
+}
+
+/// The name [`write_atlas_run`] gives every level.
+const ATLAS_NAME: &str = "Drawn secrets";
+
+/// Write a run of `map` with the [`atlas_docs`] of `nodes`, built at the
+/// counters as they are now.
+async fn write_atlas_run(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::Viewer,
+    map: AtlasMap,
+    (theme, leaf): (Uuid, Uuid),
+    nodes: &[(&str, Uuid, &str)],
+) -> Uuid {
+    let epochs = AtlasMapRepository::map_epochs(conn, viewer, map)
+        .await
+        .expect("map_epochs");
+    let run = NewMapRun {
+        map,
+        algo: "test-v1".into(),
+        params: serde_json::json!({"cap": 100, "naming": {"keys": {"meaning/x": "ab"}}}),
+        epochs,
+    };
+    let run = AtlasMapRepository::write_run(conn, &run)
+        .await
+        .expect("write_run");
+    let root = Uuid::new_v4();
+    let place = [(root, None, 0), (leaf, Some(root), 1)];
+    for ((group_id, parent_group_id, level), payload) in
+        place
+            .into_iter()
+            .zip(atlas_docs(leaf, nodes, Some(ATLAS_NAME)))
+    {
+        let doc = LevelDoc {
+            hierarchy: AtlasHierarchy::Meaning,
+            group_id,
+            parent_group_id,
+            theme_id: theme,
+            level,
+            schema_version: 1,
+            payload,
+        };
+        AtlasMapRepository::put_level(conn, run, &doc)
+            .await
+            .expect("put_level");
+    }
+    run
+}
+
+/// [`write_atlas_run`], committed, and finished if `finish`.
+async fn store_atlas_run(
+    pool: &PgPool,
+    map: AtlasMap,
+    at: (Uuid, Uuid),
+    nodes: &[(&str, Uuid, &str)],
+    finish: bool,
+) -> Uuid {
+    let (_scoped, system) = viewer_fixture::bypass(pool).await;
+    let mut tx = pool.begin().await.expect("begin the build");
+    let run = write_atlas_run(&mut tx, &system, map, at, nodes).await;
+    if finish {
+        AtlasMapRepository::finish_run(&mut tx, run)
+            .await
+            .expect("finish_run");
+    }
+    tx.commit().await.expect("commit the build");
+    run
+}
+
+/// A stored run: its documents by level, and whether it has a naming record.
+async fn stored_atlas_run(pool: &PgPool, run: Uuid) -> (Vec<serde_json::Value>, bool) {
+    let docs =
+        sqlx::query_scalar("SELECT payload FROM atlas_map_levels WHERE run_id = $1 ORDER BY level")
+            .bind(run)
+            .fetch_all(pool)
+            .await
+            .expect("the stored documents");
+    let params: serde_json::Value =
+        sqlx::query_scalar("SELECT params FROM atlas_map_runs WHERE id = $1")
+            .bind(run)
+            .fetch_one(pool)
+            .await
+            .expect("the run");
+    assert_eq!(params["cap"], 100);
+    (docs, params.get("naming").is_some())
+}
+
+/// The public counters, as a used database has them: a public row left once.
+async fn seed_public_counters(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO readable_set_epochs (owner_group_id, visibility, n, left_n, n_xact) \
+         VALUES ($1, 'public', 1, 1, pg_current_xact_id()) ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::nil())
+    .execute(pool)
+    .await
+    .expect("the public counters");
+}
+
+/// The run the map's readers get the leaf from now, and whether it may be
+/// served: the routes refuse a run that `nothing_left` does not hold for.
+async fn served_atlas_run(pool: &PgPool, map: AtlasMap, leaf: Uuid) -> (Uuid, bool) {
+    let (_scoped, system) = viewer_fixture::bypass(pool).await;
+    let mut conn = pool.acquire().await.expect("connection");
+    let level = AtlasMapRepository::level_for_viewer(
+        &mut conn,
+        &system,
+        map,
+        AtlasHierarchy::Meaning,
+        leaf,
+    )
+    .await
+    .expect("level_for_viewer")
+    .expect("the map has a finished run");
+    (level.run_id, level.nothing_left)
+}
+
+/// After a seal no run built before it that drew the claim is served: not the
+/// latest, not an older one, not one that was still building, and not another
+/// team's (which drew the claim while it was public). Those documents keep no
+/// text of the claim or its evidence and no name, and the runs no naming
+/// record; the other nodes keep their text. A run built after the seal is
+/// served, and a map that never drew the claim is untouched.
+///
+/// Verified to fail: without the seal's Atlas step the runs stay served with
+/// the text; without its counter statement the texts go and the runs stay
+/// served; without the evidence half the evidence label stays; limited to the
+/// sealing group's maps the other team's run keeps the text; each place a name
+/// is repeated is compared.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_takes_its_claims_text_out_of_the_stored_atlas_maps(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let sealed = seed_sealable_claim(&pool, &world, "the drawn secret").await;
+    let kept = seed_sealable_claim(&pool, &world, "drawn and readable").await;
+    let evidence: Uuid = sqlx::query_scalar("SELECT id FROM evidence WHERE claim_id = $1")
+        .bind(sealed)
+        .fetch_one(&pool)
+        .await
+        .expect("the claim's evidence");
+    seed_public_counters(&pool).await;
+    let at = (seed_theme(&pool, "atlas theme").await, Uuid::new_v4());
+    let sibling = AtlasMap::Team(seed_sibling_group(&pool, &world).await);
+    let map = AtlasMap::Team(world.group);
+    let nodes = [
+        ("claim", kept, "drawn and readable"),
+        ("claim", sealed, "the drawn secret"),
+        ("evidence", evidence, "the drawn secret"),
+    ];
+    let older = store_atlas_run(&pool, map, at, &nodes, true).await;
+    let latest = store_atlas_run(&pool, map, at, &nodes, true).await;
+    let building = store_atlas_run(&pool, map, at, &nodes, false).await;
+    let others = store_atlas_run(&pool, sibling, at, &nodes[1..2], true).await;
+    let public = store_atlas_run(&pool, AtlasMap::Public, at, &nodes[..1], true).await;
+    assert_eq!(served_atlas_run(&pool, map, at.1).await, (latest, true));
+    assert_eq!(served_atlas_run(&pool, sibling, at.1).await, (others, true));
+
+    let items = [seal_payload(&pool, sealed).await];
+    assert_eq!(commit_seal(&pool, &world, &items).await, vec![sealed]);
+
+    let gone = [
+        nodes[0],
+        ("claim", sealed, "(no text)"),
+        ("evidence", evidence, "(no text)"),
+    ];
+    for run in [older, latest, building] {
+        assert_eq!(
+            stored_atlas_run(&pool, run).await,
+            (atlas_docs(at.1, &gone, None).to_vec(), false)
+        );
+    }
+    assert_eq!(
+        stored_atlas_run(&pool, others).await,
+        (atlas_docs(at.1, &gone[1..2], None).to_vec(), false)
+    );
+    assert_eq!(
+        stored_atlas_run(&pool, public).await,
+        (
+            atlas_docs(at.1, &nodes[..1], Some(ATLAS_NAME)).to_vec(),
+            true
+        )
+    );
+
+    let delete = |run: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.expect("connection");
+            AtlasMapRepository::delete_run(&mut conn, map, run)
+                .await
+                .expect("delete_run")
+        }
+    };
+    assert_eq!(served_atlas_run(&pool, map, at.1).await, (latest, false));
+    assert_eq!(delete(latest).await, 1);
+    assert_eq!(served_atlas_run(&pool, map, at.1).await, (older, false));
+    let mut conn = pool.acquire().await.expect("connection");
+    AtlasMapRepository::finish_run(&mut conn, building)
+        .await
+        .expect("the build finishes after the seal");
+    drop(conn);
+    assert_eq!(served_atlas_run(&pool, map, at.1).await, (building, false));
+
+    assert_eq!(
+        served_atlas_run(&pool, sibling, at.1).await,
+        (others, false)
+    );
+    assert_eq!(
+        served_atlas_run(&pool, AtlasMap::Public, at.1).await,
+        (public, true)
+    );
+    let next = store_atlas_run(&pool, map, at, &nodes[..1], true).await;
+    assert_eq!(served_atlas_run(&pool, map, at.1).await, (next, true));
+}
+
+/// A seal waits for a run of any map that is being published, and then clears
+/// it: here another team's, whose write began first and commits while the seal
+/// waits for that map's publish lock.
+///
+/// Verified to fail: without the lock the seal ends first and the published
+/// run keeps the text and the names.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_waits_for_a_map_that_is_being_published(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let sealed = seed_sealable_claim(&pool, &world, "the drawn secret").await;
+    seed_public_counters(&pool).await;
+    let at = (seed_theme(&pool, "atlas theme").await, Uuid::new_v4());
+    let map = AtlasMap::Team(seed_sibling_group(&pool, &world).await);
+    let items = [seal_payload(&pool, sealed).await];
+
+    let (_scoped, system) = viewer_fixture::bypass(&pool).await;
+    let mut tx = pool.begin().await.expect("begin the publish");
+    AtlasMapRepository::lock_map_for_publish(&mut tx, map)
+        .await
+        .expect("the publish lock");
+    let nodes = [("claim", sealed, "the drawn secret")];
+    let run = write_atlas_run(&mut tx, &system, map, at, &nodes).await;
+    AtlasMapRepository::finish_run(&mut tx, run)
+        .await
+        .expect("finish_run");
+    let publish = async {
+        for _ in 0..600 {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                   WHERE locktype = 'advisory' AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("pg_locks");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tx.commit().await.expect("commit the publish");
+    };
+    let (committed, ()) = tokio::join!(commit_seal(&pool, &world, &items), publish);
+    assert_eq!(committed, vec![sealed]);
+    assert_eq!(
+        stored_atlas_run(&pool, run).await,
+        (
+            atlas_docs(at.1, &[("claim", sealed, "(no text)")], None).to_vec(),
+            false
+        )
+    );
+    assert_eq!(served_atlas_run(&pool, map, at.1).await, (run, false));
 }

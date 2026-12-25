@@ -12,6 +12,7 @@ use epigraph_db::repos::atlas_leaf::{
 };
 use epigraph_db::repos::atlas_map::{AtlasHierarchy, AtlasMap, LevelDoc, MapEpochs, NewMapRun};
 use epigraph_db::repos::atlas_naming::{FinishedRun, RunLevel};
+use epigraph_db::repos::seal_map_rows::SealMapRowsRepository;
 use epigraph_db::{
     AtlasFlowRepository, AtlasMapRepository, AtlasMeaningRepository, AtlasNamingRepository,
     ClaimThemeRepository, Viewer,
@@ -1054,6 +1055,7 @@ pub async fn night_for_map(
         set_run_id(doc, run_id);
         AtlasMapRepository::put_level(&mut tx, run_id, &level_doc(doc)?).await?;
     }
+    SealMapRowsRepository::clear_atlas_run_since_conn(&mut tx, viewer, map, run_id, epochs).await?;
     AtlasMapRepository::finish_run(&mut tx, run_id).await?;
     let pruned = AtlasMapRepository::prune_runs(&mut tx, map, opts.keep_runs).await?;
     tx.commit().await.context("commit the run")?;
