@@ -5,7 +5,8 @@
 //! belief, so it is loaded with no belief and after every non-compound, while
 //! it stays in the claim set the reasoning engine reads for structure.
 //!
-//! The last test runs the binary: it reasons over the edges in force.
+//! The last two tests run the binary: it reasons over the edges in force, and
+//! its counts are the graph's.
 
 mod viewer_fixture;
 
@@ -107,7 +108,7 @@ async fn a_compound_is_loaded_with_no_belief_and_after_the_atoms(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_report_reads_the_edges_in_force(pool: PgPool) {
+async fn the_report_reads_the_edges_in_force_and_counts_every_isolated_claim(pool: PgPool) {
     let agent = agent(&pool).await;
     let target = claim(&pool, agent, "target", 0.5).await;
     let supporter = claim(&pool, agent, "supporter", 0.6).await;
@@ -118,10 +119,34 @@ async fn the_report_reads_the_edges_in_force(pool: PgPool) {
     let closed = report(&pool).await;
     assert!(closed.contains("Loaded 1 edges"), "{closed}");
     assert!(closed.contains("No contradictions detected."), "{closed}");
+    // Everything but the supporter and its target has no edge in force.
+    let claims: i64 = sqlx::query_scalar("SELECT count(*) FROM claims")
+        .fetch_one(&pool)
+        .await
+        .expect("count claims");
+    let isolated = |n: i64| format!("  + {n} isolated claim(s) (no edges)\n");
+    assert!(closed.contains(&isolated(claims - 2)), "{closed}");
 
     // An end still ahead is in force: the same pair now contradicts.
     edge(&pool, refuter, target, "refutes", Some("1 hour")).await;
+    claim(&pool, agent, "alone", 0.5).await;
+    claim(&pool, agent, "alone too", 0.5).await;
     let open = report(&pool).await;
     assert!(open.contains("Loaded 2 edges"), "{open}");
     assert!(open.contains("Found 1 contradiction(s)"), "{open}");
+    assert!(open.contains(&isolated(claims - 1)), "{open}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_report_of_a_graph_with_no_claims_prints_numbers(pool: PgPool) {
+    let claims: i64 = sqlx::query_scalar("SELECT count(*) FROM claims")
+        .fetch_one(&pool)
+        .await
+        .expect("count claims");
+    assert_eq!(claims, 0, "a freshly migrated database holds no claim");
+    let empty = report(&pool).await;
+    assert!(
+        empty.contains("Claims in contradictions:     0 (0.0%)"),
+        "{empty}"
+    );
 }

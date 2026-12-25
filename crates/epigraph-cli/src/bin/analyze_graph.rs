@@ -412,18 +412,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!();
         } else {
-            // Summarize isolated nodes
-            if i == components_sorted.len() - 1 || components_sorted[i + 1].len() > 1 {
-                // Count remaining singletons
-                let singleton_count = components_sorted[i..]
-                    .iter()
-                    .filter(|c| c.len() == 1)
-                    .count();
-                if singleton_count > 0 {
-                    println!("  + {} isolated claim(s) (no edges)", singleton_count);
-                }
-                break;
-            }
+            // Largest first, so every component from here on is one claim.
+            println!(
+                "  + {} isolated claim(s) (no edges)",
+                components_sorted.len() - i
+            );
+            break;
         }
     }
 
@@ -503,7 +497,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "  Claims in contradictions:     {} ({:.1}%)",
         claims_in_contradiction.len(),
-        claims_in_contradiction.len() as f64 / claims.len() as f64 * 100.0
+        claims_in_contradiction.len() as f64 / claims.len().max(1) as f64 * 100.0
     );
     println!("  Elaboration depth (indirect): {}", indirect_elabs.len());
     println!(
