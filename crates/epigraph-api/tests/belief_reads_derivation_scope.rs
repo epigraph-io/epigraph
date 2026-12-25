@@ -149,9 +149,14 @@ async fn pignistic(
 
 async fn count(state: &AppState, pool: &PgPool, caller: Uuid, claim: Uuid) -> i64 {
     let viewer = Viewer::resolve(pool, caller).await.expect("viewer");
-    let Json(out) = get_claim_belief(ViewerExtractor(viewer), State(state.clone()), Path(claim))
-        .await
-        .unwrap_or_else(|e| panic!("get_claim_belief failed: {e:?}"));
+    let Json(out) = get_claim_belief(
+        ViewerExtractor(viewer),
+        State(state.clone()),
+        Path(claim),
+        Query(Default::default()),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("get_claim_belief failed: {e:?}"));
     out.mass_function_count
 }
 

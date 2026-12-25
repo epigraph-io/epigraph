@@ -1579,3 +1579,141 @@ async fn recall_with_context_twin_never_ranks_by_a_provider_that_does_not_own_th
         }
     }
 }
+
+// ── the viewer lens ────────────────────────────────────────────────────────
+
+/// A public claim whose only input is an edge co-owned by two groups, and
+/// the agents inside both of them and inside one.
+async fn co_owned_input(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
+    use epigraph_engine::edge_factor::{
+        auto_wire_ds_for_edge, ensure_binary_frame, recompute_atom_cache, CacheWriteCause,
+        EdgeFactorOutcome, LegacyFold,
+    };
+    let public = fixture::public_viewer(pool).await;
+    let (both, owner_group) = fixture::seed_human_operator(pool, "rest-lens-both").await;
+    let (co_only, _) = fixture::seed_human_operator(pool, "rest-lens-co-only").await;
+    let (author, _) = fixture::seed_agent_with_group(pool, "rest-lens-author").await;
+    let team = fixture::verb_team_group(pool, "Synthetic REST Lens Team", both).await;
+    fixture::verb_team_group_add(pool, team, co_only, "reader").await;
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    ensure_binary_frame(&mut conn, &public)
+        .await
+        .expect("binary_truth");
+    let target = fixture::seed_public_claim(pool, author, "quorvalium lens target").await;
+    let source = fixture::seed_public_claim(pool, author, "quorvalium lens source").await;
+    sqlx::query("UPDATE claims SET belief = 0.8, plausibility = 0.9 WHERE id = $1")
+        .bind(source)
+        .execute(pool)
+        .await
+        .expect("believe the source");
+    let edge = fixture::seed_edge(pool, source, target).await;
+    let out = auto_wire_ds_for_edge(&mut conn, &public, edge, author, source, target, "supports")
+        .await
+        .expect("wire the edge factor");
+    assert_eq!(out, EdgeFactorOutcome::Wired, "PREMISE: the edge wires");
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $2, co_owner_group_id = $3 \
+          WHERE id = $1",
+    )
+    .bind(edge)
+    .bind(owner_group)
+    .bind(team)
+    .execute(pool)
+    .await
+    .expect("co-own the edge");
+    recompute_atom_cache(
+        &mut conn,
+        &public,
+        target,
+        CacheWriteCause::Organic,
+        LegacyFold::OwnerFrame,
+    )
+    .await
+    .expect("recompute the shared cache");
+    (target, both, co_only)
+}
+
+/// Backlog c08ba5fa: `viewer_lens` on `POST /api/v1/recall` and
+/// `GET /api/v1/claims/:id/belief` serves the caller's own fold, the one MCP
+/// `get_belief` serves it, and nothing without the flag. (`/recall/context`
+/// is the same `epigraph_service` call as its tool, whose lens is measured in
+/// `epigraph-mcp/tests/viewer_lens_reads.rs`; its search is dense only and
+/// this router has no embedder.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_viewer_lens_twins_serve_the_callers_own_fold(pool: PgPool) {
+    let (router, server) = surfaces(&pool).await;
+    let (target, both, co_only) = co_owned_input(&pool).await;
+    let id = target.to_string();
+
+    for (who, agent) in [("both", both), ("co-owner only", co_only)] {
+        let token = bearer(agent, &["claims:read"]);
+        let viewer = mcp_viewer(&server, agent).await;
+        let tool = tools::ds::get_belief(
+            &server,
+            &viewer,
+            serde_json::from_value(json!({ "claim_id": id, "viewer_lens": true })).unwrap(),
+        )
+        .await
+        .expect("get_belief");
+        let expected = tool_json(&tool).get("lensed_belief").cloned();
+        if who == "both" {
+            let lens = expected.as_ref().expect("a lens inside both groups");
+            assert_eq!(lens["kind"], "viewer", "{who}: {lens}");
+            assert!(lens["belief"].as_f64().expect("belief") > 0.0, "{lens}");
+        } else {
+            assert_eq!(expected, None, "{who}: no input it may read, no lens");
+        }
+
+        for (flag, want) in [(true, expected.as_ref()), (false, None)] {
+            let path = format!("/api/v1/claims/{id}/belief?viewer_lens={flag}");
+            let (status, body) = call(&router, Method::GET, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{who}: {body}");
+            assert_eq!(body.get("lensed_belief"), want, "{who}, {flag}: {body}");
+
+            let params = json!({ "query": "quorvalium lens target", "min_truth": 0.0,
+                                 "limit": 10, "viewer_lens": flag });
+            let (status, body) = call(
+                &router,
+                Method::POST,
+                "/api/v1/recall",
+                Some(&token),
+                Some(params),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{who}: {body}");
+            let hit = body["results"]
+                .as_array()
+                .and_then(|r| r.iter().find(|h| h["claim_id"] == json!(id)))
+                .unwrap_or_else(|| panic!("{who}: PREMISE: the target is recalled: {body}"));
+            assert_eq!(hit.get("lensed_belief"), want, "{who}, {flag}: {hit}");
+        }
+        let (_, plain) = call(
+            &router,
+            Method::GET,
+            &format!("/api/v1/claims/{id}/belief"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert!(plain.get("lensed_belief").is_none(), "{who}: {plain}");
+    }
+}
+
+/// `viewer_lens` beside `frame_id` or `perspective_id` is a 400 on the
+/// belief route, as it is `invalid_params` on the tool.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_belief_route_refuses_the_viewer_lens_beside_a_frame_or_a_perspective(pool: PgPool) {
+    let (router, _) = surfaces(&pool).await;
+    let (target, both, _) = co_owned_input(&pool).await;
+    let token = bearer(both, &["claims:read"]);
+    for beside in ["frame_id", "perspective_id"] {
+        let path = format!(
+            "/api/v1/claims/{target}/belief?viewer_lens=true&{beside}={}",
+            Uuid::new_v4()
+        );
+        let (status, body) = call(&router, Method::GET, &path, Some(&token), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{beside}: {body}");
+        assert!(body.to_string().contains(beside), "{beside}: {body}");
+    }
+}
