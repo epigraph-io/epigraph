@@ -900,7 +900,10 @@ states the rule for who is shown a PERSON by name in short; the full rule is in
 the text it carried before the 2026-12-05 trim, at the end of this section.
 
 **Matching.** Names are case-, accent- and punctuation-folded (Jean-Pierre =
-jean pierre, O'Brien = OBrien).
+jean pierre, O'Brien = OBrien). An ORCID or ROR id is matched against the
+agent's own record (`agents.orcid`, `agents.ror_id`). The ORCID a document
+gives for an author is kept with that authorship and is not searched: look an
+ingested author up by name.
 
 **`kind` evidence.** `kind` is derived from evidence the reader may see:
 

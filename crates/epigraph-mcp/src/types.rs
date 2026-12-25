@@ -395,7 +395,7 @@ pub struct GetWorkflowPlanParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FindAgentParams {
     #[schemars(
-        description = "The name to look up (2 to 200 characters), or an ORCID / ROR id. Case-insensitive and accent-folded: 'jose nunez' finds 'José Núñez'."
+        description = "The name to look up (2 to 200 characters), or the ORCID / ROR id on the agent's own record (not one a document gives for its author). Case-insensitive and accent-folded: 'jose nunez' finds 'José Núñez'."
     )]
     pub name: String,
     #[schemars(

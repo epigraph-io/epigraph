@@ -527,6 +527,54 @@ async fn the_graph_tools_name_no_record_the_caller_cannot_read(pool: PgPool) {
     );
 }
 
+/// `find_agent` searches the ORCID on an agent's own record and not the one a
+/// document gives for its author, and its descriptions say so. Mutation: the
+/// earlier wording ("or by exact ORCID / ROR id").
+#[sqlx::test(migrations = "../../migrations")]
+async fn find_agent_says_which_orcid_it_searches(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    let name = "Ysolde Marchbank-Tenaway";
+    let node = ingest(
+        &pool,
+        &server,
+        p.stranger,
+        "orcid",
+        (name, Some(ORCID)),
+        VisibilityChoice::Public,
+    )
+    .await;
+    assert_eq!(find(&pool, &server, p.member, name).await, [node]);
+    assert!(find(&pool, &server, p.member, ORCID).await.is_empty());
+    sqlx::query("UPDATE agents SET orcid = $2 WHERE id = $1")
+        .bind(node)
+        .bind(ORCID)
+        .execute(&pool)
+        .await
+        .expect("the record's own ORCID");
+    assert_eq!(find(&pool, &server, p.member, ORCID).await, [node]);
+
+    let tools = EpiGraphMcpFull::all_tools_json();
+    let tool = tools
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|t| t["name"] == "find_agent")
+        .expect("find_agent");
+    let described = tool["description"].as_str().expect("described");
+    let param = tool["inputSchema"]["properties"]["name"]["description"]
+        .as_str()
+        .expect("name is described");
+    assert!(
+        described.contains("the ORCID a document gives for an author is not searched"),
+        "{described}"
+    );
+    assert!(
+        param.contains("on the agent's own record (not one a document gives for its author)"),
+        "{param}"
+    );
+}
+
 /// A merge that was reverted stays reverted through ordinary use: a new public
 /// document goes to the public record, a new private one to the team's, the
 /// document whose merge was reverted keeps its one author when ingested again,
