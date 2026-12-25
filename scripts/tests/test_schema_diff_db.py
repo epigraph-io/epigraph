@@ -29,6 +29,10 @@ except ImportError:
     _unavailable("psycopg2 is not installed", allow_module_level=True)
 
 SCRIPT = Path(__file__).resolve().parents[1] / "schema_diff.py"
+sys.path.insert(0, str(SCRIPT.parent))
+
+import schema_diff as sd  # noqa: E402
+
 TEST_DSN = os.environ.get("DEDUP_TEST_DATABASE_URL", "")
 if not (TEST_DSN.rstrip("/").endswith("_test") or "/_sqlx_test" in TEST_DSN):
     _unavailable("DEDUP_TEST_DATABASE_URL must name a database ending in `_test`",
@@ -143,6 +147,14 @@ def test_each_kind_of_change_is_one_line(pair, tmp_path, sql, expected):
     accepted.write_text(f"{expected}\t000000000000\n")
     r = compare(*pair, accepted)
     assert r.returncode == 1 and printed(r) == [line], "another definition is not accepted"
+
+
+def test_the_server_refuses_a_write_of_the_script(pair, monkeypatch):
+    write = "INSERT INTO public._sqlx_migrations VALUES (1) RETURNING NULL, 'x', 'y'"
+    monkeypatch.setitem(sd.QUERIES, "table", write)
+    # 25006: read_only_sql_transaction
+    with pytest.raises(sd.NotCompared, match="25006"):
+        sd.read_side(psycopg2, "target", pair[0])
 
 
 def test_a_database_is_not_its_own_reference(pair, tmp_path):
