@@ -1013,7 +1013,7 @@ class Workflow(unittest.TestCase):
     def test_each_test_step_is_a_no_op_on_the_other_steps_shard(self):
         self.assertEqual(self.run_step("Test", {"SHARD": ts.SCANS, "THREADS": "1"}), [])
         # The literal a runner without the matrix context would pass.
-        for shard in ("db-1of2", "${{ matrix.shard }}"):
+        for shard in (sorted(shards_of("epigraph-db"))[0], "${{ matrix.shard }}"):
             env = {"SHARD": shard, "TARGETS": "${{ matrix.targets }}"}
             self.assertEqual(self.run_step("Test (source scans)", env), [], shard)
 
