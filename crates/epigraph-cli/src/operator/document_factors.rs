@@ -9,7 +9,8 @@
 //! stored nothing. A first ingest now wires every edge, and a re-ingest adds
 //! the factors an older one missed (`epigraph_service::ingest`'s document
 //! walk). This verb does for papers nobody will ingest again what that
-//! re-ingest would.
+//! re-ingest would, except for an atom without its own belief row, which it
+//! leaves (below).
 //!
 //! # What is selected
 //!
@@ -68,6 +69,14 @@
 //! could lift is held too (`behind_held`): a factor is a snapshot of its
 //! source's belief and is never taken again, so wiring it now would freeze a
 //! belief that lacks the held edge.
+//!
+//! An ingest gives each atom a belief row of its own before it wires an edge,
+//! and a re-ingest adds the row where it is missing. The row is made from the
+//! document's extraction (its evidence type and labeled axis are stored
+//! nowhere else), so this verb cannot store the same one. It leaves every edge
+//! into or out of such an atom (`atom_without_own_row`), and those behind it:
+//! so each belief it moves is the one a fresh ingest gives. Ingesting the
+//! document again, as the atom's author, stores the row and then those factors.
 //!
 //! # The prediction is exact, or absent
 //!
@@ -157,6 +166,9 @@ pub enum Hold {
     SourceNotReadable,
     /// The ingesting agent may not write in the target claim's group today.
     TargetNotWritable,
+    /// One of its claims is an atom without a belief row of its own, which an
+    /// ingest stores first and only an ingest can (module doc).
+    AtomWithoutOwnRow,
     /// Its exact effect cannot be computed without writing it (module doc).
     NotPredicted,
     /// Its source waits for an edge held for a reason a later decision could
@@ -181,6 +193,7 @@ impl Hold {
                 | Self::IngestUnmarked
                 | Self::SourceNotReadable
                 | Self::TargetNotWritable
+                | Self::AtomWithoutOwnRow
                 | Self::NotPredicted
                 | Self::BehindHeld
         )
@@ -201,6 +214,7 @@ impl Hold {
             Self::IngestUnmarked => "ingest_unmarked",
             Self::SourceNotReadable => "source_not_readable",
             Self::TargetNotWritable => "target_not_writable",
+            Self::AtomWithoutOwnRow => "atom_without_own_row",
             Self::NotPredicted => "not_predicted",
             Self::BehindHeld => "behind_held",
             Self::SourceWithoutBelief => "source_without_belief",
@@ -298,6 +312,9 @@ struct ClaimRow {
     public: bool,
     owner_group_id: Uuid,
     compound: bool,
+    /// An atom that holds no belief row of its own, as a re-ingest asks it: a
+    /// retracted row counts as one.
+    rowless_atom: bool,
     belief: Option<f64>,
     plausibility: Option<f64>,
     pignistic_prob: Option<f64>,
@@ -914,6 +931,11 @@ async fn claim_rows(
                 c.candidate_state = 'committed' AS committed, \
                 c.visibility = 'public' AS public, c.owner_group_id, \
                 {compound} AS compound, \
+                COALESCE(c.properties->>'level' = '3', false) \
+                    AND NOT EXISTS (SELECT 1 FROM public.mass_functions mf \
+                                     WHERE mf.claim_id = c.id \
+                                       AND mf.perspective_id IS NULL \
+                                       AND mf.slot_kind IS NULL) AS rowless_atom, \
                 c.belief, c.plausibility, c.pignistic_prob, c.open_world_mass, \
                 c.belief_frame_id \
            FROM public.claims c WHERE c.id = ANY($1)"
@@ -1092,6 +1114,10 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
                 Err(why) => Some(*why),
                 Ok((agent, _)) => groups[agent]
                     .refuse(source.public, source.owner_group_id, target.owner_group_id)
+                    .or_else(|| {
+                        (source.rowless_atom || target.rowless_atom)
+                            .then_some(Hold::AtomWithoutOwnRow)
+                    })
                     .or_else(|| {
                         unpredictable
                             .contains(&e.target_id)
@@ -1552,6 +1578,13 @@ pub fn describe(p: &Plan) -> Vec<String> {
         "claims_by_size_of_change",
     );
     table("left without a factor", "left_without_a_factor");
+    if p.held.iter().any(|h| h.why == Hold::AtomWithoutOwnRow) {
+        out.push(
+            "  atom_without_own_row: repaired by ingesting the document again as the atom's \
+             author, which stores the atom's row and then its factors"
+                .to_string(),
+        );
+    }
     for (title, key) in [
         (
             "edges left whose ingesting agent is not proven, though every trace of the paper \

@@ -1094,6 +1094,115 @@ async fn an_edge_another_session_may_have_written_is_not_signed(pool: PgPool) {
     login.drop(&pool).await;
 }
 
+/// Take a claim's belief rows and belief away, as an ingest left it whose
+/// belief half was lost.
+async fn unbelieve(pool: &PgPool, claim: Uuid) {
+    change(
+        pool,
+        "DELETE FROM mass_functions WHERE claim_id = $1",
+        claim,
+    )
+    .await;
+    change(pool, "DELETE FROM claim_frames WHERE claim_id = $1", claim).await;
+    change(
+        pool,
+        "UPDATE claims SET belief = NULL, plausibility = NULL, pignistic_prob = NULL, \
+                open_world_mass = 0, belief_frame_id = NULL WHERE id = $1",
+        claim,
+    )
+    .await;
+}
+
+/// The cached beliefs of `claims`, as [`beliefs`] gives them.
+fn caches_of(beliefs: &Value, claims: &[Uuid]) -> Vec<Value> {
+    let all = beliefs["caches"].as_array().expect("caches");
+    let mine = all.iter().filter(|c| claims.contains(&id(&c["id"])));
+    mine.cloned().collect()
+}
+
+/// An atom without its own belief row takes no factor and gives none, so every
+/// belief the run moves is the fresh ingest's. The next ingest of the document
+/// stores the row and the factors behind it, and the whole document is then
+/// the fresh ingest's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_atom_without_its_own_row_is_left_to_the_next_ingest(pool: PgPool) {
+    let author = author(&pool).await;
+    let document = [
+        ('A', '+', 'B'),
+        ('B', '+', 'C'),
+        ('C', '+', 'D'),
+        ('E', '+', 'F'),
+    ];
+    ingest(&author, "rowless", &document).await;
+    let fresh = beliefs(&pool).await;
+    strip_factors(&pool).await;
+    unbelieve(&pool, claim(&pool, "rowless", 'B').await).await;
+    let old = beliefs(&pool).await;
+
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(
+        left(&plan),
+        &json!({"atom_without_own_row": 2, "behind_held": 1}),
+        "{plan}"
+    );
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert!(
+        run.stdout
+            .contains("atom_without_own_row: repaired by ingesting the document again"),
+        "{}",
+        run.show()
+    );
+    let now = beliefs(&pool).await;
+    let f = [claim(&pool, "rowless", 'F').await];
+    assert!(
+        close(&json!(caches_of(&now, &f)), &json!(caches_of(&fresh, &f))),
+        "the claim the run moved holds the fresh ingest's belief"
+    );
+    let mut others = Vec::new();
+    for atom in ['A', 'B', 'C', 'D', 'E'] {
+        others.push(claim(&pool, "rowless", atom).await);
+    }
+    assert_eq!(
+        caches_of(&now, &others),
+        caches_of(&old, &others),
+        "no other belief moved"
+    );
+
+    ingest(&author, "rowless", &document).await;
+    assert_same_beliefs(&beliefs(&pool).await, &fresh, "after the next ingest");
+    assert_eq!(count(&login.plan(), "factors_to_store"), 0);
+    login.drop(&pool).await;
+}
+
+/// A row of its own that was retracted is one: no ingest stores it again, so
+/// the atom's edges are wired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_atom_whose_own_row_was_retracted_is_not_waited_for(pool: PgPool) {
+    let author = author(&pool).await;
+    let document = [('A', '+', 'B'), ('B', '+', 'C')];
+    ingest(&author, "retracted", &document).await;
+    strip_factors(&pool).await;
+    let b = claim(&pool, "retracted", 'B').await;
+    change(
+        &pool,
+        "UPDATE mass_functions SET retracted_at = now(), retracted_by = source_agent_id, \
+                retract_reason = 'test' WHERE claim_id = $1",
+        b,
+    )
+    .await;
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(left(&plan), &json!({}), "{plan}");
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    let stored = beliefs(&pool).await;
+    ingest(&author, "retracted", &document).await;
+    assert_same_beliefs(&beliefs(&pool).await, &stored, "a re-ingest adds nothing");
+    login.drop(&pool).await;
+}
+
 /// An operator's group is recorded for all of its agents and for itself. In a
 /// time window alone it does not say which of them wrote an edge, so the edge
 /// is left, whoever ingested the document; at the ingest's exact instant the
