@@ -327,7 +327,7 @@ async fn a_doi_and_a_title_are_corrected_together_or_not_at_all(pool: PgPool) {
     let held = key(&pool, paper(&pool).await).await;
     for (doi, code) in [
         (held.as_str(), "PKC07"),
-        ("https://doi.org/10.5555/right", "PKC03"),
+        ("https://doi.org/10.5555/right", "give 10.5555/right;"),
     ] {
         let r = correct(&dsn, id, &["--doi", doi, "--title", "Right", "--apply"]);
         assert_eq!(r.code, 1, "{}", r.show());
@@ -385,4 +385,96 @@ fn no_field_is_refused_before_any_connection() {
         "{}",
         run.show()
     );
+}
+
+async fn set_key(pool: &PgPool, id: Uuid, doi: &str) {
+    sqlx::query("UPDATE papers SET doi = $2 WHERE id = $1")
+        .bind(id)
+        .bind(doi)
+        .execute(pool)
+        .await
+        .expect("set the key");
+}
+
+/// `--doi` is taken only as a bare DOI in its stored form, and the refusal, made
+/// before any connection, says which form to give.
+#[test]
+fn a_doi_not_in_its_stored_form_is_refused_with_the_form_to_give() {
+    let arxiv = "give 10.48550/arXiv.2401.12345;";
+    let bare = "give the bare form 10.<registrant>/<suffix>";
+    for (doi, says) in [
+        ("2401.12345", arxiv),
+        ("arXiv:2401.12345", arxiv),
+        ("10.48550/arXiv.2401.12345v2", arxiv),
+        ("10.48550/ARXIV.2401.12345", arxiv),
+        ("https://doi.org/10.5555/x", "give 10.5555/x;"),
+        (" 10.5555/x", "give 10.5555/x;"),
+        ("foo", bare),
+        ("10.1016", bare),
+        ("", bare),
+    ] {
+        let r = correct(
+            "postgres://nobody@127.0.0.1:1/none",
+            Uuid::new_v4(),
+            &["--doi", doi, "--apply"],
+        );
+        assert_eq!(r.code, 1, "{doi:?}: {}", r.show());
+        assert!(r.stderr.contains(says), "{doi:?}: {}", r.show());
+    }
+}
+
+/// A key another paper of the same scope holds is refused whatever spelling that
+/// paper stores it in. The same key in another scope is allowed, and noted; a
+/// bare arXiv id with no twin is corrected.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_key_another_paper_holds_in_any_spelling_is_refused(pool: PgPool) {
+    let (login, dsn) = maintenance_login(&pool).await;
+    let (id, twin) = (paper(&pool).await, paper(&pool).await);
+    let old = "10.48550/arXiv.2401.12345v2";
+    let new = "10.48550/arXiv.2401.12345";
+    set_key(&pool, id, old).await;
+    for stored in [
+        new,
+        "10.48550/arXiv.2401.12345v1",
+        "2401.12345",
+        "https://arxiv.org/abs/2401.12345v3",
+    ] {
+        set_key(&pool, twin, stored).await;
+        for mode in [&["--doi", new][..], &["--doi", new, "--apply"]] {
+            let r = correct(&dsn, id, mode);
+            assert_eq!(r.code, 1, "{stored:?}: {}", r.show());
+            assert!(
+                r.stderr
+                    .contains(&format!("paper {twin} of the same scope")),
+                "{stored:?}: {}",
+                r.show()
+            );
+        }
+        assert_eq!(key(&pool, id).await, old, "{stored:?}");
+    }
+    assert!(acts(&pool, id).await.is_empty(), "no audit row survives");
+
+    // Neither a longer id nor another scope's row is the same key here.
+    let (_, group) = viewer_fixture::seed_agent_with_group(&pool, "private-paper").await;
+    let private = paper(&pool).await;
+    sqlx::query("UPDATE papers SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(private)
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("a private paper");
+    set_key(&pool, private, new).await;
+    set_key(&pool, twin, "10.5555/arXiv.2401.123456").await;
+    set_key(&pool, id, "2401.12345").await;
+    let r = correct(&dsn, id, &["--doi", new, "--apply"]);
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert!(
+        r.stdout
+            .contains(&format!("NOTE: paper {private}, in another scope")),
+        "{}",
+        r.show()
+    );
+    assert!(!r.stdout.contains(&twin.to_string()), "{}", r.show());
+    assert_eq!(key(&pool, id).await, new);
+    drop_login(&pool, &login).await;
 }

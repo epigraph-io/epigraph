@@ -18,8 +18,15 @@
 //! definer called: `doi.correct` for the key, `metadata.correct` for the
 //! title and journal. Given together they are ONE transaction: a refusal of
 //! either leaves the paper as it was.
+//!
+//! `--doi` is taken only in the form ingest stores: a bare DOI that is its own
+//! [`canonical_document_key`] (an arXiv paper is `10.48550/arXiv.<id>`, with no
+//! version). Another paper of the same scope that holds the key under any
+//! spelling refuses it. The two rows are then one paper, and joining them is
+//! `merge-papers`'s job, not this verb's.
 
 use anyhow::bail;
+use epigraph_db::repos::paper::{canonical_document_key, is_bare_doi, ARXIV_DOI_PREFIX};
 use sqlx::{Connection, PgConnection};
 use std::io::Write;
 use uuid::Uuid;
@@ -39,10 +46,23 @@ pub struct Options {
 /// Refuse a bad option set before any connection.
 ///
 /// # Errors
-/// None of `--doi`, `--title` and `--journal`, or a blank `--reason`.
+/// None of `--doi`, `--title` and `--journal`, a `--doi` that is not a bare DOI
+/// in its stored form, or a blank `--reason`.
 pub fn validate(o: &Options) -> anyhow::Result<()> {
     if o.doi.is_none() && o.title.is_none() && o.journal.is_none() {
         bail!("paper-correct needs --doi, --title and/or --journal (the value to correct)");
+    }
+    if let Some(doi) = &o.doi {
+        let canonical = canonical_document_key(doi);
+        if !is_bare_doi(&canonical) {
+            bail!(
+                "--doi {doi:?} is not a DOI: give the bare form 10.<registrant>/<suffix>, such as \
+                 10.5555/12345678; nothing was changed"
+            );
+        }
+        if canonical != *doi {
+            bail!("--doi {doi:?} is not the form a key is stored in: give {canonical}; nothing was changed");
+        }
     }
     if o.reason.trim().is_empty() {
         bail!("paper-correct needs --reason <where the right value was read>");
@@ -63,11 +83,39 @@ fn shown(v: Option<&str>) -> String {
     v.map_or_else(|| "NULL".to_string(), |s| format!("{s:?}"))
 }
 
+/// The other papers whose key is `doi` under any spelling: id, stored key, and
+/// whether it is of the same scope as `paper` (all public papers are one scope,
+/// and each group's private papers another). `doi` is a canonical key.
+async fn holders(
+    conn: &mut PgConnection,
+    paper: Uuid,
+    doi: &str,
+) -> anyhow::Result<Vec<(Uuid, String, bool)>> {
+    // Every spelling of a key contains this part of it.
+    let part = doi.strip_prefix(ARXIV_DOI_PREFIX).unwrap_or(doi);
+    let mut rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT k.id, k.doi, \
+                (k.visibility = 'public' AND p.visibility = 'public') \
+                OR (k.visibility <> 'public' AND p.visibility <> 'public' \
+                    AND k.owner_group_id = p.owner_group_id) \
+           FROM public.papers k JOIN public.papers p ON p.id = $1 \
+          WHERE k.id <> p.id AND position(lower($2) IN lower(k.doi)) > 0 \
+          ORDER BY k.id",
+    )
+    .bind(paper)
+    .bind(part)
+    .fetch_all(conn)
+    .await?;
+    rows.retain(|(_, stored, _)| canonical_document_key(stored).eq_ignore_ascii_case(doi));
+    Ok(rows)
+}
+
 /// The dry run (the definers' calls, rolled back) or the applied correction.
 ///
 /// # Errors
-/// No such paper, a definer refusing (PKC01..PKC08, PMC01..PMC06; nothing is
-/// written), or a statement failing.
+/// No such paper, a definer refusing (PKC01..PKC08, PMC01..PMC06), another paper
+/// of the same scope holding the key under any spelling, or a statement failing.
+/// Nothing is written then.
 pub async fn run(
     conn: &mut PgConnection,
     o: &Options,
@@ -108,6 +156,18 @@ pub async fn run(
             .bind(&o.reason)
             .fetch_one(&mut *tx)
             .await?;
+        for (holder, stored, same_scope) in holders(&mut tx, o.paper, doi).await? {
+            if same_scope {
+                bail!(
+                    "paper {holder} of the same scope already holds the key {doi}, stored as \
+                     {stored:?}; nothing was changed"
+                );
+            }
+            writeln!(
+                out,
+                "NOTE: paper {holder}, in another scope, holds the same key ({stored:?})"
+            )?;
+        }
         audits.push(("doi.correct", id));
     }
     if o.title.is_some() || o.journal.is_some() {
