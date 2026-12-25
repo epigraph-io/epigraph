@@ -439,6 +439,9 @@ def build_ingest_argv(pr, mirror, endpoint, rev_range, slug, *,
         argv += ["--dry-run"]
     return argv
 
+# How much of a failed `ingest_git`'s stderr the log keeps.
+STDERR_LOG_CHARS = 8000
+
 def ingest_pr(pr, mirror, endpoint, slug, *, env=None, github_env=None,
               ingest_git_bin="ingest_git", dry_run=False, author_key_file=None,
               orchestrator_key_file=None) -> int:
@@ -459,7 +462,10 @@ def ingest_pr(pr, mirror, endpoint, slug, *, env=None, github_env=None,
     LOG.info("ingest PR #%s (%s): %s", pr.number, slug, " ".join(argv))
     res = subprocess.run(argv, capture_output=True, text=True, env=env)
     if res.returncode != 0:
-        LOG.error("ingest PR #%s failed (%s): %s", pr.number, res.returncode, res.stderr.strip()[:500])
+        # The END of stderr: ingest_git prints its warnings first and its error
+        # last, which names each agent an operator has to link.
+        LOG.error("ingest PR #%s failed (%s): %s", pr.number, res.returncode,
+                  res.stderr.strip()[-STDERR_LOG_CHARS:])
     return res.returncode
 
 def run_once(cfg: Config, *, dry_run: bool, now: datetime.datetime | None = None) -> tuple[int, int]:
