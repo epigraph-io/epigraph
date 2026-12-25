@@ -1687,11 +1687,14 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
     let undo_472 = repo_file("docs/runbooks/472-undo.sql");
     let undo_475 = repo_file("docs/runbooks/475-undo.sql");
     let undo_476 = repo_file("docs/runbooks/476-undo.sql");
+    let undo_479 = repo_file("docs/runbooks/479-undo.sql");
     for (undo, first) in [
         (&undo_426, "470"),
         (&undo_405, "470"),
         (&undo_470, "475"),
         (&undo_475, "476"),
+        (&undo_476, "479"),
+        (&undo_479, ""),
         (&undo_476, ""),
         (&undo_475, ""),
         (&undo_470, "472"),
@@ -1720,7 +1723,6 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
         assert_eq!(whole_schema(&pool).await, before);
     }
     for (name, undo) in [
-        ("479", repo_file("docs/runbooks/479-undo.sql")),
         ("456", repo_file("docs/runbooks/456-undo.sql")),
         ("455", repo_file("docs/runbooks/455-undo.sql")),
         ("430", repo_file("docs/runbooks/430-undo.sql")),

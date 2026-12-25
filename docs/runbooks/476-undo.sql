@@ -17,6 +17,10 @@
 --   * drops the functions 476 added and the tables `agent_merges` and
 --     `agent_kept_distinct`;
 --   * REFUSES, changing nothing:
+--       - while migration 479 is in place, that is while its
+--         `epigraph_share_lock_set` is installed, whatever `_sqlx_migrations`
+--         says: run 479-undo.sql first. Where 479 was never applied, or is
+--         undone, this one runs;
 --       - while an author merge is not reverted: its merged node would lose
 --         its redirect and its revert record. Revert each, the latest first
 --         (`SELECT epigraph_revert_agent_merge(id, '<reason>') FROM
@@ -43,6 +47,15 @@ SET LOCAL lock_timeout = '3s';
 DO $$
 DECLARE v_src text; v_live bigint := 0; v_kept bigint := 0;
 BEGIN
+    -- By name, whatever its arguments: 479's share calls it, and it calls two
+    -- functions dropped below.
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+                WHERE p.pronamespace = 'public'::regnamespace
+                  AND p.proname = 'epigraph_share_lock_set') THEN
+        RAISE EXCEPTION '476-undo: migration 479 is in place. Run 479-undo.sql first; nothing '
+                        'was changed'
+              USING ERRCODE = '55000';
+    END IF;
     IF to_regclass('public.agent_merges') IS NOT NULL THEN
         -- Before the counts: an act that is merging right now is waited for
         -- and counted.

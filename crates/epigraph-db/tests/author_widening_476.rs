@@ -3580,8 +3580,9 @@ async fn the_476_undo_returns_the_catalog_below_476(pool: PgPool) {
 
 /// The undo refuses, changing nothing, while a merge is live and while a pair
 /// is kept distinct.
-#[sqlx::test(migrations = "../../migrations")]
+#[sqlx::test(migrations = false)]
 async fn the_476_undo_refuses_while_a_merge_or_a_mark_stands(pool: PgPool) {
+    migrate(&pool, &up_to(476)).await;
     let (a, ga) = fixture::seed_human_operator(&pool, "aw-undo").await;
     public_author(&pool, "aw-undo-pub", Some(ORCID), "Ada Invented").await;
     let d = doc(&pool, a, ga, "aw-undo-doc", Some(ORCID), "Ada Invented").await;
@@ -3619,10 +3620,76 @@ async fn the_476_undo_refuses_while_a_merge_or_a_mark_stands(pool: PgPool) {
         .expect("then it applies");
 }
 
+/// While 479's `epigraph_share_lock_set` is installed the undo refuses, first
+/// of all and changing nothing, whatever the ledger says; with 479 in the
+/// ledger and the function gone (479 undone) it applies. The function here is
+/// a stand-in with 479's signature. Mutation: the check removed from the undo,
+/// or made to read `_sqlx_migrations`, fails this.
+#[sqlx::test(migrations = false)]
+async fn the_476_undo_refuses_while_479_is_in_place(pool: PgPool) {
+    migrate(&pool, &up_to(475)).await;
+    let below = catalog(&pool).await;
+    migrate(&pool, &up_to(476)).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.epigraph_share_lock_set(p_ids uuid[], p_home uuid, p_hull boolean) \
+         RETURNS uuid[] LANGUAGE sql STABLE AS $$ SELECT p_ids $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("479's function, by a stand-in");
+    let undo = repo_file("docs/runbooks/476-undo.sql");
+    let before = catalog(&pool).await;
+    let in_ledger = "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 479)";
+    for ledger in [false, true] {
+        if ledger {
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations \
+                        (version, description, success, checksum, execution_time) \
+                 VALUES (479, 'stand-in', true, '\\x00', 0)",
+            )
+            .execute(&pool)
+            .await
+            .expect("479's ledger row");
+        }
+        let there: bool = sqlx::query_scalar(in_ledger)
+            .fetch_one(&pool)
+            .await
+            .expect("ledger");
+        assert_eq!(there, ledger, "CALIBRATION: the ledger row");
+        let mut conn = pool.acquire().await.expect("conn");
+        let e = sqlx::raw_sql(&undo)
+            .execute(&mut *conn)
+            .await
+            .expect_err("479 is in place");
+        let db = e.as_database_error().expect("a database refusal");
+        assert_eq!(db.code().as_deref(), Some("55000"), "{db}");
+        assert!(
+            db.message()
+                .contains("Run 479-undo.sql first; nothing was changed"),
+            "{db}"
+        );
+        sqlx::query("ROLLBACK")
+            .execute(&mut *conn)
+            .await
+            .expect("rollback");
+        assert_eq!(catalog(&pool).await, before, "nothing was changed");
+    }
+    sqlx::query("DROP FUNCTION public.epigraph_share_lock_set(uuid[], uuid, boolean)")
+        .execute(&pool)
+        .await
+        .expect("479 undone, its ledger row left");
+    sqlx::raw_sql(&undo)
+        .execute(&pool)
+        .await
+        .expect("then it applies");
+    assert_eq!(catalog(&pool).await, below, "the catalog below 476");
+}
+
 /// A merge that has not committed when the undo starts is waited for, and then
 /// refuses it.
-#[sqlx::test(migrations = "../../migrations")]
+#[sqlx::test(migrations = false)]
 async fn the_476_undo_waits_for_a_merge_in_progress(pool: PgPool) {
+    migrate(&pool, &up_to(476)).await;
     let (a, ga) = fixture::seed_human_operator(&pool, "aw-undow").await;
     public_author(&pool, "aw-undow-pub", Some(ORCID), "Ada X").await;
     let d = doc(&pool, a, ga, "aw-undow-1", Some(ORCID), "Ada Invented").await;
