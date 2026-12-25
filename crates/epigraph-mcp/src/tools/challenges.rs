@@ -526,6 +526,8 @@ pub const CHALLENGE_WITHDRAWAL_RULE: &str = "challenge_withdrawal_is_the_challen
 fn challenge_deadlock(challenge_id: uuid::Uuid) -> McpError {
     let mut data = serde_json::Map::new();
     data.insert("error".into(), "deadlock".into());
+    let kind = crate::errors::McpErrorKind::Conflict;
+    data.insert("kind".into(), kind.as_str().into());
     data.insert("challenge_id".into(), challenge_id.to_string().into());
     epigraph_core::lock_conflict::mark(epigraph_db::DEADLOCK_RETRY, &mut data);
     McpError {
