@@ -2723,3 +2723,182 @@ async fn a_paper_lists_an_unnamed_human_author_without_its_name(pool: PgPool) {
         "CALIBRATION"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Cost of a full page
+// ---------------------------------------------------------------------------
+
+/// `4 * quads` agents named `page agent ..`, four kinds in turn, so any prefix
+/// of the answer is a mix: a public profile; a group profile in a team with
+/// `reader`; a registered human, every other one named by a public claim; and
+/// an agent linked to that human. Between them they take the disclosure rule's
+/// membership, claim and binding branches.
+async fn seed_page(pool: &PgPool, reader: Uuid, quads: usize) -> Vec<Uuid> {
+    let mut page = Vec::with_capacity(4 * quads);
+    let mut team = vec![reader];
+    for i in 0..quads {
+        let (public, _) = named(pool, &format!("page agent public {i}")).await;
+        let (grouped, _) = named(pool, &format!("page agent grouped {i}")).await;
+        set_profile(pool, grouped, "group").await;
+        team.push(grouped);
+        let (human, _) = named_human(pool, &format!("page agent human {i}")).await;
+        if i % 2 == 0 {
+            fixture::seed_public_claim(pool, human, &format!("page claim {i}")).await;
+        }
+        let (bound, _) = named(pool, &format!("page agent bound {i}")).await;
+        link(pool, bound, human).await;
+        page.extend([public, grouped, human, bound]);
+    }
+    team_of(pool, &team).await;
+    page
+}
+
+/// Calls of each SQL function so far in the transaction open on `conn`.
+async fn function_calls(conn: &mut sqlx::PgConnection) -> std::collections::BTreeMap<String, i64> {
+    sqlx::query_as::<_, (String, i64)>(
+        "SELECT funcname::text, sum(calls)::bigint \
+           FROM pg_catalog.pg_stat_xact_user_functions GROUP BY funcname",
+    )
+    .fetch_all(conn)
+    .await
+    .expect("function calls")
+    .into_iter()
+    .collect()
+}
+
+/// What a function no budget names may be called in one page read. Below any
+/// page size, so a function newly called once per card is over it.
+const UNLISTED_CALLS: i64 = 4;
+
+/// The functions of `calls` over `budget`, as `name: calls > limit`.
+fn over_budget(
+    calls: &std::collections::BTreeMap<String, i64>,
+    budget: &[(&str, i64)],
+) -> Vec<String> {
+    calls
+        .iter()
+        .filter_map(|(name, n)| {
+            let limit = budget
+                .iter()
+                .find(|(b, _)| b == name)
+                .map_or(UNLISTED_CALLS, |(_, limit)| *limit);
+            (*n > limit).then(|| format!("{name}: {n} > {limit}"))
+        })
+        .collect()
+}
+
+/// The latency budget of a full page of cards (200, the most one read takes)
+/// and of a `find` over a full candidate pool, stated as SQL function calls.
+/// A page's time is its per-card function calls, and their number is the same
+/// on a slow machine. The migration-198/269/371 readers take the whole page in
+/// one call, and no membership is derived per card: a function outside the
+/// lists, `epigraph_live_memberships` for one, fails at its fifth call.
+///
+/// The limits hold what the reads cost today, with room where the count
+/// depends on the plan. Before raising one, look for the per-card call that
+/// was added. Not covered: time that is not function calls (planning, scans).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_full_page_of_cards_stays_within_its_call_budget(pool: PgPool) {
+    const PAGE: usize = 200;
+    /// For the functions row security and the name search call on each row a
+    /// scan reads: their count follows the plan, so this refuses only a read
+    /// of the whole fixture per card (tens of thousands of calls).
+    const SCANNED: i64 = 8000;
+    /// One disclosure per card, and one per bound human whose name is shown.
+    const CARDS: &[(&str, i64)] = &[
+        ("epigraph_agent_disclosure", 250),
+        ("epigraph_agent_disclosure_for", 250),
+        ("epigraph_session_groups", 250),
+        ("epigraph_is_elevated", 250),
+        ("epigraph_is_human_principal", 250),
+        ("epigraph_operator_of_author", 600),
+        ("epigraph_agents_linked_to_operator", 200),
+        ("epigraph_unnamed_agent_name", 200),
+        ("epigraph_human_of", 100),
+        ("epigraph_allowlisted_operator", 100),
+        ("epigraph_is_human_operator", 100),
+        ("epigraph_bypass", SCANNED),
+        ("epigraph_definer_bypass", SCANNED),
+    ];
+    /// The cards of the pool, and the disclosure of each name the search weighs.
+    const FIND: &[(&str, i64)] = &[
+        ("epigraph_agent_disclosure", 800),
+        ("epigraph_agent_disclosure_for", 800),
+        ("epigraph_session_groups", 800),
+        ("epigraph_is_elevated", 800),
+        ("epigraph_is_human_principal", 800),
+        ("epigraph_operator_of_author", 1250),
+        ("epigraph_agents_linked_to_operator", 450),
+        ("epigraph_unnamed_agent_name", 450),
+        ("epigraph_human_of", 100),
+        ("epigraph_allowlisted_operator", 100),
+        ("epigraph_is_human_operator", 100),
+        ("epigraph_bypass", SCANNED),
+        ("epigraph_definer_bypass", SCANNED),
+        ("similarity", SCANNED),
+    ];
+
+    let (reader, _) = named(&pool, "the reader").await;
+    // More than a pool of them is named to `reader`, so `find` fills its pool.
+    let page = seed_page(&pool, reader, 60).await;
+    let db: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .expect("db");
+    // For the sessions opened below: the application role may not set it.
+    sqlx::query(&format!(
+        "ALTER DATABASE \"{db}\" SET track_functions = 'all'"
+    ))
+    .execute(&pool)
+    .await
+    .expect("track_functions");
+    // Otherwise the plans, and with them the counts, depend on whether
+    // autovacuum has reached the new rows yet.
+    sqlx::query("ANALYZE")
+        .execute(&pool)
+        .await
+        .expect("analyze");
+    let scoped = app_pool(&pool).await;
+    let v = viewer(&pool, reader).await;
+    let mut read = scoped.read_as(&v).await.expect("read_as");
+
+    // The counters are the open transaction's, so each read gets its own.
+    sqlx::query("BEGIN")
+        .execute(&mut *read)
+        .await
+        .expect("begin");
+    let cards = AgentLookupRepository::cards(&mut read, &v, &page[..PAGE])
+        .await
+        .expect("cards");
+    let calls = function_calls(&mut read).await;
+    sqlx::query("ROLLBACK")
+        .execute(&mut *read)
+        .await
+        .expect("rollback");
+    assert_eq!(cards.len(), PAGE);
+    assert!(
+        calls.get("epigraph_agent_disclosure") >= Some(&200),
+        "CALIBRATION: calls are counted: {calls:#?}"
+    );
+    assert_eq!(over_budget(&calls, CARDS), [""; 0], "{calls:#?}");
+
+    sqlx::query("BEGIN")
+        .execute(&mut *read)
+        .await
+        .expect("begin");
+    let q = FindAgentQuery::new("page agent", None, None, Some(25)).expect("query");
+    let found = AgentLookupRepository::find(&mut read, &v, &q)
+        .await
+        .expect("find");
+    let calls = function_calls(&mut read).await;
+    sqlx::query("ROLLBACK")
+        .execute(&mut *read)
+        .await
+        .expect("rollback");
+    assert_eq!(found.results.len(), 25);
+    assert!(
+        found.candidates_truncated,
+        "CALIBRATION: the pool is full, so {PAGE} cards were read"
+    );
+    assert_eq!(over_budget(&calls, FIND), [""; 0], "{calls:#?}");
+}
