@@ -650,6 +650,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "stored_and_roles",
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
+    // maintenance: the folds stored for the readers before a plan's revert, of
+    // the claims the revert's batch moved, and the batch's own audit row.
+    (
+        "visibility_act.rs",
+        "after_plan_revert",
+        &[
+            "DivergenceRepository::delete_for_claim",
+            "ScopedBeliefRepository::delete_folds_of_claim",
+            "admin_cascade::record_plan_revert",
+        ],
+    ),
     // write: 396's definer decides which of the claims the stamped session may
     // take back; the revisions left behind are read through the viewer.
     (

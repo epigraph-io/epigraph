@@ -116,6 +116,14 @@
 //! `restrict` and `seal`, so a reseal plan cannot be persisted and PR-21 is
 //! assigned no migration. Recorded as a plan correction rather than worked
 //! around with DDL.
+//!
+//! # A revert refolds what it gives back
+//!
+//! The claims a plan held carry numbers folded for the target group's readers.
+//! Each revert batch refolds or judges them, and the claims downstream, for the
+//! readers they have again, in its own transaction, as the publicize and share
+//! acts do (`epigraph_engine::visibility_act`), and leaves a row for the
+//! maintenance replay to follow up.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -130,6 +138,7 @@ use epigraph_db::repos::privatization::{
 use epigraph_db::repos::security_event::SecurityEventRepository;
 use epigraph_db::visibility::SystemReason;
 use epigraph_db::ScopedPool;
+use epigraph_engine::visibility_act::{self, VisibilityActError};
 
 use crate::{EpiGraphJob, Job, JobError, JobHandler, JobResult, JobResultMetadata};
 
@@ -979,8 +988,9 @@ async fn run_batch(
     correlation_id: &str,
     batch_size: i64,
 ) -> Result<BatchOutcome, epigraph_db::DbError> {
-    let (mut conn, _lease) = pool.unscoped_for_maintenance(reason(direction)).await?;
-    let mut tx = sqlx::Connection::begin(&mut *conn)
+    let mut session = pool.maintenance_session(reason(direction)).await?;
+    let (conn, bypass) = session.split();
+    let mut tx = sqlx::Connection::begin(conn)
         .await
         .map_err(|source| epigraph_db::DbError::QueryFailed { source })?;
 
@@ -1066,6 +1076,19 @@ async fn run_batch(
     // `changed` is the subset of the batch this direction ACTUALLY MOVED, and
     // the rest of the function turns on the difference. See the `skipped` write
     // below for why "looked at" and "changed" must not be the same item state.
+    //
+    // A revert is a widening act (`epigraph_engine::visibility_act`, "The
+    // revert of a privatization plan"): the claims it gives back carry numbers
+    // folded for the target group's readers. It locks what it will refold here,
+    // before any claim, and refolds once the tenancy and the edges are back.
+    let reverting = match direction {
+        Direction::Apply => None,
+        Direction::Revert => Some(
+            visibility_act::before_plan_revert(&mut tx, bypass, &ids)
+                .await
+                .map_err(refold_failed)?,
+        ),
+    };
     let (changed, passed_over, moved_workflows) = match direction {
         Direction::Apply => {
             let moves = PrivatizationRepository::restrict_plan_items_conn(
@@ -1189,6 +1212,12 @@ async fn run_batch(
     )
     .await?;
 
+    if let Some(before) = &reverting {
+        visibility_act::after_plan_revert(&mut tx, bypass, plan.id, &changed, before)
+            .await
+            .map_err(refold_failed)?;
+    }
+
     // AN ITEM STATE MUST MEAN "THIS PLAN CHANGED THIS ROW", NOT "THIS PLAN
     // LOOKED AT IT". An apply leaves a row alone when it already sits in the
     // target group (an ordinary thing for a plan frozen while that row was
@@ -1261,6 +1290,16 @@ async fn run_batch(
         items: decided,
         skipped,
     })
+}
+
+/// A revert batch's refold failed: the batch rolls back, like on any fault.
+fn refold_failed(e: VisibilityActError) -> epigraph_db::DbError {
+    match e {
+        VisibilityActError::Db(e) => e,
+        VisibilityActError::Cache(reason) => epigraph_db::DbError::InvalidData {
+            reason: format!("privatization revert: cached belief: {reason}"),
+        },
+    }
 }
 
 /// One [`REASSIGN_EVENT_TYPE`] row, naming the two groups and not the item.

@@ -4860,8 +4860,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "admin_cascade.rs",
         "widening_act",
         "READ of `security_events`: the claim ids one publicize or share act recorded, and when, \
-         for the replay of that act. Maintenance connection only, like `pending_replays`; no \
-         tenant content.",
+         for the replay of that act; for a batch of a plan's revert, from `privatization_audit`. \
+         Maintenance connection only, like `pending_replays`; no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "record_plan_revert",
+        "INSERT INTO `security_events` through `record`: that one batch of a plan's revert moved \
+         claims, naming the plan and no claim. Maintenance connection only.",
     ),
     (
         "admin_cascade.rs",

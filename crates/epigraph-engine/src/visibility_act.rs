@@ -121,6 +121,15 @@
 //! reach it through these functions, and a caller that skipped them would
 //! still meet it.
 //!
+//! # The revert of a privatization plan
+//!
+//! A plan's revert gives claims back to the readers they had before it
+//! (`epigraph_jobs::privatization`), so it is a widening act too, on the
+//! maintenance connection: [`before_plan_revert`] and [`after_plan_revert`] do
+//! around its tenancy write what the two acts do around their definer. Each
+//! batch leaves an audit row that the maintenance replay follows up
+//! (`epigraph_db::repos::admin_cascade::EVENT_PLAN_REVERTED`).
+//!
 //! # Fail closed when the session cannot write the moved claim
 //!
 //! The refold writes `claims` on the caller's stamped session, under row
@@ -289,8 +298,8 @@ use std::collections::{HashMap, HashSet};
 
 use epigraph_db::errors::RefusalKind;
 use epigraph_db::{
-    ClaimRepository, DbError, EdgeRepository, EvidenceRepository, HypothesisRepository,
-    ScopedBeliefRepository, VisibilityActOutcome,
+    ClaimRepository, DbError, DivergenceRepository, EdgeRepository, EvidenceRepository,
+    HypothesisRepository, ScopedBeliefRepository, VisibilityActOutcome,
 };
 pub use epigraph_db::{NarrowOutcome, NarrowTo};
 use uuid::Uuid;
@@ -497,11 +506,69 @@ async fn reach_of(
     Ok(retraction_cascade::lock_downstream(&mut *conn, viewer, claim_ids).await?)
 }
 
-/// Refold the cached belief of every claim the act reported `moved_outcome`
-/// for, refusing first if the session cannot write one of them, and the claims
-/// downstream of them (`reach`), then write each moved claim's scoped rows
-/// afresh at the keys it had before the act (`scoped`). The VOI scores the
-/// moved claims carry are removed (see the module doc).
+/// What [`before_plan_revert`] read and locked, for [`after_plan_revert`].
+#[derive(Debug)]
+pub struct PlanRevertReach {
+    scoped: HashMap<Uuid, Vec<ScopeKey>>,
+    reach: Downstream,
+}
+
+/// The first half of a plan revert's widening act (module doc, "The revert of a
+/// privatization plan"): lock the batch's claims, those downstream of them and
+/// their edges, and read the claims' scoped keys. Call it before the revert
+/// locks or writes any claim, on the batch's own transaction on the maintenance
+/// connection. At most [`MAX_ACT_CLAIMS`] claims.
+///
+/// # Errors
+/// [`VisibilityActError::Db`] on a failed read or lock; drop the transaction.
+pub async fn before_plan_revert(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_ids: &[Uuid],
+) -> Result<PlanRevertReach, VisibilityActError> {
+    let scoped = scoped_keys(&mut *conn, viewer, claim_ids).await?;
+    let reach = reach_of(&mut *conn, viewer, claim_ids).await?;
+    Ok(PlanRevertReach { scoped, reach })
+}
+
+/// The second half: refold or judge what the reverted claims `moved` carry for
+/// their readers now, as [`publicize_claims`] does, remove the folds stored for
+/// the readers of before, and record the batch for the replay. Call it once the
+/// claims have their tenancy back, their edges are re-met and their
+/// `item.revert` records are written, all in the same transaction.
+///
+/// # Errors
+/// As [`publicize_claims`]; the batch must not commit.
+pub async fn after_plan_revert(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    plan_id: Uuid,
+    moved: &[Uuid],
+    before: &PlanRevertReach,
+) -> Result<(), VisibilityActError> {
+    if moved.is_empty() {
+        return Ok(());
+    }
+    // The definer of the other acts deletes these (migration 215).
+    for &claim_id in moved {
+        ScopedBeliefRepository::delete_folds_of_claim(&mut *conn, claim_id).await?;
+        DivergenceRepository::delete_for_claim(&mut *conn, claim_id).await?;
+    }
+    refold_for_new_audience(
+        &mut *conn,
+        viewer,
+        "plan revert",
+        moved,
+        &before.scoped,
+        &before.reach,
+    )
+    .await?;
+    epigraph_db::repos::admin_cascade::record_plan_revert(&mut *conn, plan_id).await?;
+    Ok(())
+}
+
+/// [`refold_for_new_audience`] for every claim the act reported
+/// `moved_outcome` for, refusing first if the session cannot write one of them.
 async fn refold_moved(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -536,10 +603,25 @@ async fn refold_moved(
         }
         .into());
     }
+    refold_for_new_audience(&mut *conn, viewer, act, &moved, scoped, reach).await
+}
+
+/// Refold the cached belief of the `moved` claims and of the claims downstream
+/// of them (`reach`), then write each moved claim's scoped rows afresh at the
+/// keys it had before the act (`scoped`). The VOI scores the moved claims carry
+/// are removed (see the module doc).
+async fn refold_for_new_audience(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    act: &str,
+    moved: &[Uuid],
+    scoped: &HashMap<Uuid, Vec<ScopeKey>>,
+    reach: &Downstream,
+) -> Result<(), VisibilityActError> {
     let widened = retraction_cascade::cascade_after_widening(
         &mut *conn,
         viewer,
-        &moved,
+        moved,
         reach,
         WideningWalk::Act,
     )
@@ -550,8 +632,8 @@ async fn refold_moved(
         left = widened.report.errors.len(),
         "{act}: claims downstream refolded"
     );
-    HypothesisRepository::clear_voi_scores_conn(&mut *conn, viewer, &moved).await?;
-    for claim_id in moved {
+    HypothesisRepository::clear_voi_scores_conn(&mut *conn, viewer, moved).await?;
+    for &claim_id in moved {
         let admissible = widened.refolded.get(&claim_id).copied().unwrap_or(false);
         // The Beta track, rebuilt from the evidence the new audience may read
         // (see the module doc, "The Beta track"). For every moved claim, with
