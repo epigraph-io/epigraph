@@ -680,6 +680,60 @@ async fn the_lock_answers_only_for_what_the_session_or_its_operator_writes(pool:
     }
 }
 
+/// Once 370's scopes are armed, 392 admits an agent's row under the scope class
+/// of its kind. The lock is taken under any of them: an agent declared for one
+/// class only waits for a publish that holds its claim, for each kind of row
+/// that class admits, and its row has the published claim's tenancy.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_armed_agent_of_one_scope_class_waits_as_well(pool: PgPool) {
+    let p = person(&pool, "484-scope").await;
+    let frame = frame(&pool).await;
+    sqlx::query(
+        "UPDATE public.agent_scope_arming SET armed = true, changed_at = now(), \
+                changed_by = session_user, reason = '484 test'",
+    )
+    .execute(&pool)
+    .await
+    .expect("the superuser arms agent scopes");
+    for (class, tables) in [
+        (
+            "evidence_write",
+            &["evidence", "mass_functions", "claim_frames"][..],
+        ),
+        ("edge_write", &["claim_frames"][..]),
+    ] {
+        let agent = operated(&pool, &p, false, &format!("484-{class}")).await;
+        let team = p.team;
+        fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+            sqlx::query(
+                "SELECT public.epigraph_agent_scope_grant($1, $2, $3, 'test', NULL, NULL, NULL)",
+            )
+            .bind(agent)
+            .bind(team)
+            .bind(class)
+            .execute(&mut *conn)
+            .await
+            .expect("grant a scope");
+            (conn, ())
+        })
+        .await;
+        for table in tables {
+            let what = format!("{table}, {class}");
+            let (claim, publish) = before(&pool, &p, Verb::Publish, &what).await;
+            let attach = (agent, Act::Attach(table, claim, agent, frame));
+            let (first, second, waited) = race(&pool, &(p.agent, publish), &attach).await;
+            assert_eq!(first, "publicized", "PREMISE: {what}");
+            assert_eq!(second, "stored", "{what}");
+            assert!(waited, "{what}: did not wait for the publish");
+            assert_eq!(
+                rows_of(&pool, table, claim).await,
+                [("public".to_string(), p.team, false)],
+                "{what}"
+            );
+        }
+    }
+}
+
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
 async fn migrate(pool: &PgPool, max: i64) -> Result<(), sqlx::migrate::MigrateError> {
