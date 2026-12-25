@@ -305,6 +305,16 @@ pub(crate) async fn submit_claim_response(
     let written = write_submission(&mut tx, server, viewer, &sub.to_write(), "submit_claim")
         .await
         .map_err(write_submission_error)?;
+    if written.was_created {
+        let recorded = crate::write_identity::write_actor(Some(sub.author.agent_id()), auth);
+        epigraph_db::WriteRecord::claim_created(
+            &mut tx,
+            &recorded,
+            written.claim.id.as_uuid(),
+            &sub.content_hash,
+        )
+        .await;
+    }
     // COMMIT. Everything after this line is post-commit and best-effort.
     tx.commit().await.map_err(internal_error)?;
     finish_submission(server, viewer, sub, written, "submit_claim").await
@@ -2529,6 +2539,16 @@ pub async fn resolve_backlog_item(
             })?
     };
 
+    if written.was_created {
+        let recorded = crate::write_identity::write_actor(Some(caller.agent_id()), auth);
+        epigraph_db::WriteRecord::claim_created(
+            &mut tx,
+            &recorded,
+            resolution_uuid,
+            &sub.content_hash,
+        )
+        .await;
+    }
     tx.commit().await.map_err(internal_error)?;
 
     // After COMMIT, best-effort: the resolution claim's embedding, exactly as
@@ -2995,8 +3015,8 @@ pub async fn patch_claim(
         )
         .await?;
     let admin_path = crate::tools::admin_write::takes_admin_path(grant, viewer, owner_group);
-    let (after_labels, after_props, after_trace) = if admin_path {
-        let w = crate::tools::admin_write::admin_patch(
+    let diff: epigraph_db::PatchClaimDiff = if admin_path {
+        crate::tools::admin_write::admin_patch(
             &mut tx,
             auth,
             id,
@@ -3006,10 +3026,10 @@ pub async fn patch_claim(
             params.properties.as_ref(),
             trace,
         )
-        .await?;
-        (w.labels, w.properties, w.trace_id)
+        .await?
+        .into()
     } else {
-        let diff = ClaimRepository::patch_claim_atomic_conn(
+        ClaimRepository::patch_claim_atomic_conn(
             &mut tx,
             ClaimId::from_uuid(id),
             &PatchClaimInput {
@@ -3020,15 +3040,20 @@ pub async fn patch_claim(
             },
         )
         .await
-        .map_err(|e| label_write_error(e, id, "patch"))?;
-        (diff.after_labels, diff.after_props, diff.after_trace)
+        .map_err(|e| label_write_error(e, id, "patch"))?
     };
+    // The row `PATCH /api/v1/claims/:id` leaves (backlog 49efaec1). Best-effort
+    // here, as every row an MCP write leaves: a refused one keeps the patch.
+    let recorded = crate::write_identity::write_actor(Some(caller.agent_id()), auth);
+    if let Err(e) = epigraph_db::WriteRecord::claim_patched(&mut tx, &recorded, id, &diff).await {
+        tracing::warn!(claim_id = %id, error = %e, "patch_claim: failed to record provenance");
+    }
     tx.commit().await.map_err(internal_error)?;
     success_json(&serde_json::json!({
         "claim_id": id,
-        "after_labels": after_labels,
-        "after_properties": after_props,
-        "after_trace": after_trace,
+        "after_labels": diff.after_labels,
+        "after_properties": diff.after_props,
+        "after_trace": diff.after_trace,
         "admin_path": admin_path,
     }))
 }
