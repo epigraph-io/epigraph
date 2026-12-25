@@ -209,5 +209,7 @@ async fn strengthening_edges_still_migrate_in_both_directions(pool: PgPool) {
 // target_type)`, migration 001) refuses to store a claim→claim self-edge —
 // attempting to seed one here fails with SQLSTATE 23514 — and `supersede` mints
 // its replacement inside the transaction, so no pre-existing edge can name it
-// either. The guards are defence in depth against a future relaxation of that
-// CHECK; see `ClaimRepository::supersede`'s doc comment.
+// either. That holds for a database built from 001, as every test database is.
+// An `edges` older than 001 can hold self-edges from before migration 496 put
+// the CHECK back; the guards cover those. See `ClaimRepository::supersede`'s
+// doc comment.

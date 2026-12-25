@@ -190,7 +190,8 @@ impl ClaimRepository {
     /// Both statements also carry [`ClaimRepository::mark_duplicate`]'s
     /// `source_id`/`target_id` self-loop guards, and unlike there they are
     /// **defence in depth, not a live defect fix**. Issue #398 reports the
-    /// guards as missing; they are, but nothing can currently reach them:
+    /// guards as missing; they are, but nothing can currently reach them on a
+    /// database that has carried `edges_no_self_loop` from the start:
     ///
     /// * `supersede` MINTS `new_uuid` in this transaction, so no pre-existing
     ///   edge can already name it (the only one that does is the `supersedes`
@@ -198,17 +199,21 @@ impl ClaimRepository {
     ///   Contrast `mark_duplicate`, whose canonical claim pre-exists and
     ///   routinely already has edges — there the guards are load-bearing.
     /// * The remaining shape — a pre-existing `old -rel-> old` self-edge that
-    ///   the two statements would compose into `new -rel-> new` — cannot be
-    ///   stored at all: `edges_no_self_loop`
+    ///   the two statements would compose into `new -rel-> new` — is refused
+    ///   on insert by `edges_no_self_loop`
     ///   (`CHECK (source_id <> target_id OR source_type <> target_type)`,
-    ///   migration 001) rejects claim→claim self-edges on insert.
+    ///   migration 001). Not every database has always had it: an `edges`
+    ///   older than 001 can lack it until migration 496 puts it back `NOT
+    ///   VALID`, which leaves the self-edges it already holds. There the
+    ///   guards decide.
     ///
     /// They are kept anyway because the schema CHECK's failure mode is worse
     /// than the guards': were a future migration to relax it, an ungarded
     /// UPDATE that produced a self-loop would abort the whole transaction and
     /// turn a bad edge into a failed supersession. The guard degrades that to
     /// "this one edge does not migrate". There is no test pinning them, because
-    /// the precondition cannot be constructed through the schema.
+    /// the precondition cannot be constructed through the schema a test
+    /// database is built with.
     #[instrument(skip(pool))]
     pub async fn supersede(
         pool: &PgPool,

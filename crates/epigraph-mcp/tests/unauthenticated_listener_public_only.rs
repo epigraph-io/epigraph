@@ -338,10 +338,11 @@ async fn operated_by_edges_from(pool: &PgPool, agent: Uuid) -> i64 {
 
 /// Review of fe514fc3: nobody authenticates on this listener, so a tool call
 /// on it records no `OPERATED_BY` auth-lineage edge. Before the reader agent
-/// the would-be edge was a server-agent self-loop that `edges_no_self_loop`
-/// refuses; with the reader it would be a real edge `server --OPERATED_BY-->
-/// reader`, a second lineage target that the operator-link functions read as
-/// a shared HTTP signer. Driven through the real `call_tool`.
+/// the would-be edge was a server-agent self-loop, which `edges_no_self_loop`
+/// refuses (an `edges` older than migration 001 has it from 496 on); with the
+/// reader it would be a real edge `server --OPERATED_BY--> reader`, a second
+/// lineage target that the operator-link functions read as a shared HTTP
+/// signer. Driven through the real `call_tool`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_call_on_the_read_only_listener_records_no_auth_lineage(pool: PgPool) {
     let l = spawn(pool.clone(), 0x54).await;
