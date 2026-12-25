@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
 use common::{spawn, TestApp, TestResponse};
-use epigraph_explorer::bff::atlas_sources::{SOURCES_NARROW, SOURCES_UNSUPPORTED};
-use epigraph_explorer::bff::atlas_timeline::TIMELINE_UNSUPPORTED;
+use epigraph_explorer::bff::atlas_sources::{SOURCES_NARROW, SOURCES_SLOW, SOURCES_UNSUPPORTED};
+use epigraph_explorer::bff::atlas_timeline::{MAP_VIEWS_UNSUPPORTED, TIMELINE_UNSUPPORTED};
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, Request, ResponseTemplate};
@@ -145,6 +145,7 @@ async fn sources_pass_each_kind_through_with_the_viewer_bearer() {
     assert_eq!(q.get("kind").map(String::as_str), Some("paper"));
     assert_eq!(q.get("after").map(String::as_str), Some("so1.paper.3.ab"));
     assert_eq!(q.get("limit").map(String::as_str), Some("200"), "clamped");
+    assert_eq!(q.get("include_people").map(String::as_str), Some("true"));
 
     let v = res.json();
     assert_no_belief_keys(&v);
@@ -364,6 +365,7 @@ async fn timeline_reads_one_theme_in_filing_order_with_the_links_among_the_page(
         ("sort_order", "asc"),
         ("is_current", "true"),
         ("include_links", "true"),
+        ("links_across_pages", "true"),
         ("after", "k1.1.00"),
         ("limit", "100"),
     ]
@@ -399,6 +401,10 @@ async fn timeline_reads_one_theme_in_filing_order_with_the_links_among_the_page(
         ])
     );
     assert_eq!(v["links_truncated"], false);
+    assert_eq!(
+        v["links_across_pages"], false,
+        "the API did not say its links cross pages"
+    );
 }
 
 #[tokio::test]
@@ -505,6 +511,209 @@ async fn timeline_never_draws_an_unfiltered_page_as_the_theme() {
         .as_str()
         .unwrap()
         .contains("no longer valid"));
+}
+
+#[tokio::test]
+async fn timeline_keeps_links_to_an_earlier_page_only_when_the_api_says_so() {
+    for (said, want) in [
+        (Some(true), vec![E1, E2, E3]),
+        (Some(false), vec![E1, E2]),
+        (None, vec![E1, E2]),
+    ] {
+        let app = spawn().await;
+        let mut body = timeline_body();
+        // A link with neither end on the page is never kept.
+        body["links"]
+            .as_array_mut()
+            .unwrap()
+            .push(page_link(HUMAN, "supports", OFF, AGENT));
+        if let Some(said) = said {
+            body["links_across_pages"] = json!(said);
+        }
+        mount_claims(&app, body).await;
+        mount_dir(&app).await;
+        let sid = app.sign_in("tok");
+        let v = app
+            .get_as(&format!("/explorer/bff/atlas/timeline?theme_id={T}"), &sid)
+            .await
+            .json();
+        let got: Vec<&str> = v["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, want, "{said:?}");
+        assert_eq!(v["links_across_pages"], said == Some(true));
+    }
+}
+
+// ---- the two views on a picked map ------------------------------------------------
+
+const GROUP: &str = "3c9a5a4e-5f43-4c4b-9a52-3f0d1e2c7a10";
+
+/// `(page map key, kernel path segment)` of a team's map and the public one.
+fn maps() -> [(String, &'static str); 2] {
+    [
+        (format!("team-{}", GROUP.replace('-', "")), GROUP),
+        ("public".to_string(), "public"),
+    ]
+}
+
+fn map_path(segment: &str, view: &str) -> String {
+    format!("/api/v1/atlas/maps/{segment}/themes/{T}/{view}")
+}
+
+async fn mount_map(app: &TestApp, segment: &str, view: &str, res: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(map_path(segment, view)))
+        .and(header("authorization", "Bearer tok"))
+        .respond_with(res)
+        .mount(&app.upstream)
+        .await;
+}
+
+#[tokio::test]
+async fn a_picked_map_is_read_through_its_own_routes_and_nothing_else() {
+    for (key, segment) in maps() {
+        let app = spawn().await;
+        // As the kernel answers: the route's links always cross pages.
+        mount_map(&app, segment, "claims", ok(timeline_body())).await;
+        let agent = json!({"kind": "agent", "id": AGENT, "display_name": "Bot", "claim_count": 2,
+                           "people": [{"id": HUMAN, "display_name": " Hal "},
+                                      {"id": AUTHOR, "display_name": null}],
+                           "people_truncated": true});
+        mount_map(
+            &app,
+            segment,
+            "sources",
+            ok(json!({"sources": [agent], "next_cursor": null})),
+        )
+        .await;
+        let sid = app.sign_in("tok");
+
+        let res = app
+            .get_as(
+                &format!("/explorer/bff/atlas/timeline?map={key}&theme_id={T}&from=2026-01-01&after=k1.1.00"),
+                &sid,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+        assert_private(&res, "timeline on a map");
+        let v = res.json();
+        assert_eq!(v["theme"], json!({"id": T, "label": null}));
+        assert_eq!(v["claims"].as_array().unwrap().len(), 3);
+        assert_eq!(v["links"].as_array().unwrap().len(), 3);
+        assert_eq!(v["links_across_pages"], true);
+        assert_eq!(
+            query_of(&requests(&app, &map_path(segment, "claims")).await[0]),
+            BTreeMap::from(
+                [
+                    ("created_after", "2026-01-01T00:00:00Z"),
+                    ("after", "k1.1.00"),
+                    ("limit", "100"),
+                ]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+            )
+        );
+
+        let res = app
+            .get_as(
+                &format!("/explorer/bff/atlas/sources?map={key}&theme_id={T}&kind=agent"),
+                &sid,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+        assert_private(&res, "sources on a map");
+        let v = res.json();
+        assert_eq!(v["theme"], json!({"id": T, "label": null}));
+        assert_eq!(
+            v["sources"],
+            json!([{"kind": "agent", "id": AGENT, "name": "Bot",
+                    "href": format!("/explorer/agent/{AGENT}"), "claim_count": 2,
+                    "people": [
+                        {"id": HUMAN, "name": "Hal", "href": format!("/explorer/agent/{HUMAN}")},
+                        {"id": AUTHOR, "name": null, "href": format!("/explorer/agent/{AUTHOR}")}
+                    ],
+                    "people_truncated": true}])
+        );
+        assert_eq!(
+            query_of(&requests(&app, &map_path(segment, "sources")).await[0]),
+            BTreeMap::from(
+                [("kind", "agent"), ("limit", "50")].map(|(k, v)| (k.to_string(), v.to_string()))
+            )
+        );
+        assert_eq!(
+            app.upstream.received_requests().await.unwrap().len(),
+            2,
+            "neither the viewer's own reads nor their theme list are used"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_map_that_is_not_a_key_or_has_no_theme_is_refused_before_any_read() {
+    let app = spawn().await;
+    let sid = app.sign_in("tok");
+    for view in ["timeline", "sources"] {
+        for q in [
+            format!("map={GROUP}&theme_id={T}"),
+            format!("map=team-{GROUP}&theme_id={T}"),
+            format!("map=Public&theme_id={T}"),
+            format!("map=..%2Fpublic&theme_id={T}"),
+            "map=public".to_string(),
+        ] {
+            let res = app
+                .get_as(&format!("/explorer/bff/atlas/{view}?{q}"), &sid)
+                .await;
+            assert_eq!(res.status, StatusCode::BAD_REQUEST, "{view} {q}");
+        }
+    }
+    assert!(app.upstream.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_map_read_tells_a_missing_theme_from_an_api_without_the_routes() {
+    let refused = |status: u16, body: Value| ResponseTemplate::new(status).set_body_json(body);
+    for (view, kernel, slow) in [
+        ("timeline", "claims", None),
+        ("sources", "sources", Some(SOURCES_SLOW)),
+    ] {
+        let uri = format!("/explorer/bff/atlas/{view}?map=public&theme_id={T}");
+        // No such route.
+        let app = spawn().await;
+        let res = app.get_as(&uri, &app.sign_in("tok")).await;
+        assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{view}");
+        assert_eq!(res.json()["message"], MAP_VIEWS_UNSUPPORTED);
+
+        // The theme is not on the map.
+        let app = spawn().await;
+        let missing = json!({"error": "NotFound",
+                             "message": format!("atlas_map_theme with ID {T} not found")});
+        mount_map(&app, "public", kernel, refused(404, missing)).await;
+        let res = app.get_as(&uri, &app.sign_in("tok")).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{view}");
+        assert!(res.body.contains("theme on this map"), "{}", res.body);
+
+        // A cursor the API no longer takes.
+        let app = spawn().await;
+        let stale = json!({"error": "ValidationError", "message": "after"});
+        mount_map(&app, "public", kernel, refused(400, stale)).await;
+        let res = app
+            .get_as(&format!("{uri}&after=k1.1.00"), &app.sign_in("tok"))
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{view}");
+        assert!(res.body.contains("no longer valid"), "{}", res.body);
+
+        if let Some(words) = slow {
+            let app = spawn().await;
+            let late = json!({"error": "ServiceUnavailable", "message": "slow"});
+            mount_map(&app, "public", kernel, refused(503, late)).await;
+            let res = app.get_as(&uri, &app.sign_in("tok")).await;
+            assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(res.json()["message"], words);
+        }
+    }
 }
 
 // ---- /bff/atlas/timeline/sources --------------------------------------------------
