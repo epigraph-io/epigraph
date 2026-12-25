@@ -139,11 +139,11 @@ pub struct BackfillEmbeddingsParams {
 /// Each vector is stored with `ClaimRepository::store_backfilled_embedding`, as
 /// the `embed_backfill` CLI does. The read of a text and the write of its
 /// vector are separated by a provider round trip, and inside it a claim can be
-/// edited, sealed, superseded, opted out or embedded by another writer. The
-/// store takes the row lock, then writes only while the claim still says the
-/// text that was sent and is still owed a vector. Any other claim reports
-/// `failed` with "store matched no row"; one that was edited is still owed a
-/// vector and is selected by the next run.
+/// edited, sealed, superseded, opted out, labelled telemetry or embedded by
+/// another writer. The store takes the row lock, then writes only while the
+/// claim still says the text that was sent and is still owed a vector. Any
+/// other claim reports `failed` with "store matched no row"; one that was
+/// edited is still owed a vector and is selected by the next run.
 ///
 /// # Each text is read just before it is sent
 ///
@@ -238,7 +238,8 @@ pub async fn backfill_embeddings(
                             &mut errors,
                             format!(
                                 "{claim_id}: store matched no row (edited, embedded, deleted, \
-                                 sealed or superseded while it was being embedded)"
+                                 sealed, superseded, opted out or labelled telemetry while it \
+                                 was being embedded)"
                             ),
                         );
                     }

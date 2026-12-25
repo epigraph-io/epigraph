@@ -369,6 +369,10 @@ async fn a_claim_edited_during_its_request_is_not_stored(pool: PgPool) {
     .expect("run");
     let body = parse(out);
     assert_eq!((&body["embedded"], &body["failed"]), (&1.into(), &1.into()));
+    let errors = body["errors"].to_string();
+    for reason in ["edited", "opted out", "labelled telemetry"] {
+        assert!(errors.contains(reason), "{reason}: {errors}");
+    }
     let embedded: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM claims WHERE embedding IS NOT NULL")
             .fetch_all(&pool)
