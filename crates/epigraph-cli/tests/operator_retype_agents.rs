@@ -310,6 +310,21 @@ async fn a_person_or_a_typed_agent_stops_the_whole_run(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("human client");
+    // As `forget_convention` makes it: keyed by the client, not linked to it.
+    let client: Uuid = sqlx::query_scalar(
+        "INSERT INTO oauth_clients (client_id, client_name, client_type, allowed_scopes, status) \
+         VALUES ('a-person', 'a person', 'human', ARRAY['claims:read'], 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("human client");
+    let stand_in = agent(&pool, &format!("principal:{client}"), None).await;
+    sqlx::query("UPDATE agents SET public_key = $2 WHERE id = $1")
+        .bind(stand_in)
+        .bind(client.as_bytes().repeat(2))
+        .execute(&pool)
+        .await
+        .expect("the client's key");
     let principal = agent(&pool, "principal", None).await;
     sqlx::query("UPDATE agents SET labels = ARRAY['oauth-principal'] WHERE id = $1")
         .bind(principal)
@@ -338,6 +353,7 @@ async fn a_person_or_a_typed_agent_stops_the_whole_run(pool: PgPool) {
     for (id, why) in [
         (operator, "a registered human operator"),
         (signed_in, "a human OAuth client names it"),
+        (stand_in, "it stands for a human OAuth client"),
         (principal, "the principal of a person's sign-in"),
         (orcid, "it has an ORCID"),
         (author, "it is an author of a paper"),
@@ -366,6 +382,7 @@ async fn a_person_or_a_typed_agent_stops_the_whole_run(pool: PgPool) {
         ["human", "human", "human", "human", "human", "human", "role"]
     );
     assert!(events(&pool).await.is_empty());
+    assert_eq!(types(&pool, &[stand_in]).await, ["human"]);
     b.done(&pool).await;
 }
 

@@ -11,8 +11,9 @@
 //!   agent and `--to` is `llm` or `software_agent`: the verb guesses neither.
 //! * **Only a `'human'` row, and never a person's.** An agent typed anything
 //!   else is refused, as is one that anything on record says is a person: a
-//!   human-operator registration or a human OAuth client in any state, the
-//!   principal label of a person's sign-in, an operator link that names it as
+//!   human-operator registration, a human OAuth client in any state (linked to
+//!   the agent, or the one whose id the agent's key repeats, as
+//!   `forget_convention` makes it), the principal label of a person's sign-in, an operator link that names it as
 //!   the operator, an ORCID, or authorship of a paper. The absence of all of
 //!   these proves nothing, so the dry run prints each row for the operator to
 //!   read.
@@ -135,6 +136,10 @@ const COLUMNS: &str = "a.id, a.display_name::text AS display_name, \
        WHEN EXISTS (SELECT 1 FROM public.oauth_clients c \
                      WHERE c.agent_id = a.id AND c.client_type = 'human') \
          THEN 'a human OAuth client names it' \
+       WHEN EXISTS (SELECT 1 FROM public.oauth_clients c \
+                     WHERE c.client_type = 'human' \
+                       AND a.public_key = uuid_send(c.id) || uuid_send(c.id)) \
+         THEN 'it stands for a human OAuth client' \
        WHEN 'oauth-principal' = ANY (COALESCE(a.labels, '{}'::text[])) \
          THEN 'the principal of a person''s sign-in' \
        WHEN EXISTS (SELECT 1 FROM public.operator_links l WHERE l.operator_id = a.id) \
