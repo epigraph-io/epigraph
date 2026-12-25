@@ -14,13 +14,14 @@
 //!   (`Sec-Fetch-Dest: iframe`, i.e. the Notion embed) gets a page with a
 //!   button that opens the popup instead, because the AS cannot be framed.
 //! - `GET /auth/callback` checks `state` and the binding, redeems the code at
-//!   once (upstream codes live 60 s), and creates the session. Page mode sets
+//!   once (upstream codes live 60 s), and creates the session. Page mode ends
+//!   the session the browser presented, whose tokens are then revoked, sets
 //!   the first-party cookie and 303s to `return_to`; popup mode renders a page
 //!   that hands a single-use code to the opening iframe (`static/embed.js`).
 //! - `POST /auth/redeem` (Origin-checked) swaps that code for the
 //!   `SameSite=None; Partitioned` cookie the iframe can hold.
-//! - `POST /auth/logout` (Origin-checked) revokes the refresh token upstream,
-//!   drops the session and clears both cookies.
+//! - `POST /auth/logout` (Origin-checked) ends the session, revokes its tokens
+//!   upstream (`end.rs`) and clears both cookies.
 //! - `GET /auth/step-up?return_to=` (the ruling form, operator ruling
 //!   2026-12-07, and the claim actions, operator answer 2026-12-22) runs the
 //!   same code flow for an EXISTING session, asking for `claims:write` alone ([`oauth::STEP_UP_SCOPE`]). Its callback
@@ -44,12 +45,14 @@ use crate::error::AppError;
 use crate::state::AppState;
 use crate::view::render;
 
+pub mod end;
 pub mod extract;
 pub mod flow;
 pub mod oauth;
 pub mod refresh;
 pub mod session;
 
+pub use end::{end_session, settle_sessions};
 pub use extract::{resolve_auth, Caller, PageCtx, RequestAuth, SignedIn, PRODUCT_NAME};
 pub use refresh::{refresh_session, RefreshError};
 pub use session::{
@@ -539,7 +542,8 @@ async fn callback(
     // A fresh id on every sign-in (no fixation); the browser's previous
     // session, if any, is replaced rather than left in the store.
     if let Some(old) = read_session_cookie(&state.config, &headers) {
-        state.sessions.remove(&old);
+        // Revoked in the background: the sign-in does not wait for it.
+        end_session(&state, &old);
     }
     see_other(
         &pending.return_to,
@@ -628,22 +632,11 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     require_same_origin(&state, &headers)?;
 
     if let Some(id) = read_session_cookie(&state.config, &headers) {
-        // Wait out an in-flight refresh so the token revoked below is the
-        // latest rotation, not one that was replaced a moment later.
-        let lock = state.sessions.refresh_lock(&id);
-        let _guard = match &lock {
-            Some(l) => Some(l.lock().await),
-            None => None,
-        };
-        if let Some(session) = state.sessions.remove(&id) {
-            if let Some(grant) = session.write.as_ref() {
-                oauth::revoke_write_grant_quietly(&state, grant).await;
-            }
-            if !session.refresh_token.is_empty() {
-                // Best effort: the local session is gone either way.
-                if let Err(e) = oauth::revoke_refresh_token(&state, &session.refresh_token).await {
-                    tracing::warn!(error = %e, "refresh-token revocation failed at logout");
-                }
+        if let Some(revoked) = end_session(&state, &id) {
+            // Best effort: the browser is signed out either way, and
+            // housekeeping repeats a revocation upstream did not answer.
+            if let Err(e) = revoked.await {
+                tracing::warn!(error = %e, "token revocation failed at logout");
             }
         }
     }
