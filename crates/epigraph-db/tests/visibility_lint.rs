@@ -2051,6 +2051,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "sealed_for_another_group_conn",
+        "READ of `claim_encryption`, which has no `visibility` column, projecting back ids the \
+         caller passed in: the claims of a commit it is authorised for under §6.6 that hold \
+         another group's ciphertext. Filtered to what the caller may read, it would drop exactly \
+         those, and the commit would count them as done.",
+    ),
+    (
+        "privatization.rs",
         "reseal_check_due_conn",
         "READ of `groups.reseal_required_at` with `stale_epoch_seal_count_conn` and \
          `left_open_by_reseal_conn`, returning a BOOLEAN: whether to queue the re-seal check, \

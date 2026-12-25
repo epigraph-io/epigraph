@@ -4587,6 +4587,134 @@ async fn a_seal_that_lands_while_an_unseal_waits_is_seen(pool: PgPool) {
     let manifest = fetch_seal_manifest(&pool, &world, plan)
         .await
         .expect("seal manifest");
+/// Bind `claim`'s ciphertext to `group`'s key.
+async fn bind_ciphertext_to(pool: &PgPool, claim: Uuid, group: Uuid) {
+    let bound = sqlx::query("UPDATE claim_encryption SET group_id = $2 WHERE claim_id = $1")
+        .bind(claim)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("bind the ciphertext");
+    assert_eq!(bound.rows_affected(), 1, "PREMISE: the claim is sealed");
+}
+
+/// What a refused commit must leave alone: every claim's text, which group holds
+/// each ciphertext, and how many jobs and audit rows there are.
+async fn ceremony_state(pool: &PgPool) -> (Vec<(Uuid, String, Option<Uuid>)>, i64, i64) {
+    let claims = sqlx::query_as(
+        "SELECT c.id, c.content, ce.group_id FROM claims c \
+           LEFT JOIN claim_encryption ce ON ce.claim_id = c.id ORDER BY c.id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the claims");
+    let (jobs, audit) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM privatization_audit)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count the jobs and audit rows");
+    (claims, jobs, audit)
+}
+
+/// The commit is a `409` that names `foreign`, not `other_group`, not `kept`.
+fn assert_not_the_groups_seal(err: &ApiError, foreign: Uuid, kept: Uuid, other_group: Uuid) {
+    let ApiError::Conflict { reason } = err else {
+        panic!("expected a 409, got {err:?}");
+    };
+    assert_names_only_the_claim(reason, foreign, other_group);
+    assert!(!reason.contains(&kept.to_string()), "{reason}");
+}
+
+/// An unseal-commit counts a claim as already done only when it has no
+/// ciphertext. One sealed under another group's key refuses the whole request,
+/// alone or beside a claim this group can open, and nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unseal_commit_counts_only_claims_with_no_ciphertext_as_done(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let (plan, kept, foreign) = two_sealed(&pool, &world).await;
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "unseal-other").await;
+    make_keyed(&pool, other_group).await;
+    let manifest = fetch_unseal_manifest(&pool, &world, plan).await;
+    let body = |claims: &[Uuid]| {
+        let mut body = unseal_body(&manifest, false);
+        body.items.retain(|i| claims.contains(&i.claim_id));
+        assert_eq!(body.items.len(), claims.len());
+        body
+    };
+    bind_ciphertext_to(&pool, foreign, other_group).await;
+
+    let before = ceremony_state(&pool).await;
+    for batch in [vec![foreign], vec![kept, foreign]] {
+        let err = post_unseal_commit(&pool, &world, plan, body(&batch))
+            .await
+            .map(|r| (r.committed, r.already_done))
+            .expect_err("a claim sealed under another group's key is not done");
+        assert_not_the_groups_seal(&err, foreign, kept, other_group);
+        assert_eq!(ceremony_state(&pool).await, before, "something was written");
+    }
+
+    // The other case: the same claim opened twice is done the second time.
+    for want in [(1, 0), (0, 1)] {
+        let resp = post_unseal_commit(&pool, &world, plan, body(&[kept]))
+            .await
+            .expect("this group's own claim");
+        assert_eq!((resp.committed, resp.already_done), want);
+    }
+    // An open claim beside a foreign one is refused too.
+    post_unseal_commit(&pool, &world, plan, body(&[kept, foreign]))
+        .await
+        .map(|r| (r.committed, r.already_done))
+        .expect_err("still not done");
+    bind_ciphertext_to(&pool, foreign, world.target_group).await;
+    let resp = post_unseal_commit(&pool, &world, plan, body(&[kept, foreign]))
+        .await
+        .expect("one open, one to open");
+    assert_eq!((resp.committed, resp.already_done), (1, 1));
+}
+
+/// A seal-commit does not count a claim sealed under another group's key as
+/// already done either, although the target group owns the claim: the request is
+/// refused and nothing in it is sealed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_commit_does_not_count_another_groups_seal_as_done(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "seal-other").await;
+    make_keyed(&pool, other_group).await;
+    for beside_an_open_claim in [false, true] {
+        let foreign = seed_subject(&pool, &world, "sealed elsewhere").await;
+        let kept = seed_subject(&pool, &world, "still to be sealed").await;
+        let claims = if beside_an_open_claim {
+            vec![foreign, kept]
+        } else {
+            vec![foreign]
+        };
+        let plan = applied_seal_plan(&pool, &world, &claims).await;
+        seal_through_routes(&pool, &world, plan, claims.len()).await;
+        if beside_an_open_claim {
+            let mut open = unseal_body(&fetch_unseal_manifest(&pool, &world, plan).await, false);
+            open.items.retain(|i| i.claim_id == kept);
+            post_unseal_commit(&pool, &world, plan, open)
+                .await
+                .expect("open one of the two");
+        }
+        bind_ciphertext_to(&pool, foreign, other_group).await;
+
+        let manifest = fetch_seal_manifest(&pool, &world, plan)
+            .await
+            .expect("seal manifest");
+        assert_eq!(manifest.items.len(), claims.len(), "PREMISE");
+        let before = ceremony_state(&pool).await;
+        let err = post_seal_commit(&pool, &world, plan, seal_body(&manifest).await)
+            .await
+            .map(|r| (r.committed, r.already_done))
+            .expect_err("a claim sealed under another group's key is not done");
+        assert_not_the_groups_seal(&err, foreign, kept, other_group);
+        assert_eq!(ceremony_state(&pool).await, before, "something was written");
+    }
+}
+
 
     // The seal holds the claim's lock and waits here for the evidence row.
     let mut blocker = pool.begin().await.expect("begin");

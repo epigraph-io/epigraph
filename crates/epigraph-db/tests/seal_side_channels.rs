@@ -1370,11 +1370,10 @@ async fn seed_sibling_group(pool: &PgPool, world: &World) -> Uuid {
 /// The predicate FILTERS: the foreign-bound row is not in the returned set, and
 /// its content, version and ciphertext are left exactly as they were. That is a
 /// property of this statement, and it is the property the assertions below
-/// measure. It is not the same statement as an end-to-end refusal — what a
-/// route built on top of this reports to its caller is the route's own
-/// question, and it is tracked separately under `D-PR21-unseal-commit-shape`
-/// (owner: privatization route layer; analysis held outside this repository).
-/// This test is deliberately not evidence about that.
+/// measure. It is not the same statement as an end-to-end refusal: the route
+/// answers such a claim with a `409`, which
+/// `privatization_seal.rs::an_unseal_commit_counts_only_claims_with_no_ciphertext_as_done`
+/// (`epigraph-api`) asserts. This test is deliberately not evidence about that.
 ///
 /// # Both directions, over one row
 ///

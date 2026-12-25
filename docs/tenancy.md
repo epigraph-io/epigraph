@@ -2845,7 +2845,12 @@ group; no more than one page is ever in that state.
   another group's key, and names those claims. The unseal-commit says whether it is
   half of a re-seal (`reseal`, required); if it is, the server checks the same
   things again under the claim locks and refuses the whole request (`409`). A plain
-  `unseal` sends `reseal: false` and is not checked this way: it is the way back.
+  `unseal` sends `reseal: false` and may open a claim that changed owner: it is the
+  way back.
+- **A claim under another group's key refuses the request.** A seal-commit and an
+  unseal-commit that name one are a `409` that lists such claims and writes nothing.
+  `already_done` therefore counts, for an unseal, only claims with no ciphertext, and
+  for a seal, only claims the target group had sealed.
 - **A claim left open is reported.** The client exits non-zero and lists the claims,
   the unseal manifest names them in `left_open` until they are sealed, the plan is
   reverted or the claim changes owner, and the re-seal check does not clear

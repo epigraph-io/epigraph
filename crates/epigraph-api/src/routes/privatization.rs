@@ -957,6 +957,10 @@ pub struct CommitResponse {
     /// How many were already in the requested state. NOT a failure: a
     /// re-delivered commit is a no-op, and reporting the difference is how a
     /// client learns it was re-delivered rather than inferring it from silence.
+    ///
+    /// For an unseal-commit: claims with no ciphertext. For a seal-commit:
+    /// claims the plan's target group had already sealed. A claim sealed under
+    /// another group's key is in neither count; it refuses the request (`409`).
     pub already_done: usize,
 }
 
@@ -2441,9 +2445,9 @@ pub async fn seal_manifest(
 ///
 /// `400` a malformed ciphertext, a wrong hash, a padding violation, or a
 /// missing TCB member; `401` no auth context; `403` §6.6; `404` no such plan;
-/// `409` a plan that is not sealable, a stale manifest digest, or an epoch that
-/// is no longer active; `410` an expired plan, for a claim that was not sealed
-/// before; `500` a database fault.
+/// `409` a plan that is not sealable, a stale manifest digest, an epoch that is
+/// no longer active, or a claim sealed under another group's key; `410` an
+/// expired plan, for a claim that was not sealed before; `500` a database fault.
 #[cfg(feature = "db")]
 #[allow(clippy::too_many_lines)]
 pub async fn seal_commit(
@@ -2569,6 +2573,7 @@ pub async fn seal_commit(
     PrivatizationRepository::lock_claims_for_seal_conn(&mut tx, &claim_ids)
         .await
         .map_err(plan_write_error)?;
+    refuse_if_sealed_for_another_group(&mut tx, plan.target_group_id, &claim_ids, "sealed").await?;
 
     // 4. The epoch the CLIENT used is the active one. The server cannot read it
     //    off a ciphertext, so the client says it, and the row stays locked until
@@ -2882,7 +2887,9 @@ pub async fn unseal_manifest(
 /// 2. `unseal_commit_rows_conn`, which reads only ciphertext rows bound to
 ///    `plan.target_group_id`, and a `ce.group_id` predicate inside the mutation.
 ///    A claim can be an item of one group's plan while its ciphertext belongs to
-///    another group's key; plan membership alone does not answer that.
+///    another group's key; plan membership alone does not answer that. Such a
+///    claim refuses the whole request, so `already_done` counts only claims with
+///    no ciphertext.
 /// 3. `require_full_cover` over those rows, so a commit that restores a claim's
 ///    head while omitting one of its version or evidence rows is refused whole.
 ///    The seal destroyed the plaintext, so an uncovered ciphertext row deleted
@@ -2907,8 +2914,9 @@ pub async fn unseal_manifest(
 /// `400` a hash mismatch, empty content, a claim outside the plan or an
 /// incomplete cover; `401` no auth context; `403` §6.6; `404` no such plan;
 /// `409` a plan that is not `mode='seal'` or is in a state no ceremony runs in, a
-/// claim that holds another ciphertext than the one the entry names, or a
-/// `reseal` naming a claim that could not be sealed again; `500` a database fault.
+/// claim that holds another ciphertext than the one the entry names, a claim
+/// sealed under another group's key, or a `reseal` naming a claim that could not
+/// be sealed again; `500` a database fault.
 #[cfg(feature = "db")]
 pub async fn unseal_commit(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -3050,13 +3058,14 @@ pub async fn unseal_commit(
     // EVERYTHING READ FROM HERE ON IS READ UNDER THE CLAIMS' LOCKS, which a seal
     // takes too: what the checks see is what the restore replaces.
     PrivatizationRepository::lock_claims_for_seal_conn(&mut tx, &claim_ids)
+    refuse_if_sealed_for_another_group(&mut tx, plan.target_group_id, &claim_ids, "opened").await?;
         .await
         .map_err(plan_write_error)?;
 
     // 3. Each claim still holds the ciphertext its entry was decrypted from, and
     //    the entry covers every row of it. A claim that is absent carries no
-    //    ciphertext for this group: a no-op below, which is what makes a
-    //    re-delivered commit succeed.
+    //    ciphertext at all: a no-op below, which is what makes a re-delivered
+    //    commit succeed.
     let rows =
         PrivatizationRepository::unseal_commit_rows_conn(&mut tx, plan.target_group_id, &claim_ids)
             .await
@@ -3181,6 +3190,38 @@ pub async fn unseal_commit(
 #[cfg(feature = "db")]
 async fn reseal_refusal(
     conn: &mut sqlx::PgConnection,
+/// Refuse a commit that names a claim sealed under another group's key than
+/// `group_id`'s. `done` is what the commit would have done to the claims. The
+/// answer names the claims and says nothing of which group holds the key.
+///
+/// Call it under the claims' locks, before anything is written.
+#[cfg(feature = "db")]
+async fn refuse_if_sealed_for_another_group(
+    conn: &mut sqlx::PgConnection,
+    group_id: Uuid,
+    claim_ids: &[Uuid],
+    done: &str,
+) -> Result<(), ApiError> {
+    let foreign =
+        epigraph_db::repos::privatization::PrivatizationRepository::sealed_for_another_group_conn(
+            conn, group_id, claim_ids,
+        )
+        .await
+        .map_err(plan_write_error)?;
+    if foreign.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = foreign.iter().map(Uuid::to_string).collect();
+    Err(ApiError::Conflict {
+        reason: format!(
+            "{} claim(s) in this commit are not sealed under the plan's target group's key: {}. \
+             Nothing was {done}; leave them out and commit again",
+            ids.len(),
+            ids.join(", ")
+        ),
+    })
+}
+
     plan: &epigraph_db::repos::privatization::PlanRow,
     active_epoch: Option<i32>,
     claim_ids: &[Uuid],

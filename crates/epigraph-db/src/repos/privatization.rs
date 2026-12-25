@@ -6156,6 +6156,37 @@ impl PrivatizationRepository {
         .map_err(|source| DbError::QueryFailed { source })
     }
 
+    /// Which of `claim_ids` carry a ciphertext bound to another group's key than
+    /// `group_id`'s, in id order. A seal-commit and an unseal-commit for
+    /// `group_id` can do nothing to such a claim, and it is not in the state
+    /// either of them asks for.
+    ///
+    /// Under [`Self::lock_claims_for_seal_conn`] the answer holds until the
+    /// transaction ends: a seal takes the same lock first.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn sealed_for_another_group_conn(
+        conn: &mut PgConnection,
+        group_id: Uuid,
+        claim_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        sqlx::query_scalar::<_, Uuid>(
+            r"
+            SELECT ce.claim_id
+              FROM public.claim_encryption ce
+             WHERE ce.claim_id = ANY($1) AND ce.group_id IS DISTINCT FROM $2
+             ORDER BY ce.claim_id
+            ",
+        )
+        .bind(claim_ids)
+        .bind(group_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
     /// The claims a re-seal for `group_id` opened and nothing has sealed since,
     /// in id order; with `plan_id`, only those that plan opened.
     ///
