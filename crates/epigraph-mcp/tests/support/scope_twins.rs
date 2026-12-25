@@ -209,7 +209,7 @@ pub const TWINS: &[Twin] = &[
     set("submit_ds_evidence", "POST /api/v1/frames/:id/evidence", WRITE, "evidence:write", BELIEF_EVIDENCE),
     set("retract_bba", "POST /api/v1/mass-functions/:id/retract", WRITE, "evidence:write", BELIEF_EVIDENCE),
     set("unretract_bba", "POST /api/v1/mass-functions/:id/unretract", WRITE, "evidence:write", BELIEF_EVIDENCE),
-    set("delete_edge", "DELETE /api/v1/edges/:id", EDGES, "claims:admin", "a hard delete keeps no record of the edge, so the tool agents hold is stricter than the route"),
+    set("delete_edge", "DELETE /api/v1/edges/:id", EDGES, "claims:admin", "taking any edge out of force is kept to admins on the tool surface agents hold; patch_edge closes an edge at a chosen time for edges:write"),
     set("set_profile_visibility", "PUT /api/v1/agents/:id", AGENTS, "claims:write", "a self-only setter, at the scope of set_default_group; the route also edits agent records"),
 ];
 

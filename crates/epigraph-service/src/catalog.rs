@@ -267,7 +267,7 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("link_hierarchical", "edges:write"),
     // Non-destructive edge correction: closes the lifecycle window and/or
     // merges properties, leaving the row and its audit trail intact. Its
-    // destructive sibling `delete_edge` is admin-gated below.
+    // sibling `delete_edge` is admin-gated below.
     ("patch_edge", "edges:write"),
     // ─── evidence:write ────────────────────────────────────────────────
     // The tools that write or withdraw belief evidence (backlog c2dbcf27).
@@ -290,22 +290,12 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // dedup were in this bucket until batch OA1; they are the caller's own act
     // on its own claim and moved to claims:write above.
     ("retire_match_candidate", CLAIMS_ADMIN),
-    // Hard-deletes the edge row: irreversible and audit-destroying, so it
-    // sits with the other irreversible graph mutations rather than with
-    // `patch_edge`. Note this is STRICTER than the HTTP route it wraps
-    // (DELETE /api/v1/edges/:id only requires `edges:write`): the conservative
-    // mapping is the right default for a tool handed to autonomous agents.
-    //
-    // These two arrived on separate branches and pull in opposite directions:
-    // `retire_match_candidate` exists precisely to STOP removing edges by
-    // deletion (it retracts via `valid_to` so the act stays auditable), while
-    // `delete_edge` hands an agent the hard delete this integration otherwise
-    // removed from every internal call site. Both are admin-gated, so neither
-    // is reachable without an explicit grant, but the divergence is deliberate
-    // and unresolved: `delete_edge` is the escape hatch for genuinely bad rows
-    // (test fixtures, mis-typed edges with no audit value), not the ordinary
-    // way to remove an edge. If retraction proves sufficient in practice,
-    // `delete_edge` should be withdrawn rather than left as the easier path.
+    // Takes an edge out of force now, whatever it says: a retraction
+    // (`EdgeRepository::retract_by_id` closes `valid_to`, keeps the row and
+    // records `edge.deleted`), the act of DELETE /api/v1/edges/:id. STRICTER
+    // than that route, which asks for `edges:write`: a tool handed to
+    // autonomous agents that withdraws any edge its caller's groups own is kept to
+    // admins, and `patch_edge` (edges:write) is the ordinary way to close one.
     ("delete_edge", CLAIMS_ADMIN),
     // The three corpus-wide maintenance jobs. They run on a bypass viewer over
     // the maintenance connection, so they read and write EVERY tenant's rows

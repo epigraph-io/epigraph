@@ -2383,7 +2383,8 @@ the client's grant. In order:
    clients, 15 minutes for agents; `access_token_ttl` in
    `epigraph-api/src/oauth/token.rs`) after the last `--apply`. An access
    token minted before the run keeps its old scopes until it expires. Under
-   the remap it is refused `insufficient_scope`, which a client does not
+   the remap the MCP server answers its call with a JSON-RPC error
+   (`Forbidden: tool '...' requires scope '...'`), which a client does not
    usually answer by refreshing.
 6. Check that every path that creates a NEW writing client also grants both
    scopes. The agent provisioning set already does. A human's per-user
