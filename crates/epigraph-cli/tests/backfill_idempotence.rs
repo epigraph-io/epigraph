@@ -1834,9 +1834,10 @@ async fn undo_to_below_258(pool: &PgPool) {
         // The runbook leaves the version row; a database below the migration has
         // none, and `verify` fails a recorded migration whose function is gone.
         let version: i64 = runbook
-            .trim_start_matches("../../docs/runbooks/")
-            .trim_end_matches("-undo.sql")
-            .parse()
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix("-undo.sql"))
+            .and_then(|version| version.parse().ok())
             .expect("a runbook is named by its version");
         sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
             .bind(version)
