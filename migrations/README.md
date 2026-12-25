@@ -7906,8 +7906,11 @@ the commit that closes it. No block is open.
   one audit row (`workflow.shared_with_team`, `workflow.returned_from_team`), reserved to the
   definers by the RESTRICTIVE policy `security_events_workflow_share_privileged`. Edges, execution
   records and outcome reports follow the row by the triggers of 368, 240 and 363. No existing body is
-  re-stated and no row is changed. A database that already holds either event refuses it (55000).
-  Pinned by `epigraph-mcp/tests/workflow_share_app_role.rs`. **Deploy order:** before the binaries,
+  re-stated and no row is changed. It refuses
+  (55000) a database that already holds either event, or that lacks a function or column its bodies
+  use, and (42501) a role that `security_events`' row security filters. Pinned by
+  `epigraph-db/tests/workflow_share_migration_487.rs` and
+  `epigraph-mcp/tests/workflow_share_app_role.rs`. **Deploy order:** before the binaries,
   which call it. Undo: `docs/runbooks/487-undo.sql`, before 396's, 363's, 240's and 183's.
   **Validated on throwaway databases only.**
 

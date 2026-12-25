@@ -59,7 +59,61 @@
 
 SET LOCAL lock_timeout = '3s';
 
-DO $$ BEGIN
+-- PL/pgSQL looks up what a body names when it runs, so a function or column
+-- that is missing here would show as a failed share, not as a failed migration.
+DO $$
+DECLARE
+    v_missing text;
+BEGIN
+    SELECT string_agg(x.what, ', ' ORDER BY x.what) INTO v_missing FROM (
+        SELECT f.sig AS what
+          FROM unnest(ARRAY[
+                'epigraph_bypass()', 'epigraph_definer_bypass()',
+                'epigraph_principal_id()', 'epigraph_session_groups()',
+                'epigraph_is_human_operator(uuid)', 'epigraph_operator_actor(uuid)',
+                'epigraph_live_memberships(uuid)', 'epigraph_writable_teams(uuid)',
+                'epigraph_reads_group(uuid, uuid)',
+                'epigraph_share_readers_losing(uuid, uuid, uuid)',
+                'epigraph_narrowing_readers_losing(boolean, uuid, uuid)',
+                'epigraph_require_agent_scope(uuid, uuid, text)',
+                'epigraph_workflow_lock_readable(uuid)']) AS f(sig)
+         WHERE to_regprocedure('public.' || f.sig) IS NULL
+        UNION ALL
+        SELECT t.tab || '.' || c.col
+          FROM (VALUES
+                ('workflows', ARRAY['id', 'canonical_name', 'generation', 'visibility',
+                                    'owner_group_id', 'metadata']),
+                ('claims', ARRAY['id', 'properties', 'step_lineage_id', 'candidate_state',
+                                 'visibility', 'owner_group_id']),
+                ('edges', ARRAY['id', 'source_id', 'source_type', 'target_id', 'target_type',
+                                'relationship', 'valid_to', 'created_at', 'signer_id']),
+                ('edge_encryption', ARRAY['edge_id']),
+                ('groups', ARRAY['id', 'did_key', 'kind']),
+                ('security_events', ARRAY['id', 'event_type', 'agent_id', 'success',
+                                          'created_at', 'details']),
+                ('share_settings', ARRAY['singleton', 'undo_window', 'audit_trusted_from']),
+                ('behavioral_executions', ARRAY['workflow_id', 'reporter_owned', 'created_at']),
+                ('workflow_outcome_reports', ARRAY['workflow_id', 'reporter_id',
+                                                   'reporter_owned', 'created_at'])
+               ) AS t(tab, cols), unnest(t.cols) AS c(col)
+         WHERE NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_attribute a
+                 WHERE a.attrelid = to_regclass('public.' || t.tab)
+                   AND a.attname = c.col AND a.attnum > 0 AND NOT a.attisdropped)) x;
+    IF v_missing IS NOT NULL THEN
+        RAISE EXCEPTION '487: this database lacks what the workflow share functions use: %. '
+                        'Nothing was changed', v_missing
+            USING ERRCODE = '55000';
+    END IF;
+    -- `security_events` is under FORCE ROW LEVEL SECURITY: a role it filters
+    -- would see none of the rows asked about next (446's rule).
+    IF pg_catalog.row_security_active('public.security_events')
+       AND NOT public.epigraph_bypass() THEN
+        RAISE EXCEPTION '487: role % does not read every row of security_events, so it cannot '
+                        'say that none is a workflow share; nothing was changed', current_user
+            USING ERRCODE = '42501',
+                  HINT = 'Run as a superuser, a BYPASSRLS role or the maintenance login.';
+    END IF;
     IF EXISTS (SELECT 1 FROM public.security_events e
                 WHERE e.event_type IN ('workflow.shared_with_team',
                                        'workflow.returned_from_team')) THEN
