@@ -3059,6 +3059,209 @@ async fn a_seal_plan_applied_with_drift_holds_its_claims_text(pool: PgPool) {
     assert!(rig.claim_is_readable().await, "unsealed for good");
 }
 
+/// The query `docs/tenancy.md` gives for the figures to queue again.
+async fn figures_to_queue_again(pool: &PgPool) -> Vec<Uuid> {
+    let docs = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/tenancy.md"),
+    )
+    .expect("docs/tenancy.md is readable");
+    let (_, after) = docs
+        .split_once("- **No backfill fills `evidence.embedding`.**")
+        .expect("the entry");
+    let (_, after) = after.split_once("```sql\n").expect("its query");
+    let (query, _) = after.split_once("```").expect("the query's end");
+    sqlx::query_scalar(query)
+        .fetch_all(pool)
+        .await
+        .expect("run the documented query")
+}
+
+/// The documented query lists the figures a new job would give a vector, and no
+/// other: the job itself, run on every figure afterwards, agrees on each.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_documented_query_lists_the_figures_to_queue_again(pool: PgPool) {
+    use epigraph_jobs::EvidenceEmbeddingOutcome as Outcome;
+
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let embedder = WatchedEmbedder::new(100);
+    let run = |sql: &'static str, id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let done = sqlx::query(sql).bind(id).execute(&pool).await.expect(sql);
+            assert_eq!(done.rows_affected(), 1, "PREMISE: {sql}");
+        }
+    };
+    const END: &str = "UPDATE jobs SET state = 'failed' \
+          WHERE payload #>> '{EvidenceEmbeddingGeneration,evidence_id}' = $1::text";
+
+    const AGE: &str = "UPDATE privatization_plans \
+            SET created_at = created_at - interval '5 hours' WHERE id = $1";
+
+    // Two jobs the drain ends as `completed`: one stores a vector, one skips its
+    // figure because a new seal plan holds the claim.
+    let mut figures = Vec::new();
+    let mut claims = Vec::new();
+    for case in ["embedded", "skipped"] {
+        let claim = seed_subject(&pool, &world, case).await;
+        figures.push(seed_figure(&pool, claim, Some(case)).await);
+        claims.push(claim);
+    }
+    let [embedded, skipped] = figures[..] else {
+        unreachable!()
+    };
+    let used = applied_seal_plan(&pool, &world, &claims).await;
+    seal_through_routes(&pool, &world, used, 2).await;
+    unseal_through_routes(&pool, &world, used, 2).await;
+    let unused = applied_seal_plan(&pool, &world, &claims[1..]).await;
+    drain_with(&pool, &embedder).await;
+    let ended: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT e.id, j.state::text, e.embedding IS NOT NULL FROM jobs j \
+           JOIN evidence e ON e.id::text = \
+                j.payload #>> '{EvidenceEmbeddingGeneration,evidence_id}'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the ended jobs");
+    assert_eq!(ended.len(), 2, "PREMISE: {ended:?}");
+    for (figure, has_vector) in [(embedded, true), (skipped, false)] {
+        assert!(
+            ended.contains(&(figure, "completed".to_string(), has_vector)),
+            "PREMISE: {ended:?}"
+        );
+    }
+    assert_eq!(
+        figures_to_queue_again(&pool).await,
+        Vec::<Uuid>::new(),
+        "the plan may still seal the skipped one"
+    );
+    run(AGE, unused).await;
+    assert_eq!(figures_to_queue_again(&pool).await, [skipped]);
+
+    // Jobs that gave up, each on a figure whose state decides.
+    let mut cases = vec![("embedded", embedded, false), ("skipped", skipped, true)];
+    for (case, listed) in [
+        ("failed", true),
+        ("failed, no caption", true),
+        ("blank caption", false),
+        ("another kind", false),
+        ("retired", false),
+        ("telemetry label", false),
+        ("telemetry event", false),
+        ("opted out", false),
+        ("sealed", false),
+        ("open for a re-seal", false),
+        ("due its first seal", false),
+        ("reverted plan", true),
+    ] {
+        let claim = seed_subject(&pool, &world, case).await;
+        let caption = match case {
+            "failed, no caption" => None,
+            "blank caption" => Some("  "),
+            _ => Some(case),
+        };
+        let figure = seed_figure(&pool, claim, caption).await;
+        if case == "reverted plan" {
+            run(
+                "UPDATE claims SET owner_group_id = \
+                        (SELECT target_group_id FROM privatization_plans LIMIT 1) WHERE id = $1",
+                claim,
+            )
+            .await;
+        }
+        let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+        seal_through_routes(&pool, &world, plan, 1).await;
+        unseal_through_routes(&pool, &world, plan, 1).await;
+        run(END, figure).await;
+        match case {
+            "another kind" => {
+                run(
+                    "UPDATE evidence SET evidence_type = 'testimony' WHERE id = $1",
+                    figure,
+                )
+                .await;
+            }
+            "retired" => run("UPDATE claims SET is_current = false WHERE id = $1", claim).await,
+            "telemetry label" => {
+                run(
+                    "UPDATE claims SET labels = '{telemetry}' WHERE id = $1",
+                    claim,
+                )
+                .await;
+            }
+            "telemetry event" => {
+                run(
+                    "UPDATE claims SET properties = '{\"event\":\"x\"}' WHERE id = $1",
+                    claim,
+                )
+                .await;
+            }
+            "opted out" => opt_out_of_embedding(&pool, claim).await,
+            "sealed" => seal_through_routes(&pool, &world, plan, 1).await,
+            "open for a re-seal" | "reverted plan" => {
+                seal_through_routes(&pool, &world, plan, 1).await;
+                let manifest = fetch_unseal_manifest(&pool, &world, plan).await;
+                post_unseal_commit(&pool, &world, plan, unseal_body(&manifest, true))
+                    .await
+                    .expect("open for a re-seal");
+                if case == "reverted plan" {
+                    let scoped = fx::scoped(&pool).await;
+                    fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+                    assert_eq!(fx::plan_state(&pool, plan).await, "reverted", "PREMISE");
+                }
+            }
+            "due its first seal" => {
+                applied_seal_plan(&pool, &world, &[claim]).await;
+            }
+            _ => {}
+        }
+        cases.push((case, figure, listed));
+    }
+    // Two whose claims were never sealed: a plan that expired unused, and a job that
+    // waits beside one that gave up.
+    let claim = seed_subject(&pool, &world, "expired plan").await;
+    let expired = seed_figure(&pool, claim, Some("expired plan")).await;
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    run(AGE, plan).await;
+    cases.push(("expired plan", expired, true));
+    let queued = seed_subject(&pool, &world, "queued already").await;
+    let queued = seed_figure(&pool, queued, Some("queued already")).await;
+    for (figure, state) in [(expired, "failed"), (queued, "failed"), (queued, "pending")] {
+        sqlx::query(
+            "INSERT INTO jobs (id, job_type, payload, state) \
+             VALUES (gen_random_uuid(), 'evidence_embedding_generation', \
+                     jsonb_build_object('EvidenceEmbeddingGeneration', \
+                                        jsonb_build_object('evidence_id', $1::text)), $2)",
+        )
+        .bind(figure)
+        .bind(state)
+        .execute(&pool)
+        .await
+        .expect("a job of the figure");
+    }
+
+    let listed = figures_to_queue_again(&pool).await;
+    assert!(!listed.contains(&queued), "queued already");
+    for (case, figure, want) in &cases {
+        assert_eq!(listed.contains(figure), *want, "{case}");
+    }
+    assert_eq!(
+        listed.len(),
+        cases.iter().filter(|c| c.2).count(),
+        "nothing else"
+    );
+
+    let service = epigraph_api::embedding_restore::EvidenceEmbeddingRestoreService::new(
+        fx::scoped(&pool).await,
+        embedder.clone(),
+    );
+    for (case, figure, want) in cases {
+        let outcome = restore_evidence(&service, figure).await;
+        let stored = matches!(outcome, Ok(Outcome::Stored { .. }));
+        assert_eq!(stored, want, "{case}: {outcome:?}");
+    }
+}
+
 /// What changes while the provider is answering decides whether the vector is
 /// stored: it is computed from what the row was, so it is written only while the
 /// row still is that. A row owed no vector any more ends the job; one that
