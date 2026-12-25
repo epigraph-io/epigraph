@@ -302,8 +302,9 @@ fall back to the host's own `gh auth` token. Writes go to the localhost
 API, not GitHub — **no GitHub write scope is ever used**.
 
 **Identities:** where operator binding is armed, the token's service client and
-every git author need a one-time setup first, and a PR with an unlinked author
-fails with the list of authors to link: "Before the first live run" in
+every git author need a one-time setup first. A PR with an author the server
+would refuse fails before it writes anything, and the log lists those authors
+and why: "Before the first live run" in
 [`docs/intro/03-walkthroughs.md`](../docs/intro/03-walkthroughs.md).
 
 **Install:**
