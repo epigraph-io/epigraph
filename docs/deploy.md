@@ -818,6 +818,7 @@ not to the API.
 | `EPIGRAPH_LOCAL_EMBEDDING_WEIGHTS` | `embed_backfill --space` (`--local-embedding-weights`) | The path of the weights file that server loaded. Its SHA-256 must be the space's `weights_hash`, or the run stops. |
 | `EPIGRAPH_GROUP_BASE_KEY` | `epigraph-privatize`: `seal` and `unseal` (the `--base-key-hex` flag's variable; conflicts with `--base-key-file`), `reseal` (`--new-base-key-hex`) | A group base key, 64 hex characters: the key the content is sealed under, and for `reseal` the key to re-seal under. The server never holds it, so `seal` and `unseal` stop without it or the file. |
 | `EPIGRAPH_GROUP_OLD_BASE_KEY` | `epigraph-privatize reseal` (`--old-base-key-hex`) | The base key the content is sealed under now, before the rotation `reseal` moves it off. |
+| `SCHEMA_DIFF_TARGET_DSN`, `SCHEMA_DIFF_REFERENCE_DSN` | `scripts/schema_diff.py` | The database to check and the one the release's migrations built from empty ([Check the schema, not only the ledger](#check-the-schema-not-only-the-ledger)). Both are required; there is no flag for either. |
 | `DECOMPOSE_FIXTURE_PATH` | `decompose_claims --provider fixture` | A JSON file of canned decompositions keyed by claim text, for a deterministic run of the write path without LLM credentials. `--provider fixture` without it is refused; every other provider ignores it. |
 | `CALIBRATION_PATH` | `scripts/run_assessment_worker.py` and `scripts/lib/tiered_enrichment.py::auto_tier` | The file whose `[conformal.quantiles]` Tier-1 routing reads; unset, the repository's `calibration.toml`. Unlike the Rust binaries, the scripts have no compiled-in copy to fall back to: a missing file or one without `[conformal.quantiles]` is an error, and the worker exits at startup (also under `--dry-run`). |
 
@@ -948,6 +949,35 @@ requires". A head-59 build on an empty database exits 0. The marker shows
 `binary_head`, so compare it with the newest file in `migrations/` for the
 revision you meant to deploy. Making that comparison automatic needs the
 expected head supplied from outside the binary.
+
+### Check the schema, not only the ledger
+
+`_sqlx_migrations` records that a version ran. It does not show that every
+object of that version exists as its file states it: a table that was there
+before migration 001, or a change made by hand, passes every ledger check, and
+the first statement that names a missing column then fails in production.
+`scripts/schema_diff.py` compares the catalogs themselves:
+
+1. Create an empty throwaway database and run the release's `epigraph-migrate`
+   on it. This is the reference.
+2. Set `SCHEMA_DIFF_REFERENCE_DSN` to it and `SCHEMA_DIFF_TARGET_DSN` to the
+   database to check, in the environment. Any login that can connect will do:
+   the script reads catalogs only, in a read-only transaction, and prints
+   neither DSN.
+3. Run `scripts/schema_diff.py --accepted <file>`. It prints each difference
+   that is not in the file and exits 1 if there is one, 0 if there is none, and
+   2 if nothing was compared. Treat 1 and 2 as a stop.
+
+Run it before the binaries are replaced, against a restored copy of the target
+that has the release's migrations applied, so that a missing object stops the
+deploy; and once more on the target itself after its migrations. On a target
+that still lacks migrations of the release, their objects are listed too.
+
+The accepted file holds the lines as the script prints them. The digest that
+ends a line covers both definitions, so an accepted object that changes again is
+reported again. Keep the file outside this repository, since it names the tables
+of one deployment. The script does not compare grants, owners or sequences (its
+header has the list).
 
 ### Stale binaries from a shared target directory
 
@@ -5884,6 +5914,7 @@ here. Each migration's header is authoritative and holds its full undo.
 | 471 | A resolution of a challenge or a conflict is a claim (`claim_resolutions`, its definers, triggers on `claims`, `challenges` and `claim_encryption`). Apply BEFORE a binary built with it serves: that binary settles challenges, lists them, and answers `get_claim` through the new functions and table; without them the API still boots, and those paths error and write nothing. Install the `epigraph-operator` of the same build before the next restrict, regroup or re-own batch: it takes a claim's resolutions along, where an older one meets rows its census does not know and rolls the batch back. An older serving binary keeps working on the migrated database; it settles as before, writes no resolution claim, and is refused (`RSV04`) only on a challenge that a resolution claim already answers. Undo: `docs/runbooks/471-undo.sql`, binary first, export the table first. |
 | 472 | `analyses` carries the tenancy of the claims it concludes on (`concluded_claim_ids`, `owner_group_id`, `visibility`) under FORCEd row security, and follows them when they are re-tenanted; an edge onto an analysis and a ledger row about one take the analysis's own pair. Apply as the maintenance role or a superuser (`ANL01` otherwise, when the table holds rows), in a write-quiet window: it holds ACCESS EXCLUSIVE on `analyses` and SHARE ROW EXCLUSIVE on `claims` through the backfill (`lock_timeout` 3s; re-run on a timeout). **Measure first:** `SELECT count(*) FROM analyses` and how many have neither a `concludes` nor a `provides_evidence` edge onto a claim (those become readable to their agent's personal group only); `epigraph_node_tenancy` must still have 426's body and `epigraph_provenance_record_tenancy` 421's (`55000` otherwise, nothing changed). **Migrate, then restart on the binary built with it without a pause:** that binary lists the table in `FORCE_PROTECTED_SET` and writes the new column; an older binary's `POST /api/v1/analyses` is refused, an analysis its experiment loop records stays readable to its writer's own group only, and an older operator CLI rolls back a batch over a claim with analyses. See [An analysis recorded between 472 and its binary](#an-analysis-recorded-between-472-and-its-binary). Undo: `docs/runbooks/472-undo.sql` after rolling the binary back, and before 470's, 426's and 421's undos. |
 | 475 | A guard on which `agents` rows may be given to a group (`AGN01`, `AGN02`, 42501), their edges following in the same statement, and 406's and 368's edge followers re-stated over `epigraph_node_tenancy`. **No order against the binaries**; `epigraph-operator scope-authors` needs it. **Precondition** (`55000`, nothing changed): `md5(prosrc)` of `epigraph_paper_edges_follow()` is `6f2f9aa5b0997857eeeb1c38f9c357df` and of `epigraph_workflow_edges_follow()` `464606f1a5c70c667be59d108f0d5182`, and no INVALID or different index stands under one of its six index names (the error names it and the `DROP INDEX CONCURRENTLY` to run). No row is changed. **Build the indexes first** on a database with a large `claims`, `edges` or `mass_functions` table: run the six `CREATE INDEX` statements of the file's section 0 by hand as `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, one at a time and outside a transaction, and check that each is valid (`SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid`); the migration keeps them and takes no lock on those tables. Otherwise it builds them itself, and writes to those tables wait for the scans and until it commits; a transaction that writes two of them meanwhile can deadlock with it (`40P01`: one side is rolled back, the writer or the migration), so run it at a quiet moment. Creating the triggers takes a brief lock against writes on `agents` and gives up after 3 s (retry at a quiet moment). Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and 368's (which refuse, `55000`, while 475 stands). |
+| 478 | Objects that a table older than migration 001 can lack: the column `edges.prov_type`, the CHECK `evidence_signature_requires_signer`, and an `epigraph_agent_principal_reason` that answers whatever columns `source_artifacts` has. **Apply BEFORE a binary that compares `edges.prov_type`** (a supersession and `epigraph-operator retire-repeated-edges` do; they fail with `42703` without it). An older binary does not read the column. **Precondition** (`55000`, nothing changed): the function holds 475's `source_artifacts` arm once, and no CHECK named `evidence_signature_requires_signer` states another rule. **Measure first:** `SELECT count(*) FROM evidence WHERE (signature IS NULL) <> (signer_id IS NULL)`, expected 0: a row it counts can no longer be updated (`23514`) until its signature and signer agree; and `SELECT has_table_privilege('epigraph_maintenance', 'public.source_artifacts', 'SELECT')`, expected true: the function runs as that role and otherwise fails with `42501`. Where the column or the CHECK is missing it takes ACCESS EXCLUSIVE on `evidence` and `edges` until it commits, for catalog changes only (no scan, no rewrite), and gives up after waiting 3 s for a lock, with nothing changed. While it waits on a busy table, reads and writes of `edges` and `evidence` that arrive queue behind it, so they too can wait up to 3 s for each table: run it when no long transaction is open. To retry, start the migrator again. Otherwise it locks no table. No row is changed. The CHECK is added NOT VALID; `ALTER TABLE evidence VALIDATE CONSTRAINT evidence_signature_requires_signer` may be run later by hand. Undo: `docs/runbooks/478-undo.sql`, after 494's undo; it refuses (`55000`) while a later body of the function stands, and leaves the column. |
 
 The md5 values above are copied from the migrations' own preconditions. They
 are properties of the public function bodies, not of any deployment.
