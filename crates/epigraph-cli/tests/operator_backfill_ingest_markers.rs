@@ -1893,6 +1893,8 @@ async fn the_legacy_principal_is_registered_once(pool: PgPool) {
 /// without 208. It is matched by name because its number is not final. So is
 /// the search-path sweep left out: it pins the body of every function it moves
 /// to `pg_catalog`, 208's countersign verb among them.
+/// And the retirement-record restatement (489) and the last path pins (491):
+/// their md5 checks expect bodies the admin-borrow follow-up (440) wrote.
 #[sqlx::test(migrations = false)]
 async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool) {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
@@ -1906,10 +1908,14 @@ async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool
             continue;
         }
         // 439 extends 208's role CHECK; 440 re-states 439's trigger body; 447
-        // pins 208's `epigraph_countersign_authorship`.
+        // pins 208's `epigraph_countersign_authorship`; 489 re-states 440's
+        // retirement-record guard under an md5 check of 440's body; 491 moves
+        // 440's `epigraph_claims_require_operator_binding` under an md5 check.
         if n.ends_with("_admin_borrow_recorded_arm.sql")
             || n.ends_with("_borrow_caller_is_only_the_record.sql")
             || n.ends_with("_definers_pg_catalog_path_sweep.sql")
+            || n.ends_with("_retirement_cause_operator_provenance.sql")
+            || n.ends_with("_last_definers_pg_catalog_path.sql")
         {
             needs_208 += 1;
             continue;
@@ -1917,8 +1923,9 @@ async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool
         std::fs::copy(&p, dir.join(&n)).expect("copy");
     }
     assert_eq!(
-        needs_208, 3,
-        "the migration that extends 208's role CHECK, the one built on it, and the path sweep"
+        needs_208, 5,
+        "the migration that extends 208's role CHECK, the one built on it, the path sweep, and \
+         the retirement-record restatement and the last path pins over the second"
     );
     let mut m = sqlx::migrate::Migrator::new(dir.as_path())
         .await
@@ -1932,7 +1939,7 @@ async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool
             .expect("migration connection");
     m.run(&mut conn)
         .await
-        .expect("every migration but 198, 199, 208 and the three that need 208");
+        .expect("every migration but 198, 199, 208 and the five that need 208");
     sqlx::Connection::close(conn).await.expect("close");
     let present: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version IN (198, 199, 208)")
