@@ -12,6 +12,9 @@
 //! yet, one JSON line per claim whose belief a candidate would change (the
 //! file is removed again when the run fails). The file names claim ids: write
 //! it to the operator's private results directory, never into a repository.
+//! STDERR NAMES CLAIM IDS TOO, in the warnings and errors about single claims
+//! (never a claim's text): keep a captured log with the findings. Stdout names
+//! no claim, but it prints the model names agents declare about themselves.
 //! Exit 1 when any claim's served fold differs from the engine's own
 //! (`baseline_mismatches`): the summary is printed, but its deltas are void.
 //!

@@ -16,6 +16,8 @@
 //! writing agent's model is its ATTESTED one (the latest recorded start in
 //! `agent_prompt_snapshots`), else the one its profile DECLARES
 //! (`properties.llm_model`, which the agent can write itself), else unknown.
+//! A name of no vendor line this module knows ([`vendor_family`]) is unknown
+//! too, and the report lists it (`unrecognized_models`).
 //!
 //! # The dry run
 //!
@@ -26,6 +28,22 @@
 //! now, so a stale stored cache is not mistaken for an effect of the rule.
 //! A claim with fewer than two assessments on that frame cannot change and is
 //! not folded.
+//!
+//! Two things besides a shared model group assessments: one of unknown model
+//! groups every assessment on the claim, and a human whose agents run on
+//! several families joins those families. Each candidate therefore also
+//! reports its effect split by [`Cause`], and its effect with neither link in
+//! force (`shared_model_only`).
+//!
+//! Neither is a link's marginal effect. A claim's whole change is counted
+//! under one cause, and `shared_model_only` leaves the linking assessments out
+//! of every group, also where they share a model with another one: it is a
+//! lower bound of what shared models alone would change.
+//!
+//! # Privacy
+//!
+//! The findings (`sink`) name claim ids, and so do the log lines and errors
+//! about a single claim: keep the log as private as the findings.
 //!
 //! Known limits: the served side is the default (legacy) claim fold, not the
 //! atom-level fold; only the frame that owns the claim's cache is folded; a
@@ -87,39 +105,131 @@ pub const VARIANTS: [(FamilyRule, AssessmentScope); 4] = [
     (FamilyRule::Model, AssessmentScope::EveryAssessment),
 ];
 
-/// A model id without its case and routing prefixes: `us.anthropic.claude-x`
-/// and `anthropic/claude-x` are `claude-x`. `None` for a blank id.
-#[must_use]
-pub fn model_id(raw: &str) -> Option<String> {
-    let lower = raw.trim().to_ascii_lowercase();
-    let mut id = lower.rsplit('/').next().unwrap_or_default();
-    while let Some((head, tail)) = id.split_once('.') {
-        if head.is_empty() || tail.is_empty() || !head.chars().all(|c| c.is_ascii_alphabetic()) {
-            break;
-        }
-        id = tail;
+/// The vendor lines the census knows, each with the names that mean it. A name
+/// counts when a word of the id is it, alone or followed by digits
+/// (`llama3`).
+const VENDOR_LINES: [(&str, &[&str]); 8] = [
+    ("claude", &["claude", "opus", "sonnet", "haiku", "fable"]),
+    ("gpt", &["gpt", "chatgpt", "codex"]),
+    ("gemini", &["gemini", "gemma"]),
+    ("llama", &["llama", "codellama"]),
+    (
+        "mistral",
+        &[
+            "mistral",
+            "mixtral",
+            "ministral",
+            "codestral",
+            "devstral",
+            "magistral",
+        ],
+    ),
+    ("deepseek", &["deepseek"]),
+    ("qwen", &["qwen", "qwq"]),
+    ("grok", &["grok"]),
+];
+
+/// The vendor line one word of a model id names.
+fn vendor_of_word(word: &str) -> Option<&'static str> {
+    let name = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    // `o1`, `o3`: a bare `o` names nothing.
+    if name == "o" && word.len() > 1 {
+        return Some("gpt");
     }
-    (!id.is_empty()).then(|| id.to_string())
+    VENDOR_LINES
+        .iter()
+        .find(|(_, names)| {
+            names.iter().any(|n| {
+                *n == name
+                    || (word.starts_with(n)
+                        && word[n.len()..].starts_with(|c: char| c.is_ascii_digit()))
+            })
+        })
+        .map(|(line, _)| *line)
 }
 
-/// The vendor line of a model id: its leading letters, with the short names
-/// that omit the line mapped to it (`opus` is `claude`, `o3` is `gpt`). An id
-/// that starts with no letter is its own family.
+/// The lower-case words of a model id, without the marks that name a build of
+/// a model and not a model: a context size (`[1m]`), a deployment revision
+/// (`-v1:0`), a date (`-20260101`, `-2026-01-01`, `-0613`), `-latest`.
+fn words(raw: &str) -> Vec<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut id = lower.as_str();
+    if let Some((head, _)) = id.strip_suffix(']').and_then(|h| h.rsplit_once('[')) {
+        id = head;
+    }
+    let digits = |w: &str, len: usize| w.len() == len && w.bytes().all(|b| b.is_ascii_digit());
+    let revision = |w: &str| {
+        w.strip_prefix('v')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    // `:0` after a revision; `llama3:8b` keeps its size.
+    let deployed = id
+        .rsplit_once(':')
+        .filter(|(_, tail)| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()));
+    if let Some((head, _)) = deployed {
+        id = head;
+    }
+    let mut words: Vec<String> = id
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    // Only a Claude id ends in a bare `-v1` for its deployment: `deepseek-v3`
+    // is a model.
+    let revised = deployed.is_some() || words.iter().any(|w| vendor_of_word(w) == Some("claude"));
+    while words.len() > 1 {
+        let n = words.len();
+        let last = &words[n - 1];
+        let drop = if last == "latest"
+            || digits(last, 8)
+            || digits(last, 4)
+            || (revised && revision(last))
+        {
+            1
+        } else if n > 3 && digits(last, 2) && digits(&words[n - 2], 2) && digits(&words[n - 3], 4) {
+            3
+        } else {
+            break;
+        };
+        words.truncate(n - drop);
+    }
+    words
+}
+
+/// The vendor line of a model id: `claude` for `us.anthropic.claude-x`,
+/// `anthropic:claude-x` and `opus`. `None` when no word of the id names a line
+/// the census knows, or when two words name different ones: such a model is
+/// unknown, which the rule reads as dependent.
 #[must_use]
-pub fn vendor_family(raw: &str) -> Option<String> {
-    let id = model_id(raw)?;
-    let line: String = id.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-    Some(match line.as_str() {
-        "" => id,
-        "opus" | "sonnet" | "haiku" | "fable" => "claude".to_string(),
-        "o" | "chatgpt" | "codex" => "gpt".to_string(),
-        _ => line,
-    })
+pub fn vendor_family(raw: &str) -> Option<&'static str> {
+    let words = words(raw);
+    let lines: BTreeSet<&str> = words.iter().filter_map(|w| vendor_of_word(w)).collect();
+    match lines.len() {
+        1 => lines.into_iter().next(),
+        _ => None,
+    }
+}
+
+/// The model itself, whatever route, build or spelling the id names it by:
+/// `claude-opus-4-6` for `us.anthropic.claude-opus-4-6-v1:0`,
+/// `Claude Opus 4.6` and `claude-opus-4-6[1m]`. `None` where
+/// [`vendor_family`] is.
+#[must_use]
+pub fn model_id(raw: &str) -> Option<String> {
+    let line = vendor_family(raw)?;
+    let words = words(raw);
+    let start = words.iter().position(|w| vendor_of_word(w).is_some())?;
+    let id = words[start..].join("-");
+    // `opus-4-6` is `claude-opus-4-6`.
+    if line == "claude" && !id.starts_with(line) {
+        return Some(format!("{line}-{id}"));
+    }
+    Some(id)
 }
 
 fn family(rule: FamilyRule, model: &str) -> Option<String> {
     match rule {
-        FamilyRule::Vendor => vendor_family(model),
+        FamilyRule::Vendor => vendor_family(model).map(str::to_string),
         FamilyRule::Model => model_id(model),
     }
 }
@@ -148,12 +258,12 @@ impl Tally {
     }
 }
 
-/// One recorded model, how the census reads it, and what it wrote.
+/// One recorded model, how the census reads it, and what its agents wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelTally {
     pub model: String,
     pub model_id: Option<String>,
-    pub vendor_family: Option<String>,
+    pub vendor_family: Option<&'static str>,
     #[serde(flatten)]
     pub tally: Tally,
 }
@@ -173,7 +283,8 @@ pub struct Counts {
     /// Agents acting for two or more humans: where the served fold treats
     /// assessments as independent whatever their models.
     pub claim_frames_with_two_owners: u64,
-    /// Agents whose model is attested, declared only, or unknown.
+    /// Agents whose model is attested, declared only, or unknown (none
+    /// recorded, or a name of no vendor line the census knows).
     pub attested: Tally,
     pub declared_only: Tally,
     pub unknown_model: Tally,
@@ -183,6 +294,9 @@ pub struct Counts {
     pub declared_differs_from_attested: Tally,
     /// Per model as the dry run used it, most assessments first.
     pub models: Vec<ModelTally>,
+    /// Those of `models` that name no vendor line the census knows. The dry
+    /// run treats them as unknown: read these names before its deltas.
+    pub unrecognized_models: Vec<ModelTally>,
     /// Live BBAs of the assess route's own slot under another evidence type.
     /// They are not agent assessments to this census.
     pub assess_route_bbas_of_other_types: i64,
@@ -197,12 +311,30 @@ pub struct Quantiles {
     pub max: f64,
 }
 
-/// One candidate's effect over the claims folded.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct VariantReport {
-    pub family: FamilyRule,
-    pub scope: AssessmentScope,
-    /// Claims where the candidate grouped at least two inputs.
+/// What makes a candidate group a claim's assessments. A claim has one cause
+/// per candidate: the first of these that applies, from the last up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// One agent's own assessments ([`AssessmentScope::EveryAssessment`]).
+    OneAgent,
+    /// Two speakers on one known family.
+    SharedModel,
+    /// A human whose agents run on several families is in a group, which holds
+    /// all of those families.
+    HumanOnSeveralFamilies,
+    /// Two or more assessments of unknown model group the whole claim.
+    SeveralUnknown,
+    /// One assessment by an agent of unknown model groups the whole claim.
+    OneUnknownAgent,
+    /// One assessment by a human, who runs no model, groups the whole claim.
+    OneHuman,
+}
+
+/// How one fold differs from the served one, over a set of claims.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Effect {
+    /// Claims with a reduced group.
     pub claims_grouped: u64,
     /// Claims whose Bel or BetP moves by more than [`BELIEF_EPS`].
     pub claims_changed: u64,
@@ -214,6 +346,24 @@ pub struct VariantReport {
     /// Claims whose BetP crosses the `confirmed` gate, down and up.
     pub leaves_confirmed: u64,
     pub enters_confirmed: u64,
+}
+
+/// One candidate's effect over the claims folded.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VariantReport {
+    pub family: FamilyRule,
+    pub scope: AssessmentScope,
+    /// The candidate as ruled.
+    #[serde(flatten)]
+    pub effect: Effect,
+    /// The same claims, each with its whole change under the one [`Cause`]
+    /// that applies first.
+    pub by_cause: BTreeMap<Cause, Effect>,
+    /// The candidate with neither link in force: an assessment of unknown
+    /// model, and a human whose agents run on several families, are grouped
+    /// with nobody, even where that human's agents do share a model with
+    /// another speaker. So it is a lower bound.
+    pub shared_model_only: Effect,
     /// Claims with a group the cautious rule cannot reduce, folded as served.
     pub claims_with_undefined_group: u64,
 }
@@ -273,7 +423,12 @@ pub struct Candidate {
     #[serde(flatten)]
     pub value: Value,
     pub delta_betp: f64,
-    pub reduced_groups: usize,
+    /// Why the claim is grouped; `None` when it is not.
+    pub cause: Option<Cause>,
+    /// Its value without the two links ([`VariantReport::shared_model_only`]).
+    pub shared_model_only: Value,
+    /// Whether anything is grouped without them.
+    pub shared_model_grouped: bool,
     pub undefined_groups: usize,
 }
 
@@ -384,6 +539,11 @@ async fn agent_models(
     Ok(rows.into_iter().map(|r| (r.id, r)).collect())
 }
 
+/// Whether two names are of one model the census knows.
+fn same_model(a: &str, b: &str) -> bool {
+    model_id(a).is_some_and(|id| Some(id) == model_id(b))
+}
+
 fn count_models(
     rows: &[AssessmentCount],
     models: &HashMap<Uuid, AgentModel>,
@@ -402,22 +562,20 @@ fn count_models(
             counts.unknown_model.add(n);
             continue;
         };
-        match (&m.attested, &m.declared) {
-            (Some(attested), declared) => {
-                counts.attested.add(n);
-                if declared
-                    .as_deref()
-                    .is_some_and(|d| model_id(d) != model_id(attested))
-                {
-                    counts.declared_differs_from_attested.add(n);
-                }
+        let recorded = m.model(ModelSource::AttestedElseDeclared);
+        if recorded.and_then(vendor_family).is_none() {
+            counts.unknown_model.add(n);
+            if m.human {
+                counts.unknown_model_human.add(n);
             }
-            (None, Some(_)) => counts.declared_only.add(n),
-            (None, None) => {
-                counts.unknown_model.add(n);
-                if m.human {
-                    counts.unknown_model_human.add(n);
-                }
+        } else if m.attested.is_some() {
+            counts.attested.add(n);
+        } else {
+            counts.declared_only.add(n);
+        }
+        if let (Some(attested), Some(declared)) = (&m.attested, &m.declared) {
+            if declared != attested && !same_model(declared, attested) {
+                counts.declared_differs_from_attested.add(n);
             }
         }
         if let Some(model) = m.model(source) {
@@ -436,6 +594,12 @@ fn count_models(
     counts
         .models
         .sort_by_key(|m| std::cmp::Reverse(m.tally.assessments));
+    counts.unrecognized_models = counts
+        .models
+        .iter()
+        .filter(|m| m.vendor_family.is_none())
+        .cloned()
+        .collect();
 }
 
 /// The counts over (claim, frame) pairs, and the claims with two or more
@@ -525,10 +689,6 @@ async fn census(
     .await
     .map_err(|e| format!("count the assess route's BBAs: {e}"))?;
 
-    let models: HashMap<Uuid, String> = models
-        .into_iter()
-        .filter_map(|(id, m)| Some((id, m.model(opts.model_source)?.to_string())))
-        .collect();
     let mut dry_run = DryRun {
         model_source: opts.model_source,
         confirmed_score: BeliefProfile::served().gates.confirmed_score,
@@ -547,7 +707,8 @@ async fn census(
         .take(opts.limit.unwrap_or(usize::MAX))
     {
         dry_run.scanned += 1;
-        let finding = match refold(&mut *conn, viewer, claim_id, &models).await? {
+        let finding = match refold(&mut *conn, viewer, claim_id, &models, opts.model_source).await?
+        {
             Refold::NoCacheOwner => {
                 dry_run.no_cache_owner += 1;
                 continue;
@@ -562,6 +723,7 @@ async fn census(
                 continue;
             }
             Refold::BaselineMismatch => {
+                tracing::warn!(%claim_id, "the served fold is not the engine's own");
                 dry_run.folded += 1;
                 dry_run.baseline_mismatches += 1;
                 continue;
@@ -597,56 +759,79 @@ async fn census(
     })
 }
 
+/// The running totals behind an [`Effect`].
+#[derive(Debug, Default)]
+struct EffectTally {
+    effect: Effect,
+    /// `|delta BetP|` of every changed claim.
+    moves: Vec<f64>,
+}
+
+impl EffectTally {
+    /// Count one claim's `value`; whether it differs from the served one.
+    fn add(&mut self, served: Value, value: Value, grouped: bool, gate: f64) -> bool {
+        let e = &mut self.effect;
+        e.claims_grouped += u64::from(grouped);
+        let delta = value.betp - served.betp;
+        let bel_drop = served.bel - value.bel;
+        let changed = delta.abs() > BELIEF_EPS || bel_drop.abs() > BELIEF_EPS;
+        if changed {
+            self.moves.push(delta.abs());
+            e.claims_changed += 1;
+            e.betp_lower += u64::from(delta < -BELIEF_EPS);
+            e.betp_higher += u64::from(delta > BELIEF_EPS);
+            e.max_bel_drop = e.max_bel_drop.max(bel_drop);
+            e.leaves_confirmed += u64::from(served.betp >= gate && value.betp < gate);
+            e.enters_confirmed += u64::from(served.betp < gate && value.betp >= gate);
+        }
+        changed
+    }
+
+    fn report(mut self) -> Effect {
+        self.moves.sort_by(f64::total_cmp);
+        self.effect.betp_delta = Quantiles {
+            p50: quantile(&self.moves, 50),
+            p90: quantile(&self.moves, 90),
+            p99: quantile(&self.moves, 99),
+            max: quantile(&self.moves, 100),
+        };
+        self.effect
+    }
+}
+
 /// One candidate's running totals.
 #[derive(Debug, Default)]
 struct VariantTally {
-    grouped: u64,
-    lower: u64,
-    higher: u64,
-    /// `|delta BetP|` of every changed claim.
-    moves: Vec<f64>,
-    max_bel_drop: f64,
-    leaves_confirmed: u64,
-    enters_confirmed: u64,
+    all: EffectTally,
+    by_cause: BTreeMap<Cause, EffectTally>,
+    shared_model_only: EffectTally,
     undefined: u64,
 }
 
 impl VariantTally {
     /// Count one claim; whether the candidate changes it.
     fn add(&mut self, served: Value, c: &Candidate, gate: f64) -> bool {
-        self.grouped += u64::from(c.reduced_groups > 0);
         self.undefined += u64::from(c.undefined_groups > 0);
-        let bel_drop = served.bel - c.value.bel;
-        let changed = c.delta_betp.abs() > BELIEF_EPS || bel_drop.abs() > BELIEF_EPS;
-        if changed {
-            self.moves.push(c.delta_betp.abs());
-            self.lower += u64::from(c.delta_betp < -BELIEF_EPS);
-            self.higher += u64::from(c.delta_betp > BELIEF_EPS);
-            self.max_bel_drop = self.max_bel_drop.max(bel_drop);
-            self.leaves_confirmed += u64::from(served.betp >= gate && c.value.betp < gate);
-            self.enters_confirmed += u64::from(served.betp < gate && c.value.betp >= gate);
+        if let Some(cause) = c.cause {
+            let tally = self.by_cause.entry(cause).or_default();
+            tally.add(served, c.value, true, gate);
         }
-        changed
+        self.shared_model_only
+            .add(served, c.shared_model_only, c.shared_model_grouped, gate);
+        self.all.add(served, c.value, c.cause.is_some(), gate)
     }
 
-    fn report(mut self, family: FamilyRule, scope: AssessmentScope) -> VariantReport {
-        self.moves.sort_by(f64::total_cmp);
+    fn report(self, family: FamilyRule, scope: AssessmentScope) -> VariantReport {
         VariantReport {
             family,
             scope,
-            claims_grouped: self.grouped,
-            claims_changed: self.moves.len() as u64,
-            betp_lower: self.lower,
-            betp_higher: self.higher,
-            betp_delta: Quantiles {
-                p50: quantile(&self.moves, 50),
-                p90: quantile(&self.moves, 90),
-                p99: quantile(&self.moves, 99),
-                max: quantile(&self.moves, 100),
-            },
-            max_bel_drop: self.max_bel_drop,
-            leaves_confirmed: self.leaves_confirmed,
-            enters_confirmed: self.enters_confirmed,
+            effect: self.all.report(),
+            by_cause: self
+                .by_cause
+                .into_iter()
+                .map(|(cause, t)| (cause, t.report()))
+                .collect(),
+            shared_model_only: self.shared_model_only.report(),
             claims_with_undefined_group: self.undefined,
         }
     }
@@ -673,12 +858,47 @@ fn is_assessment(row: &MassFunctionRow) -> bool {
         .is_some_and(|t| t.eq_ignore_ascii_case(AGENT_ASSESSMENT_EVIDENCE_TYPE))
 }
 
+/// `tags` with every link but a shared known family cut: each agent of unknown
+/// model, and each human whose agents run on several families, becomes a
+/// family of its own.
+fn without_links(items: &[(BbaSource, MassFunction)], tags: &[Testimony]) -> Vec<Testimony> {
+    let mut families: HashMap<Uuid, BTreeSet<&str>> = HashMap::new();
+    for ((source, _), tag) in items.iter().zip(tags) {
+        if let (Some(owner), Testimony::Assessment(Some(f))) = (source.owner_id, tag) {
+            families.entry(owner).or_default().insert(f);
+        }
+    }
+    items
+        .iter()
+        .zip(tags)
+        .enumerate()
+        .map(|(i, ((source, _), tag))| {
+            let several = source
+                .owner_id
+                .is_some_and(|o| families.get(&o).is_some_and(|f| f.len() > 1));
+            match tag {
+                // No known family contains a space.
+                Testimony::Assessment(None) => Testimony::Assessment(Some(
+                    source
+                        .agent_id
+                        .map_or_else(|| format!("row {i}"), |a| format!("agent {a}")),
+                )),
+                Testimony::Assessment(Some(_)) if several => {
+                    Testimony::Assessment(source.owner_id.map(|o| format!("human {o}")))
+                }
+                tag => tag.clone(),
+            }
+        })
+        .collect()
+}
+
 /// Fold one claim's cache-owner frame as served and under every variant.
 async fn refold(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
     claim_id: Uuid,
-    models: &HashMap<Uuid, String>,
+    models: &HashMap<Uuid, AgentModel>,
+    model_source: ModelSource,
 ) -> Result<Refold, String> {
     let at = |what: &str, e: &dyn std::fmt::Display| format!("{what} ({claim_id}): {e}");
     let Some(frame_id) =
@@ -761,28 +981,59 @@ async fn refold(
 
     let mut candidates = Vec::with_capacity(VARIANTS.len());
     for (rule, scope) in VARIANTS {
-        let tagged = rows
+        let tags: Vec<Testimony> = rows
             .iter()
-            .zip(&items)
-            .map(|(row, (source, m))| {
-                let testimony = if is_assessment(row) {
-                    let model = row.source_agent_id.and_then(|a| models.get(&a));
-                    Testimony::Assessment(model.and_then(|m| family(rule, m)))
-                } else {
-                    Testimony::NotAssessment
-                };
-                (source.clone(), testimony, m.clone())
+            .map(|row| {
+                if !is_assessment(row) {
+                    return Testimony::NotAssessment;
+                }
+                let model = row.source_agent_id.and_then(|a| models.get(&a));
+                let model = model.and_then(|m| m.model(model_source));
+                Testimony::Assessment(model.and_then(|m| family(rule, m)))
             })
             .collect();
-        let fold = fold_with_model_dependence(tagged, scope, threshold)
-            .map_err(|e| at("candidate fold", &e))?;
-        let value = value(&fold.combined);
+        let fold_under = |tags: Vec<Testimony>| {
+            let tagged = items.iter().zip(tags);
+            let tagged = tagged.map(|((source, m), t)| (source.clone(), t, m.clone()));
+            fold_with_model_dependence(tagged.collect(), scope, threshold)
+                .map_err(|e| at("candidate fold", &e))
+        };
+        let unlinked = fold_under(without_links(&items, &tags))?;
+        let unknown: Vec<&MassFunctionRow> = rows
+            .iter()
+            .zip(&tags)
+            .filter(|(_, t)| **t == Testimony::Assessment(None))
+            .map(|(row, _)| row)
+            .collect();
+        let fold = fold_under(tags)?;
+        let cause = if fold.linked_by_unknown {
+            Some(match unknown[..] {
+                [row] => {
+                    let writer = row.source_agent_id.and_then(|a| models.get(&a));
+                    if writer.is_some_and(|m| m.human) {
+                        Cause::OneHuman
+                    } else {
+                        Cause::OneUnknownAgent
+                    }
+                }
+                _ => Cause::SeveralUnknown,
+            })
+        } else if fold.linked_by_human {
+            Some(Cause::HumanOnSeveralFamilies)
+        } else if fold.model_groups > 0 {
+            Some(Cause::SharedModel)
+        } else {
+            (fold.agent_groups > 0).then_some(Cause::OneAgent)
+        };
+        let value_under = value(&fold.combined);
         candidates.push(Candidate {
             family: rule,
             scope,
-            value,
-            delta_betp: value.betp - served.betp,
-            reduced_groups: fold.model_groups + fold.agent_groups,
+            value: value_under,
+            delta_betp: value_under.betp - served.betp,
+            cause,
+            shared_model_only: value(&unlinked.combined),
+            shared_model_grouped: unlinked.model_groups + unlinked.agent_groups > 0,
             undefined_groups: fold.undefined_groups,
         });
     }
@@ -810,28 +1061,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_model_id_loses_its_route_and_keeps_its_version() {
-        for (raw, id, vendor) in [
-            ("claude-opus-4-6", "claude-opus-4-6", "claude"),
+    fn every_spelling_of_a_model_is_that_model() {
+        for (id, vendor, spellings) in [
             (
-                "us.anthropic.claude-opus-4-6-v1:0",
-                "claude-opus-4-6-v1:0",
+                "claude-opus-4-6",
                 "claude",
+                &[
+                    "claude-opus-4-6",
+                    " Claude Opus 4.6",
+                    "Anthropic Claude Opus 4.6",
+                    "opus-4-6",
+                    "anthropic/claude-opus-4-6",
+                    "anthropic:claude-opus-4-6",
+                    "us.anthropic.claude-opus-4-6-v1:0",
+                    "claude-opus-4-6-v1",
+                    "claude-opus-4-6[1m]",
+                    "claude-opus-4-6-20260101",
+                    "claude-opus-4-6@20260101",
+                    "us.anthropic.claude-opus-4-6-20260101-v1:0[1m]",
+                    "claude-opus-4-6-latest",
+                ][..],
             ),
-            ("anthropic/Claude-Haiku-4-5 ", "claude-haiku-4-5", "claude"),
-            ("opus", "opus", "claude"),
-            ("claude-opus-4-6[1m]", "claude-opus-4-6[1m]", "claude"),
-            // A version's dot is not a route.
-            ("gpt-4.1", "gpt-4.1", "gpt"),
-            ("o3-mini", "o3-mini", "gpt"),
-            ("gemini-2.5-pro", "gemini-2.5-pro", "gemini"),
-            ("7b-local", "7b-local", "7b-local"),
+            ("claude-haiku-4-5", "claude", &["claude-haiku-4-5"]),
+            ("gpt-4-1", "gpt", &["gpt-4.1", "openai/gpt-4.1-2025-04-14"]),
+            ("gpt-4", "gpt", &["gpt-4-0613"]),
+            ("gpt-4o", "gpt", &["gpt-4o"]),
+            ("o3-mini", "gpt", &["o3-mini"]),
+            ("gemini-2-5-pro", "gemini", &["models/gemini-2.5-pro"]),
+            // A version or a size of the model itself is kept.
+            ("deepseek-v3", "deepseek", &["deepseek-v3"]),
+            ("llama3-8b", "llama", &["llama3:8b", "ollama/llama3:8b"]),
+            ("mixtral-8x7b", "mistral", &["mixtral-8x7b"]),
         ] {
-            assert_eq!(model_id(raw).as_deref(), Some(id), "{raw}");
-            assert_eq!(vendor_family(raw).as_deref(), Some(vendor), "{raw}");
+            for raw in spellings {
+                assert_eq!(model_id(raw).as_deref(), Some(id), "{raw}");
+                assert_eq!(vendor_family(raw), Some(vendor), "{raw}");
+            }
         }
-        assert_eq!(model_id("  "), None);
-        assert_eq!(vendor_family(""), None);
+    }
+
+    #[test]
+    fn a_name_of_no_known_vendor_line_is_unknown() {
+        for raw in [
+            "",
+            "  ",
+            "unknown",
+            "default",
+            "none",
+            "anthropic",
+            "o",
+            "7b-local",
+            "claudette",
+            // Two lines: no telling which one it shares its training with.
+            "deepseek-r1-distill-llama-70b",
+        ] {
+            assert_eq!(vendor_family(raw), None, "{raw}");
+            assert_eq!(model_id(raw), None, "{raw}");
+        }
     }
 
     #[test]

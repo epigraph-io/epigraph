@@ -17,7 +17,7 @@ use std::path::Path;
 use std::process::Command;
 
 use epigraph_cli::model_dependence_census::{
-    run_read_only, ModelSource, Options, Report, Tally, VARIANTS,
+    run_read_only, Cause, ModelSource, Options, Report, Tally, VARIANTS,
 };
 use epigraph_db::{AgentRepository, BbaSlot, MassFunctionRepository};
 use sqlx::PgPool;
@@ -133,7 +133,7 @@ struct World {
     single: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> World {
+async fn seeder(pool: &PgPool) -> Seeder<'_> {
     let frame = sqlx::query_scalar(
         "INSERT INTO frames (name, hypotheses) \
          VALUES ('binary_truth', ARRAY['TRUE','FALSE']::text[]) \
@@ -142,9 +142,32 @@ async fn seed(pool: &PgPool) -> World {
     .fetch_one(pool)
     .await
     .expect("frame");
-    let s = Seeder { pool, frame };
+    Seeder { pool, frame }
+}
+
+/// Two agents on `models` that act for one human.
+async fn siblings(pool: &PgPool, label: &str, models: [&str; 2]) -> [Uuid; 2] {
+    let (human, _) = viewer_fixture::seed_human_operator(pool, &format!("c308b118 {label}")).await;
+    let mut out = [Uuid::nil(); 2];
+    let mut conn = pool.acquire().await.expect("a connection");
+    for (i, model) in models.into_iter().enumerate() {
+        out[i] = agent(pool, &format!("{label} {i}"), Some(model)).await;
+        AgentRepository::link_operator(&mut conn, out[i], human)
+            .await
+            .expect("link the agent to its human");
+    }
+    out
+}
+
+async fn seed(pool: &PgPool) -> World {
+    let s = seeder(pool).await;
     let opus = agent(pool, "opus", Some("claude-opus-4-6")).await;
-    let routed = agent(pool, "routed", Some("us.anthropic.claude-opus-4-6")).await;
+    let routed = agent(
+        pool,
+        "routed",
+        Some("us.anthropic.claude-opus-4-6-v1:0[1m]"),
+    )
+    .await;
     let sonnet = agent(pool, "sonnet", Some("claude-sonnet-4-6")).await;
     let gpt = agent(pool, "gpt", Some("gpt-5")).await;
     let silent = agent(pool, "silent", None).await;
@@ -153,16 +176,7 @@ async fn seed(pool: &PgPool) -> World {
     attest(pool, differs, "gemini-3", 9).await;
     attest(pool, differs, "claude-opus-4-6", 1).await;
 
-    let (human, _) = viewer_fixture::seed_human_operator(pool, "c308b118 human").await;
-    let left = agent(pool, "left", Some("claude-opus-4-6")).await;
-    let right = agent(pool, "right", Some("claude-opus-4-6")).await;
-    let mut conn = pool.acquire().await.expect("a connection");
-    for a in [left, right] {
-        AgentRepository::link_operator(&mut conn, a, human)
-            .await
-            .expect("link the agent to its human");
-    }
-    drop(conn);
+    let siblings = siblings(pool, "human", ["claude-opus-4-6"; 2]).await;
 
     let single = s.assessed("single", &[opus]).await;
     s.bba(single, gpt, "empirical", BbaSlot::Evidence(Uuid::new_v4()))
@@ -194,7 +208,7 @@ async fn seed(pool: &PgPool) -> World {
         unknown: s.assessed("unknown", &[gpt, silent]).await,
         attested: s.assessed("attested", &[opus, differs]).await,
         one_agent: s.assessed("one agent", &[opus, opus]).await,
-        siblings: s.assessed("siblings", &[left, right]).await,
+        siblings: s.assessed("siblings", &siblings).await,
         single,
     }
 }
@@ -245,7 +259,6 @@ fn bels(lines: &[serde_json::Value], claim: Uuid) -> Option<Vec<f64>> {
         .iter()
         .find(|l| l["claim_id"] == serde_json::json!(claim))?;
     let bel = |v: &serde_json::Value| v["bel"].as_f64().expect("a Bel");
-    near(bel(&line["served"]), TWO, "the served fold");
     let candidates = line["candidates"].as_array().expect("candidates");
     assert_eq!(candidates.len(), VARIANTS.len());
     Some(candidates.iter().map(bel).collect())
@@ -297,7 +310,7 @@ async fn census_folds_each_claim_by_model_and_writes_nothing(pool: PgPool) {
     assert_eq!(c.declared_only, tally(6, 13));
     assert_eq!(c.unknown_model, tally(1, 1));
     let opus = c.models.first().expect("a model");
-    assert_eq!(opus.vendor_family.as_deref(), Some("claude"));
+    assert_eq!(opus.vendor_family, Some("claude"));
     assert_eq!(
         (opus.model.as_str(), opus.tally),
         ("claude-opus-4-6", tally(4, 10)),
@@ -307,9 +320,9 @@ async fn census_folds_each_claim_by_model_and_writes_nothing(pool: PgPool) {
     let d = &report.dry_run;
     assert_eq!((d.candidates, d.scanned, d.folded), (7, 7, 7));
     assert_eq!((d.baseline_mismatches, d.unfoldable), (0, 0));
-    let changed: Vec<u64> = d.variants.iter().map(|v| v.claims_changed).collect();
+    let changed: Vec<u64> = d.variants.iter().map(|v| v.effect.claims_changed).collect();
     assert_eq!(changed, [4, 5, 3, 4]);
-    let v = &d.variants[0];
+    let v = &d.variants[0].effect;
     assert_eq!((v.betp_lower, v.betp_higher), (4, 0));
     near(v.max_bel_drop, TWO - ONE, "the largest drop in Bel");
     near(v.betp_delta.max, (TWO - ONE) / 2.0, "the largest BetP move");
@@ -354,6 +367,94 @@ async fn a_claim_with_a_bba_no_fold_accepts_is_counted_and_skipped(pool: PgPool)
     assert_eq!((report.dry_run.unfoldable, report.dry_run.folded), (1, 6));
     assert_eq!(bels(&lines, w.same_model), None);
     assert_bels(&lines, w.unknown, [ONE; 4], "the other claims still fold");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_cause_of_a_group_is_reported_apart(pool: PgPool) {
+    let s = seeder(&pool).await;
+    let opus = agent(&pool, "opus", Some("claude-opus-4-6")).await;
+    let sonnet = agent(&pool, "sonnet", Some("claude-sonnet-4-6")).await;
+    let gpt = agent(&pool, "gpt", Some("gpt-5")).await;
+    let silent = agent(&pool, "silent", None).await;
+    let unnamed = agent(&pool, "unnamed", Some("default")).await;
+    let person = agent(&pool, "person", None).await;
+    sqlx::query("UPDATE agents SET agent_type = 'human' WHERE id = $1")
+        .bind(person)
+        .execute(&pool)
+        .await
+        .expect("make the writer a human");
+    let both = siblings(&pool, "both", ["claude-opus-4-6", "gpt-5"]).await;
+
+    let shared = s.assessed("shared", &[opus, sonnet]).await;
+    let by_person = s.assessed("by a person", &[opus, person]).await;
+    let by_silent = s.assessed("by a silent agent", &[opus, silent]).await;
+    let by_unnamed = s
+        .assessed("by an unnamed model", &[opus, sonnet, unnamed])
+        .await;
+    let several = s.assessed("several unknown", &[silent, unnamed]).await;
+    // Neither the opus nor the gpt agent shares a model with the other; the
+    // human's two agents (worth one assessment, as served) join them.
+    let bridged = s.assessed("bridged", &[opus, gpt, both[0], both[1]]).await;
+
+    let (report, lines) = census(&pool, &Options::default()).await;
+    assert_eq!(lines.len(), 6, "{lines:#?}");
+    let three = 1.0 - 0.52_f64.powi(3);
+    for (claim, cause, served, shared_only) in [
+        (shared, "shared_model", TWO, ONE),
+        (by_person, "one_human", TWO, TWO),
+        (by_silent, "one_unknown_agent", TWO, TWO),
+        (by_unnamed, "one_unknown_agent", three, TWO),
+        (several, "several_unknown", TWO, TWO),
+        (bridged, "human_on_several_families", three, three),
+    ] {
+        let line = lines
+            .iter()
+            .find(|l| l["claim_id"] == serde_json::json!(claim))
+            .unwrap_or_else(|| panic!("{cause}: no line"));
+        near(line["served"]["bel"].as_f64().unwrap(), served, cause);
+        let vendor = &line["candidates"][0];
+        assert_eq!(vendor["cause"], cause);
+        near(vendor["bel"].as_f64().unwrap(), ONE, cause);
+        near(
+            vendor["shared_model_only"]["bel"].as_f64().unwrap(),
+            shared_only,
+            cause,
+        );
+    }
+
+    let v = &report.dry_run.variants[0];
+    assert_eq!((v.effect.claims_grouped, v.effect.claims_changed), (6, 6));
+    let by_cause: Vec<_> = v
+        .by_cause
+        .iter()
+        .map(|(cause, e)| (*cause, e.claims_changed))
+        .collect();
+    assert_eq!(
+        by_cause,
+        [
+            (Cause::SharedModel, 1),
+            (Cause::HumanOnSeveralFamilies, 1),
+            (Cause::SeveralUnknown, 1),
+            (Cause::OneUnknownAgent, 2),
+            (Cause::OneHuman, 1),
+        ]
+    );
+    let only = &v.shared_model_only;
+    assert_eq!((only.claims_grouped, only.claims_changed), (2, 2));
+    near(only.max_bel_drop, TWO - ONE, "shared model only");
+    near(v.effect.max_bel_drop, three - ONE, "with every link");
+
+    let names: Vec<&str> = report
+        .counts
+        .unrecognized_models
+        .iter()
+        .map(|m| m.model.as_str())
+        .collect();
+    assert_eq!(names, ["default"]);
+    let unknown = report.counts.unknown_model;
+    assert_eq!((unknown.agents, unknown.assessments), (3, 5));
+    let of_a_human = report.counts.unknown_model_human;
+    assert_eq!((of_a_human.agents, of_a_human.assessments), (1, 1));
 }
 
 fn run_bin(dir: &Path, url: &str, maintenance: Option<&str>, out: &Path) -> std::process::Output {
