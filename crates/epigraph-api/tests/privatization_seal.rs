@@ -2947,6 +2947,15 @@ async fn a_claim_of_a_reverted_plan_is_not_held_for_sealing(pool: PgPool) {
         .expect("open for a re-seal");
     rig.assert_held("open for a re-seal").await;
 
+    // Only the owning group's re-seal counts: to another it is an ordinary claim.
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "new-owner").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    re_own(&mut conn, &[rig.claim], other_group).await;
+    assert!(rig.claim_is_readable().await, "another group's claim");
+    re_own(&mut conn, &[rig.claim], world.target_group).await;
+    drop(conn);
+    rig.assert_held("back with the plan's group").await;
+
     let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
     let job = fx::revert_job(plan, world.actor, &correlation);
     fx::run_revert(&fx::scoped(&pool).await, &job, 50)
@@ -2970,6 +2979,20 @@ async fn a_claim_due_its_first_seal_is_not_sent_to_the_provider(pool: PgPool) {
     make_keyed(&pool, world.target_group).await;
     let rig = HeldRig::new(&pool, &world, "about to be sealed").await;
     assert!(rig.claim_is_readable().await, "CALIBRATION: no plan yet");
+    let (restrict, _) = fx::create_plan(&pool, &world, &[rig.claim]).await;
+    fx::run_plan(
+        &pool,
+        &world,
+        &fx::scoped(&pool).await,
+        restrict,
+        "applying",
+    )
+    .await;
+    assert_eq!(fx::plan_state(&pool, restrict).await, "applied", "PREMISE");
+    assert!(
+        rig.claim_is_readable().await,
+        "a restrict plan seals nothing"
+    );
 
     let first = applied_seal_plan(&pool, &world, &[rig.claim]).await;
     rig.assert_held("applied, not sealed").await;
@@ -3004,6 +3027,36 @@ async fn a_claim_due_its_first_seal_is_not_sent_to_the_provider(pool: PgPool) {
     // A plan made after that is a new decision to seal it.
     applied_seal_plan(&pool, &world, &[rig.claim]).await;
     rig.assert_held("a later plan").await;
+}
+
+/// A seal plan whose apply found drift may still seal its claims, so it holds them
+/// as an `applied` one does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_plan_applied_with_drift_holds_its_claims_text(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let rig = HeldRig::new(&pool, &world, "restated meanwhile").await;
+    let (plan, _) = fx::create_plan_with_mode(&pool, &world, &[rig.claim], "seal").await;
+    let correlation = fx::dispatch(&pool, &world, plan, "applying").await;
+    let child = viewer_fixture::seed_public_claim(&pool, world.actor, "a restatement").await;
+    fx::derived_from(&pool, child, rig.claim).await;
+    fx::run_apply(
+        &fx::scoped(&pool).await,
+        &fx::apply_job(plan, world.actor, &correlation),
+        50,
+    )
+    .await
+    .expect("apply");
+    assert_eq!(
+        fx::plan_state(&pool, plan).await,
+        "applied_with_drift",
+        "PREMISE"
+    );
+    rig.assert_held("applied with drift").await;
+
+    seal_through_routes(&pool, &world, plan, 1).await;
+    unseal_through_routes(&pool, &world, plan, 1).await;
+    assert!(rig.claim_is_readable().await, "unsealed for good");
 }
 
 /// What changes while the provider is answering decides whether the vector is

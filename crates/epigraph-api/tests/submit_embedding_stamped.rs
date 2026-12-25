@@ -301,6 +301,8 @@ async fn packet_by_an_allowlisted_service_client_embeds_claim_and_figure(pool: P
         serde_json::json!({ "type": "document", "source_url": null,
                             "mime_type": "application/pdf" }),
         serde_json::json!({ "type": "document", "source_url": null, "mime_type": "IMAGE/PNG" }),
+        serde_json::json!({ "type": "literature", "doi": "10.1000/test-figure",
+                            "extraction_target": "a table" }),
     ]
     .into_iter()
     .enumerate()
@@ -326,12 +328,13 @@ async fn packet_by_an_allowlisted_service_client_embeds_claim_and_figure(pool: P
         "one claim, authored by L, owned by H's group, and carrying an embedding after a 201"
     );
     let mock = MockProvider::new(EmbeddingConfig::openai(1536));
-    for (n, embedded_from) in [
-        Some("a fixture figure caption"),
-        Some("scientific figure"),
-        None,
-        None,
-        None,
+    for (n, (kind, embedded_from)) in [
+        ("figure", Some("a fixture figure caption")),
+        ("figure", Some("scientific figure")),
+        ("testimony", None),
+        ("document", None),
+        ("document", None),
+        ("reference", None),
     ]
     .into_iter()
     .enumerate()
@@ -344,13 +347,15 @@ async fn packet_by_an_allowlisted_service_client_embeds_claim_and_figure(pool: P
             .generate(embedded_from.unwrap_or("nothing"))
             .await
             .expect("the mock's vector");
-        let distance: Option<f64> =
-            sqlx::query_scalar("SELECT embedding <-> $2::vector FROM evidence WHERE id = $1")
-                .bind(evidence_id)
-                .bind(epigraph_db::pgvector_literal(&vector))
-                .fetch_one(&pool)
-                .await
-                .expect("read the evidence");
+        let (stored_kind, distance): (String, Option<f64>) = sqlx::query_as(
+            "SELECT evidence_type, embedding <-> $2::vector FROM evidence WHERE id = $1",
+        )
+        .bind(evidence_id)
+        .bind(epigraph_db::pgvector_literal(&vector))
+        .fetch_one(&pool)
+        .await
+        .expect("read the evidence");
+        assert_eq!(stored_kind, kind, "evidence {n}");
         match embedded_from {
             Some(text) => assert!(
                 distance.is_some_and(|d| d < 1e-3),
