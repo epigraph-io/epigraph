@@ -6,6 +6,8 @@
 //!   assignment included, although it holds SELECT; it holds no write, and the
 //!   policy refuses one even if a later migration grants it.
 //! * The maintenance role still reads, inserts and updates tasks.
+//! * The application role creates and updates a workflow execution, and holds no
+//!   DELETE on one.
 //! * The two statements that still look at the table keep working: 475's
 //!   definer counts an assignment, and the edge endpoint check answers "no such
 //!   task" to an application session instead of failing on a privilege.
@@ -143,6 +145,43 @@ async fn the_maintenance_role_keeps_the_table(pool: PgPool) {
         .await
         .expect("maintenance read");
     assert_eq!(state, "completed");
+}
+
+/// Nothing deletes an execution, so the application role holds no DELETE there.
+/// Its repository keeps every statement it has.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_application_role_deletes_no_workflow_execution(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "execution-owner").await;
+    let app = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflow_executions (name, created_by) VALUES ('a run', $1) RETURNING id",
+    )
+    .bind(agent)
+    .fetch_one(&app)
+    .await
+    .expect("the application role creates an execution");
+    let updated = sqlx::query("UPDATE workflow_executions SET state = 'running' WHERE id = $1")
+        .bind(id)
+        .execute(&app)
+        .await
+        .expect("the application role updates an execution")
+        .rows_affected();
+    assert_eq!(updated, 1);
+    assert_eq!(
+        sqlstate(
+            sqlx::query("DELETE FROM workflow_executions WHERE id = $1")
+                .bind(id)
+                .execute(&app)
+                .await
+        ),
+        "42501"
+    );
+    let state: String = sqlx::query_scalar("SELECT state FROM workflow_executions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app)
+        .await
+        .expect("the execution is still there");
+    assert_eq!(state, "running");
 }
 
 /// 475's rule runs as the maintenance role, which FORCE binds: without the
@@ -353,12 +392,13 @@ async fn the_485_undo_returns_the_catalog_below_485(pool: PgPool) {
     let before = catalog(&pool).await;
     migrate(&pool, 485).await;
     let through = catalog(&pool).await;
-    // 485 touches this one table: its flags and grants, and its one policy.
+    // 485 touches `tasks` (its flags and grants, and its one policy) and one
+    // grant on `workflow_executions`.
     let changed: Vec<&String> = through.difference(&before).collect();
     assert_eq!(
         changed.len(),
-        2,
-        "485 changes only its own table: {changed:?}"
+        3,
+        "485 changes only these two tables: {changed:?}"
     );
     assert!(
         changed[0].starts_with("pol tasks.tasks_bypass_only * "),
@@ -366,6 +406,10 @@ async fn the_485_undo_returns_the_catalog_below_485(pool: PgPool) {
     );
     assert!(
         changed[1].starts_with("rel tasks true true "),
+        "{changed:?}"
+    );
+    assert!(
+        changed[2].starts_with("rel workflow_executions false false "),
         "{changed:?}"
     );
 

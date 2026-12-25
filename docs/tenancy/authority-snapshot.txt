@@ -1968,7 +1968,7 @@ grant | table | trace_parents | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | triples | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | triples | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | webhook_subscriptions | epigraph_app | DELETE,INSERT,SELECT,UPDATE
-grant | table | workflow_executions | epigraph_app | DELETE,INSERT,SELECT,UPDATE
+grant | table | workflow_executions | epigraph_app | INSERT,SELECT,UPDATE
 grant | table | workflow_executions | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | workflow_outcome_reports | epigraph_app | INSERT,SELECT
 grant | table | workflow_outcome_reports | epigraph_maintenance | SELECT,UPDATE

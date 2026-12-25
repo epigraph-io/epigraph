@@ -7899,7 +7899,8 @@ the commit that closes it. No block is open.
   writes it, so, like `experiment_entities` (442), it is MAINTENANCE-ONLY: ENABLE and FORCE row
   security with one bypass-only policy, `tasks_bypass_only`. The application role loses INSERT,
   UPDATE and DELETE (118 section 6's rule for a table without a writer) and keeps SELECT, reading
-  zero rows, because `validate_edge_reference` runs as the caller. So an application session can no
+  zero rows, because `validate_edge_reference` runs as the caller. It also loses DELETE on
+  `workflow_executions`, where it needs none (no code deletes an execution). So an application session can no
   longer insert or update an edge with a `task` end (23503); existing edges and their readers are
   unchanged. No row, column or `tenancy_exempt` entry changes. Refuses (55000) over another policy or
   a tenancy column on the table. A writer needs a new migration that gives the table an owner.

@@ -7,8 +7,9 @@
 -- `FORCE_PROTECTED_SET` and refuses to serve where the table exists un-FORCEd.
 --
 -- WHAT GOES: the one policy and both row-security flags; and the application
--- role gets INSERT, UPDATE and DELETE back. EVERY application session can then
--- read and write every row again, as before 485, including any row a
+-- role gets INSERT, UPDATE and DELETE on it back, and DELETE on
+-- `workflow_executions`. EVERY application session can then
+-- read and write every task again, as before 485, including any row a
 -- maintenance session wrote while 485 was in force. If the table holds rows
 -- (`SELECT count(*) FROM tasks` on the maintenance DSN), decide that
 -- deliberately first.
@@ -40,6 +41,7 @@ ALTER TABLE public.tasks DISABLE ROW LEVEL SECURITY;
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_app') THEN
         EXECUTE 'GRANT INSERT, UPDATE, DELETE ON public.tasks TO epigraph_app';
+        EXECUTE 'GRANT DELETE ON public.workflow_executions TO epigraph_app';
     END IF;
 END $$;
 COMMIT;

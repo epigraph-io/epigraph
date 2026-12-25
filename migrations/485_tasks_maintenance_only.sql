@@ -39,6 +39,9 @@
 --      section 6 did for the other tables without a writer. It keeps SELECT and
 --      reads zero rows: without SELECT, `validate_edge_reference` would fail
 --      with a permission error instead of answering "no such task".
+--   3. Revokes DELETE on `workflow_executions` from the application role. No
+--      code deletes an execution, so the role needs no DELETE there. It keeps
+--      SELECT, INSERT and UPDATE, which `WorkflowExecutionRepository` uses.
 --
 -- WHAT FOLLOWS FOR EDGES: an application session can no longer insert, or
 -- update, an edge with a `task` end. The endpoint check answers as it does for
@@ -49,8 +52,9 @@
 --
 -- NOT changed: rows, columns, indexes, foreign keys (`assigned_agent`,
 -- `workflow_id` and `parent_task_id` keep theirs), the
--- maintenance role's SELECT, INSERT and UPDATE, `entity_types`, and
--- `workflow_executions`. No `tenancy_exempt` row: row security covers the table.
+-- maintenance role's SELECT, INSERT and UPDATE, `entity_types`, and the rows
+-- and other grants of `workflow_executions`. No `tenancy_exempt` row: row
+-- security covers the table.
 --
 -- If the table gets a use, a new migration reclassifies it with an owner
 -- declared at write, and grants what that writer needs.
@@ -112,5 +116,6 @@ CREATE POLICY tasks_bypass_only ON public.tasks
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_app') THEN
         EXECUTE 'REVOKE INSERT, UPDATE, DELETE ON public.tasks FROM epigraph_app';
+        EXECUTE 'REVOKE DELETE ON public.workflow_executions FROM epigraph_app';
     END IF;
 END $$;
