@@ -718,7 +718,7 @@ serde = { workspace = true }
 # graph through sqlx-core's `json` feature.
 serde_json = { workspace = true, features = ["raw_value"] }
 anyhow = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["default", "json"] }
 futures = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
