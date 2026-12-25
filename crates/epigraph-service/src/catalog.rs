@@ -52,7 +52,9 @@ pub fn required_scope(tool_name: &str) -> Option<&'static str> {
 ///
 /// **Adding a new tool?** Add it here and to the matching scope bucket. The
 /// coverage test (in the MCP crate's `scope_map` module, beside the tool
-/// router) will fail until you do.
+/// router) will fail until you do. Then add its row, with its HTTP twin's
+/// scope, to `crates/epigraph-mcp/tests/support/scope_twins.rs`:
+/// `scope_parity` fails until the two agree.
 pub const SCOPE_MAP: &[(&str, &str)] = &[
     // ─── claims:read ───────────────────────────────────────────────────
     ("check_already_ingested", "claims:read"),
@@ -156,7 +158,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("propose_admin_act", "claims:read"),
     // ─── claims:write ──────────────────────────────────────────────────
     ("add_step", "claims:write"),
-    ("batch_link_epistemic", "claims:write"),
     ("batch_submit_claims", "claims:write"),
     ("challenge_claim", "claims:write"),
     // The claim owner's twin of `POST /api/v1/challenges/:id/resolve`
@@ -177,16 +178,8 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("ingest_document_inline", "claims:write"),
     ("ingest_document_spine", "claims:write"),
     ("ingest_workflow", "claims:write"),
-    ("link_alternative", "claims:write"),
-    ("link_epistemic", "claims:write"),
-    ("link_hierarchical", "claims:write"),
     ("memorize", "claims:write"),
     ("patch_claim", "claims:write"),
-    // Non-destructive edge correction: closes the lifecycle window and/or
-    // merges properties, leaving the row and its audit trail intact. Same
-    // tier as `patch_claim`. Its destructive sibling `delete_edge` is
-    // admin-gated below.
-    ("patch_edge", "claims:write"),
     ("refresh_workflow_promotion", "claims:write"),
     ("publish_event", "claims:write"),
     ("report_hierarchical_outcome", "claims:write"),
@@ -229,14 +222,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // others.
     ("retract_claim", "claims:write"),
     ("supersede_claim", "claims:write"),
-    ("submit_ds_evidence", "claims:write"),
-    // Retracts ONE BBA (ruling R-79). The per-row rule (a writer of the BBA's
-    // owning group, or a live claims:admin grant on the token's own client
-    // record) is migration 184's definer, behind `tools/bba_retract.rs`.
-    ("retract_bba", "claims:write"),
-    // Makes ONE retracted BBA live again (ruling R-103), under the same
-    // per-row rule as retract_bba (migration 184's un-retract definer).
-    ("unretract_bba", "claims:write"),
     ("update_labels", "claims:write"),
     // The visibility controls (migration 206, docs/tenancy/claim-visibility-
     // controls.md). The per-claim rule is the definer's own: a live ADMIN of
@@ -271,7 +256,33 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("apply_label_dedup", "claims:write"),
     // Its reversal: each step through `update_labels` / `unmark_duplicate`.
     ("revert_label_dedup", "claims:write"),
-    ("update_with_evidence", "claims:write"),
+    // ─── edges:write ───────────────────────────────────────────────────
+    // The edge writers ask for the scope the HTTP edge routes ask for (backlog
+    // c2dbcf27), for one edge or a batch of them. link_alternative and
+    // link_hierarchical ask for `claims:write` as well when an end is a
+    // workflow (`epigraph-mcp` `workflow_authority::require_workflow_edge_scope`).
+    ("batch_link_epistemic", "edges:write"),
+    ("link_alternative", "edges:write"),
+    ("link_epistemic", "edges:write"),
+    ("link_hierarchical", "edges:write"),
+    // Non-destructive edge correction: closes the lifecycle window and/or
+    // merges properties, leaving the row and its audit trail intact. Its
+    // sibling `delete_edge` is admin-gated below.
+    ("patch_edge", "edges:write"),
+    // ─── evidence:write ────────────────────────────────────────────────
+    // The tools that write or withdraw belief evidence (backlog c2dbcf27).
+    //
+    // Retracts ONE BBA (ruling R-79). The per-row rule (a writer of the BBA's
+    // owning group, or a live claims:admin grant on the token's own client
+    // record) is migration 184's definer, behind `tools/bba_retract.rs`.
+    ("retract_bba", "evidence:write"),
+    ("submit_ds_evidence", "evidence:write"),
+    // Makes ONE retracted BBA live again (ruling R-103), under the same
+    // per-row rule as retract_bba (migration 184's un-retract definer).
+    ("unretract_bba", "evidence:write"),
+    // Its writes to the claim row itself (labels, truth_value) also need
+    // `claims:write`, checked inside the tool (`tools/claims.rs`).
+    ("update_with_evidence", "evidence:write"),
     // ─── claims:admin ──────────────────────────────────────────────────
     // Retirement withdraws an assertion another principal made (the matcher's,
     // never the caller's own), hence admin rather than the claims:write that
@@ -279,23 +290,12 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // dedup were in this bucket until batch OA1; they are the caller's own act
     // on its own claim and moved to claims:write above.
     ("retire_match_candidate", CLAIMS_ADMIN),
-    // Hard-deletes the edge row: irreversible and audit-destroying, so it
-    // sits with the other irreversible graph mutations rather than with
-    // `patch_edge`. Note this is STRICTER than the HTTP route it wraps
-    // (DELETE /api/v1/edges/:id only requires `edges:write`); the MCP scope
-    // vocabulary has no `edges:*` tier, and the conservative mapping is the
-    // right default for a tool handed to autonomous agents.
-    //
-    // These two arrived on separate branches and pull in opposite directions:
-    // `retire_match_candidate` exists precisely to STOP removing edges by
-    // deletion (it retracts via `valid_to` so the act stays auditable), while
-    // `delete_edge` hands an agent the hard delete this integration otherwise
-    // removed from every internal call site. Both are admin-gated, so neither
-    // is reachable without an explicit grant, but the divergence is deliberate
-    // and unresolved: `delete_edge` is the escape hatch for genuinely bad rows
-    // (test fixtures, mis-typed edges with no audit value), not the ordinary
-    // way to remove an edge. If retraction proves sufficient in practice,
-    // `delete_edge` should be withdrawn rather than left as the easier path.
+    // Takes an edge out of force now, whatever it says: a retraction
+    // (`EdgeRepository::retract_by_id` closes `valid_to`, keeps the row and
+    // records `edge.deleted`), the act of DELETE /api/v1/edges/:id. STRICTER
+    // than that route, which asks for `edges:write`: a tool handed to
+    // autonomous agents that withdraws any edge its caller's groups own is kept to
+    // admins, and `patch_edge` (edges:write) is the ordinary way to close one.
     ("delete_edge", CLAIMS_ADMIN),
     // The three corpus-wide maintenance jobs. They run on a bypass viewer over
     // the maintenance connection, so they read and write EVERY tenant's rows

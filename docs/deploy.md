@@ -2384,24 +2384,46 @@ the client's grant. In order:
    clients, 15 minutes for agents; `access_token_ttl` in
    `epigraph-api/src/oauth/token.rs`) after the last `--apply`. An access
    token minted before the run keeps its old scopes until it expires. Under
-   the remap it is refused `insufficient_scope`, which a client does not
+   the remap the MCP server answers its call with a JSON-RPC error
+   (`Forbidden: tool '...' requires scope '...'`), which a client does not
    usually answer by refreshing.
 6. Check that every path that creates a NEW writing client also grants both
    scopes. The agent provisioning set already does. A human's per-user
    client takes the provider's `default_scopes` from the deployment's
    provider configuration: if those list `claims:write`, add `edges:write`
    and `evidence:write`, or clients created after step 4 are cut off.
-7. Immediately before deploying the remap, after the wait in step 5, run
-   the dry run once more; it must report `0 client(s)`. Step 4 can pass
-   while a client or chain without the new scopes is still to come. An
-   authorization started before step 3 keeps the client's scopes as they
-   were when its consent page opened (the authorize session lasts 10
-   minutes, its code 60 seconds), so its exchange after step 4 mints such a
-   chain; the step 5 wait outlasts it. A pending client approved with
-   `claims:write` after step 3 may lack both scopes, and a suspended client
-   reinstated after step 3 was never re-provisioned. If any client remains,
-   re-run step 3 for it, then repeat steps 5 and 7.
-8. Only then deploy the remap.
+7. Within the 30 minutes before the remap is deployed, and after the wait in
+   step 5, run the dry run once more. It must report `0 client(s)`: that is
+   the pre-deploy scope check, and a pass older than 30 minutes does not
+   count; run it again. Step 4 can pass while a client or chain without the
+   new scopes is still to come. An authorization started before step 3 keeps
+   the client's scopes as they were when its consent page opened (the
+   authorize session lasts 10 minutes, its code 60 seconds), so its exchange
+   after step 4 mints such a chain; the step 5 wait outlasts it. A pending
+   client approved with `claims:write` after step 3 may lack both scopes, and
+   a suspended client reinstated after step 3 was never re-provisioned. If
+   any client remains, re-run step 3 for it, then repeat steps 5 and 7.
+8. Only then deploy the remap: the API before or with the MCP server. The
+   protected-resource document (`/.well-known/oauth-protected-resource`)
+   comes from the API and lists `edges:write` and `evidence:write` from this
+   version on. A connector that authorized for the scopes of the older
+   document gets a refresh chain with neither, which the check lists while
+   the chain is live.
+9. Run the dry run once more after the deploy. A client or chain it lists
+   appeared in between: re-run step 3 for it. Its current access token keeps
+   the old scopes until it expires (step 5).
+
+Two kinds of caller the check does not see. A client that names a fixed
+`scope` list when it asks for a token gets only that list: add both scopes to
+it, and keep `claims:write`, which two kinds of call need as well:
+`link_hierarchical` and `link_alternative` with a workflow at either end
+(refused without it), and `update_with_evidence` for labels (refused without
+it) and `truth_value` (left unwritten without it). A delegated run token (`EPIGRAPH_RUN_TOKENS=on`) holds at most
+`epigraph_auth::DELEGATED_SCOPE_CEILING`, which has `edges:write` but not
+`evidence:write`, so under the remap it reaches the five edge tools and not
+the four evidence tools (`submit_ds_evidence`, `update_with_evidence`,
+`retract_bba`, `unretract_bba`). Before deploying to a server that issues run
+tokens, make sure no delegated run needs those four.
 
 The undo is `reprovision-write-scopes --reverse --manifest <file> --reason
 <text> --apply`. It restores each client's exact prior arrays and its chains

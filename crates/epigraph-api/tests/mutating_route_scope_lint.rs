@@ -29,6 +29,11 @@
 //!   extractor sits inside an `Option<..>` or `Result<..>`, on any route. axum
 //!   turns the extractor's refusal into a `None` or an `Err` there and runs the
 //!   handler.
+//! * [`every_mcp_twin_row_matches_its_route`]: for each route, GET or not, that
+//!   the MCP tool parity table names as a tool's twin
+//!   (`epigraph-mcp/tests/support/scope_twins.rs`, backlog 1393e60b), the
+//!   route exists and its handler refuses without exactly the scopes the
+//!   table says, for every caller ([`needs_of`]).
 //! * [`the_scope_evidence_scanner_is_not_vacuous`]: calibration. A handler
 //!   with no gate yields no evidence; each accepted spelling yields its scope.
 //!
@@ -386,6 +391,11 @@ fn db_router_body(mod_rs: &str) -> &str {
 
 /// `(METHOD, path, handler)` for every non-GET method router in `body`.
 fn write_routes(body: &str) -> Vec<(String, String, String)> {
+    routes_of(body, &["post", "put", "patch", "delete"])
+}
+
+/// `(METHOD, path, handler)` for every method router of `methods` in `body`.
+fn routes_of(body: &str, methods: &[&str]) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(rel) = body[from..].find(".route(") {
@@ -396,7 +406,7 @@ fn write_routes(body: &str) -> Vec<(String, String, String)> {
         let q2 = q1 + 1 + args[q1 + 1..].find('"').expect("route path literal end");
         let path = args[q1 + 1..q2].to_string();
         let rest = &args[q2 + 1..];
-        for method in ["post", "put", "patch", "delete"] {
+        for method in methods {
             let needle = format!("{method}(");
             let mut k = 0;
             while let Some(r) = rest[k..].find(&needle) {
@@ -591,11 +601,531 @@ fn every_scoped_route_checks_its_scope() {
 
 /// A non-async helper (`fn require_write(...)`), for [`Gate::Via`].
 fn plain_fn<'a>(src: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
-    let at = src.find(&format!("fn {name}("))?;
+    let at = src
+        .find(&format!("fn {name}("))
+        .or_else(|| src.find(&format!("fn {name}<")))?;
     let decl_start = at + src[at..].find('(')?;
     let sig_end = close_of(src, decl_start);
     let open = sig_end + src[sig_end..].find('{')?;
     Some((&src[decl_start..sig_end], &src[open..close_of(src, open)]))
+}
+
+// `also` is read by the MCP half of the table.
+#[allow(dead_code)]
+#[path = "../../epigraph-mcp/tests/support/scope_twins.rs"]
+mod scope_twins;
+
+/// One scope demand a handler makes before it does anything: the caller holds
+/// one of `scopes`. `per_request` when the request decides which one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Need {
+    scopes: BTreeSet<String>,
+    per_request: bool,
+}
+
+/// How a scope check is spelled. A function whose source holds one of these is
+/// a scope check itself, whatever its name.
+const CHECK_TOKENS: &[&str] = &["check_scopes(", "has_scope(", "RequireScope", ".scopes"];
+
+/// The functions that may read `claims:admin` without asking for it: for one
+/// verdict, or for acting on another agent's record. It is not a way in.
+const ADMIN_READERS: &[&str] = &[
+    "api_admin_arm",
+    "retract_bba",
+    "unretract_bba",
+    "update_agent",
+];
+
+/// The column-0 functions of `src` that hold a [`CHECK_TOKENS`] token, or call
+/// one of the same file that does.
+fn checking_fns(src: &str) -> BTreeSet<String> {
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let before = found.len();
+        let mut current = "";
+        for line in src.lines() {
+            if !line.starts_with(char::is_whitespace) {
+                if let Some(at) = line.find("fn ") {
+                    let name = &line[at + 3..];
+                    current = &name[..name.find(|c| !is_ident(c)).unwrap_or(name.len())];
+                } else if line.starts_with(|c: char| c == '}' || c.is_alphabetic())
+                    && !line.starts_with("where")
+                {
+                    current = "";
+                }
+            }
+            if CHECK_TOKENS.iter().any(|t| line.contains(t))
+                || calls(line)
+                    .iter()
+                    .any(|(_, _, name)| *name != current && found.contains(*name))
+            {
+                found.insert(current.to_string());
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
+/// `(start, open paren, name)` of every free-function call in `body`; a method
+/// call and a definition are not one.
+fn calls(body: &str) -> Vec<(usize, usize, &str)> {
+    body.match_indices('(')
+        .filter_map(|(open, _)| {
+            let start = body[..open]
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| is_ident(*c))
+                .last()?
+                .0;
+            let before = &body[..start];
+            (!before.ends_with('.') && !before.ends_with("fn ")).then_some((
+                start,
+                open,
+                &body[start..open],
+            ))
+        })
+        .collect()
+}
+
+/// How many brackets are open at `at`; 1 is the top level of a `{..}` body.
+fn depth_at(body: &str, at: usize) -> usize {
+    let b = body.as_bytes();
+    let (mut depth, mut i, mut in_str) = (0usize, 0, false);
+    while i < at {
+        match b[i] {
+            b'\\' if in_str => i += 1,
+            b'"' => in_str = !in_str,
+            _ if in_str => {}
+            // A bracket as a char literal, `'('`.
+            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    depth
+}
+
+/// Whether the call closed at `end` ends the function on a refusal: it is
+/// followed by `?`, or it is the function's own answer.
+fn refuses(body: &str, end: usize) -> bool {
+    let mut at = end;
+    loop {
+        at += body[at..].len() - body[at..].trim_start().len();
+        if body[at..].starts_with(".await") {
+            at += ".await".len();
+        } else if let Some(adapter) = [".map_err(", ".map("]
+            .into_iter()
+            .find(|a| body[at..].starts_with(a))
+        {
+            at = close_of(body, at + adapter.len() - 1);
+        } else {
+            return body[at..].starts_with('?') || &body[at..] == "}";
+        }
+    }
+}
+
+/// The scopes `text` names: its literals, and the constants of `src` or of
+/// `epigraph_core::canonical_scopes`. An unknown constant is an error.
+fn named_scopes(src: &str, text: &str) -> Result<BTreeSet<String>, String> {
+    let canonical = strip_comments(
+        &std::fs::read_to_string(src_dir().join("../../epigraph-core/src/canonical_scopes.rs"))
+            .expect("canonical_scopes.rs"),
+    );
+    let mut found = BTreeSet::new();
+    scope_literals(text, &mut found);
+    for word in text
+        .split('"')
+        .step_by(2)
+        .flat_map(|t| t.split(|c| !is_ident(c)))
+    {
+        if word.len() < 2 || !word.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+            continue;
+        }
+        let value = [src, canonical.as_str()].into_iter().find_map(|s| {
+            let at = s.find(&format!("const {word}: "))?;
+            Some(&s[at..at + s[at..].find(';')?])
+        });
+        let before = found.len();
+        scope_literals(value.unwrap_or_default(), &mut found);
+        if found.len() == before {
+            return Err(format!(
+                "a scope check names `{word}`, whose value is not found"
+            ));
+        }
+    }
+    Ok(found)
+}
+
+/// The scopes `name`, defined in `src`, asks for before it does anything.
+///
+/// Each check must be one this reads, so an unread one is an error rather than
+/// nothing: a `RequireScope*` extractor; `check_scopes(..)?` at the top level
+/// of the body, where every scope of the list is asked for; the refusal
+/// `if !a.has_scope(..) && !a.has_scope(..) { return Err(..) }`, where any one
+/// is enough; or a call of a same-file function that holds one of them. A
+/// check whose result is dropped, one inside a condition, and one in a
+/// function of another file (`elsewhere`) are errors.
+fn needs_of(src: &str, name: &str, elsewhere: &BTreeSet<String>) -> Result<Vec<Need>, String> {
+    let (sig, body) = db_fn(src, name)
+        .or_else(|| plain_fn(src, name))
+        .ok_or(format!("`{name}`: no db definition"))?;
+    let mut needs = Vec::new();
+    let mut need = |scopes: BTreeSet<String>, per_request| {
+        let need = Need {
+            scopes,
+            per_request,
+        };
+        if !needs.contains(&need) {
+            needs.push(need);
+        }
+    };
+    if sig.contains("RequireScope") {
+        let scopes = scope_evidence(sig, "");
+        if scopes.is_empty() {
+            return Err(format!("`{name}` has an unread RequireScope extractor"));
+        }
+        for scope in scopes {
+            need(BTreeSet::from([scope]), false);
+        }
+    }
+    // `&auth.scopes` is the token's list handed to the provenance record.
+    if body.replace("&auth.scopes,", "").contains(".scopes") || body.contains("RequireScope") {
+        return Err(format!("`{name}` reads the token's scopes itself"));
+    }
+
+    // `if !a.has_scope(..) && .. { return Err(..) }`, and where each one ends.
+    let mut any_of = Vec::new();
+    for (at, _) in body.match_indices("if ") {
+        let Some(len) = body[at..].find('{') else {
+            continue;
+        };
+        let condition = &body[at + 3..at + len];
+        let refusal = body[at + len + 1..].trim_start().starts_with("return Err(");
+        let negated = condition.split("&&").map(str::trim).all(|part| {
+            part.starts_with('!')
+                && part.ends_with(')')
+                && part.matches("has_scope(").count() == 1
+                && !part.contains("||")
+        });
+        if refusal && negated && depth_at(body, at) == 1 {
+            any_of.push((at, at + len, named_scopes(src, condition)?));
+        }
+    }
+    for (at, token) in body.match_indices("has_scope(") {
+        let open = at + token.len() - 1;
+        let scopes = named_scopes(src, &body[open..close_of(body, open)])?;
+        if ADMIN_READERS.contains(&name) && scopes == BTreeSet::from(["claims:admin".to_string()]) {
+            continue;
+        }
+        let (.., asked) = any_of
+            .iter()
+            .find(|(from, to, _)| (*from..*to).contains(&at))
+            .ok_or(format!("`{name}` reads {scopes:?} outside a refusal"))?;
+        need(asked.clone(), false);
+    }
+
+    let own = checking_fns(src);
+    // The cfg block `let r = { .. };` of a handler built two ways is its top
+    // level: `submit_challenge` checks first thing inside one.
+    let built = body
+        .match_indices("#[cfg(feature = \"db\")]")
+        .filter_map(|(at, attr)| {
+            let after = at + attr.len();
+            let open = after + body[after..].find('{')?;
+            let head = body[after..open].trim();
+            let block = head.is_empty() || (head.starts_with("let ") && head.ends_with('='));
+            (block && depth_at(body, at) == 1).then(|| open..close_of(body, open))
+        })
+        .collect::<Vec<_>>();
+    let top_level = |at: usize| {
+        let depth = depth_at(body, at);
+        depth == 1 || (depth == 2 && built.iter().any(|b| b.contains(&at)))
+    };
+    for (at, open, called) in calls(body) {
+        let end = close_of(body, open);
+        let asked: Vec<Need> = if called == "check_scopes" {
+            let args = &body[open + 1..end - 1];
+            let list = args.split_once(',').map_or(args, |(_, list)| list).trim();
+            let local = list.trim_start_matches('&').trim();
+            let let_at = body[..at].find(&format!("let {local}"));
+            if let (true, Some(l)) = (local.chars().all(is_ident), let_at) {
+                vec![Need {
+                    scopes: named_scopes(src, &body[l..l + body[l..].find(';').unwrap_or(0)])?,
+                    per_request: true,
+                }]
+            } else {
+                named_scopes(src, list)?
+                    .into_iter()
+                    .map(|scope| Need {
+                        scopes: BTreeSet::from([scope]),
+                        per_request: false,
+                    })
+                    .collect()
+            }
+        } else if own.contains(called) && !body[..at].ends_with("::") && called != name {
+            needs_of(src, called, elsewhere)?
+        } else if elsewhere.contains(called) && !own.contains(called) {
+            return Err(format!(
+                "`{name}` calls `{called}`, a scope check of another file"
+            ));
+        } else {
+            continue;
+        };
+        if called == "check_scopes" && asked.iter().all(|n| n.scopes.is_empty()) {
+            return Err(format!("`{name}` checks scopes this lint cannot read"));
+        }
+        if !asked.is_empty() && !top_level(at) {
+            return Err(format!(
+                "`{name}` asks for a scope (`{called}`) in a condition only"
+            ));
+        }
+        if !asked.is_empty() && !refuses(body, end) {
+            return Err(format!("`{name}` drops the answer of `{called}`"));
+        }
+        for n in asked {
+            need(n.scopes, n.per_request);
+        }
+    }
+    Ok(needs)
+}
+
+/// Functions that write the token's scopes into the provenance log and decide
+/// nothing by them.
+const SCOPE_RECORDERS: &[&str] = &["record_provenance"];
+
+/// The checking functions of every source file but `routes/{module}.rs`.
+fn checked_elsewhere(module: &str) -> BTreeSet<String> {
+    let own = format!("routes/{module}.rs");
+    all_sources()
+        .iter()
+        .filter(|(file, _)| !file.ends_with(&own))
+        .flat_map(|(_, src)| checking_fns(src))
+        .filter(|name| !SCOPE_RECORDERS.contains(&name.as_str()))
+        .collect()
+}
+
+/// What is wrong with one parity row, given the routes of the db router. With
+/// `edit`, the handler's file is read with the first text replaced by the
+/// second.
+fn twin_mismatch(
+    route: &str,
+    http: scope_twins::Http,
+    routes: &[(String, String, String)],
+    edit: Option<(&str, &str)>,
+) -> Option<String> {
+    let Some((_, _, handler)) = routes
+        .iter()
+        .find(|(method, path, _)| format!("{method} {path}") == route)
+    else {
+        return Some(format!("{route}: not a route of the db router"));
+    };
+    let (mut src, name) = handler_source(handler);
+    if let Some((from, to)) = edit {
+        let (_, body) = db_fn(&src, &name).expect("the handler");
+        assert!(
+            body.contains(from),
+            "CALIBRATION: {handler} has no {from:?}"
+        );
+        let edited = body.replacen(from, to, 1);
+        src = src.replacen(body, &edited, 1);
+    }
+    let module = handler.split_once("::").expect("module::fn").0;
+    let found = match needs_of(&src, &name, &checked_elsewhere(module)) {
+        Ok(found) => found,
+        Err(e) => return Some(format!("{route} -> {handler}: {e}")),
+    };
+    let row = |scopes: Vec<&str>, per_request| {
+        vec![Need {
+            scopes: scopes.into_iter().map(str::to_string).collect(),
+            per_request,
+        }]
+    };
+    let expected = match http {
+        scope_twins::Http::AnyOf(scopes) => row(scopes.to_vec(), false),
+        scope_twins::Http::ForAct(this, others) => row(
+            std::iter::once(this)
+                .chain(others.iter().copied())
+                .collect(),
+            true,
+        ),
+        scope_twins::Http::SignedIn => Vec::new(),
+    };
+    (found != expected).then(|| {
+        format!("{route} -> {handler}: the parity table says {expected:?}, the source {found:?}")
+    })
+}
+
+/// The MCP side of the same table is `epigraph-mcp/tests/scope_parity.rs`.
+#[test]
+fn every_mcp_twin_row_matches_its_route() {
+    use scope_twins::{Http, Tool, MCP_ONLY, TWINS};
+    let mod_rs = read_stripped("routes/mod.rs");
+    let routes = routes_of(
+        db_router_body(&mod_rs),
+        &["get", "post", "put", "patch", "delete"],
+    );
+    let wrong: Vec<String> = TWINS
+        .iter()
+        .filter_map(|t| {
+            Some(format!(
+                "{}: {}",
+                t.tool,
+                twin_mismatch(t.route, t.http, &routes, None)?
+            ))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // CALIBRATION: each kind of row is in the table, and a wrong scope, a
+    // scope too many, a missing scope and an unknown route are all reported.
+    assert!(TWINS.len() > 80 && !MCP_ONLY.is_empty());
+    assert!(TWINS
+        .iter()
+        .any(|t| matches!(t.rule, Tool::Set(scope, why) if scope != why)));
+    for (route, http) in [
+        ("POST /api/v1/edges", Http::AnyOf(&["claims:write"])),
+        ("POST /api/v1/edges", Http::SignedIn),
+        ("POST /api/v1/evidence", Http::AnyOf(&["evidence:write"])),
+        ("GET /api/v1/recall-events", Http::SignedIn),
+        ("GET /api/v1/claims/:id/verify", Http::SignedIn),
+        ("GET /api/v1/claims/:id", Http::AnyOf(&["claims:read"])),
+        (
+            "POST /api/v1/match_candidates/:id/decide",
+            Http::AnyOf(&["claims:admin"]),
+        ),
+        (
+            "POST /api/v1/match_candidates/:id/decide",
+            Http::AnyOf(&["claims:write"]),
+        ),
+        ("POST /api/v1/no-such-route", Http::SignedIn),
+    ] {
+        assert!(
+            twin_mismatch(route, http, &routes, None).is_some(),
+            "{route} as {http:?} must be reported"
+        );
+    }
+}
+
+/// Edits of a handler's own scope check, each reported against the row the
+/// unedited handler matches.
+#[test]
+fn an_edited_scope_check_no_longer_matches_its_row() {
+    use scope_twins::TWINS;
+    const EDGE: &str = "crate::middleware::scopes::check_scopes(auth, &[\"edges:write\"])?;";
+    const EVIDENCE: &str =
+        "!auth.has_scope(\"evidence:write\") && !auth.has_scope(\"evidence:submit\")";
+    // The first statement of `list_frames`, which asks for no scope.
+    const FRAMES: &str = "{";
+    let routes = routes_of(
+        db_router_body(&read_stripped("routes/mod.rs")),
+        &["get", "post", "put", "patch", "delete"],
+    );
+    for (tool, from, to, says) in [
+        // A wrong scope.
+        (
+            "link_epistemic",
+            "edges:write",
+            "claims:write",
+            "the source",
+        ),
+        // Either evidence scope becomes both.
+        (
+            "update_with_evidence",
+            EVIDENCE,
+            "!auth.has_scope(\"evidence:write\") || !auth.has_scope(\"evidence:submit\")",
+            "outside a refusal",
+        ),
+        // A second scope, in the same call and in one of its own.
+        (
+            "link_epistemic",
+            "&[\"edges:write\"]",
+            "&[\"edges:write\", \"claims:admin\"]",
+            "the source",
+        ),
+        (
+            "link_epistemic",
+            EDGE,
+            "check_scopes(auth, &[\"edges:write\"])?; check_scopes(auth, &[\"claims:admin\"])?;",
+            "the source",
+        ),
+        // Skipped for some callers.
+        (
+            "link_epistemic",
+            EDGE,
+            "if !auth.has_scope(\"claims:admin\") { check_scopes(auth, &[\"edges:write\"])?; }",
+            "outside a refusal",
+        ),
+        (
+            "link_epistemic",
+            EDGE,
+            "if request.properties.is_some() { check_scopes(auth, &[\"edges:write\"])?; }",
+            "in a condition only",
+        ),
+        // Answer thrown away, three ways.
+        (
+            "link_epistemic",
+            EDGE,
+            "let _ = check_scopes(auth, &[\"edges:write\"]);",
+            "drops the answer",
+        ),
+        (
+            "link_epistemic",
+            EDGE,
+            "check_scopes(auth, &[\"edges:write\"]).ok();",
+            "drops the answer",
+        ),
+        (
+            "verify_claim",
+            "require_claims_read(auth_ctx, \"verify_claim\")?;",
+            "let _ = require_claims_read(auth_ctx, \"verify_claim\");",
+            "drops the answer",
+        ),
+        // A check on a route that asks for none: plain, through a constant,
+        // through a constant nothing defines, and through a helper.
+        (
+            "list_frames",
+            FRAMES,
+            "{ check_scopes(&auth, &[\"claims:read\"])?;",
+            "the source",
+        ),
+        (
+            "list_frames",
+            FRAMES,
+            "{ check_scopes(&auth, &[CLAIMS_ADMIN])?;",
+            "the source",
+        ),
+        (
+            "list_frames",
+            FRAMES,
+            "{ check_scopes(&auth, &[FRAME_READ_SCOPE])?;",
+            "whose value is not found",
+        ),
+        (
+            "list_frames",
+            FRAMES,
+            "{ super::mcp_twins::require_claims_read(auth_ctx, \"list_frames\")?;",
+            "a scope check of another file",
+        ),
+    ] {
+        let twin = TWINS.iter().find(|t| t.tool == tool).expect(tool);
+        let edited = twin_mismatch(twin.route, twin.http, &routes, Some((from, to)));
+        assert!(
+            edited.as_deref().is_some_and(|e| e.contains(says)),
+            "{tool} with {to:?} must be reported as {says:?}: {edited:?}"
+        );
+    }
+
+    // A helper of the same file is read whatever it is called.
+    let helper = "fn gate(auth: &A) -> R {\n    check_scopes(auth, &[\"claims:read\"])\n}\n\n\
+                  pub async fn f(\n) -> R {\n    gate(&auth)?;\n    Ok(())\n}\n";
+    let read = Need {
+        scopes: BTreeSet::from(["claims:read".to_string()]),
+        per_request: false,
+    };
+    assert_eq!(needs_of(helper, "f", &BTreeSet::new()), Ok(vec![read]));
 }
 
 #[test]
