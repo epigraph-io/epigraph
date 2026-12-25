@@ -35,6 +35,7 @@ class ClaudeCliArgvTest(unittest.TestCase):
         with open(stub, "w") as f:
             f.write(STUB.format(argv_path=self.argv_path))
         os.chmod(stub, os.stat(stub).st_mode | stat.S_IXUSR)
+        self.stub = stub
         self.old_path = os.environ.get("PATH", "")
         os.environ["PATH"] = self.tmp.name + os.pathsep + self.old_path
 
@@ -74,6 +75,27 @@ class ClaudeCliArgvTest(unittest.TestCase):
         )
         self.assertEqual(self._argv()[7:],
                          ["--tools", "", "--strict-mcp-config", "--safe-mode"])
+
+    def _answer(self, envelope):
+        """Make the stub print `envelope` as its JSON output."""
+        with open(self.stub, "w") as f:
+            f.write("#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n"
+                    f"print({json.dumps(envelope)!r})\n")
+
+    def test_a_null_result_is_no_answer(self):
+        for envelope in ({"is_error": False, "result": None}, {"is_error": False}):
+            self._answer(envelope)
+            self.assertEqual(asyncio.run(claude_cli.claude_cli_call("hi")), "")
+            with self.assertRaisesRegex(RuntimeError, "empty answer"):
+                claude_cli.claude_cli_text("hi")
+
+    def test_output_that_holds_no_answer_text_is_a_failed_call(self):
+        for envelope in ({"result": {"a": 1}}, {"result": 0}, [{"result": "ok"}], None):
+            self._answer(envelope)
+            with self.assertRaises(RuntimeError):
+                asyncio.run(claude_cli.claude_cli_call("hi"))
+            with self.assertRaises(RuntimeError):
+                claude_cli.claude_cli_text("hi")
 
 
 if __name__ == "__main__":
