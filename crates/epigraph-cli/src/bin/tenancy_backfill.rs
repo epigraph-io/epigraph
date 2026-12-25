@@ -5606,6 +5606,9 @@ fn grant_signature_version(signature: &str) -> Option<i64> {
         .map(|(_, version)| *version)
 }
 
+/// The role the servers' request path connects as.
+const APP_ROLE: &str = "epigraph_app";
+
 /// The EXECUTE grants to `epigraph_app` of the definers in
 /// [`OPERATOR_FUNCTION_GRANTS`] (those of 077, 106, 107 and 118, then every deferred
 /// definer from 161 on that is not a trigger), which the ownership check above
@@ -5639,17 +5642,30 @@ fn grant_signature_version(signature: &str) -> Option<i64> {
 /// Each function is checked only when it exists. An absent one FAILS when
 /// `_sqlx_migrations` records the migration that installs its signature
 /// ([`grant_signature_version`]) and is announced by a NOTE when it does not
-/// (the same deferral as [`DEFERRED_DEFINER_FUNCTIONS`]). The whole check runs
-/// only when the app role exists — with no `epigraph_app` there is no grant to be wrong.
+/// (the same deferral as [`DEFERRED_DEFINER_FUNCTIONS`]). With no
+/// `epigraph_app` on the cluster the whole check is one failure: none of the grants
+/// could be read, and the role's migrations granted it nothing.
 async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize> {
-    const APP_ROLE: &str = "epigraph_app";
+    verify_function_grants_to(pool, APP_ROLE).await
+}
+
+/// [`verify_operator_function_grants`] for a named role, so a test can ask about
+/// one that does not exist (roles are cluster-wide).
+async fn verify_function_grants_to(pool: &PgPool, app_role: &str) -> anyhow::Result<usize> {
     let app_exists: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
-            .bind(APP_ROLE)
+            .bind(app_role)
             .fetch_one(pool)
             .await?;
     if !app_exists {
-        return Ok(0);
+        eprintln!(
+            "FAIL: role '{app_role}' does not exist, so none of the {} EXECUTE checks on the \
+             request path's definers ran, nor migration 166's role-holder write check. Each \
+             migration grants to the role only when it exists. Provision the role (docs/deploy.md) \
+             and re-run verify, which then names each grant to re-issue.",
+            OPERATOR_FUNCTION_GRANTS.len()
+        );
+        return Ok(1);
     }
     let mut conn = pool.acquire().await?;
     let mut failures = 0usize;
@@ -5696,7 +5712,7 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
             continue;
         }
         let app_can: bool = sqlx::query_scalar("SELECT has_function_privilege($1, $2, 'EXECUTE')")
-            .bind(APP_ROLE)
+            .bind(app_role)
             .bind(signature)
             .fetch_one(&mut *conn)
             .await?;
@@ -5704,20 +5720,20 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
             failures += 1;
             if *app_must_execute {
                 eprintln!(
-                    "FAIL: {APP_ROLE} cannot EXECUTE {signature}. Its migration grants it only \
-                     when the role exists, so a cluster where {APP_ROLE} was provisioned after \
+                    "FAIL: {app_role} cannot EXECUTE {signature}. Its migration grants it only \
+                     when the role exists, so a cluster where {app_role} was provisioned after \
                      that migration ran carries no grant, and the request-DSN path that calls \
                      it fails with 42501 (for 107's actor read, every claim write; the entry's \
                      note in OPERATOR_FUNCTION_GRANTS names the caller). Re-issue: GRANT \
-                     EXECUTE ON FUNCTION {signature} TO {APP_ROLE};"
+                     EXECUTE ON FUNCTION {signature} TO {app_role};"
                 );
             } else {
                 eprintln!(
-                    "FAIL: {APP_ROLE} CAN EXECUTE {signature}, a definer only maintenance may \
+                    "FAIL: {app_role} CAN EXECUTE {signature}, a definer only maintenance may \
                      call. The request DSN could then perform its act itself (for 107's link \
                      functions, record operator links, the whole of 107's trust basis; the \
                      entry's note in OPERATOR_FUNCTION_GRANTS says what it allows). Re-issue: \
-                     REVOKE EXECUTE ON FUNCTION {signature} FROM PUBLIC, {APP_ROLE};"
+                     REVOKE EXECUTE ON FUNCTION {signature} FROM PUBLIC, {app_role};"
                 );
             }
         }
@@ -5899,8 +5915,9 @@ async fn verify_bba_guard_owner(pool: &PgPool) -> anyhow::Result<usize> {
 /// installs it on the set it measures when it runs; a table handed to the
 /// application role AFTER that (a later grant, a default privilege, a table
 /// created by hand) carries none, and an attached agent writes it freely in
-/// its role's gap. Skipped on a database without the check (before 166) or
-/// without the application role.
+/// its role's gap. Skipped on a database without the check (before 166), and
+/// without the application role, whose absence [`verify_operator_function_grants`]
+/// has already failed.
 async fn verify_role_holder_write_check_coverage(pool: &PgPool) -> anyhow::Result<usize> {
     let applies: bool = sqlx::query_scalar(
         "SELECT to_regprocedure('public.epigraph_role_agent_write_check()') IS NOT NULL \
@@ -7373,6 +7390,24 @@ mod definer_register_tests {
                 "a stray app grant on {signature} is reported"
             );
         }
+    }
+
+    /// Without the application role no EXECUTE check can run: one failure, not a
+    /// silent pass. CONTROL: at head, with the role, it passes.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_grant_check_fails_without_the_application_role(pool: sqlx::PgPool) {
+        assert_eq!(
+            super::verify_function_grants_to(&pool, super::APP_ROLE)
+                .await
+                .expect("check at head"),
+            0
+        );
+        assert_eq!(
+            super::verify_function_grants_to(&pool, "no_such_application_role")
+                .await
+                .expect("check"),
+            1
+        );
     }
 
     /// `verify`'s app-grant check covers the seven definers of 077 and 106 that the
