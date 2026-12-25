@@ -1204,6 +1204,45 @@ impl ClaimRepository {
         outcomes_or_refusal("share_claims_with_team", rows, &["shared"])
     }
 
+    /// Lock, in one id-ordered statement, every claim that
+    /// [`Self::share_with_team_conn`] with these arguments locks and those of
+    /// `also` the session reads (migration 479,
+    /// `epigraph_lock_claims_for_share`). Call it before anything in the
+    /// transaction locks a claim. For a call the act would refuse as a whole
+    /// it locks nothing; the act then says why.
+    ///
+    /// On a database without 479 it does nothing: that share locks its own
+    /// claims only.
+    ///
+    /// # Errors
+    /// As [`Self::share_with_team_conn`]: `State` for `VIS04` (retry), `Input`
+    /// for `VIS03`.
+    pub async fn lock_for_share_conn(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+        group_id: Uuid,
+        hull: bool,
+        also: &[Uuid],
+    ) -> Result<(), DbError> {
+        let there: bool = sqlx::query_scalar(
+            "SELECT to_regprocedure(\
+               'public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])') IS NOT NULL",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if there {
+            sqlx::query("SELECT public.epigraph_lock_claims_for_share($1, $2, $3, $4)")
+                .bind(claim_ids)
+                .bind(group_id)
+                .bind(hull)
+                .bind(also)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_vis_error)?;
+        }
+        Ok(())
+    }
+
     /// Narrow the caller's own claims, or take back the caller's own act
     /// (migrations 396 and 455, `epigraph_narrow_claims`): `to` [`NarrowTo::Group`] takes public claims
     /// back to their group, [`NarrowTo::Private`] takes team claims back to

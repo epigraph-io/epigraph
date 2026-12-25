@@ -921,7 +921,9 @@ async fn writer_scope_catalog(
     .expect("catalog row")
 }
 
-/// After `docs/runbooks/475-undo.sql` (475 re-states 406's edge follower),
+/// After `docs/runbooks/479-undo.sql` (479 re-states 456's share),
+/// `docs/runbooks/476-undo.sql` (476 re-states 406's paper step),
+/// `docs/runbooks/475-undo.sql` (475 re-states 406's edge follower),
 /// `docs/runbooks/456-undo.sql` (456 re-states 455's share),
 /// `docs/runbooks/455-undo.sql` (455 re-states share, publicize and
 /// narrow), `docs/runbooks/447-undo.sql` (447 moved
@@ -941,10 +943,14 @@ async fn writer_scope_catalog(
 async fn the_361_undo_restores_256s_writer_scope(pool: PgPool) {
     let undo = repo_text("docs/runbooks/361-undo.sql");
     let migration = repo_text("migrations/361_direct_writer_scope_read_committed.sql");
+    sqlx::raw_sql(&repo_text("docs/runbooks/479-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("479's undo applies first (479 re-states 456's share)");
     sqlx::raw_sql(&repo_text("docs/runbooks/476-undo.sql"))
         .execute(&pool)
         .await
-        .expect("476's undo applies first (476 re-states 406's paper step)");
+        .expect("476's undo applies next (476 re-states 406's paper step)");
     sqlx::raw_sql(&repo_text("docs/runbooks/475-undo.sql"))
         .execute(&pool)
         .await

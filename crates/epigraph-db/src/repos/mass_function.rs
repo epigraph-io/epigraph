@@ -2444,6 +2444,60 @@ impl MassFunctionRepository {
         Self::resolve_cache_owner_frame(executor, viewer, claim_id, true).await
     }
 
+    /// Lock `claim_id`'s row for a refold of its cached belief, until the
+    /// caller's transaction ends (backlog a9fb90d0). Call it BEFORE the first
+    /// read the fold depends on and before any write to the claim's BBAs.
+    ///
+    /// A claim's cached belief is a read of every BBA followed by an UPDATE.
+    /// Two transactions that each stored one BBA and folded before either
+    /// committed each folded a set without the other's, and the later UPDATE
+    /// won: one BBA was stored but missing from the cache until the next
+    /// refold. Under this lock the second transaction waits, and (READ
+    /// COMMITTED, the default) its reads after the wait see the first one's
+    /// committed rows.
+    ///
+    /// **Lock order: the claims, in id order, then the edges
+    /// (`EdgeRepository::lock_in_force`), then the claims' `claim_frames` and
+    /// `mass_functions` rows** (both are written by upserts, which lock the
+    /// row). It is the order the seal, publicize and share acts take, and the
+    /// one migration 114's attach trigger takes for a non-owner. A path that
+    /// locks an EXISTING edge, or writes an existing row of either table, and
+    /// locks a claim after can deadlock with them. (An edge withdrawal locks
+    /// its edge first and no claim after it in that transaction.)
+    ///
+    /// The lock is `FOR NO KEY UPDATE`, the mode the cache's own UPDATE takes:
+    /// it does not block a reader or a foreign-key check. A session that does
+    /// not own a PUBLIC claim takes it too: a locking read is held to the
+    /// claims policy's `USING` arm, which admits a public row, not to its
+    /// `WITH CHECK`.
+    ///
+    /// Returns whether the row was locked. `false` (a missing claim, or one the
+    /// session may not read) is not an error: such a session cannot write the
+    /// cache either, and the write that follows gives its own refusal. On a
+    /// connection outside a transaction the lock ends with the statement and
+    /// protects nothing.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] if a query fails (a `lock_timeout`
+    /// included).
+    #[instrument(skip(conn, viewer))]
+    pub async fn lock_claim_for_refold(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            "SELECT c.id FROM claims c WHERE c.id = $1 /* {VISIBILITY:c} */ \
+                FOR NO KEY UPDATE OF c",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(claim_id);
+        if let Some(groups) = viewer.group_bind() {
+            q = q.bind(groups);
+        }
+        Ok(q.fetch_optional(&mut *conn).await?.is_some())
+    }
+
     /// The frame a claim's cached belief records (`claims.belief_frame_id`):
     /// `None` for a claim with no recorded frame, and for one `viewer` may not
     /// read. The recorded frame, not the owner a recompute would elect

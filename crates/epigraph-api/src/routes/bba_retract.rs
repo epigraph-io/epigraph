@@ -208,6 +208,11 @@ pub async fn unretract_bba(
         });
 
     let mut tx = state.write_as(&viewer, "unretract_bba").await?;
+    epigraph_engine::bba_retract::lock_claim_of_bba(&mut tx, &viewer, id)
+        .await
+        .map_err(|message| ApiError::InternalError {
+            message: format!("read before un-retraction: {message}"),
+        })?;
     let out = MassFunctionRepository::unretract_conn(&mut tx, id, &body.reason, admin)
         .await
         .map_err(|e| match e {
