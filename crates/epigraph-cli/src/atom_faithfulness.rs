@@ -379,7 +379,7 @@ pub async fn audit(
     }
     report.judged = report.faithful + report.unfaithful;
     report.failure_rate =
-        (report.judged > 0).then(|| report.unfaithful as f64 / report.judged as f64);
+        (report.judged > 0).then_some(report.unfaithful as f64 / report.judged as f64);
 
     if cfg.apply && !(report.labelled.is_empty() && report.unlabelled.is_empty()) {
         let label = vec![ATOM_UNFAITHFUL_LABEL.to_string()];
