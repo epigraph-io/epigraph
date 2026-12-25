@@ -84,6 +84,8 @@ def dsn_of(name: str) -> str:
 
 
 def execute(dsn: str, sql: str) -> None:
+    # MAINTENANCE-DSN-EXEMPT: a test fixture on throwaway databases of the
+    # test server (see no_unmaintained_dsn.rs).
     conn = psycopg2.connect(dsn)
     try:
         conn.autocommit = True

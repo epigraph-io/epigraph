@@ -179,6 +179,8 @@ def read_side(psycopg2, name: str, dsn: str) -> tuple[tuple, dict]:
     """`(identity of the database, its objects)`, in one read-only snapshot."""
     conn = None
     try:
+        # MAINTENANCE-DSN-EXEMPT: reads catalogs only, on the database the
+        # caller names (see no_unmaintained_dsn.rs).
         conn = psycopg2.connect(dsn, connect_timeout=10)
         conn.set_session(isolation_level="REPEATABLE READ", readonly=True)
         side = {}
