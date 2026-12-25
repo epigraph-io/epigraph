@@ -147,6 +147,10 @@ const CLOSED: &[&str] = &[
     // where the row returns; written only by the `provenance_log` AFTER INSERT
     // definer, and the application role holds no privilege on it.
     "provenance_log_written_tenancy",
+    // Migration 486: the restatement links written between a public claim and a
+    // group's claim; written only by the `edges` AFTER triggers' definer, and
+    // the application role holds no privilege on it.
+    "public_restatement_log",
     "refresh_tokens",
     // Migration 141: written only through `epigraph_access_token_revoke`.
     "revoked_access_tokens",
