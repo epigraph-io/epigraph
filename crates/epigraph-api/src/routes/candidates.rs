@@ -187,9 +187,11 @@ pub async fn decide_claims(
 pub async fn decide_edges(
     ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
-    RequireScopeEdgesWrite(_auth): RequireScopeEdgesWrite,
+    RequireScopeEdgesWrite(auth): RequireScopeEdgesWrite,
     Json(body): Json<DecideCandidatesRequest>,
 ) -> Result<Json<DecideCandidatesResponse>, ApiError> {
+    // As every edge write route does (backlog 49efaec1).
+    crate::middleware::provenance::record_write_call(&state, &viewer, &auth, "decide_edges").await;
     decide(&state, &viewer, CandidateKind::Edge, body).await
 }
 

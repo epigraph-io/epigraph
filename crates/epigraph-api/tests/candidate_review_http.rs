@@ -341,6 +341,21 @@ async fn a_rejected_link_keeps_its_reason_and_stays_out_of_belief(pool: PgPool) 
             Some(w.colleague)
         )
     );
+    // The caller's record, as every edge write route leaves it.
+    let calls: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT payload->>'tool', actor_id FROM events \
+          WHERE event_type = 'tool.invoked' ORDER BY graph_version",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the call events");
+    assert_eq!(
+        calls,
+        vec![
+            ("stage_candidate_edge".to_string(), Some(w.author)),
+            ("decide_edges".to_string(), Some(w.colleague)),
+        ]
+    );
     // Final: a later commit does not take it.
     let out = w.decide("edges", w.colleague, "commit", &[edge]).await;
     assert_eq!(out["not_decided"], json!([edge]));
