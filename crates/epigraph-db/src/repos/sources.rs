@@ -94,8 +94,11 @@ pub const SOURCE_TEXT_MAX: i32 = 300;
 /// Most people listed per agent; [`SourcePeople::truncated`] says more may
 /// exist.
 pub const SOURCE_PEOPLE_MAX: usize = 10;
-/// Most claims of one agent whose human is looked up, newest first.
-pub const SOURCE_PEOPLE_CLAIMS_MAX: i64 = 500;
+/// Most claims of one agent whose human is looked up, newest first. The
+/// look-up is one function call per claim and shares the page's
+/// [`SOURCES_OVERVIEW_STATEMENT_TIMEOUT`], so a page costs at most this many
+/// calls per agent it lists.
+pub const SOURCE_PEOPLE_CLAIMS_MAX: i64 = 200;
 /// The bound on each statement of one overview page
 /// ([`SourceOverviewRepository::page_bounded`]). A placeholder until the
 /// unthemed overview has been measured at production scale: without it an
@@ -624,8 +627,11 @@ impl SourceOverviewRepository {
                                                    AND (ae.valid_to IS NULL OR ae.valid_to > now()) \
                                                    AND {marked} \
                                                    /* {{EDGE_VISIBILITY:ae}} */)) f \
-                                  WHERE f.nth <= $4) b \
-                          WHERE b.human IS NOT NULL AND b.human <> b.agent_id \
+                                  WHERE f.nth <= $4 \
+                                  /* a fence: merged into the outer query, the \
+                                     call would run once per use of b.human */ \
+                                 OFFSET 0) b \
+                          WHERE b.human IS NOT NULL \
                           GROUP BY b.agent_id, b.human) s \
                    JOIN agents a ON a.id = s.human \
                   ORDER BY s.agent_id, s.n DESC, s.human",
