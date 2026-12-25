@@ -379,9 +379,8 @@ fn note_lock_conflict(mut e: McpError) -> McpError {
 ///
 /// Not here: a tool whose wiring is best-effort and answers success without it
 /// (`link_epistemic`, `batch_link_epistemic`, `decide_match_candidate`,
-/// `ingest_workflow`), and one whose attached rows a maintenance connection
-/// moves (`supersede_claim`, `mark_duplicate`), which takes no claim lock to
-/// attach.
+/// `ingest_workflow`), and one that attaches no row on the caller's behalf
+/// (`supersede_claim`, `mark_duplicate`).
 pub const ATTACH_TOOLS: &[&str] = &[
     "batch_submit_claims",
     "challenge_claim",

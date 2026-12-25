@@ -40,7 +40,7 @@
 -- Which rows are admitted: 392's policies decide as before, with their own
 -- scope classes; none covers a reasoning trace or a challenge. An attach by a
 -- direct member, and sessions 114 calls privileged (maintenance), are as 479
--- has them. Edges are not covered. No stored row is changed.
+-- has them. No stored row is changed.
 --
 -- ===================================================================
 -- 3. DEPLOY AND UNDO
