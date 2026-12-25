@@ -38,10 +38,12 @@ enum Fault {
     Wrapped,
     /// `pair_index` counted from 1.
     FromOne,
-    /// A relationship outside the vocabulary.
+    /// A relationship outside the vocabulary: [`QUOTED`].
     OtherWords,
-    /// Entries without `valid`.
+    /// Entries whose `valid` is a text: [`QUOTED`].
     NoValid,
+    /// Entries that are a text: [`QUOTED`].
+    Texts,
     /// None: a usable verdict on every pair.
     Works,
     /// The same, but prose about any batch with an "odd" claim in it.
@@ -85,14 +87,15 @@ impl Fault {
             Self::Wrapped => return Ok(serde_json::json!({ "results": entries })),
             Self::OtherWords => {
                 for e in &mut entries {
-                    e["relationship"] = "related_to".into();
+                    e["relationship"] = QUOTED.into();
                 }
             }
             Self::NoValid => {
                 for e in &mut entries {
-                    e.as_object_mut().unwrap().remove("valid");
+                    e["valid"] = QUOTED.into();
                 }
             }
+            Self::Texts => entries.iter_mut().for_each(|e| *e = QUOTED.into()),
             Self::FromOne | Self::Works | Self::ProseAboutOdd => {}
         }
         Ok(entries.into())
@@ -460,7 +463,7 @@ fn answering(fault: Fault) -> Arc<Recorder> {
 }
 
 /// Every way a model can reply without a usable verdict.
-const FAULTS: [Fault; 7] = [
+const FAULTS: [Fault; 8] = [
     Fault::Refused,
     Fault::NotJson,
     Fault::Nothing,
@@ -473,6 +476,7 @@ const FAULTS: [Fault; 7] = [
 /// The control question is answered by a usable verdict on both of its pairs,
 /// and repeated once after a rate limit.
 #[sqlx::test(migrations = "../../migrations")]
+    Fault::Texts,
 async fn the_control_question_tells_a_working_model(pool: PgPool) {
     let ask = |model: Arc<Recorder>| {
         let client = RerankBridgesClient::with_config(pool.clone(), model.config());
@@ -672,8 +676,9 @@ async fn runs_with_model_errors(pool: &PgPool) {
     assert!(!rows.concat().contains(QUOTED), "{rows:?}");
 }
 
-/// A provider's error may quote the model's reply. The output of a run names
-/// the kind of failure and the claims, and leaves the message out.
+/// A provider's error may quote the model's reply, and so does the parser's. The
+/// output of a run names the kind of failure, and the claims or the place in the
+/// reply, and leaves the text out.
 ///
 /// The test starts itself again to read the output. The second process makes and
 /// drops the test's database, so this one leaves it first.
@@ -730,6 +735,16 @@ async fn a_pair_retired_after_the_read_is_not_sent(pool: PgPool) {
         fixture::seed_public_claim(&pool, agent, "late pair right").await,
     );
     embed(&pool, late.0, 20, 0.0).await;
+    for reason in [
+        DiscardReason::RelationshipOutOfVocabulary,
+        DiscardReason::EntrySchemaMismatch,
+        DiscardReason::UnattributableEntry,
+    ] {
+        assert!(
+            logged("entry 0 of the reply", reason, ""),
+            "{reason:?}\n{text}"
+        );
+    }
     embed(&pool, late.1, 20, 0.01).await;
     table_of(&pool, &[late, c.open]).await;
 
