@@ -33,6 +33,27 @@ test('view URLs carry only checked parts, on a local base', () => {
   }
 });
 
+test('a view URL names the picked map, and a bad map key gives no URL at all', () => {
+  const team = 'team-' + T.replace(/-/g, '');
+  assert.equal(V.sourcesUrl('/b', T, 'x', 'public'), '/b?map=public&theme_id=' + T + '&after=x');
+  assert.equal(V.timelineUrl('/b', T, null, null, team), '/b?map=' + team + '&theme_id=' + T);
+  assert.equal(V.sourcesUrl('/b', null, null, 'public'), null, 'a map is read one theme at a time');
+  for (const map of ['', 'team-', 'team-' + T, 'Public', 'x&y=1', 7, {}]) {
+    assert.equal(V.sourcesUrl('/b', T, null, map), null, String(map));
+    assert.equal(V.timelineUrl('/b', T, null, null, map), null, String(map));
+  }
+});
+
+test('an agent lists the people it filed for, linked only to local paths', () => {
+  const agent = (more) => V.sourceGroups([Object.assign({ kind: 'agent', id: id(4), name: 'Bot', claim_count: 1 }, more)])[0].items[0].filedFor;
+  assert.equal(agent({}), null);
+  assert.equal(agent({ people: [], people_truncated: false }), null);
+  assert.deepEqual(
+    agent({ people: [{ id: id(1), name: ' Ada ', href: '/agent/x' }, { id: id(2), name: '', href: '//evil.example' }, { id: 'nope', name: 'No' }, null], people_truncated: true }),
+    { people: [{ label: 'Ada', href: '/agent/x' }, { label: 'Unnamed person', href: null }], more: true },
+  );
+});
+
 test('sources group as papers, agents, web, in the API order, each once', () => {
   const groups = V.sourceGroups([
     { kind: 'web', domain: 'example.org', claim_count: 2 },

@@ -275,8 +275,9 @@ pub use repos::AtlasNamingRepository;
 // The sources overview (`GET /api/v1/sources/overview`).
 pub use repos::{
     SourceAuthor, SourceCursor, SourceDetail, SourceEntry, SourceKind, SourceOverviewRepository,
-    SourcePage, SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX,
-    SOURCE_AUTHORS_MAX,
+    SourcePage, SourcePeople, SourcePerson, SourceQuery, SourceScope,
+    SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX, SOURCE_AUTHORS_MAX,
+    SOURCE_PEOPLE_CLAIMS_MAX, SOURCE_PEOPLE_MAX,
 };
 // The ego/placement reads the Explorer's claim page and graph canvas call.
 pub use repos::{
@@ -301,7 +302,7 @@ pub use repos::context::ContextRow;
 pub use repos::divergence::DivergenceRow;
 pub use repos::edge::{
     AttributedClaimRow, AuthoredWriteTelemetry, BbaCleanup, ClaimDependentRow, ClaimLinkRow,
-    EdgeEnd, EdgeRefusal, EdgeRow, EdgeWithdrawal, IncidentEdges, SourcedEdgeBba,
+    EdgeEnd, EdgeRefusal, EdgeRow, EdgeWithdrawal, IncidentEdges, PageLinkScope, SourcedEdgeBba,
     SymmetricEdgeUpsert, WithdrawnEdgeBbas, EDGE_MOVES_BELIEF_SQL, EDGE_RETRACT_DEFERRAL_REASON,
     EPISTEMIC_RELATIONSHIPS, MOVES_BELIEF_PROPERTY, PAIR_UNIQUE_RELATIONSHIPS,
     SHIFTED_TO_PAIR_INDEX, SHIFTED_TO_PAIR_REFUSAL,

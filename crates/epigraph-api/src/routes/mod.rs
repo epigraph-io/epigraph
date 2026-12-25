@@ -980,6 +980,14 @@ pub fn create_router_with_extensions(
             get(atlas_maps::atlas_map_themes),
         )
         .route(
+            "/api/v1/atlas/maps/:map/themes/:theme_id/claims",
+            get(atlas_maps::atlas_map_theme_claims),
+        )
+        .route(
+            "/api/v1/atlas/maps/:map/themes/:theme_id/sources",
+            get(atlas_maps::atlas_map_theme_sources),
+        )
+        .route(
             "/api/v1/atlas/maps/:map/:hierarchy/levels/:id",
             get(atlas_maps::atlas_level),
         )

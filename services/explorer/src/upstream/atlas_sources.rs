@@ -6,7 +6,12 @@
 //! corpus or one theme, grouped by kind (`paper`, then `agent`, then `web`)
 //! and within a kind by `claim_count` descending. Every count is the number
 //! of current claims the viewer could list one at a time; a source with no
-//! such claim is absent. There is no total.
+//! such claim is absent. There is no total. A theme's read also asks for
+//! `include_people=true`: the people each agent filed those claims for. An API
+//! that does not know the parameter answers without `people`.
+//!
+//! `GET /api/v1/atlas/maps/:map/themes/:theme_id/sources` is the same read of
+//! the claims one map draws in a theme, always with the people.
 //!
 //! Discipline (as `upstream/types.rs`): every field that is not guaranteed
 //! present is `Option` or `#[serde(default)]`, unknown fields are ignored, a
@@ -17,6 +22,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::atlas_maps::KernelMap;
 use super::{Api, UpstreamError};
 
 /// Page-size range of the sources overview (the kernel's `1..=200`).
@@ -35,6 +41,24 @@ pub struct SourcesQuery<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<&'a str>,
     pub limit: u32,
+}
+
+/// The wire form of the overview: [`SourcesQuery`], and the people when a
+/// theme is named (the API takes them only then).
+#[derive(Serialize)]
+struct Wire<'a> {
+    #[serde(flatten)]
+    q: SourcesQuery<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include_people: Option<bool>,
+}
+
+/// One person an agent filed claims for.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct SourcePerson {
+    pub id: Uuid,
+    #[serde(default)]
+    pub display_name: Option<String>,
 }
 
 /// One listed author of a paper source.
@@ -71,6 +95,11 @@ pub enum SourceEntry {
         display_name: Option<String>,
         #[serde(default)]
         claim_count: i64,
+        /// `None`: the API did not look the people up.
+        #[serde(default)]
+        people: Option<Vec<SourcePerson>>,
+        #[serde(default)]
+        people_truncated: bool,
     },
     Web {
         domain: String,
@@ -98,11 +127,34 @@ impl Api<'_> {
         &self,
         q: &SourcesQuery<'_>,
     ) -> Result<SourcesOverview, UpstreamError> {
+        let wire = Wire {
+            q: SourcesQuery {
+                limit: q.limit.clamp(SOURCES_PAGE_RANGE.0, SOURCES_PAGE_RANGE.1),
+                ..*q
+            },
+            include_people: q.theme_id.map(|_| true),
+        };
+        self.get_query("/api/v1/sources/overview", &wire).await
+    }
+
+    /// `GET /api/v1/atlas/maps/:map/themes/:theme_id/sources`. The path names
+    /// the theme, so `q.theme_id` is not sent.
+    pub async fn atlas_map_theme_sources(
+        &self,
+        map: KernelMap,
+        theme_id: Uuid,
+        q: &SourcesQuery<'_>,
+    ) -> Result<SourcesOverview, UpstreamError> {
         let q = SourcesQuery {
+            theme_id: None,
             limit: q.limit.clamp(SOURCES_PAGE_RANGE.0, SOURCES_PAGE_RANGE.1),
             ..*q
         };
-        self.get_query("/api/v1/sources/overview", &q).await
+        let path = format!(
+            "/api/v1/atlas/maps/{}/themes/{theme_id}/sources",
+            map.segment()
+        );
+        self.get_query(&path, &q).await
     }
 }
 

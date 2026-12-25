@@ -3208,23 +3208,30 @@ fn atlas_js_theme_panel_offers_sources_and_timeline() {
     let off_map = panel.find("if (node.offMap)").expect("off-map gate");
     assert!(off_map < offer, "a theme not on the map offers nothing");
     let buttons = body("function themeViewButtons(");
-    let gate = buttons
-        .find("if (NS.on) return;")
-        .expect("no viewer-own claim reads under a map list");
-    assert!(gate < buttons.find("showSourcesPanel(theme)").unwrap());
-    assert!(gate < buttons.find("showTimelinePanel(theme)").unwrap());
+    assert!(buttons.contains("showSourcesPanel(theme)"));
+    assert!(buttons.contains("showTimelinePanel(theme)"));
+    // Every read of the two views names the picked map, taken when the view
+    // opens, so a map list never shows the viewer's own claims in a theme.
+    assert!(body("function pickedMap(").contains("return NS.on ? NS.map.key : null;"));
+    for panel in ["function showSourcesPanel(", "function showTimelinePanel("] {
+        assert_eq!(
+            body(panel).matches("const map = pickedMap();").count(),
+            1,
+            "{panel}"
+        );
+    }
     // The two panels are the only readers of their routes.
     assert_eq!(js.matches("VIEWS.sourcesUrl(").count(), 1);
     assert_eq!(js.matches("VIEWS.timelineUrl(").count(), 1);
     let sources = body("function showSourcesPanel(");
-    assert!(sources.contains("VIEWS.sourcesUrl(cfg.sources, theme.id, after)"));
+    assert!(sources.contains("VIEWS.sourcesUrl(cfg.sources, theme.id, after, map)"));
     assert!(sources.contains("VIEWS.sourceGroups(all)"));
     assert!(
         body("function sourceName(").contains("doiHref(it.href)"),
         "a paper links out only through doiHref"
     );
     let timeline = body("function showTimelinePanel(");
-    assert!(timeline.contains("VIEWS.timelineUrl(cfg.timeline, theme.id, next, from)"));
+    assert!(timeline.contains("VIEWS.timelineUrl(cfg.timeline, theme.id, next, from, map)"));
     assert!(timeline.contains("VIEWS.mergePages(tl.page, body)"));
     let draw = body("function drawTimeline(");
     assert!(draw.contains("VIEWS.timelineLayout("));
@@ -3236,10 +3243,11 @@ fn atlas_js_theme_panel_offers_sources_and_timeline() {
 }
 
 /// The lanes per source are asked for only when the viewer picks them, and
-/// the claim panel and the `#tc-` / `#xc-` links open the two views only
-/// where they are offered: never under a map list.
+/// under a map list the picked map's lookup, not the viewer's layout, says
+/// which theme a claim opens in: from its leaf in the panel, from the
+/// claim-to-leaf route for a `#tc-` / `#xc-` link.
 #[test]
-fn atlas_js_view_links_and_lanes_keep_the_map_list_gate() {
+fn atlas_js_view_links_and_lanes_take_the_theme_from_the_picked_map() {
     let js = include_str!("../static/atlas.js");
     let body = |name: &str| -> &str {
         let start = js.find(name).unwrap_or_else(|| panic!("{name}"));
@@ -3253,18 +3261,28 @@ fn atlas_js_view_links_and_lanes_keep_the_map_list_gate() {
 
     let from_claim = body("function claimViewButtons(");
     let gate = from_claim
-        .find("if (NS.on || !VIEWS || !id || !theme) return;")
-        .expect("the map-list gate");
-    assert!(gate < from_claim.find("showTimelinePanel(theme, id)").unwrap());
-    assert!(gate < from_claim.find("showSourcesPanel(theme, id)").unwrap());
+        .find("if (NS.on || body.claim.is_current === false) return;")
+        .expect("the viewer's own theme is not used under a map list");
+    assert!(gate < from_claim.find("viewButtonsFor(id, theme)").unwrap());
+    assert!(body("function showLeafNodePanel(")
+        .contains("viewButtonsFor(uuid(node.id), S.themesById.get(leaf.doc.theme_id))"));
+    let buttons = body("function viewButtonsFor(");
+    assert!(buttons.contains("showTimelinePanel(theme, id)"));
+    assert!(buttons.contains("showSourcesPanel(theme, id)"));
 
     let link = body("async function goToView(");
     let gate = link
-        .find("const offered = !NS.on && cfg[view];")
-        .expect("the map-list gate");
+        .find("const offered = VIEWS && cfg[view] && (!NS.on || cfg.claimLeaf);")
+        .expect("the offer");
     let fallback = link.find("await goToResolved(res);").expect("the fallback");
+    let lookup = link
+        .find("await NESTED.lookupClaimLeaf(")
+        .expect("the lookup");
+    let same = link
+        .find("if (NS.map !== map) return;")
+        .expect("the map is still picked");
     let open = link.find("showTimelinePanel(theme, claimId)").unwrap();
-    assert!(gate < fallback && fallback < open);
+    assert!(gate < fallback && fallback < lookup && lookup < same && same < open);
     assert!(body("async function followHash(").contains("VIEWS.parseViewHash(hash)"));
 }
 
