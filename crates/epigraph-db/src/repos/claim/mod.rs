@@ -7420,7 +7420,9 @@ impl ClaimRepository {
     /// (POST /claims, `create_or_get`, a consolidation, a supersession,
     /// `add_step`, `evolve_step`) takes its one pair before
     /// its row locks, so it closes no cycle either. The whole order is: the
-    /// pairs, then a workflow's plan lock, then claim rows in id order. The
+    /// author agents an ingest creates (their identity locks, then their rows),
+    /// the pairs, then a workflow's plan lock, then claim rows in id order. Both
+    /// ingest walks create their authors before they lock the pairs. The
     /// step writers therefore lock the pair before
     /// `WorkflowRepository::lock_for_plan_edit`. Two writers take their pair
     /// after another lock: the outcome report's companion claim (after the
