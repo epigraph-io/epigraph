@@ -244,12 +244,6 @@ pub struct VerifyReport {
     /// pair is absent here was never asked, for a lasting reason such as an
     /// edge that already joins the two; asking again soon would not help.
     pub unanswered: Vec<(Uuid, Uuid)>,
-    /// The pairs among those that the model's reply says nothing about. A
-    /// refusal, and an answer that could not be used, do say something.
-    pub silent: Vec<(Uuid, Uuid)>,
-    /// Whether the reply could not be read at all. It may then not be the
-    /// model's, so on its own it settles nothing about the pairs.
-    pub unreadable: bool,
     /// Model calls made, a repeated one included.
     pub model_calls: usize,
     /// Whether pairs went unanswered because no answer arrived at all, rather
@@ -258,28 +252,24 @@ pub struct VerifyReport {
     pub call_failed: bool,
 }
 
-/// Did the verifier fail this run as a whole? It did when the model was asked,
-/// gave a usable answer for **no** pair, and either a call failed or the replies
-/// said nothing about more than one pair. A lone pair that the model left out
-/// says something about that pair, not about the model.
-///
-/// An outage is not a finding: read as "no matches" it would skip every
-/// pair, write nothing, and still let the sweep stamp every seed as scanned.
-/// `run_pipeline` returns an error instead, so the seeds stay due.
-///
-/// `silent` counts the pairs of [`VerifyReport::silent`]. Pairs dropped before
-/// the model (already joined by an edge, no embedding) are not in it, so a
-/// corpus with nothing left to ask about is not an outage and its seeds are
-/// stamped. A partial failure is not one either: the answers that arrived are
-/// findings. An explicit rejection is an answer, so "the model said no to
-/// everything" is a result.
-///
-/// A refusal, or an answer that cannot be used, is about the pairs it was given:
-/// they have no verdict and are reported ([`VerifyReport::unanswered`]), and the
-/// run succeeds.
-#[must_use]
-pub fn is_verifier_outage(answered: usize, silent: usize, call_failed: bool) -> bool {
-    answered == 0 && (call_failed || silent > 1)
+/// What [`VerifierClient::ask_control`] returns.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ControlReport {
+    /// Whether every control pair got a usable verdict, whatever it says.
+    pub answered: bool,
+    /// Model calls made, a repeated one included.
+    pub model_calls: usize,
+}
+
+/// What [`VerifierClient::ask_about_claim`] returns.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClaimCheck {
+    /// The model replied, and gave no usable verdict.
+    pub declined: bool,
+    /// Model calls made, a repeated one included.
+    pub model_calls: usize,
+    /// No answer arrived. It says nothing about the claim.
+    pub call_failed: bool,
 }
 
 /// Pluggable LLM verifier. The production impl wraps
@@ -315,17 +305,32 @@ pub trait VerifierClient: Send + Sync {
     /// seeds of those pairs due. The default is for an implementation that
     /// cannot tell a pair it asked about from one it did not: it reports none.
     ///
-    /// The pipeline passes a pair that a reply left without a verdict a second
-    /// time, alone.
+    /// The pipeline passes the pairs that a reply left without a verdict again,
+    /// in smaller batches, down to one pair.
     async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
         Ok(VerifyReport {
             slots: self.verify(pairs).await?,
             unanswered: Vec::new(),
-            silent: Vec::new(),
-            unreadable: false,
             model_calls: 0,
             call_failed: false,
         })
+    }
+
+    /// Ask about fixed pairs that any working model gives a verdict on, through
+    /// the same prompt and reader as every other pair. The pipeline asks when it
+    /// has pairs without a verdict and no verdict to show that the model works.
+    /// The default asks nothing and does not vouch for the model.
+    async fn ask_control(&self) -> anyhow::Result<ControlReport> {
+        Ok(ControlReport::default())
+    }
+
+    /// Ask about `claim` beside a fixed text that any working model gives a
+    /// verdict on, through the same prompt and reader as every pair. The pipeline
+    /// asks when several pairs of the claim were declined: each may have been
+    /// declined for its other claim. The default asks nothing and puts nothing
+    /// down to the claim, so that all its pairs are asked about.
+    async fn ask_about_claim(&self, _claim: Uuid) -> anyhow::Result<ClaimCheck> {
+        Ok(ClaimCheck::default())
     }
 
     /// Names what the verdicts depend on besides the claims: the model and the
@@ -371,30 +376,6 @@ mod tests {
                 MatchVerdict::from_column_str(v.as_column_str()),
                 Some(v),
                 "round-trip failed for {v:?}"
-            );
-        }
-    }
-
-    /// (answered, passed over in silence, a call failed) -> outage. Nothing
-    /// sent is a corpus with nothing left to ask about; a partial failure is a
-    /// result plus a shortfall; one pair is too few to tell unless its call
-    /// failed.
-    #[test]
-    fn a_run_without_an_answer_is_an_outage_unless_one_pair_was_left_out() {
-        for (answered, silent, call_failed, outage) in [
-            (0, 10, false, true),
-            (0, 2, false, true),
-            (0, 1, true, true),
-            (0, 0, true, true),
-            (0, 1, false, false),
-            (0, 0, false, false),
-            (1, 9, true, false),
-            (10, 0, false, false),
-        ] {
-            assert_eq!(
-                is_verifier_outage(answered, silent, call_failed),
-                outage,
-                "{answered} {silent} {call_failed}"
             );
         }
     }

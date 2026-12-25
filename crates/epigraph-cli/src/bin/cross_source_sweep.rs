@@ -21,6 +21,7 @@ use epigraph_cli::cross_source_recent::{
 };
 use epigraph_cli::matching_client::RerankBridgesClient;
 use epigraph_engine::matching::calibration::MatcherConfig;
+use epigraph_engine::matching::pipeline::{NoUsableVerdict, RunReport};
 use epigraph_engine::matching::verifier::{Verdict, VerifierClient};
 use std::num::NonZeroUsize;
 use uuid::Uuid;
@@ -85,7 +86,8 @@ struct Args {
 
     /// Start no further batch once the run has made this many verifier model
     /// calls (up to 10 pairs each; a call repeated after a rate limit counts
-    /// and can take the run one over). Pairs are taken seed by seed. The run
+    /// and can take the run one over, as can the control question that tells
+    /// whether the model works). Pairs are taken seed by seed. The run
     /// then ends normally. The report says whether the calls reached the cap
     /// (`model_call_cap_reached`) and how many pairs were left (`unasked`, also
     /// on stderr); the seeds of those stay due for the next run.
@@ -128,6 +130,19 @@ struct Args {
     /// exit, seeds not stamped); pass this flag to sweep without probes.
     #[arg(long)]
     no_stance_probe: bool,
+}
+
+/// The report to print, and the error the run ends with after that.
+fn report_of(
+    outcome: anyhow::Result<RunReport>,
+) -> anyhow::Result<(RunReport, Option<NoUsableVerdict>)> {
+    match outcome {
+        Ok(report) => Ok((report, None)),
+        Err(e) => {
+            let none = e.downcast::<NoUsableVerdict>()?;
+            Ok(((*none.report).clone(), Some(none)))
+        }
+    }
 }
 
 #[tokio::main]
@@ -224,7 +239,7 @@ async fn main() -> anyhow::Result<()> {
         .viewer(epigraph_db::visibility::SystemReason::DedupSweep)
         .await
         .map_err(|e| anyhow::anyhow!("maintenance viewer: {e}"))?;
-    let report = sweep_seeds(
+    let outcome = sweep_seeds(
         &pool,
         &mut session,
         &seeds,
@@ -237,7 +252,10 @@ async fn main() -> anyhow::Result<()> {
             max_model_calls: args.max_model_calls.get(),
         },
     )
-    .await?;
+    .await;
+    // A run without a usable verdict has a report too. It is printed, and the
+    // run then fails.
+    let (report, failure) = report_of(outcome)?;
     if !report.unasked_pairs.is_empty() {
         eprintln!(
             "cross_source_sweep: stopped at the cap of {} model calls (--max-model-calls); \
@@ -291,18 +309,16 @@ async fn main() -> anyhow::Result<()> {
             // without touching stored state. NOT an outage alarm: the
             // reranker's pre-LLM query drops pairs that already carry an edge
             // while the pipeline does not, so a re-run over an already-linked
-            // corpus lands a large routine baseline here. A total verifier
-            // outage is a hard error instead (see the engine's
-            // `is_verifier_outage`): `run_pipeline` returns it, so the
-            // run exits nonzero and never reaches the `last_match_scan_at`
-            // stamp above.
+            // corpus lands a large routine baseline here. The alarm is
+            // `no_usable_verdict` below.
             "skipped_no_verdict": report.skipped_no_verdict,
-            // Of those, the pairs the model was asked about and gave no
-            // verdict on, and how many of them it did reply about when asked
-            // about that pair alone. The seeds of the others are left
-            // unstamped, so the next sweep asks again.
-            "unanswered": report.unanswered_pairs.len(),
-            "given_up":   report.given_up_pairs.len(),
+            // Of those, the pairs the model left without a verdict in this
+            // run; how many of them are settled, the model being known to work;
+            // and the pairs an earlier run settled that way, which were not
+            // asked about.
+            "unanswered":      report.unanswered_pairs.len(),
+            "given_up":        report.given_up_pairs.len(),
+            "declined_before": report.declined_before,
             // Verifier model calls, the cap on them, whether they reached it,
             // and the pairs the run did not get to. Those are in no counter
             // above, and their seeds are left unstamped.
@@ -310,13 +326,18 @@ async fn main() -> anyhow::Result<()> {
             "max_model_calls":        args.max_model_calls,
             "model_call_cap_reached": report.model_call_cap_reached,
             "unasked":                report.unasked_pairs.len(),
+            // The model was asked and gave no usable verdict on any pair: the
+            // run exits nonzero and stamped nothing. `control_answered` says
+            // whether the model answered the control question (null: not asked).
+            "no_usable_verdict": failure.is_some(),
+            "control_answered":  report.control_answered,
             "apply":         auto_promote,
             "count_only":    args.count_only,
             "recent":        args.recent,
             "window_secs":   args.recent.then_some(args.window.as_secs()),
         })
     );
-    Ok(())
+    failure.map_or(Ok(()), |none| Err(none.into()))
 }
 
 #[cfg(test)]
@@ -339,6 +360,13 @@ mod tests {
             .to_string();
         assert!(help.contains("--max-model-calls <N>"), "{help}");
         assert!(help.contains("[default: 100]"), "{help}");
+    }
+
+    /// Only a run without a usable verdict has a report beside its error.
+    #[test]
+    fn another_error_is_passed_on() {
+        let err = report_of(Err(anyhow::anyhow!("no database"))).unwrap_err();
+        assert_eq!(err.to_string(), "no database");
     }
 
     /// Link 1 of 2 for "`--count-only` writes no `match_candidates` row":

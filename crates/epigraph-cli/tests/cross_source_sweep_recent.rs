@@ -36,7 +36,10 @@ use epigraph_cli::cross_source_recent::{
     select_due_seeds, select_recent_seeds, sweep_seeds, SweepInputs,
 };
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
-use epigraph_engine::matching::verifier::{Verdict, VerifierClient, VerifyReport};
+use epigraph_engine::matching::pipeline::{NoUsableVerdict, RunReport};
+use epigraph_engine::matching::verifier::{
+    ClaimCheck, ControlReport, Verdict, VerifierClient, VerifyReport,
+};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -559,6 +562,7 @@ async fn the_default_sweep_waits_for_a_claims_embedding(pool: PgPool) {
 /// that do as asked and unanswered: one failed batch among good ones.
 struct PartlyFailingVerifier {
     silent_on: Uuid,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[async_trait]
@@ -573,6 +577,7 @@ impl VerifierClient for PartlyFailingVerifier {
     }
 
     async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let unanswered = pairs
             .iter()
             .copied()
@@ -581,8 +586,6 @@ impl VerifierClient for PartlyFailingVerifier {
         Ok(VerifyReport {
             slots: self.verify(pairs).await?,
             unanswered,
-            silent: vec![],
-            unreadable: false,
             model_calls: 1,
             call_failed: true,
         })
@@ -622,11 +625,15 @@ async fn two_matched_seeds(pool: &PgPool) -> [Uuid; 2] {
     [seeds[0], seeds[1]]
 }
 
-/// Answers about a pair unless it holds `refused`, and about nothing in a batch
-/// that holds one. All pairs in one batch, one model call per batch.
+/// The pairs of each batch a verifier was asked about.
+type Batches = Vec<Vec<(Uuid, Uuid)>>;
+
+/// Answers about a pair unless it holds one of `refused`, and about nothing in a batch
+/// that holds one. Up to ten pairs in a batch, one model call per batch. Keeps
+/// the batches it was asked about.
 struct Refuses {
-    refused: Uuid,
-    asked: Arc<std::sync::Mutex<Vec<usize>>>,
+    refused: Vec<Uuid>,
+    asked: Arc<std::sync::Mutex<Batches>>,
 }
 
 #[async_trait]
@@ -636,8 +643,11 @@ impl VerifierClient for Refuses {
     }
 
     async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
-        self.asked.lock().unwrap().push(pairs.len());
-        if !pairs.iter().any(|&(a, b)| [a, b].contains(&self.refused)) {
+        self.asked.lock().unwrap().push(pairs.to_vec());
+        if !pairs
+            .iter()
+            .any(|(a, b)| self.refused.contains(a) || self.refused.contains(b))
+        {
             return OnePairPerCall.verify_reporting(pairs).await;
         }
         Ok(VerifyReport {
@@ -647,63 +657,268 @@ impl VerifierClient for Refuses {
             ..VerifyReport::default()
         })
     }
+
+    async fn ask_control(&self) -> anyhow::Result<ControlReport> {
+        Ok(ControlReport {
+            answered: true,
+            model_calls: 1,
+        })
+    }
+
+    async fn ask_about_claim(&self, claim: Uuid) -> anyhow::Result<ClaimCheck> {
+        Ok(ClaimCheck {
+            declined: self.refused.contains(&claim),
+            model_calls: 1,
+            call_failed: false,
+        })
+    }
+
+    fn verifier_id(&self) -> Option<String> {
+        Some("refuses".to_string())
+    }
+
+    async fn batches(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Vec<usize>>> {
+        let all: Vec<usize> = (0..pairs.len()).collect();
+        Ok(all.chunks(10).map(<[usize]>::to_vec).collect())
+    }
 }
 
-/// A batch the model declines is asked about pair by pair, so its other pair
-/// gets a verdict. The declined pair is reported, and its seed is finished for
-/// this round like the other one.
+/// One stamping sweep of `seeds` by a [`Refuses`]: the outcome, and the batches
+/// asked about.
+async fn sweep_refusing(
+    pool: &PgPool,
+    seeds: &[Uuid],
+    refused: &[Uuid],
+    max_model_calls: usize,
+) -> (anyhow::Result<RunReport>, Batches) {
+    let scoped = viewer_fixture::scoped_pool(pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
+    let asked = Arc::default();
+    let outcome = sweep_seeds(
+        pool,
+        &mut session,
+        seeds,
+        SweepInputs {
+            cfg: mid_band_config(),
+            verifier: Box::new(Refuses {
+                refused: refused.to_vec(),
+                asked: Arc::clone(&asked),
+            }),
+            auto_promote: false,
+            probe_embedder: None,
+            stamp: true,
+            max_model_calls,
+        },
+    )
+    .await;
+    let asked = asked.lock().unwrap().clone();
+    (outcome, asked)
+}
+
+async fn due(pool: &PgPool) -> Vec<Uuid> {
+    select_recent_seeds(pool, DAY, 200, &served_config().eligibility)
+        .await
+        .expect("select")
+}
+
+/// A batch the model declines is asked about again in parts, so its other pair
+/// gets a verdict. The declined pair is noted. Its seed has no verdict, so it is
+/// finished by the next run, which asks nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_declined_pair_does_not_hold_up_the_others(pool: PgPool) {
     let [refused, _] = two_matched_seeds(&pool).await;
-    let eligibility = served_config().eligibility;
-    let due = || select_recent_seeds(&pool, DAY, 200, &eligibility);
-    let scoped = viewer_fixture::scoped_pool(&pool).await;
-    // The first run ends before either pair was asked about alone.
-    for (cap, finished) in [(1, false), (3, true)] {
-        let seeds = due().await.expect("select");
-        assert_eq!(
-            seeds.len(),
-            2,
-            "both are due before the run capped at {cap}"
-        );
-        let mut session = scoped
-            .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
-            .await
-            .expect("maintenance session");
-        let asked = Arc::default();
-        let report = sweep_seeds(
-            &pool,
-            &mut session,
-            &seeds,
-            SweepInputs {
-                cfg: mid_band_config(),
-                verifier: Box::new(Refuses {
-                    refused,
-                    asked: Arc::clone(&asked),
-                }),
-                auto_promote: true,
-                probe_embedder: None,
-                stamp: true,
-                max_model_calls: cap,
-            },
-        )
-        .await
-        .expect("a refusal is not an outage");
-        let shape = (
-            report.promoted,
-            report.unanswered_pairs.len(),
-            report.given_up_pairs.len(),
-            report.unasked_pairs.len(),
-        );
-        if finished {
-            assert_eq!(*asked.lock().unwrap(), vec![2, 1, 1]);
-            assert_eq!(shape, (1, 1, 1, 0), "{report:?}");
-        } else {
-            assert_eq!(*asked.lock().unwrap(), vec![2]);
-            assert_eq!(shape, (0, 0, 0, 2), "{report:?}");
+    let seeds = due(&pool).await;
+    assert_eq!(seeds.len(), 2, "CALIBRATION: both fresh claims are due");
+    let (outcome, asked) = sweep_refusing(&pool, &seeds, &[refused], 9).await;
+    let report = outcome.expect("one verdict is a result");
+    let sizes: Vec<usize> = asked.iter().map(Vec::len).collect();
+    assert_eq!(sizes, vec![2, 1, 1]);
+    assert_eq!(
+        (report.staged, report.given_up_pairs.len()),
+        (1, 1),
+        "{report:?}"
+    );
+    assert_eq!(due(&pool).await, vec![refused]);
+
+    let (outcome, asked) = sweep_refusing(&pool, &[refused], &[refused], 9).await;
+    let report = outcome.expect("nothing is left to ask");
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(report.declined_before, 1, "{report:?}");
+    assert!(due(&pool).await.is_empty(), "both are finished");
+}
+
+/// A fresh claim with `peers` scanned matches of its own, along `axis`, and an
+/// ordinary one behind it with a single match.
+async fn a_claim_with_many_matches(pool: &PgPool, peers: usize) -> [Uuid; 2] {
+    let mut seeds = Vec::new();
+    for (axis, peers, age) in [(0, peers, "2 hours"), (1, 1, "1 hour")] {
+        for n in 0..=peers {
+            let agent = insert_agent(pool).await;
+            let id = insert_claim(
+                pool,
+                Claim {
+                    paper_doi: &format!("10.1/{axis}-{n}"),
+                    stamped: n > 0,
+                    age,
+                    ..Claim::fresh(agent)
+                },
+            )
+            .await;
+            let mut v = vec!["0"; 1536];
+            v[axis] = "1";
+            sqlx::query("UPDATE claims SET embedding = $2::vector WHERE id = $1")
+                .bind(id)
+                .bind(format!("[{}]", v.join(",")))
+                .execute(pool)
+                .await
+                .expect("embedding");
+            if n == 0 {
+                seeds.push(id);
+            }
         }
-        assert_eq!(due().await.expect("select").is_empty(), finished);
     }
+    [seeds[0], seeds[1]]
+}
+
+/// A claim the model always declines costs a run a few calls, however many
+/// matches it has, and the claim behind it is reached in the same run. The
+/// parts of a declined batch come before the next batch.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declined_claim_leaves_room_for_the_next(pool: PgPool) {
+    let [refused, ordinary] = a_claim_with_many_matches(&pool, 12).await;
+    let seeds = due(&pool).await;
+    assert_eq!(seeds, vec![refused, ordinary], "CALIBRATION: in this order");
+    let (outcome, asked) = sweep_refusing(&pool, &seeds, &[refused], 10).await;
+    let report = outcome.expect("the ordinary claim has its verdict");
+    let sizes: Vec<usize> = asked.iter().map(Vec::len).collect();
+    assert_eq!(sizes, vec![10, 5, 2, 1, 1, 3, 1, 1]);
+    assert_eq!(
+        report.model_calls, 10,
+        "with the control question and the one about the claim"
+    );
+    assert_eq!(
+        (report.staged, report.given_up_pairs.len()),
+        (1, 12),
+        "{report:?}"
+    );
+    assert!(report.unasked_pairs.is_empty(), "{report:?}");
+    assert_eq!(due(&pool).await, vec![refused]);
+
+    let (outcome, asked) = sweep_refusing(&pool, &[refused], &[refused], 10).await;
+    let report = outcome.expect("nothing is left to ask");
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(report.declined_before, 12, "{report:?}");
+    assert!(due(&pool).await.is_empty());
+}
+
+/// Every run makes progress, whatever its cap: also at one call a run, which
+/// leaves none for a question about the claim itself, a declined claim is
+/// finished pair by pair, and the claim behind it is reached.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_run_makes_progress_at_any_cap(pool: PgPool) {
+    let [refused, ordinary] = a_claim_with_many_matches(&pool, 12).await;
+    for cap in 1..=4 {
+        sqlx::query("DELETE FROM match_candidates")
+            .execute(&pool)
+            .await
+            .expect("reset");
+        sqlx::query("UPDATE claims SET last_match_scan_at = NULL WHERE id = ANY($1)")
+            .bind(vec![refused, ordinary])
+            .execute(&pool)
+            .await
+            .expect("reset");
+        let mut runs = 0;
+        loop {
+            let seeds = due(&pool).await;
+            if seeds.is_empty() {
+                break;
+            }
+            runs += 1;
+            let most = if cap == 1 { 13 } else { 5 };
+            assert!(runs <= most, "cap {cap}: {seeds:?} still due");
+            let (outcome, _) = sweep_refusing(&pool, &seeds, &[refused], cap).await;
+            if let Err(e) = outcome {
+                assert!(e.is::<NoUsableVerdict>(), "{e}");
+                assert_eq!(due(&pool).await, seeds, "a failed run stamps nothing");
+            }
+        }
+    }
+}
+
+/// A claim whose matches the model declines is still asked about beside every
+/// other match, however many were declined and in whatever run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn declined_matches_do_not_stop_their_claim(pool: PgPool) {
+    let [claim, _] = a_claim_with_many_matches(&pool, 7).await;
+    let mut declined: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM claims WHERE properties->>'paper_doi' LIKE '10.1/0-%' AND id <> $1",
+    )
+    .bind(claim)
+    .fetch_all(&pool)
+    .await
+    .expect("matches");
+    let ordinary = declined.pop().expect("a match");
+    assert_eq!(declined.len(), 6);
+    let verdict = || async {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT verifier_verdict FROM match_candidates WHERE claim_a = $1 AND claim_b = $2",
+        )
+        .bind(claim.min(ordinary))
+        .bind(claim.max(ordinary))
+        .fetch_optional(&pool)
+        .await
+        .expect("candidate")
+        .flatten()
+    };
+    let contradicts = Some("contradicts".to_string());
+
+    // All at once, in one run or in as many as a low cap takes.
+    for (cap, most) in [(100, 1), (3, 7), (2, 7), (1, 7)] {
+        sqlx::query("DELETE FROM match_candidates")
+            .execute(&pool)
+            .await
+            .expect("reset");
+        for _ in 0..most {
+            let (outcome, _) = sweep_refusing(&pool, &[claim], &declined, cap).await;
+            if verdict().await.is_some() {
+                outcome.expect("a verdict is a result");
+                break;
+            }
+        }
+        assert_eq!(verdict().await, contradicts, "cap {cap}");
+        assert!(
+            !due(&pool).await.contains(&claim),
+            "its verdict finishes the claim, the declined matches beside it or not"
+        );
+    }
+
+    // The ordinary match comes later, when the others are noted.
+    sqlx::query("DELETE FROM match_candidates")
+        .execute(&pool)
+        .await
+        .expect("reset");
+    let embedding = "UPDATE claims SET embedding = \
+        (SELECT embedding FROM claims WHERE id = $2) WHERE id = $1";
+    let place = |of: Uuid| {
+        sqlx::query(embedding)
+            .bind(ordinary)
+            .bind(of)
+            .execute(&pool)
+    };
+    place(Uuid::nil()).await.expect("no embedding");
+    let (outcome, asked) = sweep_refusing(&pool, &[claim], &declined, 100).await;
+    assert!(outcome.expect_err("no verdict").is::<NoUsableVerdict>());
+    let alone = asked.iter().filter(|batch| batch.len() == 1).count();
+    assert_eq!(alone, 6, "each declined match was asked about: {asked:?}");
+    place(claim).await.expect("embedding");
+    let (outcome, asked) = sweep_refusing(&pool, &[claim], &declined, 100).await;
+    let report = outcome.expect("the ordinary match has its verdict");
+    assert_eq!(report.declined_before, 6, "{report:?}");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(verdict().await, contradicts);
 }
 
 /// A partial verifier failure leaves the seed of the unanswered pair due, so
@@ -725,6 +940,7 @@ async fn a_seed_with_an_unanswered_pair_stays_due(pool: PgPool) {
         .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
         .await
         .expect("maintenance session");
+    let calls = Arc::<std::sync::atomic::AtomicUsize>::default();
     let report = sweep_seeds(
         &pool,
         &mut session,
@@ -733,6 +949,7 @@ async fn a_seed_with_an_unanswered_pair_stays_due(pool: PgPool) {
             cfg: mid_band_config(),
             verifier: Box::new(PartlyFailingVerifier {
                 silent_on: unanswered,
+                calls: Arc::clone(&calls),
             }),
             auto_promote: true,
             probe_embedder: None,
@@ -747,6 +964,11 @@ async fn a_seed_with_an_unanswered_pair_stays_due(pool: PgPool) {
         "the answered pair is acted on: {report:?}"
     );
     assert_eq!(report.unanswered_pairs.len(), 1, "{report:?}");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a failed call is not repeated in smaller batches"
+    );
 
     let due = select_recent_seeds(&pool, DAY, 200, &eligibility)
         .await

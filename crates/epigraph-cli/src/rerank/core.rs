@@ -11,6 +11,7 @@
 //!
 //! All share the same batch loop, prompt, and edge-creation helpers.
 
+use epigraph_engine::matching::verifier::ClaimCheck;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -643,8 +644,32 @@ pub async fn find_candidates_from_table(
         .collect())
 }
 
+/// The text and DOI of those of `ids` that are in `scope` now.
+async fn read_claims(
+    pool: &PgPool,
+    scope: ClaimScope,
+    ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, (String, Option<String>)>, sqlx::Error> {
+    Ok(
+        sqlx::query_as::<_, (Uuid, String, Option<String>)>(&format!(
+            "SELECT c.id, c.content, c.properties->>'paper_doi' \
+           FROM claims c WHERE c.id = ANY($1) {}",
+            match scope {
+                ClaimScope::PublicCurrent => format!("AND {}", public_current("c")),
+                ClaimScope::Corpus => String::new(),
+            }
+        ))
+        .bind(ids)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|(id, content, doi)| (id, (content, doi)))
+        .collect(),
+    )
+}
+
 /// The pairs of `batch` whose two claims are in `scope` now, with the text and
-/// DOI read by this query.
+/// DOI read by [`read_claims`].
 async fn read_again(
     pool: &PgPool,
     scope: ClaimScope,
@@ -654,21 +679,7 @@ async fn read_again(
         .iter()
         .flat_map(|p| [p.source_id, p.target_id])
         .collect();
-    let claims: std::collections::HashMap<Uuid, (String, Option<String>)> =
-        sqlx::query_as::<_, (Uuid, String, Option<String>)>(&format!(
-            "SELECT c.id, c.content, c.properties->>'paper_doi' \
-               FROM claims c WHERE c.id = ANY($1) {}",
-            match scope {
-                ClaimScope::PublicCurrent => format!("AND {}", public_current("c")),
-                ClaimScope::Corpus => String::new(),
-            }
-        ))
-        .bind(&ids)
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(|(id, content, doi)| (id, (content, doi)))
-        .collect();
+    let claims = read_claims(pool, scope, &ids).await?;
     Ok(batch
         .iter()
         .filter_map(|p| {
@@ -711,15 +722,7 @@ async fn rerank_inner(
         return Ok(summary);
     }
 
-    // The LLM client factory reads `ENRICHMENT_MODEL` from env. If the caller
-    // supplied an override via `config.model`, propagate it before constructing
-    // the client. (Process-global mutation; library callers in async contexts
-    // should be aware, but the rerank loop is single-shot per process today.)
-    if let Some(ref model) = config.model {
-        std::env::set_var("ENRICHMENT_MODEL", model);
-    }
-
-    let llm = create_llm_client(&config.provider).map_err(|e| RerankError::Llm(e.to_string()))?;
+    let llm = client(config)?;
     let model_name = llm.model_name().to_string();
 
     let num_batches = candidates.len().div_ceil(config.batch_size);
@@ -944,6 +947,111 @@ pub(crate) async fn create_edge(
     .await
 }
 
+fn client(config: &RerankConfig) -> Result<std::sync::Arc<dyn LlmProvider>, RerankError> {
+    // The LLM client factory reads `ENRICHMENT_MODEL` from env. If the caller
+    // supplied an override via `config.model`, propagate it before constructing
+    // the client. (Process-global mutation; library callers in async contexts
+    // should be aware, but the rerank loop is single-shot per process today.)
+    if let Some(ref model) = config.model {
+        std::env::set_var("ENRICHMENT_MODEL", model);
+    }
+    create_llm_client(&config.provider).map_err(|e| RerankError::Llm(e.to_string()))
+}
+
+/// Two pairs of plain facts, one related and one not, that are in no database.
+fn control_pairs() -> [CandidatePair; 2] {
+    let pair = |n: u128, source: &str, target: &str, similarity| CandidatePair {
+        source_id: Uuid::from_u128(2 * n),
+        target_id: Uuid::from_u128(2 * n + 1),
+        source_content: source.into(),
+        target_content: target.into(),
+        source_doi: None,
+        target_doi: None,
+        similarity,
+    };
+    [
+        pair(
+            1,
+            "Water boils at a lower temperature when the surrounding pressure is reduced.",
+            "On a high mountain, where air pressure is low, water boils below 100 degrees Celsius.",
+            0.85,
+        ),
+        pair(
+            2,
+            "Copper conducts electricity better than iron at room temperature.",
+            "The bark of the cork oak grows back after it has been harvested.",
+            0.40,
+        ),
+    ]
+}
+
+/// Ask the model about `pairs` as they are, in the prompt of any other batch and
+/// with one more try after a rate limit. Returns the number of pairs with a
+/// usable verdict, or the reason there is no answer, and the model calls made.
+async fn ask_as_given(
+    llm: &dyn LlmProvider,
+    pairs: &[CandidatePair],
+) -> (Result<usize, DiscardReason>, usize) {
+    let prompt = build_validation_prompt(pairs);
+    let mut calls = 1;
+    let mut answer = llm.complete_json(&prompt).await;
+    if let Err(LlmError::RateLimited { retry_after_secs }) = answer {
+        tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
+        calls += 1;
+        answer = llm.complete_json(&prompt).await;
+    }
+    let usable = match answer {
+        Ok(json) => Ok(interpret_batch_response(pairs, &json).verdicts.len()),
+        Err(e) => {
+            eprintln!("  ERROR asking the control question: {e}");
+            Err(why_no_answer(&e))
+        }
+    };
+    (usable, calls)
+}
+
+fn why_no_answer(e: &LlmError) -> DiscardReason {
+    match e {
+        LlmError::Refusal { .. } => DiscardReason::AnswerRefused,
+        LlmError::MalformedResponse { .. } => DiscardReason::AnswerUnreadable,
+        _ => DiscardReason::BatchCallFailed,
+    }
+}
+
+/// Ask the model about [`control_pairs`]. Returns whether both got a usable
+/// verdict, whatever it says, and the model calls made.
+pub(crate) async fn ask_control(config: &RerankConfig) -> Result<(bool, usize), RerankError> {
+    let llm = client(config)?;
+    let pairs = control_pairs();
+    let (usable, calls) = ask_as_given(&*llm, &pairs).await;
+    Ok((usable == Ok(pairs.len()), calls))
+}
+
+/// Ask the model about `claim` beside a text of [`control_pairs`]. A claim that
+/// is not in the scope is not asked about.
+pub(crate) async fn ask_about_claim(
+    pool: &PgPool,
+    config: &RerankConfig,
+    claim: Uuid,
+) -> Result<ClaimCheck, RerankError> {
+    let read = read_claims(pool, config.scope, &[claim]).await?;
+    let Some((content, doi)) = read.get(&claim).cloned() else {
+        return Ok(ClaimCheck::default());
+    };
+    let [_, mut pair] = control_pairs();
+    pair.source_id = claim;
+    pair.source_content = content;
+    pair.source_doi = doi;
+    let llm = client(config)?;
+    let (usable, model_calls) = ask_as_given(&*llm, &[pair]).await;
+    let call_failed = usable.is_err_and(DiscardReason::is_call_missing);
+    Ok(ClaimCheck {
+        declined: usable != Ok(1) && !call_failed,
+        model_calls,
+        call_failed,
+    })
+}
+
 /// Ask the model about `batch`, with one more try after a rate limit.
 ///
 /// The claims are read just before each send, the second one included, and the
@@ -988,14 +1096,7 @@ async fn ask(
             }
             Err(e) => {
                 eprintln!("  ERROR calling LLM: {e}");
-                return (
-                    pairs,
-                    Err(match e {
-                        LlmError::Refusal { .. } => DiscardReason::AnswerRefused,
-                        LlmError::MalformedResponse { .. } => DiscardReason::AnswerUnreadable,
-                        _ => DiscardReason::BatchCallFailed,
-                    }),
-                );
+                return (pairs, Err(why_no_answer(&e)));
             }
         }
     }

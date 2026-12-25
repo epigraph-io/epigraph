@@ -14,15 +14,18 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use epigraph_crypto::ContentHasher;
 use epigraph_engine::matching::verifier::{
-    Verdict, VerifierClient, VerifyReport, REJECTED_RELATIONSHIP,
+    ClaimCheck, ControlReport, Verdict, VerifierClient, VerifyReport, REJECTED_RELATIONSHIP,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::enrichment::llm_client::create_llm_client;
 use crate::rerank::{
-    candidates::CandidatePair, find_candidates_from_table, prompt::build_validation_prompt,
-    rerank_candidates, ClaimScope, DiscardReason, PerPairVerdict, RerankConfig,
+    candidates::CandidatePair,
+    core::{ask_about_claim, ask_control},
+    find_candidates_from_table,
+    prompt::build_validation_prompt,
+    rerank_candidates, ClaimScope, PerPairVerdict, RerankConfig,
 };
 
 /// Wraps the Phase 7 reranker as a [`VerifierClient`].
@@ -255,22 +258,8 @@ impl VerifierClient for RerankBridgesClient {
             .map_err(|e| anyhow::anyhow!(e))?;
 
         let unanswered = unanswered_pairs(&sent, &summary.per_pair_verdicts);
-        let explained: HashSet<(Uuid, Uuid)> = summary
-            .per_pair_discards
-            .iter()
-            .map(|d| ordered(d.source_id, d.target_id))
-            .collect();
         Ok(VerifyReport {
-            silent: unanswered
-                .iter()
-                .copied()
-                .filter(|&(a, b)| !explained.contains(&ordered(a, b)))
-                .collect(),
             unanswered,
-            unreadable: summary
-                .per_pair_discards
-                .iter()
-                .any(|d| d.reason == DiscardReason::AnswerUnreadable),
             model_calls: summary.model_calls,
             call_failed: summary
                 .per_pair_discards
@@ -278,6 +267,22 @@ impl VerifierClient for RerankBridgesClient {
                 .any(|d| d.reason.is_call_missing()),
             slots: align_verdicts(pairs, summary.per_pair_verdicts),
         })
+    }
+
+    async fn ask_control(&self) -> anyhow::Result<ControlReport> {
+        let (answered, model_calls) = ask_control(&self.config)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(ControlReport {
+            answered,
+            model_calls,
+        })
+    }
+
+    async fn ask_about_claim(&self, claim: Uuid) -> anyhow::Result<ClaimCheck> {
+        ask_about_claim(&self.pool, &self.config, claim)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
     }
 
     /// The provider, the model and the prompt without its pairs.

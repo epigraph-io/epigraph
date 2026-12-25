@@ -11,24 +11,82 @@ mod viewer_fixture;
 
 use std::sync::{Arc, Mutex};
 
+use epigraph_cli::cross_source_recent::{sweep_seeds, SweepInputs};
 use epigraph_cli::matching_client::RerankBridgesClient;
 use epigraph_cli::rerank::candidates::CandidatePair;
 use epigraph_cli::rerank::{
     find_candidates_from_table, rerank_candidates, rerank_candidates_table, rerank_global_join,
     ClaimScope, DiscardReason, RerankConfig,
 };
+use epigraph_engine::matching::calibration::MatcherConfig;
+use epigraph_engine::matching::pipeline::{NoUsableVerdict, RunReport};
 use epigraph_engine::matching::verifier::VerifierClient;
 use epigraph_interfaces::{register_llm_provider, LlmError, LlmProvider};
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture as fixture;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Fault {
     Refused,
     NotJson,
     /// An empty list.
     Nothing,
+    /// The list inside an object.
+    Wrapped,
+    /// `pair_index` counted from 1.
+    FromOne,
+    /// A relationship outside the vocabulary.
+    OtherWords,
+    /// Entries without `valid`.
+    NoValid,
+    /// None: a usable verdict on every pair.
+    Works,
+    /// The same, but prose about any batch with an "odd" claim in it.
+    ProseAboutOdd,
+}
+
+impl Fault {
+    /// The reply to `prompt`.
+    fn reply(self, prompt: &str) -> Result<serde_json::Value, LlmError> {
+        let prose = || {
+            Err(LlmError::MalformedResponse {
+                message: "prose".into(),
+            })
+        };
+        let entry = |index: usize| {
+            serde_json::json!({
+                "pair_index": index, "valid": true, "relationship": "supports",
+                "strength": 0.7, "rationale": "recorded answer"
+            })
+        };
+        let mut entries: Vec<_> = (0..prompt.matches("(cosine similarity:").count())
+            .map(|i| entry(i + usize::from(matches!(self, Self::FromOne))))
+            .collect();
+        match self {
+            Self::Refused => {
+                return Err(LlmError::Refusal {
+                    message: "declined".into(),
+                })
+            }
+            Self::NotJson => return prose(),
+            Self::ProseAboutOdd if prompt.contains("odd") => return prose(),
+            Self::Nothing => entries.clear(),
+            Self::Wrapped => return Ok(serde_json::json!({ "results": entries })),
+            Self::OtherWords => {
+                for e in &mut entries {
+                    e["relationship"] = "related_to".into();
+                }
+            }
+            Self::NoValid => {
+                for e in &mut entries {
+                    e.as_object_mut().unwrap().remove("valid");
+                }
+            }
+            Self::FromOne | Self::Works | Self::ProseAboutOdd => {}
+        }
+        Ok(entries.into())
+    }
 }
 
 #[derive(Default)]
@@ -73,19 +131,8 @@ impl LlmProvider for Recorder {
                 retry_after_secs: 0,
             });
         }
-        match self.fault {
-            Some(Fault::Refused) => {
-                return Err(LlmError::Refusal {
-                    message: "declined".into(),
-                })
-            }
-            Some(Fault::NotJson) => {
-                return Err(LlmError::MalformedResponse {
-                    message: "prose".into(),
-                })
-            }
-            Some(Fault::Nothing) => return Ok(serde_json::json!([])),
-            None => {}
+        if let Some(fault) = self.fault {
+            return fault.reply(prompt);
         }
         Ok(serde_json::json!([{
             "pair_index": 0, "valid": true, "relationship": "supports",
@@ -367,29 +414,23 @@ async fn a_verifier_is_named_after_its_model(pool: PgPool) {
 }
 
 /// A refusal, an answer that is not JSON and an empty list are not failed
-/// calls. Only the empty list says nothing about the pair.
+/// calls: the pair has no verdict, whatever the reason.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_verifier_tells_a_refusal_from_a_failed_call_and_from_silence(pool: PgPool) {
+async fn the_verifier_tells_a_reply_without_a_verdict_from_a_failed_call(pool: PgPool) {
     let c = corpus(&pool).await;
     table_of(&pool, &[c.open]).await;
-    for (fault, silent, reason) in [
-        (Fault::Refused, 0, Some(DiscardReason::AnswerRefused)),
-        (Fault::NotJson, 0, Some(DiscardReason::AnswerUnreadable)),
-        (Fault::Nothing, 1, None),
+    for (fault, reason) in [
+        (Fault::Refused, Some(DiscardReason::AnswerRefused)),
+        (Fault::NotJson, Some(DiscardReason::AnswerUnreadable)),
+        (Fault::Nothing, None),
     ] {
-        let model = Recorder {
-            fault: Some(fault),
-            ..Recorder::default()
-        }
-        .start();
-        let config = model.config();
+        let config = answering(fault).config();
         let report = RerankBridgesClient::with_config(pool.clone(), config.clone())
             .verify_reporting(&[c.open])
             .await
             .unwrap();
         assert!(!report.call_failed, "{reason:?}");
         assert_eq!(report.unanswered.len(), 1, "{reason:?}");
-        assert_eq!(report.silent.len(), silent, "{reason:?}");
 
         let summary = rerank_candidates_table(&pool, "scope_pairs", &config)
             .await
@@ -398,6 +439,201 @@ async fn the_verifier_tells_a_refusal_from_a_failed_call_and_from_silence(pool: 
         assert_eq!(reasons, Vec::from_iter(reason));
         assert_eq!(summary.batches_lost, 1, "{reason:?}");
     }
+}
+
+fn answering(fault: Fault) -> Arc<Recorder> {
+    Recorder {
+        fault: Some(fault),
+        ..Recorder::default()
+    }
+    .start()
+}
+
+/// Every way a model can reply without a usable verdict.
+const FAULTS: [Fault; 7] = [
+    Fault::Refused,
+    Fault::NotJson,
+    Fault::Nothing,
+    Fault::Wrapped,
+    Fault::FromOne,
+    Fault::OtherWords,
+    Fault::NoValid,
+];
+
+/// The control question is answered by a usable verdict on both of its pairs,
+/// and repeated once after a rate limit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_control_question_tells_a_working_model(pool: PgPool) {
+    let ask = |model: Arc<Recorder>| {
+        let client = RerankBridgesClient::with_config(pool.clone(), model.config());
+        async move {
+            let control = client.ask_control().await.unwrap();
+            (control.answered, control.model_calls)
+        }
+    };
+    for fault in FAULTS {
+        assert_eq!(ask(answering(fault)).await, (false, 1), "{fault:?}");
+    }
+    assert_eq!(ask(answering(Fault::Works)).await, (true, 1));
+    assert_eq!(
+        ask(Recorder::register(None)).await,
+        (false, 1),
+        "a verdict on one of the two is not enough"
+    );
+    for (rate_limited_calls, answered) in [(1, true), (2, false)] {
+        let model = Recorder {
+            fault: Some(Fault::Works),
+            rate_limited_calls,
+            ..Recorder::default()
+        }
+        .start();
+        assert_eq!(ask(model).await, (answered, 2));
+    }
+}
+
+/// A question about one claim blames it when the model replies without a usable
+/// verdict, in whatever way, and not when the call fails or the claim is gone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_question_about_one_claim_tells_whether_it_is_declined(pool: PgPool) {
+    let claims = matched_claims(&pool, &["first", "odd"]).await;
+    let ask = |model: Arc<Recorder>, claim| {
+        let client = RerankBridgesClient::with_config(pool.clone(), model.config());
+        async move {
+            let check = client.ask_about_claim(claim).await.unwrap();
+            (check.declined, check.model_calls, check.call_failed)
+        }
+    };
+    for fault in FAULTS {
+        assert_eq!(
+            ask(answering(fault), claims[0]).await,
+            (true, 1, false),
+            "{fault:?}"
+        );
+    }
+    let model = answering(Fault::ProseAboutOdd);
+    assert_eq!(ask(model.clone(), claims[0]).await, (false, 1, false));
+    assert_eq!(ask(model.clone(), claims[1]).await, (true, 1, false));
+    assert!(model.prompts()[1].contains("odd left"));
+    let limited = |rate_limited_calls| {
+        Recorder {
+            fault: Some(Fault::Works),
+            rate_limited_calls,
+            ..Recorder::default()
+        }
+        .start()
+    };
+    assert_eq!(ask(limited(1), claims[0]).await, (false, 2, false));
+    assert_eq!(ask(limited(2), claims[0]).await, (false, 2, true));
+    retire(&pool, claims[0]).await;
+    let silent = answering(Fault::Refused);
+    assert_eq!(ask(silent, claims[0]).await, (false, 0, false));
+}
+
+/// `n` claims, each matched by one claim of another source, all unscanned.
+/// Returns the first of each two.
+async fn matched_claims(pool: &PgPool, names: &[&str]) -> Vec<Uuid> {
+    let mut seeds = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        for end in ["left", "right"] {
+            let content = format!("{name} {end}");
+            // An agent of its own makes the claim's source its own.
+            let (agent, _) = fixture::seed_agent_with_group(pool, &content).await;
+            let id = fixture::seed_public_claim(pool, agent, &content).await;
+            embed(pool, id, 20 + 10 * n, 0.0).await;
+            if end == "left" {
+                seeds.push(id);
+            }
+        }
+    }
+    seeds
+}
+
+/// One stamping sweep of `seeds` with the production verifier on `model`, and
+/// the number of `seeds` still due after it.
+async fn sweep_with(
+    pool: &PgPool,
+    model: &Recorder,
+    seeds: &[Uuid],
+) -> (anyhow::Result<RunReport>, i64) {
+    let calibration =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../calibration.toml");
+    let mut cfg = MatcherConfig::load_from(&calibration).expect("calibration");
+    cfg.bands.high = 0.50;
+    cfg.bands.mid = 0.30;
+    let scoped = fixture::scoped_pool(pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
+    let config = RerankConfig {
+        scope: ClaimScope::Corpus,
+        ..model.config()
+    };
+    let outcome = sweep_seeds(
+        pool,
+        &mut session,
+        seeds,
+        SweepInputs {
+            cfg,
+            verifier: Box::new(RerankBridgesClient::with_config(pool.clone(), config)),
+            auto_promote: false,
+            probe_embedder: None,
+            stamp: true,
+            max_model_calls: 100,
+        },
+    )
+    .await;
+    let due = sqlx::query_scalar(
+        "SELECT count(*) FROM claims WHERE id = ANY($1) AND last_match_scan_at IS NULL",
+    )
+    .bind(seeds)
+    .fetch_one(pool)
+    .await
+    .expect("count");
+    (outcome, due)
+}
+
+/// A model that replies without a usable verdict to everything uses up no claim,
+/// in whatever way it does so: the run fails after one call and the control
+/// question, every seed stays due, and no pair is noted. Once the model works
+/// again, the same seeds are finished.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_model_that_does_not_work_uses_up_no_claim(pool: PgPool) {
+    let seeds = matched_claims(&pool, &["first", "second", "third", "fourth"]).await;
+    for fault in FAULTS {
+        let (outcome, due) = sweep_with(&pool, &answering(fault), &seeds).await;
+        let err = outcome.expect_err("no usable verdict");
+        let report = &err.downcast_ref::<NoUsableVerdict>().expect("kind").report;
+        assert_eq!(report.model_calls, 2, "{fault:?}: {report:?}");
+        assert_eq!(report.control_answered, Some(false), "{fault:?}");
+        assert_eq!(due, 4, "{fault:?}");
+        let noted: i64 = sqlx::query_scalar("SELECT count(*) FROM match_candidates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(noted, 0, "{fault:?}");
+    }
+    let (outcome, due) = sweep_with(&pool, &answering(Fault::Works), &seeds).await;
+    assert_eq!((outcome.expect("sweep").staged, due), (4, 0));
+}
+
+/// A pair the model only ever answers in prose is settled like a declined one:
+/// the others get their verdicts, and the next run finishes its seed without a
+/// call.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_answered_in_prose_is_settled(pool: PgPool) {
+    let seeds = matched_claims(&pool, &["first", "odd", "third"]).await;
+    let model = answering(Fault::ProseAboutOdd);
+    let (outcome, due) = sweep_with(&pool, &model, &seeds).await;
+    let report = outcome.expect("the others have verdicts");
+    assert_eq!((report.staged, report.given_up_pairs.len()), (2, 1));
+    assert_eq!(due, 1, "the odd one, which has no verdict");
+
+    let calls = model.prompts().len();
+    let (outcome, due) = sweep_with(&pool, &model, &seeds).await;
+    let report = outcome.expect("nothing is left to ask");
+    assert_eq!((report.verdicts_reused, report.declined_before), (2, 1));
+    assert_eq!((model.prompts().len(), due), (calls, 0));
 }
 
 /// The claims are read again before the call: a pair whose end was retired

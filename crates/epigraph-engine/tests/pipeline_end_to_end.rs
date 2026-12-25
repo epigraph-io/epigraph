@@ -10,9 +10,9 @@
 use async_trait::async_trait;
 use epigraph_db::repos::match_candidate::MatchCandidateRepo;
 use epigraph_engine::matching::calibration::MatcherConfig;
-use epigraph_engine::matching::pipeline::{run_pipeline, RunInputs, RunReport};
+use epigraph_engine::matching::pipeline::{run_pipeline, NoUsableVerdict, RunInputs, RunReport};
 use epigraph_engine::matching::verifier::{
-    Verdict, VerifierClient, VerifyReport, REJECTED_RELATIONSHIP,
+    ControlReport, Verdict, VerifierClient, VerifyReport, REJECTED_RELATIONSHIP,
 };
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
@@ -965,12 +965,8 @@ async fn a_decided_pair_is_not_sent_to_the_verifier(pool: PgPool) {
 #[derive(Clone, Copy)]
 enum Answer {
     Same,
-    /// Asked, and the reply says nothing about the pair.
-    Silent,
-    /// Asked, and the model declined.
-    Refused,
-    /// Asked, and the reply could not be read.
-    Unreadable,
+    /// Asked, and the reply has no usable verdict on the pair.
+    Declined,
     /// Asked, and no answer came back at all.
     CallFailed,
     /// The verifier itself fails.
@@ -982,6 +978,8 @@ enum Answer {
 struct Scripted {
     script: Vec<Answer>,
     id: Option<&'static str>,
+    /// Whether the control question is answered. It is one model call.
+    control: bool,
     asked: Arc<Mutex<Vec<(Uuid, Uuid)>>>,
 }
 
@@ -1001,21 +999,21 @@ impl VerifierClient for Scripted {
         let answer = self.script.get(call).unwrap_or(&Answer::Same);
         let (slots, unanswered) = match answer {
             Answer::Same => (AlwaysSameVerifier.verify(pairs).await?, vec![]),
-            Answer::Silent | Answer::Refused | Answer::Unreadable | Answer::CallFailed => {
-                (vec![None], pairs.to_vec())
-            }
+            Answer::Declined | Answer::CallFailed => (vec![None], pairs.to_vec()),
             Answer::Error => anyhow::bail!("scripted error"),
         };
         Ok(VerifyReport {
             slots,
-            silent: match answer {
-                Answer::Silent => unanswered.clone(),
-                _ => vec![],
-            },
             unanswered,
-            unreadable: matches!(answer, Answer::Unreadable),
             model_calls: 1,
             call_failed: matches!(answer, Answer::CallFailed),
+        })
+    }
+
+    async fn ask_control(&self) -> anyhow::Result<ControlReport> {
+        Ok(ControlReport {
+            answered: self.control,
+            model_calls: 1,
         })
     }
 
@@ -1058,8 +1056,6 @@ async fn run_scripted(
     run_as(pool, pairs, script, max_model_calls, None, true).await
 }
 
-/// [`run_scripted`] with the verifier's id and the choice between writing edges
-/// and staging.
 async fn run_as(
     pool: &PgPool,
     pairs: &[(Uuid, Uuid)],
@@ -1068,6 +1064,20 @@ async fn run_as(
     id: Option<&'static str>,
     auto_promote: bool,
 ) -> (anyhow::Result<RunReport>, Vec<usize>) {
+    run_on(pool, pairs, script, max_model_calls, id, auto_promote, true).await
+}
+
+/// [`run_scripted`] with the verifier's id, the choice between writing edges and
+/// staging, and whether the control question is answered.
+async fn run_on(
+    pool: &PgPool,
+    pairs: &[(Uuid, Uuid)],
+    script: &[Answer],
+    max_model_calls: usize,
+    id: Option<&'static str>,
+    auto_promote: bool,
+    control: bool,
+) -> (anyhow::Result<RunReport>, Vec<usize>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let inputs = RunInputs {
         seeds: pairs.iter().map(|p| p.0).collect(),
@@ -1075,6 +1085,7 @@ async fn run_as(
         verifier: Box::new(Scripted {
             script: script.to_vec(),
             id,
+            control,
             asked: asked.clone(),
         }),
         auto_promote,
@@ -1151,75 +1162,253 @@ async fn a_run_stops_at_its_cap_on_model_calls(pool: PgPool) {
     assert!(!report.model_call_cap_reached, "{report:?}");
 }
 
-/// Whether the model answered at all is a question about the run, not about a
-/// batch: one answer among silent batches is a result, none is an outage.
-#[sqlx::test(migrations = "../../migrations")]
-async fn silent_batches_are_an_outage_only_when_the_whole_run_is_silent(pool: PgPool) {
-    let pairs = seeds_with_a_peer_each(&pool, 3).await;
-    let silent = [Answer::Silent; 3];
-    let (outcome, asked) = run_scripted(&pool, &pairs, &silent, usize::MAX).await;
-    let err = outcome.expect_err("no answer at all").to_string();
-    assert!(err.contains("sent 3 candidate pair(s)"), "{err}");
-    assert_eq!(asked.len(), 3);
-    assert!(stored(&pool, &pairs).await.is_empty());
+/// The run's error is [`NoUsableVerdict`]; its report.
+fn without_a_verdict(outcome: anyhow::Result<RunReport>) -> RunReport {
+    let err = outcome.expect_err("no usable verdict");
+    let none = err
+        .downcast_ref::<NoUsableVerdict>()
+        .unwrap_or_else(|| panic!("another error: {err}"));
+    (*none.report).clone()
+}
 
-    let one = [Answer::Silent, Answer::Same, Answer::Silent];
-    let (outcome, _) = run_scripted(&pool, &pairs, &one, usize::MAX).await;
-    let report = outcome.expect("one answer is a result");
+/// The indices in `pairs` of the pairs noted as declined.
+async fn noted(pool: &PgPool, pairs: &[(Uuid, Uuid)]) -> Vec<usize> {
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT claim_a, claim_b FROM match_candidates WHERE features ? 'declined_basis'",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("candidates");
+    let mut out: Vec<usize> = rows.iter().map(|p| index_of(pairs, p)).collect();
+    out.sort_unstable();
+    out
+}
+
+/// A run in which the model gave no usable verdict fails, with one pair or with
+/// many. When the control question was answered, the pairs are noted, and the
+/// next run succeeds without asking about them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_without_a_verdict_fails_once_when_the_model_works(pool: PgPool) {
+    let all = seeds_with_a_peer_each(&pool, 4).await;
+    for pairs in [&all[..1], &all[1..]] {
+        let n = pairs.len();
+        let declined = [Answer::Declined; 3];
+        let run = || run_as(&pool, pairs, &declined, usize::MAX, Some("v1"), true);
+
+        let (outcome, asked) = run().await;
+        let report = without_a_verdict(outcome);
+        assert_eq!(asked.len(), n);
+        assert_eq!(report.control_answered, Some(true), "{report:?}");
+        assert_eq!(report.given_up_pairs.len(), n, "{report:?}");
+        assert_eq!(report.skipped_no_verdict, n, "{report:?}");
+
+        let (outcome, asked) = run().await;
+        let report = outcome.expect("nothing is left to ask");
+        assert!(asked.is_empty(), "{asked:?}");
+        assert_eq!(
+            (report.declined_before, report.skipped_no_verdict),
+            (n, n),
+            "{report:?}"
+        );
+        assert_eq!(report.model_calls, 0, "{report:?}");
+        assert!(report.unanswered_pairs.is_empty(), "{report:?}");
+    }
+    assert!(stored(&pool, &all).await.is_empty());
+    assert_eq!(noted(&pool, &all).await, vec![0, 1, 2, 3]);
+    // The note is not a decision.
+    let undecided: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM match_candidates
+         WHERE status = 'pending' AND verifier_verdict IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(undecided, 4);
+}
+
+/// When the control question is not answered either, the run ends there, fails,
+/// and keeps no note, so every run asks again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_model_that_answers_nothing_settles_no_pair(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 3).await;
+    for script in [Answer::Declined, Answer::CallFailed] {
+        for _ in 0..2 {
+            let outcome = run_on(
+                &pool,
+                &pairs,
+                &[script; 3],
+                usize::MAX,
+                Some("v1"),
+                true,
+                false,
+            )
+            .await;
+            let report = without_a_verdict(outcome.0);
+            assert!(report.given_up_pairs.is_empty(), "{report:?}");
+            if matches!(script, Answer::Declined) {
+                assert_eq!(outcome.1, vec![0], "one call and the control");
+                assert_eq!(report.unasked_pairs.len(), 2, "{report:?}");
+                assert_eq!(report.model_calls, 2, "{report:?}");
+            }
+        }
+    }
+    assert!(noted(&pool, &pairs).await.is_empty());
+}
+
+/// A pair without a verdict is settled beside one with a verdict; a pair whose
+/// call failed is not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_with_a_verdict_settles_its_declined_pairs_only(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 3).await;
+    let script = [Answer::Declined, Answer::Same, Answer::CallFailed];
+    let (outcome, _) = run_as(&pool, &pairs, &script, usize::MAX, Some("v1"), true).await;
+    let report = outcome.expect("one verdict is a result");
     assert_eq!(report.promoted, 1, "{report:?}");
     assert_eq!(report.unanswered_pairs.len(), 2, "{report:?}");
-    assert_eq!(report.skipped_no_verdict, 2, "{report:?}");
+    assert_eq!(report.given_up_pairs.len(), 1, "{report:?}");
+    assert_eq!(noted(&pool, &pairs).await, vec![0]);
 }
 
-/// The model answered about the only pair of a run without a usable verdict:
-/// the run succeeds and reports the pair. When the call itself failed, the run
-/// does too.
+/// A verdict does not vouch for the pairs declined after it. The control
+/// question does, and when it is not answered they stay unsettled.
 #[sqlx::test(migrations = "../../migrations")]
-async fn one_unanswered_pair_does_not_fail_the_run_unless_its_call_failed(pool: PgPool) {
-    let pairs = seeds_with_a_peer_each(&pool, 1).await;
-    let (outcome, _) = run_scripted(&pool, &pairs, &[Answer::Silent], usize::MAX).await;
-    let report = outcome.expect("one pair left out is not an outage");
-    assert_eq!(report.unanswered_pairs.len(), 1, "{report:?}");
-    assert_eq!(report.skipped_no_verdict, 1, "{report:?}");
-    assert!(stored(&pool, &pairs).await.is_empty());
-
-    let (outcome, _) = run_scripted(&pool, &pairs, &[Answer::CallFailed], usize::MAX).await;
-    let err = outcome.expect_err("the call failed").to_string();
-    assert!(err.contains("verifier outage"), "{err}");
-}
-
-/// A refusal is an answer about the pairs it was given: they are reported
-/// without a verdict, and a run of refusals succeeds.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_run_of_refusals_is_not_an_outage(pool: PgPool) {
+async fn a_model_that_stops_working_settles_nothing_after_that(pool: PgPool) {
     let pairs = seeds_with_a_peer_each(&pool, 3).await;
-    let (outcome, asked) = run_scripted(&pool, &pairs, &[Answer::Refused; 3], usize::MAX).await;
-    let report = outcome.expect("the model was reached");
-    assert_eq!(asked.len(), 3);
-    assert_eq!(report.unanswered_pairs.len(), 3, "{report:?}");
-    assert_eq!(report.given_up_pairs.len(), 3, "{report:?}");
-    assert_eq!(report.skipped_no_verdict, 3, "{report:?}");
-    assert!(stored(&pool, &pairs).await.is_empty());
-}
-
-/// A reply that cannot be read settles its pair only in a run in which another
-/// answer could be. A failed call settles nothing.
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_unreadable_reply_settles_a_pair_only_beside_a_readable_one(pool: PgPool) {
-    let pairs = seeds_with_a_peer_each(&pool, 3).await;
-    let nothing_else = [Answer::Unreadable; 3];
-    let beside = [Answer::Unreadable, Answer::Same, Answer::CallFailed];
-    for (script, unanswered, given_up) in [(nothing_else, 3, vec![]), (beside, 2, vec![0])] {
-        let (outcome, _) = run_scripted(&pool, &pairs, &script, usize::MAX).await;
-        let report = outcome.expect("not an outage");
-        assert_eq!(report.unanswered_pairs.len(), unanswered, "{report:?}");
-        let settled: Vec<usize> = report
-            .given_up_pairs
-            .iter()
-            .map(|p| index_of(&pairs, p))
-            .collect();
-        assert_eq!(settled, given_up, "{report:?}");
+    let script = [Answer::Same, Answer::Declined, Answer::Declined];
+    for (control, settled) in [(false, vec![]), (true, vec![1, 2])] {
+        sqlx::query("DELETE FROM match_candidates")
+            .execute(&pool)
+            .await
+            .expect("reset");
+        sqlx::query("DELETE FROM edges")
+            .execute(&pool)
+            .await
+            .expect("reset");
+        let (outcome, _) = run_on(
+            &pool,
+            &pairs,
+            &script,
+            usize::MAX,
+            Some("v1"),
+            false,
+            control,
+        )
+        .await;
+        let report = outcome.expect("one verdict is a result");
+        assert_eq!(report.unanswered_pairs.len(), 2, "{report:?}");
+        assert_eq!(report.control_answered, Some(control), "{report:?}");
+        assert_eq!(noted(&pool, &pairs).await, settled, "{report:?}");
     }
+}
+
+/// The one pair left of a run whose other verdicts are stored is settled by the
+/// control question, without failing the run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_last_pair_beside_stored_verdicts_is_settled(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 3).await;
+    let (outcome, _) = run_as(&pool, &pairs, &[], 2, Some("v1"), false).await;
+    assert_eq!(outcome.expect("first run").staged, 2);
+    for control in [false, true] {
+        let script = [Answer::Declined];
+        let (outcome, asked) = run_on(&pool, &pairs, &script, 9, Some("v1"), false, control).await;
+        assert_eq!(asked, vec![2]);
+        if !control {
+            let report = without_a_verdict(outcome);
+            assert!(report.given_up_pairs.is_empty(), "{report:?}");
+            continue;
+        }
+        let report = outcome.expect("the model works");
+        assert_eq!(report.verdicts_reused, 2, "{report:?}");
+        assert_eq!(report.given_up_pairs.len(), 1, "{report:?}");
+    }
+    let (outcome, asked) = run_as(&pool, &pairs, &[], 9, Some("v1"), false).await;
+    assert_eq!(outcome.expect("last run").declined_before, 1);
+    assert!(asked.is_empty(), "{asked:?}");
+}
+
+/// The note on a declined pair is no verdict: it leaves the candidate's status
+/// and verdict as they are. It holds for the verifier and the two texts, and the
+/// next verdict removes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declined_pair_is_asked_again_when_its_text_or_the_verifier_changes(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 2).await;
+    let candidate = |i: usize| {
+        let (a, b) = pairs[i];
+        let pool = pool.clone();
+        async move {
+            let row: (Uuid, String, Option<String>) = sqlx::query_as(
+                "SELECT id, status, verifier_verdict FROM match_candidates
+                 WHERE claim_a = $1 AND claim_b = $2",
+            )
+            .bind(a.min(b))
+            .bind(a.max(b))
+            .fetch_one(&pool)
+            .await
+            .expect("candidate");
+            row
+        }
+    };
+    let (a, b) = pairs[1];
+    let repo = MatchCandidateRepo::new(pool.clone());
+    let features = serde_json::json!({ "score": 0.1 });
+    repo.upsert(
+        a.min(b),
+        a.max(b),
+        0.1,
+        features,
+        "rejected",
+        None,
+        Some("distinct"),
+        Some("earlier"),
+    )
+    .await
+    .expect("an earlier verdict");
+    let run = |script: &'static [Answer], id| run_as(&pool, &pairs, script, 9, Some(id), false);
+    let both = &[Answer::Declined, Answer::Declined];
+
+    let (outcome, _) = run(both, "v1").await;
+    without_a_verdict(outcome);
+    let (id, status, verdict) = candidate(0).await;
+    assert_eq!((status.as_str(), verdict), ("pending", None));
+    let row = repo.get(id).await.expect("row");
+    assert!(row.features["score"].is_number(), "{}", row.features);
+    assert!(row.features.get("declined_basis").is_none());
+    let (id, status, verdict) = candidate(1).await;
+    assert_eq!(
+        (status.as_str(), verdict.as_deref()),
+        ("rejected", Some("distinct"))
+    );
+    assert_eq!(repo.get(id).await.expect("row").score, 0.1);
+
+    // Either end reworded.
+    for end in [pairs[0].0, pairs[0].1] {
+        sqlx::query("UPDATE claims SET content = content || ' (reworded)' WHERE id = $1")
+            .bind(end)
+            .execute(&pool)
+            .await
+            .expect("reword");
+        let (outcome, asked) = run(both, "v1").await;
+        without_a_verdict(outcome);
+        assert_eq!(asked, vec![0]);
+    }
+
+    let (outcome, asked) = run(&[], "v2").await;
+    assert_eq!(outcome.expect("another verifier").staged, 2);
+    assert_eq!(asked, vec![0, 1]);
+    assert!(noted(&pool, &pairs).await.is_empty());
+
+    // A decided candidate is left alone.
+    repo.set_status(id, "rejected", None).await.expect("decide");
+    repo.note_declined(
+        (a.min(b), a.max(b)),
+        0.4,
+        serde_json::json!({}),
+        Uuid::new_v4(),
+        "d",
+    )
+    .await
+    .expect("note");
+    assert!(noted(&pool, &pairs).await.is_empty());
 }
 
 /// A pair is asked about once per verifier and text: a run goes on where the
@@ -1315,8 +1504,8 @@ async fn the_order_within_a_seed_changes_from_run_to_run(pool: PgPool) {
     let pairs: Vec<(Uuid, Uuid)> = ends[1..].iter().map(|&peer| (ends[0], peer)).collect();
     let mut first = std::collections::HashSet::new();
     for _ in 0..40 {
-        let (outcome, asked) = run_scripted(&pool, &pairs, &[Answer::Refused], 1).await;
-        outcome.expect("pipeline");
+        let (outcome, asked) = run_scripted(&pool, &pairs, &[Answer::Declined], 1).await;
+        without_a_verdict(outcome);
         first.extend(asked);
     }
     assert_eq!(first.len(), 3, "each pair came first at least once");

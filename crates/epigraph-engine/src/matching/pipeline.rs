@@ -16,7 +16,7 @@ use crate::matching::calibration::MatcherConfig;
 use crate::matching::policy::{ActOutcome, Policy, PolicyAction, VerdictBasis};
 use crate::matching::scorer::{score_pair, MatchFeatures};
 use crate::matching::verifier::{
-    is_verifier_outage, map_relationship, MatchVerdict, Verdict, VerifierClient, VerifyReport,
+    map_relationship, MatchVerdict, Verdict, VerifierClient, VerifyReport,
 };
 use epigraph_crypto::ContentHasher;
 use epigraph_db::repos::match_candidate::{MatchCandidateRepo, OpenVerdict};
@@ -39,9 +39,17 @@ pub struct RunInputs {
     pub probe_embedder: Option<Arc<dyn EmbeddingService>>,
     /// No batch is started once the verifier has made this many model calls
     /// ([`VerifyReport::model_calls`]). A call repeated after a rate limit
-    /// counts, so the last batch can take the run one over.
+    /// counts, so the last batch can take the run one over, and so can the
+    /// control question ([`VerifierClient::ask_control`]) after it.
     pub max_model_calls: usize,
 }
+
+/// Declined pairs of a claim without a verdict in the run after which the
+/// verifier is asked about the claim itself
+/// ([`VerifierClient::ask_about_claim`]). If it declines that too, the claim's
+/// other pairs are settled without asking. Otherwise they are asked about like
+/// any other pair, however many of them were declined.
+const DECLINES_BEFORE_CHECK: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct RunReport {
@@ -89,18 +97,27 @@ pub struct RunReport {
     /// structural `decomposes_to` / `section_follows` pairs land here as a
     /// matter of course. A rise here means "fewer pairs got a fresh answer",
     /// which is consistent with both a verifier problem and an already-linked
-    /// corpus; this counter cannot tell them apart. Total verifier silence is
-    /// alarmed at the seam that *can* tell them apart — see
-    /// [`is_verifier_outage`].
+    /// corpus; this counter cannot tell them apart. A run in which the model was
+    /// asked and gave no verdict at all is an error instead — see
+    /// [`NoUsableVerdict`].
     pub skipped_no_verdict: usize,
-    /// The pairs among those that WERE sent to the model and got no usable
-    /// answer ([`VerifyReport::unanswered`]), alone or in a call that failed.
+    /// Of those, the pairs left without a verdict by the model in this run: their
+    /// call failed, or it replied without one even when asked about the pair
+    /// alone, or when asked about one of its claims on its own.
     pub unanswered_pairs: Vec<(Uuid, Uuid)>,
-    /// The pairs among those that the model replied about, alone, without a
-    /// verdict. They do not keep their seeds due: they are asked about again
-    /// when the seeds are next swept. The seeds of the other unanswered pairs
-    /// stay due.
+    /// The pairs among those that are settled: the model replied without a
+    /// verdict, and it is known to have worked, by a later verdict of this run
+    /// or by its answer to the control question. They are
+    /// noted on their candidates (`MatchCandidateRepo::note_declined`) and not
+    /// asked about again while the verifier and both texts are the same.
     pub given_up_pairs: Vec<(Uuid, Uuid)>,
+    /// Pairs of `skipped_no_verdict` not asked about because an earlier run
+    /// noted them.
+    pub declined_before: usize,
+    /// The claims with a verdict on some pair in this run, given or reused.
+    pub claims_with_verdict: HashSet<Uuid>,
+    /// Whether the control question was answered, when the run last asked it.
+    pub control_answered: Option<bool>,
     /// Pairs left when the run reached [`RunInputs::max_model_calls`]; empty
     /// when it did not. They are in none of the other outcome counters, and
     /// their seeds stay due.
@@ -129,12 +146,54 @@ pub struct RunReport {
     pub probe_only_routed: usize,
 }
 
+/// The model was asked about pairs of this run and gave a usable verdict on none
+/// of them. "No matches" would be the wrong reading, so the run is an error and
+/// its seeds stay due, whether it had one pair or many.
+///
+/// It is not an error when the run also used stored verdicts, no call failed and
+/// the control question was answered: then the model works, and only the pairs
+/// left over have no verdict.
+///
+/// A pair the model always declines fails one run, not every run. If the control
+/// question was answered, the pair is noted ([`RunReport::given_up_pairs`]), and
+/// the next run finishes its seeds without asking. If it was not, nothing is
+/// noted, and every run fails until the model works again.
+#[derive(Debug)]
+pub struct NoUsableVerdict {
+    pub report: Box<RunReport>,
+}
+
+impl std::fmt::Display for NoUsableVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "verifier outage: the model gave no usable verdict on any pair of this run \
+             ({} model call(s), {} pair(s) without a verdict, {} not reached; control \
+             question {}). This is not \"no matches\": the seeds stay due.",
+            self.report.model_calls,
+            self.report.unanswered_pairs.len(),
+            self.report.unasked_pairs.len(),
+            match self.report.control_answered {
+                Some(true) => "answered",
+                Some(false) => "not answered",
+                None => "not asked",
+            }
+        )
+    }
+}
+
+impl std::error::Error for NoUsableVerdict {}
+
 /// Run the matcher over `inputs.seeds`. The blockers and the pair scorer
 /// (`score_pair`) read on `session`, a maintenance session: its privileged
 /// connection and the bypass viewer minted for it, together, so the corpus-wide
 /// sweep's reads never run a viewer on a raw pool (which admits public rows only
 /// under row security, whatever the viewer says). `pool` carries the source-key
 /// derivation, the candidate repository and the policy's writes.
+///
+/// # Errors
+/// A read or write failing, the verifier itself failing, or
+/// [`NoUsableVerdict`].
 pub async fn run_pipeline(
     pool: &PgPool,
     session: &mut MaintenanceSession<'_>,
@@ -221,9 +280,8 @@ pub async fn run_pipeline(
     // (`MatchCandidateRepo::upsert`), so the answer could change nothing.
     let ordered = |(a, b): (Uuid, Uuid)| if a < b { (a, b) } else { (b, a) };
     let keys: Vec<(Uuid, Uuid)> = mid_pairs.iter().copied().map(ordered).collect();
-    let decided = MatchCandidateRepo::new(pool.clone())
-        .decided_pairs(&keys)
-        .await?;
+    let candidates = MatchCandidateRepo::new(pool.clone());
+    let decided = candidates.decided_pairs(&keys).await?;
     let mut undecided: Vec<((Uuid, Uuid), MatchFeatures)> = mid_pairs
         .into_iter()
         .zip(mid_features)
@@ -285,34 +343,39 @@ pub async fn run_pipeline(
     let mut unasked_pairs = Vec::new();
     let mut model_calls = 0usize;
     let mut answered = 0usize;
-    let mut silent: HashSet<(Uuid, Uuid)> = HashSet::new();
     let mut call_failed = false;
     let mut batches = if mid_pairs.is_empty() {
         Vec::new()
     } else {
         inputs.verifier.batches(&mid_pairs).await?
     };
-    // A pair that has its verdict is not asked about.
+    let keys: Vec<(Uuid, Uuid)> = mid_pairs.iter().copied().map(ordered).collect();
+    let mut standing = Standing::default();
+    // A pair that has its verdict is not asked about, nor is one the verifier
+    // declined when it was asked the same.
     let mut verdicts_reused = 0usize;
+    let mut declined_before = 0usize;
     if digests.iter().any(Option::is_some) {
-        let keys: Vec<(Uuid, Uuid)> = mid_pairs.iter().copied().map(ordered).collect();
-        let stored = MatchCandidateRepo::new(pool.clone())
-            .open_verdicts(&keys)
-            .await?;
+        let stored = candidates.open_verdicts(&keys).await?;
+        let declined = candidates.declined(&keys).await?;
         let mut to_ask = Vec::new();
         for i in batches.iter().flatten().copied() {
+            let digest = digests[i].as_deref();
             let known = stored
                 .get(&keys[i])
-                .and_then(|open| stored_verdict(keys[i], open, digests[i].as_deref()));
-            match known {
-                Some(verdict) => {
-                    dispatch.act(i, verdict, &mut tally).await?;
-                    verdicts_reused += 1;
-                }
-                None => to_ask.push(i),
+                .and_then(|open| stored_verdict(keys[i], open, digest));
+            if let Some(verdict) = known {
+                dispatch.act(i, verdict, &mut tally).await?;
+                standing.verdict(keys[i]);
+                verdicts_reused += 1;
+            } else if digest.is_some() && declined.get(&keys[i]).map(String::as_str) == digest {
+                standing.declined(keys[i]);
+                declined_before += 1;
+            } else {
+                to_ask.push(i);
             }
         }
-        if verdicts_reused > 0 {
+        if verdicts_reused + declined_before > 0 {
             let left: Vec<(Uuid, Uuid)> = to_ask.iter().map(|&i| mid_pairs[i]).collect();
             batches = inputs
                 .verifier
@@ -327,25 +390,63 @@ pub async fn run_pipeline(
     let in_a_batch: usize = batches.iter().map(Vec::len).sum();
     skipped_no_verdict += mid_pairs.len() - verdicts_reused - in_a_batch;
     let mut queue: VecDeque<Vec<usize>> = batches.into();
-    let mut sent: HashSet<(Uuid, Uuid)> = HashSet::new();
-    let mut no_verdict_alone: Vec<((Uuid, Uuid), bool)> = Vec::new();
-    while let Some(batch) = queue.pop_front() {
-        let batch_pairs: Vec<(Uuid, Uuid)> = batch.iter().map(|&i| mid_pairs[i]).collect();
-        if model_calls >= inputs.max_model_calls {
-            unasked_pairs.extend(batch_pairs);
+    let mut control_answered = None;
+    let mut no_verdict_in_reply = false;
+    let mut settled_one = false;
+    let mut given_up_pairs = Vec::new();
+    // Pairs to settle once the model is known to have worked after them.
+    let mut unproven: Vec<usize> = Vec::new();
+    while let Some(asked_for) = queue.pop_front() {
+        let mut batch = Vec::with_capacity(asked_for.len());
+        for i in asked_for {
+            // A pair is declined because of one of its two texts, and nothing
+            // tells which. So a claim with several declined pairs is asked about
+            // on its own, and only that answer says something about its other
+            // pairs. One call is kept back, for a pair.
+            let (a, b) = keys[i];
+            for claim in [a, b] {
+                if standing.is_in_doubt(claim)
+                    && control_answered != Some(false)
+                    && inputs.max_model_calls.saturating_sub(model_calls) > 1
+                {
+                    let check = inputs.verifier.ask_about_claim(claim).await?;
+                    model_calls += check.model_calls;
+                    call_failed |= check.call_failed;
+                    no_verdict_in_reply |= check.declined;
+                    standing.checked.insert(claim, check.declined);
+                }
+            }
+            if standing.is_declined(a) || standing.is_declined(b) {
+                settled_one = true;
+                skipped_no_verdict += 1;
+                unproven.push(i);
+            } else {
+                batch.push(i);
+            }
+        }
+        if batch.is_empty() {
             continue;
         }
+        if model_calls >= inputs.max_model_calls || control_answered == Some(false) {
+            unasked_pairs.extend(batch.iter().map(|&i| mid_pairs[i]));
+            continue;
+        }
+        // Every run settles a pair at least, however low its cap: until it has,
+        // a batch is no larger than the calls left can take down to one pair.
+        if !settled_one {
+            let fits = largest_batch_for(inputs.max_model_calls - model_calls);
+            if batch.len() > fits {
+                queue.push_front(batch.split_off(fits));
+            }
+        }
+        let batch_pairs: Vec<(Uuid, Uuid)> = batch.iter().map(|&i| mid_pairs[i]).collect();
         let VerifyReport {
             slots: verdicts,
             unanswered,
-            silent: passed_over,
-            unreadable,
             model_calls: calls,
             call_failed: failed,
         } = inputs.verifier.verify_reporting(&batch_pairs).await?;
         model_calls += calls;
-        call_failed |= failed;
-        sent.extend(batch_pairs.iter().copied().map(ordered));
         if verdicts.len() != batch_pairs.len() {
             anyhow::bail!(
                 "verifier returned {} verdict slots for {} pairs — alignment violated",
@@ -353,59 +454,89 @@ pub async fn run_pipeline(
                 batch_pairs.len()
             );
         }
-        // The last reply about a pair is the one that counts.
         let left_out: HashSet<(Uuid, Uuid)> = unanswered.iter().copied().map(ordered).collect();
-        silent.retain(|pair| !left_out.contains(pair));
-        silent.extend(passed_over.into_iter().map(ordered));
-        // A pair that the reply to a batch leaves without a verdict is asked
-        // about once more, alone: what kept it from having one may be another
-        // pair of the batch. A failed call is not repeated.
-        let ask_again = batch.len() > 1 && !failed;
-        if !ask_again {
-            if !failed {
-                no_verdict_alone.extend(unanswered.iter().map(|&pair| (pair, unreadable)));
-            }
-            unanswered_pairs.extend(unanswered);
-        }
+        let asked_alone = batch.len() == 1;
         let mut again = Vec::new();
+        let mut verdict_in_reply = false;
         for (i, slot) in batch.into_iter().zip(verdicts) {
             // No answer is not a verdict. Skip the pair completely: no upsert,
             // no `patch_verdict`, no edge. Whatever a previous run stored stays
-            // stored. Writing anything here is the defect — the placeholder
+            // stored. Writing a verdict here is the defect — the placeholder
             // that used to arrive in this slot mapped to `Distinct` and
             // overwrote real verdicts with `distinct`, which #382 then makes
             // permanently un-promotable.
             match slot {
                 Some(verdict) => {
                     answered += 1;
+                    verdict_in_reply = true;
                     dispatch.act(i, verdict, &mut tally).await?;
+                    standing.verdict(keys[i]);
                 }
-                None if ask_again && left_out.contains(&ordered(mid_pairs[i])) => again.push(i),
+                None if left_out.contains(&keys[i]) => again.push(i),
                 None => skipped_no_verdict += 1,
             }
         }
-        // Next in line, so that a run that stops at its cap has finished its
-        // first seeds.
-        for i in again.into_iter().rev() {
-            queue.push_front(vec![i]);
+        settled_one |= verdict_in_reply;
+        if failed {
+            // A failed call says nothing about its pairs and is not repeated.
+            call_failed = true;
+            skipped_no_verdict += again.len();
+            unanswered_pairs.extend(again.iter().map(|&i| mid_pairs[i]));
+            continue;
+        }
+        no_verdict_in_reply |= !again.is_empty();
+        // What kept a pair from having a verdict may be another pair of its
+        // batch, so it is asked about again in a smaller one: the pairs a reply
+        // left out together, those of a reply without any verdict in halves.
+        // They are next in line, so that a run that stops at its cap has
+        // finished its first seeds.
+        if asked_alone {
+            for i in again {
+                settled_one = true;
+                skipped_no_verdict += 1;
+                standing.declined(keys[i]);
+                unproven.push(i);
+            }
+        } else if verdict_in_reply || again.len() < 2 {
+            push_next(&mut queue, again);
+        } else {
+            let second = again.split_off(again.len() / 2);
+            push_next(&mut queue, second);
+            push_next(&mut queue, again);
+        }
+        // A model that has given no verdict yet is tried on the control pairs at
+        // its first reply without one, so that a run on a model that does not
+        // work ends there.
+        let mut works = verdict_in_reply;
+        if !works && answered == 0 && control_answered.is_none() && no_verdict_in_reply {
+            let control = inputs.verifier.ask_control().await?;
+            model_calls += control.model_calls;
+            control_answered = Some(control.answered);
+            works = control.answered;
+        }
+        if works {
+            for i in unproven.drain(..) {
+                dispatch.give_up(&candidates, run_id, i).await?;
+                given_up_pairs.push(mid_pairs[i]);
+            }
         }
     }
-    if is_verifier_outage(answered, silent.len(), call_failed) {
-        anyhow::bail!(
-            "verifier outage: the reranker sent {} candidate pair(s) to the model and got \
-             a usable answer for none of them. Refusing to report this as \"no matches\": \
-             the seeds stay due.",
-            sent.len()
-        );
+    if !unproven.is_empty() && control_answered != Some(false) {
+        let control = inputs.verifier.ask_control().await?;
+        model_calls += control.model_calls;
+        control_answered = Some(control.answered);
+        if control.answered {
+            for i in unproven.drain(..) {
+                dispatch.give_up(&candidates, run_id, i).await?;
+                given_up_pairs.push(mid_pairs[i]);
+            }
+        }
     }
-    // A pair without a verdict even when asked about alone is given up for this
-    // round. A reply that could not be read counts only in a run in which the
-    // model was heard at least once.
-    let given_up_pairs: Vec<(Uuid, Uuid)> = no_verdict_alone
-        .into_iter()
-        .filter(|&(_, unreadable)| answered > 0 || !unreadable)
-        .map(|(pair, _)| pair)
-        .collect();
+    unanswered_pairs.extend(&given_up_pairs);
+    unanswered_pairs.extend(unproven.iter().map(|&i| mid_pairs[i]));
+    let no_usable_verdict = answered == 0
+        && (call_failed
+            || no_verdict_in_reply && (verdicts_reused == 0 || control_answered != Some(true)));
 
     let promoted = tally.promoted;
     rejected += tally.rejected;
@@ -421,7 +552,7 @@ pub async fn run_pipeline(
         (0usize, promoted)
     };
 
-    Ok(RunReport {
+    let report = RunReport {
         run_id,
         retrieved_pairs: block_stats.retrieved,
         ineligible_dropped: block_stats.ineligible_dropped,
@@ -437,6 +568,9 @@ pub async fn run_pipeline(
         skipped_no_verdict,
         unanswered_pairs,
         given_up_pairs,
+        declined_before,
+        claims_with_verdict: standing.with_verdict,
+        control_answered,
         unasked_pairs,
         model_calls,
         model_call_cap_reached: model_calls >= inputs.max_model_calls,
@@ -446,7 +580,66 @@ pub async fn run_pipeline(
         probe_only_pairs: block_stats.probe_only,
         probe_only_kept: block_stats.probe_only_kept,
         probe_only_routed,
-    })
+    };
+    if no_usable_verdict {
+        return Err(NoUsableVerdict {
+            report: Box::new(report),
+        }
+        .into());
+    }
+    Ok(report)
+}
+
+fn push_next(queue: &mut VecDeque<Vec<usize>>, batch: Vec<usize>) {
+    if !batch.is_empty() {
+        queue.push_front(batch);
+    }
+}
+
+/// The most pairs a batch may have for `calls` model calls to take it down to
+/// one pair by halves, the control question included: `n` pairs take
+/// `2 + log2(n)` calls. One pair is always asked about.
+fn largest_batch_for(calls: usize) -> usize {
+    u32::try_from(calls.saturating_sub(1))
+        .ok()
+        .and_then(|halvings| 1usize.checked_shl(halvings))
+        .map_or(usize::MAX, |n| (n - 1).max(1))
+}
+
+/// What a run knows about its claims, from the stored verdicts and notes and
+/// from its own calls.
+#[derive(Default)]
+struct Standing {
+    with_verdict: HashSet<Uuid>,
+    /// Declined pairs per claim. A pair counts for both of its claims, so this
+    /// is a reason to ask about a claim, and says nothing about it.
+    declines: HashMap<Uuid, usize>,
+    /// The claims asked about on their own, and whether the verifier declined.
+    checked: HashMap<Uuid, bool>,
+}
+
+impl Standing {
+    fn verdict(&mut self, (a, b): (Uuid, Uuid)) {
+        self.with_verdict.extend([a, b]);
+    }
+
+    fn declined(&mut self, (a, b): (Uuid, Uuid)) {
+        for claim in [a, b] {
+            *self.declines.entry(claim).or_default() += 1;
+        }
+    }
+
+    fn is_in_doubt(&self, claim: Uuid) -> bool {
+        self.declines.get(&claim).copied().unwrap_or(0) >= DECLINES_BEFORE_CHECK
+            && !self.with_verdict.contains(&claim)
+            && !self.checked.contains_key(&claim)
+    }
+
+    /// The verifier declined the claim itself, so it would decline any pair with
+    /// it. A verdict on one of its pairs says otherwise.
+    fn is_declined(&self, claim: Uuid) -> bool {
+        self.checked.get(&claim) == Some(&true) && !self.with_verdict.contains(&claim)
+    }
 }
 
 /// What became of the verdicts acted on.
@@ -466,6 +659,29 @@ struct Dispatch<'a> {
 }
 
 impl Dispatch<'_> {
+    /// Note on the pair's candidate that the verifier declined it.
+    async fn give_up(
+        &self,
+        candidates: &MatchCandidateRepo,
+        run_id: Uuid,
+        i: usize,
+    ) -> anyhow::Result<()> {
+        if let Some(digest) = &self.digests[i] {
+            let (a, b) = self.pairs[i];
+            let f = &self.features[i];
+            candidates
+                .note_declined(
+                    (a.min(b), a.max(b)),
+                    f.score,
+                    serde_json::to_value(f)?,
+                    run_id,
+                    digest,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn act(&self, i: usize, verdict: Verdict, tally: &mut Tally) -> anyhow::Result<()> {
         let (action, counter) = match map_relationship(&verdict.relationship, verdict.strength) {
             MatchVerdict::Same | MatchVerdict::Paraphrase => {
@@ -516,4 +732,44 @@ fn stored_verdict(
         strength: basis.strength,
         rationale: open.rationale.clone().unwrap_or_default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever the cap, the first batch can be taken down to one pair within
+    /// it: the batch, the control question, and one call per halving.
+    #[test]
+    fn the_first_batch_fits_the_calls_left() {
+        for (calls, pairs) in [(1, 1), (2, 1), (3, 3), (4, 7), (5, 15)] {
+            assert_eq!(largest_batch_for(calls), pairs, "{calls} calls");
+            if calls > 1 {
+                let halvings = usize::BITS - 1 - pairs.leading_zeros();
+                assert!(2 + halvings as usize <= calls);
+            }
+        }
+        assert_eq!(largest_batch_for(usize::MAX), usize::MAX);
+    }
+
+    /// Declined pairs put a claim in doubt and never settle it. The answer about
+    /// the claim itself does, unless one of its pairs has a verdict.
+    #[test]
+    fn only_the_answer_about_a_claim_settles_it() {
+        let claim = Uuid::new_v4();
+        let mut standing = Standing::default();
+        for _ in 0..DECLINES_BEFORE_CHECK {
+            assert!(!standing.is_in_doubt(claim));
+            standing.declined((Uuid::new_v4(), claim));
+        }
+        assert!(standing.is_in_doubt(claim));
+        assert!(!standing.is_declined(claim));
+        for declined in [false, true] {
+            standing.checked.insert(claim, declined);
+            assert!(!standing.is_in_doubt(claim));
+            assert_eq!(standing.is_declined(claim), declined);
+        }
+        standing.verdict((claim, Uuid::new_v4()));
+        assert!(!standing.is_declined(claim));
+    }
 }
