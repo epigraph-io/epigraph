@@ -682,20 +682,19 @@ pub async fn decide_candidate(
             )
             .await
             .map_err(|e| {
-                // Migration 482's coded refusal (`LNK01`, 403): the source claim's
-                // group owns the edge and the decider does not write for it.
-                if epigraph_db::refusal_codes::route_code(&e).is_some() {
-                    return ApiError::from(e);
-                }
                 // A pair with a group-private side, and a caller who reads both
                 // claims but does not write for the group that owns the edge:
                 // row security refuses the edge, and the flip goes with it.
-                if crate::errors::db_is_insufficient_privilege(&e) {
+                let coded = epigraph_db::refusal_codes::guard_code(&e).is_some()
+                    || epigraph_db::refusal_codes::route_code(&e).is_some();
+                if !coded && crate::errors::db_is_insufficient_privilege(&e) {
                     return crate::errors::write_refused("candidate's edge");
                 }
-                ApiError::DatabaseError {
-                    message: e.to_string(),
-                }
+                // Migration 482's coded refusal (`LNK01`, 403: the source claim's
+                // group owns the edge and the decider does not write for it) is
+                // answered by the shared mapping with its code, as is every other
+                // error.
+                ApiError::from(e)
             })?;
             refuse_if_lost_race(id, outcome)?;
             tx.commit().await?;
