@@ -20,7 +20,7 @@ shape:Claim a sh:NodeShape ;
         [ sh:path rr:belief ; sh:datatype xsd:double ; sh:minInclusive 0 ; sh:maxInclusive 1 ; sh:maxCount 1 ;
           sh:lessThanOrEquals rr:plausibility ] ,
         [ sh:path rr:plausibility ; sh:datatype xsd:double ; sh:minInclusive 0 ; sh:maxInclusive 1 ; sh:maxCount 1 ] ,
-        [ sh:path rr:pignistic_prob ; sh:datatype xsd:double ; sh:minInclusive 0 ; sh:maxInclusive 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:pignistic_prob ; sh:datatype xsd:double ; sh:maxCount 1 ] ,
         [ sh:path rr:agent_id ; sh:node shape:AgentReference ; sh:minCount 1 ; sh:maxCount 1 ] ,
         [ sh:path rr:labels ; sh:datatype xsd:string ] ,
         [ sh:path rr:supersedes ; sh:node shape:ClaimReference ; sh:maxCount 1 ] ,

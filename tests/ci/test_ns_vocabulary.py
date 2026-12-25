@@ -9,6 +9,7 @@ crates/epigraph-engine/tests/ns_vocabulary.rs.
 
 import copy
 import json
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,7 @@ SHAPE = Namespace("https://w3id.org/epigraph/ns/rr/v0/shapes.ttl#")
 CONTEXT = json.loads((V0 / "context.jsonld").read_text())["@context"]
 SCHEMA = json.loads((V0 / "schema.json").read_text())
 DEFS = SCHEMA["$defs"]
+SHACL_OF_SHACL = Graph().parse(files("pyshacl") / "assets" / "shacl-shacl.ttl", format="turtle")
 SHAPES = Graph().parse(V0 / "shapes.ttl", format="turtle")
 
 BELIEF = {"truth_value", "belief", "plausibility", "pignistic_prob"}
@@ -114,7 +116,8 @@ def is_list(schema):
 
 def test_the_schema_and_the_shapes_are_themselves_valid():
     Draft202012Validator.check_schema(SCHEMA)
-    validate(Graph(), shacl_graph=SHAPES, meta_shacl=True)
+    conforms, _, text = validate(SHAPES, shacl_graph=SHACL_OF_SHACL)
+    assert conforms, text
 
 
 def test_the_samples_cover_every_kind_and_every_field():

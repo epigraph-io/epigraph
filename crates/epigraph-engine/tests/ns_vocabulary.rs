@@ -91,6 +91,7 @@ fn stored_as(name: &str, property: &Value) -> &'static [&'static str] {
         Some("string") if name == "content_hash" => &["bytea"],
         Some("string") => &["text", "varchar"],
         Some("integer") => &["int4"],
+        Some("number") => &["float8"],
         Some("boolean") => &["bool"],
         None if property["enum"].is_array() => &["text", "varchar"],
         other => panic!("{name}: no storage type for {other:?}"),
@@ -235,6 +236,33 @@ async fn every_field_is_a_column_and_is_required_when_not_null(pool: PgPool) {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A field is bounded to 0..1 exactly when its column's CHECK bounds it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_bounded_fields_are_the_checked_columns(pool: PgPool) {
+    let schema = json(SCHEMA);
+    let bounded: Vec<String> = columns(&schema["$defs"]["Claim"])
+        .into_iter()
+        .filter(|(_, p)| reference(p) == Some("probability"))
+        .map(|(name, _)| name)
+        .collect();
+    let described: Vec<String> = columns(&schema["$defs"]["Claim"]).into_keys().collect();
+    let checked: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_constraint c \
+           JOIN pg_attribute a ON a.attrelid = c.conrelid AND c.conkey = ARRAY[a.attnum] \
+          WHERE c.conrelid = 'public.claims'::regclass AND c.contype = 'c' \
+            AND a.atttypid = 'float8'::regtype \
+            AND pg_get_constraintdef(c.oid) LIKE '%>= (0%' \
+            AND pg_get_constraintdef(c.oid) LIKE '%<= (1%' \
+            AND a.attname = ANY ($1) \
+          ORDER BY a.attname COLLATE \"C\"",
+    )
+    .bind(&described)
+    .fetch_all(&pool)
+    .await
+    .expect("read the CHECKs");
+    assert_eq!(bounded, checked);
 }
 
 #[sqlx::test(migrations = "../../migrations")]

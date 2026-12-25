@@ -34,7 +34,8 @@ so v0 does not describe them.
 
 - **A field is a column.** Each property has the name of the column it holds.
   It is required exactly when the column is `NOT NULL`, and absent when the
-  column is `NULL`. Bounds and value lists are the table's own `CHECK`s.
+  column is `NULL`. Bounds and value lists are the table's own
+  `CHECK`s, so `pignistic_prob`, whose column has none, is unbounded here.
 - **A relation is a registered edge.** It points from the edge's source to its
   target, as `crates/epigraph-core/src/relation_registry.rs` defines it. So
   `generated` runs from the run to what it generated, the reverse of

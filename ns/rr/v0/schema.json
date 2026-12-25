@@ -92,7 +92,7 @@
           "$ref": "#/$defs/probability"
         },
         "pignistic_prob": {
-          "$ref": "#/$defs/probability"
+          "type": "number"
         },
         "agent_id": {
           "$ref": "#/$defs/reference"
