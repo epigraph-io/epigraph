@@ -1046,6 +1046,22 @@ async fn a_model_that_fails_part_way_ends_the_run(pool: PgPool) {
     assert_eq!(stored(&pool, &pairs).await, vec![0]);
 }
 
+/// A verdict between failed calls says that the model works: only calls that
+/// fail one after the other lead to the control question. It also says so of the
+/// failures before it, which are then counted without that question.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_verdict_starts_the_count_of_failed_calls_again(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 7).await;
+    let (yes, no) = (Answer::Same, Answer::CallFailed);
+    let script = [yes, no, no, yes, no, no, yes];
+    let (outcome, asked) =
+        run_on(&pool, &pairs, &script, usize::MAX, Some("v1"), false, false).await;
+    let report = outcome.expect("verdicts are a result");
+    assert_eq!(asked, vec![0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(report.control_answered, None, "{report:?}");
+    assert_eq!(failed_runs(&pool, &pairs).await, [0, 1, 1, 0, 1, 1, 0]);
+}
+
 /// The runs noted on each of `pairs` in which its call failed.
 async fn failed_runs(pool: &PgPool, pairs: &[(Uuid, Uuid)]) -> Vec<i32> {
     let keys: Vec<_> = pairs.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();

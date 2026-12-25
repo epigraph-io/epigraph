@@ -879,6 +879,21 @@ async fn a_claim_whose_calls_fail_leaves_room_for_the_next(pool: PgPool) {
     assert_eq!(due(&pool).await, vec![failing]);
 }
 
+/// The parts of a batch whose call failed wait until every other batch had its
+/// turn, so a run that reaches its cap in between has asked about the claim
+/// behind them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_waiting_batch_goes_before_the_parts_of_a_failed_one(pool: PgPool) {
+    let [failing, ordinary] = a_claim_with_many_matches(&pool, 10).await;
+    let (outcome, asked) = sweep_without(&pool, &[failing, ordinary], &[failing], true, 5).await;
+    let report = outcome.expect("the ordinary claim has its verdict");
+    let sizes: Vec<usize> = asked.iter().map(Vec::len).collect();
+    assert_eq!(sizes[..2], [10, 1], "{sizes:?}");
+    assert_eq!(report.staged, 1, "{report:?}");
+    assert!(!report.unasked_pairs.is_empty(), "CALIBRATION: {report:?}");
+    assert_eq!(due(&pool).await, vec![failing]);
+}
+
 /// A claim along `axis`, from its own source: it matches the others along that
 /// axis and no other.
 async fn a_claim_along(pool: &PgPool, axis: usize, minutes_old: usize, stamped: bool) -> Uuid {
