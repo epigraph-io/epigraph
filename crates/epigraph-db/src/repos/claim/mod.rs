@@ -7490,7 +7490,8 @@ impl ClaimRepository {
     ///   for such an agent's open writers, and later ones wait for it, whatever
     ///   their content. Other agents' writers are not affected.
     ///
-    /// All bulk writers together stay within half of the lock table. One left
+    /// The pair locks of all bulk writers together stay within half of the lock
+    /// table; the relations they lock come on top. One left
     /// with more pairs than a small writer's share (a quarter of
     /// `max_locks_per_transaction`) needs a bulk slot
     /// (`'epigraph.claim_dedup_bulk'`), and there are as many as full-size
@@ -7519,8 +7520,11 @@ impl ClaimRepository {
     /// The bulk lock must be the transaction's first for its agent: a
     /// transaction that already wrote a claim holds the agent's lock in SHARE
     /// mode, and two such transactions that both ask for the exclusive one
-    /// deadlock. No shipped transaction does, and one that did is refused with
-    /// an error that says so, before it waits.
+    /// deadlock. That holds for every run of claims above a small writer's
+    /// share, not only past the limit, because without a free slot such a run
+    /// locks the agent too. No shipped transaction does it: each ingest opens
+    /// its own transaction, locks its claims once, and writes no claim before.
+    /// One that did is refused with an error that says so, before it waits.
     ///
     /// # Errors
     /// [`crate::errors::lock_conflict_refusal`] when another transaction kept
