@@ -15,9 +15,9 @@
 //!   neighbourhood pass reads theme members, and a sealed claim has no theme),
 //!   and places an unsealed claim again.
 //!
-//! `claim_clusters` (the k-means membership) is READ here and never written:
-//! it is what ties a sealed claim to the labels and centroids of its cluster
-//! (`PrivatizationRepository::sealed_only_cluster_centroids_conn`).
+//! `claim_clusters` (the k-means membership) is READ here, to find the labels,
+//! as `PrivatizationRepository::sealed_only_cluster_centroids_conn` reads it to
+//! find the centroids.
 //!
 //! The seal and the operator's one-off pass
 //! (`epigraph-operator privatization clear-sealed-map-rows`) run on the
@@ -51,8 +51,8 @@ const HAS_SEALED_MEMBER: &str = "\
 /// take of a claim of `$1` (`substring(content for 100)`, joined by `"; "`,
 /// after `evidential_clustering`'s `DS: `), matched as a whole excerpt.
 /// `claim_clusters` is `UNIQUE (claim_id)`, so this is how a label of an
-/// EARLIER run is found. It reads `claims.content`, so it finds nothing once
-/// the seal has blanked the claim.
+/// EARLIER run is found. It reads `claims.content`, so it runs before the seal
+/// blanks the claim.
 const QUOTES_CLAIM: &str = "\
     EXISTS (SELECT 1 FROM public.claims c \
              WHERE c.id = ANY($1::uuid[]) AND btrim(c.content) <> '' \
@@ -154,8 +154,8 @@ impl SealMapRowsRepository {
 
     /// Clear the map rows of EVERY sealed claim, in the caller's transaction,
     /// and return what was cleared: the one-off pass for claims sealed before
-    /// the seal did this itself. Labels go by current membership only
-    /// ([`HAS_SEALED_MEMBER`]); the sealed text is no longer there to match.
+    /// the seal did this itself. Labels are selected by cluster membership
+    /// ([`HAS_SEALED_MEMBER`]).
     ///
     /// # Errors
     ///
