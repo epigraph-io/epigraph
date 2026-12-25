@@ -1049,6 +1049,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "external_identity.rs",
+        "lock_claims",
+        "Row locks (`FOR UPDATE`) on the claims `import_claim_conn` wrote, deduplicated onto or \
+         retired, on the importer's stamped transaction, whose row security decides which rows \
+         it can lock. No value of a row is returned.",
+    ),
+    (
+        "external_identity.rs",
         "lock_identity",
         "Takes one transaction-scoped advisory lock keyed on an owner group and an external \
          identity. It reads no table.",
@@ -7209,13 +7216,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // content (423's row policy and claims' row security hide what the session
     // cannot read) and the read-back of the claim just written, each only
     // compared to decide the import; and the two writes, whose WITH CHECK
-    // judges the stamp. The declaration itself (`declare_conn`) is spliced.
+    // judges the stamp. The declaration itself (`declare_conn`) is spliced,
+    // after a row lock on the import's own claims (`lock_claims`).
+    ("external_identity.rs", "declare_conn", &["lock_claims"]),
     (
         "external_identity.rs",
         "import_claim_conn",
         &[
             "ClaimRepository::create_signed_reporting_conn",
             "ClaimRepository::supersede_act_conn",
+            "lock_claims",
             "lock_identity",
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_as(dynamic).fetch_optional",

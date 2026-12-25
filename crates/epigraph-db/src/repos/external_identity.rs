@@ -40,7 +40,24 @@
 //! Content that a RETIRED holder of the identity already had (a withdrawn
 //! record, or a source that went back to an earlier version) is refused for
 //! claims and edges: an import never revives a retired record, nor writes its
-//! content again under the same identity.
+//! content again under the same identity. Three consequences for an adapter:
+//!
+//! * a claim two sources declare is one record. When one source changes, the
+//!   successor carries both identities, and the other source's unchanged text
+//!   is then a retired record's: refused until that source changes too;
+//! * after a supersession made here (not by an import) the source's old text
+//!   is refused, and a changed one is a new claim beside the local successor,
+//!   with no lineage between them unless the successor declares the identity;
+//! * after a merge the merged-away texts are refused.
+//!
+//! # One import per transaction
+//!
+//! An import takes one identity lock and holds it until its transaction ends.
+//! Two transactions that import the same identities in opposite order can
+//! therefore deadlock: Postgres ends one of them with `40P01`, and nothing of
+//! it is stored. Commit after each import, or sort a batch by owner group,
+//! scheme and id. Batches whose claims share text also wait on each other's
+//! claim rows, so retry a `40P01` in any case.
 
 use serde::Serialize;
 use sqlx::FromRow;
@@ -450,6 +467,10 @@ impl ExternalIdentityRepository {
                         reason: format!(
                             "this content exists only as a retired claim, so importing it \
                              under {}:{} would give the identity no current holder; import \
+                // The content dedup can answer a claim that another import is
+                // retiring; the lock waits for it, and the read below then
+                // sees how it ended.
+                lock_claims(&mut *conn, [id, id]).await?;
                              it with the source's current content",
                             ext.scheme, ext.id
                         ),
@@ -493,6 +514,11 @@ impl ExternalIdentityRepository {
                                     FROM jsonb_array_elements(
                                              CASE WHEN jsonb_typeof(s.properties -> 'external') = 'array'
                                                   THEN s.properties -> 'external'
+    ///
+    /// Both rows are locked first, by a statement of their own. Two imports
+    /// that declare different identities on one claim hold different identity
+    /// locks, and an `UPDATE` that waited for the row would re-read `t` but
+    /// keep its first snapshot of `s`, dropping what the other one declared.
                                                   ELSE '[]'::jsonb END) el
                                    WHERE NOT (lower(btrim(el ->> 'scheme')) = $3
                                               AND CASE WHEN $3 = 'doi'
@@ -501,6 +527,7 @@ impl ExternalIdentityRepository {
                                  '[]'::jsonb) || $5::jsonb),
                     updated_at = NOW()
                FROM claims s
+        lock_claims(&mut *conn, [target, source]).await?;
               WHERE t.id = $1 AND s.id = $2 /* {WRITABLE:t} */"#,
             6,
         );
@@ -915,6 +942,20 @@ fn edge_import_refusal(
     if import.source_claim == import.target_claim {
         return Some("an edge links two different claims".to_string());
     }
+/// Lock the claim rows `ids` until the caller's transaction ends, in id order
+/// so that two callers naming the same pair cannot deadlock on it. A row the
+/// session may not update is not locked, and the writes that follow refuse it.
+async fn lock_claims(conn: &mut sqlx::PgConnection, ids: [Uuid; 2]) -> Result<(), DbError> {
+    sqlx::query(
+        "-- VISIBILITY-EXEMPT: WRITE path. Locks the import's own claims on the caller's stamped transaction; returns no value of theirs.\n\
+         SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+    )
+    .bind(ids.to_vec())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
     if !properties.is_object() {
         return Some("an edge's properties are a JSON object".to_string());
     }
