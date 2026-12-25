@@ -89,6 +89,11 @@ const INDEX_MIGRATIONS: &[(&str, &str)] = &[
     ),
     // Backlog d639d492: the anti-symmetric pair key for `shifted_to`.
     ("358_shifted_to_edge_type.sql", "edges_shifted_to_pair_uniq"),
+    // Backlog d24e7189: the review queue's edge pages.
+    (
+        "492_idx_edges_candidate_queue.sql",
+        "idx_edges_candidate_queue",
+    ),
 ];
 
 /// `-- no-transaction` index files whose index no longer exists at head: 312 and
