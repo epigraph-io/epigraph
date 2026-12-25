@@ -2,7 +2,7 @@
 //! `GET /plans/:id/items`.
 //!
 //! The handlers are called directly on `fx::split_state`, as in
-//! `privatization_routes.rs`. Who may read a plan at all is
+//! `privatization_routes.rs`. Which plans a principal may read is
 //! `epigraph-db/tests/privatization_plan_policies.rs`'s subject.
 
 #[path = "privatization_fixture.rs"]
@@ -30,6 +30,13 @@ async fn viewer(pool: &PgPool, world: &fx::World) -> ViewerExtractor {
 fn query<T: serde::de::DeserializeOwned>(raw: &str) -> Query<T> {
     let uri = format!("http://host/x?{raw}").parse().expect("a URI");
     Query::try_from_uri(&uri).unwrap_or_else(|e| panic!("`{raw}` must parse: {e}"))
+}
+
+/// The actor's token without the `instance:admin` scope.
+fn auth_without_plan_authority(world: &fx::World) -> axum::Extension<epigraph_auth::AuthContext> {
+    let mut auth = fx::auth_for(world.actor);
+    auth.scopes.retain(|s| s != "instance:admin");
+    axum::Extension(auth)
 }
 
 // ===========================================================================
@@ -220,6 +227,24 @@ async fn a_foreign_plan_cursor_is_refused(pool: PgPool) {
         .expect("a well-formed cursor is served");
 }
 
+/// The plan list refuses a caller without plan authority.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_caller_without_plan_authority_is_refused_the_plan_list(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let state = fx::split_state(&pool).await;
+    let err = list_plans(
+        viewer(&pool, &world).await,
+        State(state.clone()),
+        Some(auth_without_plan_authority(&world)),
+        query::<PlanListQuery>(""),
+    )
+    .await
+    .expect_err("no plan authority");
+    assert!(matches!(err, ApiError::Forbidden { .. }), "got {err:?}");
+    // CALIBRATION: with it, the same caller is served.
+    plans(&pool, &state, &world, "").await.expect("served");
+}
+
 // ===========================================================================
 // GET /plans/:id/items
 // ===========================================================================
@@ -403,4 +428,27 @@ async fn an_impossible_item_filter_is_refused(pool: PgPool) {
             .await
             .unwrap_or_else(|e| panic!("`{item_state}` is an item state: {e:?}"));
     }
+}
+
+/// A plan's items are refused to a caller without plan authority.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_caller_without_plan_authority_is_refused_the_items(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let claim =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "one").await;
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    let state = fx::split_state(&pool).await;
+    let err = get_plan_items(
+        viewer(&pool, &world).await,
+        State(state.clone()),
+        Some(auth_without_plan_authority(&world)),
+        Path(plan),
+        query::<PlanItemQuery>(""),
+    )
+    .await
+    .expect_err("no plan authority");
+    assert!(matches!(err, ApiError::Forbidden { .. }), "got {err:?}");
+    // CALIBRATION: with it, the same caller is served.
+    let served = page(&pool, &state, &world, plan, "").await.expect("served");
+    assert_eq!(served.items.len(), 1);
 }

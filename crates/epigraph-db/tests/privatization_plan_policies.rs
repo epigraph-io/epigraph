@@ -330,6 +330,35 @@ async fn a_group_admin_who_is_not_an_instance_admin_reads_no_plan(pool: PgPool) 
     );
 }
 
+/// The plan list serves a group admin of the target group nothing until they are
+/// an instance admin too. On the test pool's superuser the policy admits every
+/// row, so this is the statement's own predicate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_plan_list_serves_a_group_admin_only_once_they_are_an_instance_admin(pool: PgPool) {
+    let world = World::seed(&pool).await;
+    let frozen = world.freeze_a_plan(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire the test pool");
+    sqlx::query("SELECT set_config('epigraph.principal_id', $1::text, false)")
+        .bind(world.co_admin)
+        .execute(&mut *conn)
+        .await
+        .expect("stamp the co-admin");
+
+    for (instance_admin, expected) in [(false, vec![]), (true, vec![frozen.plan_id])] {
+        if instance_admin {
+            fixture::make_custodian(&pool, world.co_admin).await;
+        }
+        let served: Vec<Uuid> =
+            PrivatizationRepository::list_plans_conn(&mut conn, None, None, None, 50)
+                .await
+                .expect("list_plans")
+                .iter()
+                .map(|p| p.id)
+                .collect();
+        assert_eq!(served, expected, "instance admin: {instance_admin}");
+    }
+}
+
 /// The app role cannot write a plan, by two independent controls.
 ///
 /// 080 REVOKEs INSERT from `epigraph_app` and 087's INSERT policy admits
