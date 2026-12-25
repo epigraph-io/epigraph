@@ -4249,3 +4249,48 @@ async fn a_share_takes_its_group_lock_before_any_claim_lock(
         assert_eq!(tenancy(&pool, "claims", claim).await, group(t));
     }
 }
+
+/// A compound whose cache was vacated and which takes evidence again keeps the
+/// label of the vacated cache beside the new numbers. A later act that reaches
+/// it judges the numbers, and the value stays.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_vacated_compound_that_takes_evidence_again_keeps_its_value(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "again-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "again-owner").await;
+    let from = write(&pool, &s, eve, "moved", "private", None).await;
+    hide_input(&pool, &s, eve, from, 0.9).await;
+    let compound = write(&pool, &s, dora, "compound", "public", None).await;
+    let part = write(&pool, &s, dora, "part", "public", None).await;
+    decompose(&pool, compound, part).await;
+    wire_refutation(&pool, from, dora, compound).await;
+    publicize(&pool, &s, eve, &[from])
+        .await
+        .expect("publicized");
+    support_through_mcp(&pool, &s, dora, compound).await;
+    replay(&pool).await;
+    let vacated = cache(&pool, compound).await;
+    assert!(vacuous(&vacated), "PREMISE: {vacated:?}");
+
+    sqlx::query(
+        "INSERT INTO security_events (event_type, agent_id, success, details, created_at) \
+         SELECT event_type, agent_id, success, details, now() FROM security_events \
+          WHERE event_type = 'claim.publicized'",
+    )
+    .execute(&pool)
+    .await
+    .expect("a second act");
+    refute_through_mcp(&pool, &s, dora, compound).await;
+    let folded = cache(&pool, compound).await;
+    assert!(!vacuous(&folded), "PREMISE: {folded:?}");
+    let label: Option<String> =
+        sqlx::query_scalar("SELECT classification FROM claims WHERE id = $1")
+            .bind(compound)
+            .fetch_one(&pool)
+            .await
+            .expect("the label");
+    assert_eq!(label.as_deref(), Some("not_enough_info"), "PREMISE");
+    let again = replay(&pool).await;
+    assert_eq!((again.pending, again.applied), (1, 1), "PREMISE: {again:?}");
+    assert_eq!(cache(&pool, compound).await, folded);
+}
