@@ -583,8 +583,11 @@ pub async fn store_workflow(
                 viewer,
                 auth,
                 declared,
-                &canonical_name,
-                qvec,
+                epigraph_ingest_executor::WorkflowGoalQuery {
+                    canonical_name: &canonical_name,
+                    goal: &params.goal,
+                    qvec,
+                },
                 "store_workflow",
             )
             .await?
@@ -715,7 +718,7 @@ pub async fn store_workflow(
 pub use epigraph_ingest_executor::STORE_WORKFLOW_MATCH_THRESHOLD;
 
 /// [`epigraph_ingest_executor::matching_workflow_conn`] for this store's
-/// caller: the rule (tenancy, heads, an identical goal is no match) lives
+/// caller: the rule (tenancy, tokens, heads, an identical goal is no match) lives
 /// there, shared with REST `POST /api/v1/workflows` (backlog 51d599a9) and
 /// with `ingest_workflow` on both transports (backlog 1e56802f; `tool` names
 /// the calling tool in the stamp and the log). Here
@@ -730,8 +733,7 @@ pub(crate) async fn matching_workflow(
     viewer: &epigraph_db::visibility::Viewer,
     auth: Option<&epigraph_auth::AuthContext>,
     declared: Option<epigraph_core::TenancyDecl>,
-    canonical_name: &str,
-    qvec: &[f32],
+    query: epigraph_ingest_executor::WorkflowGoalQuery<'_>,
     tool: &'static str,
 ) -> Result<Option<epigraph_ingest_executor::WorkflowGoalMatch>, McpError> {
     let caller = server.write_identity(auth, viewer).await?;
@@ -745,8 +747,7 @@ pub(crate) async fn matching_workflow(
         caller_viewer,
         caller.agent_id(),
         declared,
-        canonical_name,
-        qvec,
+        query,
     )
     .await;
     // Read-only: roll back whatever the read left, before branching on it.
