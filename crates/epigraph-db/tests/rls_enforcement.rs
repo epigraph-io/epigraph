@@ -2004,6 +2004,15 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              `created_at = now()`), i.e. the maintenance session or one of the acts' definers.",
         ),
         (
+            "security_events_workflow_share_privileged",
+            "workflow.shared_with_team",
+            "487's RESTRICTIVE insert policy: its row-only arm (the event type is neither \
+             `workflow.shared_with_team` nor `workflow.returned_from_team`) says WHICH rows the \
+             restriction applies to, and grants nothing, as the entry above; a workflow-share \
+             audit row needs one of the two session arms beside it, i.e. the maintenance session \
+             or one of 487's definers.",
+        ),
+        (
             "security_events_admin_borrow_privileged",
             "claims.admin_borrow",
             "439's RESTRICTIVE insert policy: its row-only arm (the event type is not \

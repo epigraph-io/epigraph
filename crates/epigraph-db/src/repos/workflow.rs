@@ -4028,6 +4028,10 @@ impl WorkflowRepository {
     /// caller's own group). Two deprecations of such a lineage would then each
     /// lock only their own row, and the write skew above would be back.
     ///
+    /// A share of a plan, and its undo, take the same locks first
+    /// (`epigraph_engine::visibility_act`, migration 487), so no step or
+    /// generation joins the lineage while its claims and rows move.
+    ///
     /// # Errors
     /// Returns `DbError` if a query fails.
     pub async fn lock_lineages_for_deprecation(

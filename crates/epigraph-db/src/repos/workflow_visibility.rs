@@ -1,0 +1,349 @@
+//! A hierarchical workflow's rows, moved with its plan claims (migration 487;
+//! backlogs 159c1462, b40a1dfc; `docs/tenancy/share-with-team.md` section 3.2).
+//!
+//! A plan is a `workflows` row, its `executes` edges and the claims they name.
+//! `epigraph_share_claims_with_team` moves claims. These functions find the
+//! plans a set of claims belongs to, and hand their rows to the definers that
+//! move them. The definers decide everything about authority, and move a
+//! lineage whole or not at all; one that may not move is an OUTCOME, not an
+//! error, because a share of some of a plan's claims is a legitimate act that
+//! leaves the plan where it is. A caller that asked for the workflow itself
+//! turns such an outcome into [`workflow_refusal`].
+//!
+//! Call them through `epigraph_engine::visibility_act`, which locks the rows
+//! before the claims and runs the act in one transaction.
+
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::errors::{DbError, RefusalKind};
+use crate::repos::claim_visibility::{map_vis_error, refusal_text};
+use crate::repos::workflow::WorkflowRepository;
+use crate::visibility::Viewer;
+
+/// What a share, or its undo, did with one generation of a workflow.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WorkflowRowOutcome {
+    /// The `workflows` row.
+    pub workflow_id: Uuid,
+    /// Its lineage; `None` for an id the caller cannot read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical_name: Option<String>,
+    /// Its generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i32>,
+    /// `shared` / `returned`: the row moved. `already_there`: it needed no
+    /// move (public, or already in the group). `refused_*`: it stayed, and
+    /// [`Self::detail`] says why.
+    pub outcome: String,
+    /// The reason in words, for a row that stayed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<&'static str>,
+    /// For `refused_plan_behind`: the plan claims that are still in another
+    /// group, among those the caller reads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub claims_behind: Vec<Uuid>,
+    /// Execution records and outcome reports that moved with the row (240,
+    /// 363). One its reporter owns stays the reporter's and is not counted.
+    pub records_moved: i64,
+}
+
+impl WorkflowRowOutcome {
+    /// Whether the row changed group.
+    #[must_use]
+    pub fn moved(&self) -> bool {
+        matches!(self.outcome.as_str(), "shared" | "returned")
+    }
+
+    /// Whether the row is where the act wanted it.
+    #[must_use]
+    pub fn settled(&self) -> bool {
+        self.moved() || self.outcome == "already_there"
+    }
+}
+
+/// One row of either definer's answer.
+type Row = (Uuid, Option<String>, Option<i32>, String, Vec<Uuid>, i64);
+
+fn outcomes(rows: Vec<Row>) -> Vec<WorkflowRowOutcome> {
+    rows.into_iter()
+        .map(
+            |(workflow_id, canonical_name, generation, outcome, claims_behind, records_moved)| {
+                WorkflowRowOutcome {
+                    workflow_id,
+                    canonical_name,
+                    generation,
+                    detail: outcome
+                        .starts_with("refused")
+                        .then(|| workflow_refusal_text(&outcome)),
+                    outcome,
+                    claims_behind,
+                    records_moved,
+                }
+            },
+        )
+        .collect()
+}
+
+fn workflow_refusal_text(outcome: &str) -> &'static str {
+    match outcome {
+        "refused_plan_behind" => {
+            "part of its plan is still in another group (claims_behind), and a workflow moves \
+             only with its whole plan; share or take back the workflow by workflow_id to move \
+             all of it"
+        }
+        "refused_generation_behind" => {
+            "another generation of this workflow cannot move, and a workflow's generations move \
+             together"
+        }
+        "refused_not_private" => "the workflow is not private to your home group",
+        "refused_not_writer" => {
+            "you are not a live writer or admin of the group the workflow is private to"
+        }
+        "refused_not_author" => {
+            "you did not submit this workflow, and the group it is private to is not yours alone \
+             to share from"
+        }
+        "refused_sealed_edge" => {
+            "an edge of the workflow is sealed (encrypted) for the group that owns it now; \
+             unseal it first"
+        }
+        "refused_share_readers_losing" => {
+            "SHR11 narrowing: maintenance only: someone else who reads your private group does \
+             not read the target team and would lose the workflow; add them to the team or \
+             remove them from your group"
+        }
+        "refused_not_own" => {
+            "the workflow did not reach this group by a share of yours, so it is not yours to \
+             take back"
+        }
+        "refused_readers_losing" => {
+            "SHR11 narrowing: maintenance only: the undo window of your share is over, and \
+             current readers would lose the workflow; an operator moves it"
+        }
+        "refused_built_on" => {
+            "SHR13 built on: maintenance only: since your share, someone outside your home group \
+             has built on the workflow (an outcome, a generation, a step or another link); an \
+             operator moves it"
+        }
+        "refused_no_home" => "you have no home group to take the workflow back into",
+        _ => refusal_text(outcome),
+    }
+}
+
+/// The refusal of `act` for a workflow it was asked to move, from the rows of
+/// that lineage: `None` when every one is where the act wanted it. An id the
+/// caller cannot read answers as a missing workflow.
+#[must_use]
+pub fn workflow_refusal(act: &str, rows: &[WorkflowRowOutcome]) -> Option<DbError> {
+    if let Some(missing) = rows.iter().find(|o| o.outcome == "not_found") {
+        return Some(DbError::NotFound {
+            entity: "workflow".to_string(),
+            id: missing.workflow_id,
+        });
+    }
+    let refused: Vec<&WorkflowRowOutcome> = rows.iter().filter(|o| !o.settled()).collect();
+    if refused.is_empty() {
+        return None;
+    }
+    let state_only = refused.iter().all(|o| {
+        matches!(
+            o.outcome.as_str(),
+            "refused_not_private"
+                | "refused_sealed_edge"
+                | "refused_plan_behind"
+                | "refused_generation_behind"
+                | "refused_no_home"
+        )
+    });
+    let detail = refused
+        .iter()
+        .map(|o| {
+            let behind = if o.claims_behind.is_empty() {
+                String::new()
+            } else {
+                let ids: Vec<String> = o.claims_behind.iter().map(Uuid::to_string).collect();
+                format!(" [{}]", ids.join(", "))
+            };
+            format!(
+                "workflow {}: {}{behind}",
+                o.workflow_id,
+                workflow_refusal_text(&o.outcome)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(DbError::Refused {
+        kind: if state_only {
+            RefusalKind::State
+        } else {
+            RefusalKind::Authority
+        },
+        message: format!("{act}: refused, and nothing was changed ({detail})"),
+    })
+}
+
+/// The refusal of taking a workflow back on a request that is not the person's
+/// own, as `undo_needs_own_sign_in` words it for a claim.
+#[must_use]
+pub fn workflow_undo_needs_own_sign_in() -> DbError {
+    DbError::Refused {
+        kind: RefusalKind::Authority,
+        message: format!(
+            "narrow_claims: refused, and nothing was changed: {}",
+            refusal_text("refused_undo_not_human")
+        ),
+    }
+}
+
+/// The claims of a workflow lineage a share has to move, and those it leaves.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowPlanToShare {
+    /// Plan claims (every generation, levels 0 to 2, every version of a step)
+    /// that are private to a group other than the target.
+    pub claims: Vec<Uuid>,
+    /// Level-3 operation atoms that are. They stay: an atom is one row for
+    /// every plan and document with its text.
+    pub operation_atoms: Vec<Uuid>,
+}
+
+impl WorkflowRepository {
+    /// The workflows whose plan includes one of `claim_ids` over an `executes`
+    /// edge in force, among those the caller reads. A level-3 operation atom
+    /// does not count: it is not part of one plan.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn plans_over_claims(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        claim_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT DISTINCT w.id \
+               FROM edges e \
+               JOIN workflows w ON w.id = e.source_id /* {VISIBILITY:w} */ \
+               JOIN claims c ON c.id = e.target_id /* {VISIBILITY:c} */ \
+              WHERE e.target_id = ANY($1) AND e.target_type = 'claim' \
+                AND e.source_type = 'workflow' AND e.relationship = 'executes' \
+                AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                AND c.properties ->> 'level' IS DISTINCT FROM '3' \
+              ORDER BY w.id",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(claim_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
+    }
+
+    /// What sharing the lineage of `workflow_id` into `group_id` has to move:
+    /// the plan's claims (`epigraph_workflow_plan_claims`, the definers' own
+    /// definition) that the caller reads and the target does not own, public
+    /// ones aside. `None` when the caller cannot read the workflow.
+    ///
+    /// # Errors
+    /// Returns `DbError` if a query fails.
+    pub async fn plan_to_share(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        workflow_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<Option<WorkflowPlanToShare>, DbError> {
+        let sql = viewer.splice(
+            "SELECT w.id FROM workflows w \
+              WHERE w.canonical_name = ( \
+                    SELECT n.canonical_name FROM workflows n \
+                     WHERE n.id = $1 /* {VISIBILITY:n} */) \
+                    /* {VISIBILITY:w} */ \
+              ORDER BY w.id",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(workflow_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let lineage: Vec<Uuid> = q.fetch_all(&mut *conn).await?;
+        if lineage.is_empty() {
+            return Ok(None);
+        }
+        let sql = viewer.splice(
+            "SELECT c.id, bool_and(p.is_operation) \
+               FROM public.epigraph_workflow_plan_claims($1) p \
+               JOIN claims c ON c.id = p.claim_id \
+              WHERE c.visibility = 'group' AND c.owner_group_id IS DISTINCT FROM $2 \
+                    /* {VISIBILITY:c} */ \
+              GROUP BY c.id ORDER BY c.id",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, bool)>(&sql)
+            .bind(&lineage)
+            .bind(group_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let mut plan = WorkflowPlanToShare::default();
+        for (id, operation) in q.fetch_all(&mut *conn).await? {
+            if operation {
+                plan.operation_atoms.push(id);
+            } else {
+                plan.claims.push(id);
+            }
+        }
+        Ok(Some(plan))
+    }
+
+    /// Move the rows of the lineages of `workflow_ids` from the caller's home
+    /// group into `group_id`, each lineage only once the team can read its
+    /// whole plan (`epigraph_share_workflow_rows`). One outcome per generation
+    /// the caller reads. Call it after the claims moved, on their transaction.
+    ///
+    /// # Errors
+    /// `DbError::Refused` for the refusals of the whole call (`VIS01`, `VIS03`,
+    /// `VIS04`, an agent scope), nothing changed; `DbError::QueryFailed` for
+    /// faults.
+    pub async fn share_rows_conn(
+        conn: &mut PgConnection,
+        workflow_ids: &[Uuid],
+        group_id: Uuid,
+        reason: &str,
+    ) -> Result<Vec<WorkflowRowOutcome>, DbError> {
+        let rows = sqlx::query_as::<_, Row>(
+            "SELECT workflow_id, canonical_name, generation, outcome, claims_behind, \
+                    records_moved \
+               FROM public.epigraph_share_workflow_rows($1, $2, $3)",
+        )
+        .bind(workflow_ids)
+        .bind(group_id)
+        .bind(reason)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_vis_error)?;
+        Ok(outcomes(rows))
+    }
+
+    /// Take back the caller's own [`Self::share_rows_conn`]: the rows go home
+    /// once every private claim of their plan is
+    /// (`epigraph_return_workflow_rows`).
+    ///
+    /// # Errors
+    /// As [`Self::share_rows_conn`].
+    pub async fn return_rows_conn(
+        conn: &mut PgConnection,
+        workflow_ids: &[Uuid],
+        reason: &str,
+    ) -> Result<Vec<WorkflowRowOutcome>, DbError> {
+        let rows = sqlx::query_as::<_, Row>(
+            "SELECT workflow_id, canonical_name, generation, outcome, claims_behind, \
+                    records_moved \
+               FROM public.epigraph_return_workflow_rows($1, $2)",
+        )
+        .bind(workflow_ids)
+        .bind(reason)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_vis_error)?;
+        Ok(outcomes(rows))
+    }
+}

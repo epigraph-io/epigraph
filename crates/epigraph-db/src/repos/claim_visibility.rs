@@ -355,7 +355,7 @@ fn label_of(visibility: Visibility, owner: Uuid, home: Uuid) -> &'static str {
 /// Map a migration-206/209 refusal (`VIS01`..`VIS06`) to a designed refusal
 /// of the kind the refusal-code registry gives it, and anything else to the
 /// ordinary conversion, a deadlock as [`deadlock_as_retry`] answers it.
-fn map_vis_error(e: sqlx::Error) -> DbError {
+pub(super) fn map_vis_error(e: sqlx::Error) -> DbError {
     deadlock_as_retry(DbError::from_definer(e, crate::refusal_codes::Family::Vis))
 }
 
@@ -611,7 +611,7 @@ pub fn undo_needs_own_sign_in(outcomes: &[NarrowOutcome]) -> Option<DbError> {
     })
 }
 
-fn refusal_text(outcome: &str) -> &'static str {
+pub(super) fn refusal_text(outcome: &str) -> &'static str {
     match outcome {
         "refused_not_admin" => {
             "only a live admin of the claim's owning group may publish it (owner decision D-V2)"

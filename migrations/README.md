@@ -7894,6 +7894,23 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
+- **487**: `workflow_rows_follow_share` (backlogs 159c1462, b40a1dfc). A workflow's rows move with
+  its plan claims. NEW `epigraph_workflow_plan_claims(uuid[])` (SECURITY INVOKER) states what a plan
+  is: the claims a row executes over an edge in force and the other versions of its steps, with
+  level-3 operation atoms marked. NEW `epigraph_share_workflow_rows(uuid[], uuid, text)`, a
+  maintenance-owned definer, moves whole lineages from the caller's home group into a team under
+  456's gate, and only once the team can read every plan claim the caller reads; a lineage that may
+  not move is an outcome with its reason, not an error. NEW `epigraph_return_workflow_rows(uuid[],
+  text)` is its undo: the caller's own share, within `share_settings.undo_window` or while no reader
+  loses the row, refused once somebody outside the home group has built on the workflow. Each writes
+  one audit row (`workflow.shared_with_team`, `workflow.returned_from_team`), reserved to the
+  definers by the RESTRICTIVE policy `security_events_workflow_share_privileged`. Edges, execution
+  records and outcome reports follow the row by the triggers of 368, 240 and 363. No existing body is
+  re-stated and no row is changed. A database that already holds either event refuses it (55000).
+  Pinned by `epigraph-mcp/tests/workflow_share_app_role.rs`. **Deploy order:** before the binaries,
+  which call it. Undo: `docs/runbooks/487-undo.sql`, before 396's, 363's, 240's and 183's.
+  **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

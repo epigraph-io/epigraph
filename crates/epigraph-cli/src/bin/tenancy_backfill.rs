@@ -3247,6 +3247,15 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_narrowing_readers_losing", 396),
     ("epigraph_narrowing_built_on", 396),
     ("epigraph_narrow_claims", 396),
+    // 487 (backlogs 159c1462, b40a1dfc), a workflow's rows move with a share
+    // and come back. Both read and lock the FORCEd `workflows` and `claims`,
+    // update `workflows` past 183's immutability guards, and write an audit
+    // row past 487's restrictive policy, all admitted only from a
+    // maintenance-owned definer frame. Under a non-member owner the UPDATE is
+    // refused (loud); the plan and reader checks before it would see only the
+    // caller's own rows.
+    ("epigraph_share_workflow_rows", 487),
+    ("epigraph_return_workflow_rows", 487),
     // 404 (backlog 8773a687), the frame-tier enqueue trigger on `frames`: it
     // reads `mass_functions` and `claims` (FORCEd; admitted whatever the
     // row's tenancy by `epigraph_definer_bypass()`, the owner) and writes the
@@ -5427,6 +5436,24 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_narrow_claims(uuid[], text, text)",
         true,
     ),
+    // 487: share_claims_with_team and narrow_claims (MCP and REST) call the two
+    // acts, and read the plan, on the request DSN. The plan function reads as
+    // its caller.
+    (
+        "epigraph_share_workflow_rows",
+        "public.epigraph_share_workflow_rows(uuid[], uuid, text)",
+        true,
+    ),
+    (
+        "epigraph_return_workflow_rows",
+        "public.epigraph_return_workflow_rows(uuid[], text)",
+        true,
+    ),
+    (
+        "epigraph_workflow_plan_claims",
+        "public.epigraph_workflow_plan_claims(uuid[])",
+        true,
+    ),
     (
         "epigraph_reads_group",
         "public.epigraph_reads_group(uuid, uuid)",
@@ -5589,6 +5616,7 @@ const GRANT_SIGNATURE_VERSIONS: &[(&str, i64)] = &[
         "public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)",
         456,
     ),
+    ("public.epigraph_workflow_plan_claims(uuid[])", 487),
 ];
 
 /// The migration that installs a registered signature.
@@ -6412,6 +6440,10 @@ mod definer_register_tests {
         // no other role holds EXECUTE.
         "epigraph_visibility_act_block",
         "epigraph_share_readers_losing",
+        // 487: the claims a workflow's plan names. The application role calls it
+        // too, and must see only what it reads; the two workflow acts that also
+        // call it (registered above) are the definers.
+        "epigraph_workflow_plan_claims",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.
