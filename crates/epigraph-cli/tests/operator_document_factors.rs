@@ -1120,6 +1120,72 @@ async fn an_edge_of_an_unstamped_second_ingest_is_left_with_its_likely_agent(poo
     login.drop(&pool).await;
 }
 
+/// The agent's rights are asked again when a factor is stored: a source it may
+/// no longer read, or a target it may no longer write, since the plan was
+/// read, leaves the edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn rights_that_ended_since_the_plan_leave_the_edge(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(
+        &author,
+        "rights",
+        &[('A', '+', 'B'), ('C', '+', 'D'), ('E', '+', 'F')],
+    )
+    .await;
+    strip_factors(&pool).await;
+    let (theirs, shared) = (team(&pool).await, team(&pool).await);
+    joins(&pool, author.agent, shared).await;
+    let (a, d) = (
+        claim(&pool, "rights", 'A').await,
+        claim(&pool, "rights", 'D').await,
+    );
+    own(&pool, d, shared).await;
+    // The run's audit row is its first write after the plan.
+    for ddl in [
+        format!(
+            "CREATE FUNCTION test_rights_end() RETURNS trigger LANGUAGE plpgsql \
+               SECURITY DEFINER SET search_path = public AS $$ BEGIN \
+               IF NEW.event_type = 'operator.document_factors_wired' THEN \
+                 UPDATE claims SET visibility = 'group', owner_group_id = '{theirs}' \
+                  WHERE id = '{a}'; \
+                 UPDATE group_memberships SET revoked_at = now() \
+                  WHERE group_id = '{shared}'; \
+               END IF; RETURN NEW; END $$"
+        ),
+        "CREATE TRIGGER test_rights_end AFTER INSERT ON security_events \
+         FOR EACH ROW EXECUTE FUNCTION test_rights_end()"
+            .to_string(),
+    ] {
+        sqlx::query(&ddl)
+            .execute(&pool)
+            .await
+            .expect("test trigger");
+    }
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(count(&plan, "factors_to_store"), 3, "{plan}");
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 3, "{}", run.show());
+    let (unread, unwritten) = (
+        edge(&pool, "rights", 'A', 'B').await,
+        edge(&pool, "rights", 'C', 'D').await,
+    );
+    for line in [
+        "left, changed since the plan: 2".to_string(),
+        format!("  {unread}: source_not_readable"),
+        format!("  {unwritten}: target_not_writable"),
+    ] {
+        assert!(run.stdout.contains(&line), "{line}\n{}", run.show());
+    }
+    let stored: Vec<Uuid> =
+        sqlx::query_scalar("SELECT slot_id FROM mass_functions WHERE slot_kind = 'edge'")
+            .fetch_all(&pool)
+            .await
+            .expect("factors");
+    assert_eq!(stored, [edge(&pool, "rights", 'E', 'F').await]);
+    login.drop(&pool).await;
+}
+
 /// What the run reaches beyond the targets it stores onto is counted: other
 /// papers, factors already taken from a claim it moves, compounds above, and
 /// atoms an older repair stored without their methodology weight.

@@ -10,7 +10,8 @@
 //! [`DS_BATCH`] (the document walk's own), each batch one agent's and one
 //! transaction: it is stamped as the ingesting agent exactly as that agent's
 //! privileged ingest is ([`stamp_privileged_ingest`]), locks its targets in id
-//! order, checks each edge again on current rows, and stores it with
+//! order, checks each edge and the agent's rights on its two claims again on
+//! current rows, and stores it with
 //! [`auto_wire_ds_for_edge`]. There is no second mass formula.
 //!
 //! # A batch that fails
@@ -60,8 +61,8 @@ use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use super::document_factors::{
-    counts, dry_run, files_elsewhere, Cache, Options, Plan, PlannedWire, OPERATION, TOLERANCE,
-    VERSION,
+    agent_groups, counts, dry_run, files_elsewhere, AgentGroups, Cache, Options, Plan, PlannedWire,
+    OPERATION, TOLERANCE, VERSION,
 };
 use crate::belief_cache::{read_cache_columns, CacheColumns};
 
@@ -473,13 +474,14 @@ async fn store_batch<'c, 'p>(
     }
     let targets: Vec<Uuid> = batch.iter().map(|w| w.edge.target_id).collect();
     ClaimRepository::current_state_locked(&mut *tx, viewer, &targets).await?;
+    let rights = agent_groups(&mut tx, signer).await?;
     let mut unsettled = unsettled.clone();
     let mut outcomes = Vec::with_capacity(batch.len());
     for &wire in batch {
         let outcome = if unsettled.contains(&wire.edge.source_id) {
             Outcome::Behind
         } else {
-            store_one(&mut tx, viewer, wire, number)
+            store_one(&mut tx, viewer, &rights, wire, number)
                 .await
                 .with_context(|| format!("edge {}", wire.edge.id))?
         };
@@ -495,15 +497,16 @@ async fn store_batch<'c, 'p>(
 async fn changed_since(
     conn: &mut PgConnection,
     viewer: &Viewer,
+    rights: &AgentGroups,
     wire: &PlannedWire,
 ) -> anyhow::Result<Option<String>> {
     let e = &wire.edge;
-    let now: Option<(bool, bool, bool, Uuid)> = sqlx::query_as(
+    let now: Option<(bool, bool, bool, Uuid, bool, Uuid)> = sqlx::query_as(
         "SELECT (e.valid_to IS NULL OR e.valid_to > now()) \
                   AND e.source_id = $2 AND e.target_id = $3 AND e.relationship::text = $4, \
                 e.properties->>'moves_belief' IS DISTINCT FROM 'false', \
                 COALESCE(s.is_current, true) AND COALESCE(t.is_current, true), \
-                t.owner_group_id \
+                t.owner_group_id, s.visibility = 'public', s.owner_group_id \
            FROM public.edges e \
            JOIN public.claims s ON s.id = e.source_id \
            JOIN public.claims t ON t.id = e.target_id \
@@ -515,22 +518,28 @@ async fn changed_since(
     .bind(&e.relationship)
     .fetch_optional(&mut *conn)
     .await?;
-    let why = match now {
-        None => "the edge or one of its claims is gone",
-        Some((false, ..)) => "the edge has ended or was changed",
-        Some((_, false, ..)) => "the edge no longer moves belief",
-        Some((_, _, false, _)) => "one of its claims was retired",
-        Some((.., group)) if group != wire.owner_group => "the target belongs to another group",
-        Some(_) => {
-            let frame = find_binary_frame(&mut *conn, viewer)
-                .await
-                .map_err(|e| anyhow!(e))?
-                .ok_or_else(|| anyhow!("the binary frame is gone"))?;
-            if !files_elsewhere(&mut *conn, viewer, frame, e.target_id).await? {
-                return Ok(None);
-            }
-            "the target's evidence is filed on another frame now"
+    let Some((in_force, moves, current, target_group, public, source_group)) = now else {
+        return Ok(Some("the edge or one of its claims is gone".to_string()));
+    };
+    let why = if !in_force {
+        "the edge has ended or was changed"
+    } else if !moves {
+        "the edge no longer moves belief"
+    } else if !current {
+        "one of its claims was retired"
+    } else if target_group != wire.owner_group {
+        "the target belongs to another group"
+    } else if let Some(hold) = rights.refuse(public, source_group, target_group) {
+        hold.label()
+    } else {
+        let frame = find_binary_frame(&mut *conn, viewer)
+            .await
+            .map_err(|e| anyhow!(e))?
+            .ok_or_else(|| anyhow!("the binary frame is gone"))?;
+        if !files_elsewhere(&mut *conn, viewer, frame, e.target_id).await? {
+            return Ok(None);
         }
+        "the target's evidence is filed on another frame now"
     };
     Ok(Some(why.to_string()))
 }
@@ -555,6 +564,7 @@ fn comparable(c: &CacheColumns) -> Cache {
 async fn store_one(
     conn: &mut PgConnection,
     viewer: &Viewer,
+    rights: &AgentGroups,
     wire: &PlannedWire,
     batch: usize,
 ) -> anyhow::Result<Outcome> {
@@ -562,7 +572,7 @@ async fn store_one(
     if MassFunctionRepository::exists_for_edge(&mut *conn, viewer, e.id).await? {
         return Ok(Outcome::StoredByAnother);
     }
-    if let Some(why) = changed_since(&mut *conn, viewer, wire).await? {
+    if let Some(why) = changed_since(&mut *conn, viewer, rights, wire).await? {
         return Ok(Outcome::Changed(why));
     }
     let before = cache_of(&mut *conn, e.target_id).await?;

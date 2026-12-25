@@ -4056,6 +4056,8 @@ epigraph-operator wire-document-factors --apply --confirm-edges <factors to stor
 ```
 
 It plans again and refuses, writing nothing, unless both counts are the same.
+Before each factor it checks the edge, and the agent's rights on both claims,
+once more; an edge that no longer passes is listed and left.
 Run it under the API server's belief modes; it refuses when it cannot read
 them or they differ (`--allow-mode-skew` overrides). Each batch of at most ten
 factors is one transaction that locks its target claims in id order, as an
