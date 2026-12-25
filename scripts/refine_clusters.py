@@ -396,6 +396,19 @@ def auto_refine(conn, cluster_id, run_id, min_sub_size=50, min_silhouette=0.15,
     return {"split": True, "n_subclusters": written, "silhouette": float(best_score)}
 
 
+def runs_holding(conn, cluster_id):
+    """The runs with a member of `cluster_id` a refine can use, newest first."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT cc.cluster_run_id::text
+            FROM claim_clusters cc JOIN claims c ON c.id = cc.claim_id
+            WHERE cc.cluster_id = %s AND c.embedding IS NOT NULL
+            GROUP BY cc.cluster_run_id
+            ORDER BY max(cc.computed_at) DESC
+        """, (cluster_id,))
+        return [r[0] for r in cur.fetchall()]
+
+
 def main():
     parser = argparse.ArgumentParser(description="Interactive cluster refinement")
     parser.add_argument(
@@ -404,7 +417,10 @@ def main():
         help="Postgres URL (default: $MAINTENANCE_DATABASE_URL, then $DATABASE_URL; no built-in default)",
     )
     parser.add_argument("--cluster-id", type=int, required=False)
-    parser.add_argument("--run-id", default=None, help="Cluster run ID (default: latest)")
+    parser.add_argument("--run-id", default=None,
+                        help="Cluster run ID (default: the newest seeded run; the sub-clusters an "
+                             "interactive refine writes are in a run of their own, printed as "
+                             "run_id, which must be named here)")
     parser.add_argument("--auto", action="store_true",
                         help="Non-interactive: embedding-subcluster + LLM label")
     args = parser.parse_args()
@@ -419,6 +435,8 @@ def main():
         # Not claim_clusters: it keeps one row per claim, so a claim no later
         # run assigned still names an older run.
         args.run_id = project_to_themes.latest_run_id(conn)
+        print(f"Using run {args.run_id} (the newest seeded run; --run-id picks another)",
+              file=sys.stderr)
 
     if not args.auto and args.cluster_id is None:
         parser.error("--cluster-id is required without --auto")
@@ -426,6 +444,16 @@ def main():
     if args.auto:
         if args.cluster_id is None:
             print("ERROR: --auto requires --cluster-id", file=sys.stderr); sys.exit(1)
+
+    holders = runs_holding(conn, args.cluster_id)
+    if args.run_id.lower() not in holders:
+        where = (f"It has some in run(s) {', '.join(holders)}: name one with --run-id."
+                 if holders else "No run has it.")
+        print(f"ERROR: cluster {args.cluster_id} has no claims in run {args.run_id}. {where}",
+              file=sys.stderr)
+        sys.exit(1)
+
+    if args.auto:
         import json as _json
         print(_json.dumps(auto_refine(conn, args.cluster_id, args.run_id)))
         conn.close(); return
