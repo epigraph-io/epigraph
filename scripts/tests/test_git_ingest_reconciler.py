@@ -469,6 +469,23 @@ class MainLoopTests(unittest.TestCase):
             self.assertIn(author, logs.output[0])
         self.assertLess(len(logs.output[0]), 9000)
 
+    def test_a_long_refusal_keeps_its_start_and_counts_what_it_drops(self):
+        """The first line says how many agents are refused; the list follows."""
+        head = "pr-ingest failed: nothing was written: 300 of the 302 agents"
+        authors = [f"  - git author A{i} <a{i}@example.com>: not registered" for i in range(300)]
+        out = gir.stderr_for_log("\n".join(["warning: one", "warning: two", head, *authors]))
+        self.assertLess(len(out), gir.STDERR_LOG_CHARS + 100)
+        first, second, *listed, last = out.split("\n")
+        self.assertEqual((first, second), ("[2 earlier lines not shown]", head))
+        self.assertEqual(listed, authors[:len(listed)])
+        self.assertGreater(len(listed), 100)
+        self.assertEqual(last, f"[{300 - len(listed)} later lines not shown]")
+
+    def test_a_long_output_without_an_error_line_keeps_its_end(self):
+        out = gir.stderr_for_log("x" * 9000 + "\nthe cause")
+        self.assertTrue(out.startswith("[the first 1010 characters are not shown]"))
+        self.assertTrue(out.endswith("the cause"))
+
 ORCH = "7b3a0c1e-0000-4000-8000-000000000001"
 SECRET = "tok-very-secret-value"
 KEYF = "/s/author.key"
