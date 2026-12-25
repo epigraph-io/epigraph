@@ -874,10 +874,19 @@ jobs:
         # They are `#[sqlx::test]`: which claims the reranker shows its model,
         # and what the bridge programs report. No API key and no model call: a
         # provider registered by the test, or the mock.
+        #
+        # The unit tests of the `cross_source_sweep` binary and the last four
+        # suites need the feature too: the verifier's reads under the
+        # maintenance login, and the reranker and bridge pipelines over the
+        # mock.
         run: >-
           cargo test -p epigraph-cli --features genai --locked --no-fail-fast
+          --bin cross_source_sweep
           --test cross_source_sweep_smoke --test rerank_scope
           --test bridge_programs_run
+          --test cross_source_verifier_maintenance_login
+          --test rerank_candidates_table
+          --test bridge_component_pipeline --test bridge_sweep_pipeline
       - name: Genai API handler tests
         # routes::analyze::genai_handler_tests is `#[cfg(all(test, feature =
         # "genai"))]`, so no other step runs it: the analyze handler must ask
