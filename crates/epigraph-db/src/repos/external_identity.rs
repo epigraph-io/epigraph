@@ -300,6 +300,7 @@ impl ExternalIdentityRepository {
                     import.claim,
                     import.decl,
                     import.signer_id,
+                    None,
                 )
                 .await?;
                 let id: Uuid = row.id.into();

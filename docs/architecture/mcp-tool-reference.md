@@ -47,10 +47,40 @@ function: `atom_bbas_backfilled` counts them, and the retry still reports
 `already_ingested: true`. No ingest repairs another agent's atom. A private or
 team ingest repairs only the agent's non-public atoms in the ingest's own
 group, never a public atom (its mass function would be public). A retracted
-mass function is never re-added. The
-repair covers atom mass functions only. An epistemic edge (`supports`,
-`contradicts`, ...) whose source atom had no belief when it was written stays
-unwired after the retry, and `claims_missing_bba` does not count it.
+mass function is never re-added.
+
+**Edge factors.** A relationship that carries belief (`supports`,
+`contradicts`, ...) moves its target's belief through a mass function of its
+own, the edge factor: a snapshot of the source's belief when it is wired. The
+factors are wired after the atoms' mass functions, each claim's incoming
+relationships before its outgoing ones, so a first ingest and a re-ingest
+store the same masses. Atoms and factors are wired after the document is
+committed, in short transactions of at most ten, so another writer of a claim
+waits for one of those, not for the whole wiring. (The walk before them is one
+transaction: a claim it labels stays locked until it commits.) When the wiring
+stops part way, what it committed stays and a re-ingest wires the rest in the
+same order.
+`edges_missing_factor` counts the relationships that still wait for a factor.
+One whose source can hold no belief (a thesis, section or paragraph that
+nothing supports) is not counted.
+
+**Which claim an atom resolves to.** A public ingest resolves an atom only to
+an existing PUBLIC claim with the same text: a current one before a retired
+one, then the one this document already asserts, then the one under the id
+derived from the text, then the oldest. When there is none it writes a public
+atom of its own. That atom's id is usually, not always, the one derived from
+the text: read it from the graph, do not compute it. When only a retired claim
+holds the text it is still used, and `converged_atoms_retired` counts it.
+
+**The document key.** `source.doi`, else a `source.uri` that names an
+identifier. A resolver link, a publisher's page with the DOI in its path
+(`https://<host>/doi/10.x/y`, `/doi/pdf/...`, `/doi/10.x/y/full`) and the bare
+DOI are one key; a link's query, fragment and trailing `/` are not part of it,
+and its `%2F` is a `/`. A supplement's page (`/doi/suppl/...`) keeps its own
+key. Every spelling of
+an arXiv paper, old-style ids (`hep-th/9901001`) included, is the key
+`10.48550/arXiv.<id>` without a version. A uri on another site is searched for
+an arXiv id only when it names arXiv.
 
 **Relationship paths.** Every `relationships[].source_path` and
 `target_path` must name a node of THIS extraction (zero-based indices, slash
@@ -530,10 +560,12 @@ their `executes` edges take one tenancy.
   lineage is refused.
 - Claims the plan reuses keep their own tenancy and are listed in the
   response's `reused_items` (`{claim_id, visibility, owner_group_id}`), on a
-  re-ingest too; `reused_items` is present only when `tenancy` is given. A
-  plan that reuses an existing claim private to a group you do not yourself
-  write is refused and writes nothing; on a re-ingest (nothing is written)
-  such a claim is listed with a null tenancy.
+  re-ingest too, where they are the steps of the stored workflow;
+  `reused_items` is present only when `tenancy` is given. A plan that reuses a
+  claim you can read but that is private to a group you do not yourself write
+  is refused and writes nothing. A step has the id derived from its text
+  usually, not always: read step ids with `get_workflow_plan`, do not compute
+  them.
 
 **Embedding.** `embed=false` (default true) embeds nothing: no claim or goal
 text is sent to the embedding provider.

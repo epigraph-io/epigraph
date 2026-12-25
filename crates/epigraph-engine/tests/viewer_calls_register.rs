@@ -305,10 +305,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "compute_combined_belief",
         &["fold_profile"],
     ),
+    // The discount-and-combine half of the fn below, which the preview shares.
+    ("edge_factor.rs", "combine_admitted_rows", &["fold_profile"]),
     (
         "edge_factor.rs",
         "compute_combined_belief_over",
-        &["derivation_scope::retain_for_cache", "fold_profile"],
+        &["derivation_scope::retain_for_cache"],
+    ),
+    // narrows: the claim's stored rows, read through the viewer, to those its
+    // cache may hold.
+    (
+        "edge_factor.rs",
+        "preview_claim_belief_with_prospective",
+        &["derivation_scope::retain_for_cache"],
     ),
     // write: the canonical binary frame, created once.
     (

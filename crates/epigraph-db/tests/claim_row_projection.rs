@@ -147,6 +147,7 @@ async fn create_signed_conn_returns_the_signature_and_key_it_stored(pool: PgPool
         &claim,
         TenancyDecl::public(group),
         Some(agent),
+        None,
     )
     .await
     .expect("create_signed_reporting_conn");

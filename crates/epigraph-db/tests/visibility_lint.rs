@@ -1502,6 +1502,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "lock_claim_create",
+        "NO ROW READ. lock_content_hash_agent for a create that dedups on (content_hash, \
+         agent_id) and may write a public row: the pair, and the text alone (the lock the \
+         creates that dedup on the text take), in lock-key order. It reads no table.",
+    ),
+    (
+        "claim.rs",
         "lock_content_hash_agents",
         "NO ROW READ. lock_content_hash_agent for many pairs at once, in lock-key order \
          (backlog 5b587ae8): it reads no table and returns only how many locks it took. Its \
@@ -1512,7 +1519,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "claim.rs",
         "lock_new_content_hash_agents",
         "WRITE path, discloses nothing. As lock_content_hash_agents, skipping a pair whose \
-         content_hash has a row this session can see: that probe is create_conn's own unlocked \
+         content_hash has a row this session can see and a create of the same declaration may \
+         resolve to (a public one, for a public create): that probe is create_conn's own unlocked \
          VISIBILITY-EXEMPT dedup find, run on the caller's (ingest's) stamped transaction, and \
          it decides only which locks to take; the function returns a lock count, never a row.",
     ),
@@ -3884,6 +3892,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "create_with_id_or_readable_twin_conn",
+        "WRITE. create_with_id_if_absent_signed_conn under a derived id that another claim may hold: when nothing was inserted, it returns the id if the session reads that row, else a row with the same content in the declaration's own tenancy, else it inserts under a fresh id. Its two finds are VISIBILITY-EXEMPT write-path probes under row security on the caller's stamped connection; it returns an id and whether this call inserted it, and nothing says that an id was held by a row the session cannot read.",
+    ),
+    (
+        "claim.rs",
         "create_with_id_if_absent_signed_conn",
         "WRITE. The signed twin of the unsigned form above it (backlog 4ff87716): the same INSERT plus the claim's v1 signature and signer_id, gated by v1_claim_signature_to_store; nothing to filter, and the INSERT is authorised by claims_tenancy's WITH CHECK on the caller's stamped connection.",
     ),
@@ -4786,6 +4799,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          the claim's owner group). It returns only a subset of the ids it was given, and the \
          audience is the CLAIM's readers, not a viewer's, so there is no viewer predicate to \
          splice; the viewer-scoped twin `viewer_derived` takes a `&Viewer` and splices.",
+    ),
+    (
+        "derivation_scope.rs",
+        "edge_factor_would_be_admissible",
+        "READ of one boolean: whether a factor of the given edge, carrying the target claim's own \
+         tenancy, could enter that claim's cached belief. `cache_admissible`'s rule (above) \
+         asked before the row exists: the audience is the claim's readers, not a viewer's, so \
+         there is no viewer predicate to splice, and no row content is returned.",
     ),
     (
         "admin_scope_enforcement.rs",
@@ -6901,10 +6922,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "claim.rs",
         "create_or_get_serialized",
-        &[
-            "Self::create_strict_signed",
-            "Self::lock_content_hash_agent",
-        ],
+        &["Self::create_strict_signed", "Self::lock_claim_create"],
     ),
     // exempt: a corpus-wide maintenance enumerator in EXPECTED_EXEMPTIONS.
     (

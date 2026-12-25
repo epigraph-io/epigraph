@@ -1079,7 +1079,7 @@ pub(crate) async fn create_claim_core(
         // claims accumulated, bug c11c1295) and migration 150 drops it
         // everywhere (backlog 00f1a517), so create_strict silently INSERTs
         // duplicates. The contract is re-asserted here at the app layer:
-        // lock_content_hash_agent, then a find, refusing a duplicate up front
+        // lock_claim_create, then a find, refusing a duplicate up front
         // with the same 409 the constraint would have produced.
         let agent_uuid: Uuid = claim.agent_id.into();
         let dup_conflict = || {
@@ -1093,7 +1093,7 @@ pub(crate) async fn create_claim_core(
         // two branches serialize against each other too) is held on `tx` until
         // this handler commits, so a racer's find runs after this row is
         // visible and answers 409 (backlog 00f1a517).
-        ClaimRepository::lock_content_hash_agent(&mut tx, content_digest.as_slice(), agent_uuid)
+        ClaimRepository::lock_claim_create(&mut tx, content_digest.as_slice(), agent_uuid, decl)
             .await?;
         if ClaimRepository::find_by_content_hash_and_agent(
             &mut tx,

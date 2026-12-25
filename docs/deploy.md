@@ -4220,6 +4220,89 @@ the refusal comes before the dry run rather than at the apply. A blank reason
 was accepted before when nothing retracted was purged; it is now refused
 whatever the frames hold.
 
+### `epigraph-operator wire-document-factors`: belief factors older ingests left out (no migration)
+
+A document's own claim-to-claim relationships (`supports`, `contradicts`, ...)
+move belief through one stored factor per edge. A first ingest stores every
+one, and a re-ingest of a document adds those an older ingest missed. This verb
+does the same for documents nobody will ingest again: it selects each belief
+edge between two claims that one paper asserts and that has no factor, and
+stores the factors in the ingest's own order, each signed by the agent that
+ingested the document and owned by the target claim's group.
+
+Install it with (or after) the `epigraph-api` and `epigraph-mcp` whose ingest
+wires every edge, so that no new document arrives with the gap.
+
+**1. Dry run, in a read-only session.** It needs a maintenance login (a member
+of `epigraph_maintenance`; no superuser, no `BYPASSRLS`) in
+`EPIGRAPH_OPERATOR_MAINTENANCE_DSN`, and writes nothing to the database:
+
+```bash
+PGOPTIONS='-c default_transaction_read_only=on' epigraph-operator wire-document-factors --out <new file>
+```
+
+Set `EPIGRAPH_API` and the server's belief settings as for the applied run. The
+summary's `belief modes:` line says whether they are the server's; do not
+approve a plan where they are not, because its beliefs would differ.
+
+It prints the counts and writes the whole plan as JSON to `--out` (mode 0600):
+every factor with its signer and the target's belief after it, every claim
+whose belief moves (before and after, largest change first), and every edge it
+leaves, with the reason. The last line says whether the session was read-only.
+The beliefs are computed by the wire's and the refold's own functions, not
+estimated; an edge whose effect cannot be computed without writing is left as
+`not_predicted`.
+
+| Left as | Meaning |
+|---|---|
+| `ended_edge`, `candidate`, `belief_neutral`, `retired_end` | the edge or one of its claims no longer takes part |
+| `ingest_agent_unproven` | no single ingesting agent is proven for the edge from the paper's `asserts`, `processed_by` and ingest records, so nobody can sign; an edge added by a second ingest at the same pipeline version is one |
+| `ingest_writer_differs` | the edge was written while one agent's ingest was open, or at its exact time, but its recorded writer is someone else |
+| `ingest_writer_unrecorded` | the edge was written while one agent's ingest was open, and it records no writer or is older than the last `epigraph_reown_legacy_edges_to_signer` run, which rewrites that record |
+| `ingest_unmarked` | the paper's `asserts` rows do not name the ingest, and no trace has the edge's exact time |
+| `source_not_readable`, `target_not_writable` | the ingesting agent (with its operator's teams) lacks that right today; this decides every edge across two groups |
+| `not_predicted` | the target's evidence is filed on another frame, or it is assigned another hypothesis |
+| `behind_held` | its source waits for an edge held for one of the reasons in the previous six rows |
+| `source_without_belief`, `vacuous` | there is nothing to pass on |
+
+For the four `ingest_` reasons the JSON also gives `likely_agent` when every
+trace of the paper names one agent. That is a hint for a decision by hand, not
+a proof, and the verb never signs by it.
+
+**2. Stop.** Have the plan reviewed and approved: beliefs move. A backup taken
+now is the only complete undo (see step 4).
+
+**3. Apply**, on the same login without `PGOPTIONS`, repeating the two counts:
+
+```bash
+epigraph-operator wire-document-factors --apply --confirm-edges <factors to store> --confirm-claims <claims whose belief moves> --manifest-out <new file> --reason "<why>"
+```
+
+It plans again and refuses, writing nothing, unless both counts are the same.
+Before each factor it checks the edge, and the agent's rights on both claims,
+once more; an edge that no longer passes is listed and left.
+Run it under the API server's belief modes; it refuses when it cannot read
+them or they differ (`--allow-mode-skew` overrides). Each batch of at most ten
+factors is one transaction that locks its target claims in id order, as an
+ingest does, so the services can stay up. A batch that loses a deadlock or a
+lock wait is undone and repeated. An edge that keeps failing is listed, and the
+edges behind it are left too, so no factor is taken from a belief that lacks
+one. Exit 0: all stored. 3: something was left, a `--max-batches` stop
+included; repeat from step 1. 1: refused, nothing written. 2: stopped on an
+error; committed batches stand.
+
+A factor keeps the belief its source had when it was stored. Factors that
+already exist are not taken again, so the summary counts those whose source
+moves.
+
+**4. Undo.** `epigraph-operator reverse-document-factors --manifest <file>`
+(dry run; `--apply --reason "<why>"` to do it) retracts the run's rows, newest
+first, each as its signer, and refolds each claim. The rows stay, retracted, so
+a later run does not store them again. A refold gives the belief the remaining
+rows support: a claim whose belief was out of date before the run does not
+return to that value. Such claims are counted, and the manifest holds their
+earlier values.
+
 ### The operator CLI at a glance
 
 Every verb runs on `EPIGRAPH_OPERATOR_MAINTENANCE_DSN`. Writes are audited,
@@ -4228,7 +4311,8 @@ the flags.
 
 **Exit codes: 3 means "not all of it".** `restrict-claims`, `reown-claims` and
 `reown-linked` exit 3 under `--apply` when they held a claim or left an
-eligible one unmoved (a `--max-batches` stop included). What they moved is
+eligible one unmoved (a `--max-batches` stop included), and
+`wire-document-factors` when it left a planned factor. What they moved is
 committed and in the manifest; read the held lines, then run again for the
 rest. A script that runs them under `set -e` must expect it.
 
@@ -4254,7 +4338,7 @@ when they refuse a listed line, and nothing is written then.
 | Passkeys and elevation | `passkey-enroll`, `list-passkeys`, `revoke-passkey`, `end-elevation`, `list-elevations`, `verify-confirmations` |
 | OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes`, `reown-oauth-clients` (and its `--reverse`) |
 | Prompt history | `backfill-snapshot-groups` (no reversal) |
-| Data hygiene | `delete-frames`, `retire-repeated-edges` (reversed by `reverse-repeated-edges`) |
+| Data hygiene | `delete-frames`, `retire-repeated-edges` (reversed by `reverse-repeated-edges`), `wire-document-factors` (reversed by `reverse-document-factors`) |
 
 **`retire-repeated-edges`: deploy first.** Before the first `--apply`, the API,
 the MCP server and every ingest binary must run a build that contains this verb.

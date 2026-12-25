@@ -85,8 +85,8 @@ pub enum IngestExecutorError {
     CallerUnidentified,
 
     /// A declared-tenancy ingest's plan names a claim that already exists and
-    /// that is private to a group the CALLING agent does not write (or that the
-    /// ingest's own stamp cannot read at all). The ingest would write
+    /// that is private to a group the CALLING agent reads but does not write.
+    /// The ingest would write
     /// `executes` / `decomposes_to` edges to it, which row security assigns to
     /// that group, on the system agent's stamp: a write into a group the caller
     /// holds no membership of. Raised on the stamped transaction before any
