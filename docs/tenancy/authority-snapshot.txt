@@ -146,6 +146,7 @@ function | epigraph_edges_dedup_identity_guard() | owner=<migrator> | security=i
 function | epigraph_edges_ingest_written_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=9171cc9d52ea118a1d7d6b5cc5144d5a | config=search_path=pg_catalog, pg_temp | public_execute=true
 function | epigraph_edges_reach(p_from uuid, p_to uuid, p_relationships text[]) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=b79aeb6a9e8eb820eca2ab61a3d8cae8 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_edges_record_declaration() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=9e83ebc1663aa111669ee9a14656716b | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_edges_record_public_restatement() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=ce7dbd343bba0e6da549683acd86295f | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_edges_repoint_unsign() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=a7864a89d1eac4df8caa2e0881989a4f | config=search_path=pg_catalog, public, pg_temp | public_execute=true
 function | epigraph_edges_reserved_act_keys_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=849f517744b1f28c694fb84a7a7033c4 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_edges_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=aab630ac54ca790bd6609a088ba5e572 | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -619,6 +620,7 @@ table | privatization_plan_items | owner=<migrator> | rls=true | force_rls=true
 table | privatization_plans | owner=<migrator> | rls=true | force_rls=true
 table | provenance_log | owner=<migrator> | rls=true | force_rls=true
 table | provenance_log_written_tenancy | owner=<migrator> | rls=false | force_rls=false
+table | public_restatement_log | owner=<migrator> | rls=false | force_rls=false
 table | readable_set_epochs | owner=<migrator> | rls=true | force_rls=true
 table | reasoning_traces | owner=<migrator> | rls=true | force_rls=true
 table | recall_events | owner=<migrator> | rls=true | force_rls=true
@@ -1261,6 +1263,7 @@ grant | function | epigraph_edges_declared_guard() | epigraph_maintenance | EXEC
 grant | function | epigraph_edges_reach(p_from uuid, p_to uuid, p_relationships text[]) | epigraph_app | EXECUTE
 grant | function | epigraph_edges_reach(p_from uuid, p_to uuid, p_relationships text[]) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_edges_record_declaration() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_edges_record_public_restatement() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_edges_tenancy() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_elevated_access_audit(p_since timestamp with time zone, p_limit integer) | epigraph_app | EXECUTE
 grant | function | epigraph_elevated_access_audit(p_since timestamp with time zone, p_limit integer) | epigraph_maintenance | EXECUTE
@@ -1925,6 +1928,7 @@ grant | table | privatization_plans | epigraph_maintenance | DELETE,INSERT,SELEC
 grant | table | provenance_log | epigraph_app | INSERT,SELECT
 grant | table | provenance_log | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | provenance_log_written_tenancy | epigraph_maintenance | INSERT,SELECT
+grant | table | public_restatement_log | epigraph_maintenance | INSERT,SELECT
 grant | table | readable_set_epochs | epigraph_app | SELECT
 grant | table | readable_set_epochs | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | reasoning_traces | epigraph_app | DELETE,INSERT,SELECT,UPDATE
@@ -2054,6 +2058,8 @@ trigger | edges | edges_ingest_written_guard | enabled=O | CREATE TRIGGER edges_
 trigger | edges | edges_mint_factor_on_candidate_commit | enabled=O | CREATE TRIGGER edges_mint_factor_on_candidate_commit AFTER UPDATE OF candidate_state ON public.edges FOR EACH ROW WHEN (((old.candidate_state = 'candidate'::epigraph_candidate_state) AND (new.candidate_state = 'committed'::epigraph_candidate_state))) EXECUTE FUNCTION epigraph_mint_factors_on_candidate_commit()
 trigger | edges | edges_owner_immutable | enabled=O | CREATE TRIGGER edges_owner_immutable BEFORE UPDATE OF owner_group_id, co_owner_group_id, writer_group_id, declared_owner_group_id, declared_co_owner_group_id ON public.edges FOR EACH ROW WHEN (((old.owner_group_id IS DISTINCT FROM new.owner_group_id) OR (old.co_owner_group_id IS DISTINCT FROM new.co_owner_group_id) OR (old.writer_group_id IS DISTINCT FROM new.writer_group_id) OR (old.declared_owner_group_id IS DISTINCT FROM new.declared_owner_group_id) OR (old.declared_co_owner_group_id IS DISTINCT FROM new.declared_co_owner_group_id))) EXECUTE FUNCTION epigraph_owner_immutable_guard()
 trigger | edges | edges_provenance_log_inherit_tenancy | enabled=O | CREATE TRIGGER edges_provenance_log_inherit_tenancy AFTER UPDATE ON public.edges FOR EACH ROW WHEN ((((old.owner_group_id IS DISTINCT FROM new.owner_group_id) OR ((old.visibility)::text IS DISTINCT FROM (new.visibility)::text)) OR (old.co_owner_group_id IS DISTINCT FROM new.co_owner_group_id))) EXECUTE FUNCTION epigraph_provenance_log_follow('edge')
+trigger | edges | edges_record_public_restatement | enabled=O | CREATE TRIGGER edges_record_public_restatement AFTER INSERT ON public.edges FOR EACH ROW WHEN ((((new.visibility)::text = 'group'::text) AND ((new.source_type)::text = 'claim'::text) AND ((new.target_type)::text = 'claim'::text) AND (lower((new.relationship)::text) = ANY (ARRAY['decomposes_to'::text, 'derived_from'::text])))) EXECUTE FUNCTION epigraph_edges_record_public_restatement()
+trigger | edges | edges_record_public_restatement_repoint | enabled=O | CREATE TRIGGER edges_record_public_restatement_repoint AFTER UPDATE ON public.edges FOR EACH ROW WHEN (((((((old.source_id IS DISTINCT FROM new.source_id) OR ((old.source_type)::text IS DISTINCT FROM (new.source_type)::text)) OR (old.target_id IS DISTINCT FROM new.target_id)) OR ((old.target_type)::text IS DISTINCT FROM (new.target_type)::text)) OR (lower((old.relationship)::text) IS DISTINCT FROM lower((new.relationship)::text))) AND ((new.visibility)::text = 'group'::text) AND ((new.source_type)::text = 'claim'::text) AND ((new.target_type)::text = 'claim'::text) AND (lower((new.relationship)::text) = ANY (ARRAY['decomposes_to'::text, 'derived_from'::text])))) EXECUTE FUNCTION epigraph_edges_record_public_restatement()
 trigger | edges | edges_repoint_unsign | enabled=O | CREATE TRIGGER edges_repoint_unsign BEFORE UPDATE OF source_id, source_type, target_id, target_type ON public.edges FOR EACH ROW EXECUTE FUNCTION epigraph_edges_repoint_unsign()
 trigger | edges | edges_reserved_act_keys_guard | enabled=O | CREATE TRIGGER edges_reserved_act_keys_guard BEFORE INSERT OR UPDATE ON public.edges FOR EACH ROW WHEN ((new.properties ?| ARRAY['supersede_act'::text, 'created_claim'::text, 'ingest_authors'::text, 'ingested_by'::text, 'replaces_author'::text])) EXECUTE FUNCTION epigraph_edges_reserved_act_keys_guard()
 trigger | edges | edges_role_projection_guard_delete | enabled=O | CREATE TRIGGER edges_role_projection_guard_delete BEFORE DELETE ON public.edges FOR EACH ROW WHEN ((old.properties @> '{"source": "role_assignments", "projection": true}'::jsonb)) EXECUTE FUNCTION epigraph_role_projection_edges_guard()
