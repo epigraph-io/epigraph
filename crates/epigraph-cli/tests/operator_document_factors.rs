@@ -583,8 +583,6 @@ async fn counts_that_differ_from_the_plan_are_refused(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_run_stopped_half_way_is_finished_by_the_next(pool: PgPool) {
     let (one, two) = (author(&pool).await, author(&pool).await);
-    // The second agent acts for a human, whose group its edges record.
-    operated(&pool, two.agent).await;
     let chain = [('C', '+', 'D'), ('B', '+', 'C'), ('A', '+', 'B')];
     ingest(&one, "first", &chain).await;
     ingest(&two, "second", &chain).await;
@@ -597,7 +595,7 @@ async fn a_run_stopped_half_way_is_finished_by_the_next(pool: PgPool) {
     assert_eq!(count(&plan, "papers"), 2);
     assert_eq!(
         plan["counts"]["by_recorded_writer"],
-        json!({"operator_group": 3, "own_group": 3}),
+        json!({"own_group": 6}),
         "{plan}"
     );
     let (run, _) = login.apply(&plan, &["--max-batches", "1"]);
@@ -1091,6 +1089,92 @@ async fn an_edge_another_session_may_have_written_is_not_signed(pool: PgPool) {
     assert_eq!(
         left(&plan),
         &json!({"ingest_writer_unrecorded": 3, "ingest_unmarked": 1}),
+        "{plan}"
+    );
+    login.drop(&pool).await;
+}
+
+/// An operator's group is recorded for all of its agents and for itself. In a
+/// time window alone it does not say which of them wrote an edge, so the edge
+/// is left, whoever ingested the document; at the ingest's exact instant the
+/// agent is named, and the edge is wired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_under_a_group_several_agents_write_under_is_left(pool: PgPool) {
+    let (first, sibling) = (author(&pool).await, author(&pool).await);
+    let human = operated(&pool, first.agent).await;
+    let alone = author(&pool).await;
+    let operator = author(&pool).await;
+    fixture::make_human_operator(&pool, operator.agent).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    for (agent, acts_for) in [
+        (sibling.agent, human),
+        (crate::author(&pool).await.agent, operator.agent),
+    ] {
+        epigraph_db::AgentRepository::link_operator(&mut conn, agent, acts_for)
+            .await
+            .expect("operator link");
+    }
+    drop(conn);
+    let two = [('A', '+', 'B'), ('C', '+', 'D')];
+    ingest(&first, "shared", &two).await;
+    ingest(&operator, "operator", &two[..1]).await;
+    ingest(&alone, "alone", &two[..1]).await;
+    ingest(&sibling, "sibling", &two[..1]).await;
+    strip_factors(&pool).await;
+
+    // C -> D is the sibling's own later link, inside a window that a stamp two
+    // days on closes: its record is the one the first agent's edges carry.
+    let later = edge(&pool, "shared", 'C', 'D').await;
+    let writers: i64 =
+        sqlx::query_scalar("SELECT count(DISTINCT writer_group_id) FROM edges WHERE id = ANY($1)")
+            .bind([later, edge(&pool, "sibling", 'A', 'B').await])
+            .fetch_one(&pool)
+            .await
+            .expect("writers");
+    assert_eq!(writers, 1, "PREMISE: siblings record one group");
+    change(
+        &pool,
+        "UPDATE edges SET created_at = created_at + interval '1 day' WHERE id = $1",
+        later,
+    )
+    .await;
+    let a = claim(&pool, "shared", 'A').await;
+    change(
+        &pool,
+        "UPDATE edges SET created_at = created_at + interval '2 days' \
+          WHERE relationship = 'processed_by' AND source_id IN \
+                (SELECT source_id FROM edges WHERE relationship = 'asserts' AND target_id = $1)",
+        a,
+    )
+    .await;
+
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(left(&plan), &json!({"ingest_writer_shared": 4}), "{plan}");
+    for (tag, agent) in [("shared", first.agent), ("operator", operator.agent)] {
+        let entry = entry(&plan, edge(&pool, tag, 'A', 'B').await);
+        assert_eq!(id(&entry["likely_agent"]), agent, "{entry}");
+    }
+    assert_eq!(
+        edges_of(&plan),
+        std::collections::BTreeSet::from([edge(&pool, "alone", 'A', 'B').await])
+    );
+
+    // The first agent's own edge at the instant of its ingest's `asserts` row.
+    let named = edge(&pool, "shared", 'A', 'B').await;
+    change(
+        &pool,
+        "UPDATE edges e SET created_at = (SELECT max(a.created_at) FROM edges a \
+            WHERE a.relationship = 'asserts' AND a.source_type = 'paper' \
+              AND a.target_id IN (e.source_id, e.target_id)) WHERE e.id = $1",
+        named,
+    )
+    .await;
+    let plan = login.plan();
+    assert!(edges_of(&plan).contains(&named), "{plan}");
+    assert_eq!(
+        plan["counts"]["by_recorded_writer"],
+        json!({"operator_group": 1, "own_group": 1}),
         "{plan}"
     );
     login.drop(&pool).await;

@@ -45,8 +45,11 @@
 //!   marker's `by`), and no later than that agent's first stamp after that,
 //!   was written while the ingest was open. That alone does not say who wrote
 //!   it, so the edge's recorded writer (`edges.writer_group_id`, which the
-//!   database sets from the writing session) must also be a home group of the
-//!   agent: its own personal group, or its operator's. The maintenance step
+//!   database sets from the writing session) must also be the agent's own
+//!   personal group, and one no other agent's writes are recorded under. An
+//!   operator's group is recorded for every agent of that operator, and for the
+//!   operator itself, so it says whose agent wrote the edge but not which one
+//!   (`ingest_writer_shared`). The maintenance step
 //!   `epigraph_reown_legacy_edges_to_signer` rewrites that column from the
 //!   edge's signing key, so on an edge older than its last run the column
 //!   cannot be that second proof. It can still speak against an agent the
@@ -144,6 +147,9 @@ pub enum Hold {
     /// Written while one agent's ingest was open; the edge records no writer,
     /// or one a later maintenance step may have written.
     IngestWriterUnrecorded,
+    /// Written while one agent's ingest was open; the edge records a group that
+    /// several agents write under (an operator's), so not which of them.
+    IngestWriterShared,
     /// Written before one agent's stamp, after `asserts` rows that name no
     /// ingest.
     IngestUnmarked,
@@ -153,7 +159,8 @@ pub enum Hold {
     TargetNotWritable,
     /// Its exact effect cannot be computed without writing it (module doc).
     NotPredicted,
-    /// Its source waits for an edge held for one of the seven reasons above.
+    /// Its source waits for an edge held for a reason a later decision could
+    /// lift ([`Hold::holds_downstream`]).
     BehindHeld,
     /// The source holds no belief, and nothing in this run gives it one.
     SourceWithoutBelief,
@@ -170,6 +177,7 @@ impl Hold {
             Self::IngestAgentUnproven
                 | Self::IngestWriterDiffers
                 | Self::IngestWriterUnrecorded
+                | Self::IngestWriterShared
                 | Self::IngestUnmarked
                 | Self::SourceNotReadable
                 | Self::TargetNotWritable
@@ -189,6 +197,7 @@ impl Hold {
             Self::IngestAgentUnproven => "ingest_agent_unproven",
             Self::IngestWriterDiffers => "ingest_writer_differs",
             Self::IngestWriterUnrecorded => "ingest_writer_unrecorded",
+            Self::IngestWriterShared => "ingest_writer_shared",
             Self::IngestUnmarked => "ingest_unmarked",
             Self::SourceNotReadable => "source_not_readable",
             Self::TargetNotWritable => "target_not_writable",
@@ -611,7 +620,8 @@ type Asserts = Vec<(DateTime<Utc>, Option<Uuid>)>;
 pub enum Writer {
     /// The agent's own personal group.
     OwnGroup,
-    /// Its operator's personal group.
+    /// Its operator's personal group, which other agents write under too: the
+    /// agent is proven by the edge's exact instant.
     OperatorGroup,
     /// None: the agent is proven by the edge's exact instant alone.
     Unrecorded,
@@ -641,6 +651,9 @@ struct Traces {
     /// The groups a named agent's own writes are recorded under, and whose
     /// they are.
     homes: HashMap<Uuid, HashMap<Uuid, Writer>>,
+    /// The named agents whose own group other agents' writes are recorded
+    /// under too, because they act for it.
+    operators: HashSet<Uuid>,
 }
 
 impl Traces {
@@ -699,8 +712,13 @@ impl Traces {
                 if edge.writer_group_id.is_none() || edge.writer_may_be_rewritten {
                     Err(Hold::IngestWriterUnrecorded)
                 } else {
-                    own.then_some(Proof::Marker)
-                        .ok_or(Hold::IngestWriterDiffers)
+                    match self.writer(edge, agent) {
+                        None => Err(Hold::IngestWriterDiffers),
+                        Some(Writer::OwnGroup) if !self.operators.contains(&agent) => {
+                            Ok(Proof::Marker)
+                        }
+                        Some(_) => Err(Hold::IngestWriterShared),
+                    }
                 }
             } else if open_at_the_edge(unmarked()) {
                 Err(if own || edge.writer_may_be_rewritten {
@@ -796,17 +814,18 @@ async fn ingest_traces(
                 .or_insert(proof);
         }
     }
-    traces.homes = home_groups(&mut *conn, &traces.named).await?;
+    (traces.homes, traces.operators) = home_groups(&mut *conn, &traces.named).await?;
     Ok(traces)
 }
 
 /// The groups the database records as the writer of an agent's edges
 /// (`epigraph_writer_group()`): its personal group, or its operator's, of an
-/// ended operator link too, since the edge may date from then.
+/// ended operator link too, since the edge may date from then. With them, the
+/// agents whose own group is such an operator's.
 async fn home_groups(
     conn: &mut PgConnection,
     named: &HashMap<Uuid, BTreeSet<Uuid>>,
-) -> anyhow::Result<HashMap<Uuid, HashMap<Uuid, Writer>>> {
+) -> anyhow::Result<(HashMap<Uuid, HashMap<Uuid, Writer>>, HashSet<Uuid>)> {
     let agents: Vec<Uuid> = named
         .values()
         .flatten()
@@ -814,12 +833,16 @@ async fn home_groups(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let rows: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
-        "SELECT a.id, g.id, true FROM unnest($1::uuid[]) AS a(id) \
+    let rows: Vec<(Uuid, Uuid, bool, bool)> = sqlx::query_as(
+        "SELECT a.id, g.id, true, \
+                public.epigraph_is_human_operator(a.id) \
+                OR EXISTS (SELECT 1 FROM public.operator_links l \
+                            WHERE l.operator_id = a.id OR l.operator_group_id = g.id) \
+           FROM unnest($1::uuid[]) AS a(id) \
            JOIN public.groups g ON g.did_key = 'did:epigraph:personal:' || a.id::text \
             AND g.kind = 'personal' AND g.created_by_agent_id = a.id \
           UNION \
-         SELECT a.id, o.operator_group_id, false FROM unnest($1::uuid[]) AS a(id) \
+         SELECT a.id, o.operator_group_id, false, false FROM unnest($1::uuid[]) AS a(id) \
           CROSS JOIN LATERAL public.epigraph_operator_of_author(a.id) o \
           WHERE o.operator_group_id IS NOT NULL",
     )
@@ -827,7 +850,11 @@ async fn home_groups(
     .fetch_all(&mut *conn)
     .await?;
     let mut homes: HashMap<Uuid, HashMap<Uuid, Writer>> = HashMap::new();
-    for (agent, group, own) in rows {
+    let mut operators = HashSet::new();
+    for (agent, group, own, operator) in rows {
+        if operator {
+            operators.insert(agent);
+        }
         let whose = if own {
             Writer::OwnGroup
         } else {
@@ -840,7 +867,7 @@ async fn home_groups(
             .and_modify(|w| *w = (*w).min(whose))
             .or_insert(whose);
     }
-    Ok(homes)
+    Ok((homes, operators))
 }
 
 /// The agent proven to have written an edge, or why none is.
@@ -1815,6 +1842,27 @@ mod tests {
             Err(Hold::IngestWriterDiffers),
             "an agent without a home group wrote no recorded edge"
         );
+    }
+
+    #[test]
+    fn a_group_several_agents_write_under_names_none_of_them_in_a_time_window() {
+        let x = 7;
+        let agent = Uuid::from_u128(x);
+        let open = || traces(&[(5, 1, Some(x)), (6, 2, Some(x))], &[(12, x)]);
+        let mut operated = open();
+        operated.homes.insert(
+            agent,
+            HashMap::from([(Uuid::from_u128(x + 1000), Writer::OperatorGroup)]),
+        );
+        assert_eq!(proven(&operated, Some(x)), Err(Hold::IngestWriterShared));
+        let mut operator = open();
+        operator.operators.insert(agent);
+        assert_eq!(proven(&operator, Some(x)), Err(Hold::IngestWriterShared));
+        // The edge's exact instant names the agent without its writer.
+        for mut traces in [operated, operator] {
+            traces.at(Uuid::from_u128(100), 10, agent, Proof::Marker);
+            assert_eq!(proven(&traces, Some(x)), Ok((x, Proof::Marker)));
+        }
     }
 
     #[test]
