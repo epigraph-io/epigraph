@@ -7491,10 +7491,13 @@ impl ClaimRepository {
     /// agent's own lock stands in for them all ("Two levels" on
     /// [`Self::lock_content_hash_agent`]).
     ///
-    /// The value is a trade: below it, an ingest leaves the agent's other
-    /// writes alone; at the server's default table (64 x 100 entries) some 25
-    /// transactions can hold the full number at once.
-    pub const MAX_PAIR_LOCKS_PER_AGENT: usize = 256;
+    /// The value is a trade. Up to it, an ingest leaves the agent's other
+    /// writes alone, so it is above the size of an ordinary large document.
+    /// Each pair is one entry of the shared lock table, and an ingest holds a
+    /// few hundred more for the relations it touches: four ingests with the
+    /// full number fit a server's default table (64 x 100 entries), a fifth
+    /// does not. `ingest_prelocks_new_atoms.rs` measures it.
+    pub const MAX_PAIR_LOCKS_PER_AGENT: usize = 1_024;
 
     /// Take [`Self::lock_content_hash_agent`] for every `(content_hash,
     /// agent_id)` in `pairs`, in lock-key order, for the rest of the caller's

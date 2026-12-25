@@ -252,7 +252,7 @@ async fn waits_on_its_lowest_new_claim(pool: PgPool, atom: bool) {
 
 /// Records, when an ingest writes its closing `processed_by` edge (the end of
 /// the walk, everything still held), each kind of advisory lock its backend
-/// holds.
+/// holds, and under class -1 its entries in the shared lock table, of any kind.
 async fn record_locks_at_the_end_of_a_walk(pool: &PgPool) {
     sqlx::raw_sql(
         "CREATE TABLE lock_probe (paper uuid, class bigint, held bigint); \
@@ -261,6 +261,9 @@ async fn record_locks_at_the_end_of_a_walk(pool: &PgPool) {
              INSERT INTO lock_probe \
              SELECT NEW.source_id, classid::bigint, count(*) FROM pg_locks \
               WHERE locktype = 'advisory' AND pid = pg_backend_pid() GROUP BY 2; \
+             INSERT INTO lock_probe \
+             SELECT NEW.source_id, -1, count(*) FROM pg_locks \
+              WHERE pid = pg_backend_pid() AND NOT fastpath; \
              RETURN NULL; \
          END $$; \
          CREATE TRIGGER lock_probe AFTER INSERT ON edges FOR EACH ROW \
@@ -271,13 +274,14 @@ async fn record_locks_at_the_end_of_a_walk(pool: &PgPool) {
     .expect("install the probe");
 }
 
-/// `(pair locks, agent locks, every other advisory lock)` the ingest of `doi`
-/// held at the end of its walk.
-async fn locks_held_by(pool: &PgPool, title: &str) -> (i64, i64, i64) {
+/// `(pair locks, agent locks, every other advisory lock, lock-table entries of
+/// any kind)` the ingest of `title` held at the end of its walk.
+async fn locks_held_by(pool: &PgPool, title: &str) -> (i64, i64, i64, i64) {
     sqlx::query_as(
         "SELECT COALESCE(sum(held) FILTER (WHERE class = pair), 0)::bigint, \
                 COALESCE(sum(held) FILTER (WHERE class = agent), 0)::bigint, \
-                COALESCE(sum(held) FILTER (WHERE class NOT IN (pair, agent)), 0)::bigint \
+                COALESCE(sum(held) FILTER (WHERE class NOT IN (-1, pair, agent)), 0)::bigint, \
+                COALESCE(sum(held) FILTER (WHERE class = -1), 0)::bigint \
            FROM lock_probe JOIN papers p ON p.id = paper, \
                 (SELECT hashtext('epigraph.claim_dedup')::bigint & 4294967295 AS pair, \
                         hashtext('epigraph.claim_dedup_agent')::bigint & 4294967295 AS agent) k \
@@ -291,7 +295,9 @@ async fn locks_held_by(pool: &PgPool, title: &str) -> (i64, i64, i64) {
 
 /// A document with more new claims than the limit ends its walk holding a
 /// handful of advisory locks, not one (or two, with its evidence) per claim. A
-/// small one holds one per new claim and one on its agent.
+/// small one holds one per new claim and one on its agent. Four ingests of the
+/// largest size that takes pair locks fit a server's default lock table (64
+/// entries x 100 connections), their relation locks included.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_large_ingest_holds_a_bounded_number_of_advisory_locks(pool: PgPool) {
     let server = app_role_server(&pool).await;
@@ -300,8 +306,21 @@ async fn a_large_ingest_holds_a_bounded_number_of_advisory_locks(pool: PgPool) {
         .expect("stdio viewer");
     record_locks_at_the_end_of_a_walk(&pool).await;
     let mut others = Vec::new();
+    let mut pair_locks = Vec::new();
+    let limit = i64::try_from(ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT).expect("limit");
+    // A document of one paragraph has this many claims beside its atoms.
+    let nodes = new_claims(
+        &extraction("10.9999/nodes", &["one".into()]),
+        "10.9999/nodes",
+    )
+    .len()
+        - 1;
     for (doi, atoms) in [
         ("10.9999/lock-count-small", 3),
+        (
+            "10.9999/lock-count-at-the-limit",
+            ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT - nodes,
+        ),
         (
             "10.9999/lock-count-large",
             ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT + 50,
@@ -322,19 +341,28 @@ async fn a_large_ingest_holds_a_bounded_number_of_advisory_locks(pool: PgPool) {
         .await
         .map_err(|e| e.message.to_string())
         .expect("ingest");
-        let (pairs, agents, other) = locks_held_by(&pool, &format!("Prelock doc {doi}")).await;
-        eprintln!("{doi}: {new} new claims, {pairs} pair, {agents} agent, {other} other locks");
-        let limit = i64::try_from(ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT).expect("limit");
+        let (pairs, agents, other, entries) =
+            locks_held_by(&pool, &format!("Prelock doc {doi}")).await;
+        eprintln!(
+            "{doi}: {new} new claims, {pairs} pair, {agents} agent, {other} other advisory locks, \
+             {entries} lock-table entries"
+        );
         assert_eq!(
             pairs,
             if new > limit { 0 } else { new },
             "{doi}: pair locks"
         );
         assert_eq!(agents, 1, "{doi}: the agent's lock");
+        assert!(
+            4 * entries < 64 * 100,
+            "{doi}: four such ingests fit the default lock table: {entries} entries each"
+        );
+        pair_locks.push(pairs);
         others.push(other);
     }
-    assert_eq!(
-        others[0], others[1],
-        "the walk's other advisory locks do not grow with the document"
+    assert_eq!(pair_locks[1], limit, "the full number of pairs");
+    assert!(
+        others.iter().all(|other| *other == others[0]),
+        "the walk's other advisory locks do not grow with the document: {others:?}"
     );
 }
