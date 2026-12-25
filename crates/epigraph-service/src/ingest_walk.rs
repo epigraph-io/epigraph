@@ -1752,30 +1752,34 @@ async fn walk_document(
     let mut converged_atoms: Vec<ConvergedAtom> = Vec::new();
 
     // `decl` was resolved above, before the paper row (see there).
-    // Every NEW atom's `(content_hash, agent)` dedup lock, taken here at once
+    // Every NEW claim's `(content_hash, agent)` dedup lock, taken here at once
     // and in key order, before the walk takes any claim row lock (the label
-    // merge onto an existing claim an atom resolves to). Taken one atom at a time in
+    // merge onto an existing claim an atom resolves to). Taken one claim at a time in
     // document order instead, they could deadlock (40P01) against another
-    // multi-pair writer meeting the same new atoms in another order, or
+    // multi-pair writer meeting the same new claims in another order, or
     // against a consolidation that holds one of them while it waits on a row
     // this walk already locked (backlog 5b587ae8; see
     // `ClaimRepository::lock_content_hash_agent`, "Deadlocks and lock-table
-    // use"). The pairs are the ones `persist_planned_claim`'s
-    // `create_signed_reporting_conn` would lock on a miss: the content hash
-    // of the atom's text and the ingesting agent. Only for the atoms this walk
-    // writes: a spine walk writes none and takes none of their locks.
-    let atom_pairs: Vec<(Vec<u8>, Uuid)> = plan
+    // use"). The pairs are the ones `persist_planned_claim`'s creates would
+    // lock on a miss: for an atom resolved by its text, the hash of that text;
+    // for a claim written by id, the digest the plan stores with it. Only for
+    // the claims this walk writes: a spine walk writes no atom and takes none
+    // of their locks. For a document with many new claims, one lock on the
+    // agent stands in for them all ("Two levels" there).
+    let new_claims: Vec<(Option<Uuid>, Vec<u8>, Uuid)> = plan
         .claims
         .iter()
-        .filter(|planned| levels.includes(planned.level) && !writes_by_id(planned, &adopted))
+        .filter(|planned| levels.includes(planned.level))
         .map(|planned| {
-            (
-                ContentHasher::hash(planned.content.as_bytes()).to_vec(),
-                agent_id,
-            )
+            if writes_by_id(planned, &adopted) {
+                (Some(planned.id), planned.content_hash.to_vec(), agent_id)
+            } else {
+                let hash = ContentHasher::hash(planned.content.as_bytes());
+                (None, hash.to_vec(), agent_id)
+            }
         })
         .collect();
-    ClaimRepository::lock_new_content_hash_agents(&mut tx, &atom_pairs)
+    ClaimRepository::lock_new_claims(&mut tx, &new_claims)
         .await
         .map_err(internal_error)?;
     for planned in &plan.claims {
@@ -1942,7 +1946,7 @@ async fn walk_document(
         EvidenceRepository::create(
             &mut *tx,
             &evidence,
-            epigraph_db::EvidenceEdge::supports(edge_key),
+            epigraph_db::EvidenceEdge::supports(edge_key).on_claim_inserted_here(),
         )
         .await
         .map_err(internal_error)?;

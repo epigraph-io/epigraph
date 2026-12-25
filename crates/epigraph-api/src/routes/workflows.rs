@@ -263,6 +263,23 @@ async fn outcome_companion_draft(
     Some((content, embedding))
 }
 
+/// Take the lock `draft`'s companion claim is inserted under, before the report
+/// updates any row on `tx` (`wo::lock_outcome_companion` says why).
+#[cfg(feature = "db")]
+async fn lock_outcome_companion_in(
+    tx: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::Viewer,
+    draft: Option<&(String, Option<String>)>,
+) -> Result<(), ApiError> {
+    // Without a principal the write below is refused before it takes the lock.
+    let (Some((content, _)), Some(author)) = (draft, viewer.principal()) else {
+        return Ok(());
+    };
+    epigraph_service::workflow_outcome::lock_outcome_companion(tx, author, content)
+        .await
+        .map_err(outcome_companion_err)
+}
+
 /// Write `draft` as the caller's companion claim on `tx`, the report's own
 /// stamped transaction, and return its id (backlog c276b834). Owner and
 /// visibility are the caller's default, resolved on `tx` by
@@ -310,18 +327,21 @@ async fn write_outcome_companion_in(
     wo::write_outcome_companion(tx, viewer, &companion, workflow_id, key, tool)
         .await
         .map(Some)
-        .map_err(|e| match e {
-            epigraph_service::errors::ServiceError::InvalidParams(message) => {
-                ApiError::BadRequest { message }
-            }
-            epigraph_service::errors::ServiceError::Denied(reason) => {
-                ApiError::Forbidden { reason }
-            }
-            epigraph_service::errors::ServiceError::Repository(db) => ApiError::from(db),
-            other => ApiError::InternalError {
-                message: format!("the outcome claim write failed: {other}"),
-            },
-        })
+        .map_err(outcome_companion_err)
+}
+
+/// A companion that was not written, by the class of its cause.
+#[cfg(feature = "db")]
+fn outcome_companion_err(e: epigraph_service::errors::ServiceError) -> ApiError {
+    use epigraph_service::errors::ServiceError;
+    match e {
+        ServiceError::InvalidParams(message) => ApiError::BadRequest { message },
+        ServiceError::Denied(reason) => ApiError::Forbidden { reason },
+        ServiceError::Repository(db) => ApiError::from(db),
+        other => ApiError::InternalError {
+            message: format!("the outcome claim write failed: {other}"),
+        },
+    }
 }
 
 #[cfg(feature = "db")]
@@ -1442,6 +1462,7 @@ pub async fn report_outcome(
     // ── ONE stamped transaction for the three writes ──
     let companion_draft = outcome_companion_draft(&state, &request).await;
     let mut tx = state.write_as(&viewer, "report_outcome").await?;
+    lock_outcome_companion_in(&mut tx, &viewer, companion_draft.as_ref()).await?;
     let refused = |e: &epigraph_db::DbError| {
         tracing::warn!(
             target: "tenancy.scoped_write",
@@ -1950,6 +1971,7 @@ pub async fn report_hierarchical_outcome(
     let mut tx = state
         .write_as(&viewer, "report_hierarchical_outcome")
         .await?;
+    lock_outcome_companion_in(&mut tx, &viewer, companion_draft.as_ref()).await?;
 
     // 1-3. Lock the workflow row so two concurrent reports cannot both read
     //      `use_count = n` and write `n + 1`, answer a caller that does not
@@ -2330,6 +2352,14 @@ pub async fn evolve_step(
     // the set re-read under the lock, admit the act and drive its records.
     let first = require_api_lineage_authority(&mut tx, &auth, &viewer, agent, parent_id).await?;
     let plans: Vec<Uuid> = first.iter().map(|(w, _)| *w).collect();
+    // The new step's dedup lock comes before the plan locks, as in `add_step`.
+    epigraph_db::ClaimRepository::lock_content_hash_agent(
+        &mut tx,
+        &epigraph_crypto::ContentHasher::hash(req.content.as_bytes()),
+        agent,
+    )
+    .await
+    .map_err(|e| step_write_err("evolve_step: could not lock the new step's content", e))?;
     epigraph_db::WorkflowRepository::lock_plans_for_evolve(&mut tx, &plans)
         .await
         .map_err(|e| step_write_err("evolve_step: could not lock the step's plans", e))?;
@@ -3754,14 +3784,17 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
 /// PostgreSQL ended because it and another transaction waited for each other
 /// wrote nothing and can be sent again: 409 with
 /// [`epigraph_db::DEADLOCK_RETRY`], as `routes/challenge.rs` answers it, naming
-/// neither the plan nor the claims. Anything else is a 500 that opens with
-/// `context`.
+/// neither the plan nor the claims. So is one that waited too long for a lock.
+/// Anything else is a 500 that opens with `context`.
 #[cfg(feature = "db")]
 fn step_write_err(context: &str, e: epigraph_db::DbError) -> ApiError {
     if e.is_deadlock() {
         return ApiError::Conflict {
             reason: epigraph_db::DEADLOCK_RETRY.to_string(),
         };
+    }
+    if e.is_lock_conflict_refusal() {
+        return ApiError::from(e);
     }
     ApiError::InternalError {
         message: format!("{context}: {e}"),

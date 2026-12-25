@@ -5,9 +5,9 @@
 //! # Why
 //!
 //! Migration 150 dropped the full `UNIQUE (content_hash, agent_id)`
-//! constraint; writers that dedup now serialize on a transaction-scoped
+//! constraint; claim writers now serialize on a transaction-scoped
 //! advisory lock (`ClaimRepository::lock_content_hash_agent`), and not every
-//! writer takes it. The target (migrations/README.md) is a partial unique
+//! writer looks for an existing row under it. The target (migrations/README.md) is a partial unique
 //! index `(content_hash, agent_id) WHERE is_current`, which cannot be built
 //! while live duplicate groups exist. This verb reconciles those groups; the
 //! index migration is a follow-up, after it has run.

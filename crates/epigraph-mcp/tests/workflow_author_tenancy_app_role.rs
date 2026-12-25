@@ -986,6 +986,144 @@ async fn concurrent_ingests_of_a_new_author_agree_on_one_node(pool: PgPool) {
     assert_eq!(all, [created]);
 }
 
+/// How many backends of this database wait for an advisory lock.
+async fn waiting_for_advisory_locks(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks \
+          WHERE locktype = 'advisory' AND NOT granted \
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("pg_locks")
+}
+
+async fn until_waiting(pool: &PgPool, wanted: i64) {
+    for _ in 0..600 {
+        if waiting_for_advisory_locks(pool).await >= wanted {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("{wanted} ingests never waited for an advisory lock");
+}
+
+/// The key of the dedup lock of `text`'s claim by `agent`.
+async fn pair_key(pool: &PgPool, text: &str, agent: Uuid) -> i32 {
+    sqlx::query_scalar("SELECT hashtext(encode($1, 'hex') || $2::text)")
+        .bind(epigraph_crypto::ContentHasher::hash(text.as_bytes()).as_slice())
+        .bind(agent)
+        .fetch_one(pool)
+        .await
+        .expect("key")
+}
+
+/// A workflow and a document ingest by one agent, both public, that name one
+/// new author. The workflow starts first and stops at the dedup lock of a claim
+/// of its own, which `holder` has; the document then runs until it waits too.
+/// Released, both must finish.
+///
+/// A workflow that took its claims' locks before it created its authors would
+/// hold, while it waits for the author the document is creating, what the
+/// document waits for: `atoms` past the limit, the agent's lock; else the pair
+/// of `shared`, a claim of both.
+async fn a_workflow_and_a_document_meet(pool: PgPool, atoms: usize) {
+    let server = app_role_server(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "wf-doc-order").await;
+    let name = "Philippa Crosswell-Planner";
+    let shared = "Order: a claim of both ingests";
+    // The workflow locks its pairs in key order: a claim of its own that comes
+    // after `shared`, so it holds `shared` when it stops.
+    let shared_key = pair_key(&pool, shared, member).await;
+    let mut n = 0;
+    let own = loop {
+        let text = format!("Order: a claim of the workflow only, {n}");
+        if pair_key(&pool, &text, member).await > shared_key {
+            break text;
+        }
+        n += 1;
+    };
+    let plan = workflow_with_operations(
+        "wf-doc-order",
+        0,
+        &[name],
+        "Order step",
+        &[shared, own.as_str()],
+    );
+    let mut texts: Vec<String> = (1..atoms).map(|i| format!("Order atom {i}")).collect();
+    texts.push(shared.to_string());
+    let mut doc = serde_json::to_value(extraction(
+        "10.9999/wf-doc-order",
+        "Order Paper",
+        &[name],
+        shared,
+    ))
+    .expect("json");
+    let paragraph = &mut doc["sections"][0]["paragraphs"][0];
+    paragraph["generality"] = serde_json::json!(vec![3; texts.len()]);
+    paragraph["atoms"] = serde_json::json!(texts);
+    let doc: DocumentExtraction = serde_json::from_value(doc).expect("extraction");
+
+    let mut holder = pool.begin().await.expect("begin");
+    epigraph_db::ClaimRepository::lock_content_hash_agent(
+        &mut holder,
+        &epigraph_crypto::ContentHasher::hash(own.as_bytes()),
+        member,
+    )
+    .await
+    .expect("hold the workflow's own claim");
+
+    let (from_plan, from_doc, ()) = tokio::join!(
+        try_ingest_workflow_as(&pool, &server, member, plan, tenancy("public", group)),
+        async {
+            until_waiting(&pool, 1).await;
+            let viewer = Viewer::resolve(&pool, member).await.expect("viewer");
+            let token = caller_token(member);
+            do_ingest_document(
+                &server,
+                &viewer,
+                &doc,
+                Some(&token),
+                VisibilityChoice::Public,
+            )
+            .await
+            .map(|r| json_of(&r))
+            .map_err(|e| e.message.to_string())
+        },
+        async {
+            until_waiting(&pool, 2).await;
+            holder.commit().await.expect("release");
+        },
+    );
+    from_plan.expect("the workflow ingest succeeds");
+    let from_doc = from_doc.expect("the document ingest succeeds");
+    // The document may keep a node of its own: it credits only one that a
+    // document ingest is known to have created.
+    assert!(public_node(&pool, name).await.is_some());
+    assert!(from_doc["authors"][0]["agent_id"].is_string(), "{from_doc}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE content = $1")
+        .bind(shared)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(rows, 1, "the shared claim is one row");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_and_a_document_of_one_new_author_both_finish(pool: PgPool) {
+    a_workflow_and_a_document_meet(pool, 3).await;
+}
+
+/// The same when the document locks its agent instead of its claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_and_a_large_document_of_one_new_author_both_finish(pool: PgPool) {
+    a_workflow_and_a_document_meet(
+        pool,
+        epigraph_db::ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT + 1,
+    )
+    .await;
+}
+
 /// An operation is one claim for every plan that states it, so a new private
 /// plan can reuse a claim a public one wrote. The public author of that claim
 /// is not the private plan's author, though the name is the same.

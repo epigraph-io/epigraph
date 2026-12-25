@@ -740,11 +740,17 @@ impl IntoResponse for ApiError {
                 "Forbidden",
                 Some(serde_json::json!({ "reason": reason })),
             ),
-            ApiError::Conflict { reason } => (
-                StatusCode::CONFLICT,
-                "Conflict",
-                Some(serde_json::json!({ "reason": reason })),
-            ),
+            // A lost lock conflict also says so in `code` and `retryable`.
+            ApiError::Conflict { reason } => {
+                let mut details = serde_json::Map::new();
+                epigraph_core::lock_conflict::mark(reason, &mut details);
+                details.insert("reason".into(), reason.as_str().into());
+                (
+                    StatusCode::CONFLICT,
+                    "Conflict",
+                    Some(serde_json::Value::Object(details)),
+                )
+            }
             ApiError::BadGateway { reason } => (
                 StatusCode::BAD_GATEWAY,
                 "BadGateway",
@@ -1330,6 +1336,34 @@ mod tests {
                 .then_some(())
                 .ok_or_else(|| "no refusal warn line carries the refusal's text".to_string())
         });
+    }
+
+    /// A 409 for a lost lock conflict carries a code and `retryable`, for both
+    /// sentences that say nothing was changed; any other 409 carries neither.
+    #[tokio::test]
+    async fn only_a_lost_lock_conflict_carries_the_retry_code() {
+        use epigraph_core::lock_conflict::{DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
+        for (reason, code) in [
+            (LOCK_CONFLICT_RETRY, true),
+            (DEADLOCK_RETRY, true),
+            ("the claim is not current", false),
+        ] {
+            let (status, body) = rendered(ApiError::Conflict {
+                reason: reason.to_string(),
+            })
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+            assert_eq!(body["error"], "Conflict");
+            let want = if code {
+                serde_json::json!({
+                    "reason": reason, "code": "lock_conflict", "retryable": true
+                })
+            } else {
+                serde_json::json!({ "reason": reason })
+            };
+            assert_eq!(body["details"], want);
+        }
     }
 
     /// A maintenance lease refused for want of a maintenance pool (backlog

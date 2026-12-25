@@ -20,7 +20,7 @@ mod fixture;
 mod common;
 
 use common::build_scoped_test_server;
-use epigraph_crypto::{AgentSigner, SignatureScheme};
+use epigraph_crypto::{AgentSigner, SignatureScheme, SignatureVerifier, SignedEntity};
 use epigraph_db::repos::EdgeSignatureRepository;
 use epigraph_mcp::EpiGraphMcpFull;
 use serde_json::Value;
@@ -728,6 +728,46 @@ async fn assert_new_edges_attested(
     rels
 }
 
+/// `(content, content_hash, signature, signer_id)`.
+type StoredClaim = (String, Vec<u8>, Option<Vec<u8>>, Option<Uuid>);
+
+/// Every claim `author` has, except `seeded`, carries a v1 claim signature by
+/// `signer` (not the author) over the digest the row stores (backlog 953d5707).
+async fn assert_claims_attested(
+    pool: &PgPool,
+    author: Uuid,
+    seeded: &[Uuid],
+    signer: Uuid,
+    what: &str,
+) {
+    assert_ne!(author, signer, "{what}: the signer is no author");
+    let public_key: Vec<u8> = sqlx::query_scalar("SELECT public_key FROM agents WHERE id = $1")
+        .bind(signer)
+        .fetch_one(pool)
+        .await
+        .expect("the signer's key");
+    let public_key: [u8; 32] = public_key.try_into().expect("32 bytes");
+    let rows: Vec<StoredClaim> = sqlx::query_as(
+        "SELECT content, content_hash, signature, signer_id FROM claims \
+          WHERE agent_id = $1 AND NOT (id = ANY($2))",
+    )
+    .bind(author)
+    .bind(seeded)
+    .fetch_all(pool)
+    .await
+    .expect("the author's claims");
+    assert!(!rows.is_empty(), "{what}: it wrote a claim");
+    for (content, digest, signature, by) in rows {
+        assert_eq!(by, Some(signer), "{what}: the signer of {content:?}");
+        let digest: [u8; 32] = digest.try_into().expect("32 bytes");
+        let signature: [u8; 64] = signature.expect("signed").try_into().expect("64 bytes");
+        let scheme =
+            SignatureVerifier::verify_entity(&public_key, SignedEntity::Claim, &digest, &signature)
+                .expect("a well-formed key and signature");
+        assert_eq!(scheme, Some(SignatureScheme::V1), "{what}: {content:?}");
+    }
+}
+
 fn require(rels: &std::collections::BTreeSet<String>, must: &[&str], what: &str) {
     for rel in must {
         assert!(
@@ -903,6 +943,9 @@ async fn a_callers_workflow_edges_are_signed_by_the_server_not_the_caller(pool: 
         &["executes", "step_follows", "AUTHORED"],
         "caller add_step",
     );
+    // The ingest's claims and the added step.
+    let signer = signer_agent(&pool).await;
+    assert_claims_attested(&pool, caller, &[], signer, "ingest and add_step").await;
 }
 
 /// A public claim authored by the caller (submitted with its token).
@@ -980,6 +1023,8 @@ async fn supersede_claim_attests_its_edges_with_the_server_key(pool: PgPool) {
     .expect("supersede_claim");
     let rels = assert_new_edges_attested(&pool, &before, Some(caller), "supersede").await;
     require(&rels, &["supersedes", "AUTHORED"], "supersede");
+    let signer = signer_agent(&pool).await;
+    assert_claims_attested(&pool, caller, &[], signer, "supersede").await;
 }
 
 /// mark_duplicate: the `same_as` identity edge.
@@ -1027,6 +1072,8 @@ async fn consolidate_claims_attests_its_edges_with_the_server_key(pool: PgPool) 
     .expect("consolidate_claims");
     let rels = assert_new_edges_attested(&pool, &before, Some(caller), "consolidate").await;
     require(&rels, &["supersedes"], "consolidate");
+    let signer = signer_agent(&pool).await;
+    assert_claims_attested(&pool, caller, &[], signer, "consolidate").await;
     let lineage: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM edges WHERE relationship = 'supersedes' AND target_id = ANY($1)",
     )
@@ -1059,6 +1106,8 @@ async fn evolve_step_attests_its_step_edge_with_the_server_key(pool: PgPool) {
     .expect("evolve_step");
     let rels = assert_new_edges_attested(&pool, &before, Some(caller), "evolve_step").await;
     require(&rels, &["revises"], "evolve_step");
+    let signer = signer_agent(&pool).await;
+    assert_claims_attested(&pool, caller, &[], signer, "evolve_step").await;
 }
 
 /// Backlog `dae795f8`: the promote arm of decide_match_candidate writes the

@@ -5,12 +5,16 @@
 //! `epigraph-api`'s `routes/policies.rs` used to hold inline, moved here
 //! unchanged (same SQL, binds and row shapes) so that route stays free of SQL.
 //! Errors are returned as `sqlx::Error` so the handler's own error mapping is
-//! exactly what it was.
+//! exactly what it was, except `insert_challenge`'s, which also takes the claim
+//! dedup lock and returns `DbError`.
 
 use serde_json::Value;
 
 use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
+
+use crate::errors::DbError;
+use crate::repos::claim::ClaimRepository;
 
 /// Statements behind `/api/v1/policy-challenges*`.
 pub struct PolicyRepository;
@@ -68,7 +72,8 @@ impl PolicyRepository {
     }
 
     /// Insert a pending challenge claim (truth 0.5, labels `policy`,
-    /// `policy:challenge`) and return its id.
+    /// `policy:challenge`) and return its id. Takes the claim dedup lock first
+    /// ([`ClaimRepository::lock_content_hash_agent`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_challenge(
         conn: &mut PgConnection,
@@ -78,8 +83,9 @@ impl PolicyRepository {
         properties: &Value,
         visibility: Option<&str>,
         owner_group_id: Option<Uuid>,
-    ) -> Result<Uuid, sqlx::Error> {
-        sqlx::query_scalar(
+    ) -> Result<Uuid, DbError> {
+        ClaimRepository::lock_content_hash_agent(&mut *conn, content_hash, agent_id).await?;
+        let id = sqlx::query_scalar(
             "INSERT INTO claims (content, content_hash, agent_id, truth_value, labels, properties, \
                                  visibility, owner_group_id) \
              VALUES ($1, $2, $3, 0.5, ARRAY['policy','policy:challenge'], $4, $5, $6) \
@@ -92,6 +98,7 @@ impl PolicyRepository {
         .bind(visibility)
         .bind(owner_group_id)
         .fetch_one(conn)
-        .await
+        .await?;
+        Ok(id)
     }
 }

@@ -450,3 +450,76 @@ async fn an_operated_caller_is_refused_over_http_with_nothing_written(pool: PgPo
     assert_eq!(reports, 0, "no report row");
     assert_eq!(companions_by(&pool, crew).await, 0);
 }
+
+/// While a large ingest of the reporter holds its agent lock, start `report`,
+/// wait until it waits on that lock, and answer whether the reported workflow's
+/// row in `table` is free. Then let the ingest go, so the report can end.
+async fn workflow_row_is_free_while_a_report_waits<T: Send + 'static>(
+    pool: &PgPool,
+    reporter: Uuid,
+    (table, workflow): (&str, Uuid),
+    report: impl std::future::Future<Output = T> + Send + 'static,
+) -> (bool, T) {
+    let claims: Vec<_> = (0..=ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT)
+        .map(|n| {
+            let text = format!("ingest claim {n} {reporter}");
+            let hash = epigraph_crypto::ContentHasher::hash(text.as_bytes());
+            (None, hash.to_vec(), reporter)
+        })
+        .collect();
+    let mut ingest = pool.begin().await.expect("begin");
+    ClaimRepository::lock_new_claims(&mut ingest, &claims)
+        .await
+        .expect("the ingest's lock");
+    let report = tokio::spawn(report);
+    let mut waiting = false;
+    for _ in 0..100 {
+        waiting = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks \
+              WHERE locktype = 'advisory' AND NOT granted AND objsubid = 2 \
+                AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                AND classid::int8 = (hashtext('epigraph.claim_dedup_agent')::int8 & 4294967295))",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("pg_locks");
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(waiting, "the report never waited on the reporter's lock");
+    let free: Option<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT id FROM {table} WHERE id = $1 FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(workflow)
+    .fetch_optional(pool)
+    .await
+    .expect("probe the row");
+    ingest.rollback().await.expect("release");
+    (free.is_some(), report.await.expect("the report's task"))
+}
+
+/// The companion's lock comes before the report's row updates: a report that
+/// has to wait for it holds no lock on the workflow, so a supersession or an
+/// ingest that holds the lock and wants that row does not deadlock with it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_report_waits_for_its_companion_lock_before_it_locks_the_workflow(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (agent, home) = seed_agent_with_group(&pool, "rest-lock-order").await;
+    let flat = flat_workflow(&pool, agent, home).await;
+    let hierarchical = plan(&pool, agent, home, false).await;
+    for (is_hierarchical, table, wf) in [(false, "claims", flat), (true, "workflows", hierarchical)]
+    {
+        let state = state.clone();
+        let (free, (status, body)) =
+            workflow_row_is_free_while_a_report_waits(&pool, agent, (table, wf), async move {
+                let p = payload("waited for an ingest", None, Some(true));
+                post(&state, is_hierarchical, wf, agent, p).await
+            })
+            .await;
+        assert_eq!(status, StatusCode::OK, "{table}: {body}");
+        companion_of(&body);
+        assert!(free, "{table}: the waiting report holds the workflow's row");
+    }
+}

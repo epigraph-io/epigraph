@@ -152,8 +152,7 @@ pub async fn create_challenge(
         )
         .await
         .map_err(|e| {
-            let e = epigraph_db::DbError::from(e);
-            if e.is_write_authority_refusal() {
+            if e.is_write_authority_refusal() || e.is_lock_conflict_refusal() {
                 ApiError::from(e)
             } else {
                 ApiError::InternalError {
@@ -441,6 +440,35 @@ mod tests {
             third, first,
             "a different (host, port, protocol) is a new challenge"
         );
+    }
+
+    /// A create that waited too long for its author's lock (a large ingest
+    /// holds it) answers a 409 the caller can retry, not a 500.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn create_challenge_behind_a_large_ingest_answers_a_retryable_409(pool: PgPool) {
+        let body = serde_json::json!({ "host": "wait.example", "port": 1, "protocol": "https" });
+        let id = create_ok(test_state(pool.clone()), &body, "first").await;
+        let author: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let mut ingest = pool.begin().await.unwrap();
+        let claims: Vec<_> = (0..=epigraph_db::ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT)
+            .map(|i| (None, i.to_be_bytes().to_vec(), author))
+            .collect();
+        epigraph_db::ClaimRepository::lock_new_claims(&mut ingest, &claims)
+            .await
+            .unwrap();
+        let other = serde_json::json!({ "host": "wait.example", "port": 2, "protocol": "https" });
+        let (status, text) = post_challenge(test_state(pool.clone()), &other).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(answer["details"]["code"], "lock_conflict", "{text}");
+        assert_eq!(answer["details"]["retryable"], true, "{text}");
+        ingest.commit().await.unwrap();
+        assert_eq!(challenge_rows(&pool, &other).await, 0);
+        create_ok(test_state(pool.clone()), &other, "the retry").await;
     }
 
     /// The PRODUCTION shape: `migrations/README.md` records that the

@@ -628,6 +628,11 @@ pub async fn add_step_as(
     }
     refuse_hidden_lineage(&mut *conn, canonical_name).await?;
     let (workflow_id, _generation) = find_workflow_head(&mut *conn, canonical_name).await?;
+    let step_hash = content_hash(step_text);
+    let stored_hash = compound_content_hash(&step_hash, canonical_name);
+    // The new step's dedup lock, before the plan lock and every row lock
+    // (`ClaimRepository::lock_content_hash_agent`, "Deadlocks").
+    epigraph_db::ClaimRepository::lock_content_hash_agent(&mut *conn, &stored_hash, caller).await?;
     // Before the plan is read: a concurrent add_step on this workflow waits
     // here, so the two cannot both take the same next `plan_index`.
     epigraph_db::WorkflowRepository::lock_for_plan_edit(&mut *conn, workflow_id).await?;
@@ -653,7 +658,6 @@ pub async fn add_step_as(
     let chain = ordered_steps(&mut *conn, workflow_id).await?;
     let plan = plan_edges(&mut *conn, workflow_id).await?;
 
-    let step_hash = content_hash(step_text);
     let step_claim_id = compound_claim_id(&step_hash, canonical_name);
 
     if let Some(idx) = chain.iter().position(|id| *id == step_claim_id) {
@@ -752,10 +756,14 @@ pub async fn add_step_as(
         }
     };
 
+    let (signature, signer_id) = key
+        .map(|k| k.attest_claim(&stored_hash))
+        .map(|(_, signature, signer_id)| (signature.to_vec(), signer_id))
+        .unzip();
     let claim_created = sqlx::query(
         "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, labels, properties, step_lineage_id, \
-                             visibility, owner_group_id) \
-         VALUES ($1, $2, $3, $4, 0.99, ARRAY['claim','workflow_step'], $5, $6, $7, $8) \
+                             visibility, owner_group_id, signature, signer_id) \
+         VALUES ($1, $2, $3, $4, 0.99, ARRAY['claim','workflow_step'], $5, $6, $7, $8, $9, $10) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(step_claim_id)
@@ -766,7 +774,7 @@ pub async fn add_step_as(
     // workflow's step of the same text (backlog 6178a205; 013's
     // `uq_claims_content_hash_agent` through migration 149, the app-layer
     // lock from 150).
-    .bind(compound_content_hash(&step_hash, canonical_name).as_slice())
+    .bind(stored_hash.as_slice())
     .bind(agent_id)
     .bind(serde_json::json!({
         "level": 2,
@@ -780,6 +788,8 @@ pub async fn add_step_as(
     .bind(step_lineage)
     .bind(decl.visibility_bind())
     .bind(decl.owner_group_bind())
+    .bind(signature)
+    .bind(signer_id)
     .execute(&mut *conn)
     .await?
     .rows_affected()

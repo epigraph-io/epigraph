@@ -60,16 +60,18 @@ before their find, so concurrent first creates serialize rather than both
 inserting. The other find-then-insert writers of the pair take the same lock
 before their find: the legacy content-hash creates (`ClaimRepository::create`,
 `create_conn`, `create_with_tx`) and `consolidate_act_conn`'s existing-merge
-probe. Writers that do not take it:
-the unconditional INSERTs, which have no find (`create_strict`, supersede,
-`evolve_step`, `batch_create`, hypothesis creation, raw-SQL fixtures); the
-deterministic-id paths (`create_with_id_if_absent` and the ingest-executor's
-workflow `add_step`, which dedup only on their primary key through
-`ON CONFLICT (id)` and not on the pair at all, so a random-id `create_or_get`
-of the same pair by the same agent, earlier or concurrent, still leaves a
-second row); and the policy-challenge route, whose find is scoped to the
-`policy:challenge` label and which serializes its own callers under a separate
-lock. A row from one of those is not deduplicated by the lock.
+probe. So does every other Rust writer that INSERTs a claim (backlog 5ff7a0c9),
+before its INSERT: the unconditional ones (`create_strict`, supersede,
+`evolve_step`, `batch_create`), the deterministic-id ones
+(`create_with_id_if_absent`, which the document and workflow ingests and
+hypothesis creation use, and the ingest-executor's workflow `add_step`) and the
+policy-challenge route. A find made under the lock therefore sees their rows,
+also while they run. Those writers still have no find of the pair themselves:
+one that writes a pair which already has a row leaves a second row. Two kinds of
+INSERT do not take the lock: the database functions of the bug-report intake,
+and raw-SQL fixtures. A bulk writer with more than 1,024 new pairs, or one
+that finds no bulk slot free, takes one lock on the agent with the most of them
+instead of one per pair (`lock_content_hash_agent`, "Two levels").
 
 **Do not re-add the full constraint.** A bare `ADD CONSTRAINT` fails on the
 duplicates (most are supersession history, which a full UNIQUE would force us

@@ -130,7 +130,8 @@ pub const SIGNER_DISPLAY_NAME: &str = "epigraph-api-signer";
 /// The boot line when no key is configured.
 pub const UNSIGNED_AT_BOOT: &str = "EPIGRAPH_API_SIGNING_KEY_FILE is not set: HTTP edge \
      writers insert their edges UNSIGNED, and the HTTP claim writers (claims, signed packets, \
-     hypotheses, conventions, shared skills) insert their claims UNSIGNED. The document-ingest \
+     hypotheses, conventions, shared skills, supersedes, workflow steps and ingests) insert \
+     their claims UNSIGNED. The document-ingest \
      routes (POST /api/v1/ingest/document and /api/v1/ingest/document/spine) sign what they \
      write, so they answer 503. Provision the API's own signing key to attest them (ruling R-50).";
 

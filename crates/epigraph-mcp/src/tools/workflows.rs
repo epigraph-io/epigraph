@@ -1814,6 +1814,17 @@ pub async fn report_workflow_outcome(
         crate::claim_helper::begin_author_stamped_tx(server, author, "report_workflow_outcome")
             .await?;
 
+    // The companion's lock, before any row lock below.
+    if let Some(companion) = companion.as_ref() {
+        epigraph_service::workflow_outcome::lock_outcome_companion(
+            &mut tx,
+            companion.claim.agent_id.as_uuid(),
+            &companion.claim.content,
+        )
+        .await
+        .map_err(crate::errors::from_service)?;
+    }
+
     // Before the first read, as `update_with_evidence` takes it.
     epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, workflow_id)
         .await

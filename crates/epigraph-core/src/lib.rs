@@ -33,6 +33,8 @@
 //! - [`projection`] holds the deterministic 2-D projection served in place of
 //!   raw embeddings.
 //! - [`errors`] holds [`CoreError`].
+//! - [`lock_conflict`] holds the answer to a write that lost a lock conflict:
+//!   its words, and the code a client knows it by.
 //! - [`unit_interval`] holds [`validate_unit_interval`], the one range check
 //!   for a caller's confidence, strength or truth value.
 //!
@@ -62,6 +64,7 @@ pub mod edge;
 pub mod errors;
 pub mod extensions;
 pub mod labels;
+pub mod lock_conflict;
 pub mod projection;
 pub mod prov;
 pub mod relation_registry;

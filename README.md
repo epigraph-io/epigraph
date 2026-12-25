@@ -24,15 +24,17 @@ Who signs: the MCP server signs the claims its submission tools write with
 its own key, and the HTTP API signs the claims its submission routes write
 (claims, signed packets, hypotheses, conventions, shared skills) with the API's
 own key once
-`EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they are unsigned). A
+`EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they are unsigned). The
+claim that a supersede, an `evolve_step`, an `add_step`, a consolidation or a
+workflow ingest inserts is signed with the key of the surface that serves the
+call. A
 hypothesis is signed when its author is the caller. The signer is recorded
 apart from the author.
 `POST /api/v1/claims` no longer creates sealed claims:
 `privacy_tier: "fully_private"` is refused, and a claim is sealed after it
 exists, through the privatization seal flow (the server holds the plaintext
 until the seal commits). Some other writers (HTTP policy challenges, the
-successor claim a supersede or `evolve_step` inserts, the workflow ingest
-executor, among them) still store unsigned claims. `system_stats`
+bug-report intake, the operator CLI) still store unsigned claims. `system_stats`
 (`detailed: true`) and `GET /api/v1/stats` report `claims_signed` and
 `claims_unsigned`: whether a row carries a signature, not whether it
 verifies. See
@@ -263,6 +265,9 @@ Everything else under `docs/` is listed, one line per area, in
 Newest first. Each line gives the commit that changed this file. Where a
 commit reached `main` through a merge, the PR is given as "via #N".
 
+- 2026-12-25 (backlog 953d5707): "Who signs" names the claims that a
+  supersede, `evolve_step`, `add_step`, consolidation or workflow ingest
+  inserts as signed, and the writers that still store unsigned claims.
 - 2026-12-22 (backlog 6c4a5a5b): developers are pointed at the HTTP API and the
   MCP server, not at the Rust crates.
 - 2026-12-22 (backlog e5791910): named decision records as part of the kernel.

@@ -300,7 +300,7 @@ pub(crate) fn row_security_refused(what: &str, e: &epigraph_db::DbError) -> bool
 fn step_failed(what: &str, e: epigraph_db::DbError) -> ApiError {
     use epigraph_db::DbError;
     match e {
-        e if e.is_write_authority_refusal() => ApiError::from(e),
+        e if e.is_write_authority_refusal() || e.is_lock_conflict_refusal() => ApiError::from(e),
         DbError::Refused { kind, message } => ApiError::from(DbError::Refused {
             kind,
             message: format!("{message}; nothing was written"),

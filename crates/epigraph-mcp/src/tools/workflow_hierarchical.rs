@@ -1007,6 +1007,17 @@ pub async fn do_report_hierarchical_outcome_as(
         .await
         .map_err(crate::errors::db_caller_error)?;
 
+    // 0a. The companion's lock, before any row lock below.
+    if let Some(write) = meta.companion {
+        epigraph_service::workflow_outcome::lock_outcome_companion(
+            &mut tx,
+            write.companion.claim.agent_id.as_uuid(),
+            &write.companion.claim.content,
+        )
+        .await
+        .map_err(crate::errors::from_service)?;
+    }
+
     // 0b. A report under a run (migration 425) is held to the generation the
     //     run locked, before anything is written: the run must be the
     //     reporter's own (read on this stamp, whose row security admits only

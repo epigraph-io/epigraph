@@ -103,8 +103,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["sqlx::query_scalar(SELECT).fetch_all"],
     ),
     // The ingest walk on the author-stamped transaction:
-    // * write: `create_seed_derived_conn`, `create_with_id_if_absent_conn`,
-    //   the three edge inserts, `insert_root`, `revive_deprecation_retired`,
+    // * write: `create_or_get_declaring_conn` (a public author's node) under
+    //   `lock_identities_conn`, `create_with_id_if_absent_signed_conn`,
+    //   `lock_new_claims` (their dedup locks), the three edge inserts, `insert_root`, `revive_deprecation_retired`,
     //   the `UPDATE claims` of the step properties;
     // * authority: `name_has_hidden_rows_conn`, `caller_writes_group_now`
     //   (twice), `resolve_caller_owner`, `default_decl_for_author`,
@@ -125,10 +126,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "workflow.rs",
         "execute_plan",
         &[
-            "AgentRepository::create_seed_derived_conn",
+            "AgentRepository::create_or_get_declaring_conn",
             "AgentRepository::get_by_public_key",
-            "ClaimRepository::create_with_id_if_absent_conn",
+            "ClaimRepository::create_with_id_if_absent_signed_conn",
             "ClaimRepository::default_decl_for_author",
+            "ClaimRepository::lock_new_claims",
             "ClaimRepository::tenancy_of_conn",
             "ClaimRepository::tenancy_on_session_conn",
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
@@ -136,6 +138,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
             "EdgeRepository::create_plan_members_by_definer_signed_conn",
             "GroupMembershipRepository::session_admits_group_write_conn",
+            "IngestAuthorRepository::lock_identities_conn",
             "SystemAgentRepository::registered_agent_ids",
             "WorkflowRepository::find_root_by_canonical",
             "WorkflowRepository::find_root_by_canonical",
