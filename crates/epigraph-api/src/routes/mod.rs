@@ -141,6 +141,7 @@ pub mod reasoning;
 /// The caller's own recall history (`GET /api/v1/recall-events`).
 #[cfg(feature = "db")]
 pub mod recall_events;
+#[cfg(feature = "db")]
 pub mod records;
 pub mod revoke_signature;
 /// The Rulings Docket read API (`GET /api/v1/rulings/...`).
@@ -1151,6 +1152,25 @@ pub fn create_router_with_extensions(
             get(cross_source::get_cross_source_matches),
         )
         .route("/api/v1/edges", get(edges::list_edges))
+        // One edge, paper, experiment and analysis by id: what the record
+        // addresses (`/r/:kind/:id`) of those kinds redirect to.
+        .route(
+            "/api/v1/edges/:id",
+            get(edges::get_edge).layer(middleware::map_response(viewer_scoped_cache_headers)),
+        )
+        .route(
+            "/api/v1/papers/:id",
+            get(papers::get_paper).layer(middleware::map_response(viewer_scoped_cache_headers)),
+        )
+        .route(
+            "/api/v1/experiments/:id",
+            get(experiment_loop::get_experiment)
+                .layer(middleware::map_response(viewer_scoped_cache_headers)),
+        )
+        .route(
+            "/api/v1/analyses/:id",
+            get(crud::get_analysis).layer(middleware::map_response(viewer_scoped_cache_headers)),
+        )
         .route(
             "/api/v1/papers",
             get(papers::list_papers).layer(middleware::map_response(viewer_scoped_cache_headers)),

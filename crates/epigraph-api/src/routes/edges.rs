@@ -2110,6 +2110,44 @@ pub async fn list_edges(
     Ok(Json(edges))
 }
 
+/// One edge by id, retired or in force: a row of `GET /api/v1/edges`.
+///
+/// `GET /api/v1/edges/:id`
+///
+/// # Errors
+/// 404 when no edge has this id or the caller cannot read it, the same answer
+/// for both.
+#[cfg(feature = "db")]
+pub async fn get_edge(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    Path(edge_id): Path<Uuid>,
+) -> Result<Json<EdgeResponse>, ApiError> {
+    let mut read = crate::routes::open_scoped_read(&state, &viewer, "get_edge").await?;
+    let mut row: Vec<_> = EdgeRepository::get_visible(&mut *read, &viewer, edge_id)
+        .await?
+        .into_iter()
+        .collect();
+    // As in `list_edges`: an `authored` edge's spelling of its agent's name.
+    epigraph_db::AgentDisclosureRepository::redact_authored_edges(&mut read, &mut row).await?;
+    crate::routes::finish_scoped_read(read, "get_edge").await?;
+    let row = row.pop().ok_or_else(|| ApiError::NotFound {
+        entity: "edge".to_string(),
+        id: edge_id.to_string(),
+    })?;
+    Ok(Json(EdgeResponse {
+        id: row.id,
+        source_id: row.source_id,
+        target_id: row.target_id,
+        source_type: row.source_type,
+        target_type: row.target_type,
+        relationship: row.relationship,
+        properties: row.properties,
+        valid_from: row.valid_from,
+        valid_to: row.valid_to,
+    }))
+}
+
 /// Get the 2-hop neighborhood around a claim
 ///
 /// Returns all edges where the claim is either source or target (1-hop),

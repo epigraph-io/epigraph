@@ -42,8 +42,9 @@ pub struct AnalysisRecord {
     pub inference_path: String,
     pub constraints: Option<String>,
     pub coverage_context: serde_json::Value,
-    /// The evidence it interpreted: the sources of its `interpreted_by` edges
-    /// in force that the reader can see, by first link, then by id.
+    /// The evidence it interpreted, as far as the reader can read it: the
+    /// sources of its `interpreted_by` edges in force, by first link, then by
+    /// id.
     pub input_evidence_ids: Vec<Uuid>,
     pub agent_id: Uuid,
     pub properties: serde_json::Value,
@@ -81,6 +82,12 @@ struct ClaimSummaryRow {
     created_at: DateTime<Utc>,
 }
 
+/// Appended to the edge marker by every viewer-taking read of an analysis's
+/// inputs: the viewer reads the evidence row too. The link and the row carry
+/// their own tenancy, so neither answers for the other.
+const INPUT_READABLE: &str = "AND EXISTS (SELECT 1 FROM evidence ev \
+     WHERE ev.id = ie.source_id /* {VISIBILITY:ev} */)";
+
 /// The inputs of `analysis` (a column or a bind): the source of every
 /// `evidence --interpreted_by--> analysis` edge in force ([`EDGE_IN_FORCE`]: a
 /// link that ends later still counts), once each (backlog 6e68279f).
@@ -90,9 +97,8 @@ struct ClaimSummaryRow {
 /// one request come back by id, not in the order the request listed them.
 ///
 /// `edge_filter` is appended to the `WHERE`: a viewer-taking read passes the
-/// `/* {EDGE_VISIBILITY:ie} */` marker, so an input edge the viewer cannot see
-/// is not reported; a viewer-less read passes `""` and the connection's own
-/// row security decides.
+/// `/* {EDGE_VISIBILITY:ie} */` marker and [`INPUT_READABLE`]; a viewer-less
+/// read passes `""` and the connection's own row security decides.
 fn input_links_sql(analysis: &str, edge_filter: &str) -> String {
     let in_force = EDGE_IN_FORCE.replace("e.", "ie.");
     format!(
@@ -186,8 +192,36 @@ impl AnalysisRepository {
         Ok(row.map(from_row))
     }
 
+    /// The analysis `id` as `viewer` reads it (whoever reads its conclusions,
+    /// migration 472), with the inputs the viewer can see; `None` when no
+    /// analysis has this id and when the viewer cannot read the one that does.
+    ///
+    /// # Errors
+    /// `DbError` if the query fails.
+    pub async fn get_visible<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<Option<AnalysisRecord>, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                "SELECT a.id, a.analysis_type, a.method_description, a.inference_path, \
+                 a.constraints, a.coverage_context, {}, a.agent_id, \
+                 a.properties, a.created_at \
+                 FROM analyses a WHERE a.id = $1 /* {{VISIBILITY:a}} */",
+                inputs_sql(&format!("/* {{EDGE_VISIBILITY:ie}} */ {INPUT_READABLE}"))
+            ),
+            2,
+        );
+        let mut q = sqlx::query_as::<_, AnalysisRow>(&sql).bind(id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?.map(from_row))
+    }
+
     /// Find all analyses that produced a given claim (via `concludes` edges).
-    /// Each one's inputs are its `interpreted_by` edges the viewer can see.
+    /// Each one's inputs are those the viewer can read.
     pub async fn get_for_claim<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
@@ -206,7 +240,7 @@ impl AnalysisRepository {
                    AND e.target_type = 'claim' \
                    /* {{EDGE_VISIBILITY:e}} */ \
                  ORDER BY a.created_at DESC",
-                inputs_sql("/* {EDGE_VISIBILITY:ie} */")
+                inputs_sql(&format!("/* {{EDGE_VISIBILITY:ie}} */ {INPUT_READABLE}"))
             ),
             2,
         );
@@ -219,14 +253,20 @@ impl AnalysisRepository {
     }
 
     /// The evidence an analysis interpreted: the source of every
-    /// `interpreted_by` edge in force onto it that `viewer` can see, once each,
-    /// by first link, then by id.
+    /// `interpreted_by` edge in force onto it, where `viewer` can read both the
+    /// edge and the evidence, once each, by first link, then by id.
     pub async fn visible_input_ids<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
         analysis_id: Uuid,
     ) -> Result<Vec<Uuid>, DbError> {
-        let sql = viewer.splice(&input_links_sql("$1", "/* {EDGE_VISIBILITY:ie} */"), 2);
+        let sql = viewer.splice(
+            &input_links_sql(
+                "$1",
+                &format!("/* {{EDGE_VISIBILITY:ie}} */ {INPUT_READABLE}"),
+            ),
+            2,
+        );
         let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(analysis_id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);

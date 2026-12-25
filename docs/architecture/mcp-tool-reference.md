@@ -2345,8 +2345,18 @@ so nothing has to be fetched to read it. `claim:<uuid>`, `evidence:<uuid>` and
 `trace:<uuid>` expand to `<EPIGRAPH_PUBLIC_BASE_URL>/r/<kind>/<uuid>`; on a
 server with no public base URL they expand to `urn:uuid:<uuid>`. The HTTP API
 answers `GET /r/<kind>/<uuid>` (authenticated) with a redirect to the record's
-read route for `claim`, `agent` and `evidence`. An `edge` or `trace` address
-is an identifier only: no route reads one by id, so it is 404.
+read route for `claim`, `agent`, `evidence`, `edge`, `paper`, `run` (an
+experiment) and `analysis`. A `trace` address is an identifier only: no route
+reads one by id, so it is 404. `?v=<content_hash>` pins a claim's address to
+one content: it keeps resolving after the claim is superseded, and its answer
+then names the successor in a `Link` header (`rel="successor-version"`) to a
+caller who may read it. The successor is read from the claim's typed retirement
+record, so a claim superseded without one is answered with no `Link`. Sealing a
+claim replaces its content hash, so a pin taken before is 404 while the claim
+is sealed. A pin that does not match is 404, like an unknown id. A request for `text/html` goes
+to the record's Explorer page where the server is configured with one
+(`EPIGRAPH_EXPLORER_BASE_URL`); one that accepts neither JSON nor that page,
+JSON-LD included, is 406.
 
 The chain shape is the derivation walk the `get_provenance_chain` tool served,
 with the same output. Cycles are reported in `cycles`, not raised as errors,

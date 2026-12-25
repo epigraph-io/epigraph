@@ -387,6 +387,12 @@ pub struct AppState {
     /// from [`GUEST_READS_ENV`] at boot.
     #[cfg(feature = "db")]
     pub guest_reads: GuestReads,
+    /// The Explorer's public address, for the HTML form of a record address
+    /// (`routes/records.rs`). `None` in every constructor, where no address
+    /// offers HTML; `bin/server.rs` sets it from
+    /// [`crate::routes::records::EXPLORER_BASE_URL_ENV`] at boot.
+    #[cfg(feature = "db")]
+    pub explorer_base: Option<epigraph_engine::export::prov::RecordIriBase>,
     /// The guest reads' own limiter, used only while [`Self::rate_limiter`] is
     /// `None` (`middleware::rate_limit::guest_rate_limit_middleware`). `None`
     /// in every constructor; `bin/server.rs` sets it when
@@ -1741,6 +1747,7 @@ impl AppState {
             contradict_compound_guard: epigraph_engine::belief_modes::current()
                 .contradict_compound_guard(),
             guest_reads: GuestReads::Off,
+            explorer_base: None,
             guest_rate_limiter: None,
             config,
             propagation_orchestrator: Arc::new(RwLock::new(PropagationOrchestrator::new())),
@@ -1878,6 +1885,17 @@ impl AppState {
     #[must_use]
     pub fn with_guest_reads(mut self, guest_reads: GuestReads) -> Self {
         self.guest_reads = guest_reads;
+        self
+    }
+
+    /// Set the Explorer's address; see [`Self::explorer_base`].
+    #[cfg(feature = "db")]
+    #[must_use]
+    pub fn with_explorer_base(
+        mut self,
+        explorer_base: Option<epigraph_engine::export::prov::RecordIriBase>,
+    ) -> Self {
+        self.explorer_base = explorer_base;
         self
     }
 
@@ -2389,6 +2407,7 @@ impl AppState {
             contradict_compound_guard: epigraph_engine::belief_modes::current()
                 .contradict_compound_guard(),
             guest_reads: GuestReads::Off,
+            explorer_base: None,
             guest_rate_limiter: None,
             config,
             propagation_orchestrator: Arc::new(RwLock::new(PropagationOrchestrator::new())),

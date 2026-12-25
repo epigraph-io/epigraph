@@ -69,6 +69,10 @@ pub enum BootRefusal {
         /// Why it was rejected.
         error: String,
     },
+    /// `EPIGRAPH_EXPLORER_BASE_URL` is set and cannot be redirected to
+    /// ([`crate::routes::records::parse_explorer_base`]).
+    #[cfg(feature = "db")]
+    ExplorerBaseUrl(String),
     /// The pgvector floor ([`crate::migrate::check_pgvector_version`]):
     /// below 0.8.0 every semantic search fails on `hnsw.iterative_scan`.
     Pgvector(PgvectorVersionError),
@@ -101,6 +105,11 @@ impl fmt::Display for BootRefusal {
             Self::ResourceMetadataUrl { url, error } => write!(
                 f,
                 "EPIGRAPH_RESOURCE_METADATA_URL is unusable; refusing to start: {url:?}: {error}"
+            ),
+            #[cfg(feature = "db")]
+            Self::ExplorerBaseUrl(reason) => write!(
+                f,
+                "EPIGRAPH_EXPLORER_BASE_URL is unusable; refusing to start: {reason}"
             ),
             Self::Pgvector(e) => write!(f, "refusing to serve: {e}"),
             Self::SoftwareAttestation(refusal) | Self::OperatorBinding(refusal) => {
@@ -166,13 +175,19 @@ pub struct EnvPosture {
     /// [`Self::public_base_url`]. Validated; not yet installed
     /// ([`crate::errors::init_resource_metadata_url`] is the caller's).
     pub resource_metadata_url: String,
+    /// `EPIGRAPH_EXPLORER_BASE_URL`; `None` when unset
+    /// ([`AppState::with_explorer_base`] installs it).
+    #[cfg(feature = "db")]
+    pub explorer_base: Option<epigraph_engine::export::prov::RecordIriBase>,
 }
 
 impl fmt::Debug for EnvPosture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EnvPosture")
-            // The algorithm only: the config holds the signing key.
-            .field("jwt_config", &self.jwt_config.signing_algorithm())
+        let mut out = f.debug_struct("EnvPosture");
+        #[cfg(feature = "db")]
+        out.field("explorer_base", &self.explorer_base);
+        // The algorithm only: the config holds the signing key.
+        out.field("jwt_config", &self.jwt_config.signing_algorithm())
             .field("search_cursor_key", &self.search_cursor_key)
             .field("rate_limit", &self.rate_limit)
             .field("serve", &self.serve)
@@ -200,7 +215,8 @@ impl fmt::Debug for EnvPosture {
 /// 5. a request-pool value that does not parse;
 /// 6. a partial or malformed passkey relying-party configuration, then one
 ///    the relying party cannot be built from;
-/// 7. a resource-metadata URL that cannot be embedded in a header.
+/// 7. a resource-metadata URL that cannot be embedded in a header;
+/// 8. an Explorer address that cannot be redirected to.
 ///
 /// It logs nothing: what is in force is the caller's to log, from the
 /// returned [`EnvPosture`].
@@ -269,7 +285,15 @@ pub fn check_env_gates_from(
         });
     }
 
+    #[cfg(feature = "db")]
+    let explorer_base = get("EPIGRAPH_EXPLORER_BASE_URL")
+        .map(|raw| crate::routes::records::parse_explorer_base(&raw))
+        .transpose()
+        .map_err(BootRefusal::ExplorerBaseUrl)?;
+
     Ok(EnvPosture {
+        #[cfg(feature = "db")]
+        explorer_base,
         jwt_config: Arc::new(jwt_config),
         search_cursor_key,
         rate_limit,
@@ -559,6 +583,44 @@ mod env_gate_tests {
         };
         assert_eq!(url, "");
         assert!(error.contains("set but empty"), "{error}");
+    }
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn an_explorer_address_is_optional_and_validated() {
+        let base = |vars: &[(&str, &str)]| {
+            let posture = gates(vars).expect("admitted");
+            posture.explorer_base.map(|b| b.as_str().to_string())
+        };
+        const VAR: &str = crate::routes::records::EXPLORER_BASE_URL_ENV;
+        assert_eq!(base(&[INSECURE]), None);
+        assert_eq!(
+            base(&[INSECURE, (VAR, "https://explorer.example/")]).as_deref(),
+            Some("https://explorer.example")
+        );
+        for good in [
+            "http://localhost:3000",
+            "https://[::1]:8443/app",
+            "http://192.0.2.7",
+        ] {
+            assert_eq!(base(&[INSECURE, (VAR, good)]).as_deref(), Some(good));
+        }
+        for bad in [
+            "",
+            "explorer.example",
+            "https://explorer.exämple",
+            "http://:80",
+            "https://explorer.example:",
+            "https://explorer.example:/app",
+            "https://explorer.example:0",
+            "https://explorer.example:99999",
+            "https://explorer..example",
+            "https://.",
+        ] {
+            let r = refusal(&[INSECURE, (VAR, bad)]);
+            assert!(matches!(r, BootRefusal::ExplorerBaseUrl(_)), "{r:?}");
+            assert!(r.to_string().contains(VAR), "{r}");
+        }
     }
 
     #[test]
