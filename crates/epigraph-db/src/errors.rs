@@ -560,6 +560,17 @@ impl DbError {
             == Some("40P01")
     }
 
+    /// `true` when the statement gave way to a concurrent transaction: a
+    /// deadlock ([`Self::is_deadlock`]), a serialization failure (`40001`) or a
+    /// lock that was not available in time (`55P03`). The transaction is
+    /// undone, and the same call can be sent again.
+    #[must_use]
+    pub fn lost_to_concurrent_change(&self) -> bool {
+        self.unclassified_database_error()
+            .and_then(sqlx::error::DatabaseError::code)
+            .is_some_and(|code| matches!(code.as_ref(), "40P01" | "40001" | "55P03"))
+    }
+
     /// `true` for migration 105's two refusals of a personal-group provisioning
     /// call ([`Self::MembershipRevoked`], [`Self::PersonalGroupNotOwned`]): a
     /// denial the caller cannot fix, never a server fault. Every surface that

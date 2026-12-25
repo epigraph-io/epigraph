@@ -32,11 +32,13 @@
 -- 106's `epigraph_community_remove_member` as before, and it reaches only the
 -- rows of the community and perspective that row named.
 --
--- A FAILED CLEANUP NEVER KEEPS A MEMBERSHIP. Ending one withdraws read
+-- A FAULTY CLEANUP DOES NOT KEEP A MEMBERSHIP. Ending one withdraws read
 -- access; the cleanup is upkeep of a cache. An error inside it is rolled back
--- to the function's own subtransaction and raised as a WARNING. (A cancelled
--- statement, 57014, is not caught: the whole removal is then undone and
--- reported to the caller, who repeats it.)
+-- to the function's own subtransaction and raised as a WARNING. Except the
+-- errors that say "try again": a deadlock (40P01), a serialization failure
+-- (40001), a lock not available in time (55P03) and a cancelled statement
+-- (57014) are not kept from the caller. The whole removal is then undone and
+-- can be repeated whole; the route answers the first three with 409.
 --
 -- LOCKS: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on `community_members` for
 -- the length of this file; no table is scanned. No row is changed: a row that
@@ -67,7 +69,10 @@ BEGIN
               AND mf.perspective_id = OLD.perspective_id
               AND mf.retracted_at IS NULL);
     RETURN NULL;
-EXCEPTION WHEN OTHERS THEN
+EXCEPTION
+WHEN deadlock_detected OR serialization_failure OR lock_not_available THEN
+    RAISE;
+WHEN OTHERS THEN
     RAISE WARNING 'community % member %: stored community beliefs not cleared: % (%)',
         OLD.community_id, OLD.perspective_id, SQLERRM, SQLSTATE;
     RETURN NULL;
@@ -75,8 +80,8 @@ END $$;
 
 COMMENT ON FUNCTION public.epigraph_community_member_clear_folds() IS
     'Migration 488: trigger body. When a community membership ends, deletes the community''s '
-    'stored scoped beliefs that counted the perspective, whichever group owns the claim. Never '
-    'fails the removal.';
+    'stored scoped beliefs that counted the perspective, whichever group owns the claim. Fails '
+    'the removal only on an error a repeat can clear (40P01, 40001, 55P03, 57014).';
 
 REVOKE EXECUTE ON FUNCTION public.epigraph_community_member_clear_folds() FROM PUBLIC;
 

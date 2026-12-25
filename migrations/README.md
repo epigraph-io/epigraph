@@ -7900,8 +7900,10 @@ the commit that closes it. No block is open.
   else: when a community membership ends, the community's stored scoped beliefs
   (`ds_combined_beliefs`) on every (claim, frame) where that perspective holds a live BBA go with
   it, whichever group owns the claim. The community's mass override, keys only other members back,
-  and the perspective's own row stay. An error inside the cleanup is a WARNING and never keeps the
-  membership. No row is changed by the file: a row that went stale before it is not looked for.
+  and the perspective's own row stay. An error inside the cleanup is a WARNING and does not keep
+  the membership, except a deadlock, a serialization failure, an unavailable lock and a cancelled
+  statement (40P01, 40001, 55P03, 57014), which undo the whole removal so it can be repeated. No row
+  is changed by the file: a row that went stale before it is not looked for.
   Pinned by `epigraph-api/tests/community_membership_scope_test.rs` and
   `epigraph-api/tests/scoped_beliefs_follow_their_inputs.rs`. **Deploy order:** before the binary of
   the same change, which has no cleanup of its own; an older binary keeps working on the migrated

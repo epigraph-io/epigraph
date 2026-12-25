@@ -903,6 +903,92 @@ async fn a_failing_fold_cleanup_does_not_keep_the_membership(pool: sqlx::PgPool)
     );
 }
 
+/// A cleanup that lost to a concurrent change (a deadlock, a serialization
+/// failure, a lock that was not available) is not swallowed: the removal is
+/// undone whole and answered 409, and the same request then ends the
+/// membership and clears the row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cleanup_that_lost_a_lock_undoes_the_removal_so_it_can_be_repeated(pool: sqlx::PgPool) {
+    use axum::extract::{Path, State};
+    use axum::response::IntoResponse;
+    use epigraph_api::middleware::bearer::{RequireScopeGroupsAdmin, ViewerExtractor};
+    use epigraph_api::routes::community::remove_member;
+
+    let (leaver, leaver_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "fold-retry-leaver").await;
+    let community = common::seed_community_with_member(&pool, leaver).await;
+    let leaving: uuid::Uuid =
+        sqlx::query_scalar("SELECT perspective_id FROM community_members WHERE community_id = $1")
+            .bind(community)
+            .fetch_one(&pool)
+            .await
+            .expect("the fixture's own membership");
+    let frame = epigraph_db::FrameRepository::create(
+        &pool,
+        &format!("fold-retry-frame-{}", uuid::Uuid::new_v4()),
+        None,
+        &["h0".to_string(), "h1".to_string()],
+    )
+    .await
+    .expect("frame")
+    .id;
+    let owned =
+        viewer_fixture::seed_group_claim(&pool, leaver, leaver_group, "fold-retry owned").await;
+    store_bba(&pool, owned, frame, leaver, leaving).await;
+    store_scoped(&pool, owned, frame, "community", community, None).await;
+    let state = app_role_state(&pool).await;
+
+    let remove = || async {
+        let viewer = epigraph_db::Viewer::resolve(&pool, leaver)
+            .await
+            .expect("viewer");
+        let status = remove_member(
+            RequireScopeGroupsAdmin(groups_admin(leaver)),
+            ViewerExtractor(viewer),
+            State(state.clone()),
+            Path((community, leaving)),
+        )
+        .await
+        .into_response()
+        .status();
+        let members: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM community_members WHERE community_id = $1")
+                .bind(community)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let rows = community_rows(&pool, owned, frame, community).await;
+        (status, members, rows)
+    };
+
+    for code in ["40P01", "40001", "55P03"] {
+        sqlx::raw_sql(&format!(
+            "CREATE OR REPLACE FUNCTION fold_lost() RETURNS trigger LANGUAGE plpgsql AS \
+               $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE = '{code}'; END $$; \
+             DROP TRIGGER IF EXISTS fold_lost ON ds_combined_beliefs; \
+             CREATE TRIGGER fold_lost BEFORE DELETE ON ds_combined_beliefs \
+               FOR EACH ROW EXECUTE FUNCTION fold_lost();"
+        ))
+        .execute(&pool)
+        .await
+        .expect("inject the failure");
+        assert_eq!(
+            remove().await,
+            (axum::http::StatusCode::CONFLICT, 1, 1),
+            "{code}: the removal is undone whole and may be repeated"
+        );
+    }
+    sqlx::raw_sql("DROP TRIGGER fold_lost ON ds_combined_beliefs")
+        .execute(&pool)
+        .await
+        .expect("take the failure away");
+    assert_eq!(
+        remove().await,
+        (axum::http::StatusCode::NO_CONTENT, 0, 0),
+        "the repeat ends the membership and clears the row"
+    );
+}
+
 /// `docs/runbooks/488-undo.sql` takes the trigger and its function out, and a
 /// second run finds nothing to do.
 #[sqlx::test(migrations = "../../migrations")]
