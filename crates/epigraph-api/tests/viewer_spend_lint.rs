@@ -293,17 +293,43 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // agent's name to disclose.
     ("agents.rs", "get_me", &["AgentRepository::get_by_id"]),
     // stamped: `GET /agents/author-naming` (backlog 95e46610) resolves the
-    // named agent to its id on `read_as(viewer)` and returns the id alone; the
-    // verdict is the one the packet submit gives the same principal.
+    // named agent to its id on `begin_claim_write(viewer)`, always rolled back,
+    // and returns the id alone. The idempotency record is the caller's own
+    // (row security). The verdict is the one the packet submit gives the same
+    // principal, `author_verdict` / `default_write` on the same transaction.
     (
         "agents.rs",
         "author_naming",
         &[
             "AgentRepository::author_binding",
-            "AgentRepository::author_naming",
             "AgentRepository::get_by_id",
             "AgentRepository::get_by_public_key",
-            "AgentRepository::require_bound_author",
+            "SubmitIdempotencyRepository::find",
+        ],
+    ),
+    // stamped: the verdict of `author_naming` above, on its rolled-back
+    // transaction. Every call is a definer check of the NAMED author and the
+    // caller, or of the stamp itself; only the verdict word is returned.
+    (
+        "agents.rs",
+        "author_verdict",
+        &[
+            "AgentRepository::author_naming",
+            "AgentRepository::human_of",
+            "AgentRepository::human_of",
+            "AgentRepository::human_of",
+            "ClaimRepository::session_may_own_in",
+        ],
+    ),
+    // stamped: as `author_verdict`. The resolution is the submit's, whose group
+    // is compared with the viewer's writable groups and not returned.
+    (
+        "agents.rs",
+        "default_write",
+        &[
+            "AgentRepository::require_writer_authority",
+            "ClaimRepository::resolve_write_decl",
+            "ClaimRepository::session_may_own_in",
         ],
     ),
     // `create_agent` takes a viewer only for a find-hit's NAME: the stamped
