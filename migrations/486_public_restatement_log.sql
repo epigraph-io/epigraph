@@ -20,7 +20,8 @@
 --     while a link waits here ends that statement, as it does anywhere else.
 --   * A dropped record tells the client nothing, at any `client_min_messages`:
 --     the function sets its own. The server log gets a WARNING that names the
---     SQLSTATE and no id, with its CONTEXT (the functions it ran in). A WARNING
+--     SQLSTATE and no id, with its CONTEXT: the functions it ran in and, for a
+--     link written from inside PL/pgSQL, that statement. A WARNING
 --     sorts below `log_min_error_statement` at its default, `error`, so the
 --     statement's text does not follow it; a LOG would sort above.
 --   * It answers nobody. The application role holds no privilege on the table,
