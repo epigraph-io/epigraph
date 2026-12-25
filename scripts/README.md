@@ -148,6 +148,18 @@ never the canonical; as a duplicate it is skipped and reported as
 other member), unless it is already marked onto this cluster's canonical by an
 earlier run, which is passed over silently.
 
+A snapshot group is a connected component, so two of its members may be linked
+only through others. Each member's own embedding is therefore compared with the
+chosen canonical's, at the snapshot's `threshold`; one that is not that close,
+or cannot be compared, stays current and is reported as
+`duplicates_skipped_not_similar`.
+
+Right before each mark the script reads both claims again and marks only when
+both are public and current, whatever the snapshot says. A pair that is not
+public is left alone and reported as `duplicates_skipped_not_public`. The
+snapshot must be built by this version of `compute_semantic_dedup.py` before
+`--execute`.
+
 This is the **S3 fuzzy** layer. It is *not* the S2 content-hash-keyed
 backfill that gates migration 107 (`UNIQUE (content_hash, agent_id)`).
 Different problems, different keys; both are needed eventually.
@@ -173,25 +185,30 @@ embedding-similarity snapshot the GUI uses to collapse semantically
 equivalent claims at viz time, and that `fuzzy_dedup_claims.py`
 consumes for backend dedup.
 
-Walks every embedded claim, pulls its top-k nearest neighbours via the
-`idx_claims_embedding_hnsw_cosine` HNSW index, filters to cosine
+The snapshot holds public claims only.
+
+Walks every embedded public claim, pulls its top-k nearest public neighbours via the
+`idx_claims_embedding_hnsw` HNSW index (an iterative scan, which needs
+pgvector 0.8.0 or later), filters to cosine
 similarity ≥ threshold, builds connected components via union-find,
 and writes the snapshot atomically.
 
 ```bash
-# Full refresh (writes to GUI's public/ by default):
-python3 scripts/compute_semantic_dedup.py
+# Full refresh (--output is required):
+python3 scripts/compute_semantic_dedup.py --output semantic-dedup.json
 
 # Tighter threshold + larger k:
-python3 scripts/compute_semantic_dedup.py --threshold 0.92 --top-k 10
+python3 scripts/compute_semantic_dedup.py --threshold 0.92 --top-k 10 --output semantic-dedup.json
 
 # Smoke test on a slice, alternative output:
 python3 scripts/compute_semantic_dedup.py --limit 5000 --output /tmp/quick.json
 ```
 
-Reproduces the exact JSON shape (`threshold`, `top_k`, `computed_at`,
-`n_claims`, `n_groups_with_dupes`, `n_dup_claims`, `groups[]`) so
-nothing on the consumer side needs to change.
+Reproduces the JSON shape consumers read (`threshold`, `top_k`, `computed_at`,
+`n_claims`, `n_groups_with_dupes`, `n_dup_claims`, `groups[]`) and adds
+`n_short_walks`: the claims whose neighbour search ended at its bound. That
+count is a hint, not a measure of what was missed: most of those claims may have
+no duplicate, and a search that is not counted can still have passed over one.
 
 Throughput is ~20 claims/sec at HNSW defaults — full 389k corpus runs
 in 5–6 h. Read-only against the database.
