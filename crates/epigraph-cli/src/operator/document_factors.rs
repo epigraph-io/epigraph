@@ -573,13 +573,16 @@ async fn document_edges(
     .await?)
 }
 
+/// The times one claim was asserted, each with the ingest its row names.
+type Asserts = Vec<(DateTime<Utc>, Option<Uuid>)>;
+
 /// What the ingests of the selected papers left behind.
 #[derive(Default)]
 struct Traces {
     /// The agents a trace of one instant names, each with the strongest.
     instants: HashMap<(Uuid, DateTime<Utc>), BTreeMap<Uuid, Proof>>,
     /// When (paper, claim) was asserted, and by whose ingest if marked.
-    asserted: HashMap<(Uuid, Uuid), Vec<(DateTime<Utc>, Option<Uuid>)>>,
+    asserted: HashMap<(Uuid, Uuid), Asserts>,
     /// The paper's `processed_by` stamps, oldest first.
     stamps: HashMap<Uuid, Vec<(DateTime<Utc>, Uuid)>>,
     /// Every agent a trace of the paper names, at any time.
@@ -775,9 +778,12 @@ async fn home_groups(
     Ok(homes)
 }
 
+/// The agent proven to have written an edge, or why none is.
+type Signer = Result<(Uuid, Proof), Hold>;
+
 /// The paper an edge is counted under, and the agent whose ingest wrote it
 /// when exactly one is proven, or why none is.
-fn attribute(edge: &DocEdge, traces: &Traces) -> (Uuid, Result<(Uuid, Proof), Hold>) {
+fn attribute(edge: &DocEdge, traces: &Traces) -> (Uuid, Signer) {
     let mut agents: BTreeMap<Uuid, Result<Proof, Hold>> = BTreeMap::new();
     let mut traced = None;
     for &paper in &edge.papers {
@@ -948,8 +954,7 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
         .into_iter()
         .collect();
     let traces = ingest_traces(&mut *conn, &selected, &ends).await?;
-    let attributed: Vec<(Uuid, Result<(Uuid, Proof), Hold>)> =
-        edges.iter().map(|e| attribute(e, &traces)).collect();
+    let attributed: Vec<(Uuid, Signer)> = edges.iter().map(|e| attribute(e, &traces)).collect();
     let claims = claim_rows(&mut *conn, &ends).await?;
     let claim = |id: Uuid| {
         claims

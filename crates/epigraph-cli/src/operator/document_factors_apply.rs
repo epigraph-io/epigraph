@@ -598,7 +598,8 @@ async fn store_one(
     let after = cache_of(&mut *conn, e.target_id).await?;
     let (mass_function, frame, owner_group): (Uuid, Uuid, Uuid) = sqlx::query_as(
         "SELECT mf.id, mf.frame_id, mf.owner_group_id FROM public.mass_functions mf \
-          WHERE mf.slot_kind = 'edge' AND mf.slot_id = $1 AND mf.claim_id = $2",
+          WHERE mf.slot_kind = 'edge' AND mf.slot_id = $1 AND mf.claim_id = $2 \
+            AND mf.retracted_at IS NULL",
     )
     .bind(e.id)
     .bind(e.target_id)
@@ -811,7 +812,8 @@ async fn retract_one(
     let mut tx = begin_as(&mut *conn, lock_timeout, line.signer).await?;
     ClaimRepository::current_state_locked(&mut *tx, viewer, &[line.claim]).await?;
     let group: Uuid = sqlx::query_scalar(
-        "SELECT mf.owner_group_id FROM public.mass_functions mf WHERE mf.id = $1",
+        "SELECT mf.owner_group_id FROM public.mass_functions mf \
+          WHERE mf.id = $1 AND mf.retracted_at IS NULL",
     )
     .bind(line.mass_function)
     .fetch_one(&mut *tx)
