@@ -552,6 +552,94 @@ async fn every_covered_creator_leaves_one_create_row(pool: PgPool) {
     }
 }
 
+/// The create row is written in the claim's own transaction. `claim.created` is
+/// published where the claim is inserted, and both rows take their `created_at`
+/// from `now()`, the time their transaction began: equal means one transaction.
+/// A create refused after its INSERT leaves neither.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_create_row_shares_the_claims_transaction(pool: PgPool) {
+    let w = world(&pool).await;
+    let strict = |content: &str, hashed: &str| {
+        json!({
+            "content": content,
+            "agent_id": w.writer,
+            "visibility": "private",
+            "content_hash": blake3::hash(hashed.as_bytes()).to_hex().to_string(),
+        })
+    };
+    let create = |request: Value| async {
+        create_claim(
+            w.viewer().await,
+            w.state(),
+            Some(Extension(w.auth.clone())),
+            Json(from(request)),
+        )
+        .await
+    };
+    let claims = [
+        w.http_create(&w.auth, "one transaction").await,
+        create(strict("strict", "strict")).await.expect("POST").0.id,
+        w.mcp_create(Some(&w.auth), "one transaction over mcp")
+            .await,
+        w.submit_packet("one transaction by packet", None).await,
+    ];
+    for claim in claims {
+        let together: Vec<bool> = sqlx::query_scalar(
+            "SELECT p.created_at = e.created_at \
+               FROM provenance_log p \
+               JOIN events e ON e.payload->>'claim_id' = p.record_id::text \
+              WHERE p.record_id = $1 AND e.event_type = 'claim.created'",
+        )
+        .bind(claim)
+        .fetch_all(&pool)
+        .await
+        .expect("the row and the event");
+        assert_eq!(together, [true], "{claim}");
+    }
+
+    let left = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM claims), (SELECT count(*) FROM provenance_log), \
+                    (SELECT count(*) FROM events WHERE event_type = 'claim.created')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("counts")
+    };
+    let before = left().await;
+    let refused = create(strict("rolled back", "another text")).await;
+    let refused = format!("{:?}", refused.expect_err("a wrong content_hash"));
+    assert!(refused.contains("content_hash"), "{refused}");
+    assert_eq!(left().await, before, "(claims, provenance rows, events)");
+}
+
+/// A resolution that already exists is not recorded as created again: neither
+/// by the same call made twice, which is refused, nor by a first call that
+/// finds its text already submitted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_repeated_resolution_leaves_no_second_row(pool: PgPool) {
+    let w = world(&pool).await;
+    let resolve = |item: Uuid| {
+        let params = json!({"original_id": item, "resolution_content": "done"});
+        mcp_claims::resolve_backlog_item(&w.mcp, &w.viewer, from(params), Some(&w.auth))
+    };
+
+    let twice = seed_group_claim(&pool, w.writer, w.group, "resolved twice").await;
+    let first = answer(&resolve(twice).await.expect("the first call"));
+    let resolution = id_of(&first["resolution_claim_id"]);
+    let refused = resolve(twice).await.expect_err("the same call again");
+    assert!(refused.message.contains("already"), "{refused:?}");
+    assert_eq!(w.rows(resolution).await, [w.create_row(resolution).await]);
+
+    let item = seed_group_claim(&pool, w.writer, w.group, "resolved in advance").await;
+    let submitted = w
+        .mcp_create(Some(&w.auth), &format!("Resolves {item}: done"))
+        .await;
+    let resolved = answer(&resolve(item).await.expect("the text is there already"));
+    assert_eq!(id_of(&resolved["resolution_claim_id"]), submitted);
+    assert_eq!(w.rows(submitted).await, [w.create_row(submitted).await]);
+}
+
 /// Every HTTP claim write of this family leaves its caller's `tool.invoked`
 /// event, with the payload an MCP call's has; one whose write is then refused
 /// leaves it too, and one refused for its scope leaves nothing.
