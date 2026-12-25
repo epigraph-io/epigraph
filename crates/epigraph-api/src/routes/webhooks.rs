@@ -2978,35 +2978,21 @@ mod tests {
         deliver_to_subscription(&egress, &subscription, b"{}", "deadbeef", &config).await
     }
 
-    /// The error of a delivery that fails in transport names no path or query,
-    /// in the result and in the log line made from it.
+    /// A delivery of the marker URL to a port nothing listens on any more.
     #[cfg(feature = "db")]
-    #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn a_transport_failure_is_reported_without_the_webhook_url() {
-        // A port nothing listens on any more.
+    async fn refused_marker_delivery() -> WebhookDeliveryResult {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-
         let result = deliver_marker_url(addr).await;
-        assert_eq!(result.attempts, 1, "the request was sent: {result:?}");
-        let error = result.error.clone().expect("a failure names its error");
-        assert!(
-            !error.is_empty() && !error.contains("marker-value"),
-            "{error}"
-        );
-
-        log_failed_deliveries(&[result]);
-        assert!(logs_contain("Webhook delivery failed"));
-        assert!(!logs_contain("marker-value"));
+        assert_eq!(result.attempts, 1, "the request was sent");
+        result
     }
 
-    /// A refused redirect is reported by the host it named.
+    /// A delivery of the marker URL that is answered with a redirect to a
+    /// marker path on another host.
     #[cfg(feature = "db")]
-    #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn a_refused_redirect_is_reported_by_its_host_only() {
+    async fn redirected_marker_delivery() -> WebhookDeliveryResult {
         let (addr, _, task) = counting_listener(
             "127.0.0.1:0",
             b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://hop.example/marker-value?t=marker-value\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -3014,13 +3000,41 @@ mod tests {
         .await;
         let result = deliver_marker_url(addr).await;
         task.abort();
-
         assert_eq!(result.status_code, Some(307));
-        let error = result.error.clone().expect("a failure names its error");
+        result
+    }
+
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    async fn a_transport_error_names_no_webhook_path() {
+        let error = refused_marker_delivery().await.error.unwrap();
+        assert!(!error.is_empty());
+        assert!(!error.contains("marker-value"), "{error}");
+    }
+
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn the_log_of_a_transport_failure_names_no_webhook_path() {
+        log_failed_deliveries(&[refused_marker_delivery().await]);
+        assert!(logs_contain("Webhook delivery failed"));
+        assert!(!logs_contain("marker-value"));
+    }
+
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    async fn a_refused_redirect_is_reported_by_its_host_only() {
+        let error = redirected_marker_delivery().await.error.unwrap();
         assert!(error.contains("hop.example"), "{error}");
         assert!(!error.contains("marker-value"), "{error}");
+    }
 
-        log_failed_deliveries(&[result]);
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn the_log_of_a_refused_redirect_has_its_host_only() {
+        // The line the delivery itself writes; its result is not logged here.
+        redirected_marker_delivery().await;
         assert!(logs_contain("Refusing to follow webhook redirect"));
         assert!(logs_contain("hop.example"));
         assert!(!logs_contain("marker-value"));

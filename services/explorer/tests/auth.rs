@@ -1980,6 +1980,11 @@ async fn the_request_log_has_the_callback_path_without_its_query() {
             .with_writer(move || writer.clone())
             .finish(),
     );
+    // Another test's thread, which has no subscriber, may be the first to
+    // reach the span's callsite, and that caches it as disabled. Reach it once
+    // and have the cache recomputed for this thread's subscriber.
+    app.get("/health").await;
+    tracing::callsite::rebuild_interest_cache();
     for base in ["", "/explorer"] {
         app.get(&format!(
             "{base}/auth/callback?code=marker-value&state=marker-value"
