@@ -19,6 +19,13 @@
 //! row security. An identity naming only records the viewer cannot read
 //! resolves to no match, exactly like one nobody declared.
 //!
+//! # One identity, one key
+//!
+//! A scheme is lower-cased. An id is kept as written, except a DOI: DOI names
+//! are case-insensitive, so [`ExternalRef::new`] and migration 493's trigger
+//! both key them on their ASCII-lower-cased form. `properties.external` keeps
+//! the source's spelling on a record written by anyone else.
+//!
 //! # Import semantics
 //!
 //! [`ExternalIdentityRepository::import_claim_conn`]: the same identity with
@@ -44,9 +51,12 @@ pub const MAX_EXTERNAL_ID_CHARS: usize = 2048;
 /// Longest version, in characters (423's `external_identifiers_version_shape`).
 pub const MAX_EXTERNAL_VERSION_CHARS: usize = 256;
 
-/// One external identity, normalised as 423's trigger stores it: the scheme
-/// lower-cased and trimmed, the id and version trimmed, an empty version
-/// absent.
+/// The one scheme whose ids are case-insensitive (migration 493).
+const DOI_SCHEME: &str = "doi";
+
+/// One external identity, normalised as the crosswalk's trigger stores it
+/// (423, 493): the scheme lower-cased and trimmed, the id and version trimmed,
+/// a `doi` id lower-cased (ASCII letters), an empty version absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExternalRef {
     pub scheme: String,
@@ -65,7 +75,11 @@ impl ExternalRef {
         // `trim_matches(' ')`, not `trim()`: SQL's `btrim` strips spaces
         // only, and both sides must store and look up the same string.
         let scheme = scheme.trim_matches(' ').to_ascii_lowercase();
-        let id = id.trim_matches(' ').to_string();
+        let mut id = id.trim_matches(' ').to_string();
+        if scheme == DOI_SCHEME {
+            // ASCII only, as 493's `lower(.. COLLATE "C")`.
+            id.make_ascii_lowercase();
+        }
         let version = version
             .map(|v| v.trim_matches(' '))
             .filter(|v| !v.is_empty())
@@ -365,7 +379,9 @@ impl ExternalIdentityRepository {
                                                   THEN s.properties -> 'external'
                                                   ELSE '[]'::jsonb END) el
                                    WHERE NOT (lower(btrim(el ->> 'scheme')) = $3
-                                              AND btrim(el ->> 'id') = $4)),
+                                              AND CASE WHEN $3 = 'doi'
+                                                       THEN lower(btrim(el ->> 'id') COLLATE "C")
+                                                       ELSE btrim(el ->> 'id') END = $4)),
                                  '[]'::jsonb) || $5::jsonb),
                     updated_at = NOW()
                FROM claims s
@@ -400,11 +416,22 @@ mod tests {
     fn an_identity_is_normalised_as_the_trigger_stores_it() {
         let r = ExternalRef::new(" DOI ", " 10.1000/X1 ", Some(" ")).expect("valid");
         assert_eq!(r.scheme, "doi");
-        assert_eq!(r.id, "10.1000/X1");
+        assert_eq!(r.id, "10.1000/x1", "a DOI is case-insensitive");
         assert_eq!(r.version, None);
         assert_eq!(
             r.to_json(),
-            serde_json::json!({"scheme": "doi", "id": "10.1000/X1"})
+            serde_json::json!({"scheme": "doi", "id": "10.1000/x1"})
+        );
+        // ASCII letters only, as the trigger folds them; and only for DOIs.
+        assert_eq!(
+            ExternalRef::new("doi", "10.1/\u{c9}A", None)
+                .expect("valid")
+                .id,
+            "10.1/\u{c9}a"
+        );
+        assert_eq!(
+            ExternalRef::new("nanopub", "RAbC", None).expect("valid").id,
+            "RAbC"
         );
         let v = ExternalRef::new("remote-epigraph", "abc", Some("2")).expect("valid");
         assert_eq!(v.to_json()["version"], "2");

@@ -7893,6 +7893,18 @@ the commit that closes it. No block is open.
   (section 0 has the definitions; it then takes no lock on those tables), or run it at a quiet moment.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
+- **493**: `external_identifiers_doi_case` (backlog 16f30831, K9). A DOI is one external identity
+  whatever its letter case. Re-states `epigraph_sync_external_identifiers` (md5 precondition on
+  429's body, 55000 otherwise; owner and ACL unchanged) to key an id of scheme `doi` on its
+  ASCII-lower-cased form; every other scheme stays case-exact and `properties.external` is never
+  rewritten. Re-derives the crosswalk rows of the records holding an unfolded `doi` row (a record
+  declaring two spellings of one DOI keeps one row, its first entry's) and adds CHECK
+  `external_identifiers_doi_folded`. Refused 23505, nothing changed, when two CURRENT records of
+  one owner group declare one DOI in different case; the header has the query that lists them.
+  Pinned by `epigraph-db/tests/external_identifiers_doi_case_493.rs`. Undo:
+  `docs/runbooks/493-undo.sql` (md5-guarded, idempotent; re-derives the rows as written), before
+  `429-undo.sql`. **Deploy order:** migrate, then the binaries at once: a binary without it looks
+  a DOI up as typed. Run the listing query first. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

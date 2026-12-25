@@ -123,7 +123,7 @@ async fn the_crosswalk_follows_properties_external_for_every_kind(pool: PgPool) 
             (
                 "claim".into(),
                 "doi".into(),
-                "10.1000/A1".into(),
+                "10.1000/a1".into(),
                 Some("2".into()),
                 group,
                 true
@@ -137,7 +137,8 @@ async fn the_crosswalk_follows_properties_external_for_every_kind(pool: PgPool) 
                 true
             ),
         ],
-        "the scheme is lower-cased, the id and version trimmed, a repeated entry kept once"
+        "the scheme and a DOI are lower-cased (493), the id and version trimmed, a repeated \
+         entry kept once"
     );
 
     // A rewrite replaces the record's rows; removing the key removes them.
