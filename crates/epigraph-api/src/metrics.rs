@@ -129,9 +129,10 @@ pub struct Metrics {
     /// the database owns, and it falls whenever the underlying count does.
     /// Fed by `tenancy_gauge::TenancyGaugeSampler::sample_reseal_required` for
     /// the same reason as its neighbours — `Collector::encode` is synchronous
-    /// and cannot await sqlx. Seeded to -1 ("not yet sampled"), because 0 is
-    /// the healthy value and publishing it before the first tick would report a
-    /// clean instance nobody has looked at.
+    /// and cannot await sqlx. Seeded to -1, and set back to -1 by a sample that
+    /// could not count every group, because 0 is the healthy value and
+    /// publishing it unmeasured would report a clean instance nobody has
+    /// looked at.
     ///
     /// Deliberately NOT behind `#[cfg(feature = "db")]`: this field is pure
     /// `prometheus_client`, and naming it under `--no-default-features` must
@@ -204,7 +205,7 @@ impl Metrics {
         registry.register(
             "epigraph_groups_reseal_required",
             "Groups whose reseal_required_at is non-NULL and older than 7 days, \
-             -1 not yet sampled",
+             -1 not measured",
             groups_reseal_required.clone(),
         );
 

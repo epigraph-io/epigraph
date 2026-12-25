@@ -784,10 +784,10 @@ async fn the_reseal_gauge_counts_only_obligations_older_than_its_window(pool: Pg
     let (group_id, _creator, member, admin) = group_with_two_members(&pool, "gauge").await;
 
     assert_eq!(
-        epigraph_db::GroupRepository::count_reseal_required_older_than(&pool, 7)
+        epigraph_db::GroupRepository::count_reseal_overdue(&pool)
             .await
             .expect("count"),
-        0,
+        Some(0),
         "CALIBRATION: nothing is owed yet"
     );
 
@@ -802,10 +802,10 @@ async fn the_reseal_gauge_counts_only_obligations_older_than_its_window(pool: Pg
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     assert_eq!(
-        epigraph_db::GroupRepository::count_reseal_required_older_than(&pool, 7)
+        epigraph_db::GroupRepository::count_reseal_overdue(&pool)
             .await
             .expect("count"),
-        0,
+        Some(0),
         "a FRESH obligation is a normal operational state and must not be counted; a gauge that \
          fires on every removal is a gauge somebody mutes"
     );
@@ -817,10 +817,10 @@ async fn the_reseal_gauge_counts_only_obligations_older_than_its_window(pool: Pg
         .expect("age the mark");
 
     assert_eq!(
-        epigraph_db::GroupRepository::count_reseal_required_older_than(&pool, 7)
+        epigraph_db::GroupRepository::count_reseal_overdue(&pool)
             .await
             .expect("count"),
-        1,
+        Some(1),
         "an obligation past the window is what the gauge exists to report"
     );
 }
