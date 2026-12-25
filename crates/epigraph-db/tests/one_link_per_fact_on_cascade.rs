@@ -355,6 +355,13 @@ async fn edges_that_say_different_things_all_move(pool: PgPool) {
         edge(&pool, a, b, "elaborates").await,
         saying(&pool, a, b, "elaborates", r1).await,
     ];
+    // The older edge has every label of the newer one and one more.
+    let more_labels = [
+        edge(&pool, x, a, "elaborates").await,
+        edge(&pool, x, a, "elaborates").await,
+    ];
+    set_column(&pool, more_labels[0], "labels = ARRAY['one', 'two']").await;
+    set_column(&pool, more_labels[1], "labels = ARRAY['one']").await;
     let columns = [
         ("specializes", "labels = ARRAY['reviewed']"),
         ("generalizes", "prov_type = 'wasDerivedFrom'"),
@@ -385,6 +392,11 @@ async fn edges_that_say_different_things_all_move(pool: PgPool) {
         ends(&pool, &bare_first).await,
         vec![(a2, b), (a2, b)],
         "an older edge without the rationale does not state it"
+    );
+    assert_eq!(
+        ends(&pool, &more_labels).await,
+        vec![(x, a2), (x, a2)],
+        "labels are compared as equal sets"
     );
     for (what, pair) in by_column {
         assert_eq!(ends(&pool, &pair).await, vec![(a2, b), (a2, b)], "{what}");
@@ -456,8 +468,8 @@ async fn of_two_identical_edges_the_one_keying_a_live_bba_moves(pool: PgPool) {
     }
 }
 
-/// Every `executes` edge is a place in its workflow's plan: all of them move,
-/// an exact copy included.
+/// Every `executes` edge is a place in its workflow's plan: none is treated as
+/// a repeat of another, an exact copy included.
 #[sqlx::test(migrations = "../../migrations")]
 async fn every_executes_edge_moves(pool: PgPool) {
     let (author, group) = fixture::seed_agent_with_group(&pool, "executes-moves").await;
