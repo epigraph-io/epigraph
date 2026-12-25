@@ -762,6 +762,11 @@ pub(crate) fn compute_hypothesis_belief(
 /// `?viewer_lens=true` adds the caller's viewer lens, the twin of MCP
 /// `get_belief`'s (backlog c08ba5fa): computed on the same stamped read,
 /// never stored, and refused 400 beside `frame_id` or `perspective_id`.
+///
+/// The route parses those three parameters, where it used to ignore its whole
+/// query string. So a `viewer_lens` that is not `true` or `false` (`yes`, `1`,
+/// empty), or any of the three given twice, is now a 400. `frame_id` or
+/// `perspective_id` without the flag, and any other key, are still ignored.
 #[cfg(feature = "db")]
 pub async fn get_claim_belief(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
