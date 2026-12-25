@@ -226,6 +226,8 @@
 //!   table owner with `--apply`, delete and audit) the cluster centroids of
 //!   clusters whose members are all sealed, left by a seal before the seal
 //!   cleared them.
+//! * `privatization clear-sealed-map-rows --reason TEXT` — the same for the
+//!   stored labels of sealed claims' clusters and their graph membership rows.
 //!
 //! And an edge repair (backlog 9f9c96a2; see [`reciprocal_edges`]):
 //!

@@ -285,6 +285,7 @@
 //!     epigraph-operator privatization revert --plan <uuid> --actor <uuid> --assignment <uuid> \
 //!         --reason TEXT [--apply --plan-digest b3:<hex>]
 //!     epigraph-operator privatization purge-sealed-centroids --reason TEXT [--apply]
+//!     epigraph-operator privatization clear-sealed-map-rows --reason TEXT [--apply]
 //!     epigraph-operator agent-scopes list --agent <uuid> [--include-revoked]
 //!     epigraph-operator agent-scopes grant --agent <uuid> --group <uuid> --class C [--class C ...] \
 //!         --reason TEXT [--valid-from <RFC3339>] [--valid-to <RFC3339>] \
@@ -845,8 +846,9 @@ enum Command {
     /// Recover a privatization plan (backlog bb682f72): `abort` a running or
     /// stranded one (`drain_jobs` exit 5), then `revert` it; or
     /// `purge-sealed-centroids`, the one-off pass for cluster centroids an
-    /// earlier seal left (backlog 06cdffaa). Each is a dry run without
-    /// `--apply`.
+    /// earlier seal left (backlog 06cdffaa); or `clear-sealed-map-rows`, the
+    /// same for cluster labels and map membership rows. Each is a dry run
+    /// without `--apply`.
     Privatization {
         #[command(subcommand)]
         action: PrivatizationAction,
@@ -2940,6 +2942,19 @@ enum PrivatizationAction {
         #[arg(long)]
         reason: String,
         /// Delete them. Without it, they are only listed.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// List (or, with `--apply`, clear) the stored cluster labels of sealed
+    /// claims' clusters, which become placeholders, and count (or delete)
+    /// sealed claims' graph cluster and neighbourhood membership rows. Run
+    /// `--apply` as the table owner. An applied run writes one
+    /// `operator.sealed_map_rows_cleared` audit row.
+    ClearSealedMapRows {
+        /// Why; recorded in the audit row.
+        #[arg(long)]
+        reason: String,
+        /// Clear them. Without it, they are only reported.
         #[arg(long)]
         apply: bool,
     },
@@ -5129,6 +5144,21 @@ async fn main_inner() -> anyhow::Result<i32> {
                     if apply { "deleted" } else { "DRY RUN: found" },
                     rows.len()
                 );
+                Ok(0)
+            }
+            PrivatizationAction::ClearSealedMapRows { reason, apply } => {
+                let rows = privatization::clear_sealed_map_rows(&mut conn, apply, &reason).await?;
+                for (run, cluster) in &rows.labels {
+                    println!(
+                        "{}SEALED-MEMBER-LABEL\trun={run}\tcluster={cluster}",
+                        if apply { "REPLACED " } else { "" }
+                    );
+                }
+                let verb = if apply { "cleared" } else { "DRY RUN: found" };
+                println!("{verb} {} cluster label(s)", rows.labels.len());
+                for (table, n) in &rows.memberships {
+                    println!("{verb} {n} {table} row(s)");
+                }
                 Ok(0)
             }
         },
