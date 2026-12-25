@@ -251,7 +251,9 @@ fn no_store_refusal(lines: &[&str]) -> Result<(), String> {
 
 /// `POST /api/v1/submit/packet` by the allowlisted service client: the claim
 /// lands in H's group (the insert's authority) AND carries a vector, and the
-/// packet's figure evidence carries one too.
+/// packet's figure evidence carries one too, of its caption or, without one, of
+/// a constant. No other kind of evidence does; the job an unseal queues follows
+/// the same rule (`epigraph_db::evidence_embedding_text`).
 #[sqlx::test(migrations = "../../migrations")]
 #[traced_test]
 async fn packet_by_an_allowlisted_service_client_embeds_claim_and_figure(pool: PgPool) {
@@ -290,6 +292,33 @@ async fn packet_by_an_allowlisted_service_client_embeds_claim_and_figure(pool: P
         },
         "signature": "0".repeat(128)
     });
+    let mut packet = packet;
+    for (n, evidence_type) in [
+        serde_json::json!({ "type": "figure", "doi": "10.1000/test-figure",
+                            "mime_type": "IMAGE/PNG" }),
+        serde_json::json!({ "type": "testimony", "source": "a witness",
+                            "testified_at": "2026-01-01T00:00:00Z" }),
+        serde_json::json!({ "type": "document", "source_url": null,
+                            "mime_type": "application/pdf" }),
+        serde_json::json!({ "type": "document", "source_url": null, "mime_type": "IMAGE/PNG" }),
+        serde_json::json!({ "type": "literature", "doi": "10.1000/test-figure",
+                            "extraction_target": "a table" }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = format!("evidence body {n}");
+        let hash = epigraph_crypto::ContentHasher::hash(text.as_bytes());
+        packet["evidence"]
+            .as_array_mut()
+            .expect("the evidence")
+            .push(serde_json::json!({
+                "content_hash": epigraph_crypto::ContentHasher::to_hex(&hash),
+                "evidence_type": evidence_type,
+                "raw_content": text,
+                "signature": null
+            }));
+    }
     let (status, body) = send(&state, Some(&bearer), "/api/v1/submit/packet", packet).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 
@@ -298,20 +327,43 @@ async fn packet_by_an_allowlisted_service_client_embeds_claim_and_figure(pool: P
         vec![(l, h_group, true)],
         "one claim, authored by L, owned by H's group, and carrying an embedding after a 201"
     );
-    let evidence_id: Uuid = body["evidence_ids"][0]
-        .as_str()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| panic!("an evidence id in {body}"));
-    let evidence_embedded: bool =
-        sqlx::query_scalar("SELECT embedding IS NOT NULL FROM evidence WHERE id = $1")
-            .bind(evidence_id)
-            .fetch_one(&pool)
+    let mock = MockProvider::new(EmbeddingConfig::openai(1536));
+    for (n, (kind, embedded_from)) in [
+        ("figure", Some("a fixture figure caption")),
+        ("figure", Some("scientific figure")),
+        ("testimony", None),
+        ("document", None),
+        ("document", None),
+        ("reference", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let evidence_id: Uuid = body["evidence_ids"][n]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("evidence id {n} in {body}"));
+        let vector = mock
+            .generate(embedded_from.unwrap_or("nothing"))
             .await
-            .expect("read the figure evidence");
-    assert!(
-        evidence_embedded,
-        "the packet's figure evidence carries an embedding after a 201"
-    );
+            .expect("the mock's vector");
+        let (stored_kind, distance): (String, Option<f64>) = sqlx::query_as(
+            "SELECT evidence_type, embedding <-> $2::vector FROM evidence WHERE id = $1",
+        )
+        .bind(evidence_id)
+        .bind(epigraph_db::pgvector_literal(&vector))
+        .fetch_one(&pool)
+        .await
+        .expect("read the evidence");
+        assert_eq!(stored_kind, kind, "evidence {n}");
+        match embedded_from {
+            Some(text) => assert!(
+                distance.is_some_and(|d| d < 1e-3),
+                "evidence {n} is embedded from {text:?}: {distance:?}"
+            ),
+            None => assert_eq!(distance, None, "evidence {n} is not embedded"),
+        }
+    }
     logs_assert(no_store_refusal);
 
     // Backlog 7b3722b5: the route used to copy every submitted claim, content

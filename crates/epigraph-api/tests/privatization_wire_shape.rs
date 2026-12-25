@@ -97,7 +97,9 @@ const SHARED_SHAPES: &[&str] = &[
     "SealCommitEntry",
     "UnsealManifest",
     "UnsealManifestEntry",
+    "KeyCheck",
     "UnsealCommitRequest",
+    "UnsealCommitEntry",
     "CommitResponse",
 ];
 
@@ -132,15 +134,15 @@ fn every_field_the_cli_mirrors_exists_on_the_route_type() {
         }
         checked += cli.len();
     }
-    // 33 today, across the eight shapes. Pinned as an exact number rather than
+    // 51 today, across the ten shapes. Pinned as an exact number rather than
     // a floor: the failure this guards is the extractor quietly matching FEWER
     // lines — a field-shape it stops recognising drops out of the comparison
     // with no other symptom, and a floor with slack absorbs exactly that. A
     // field legitimately added to either side is a deliberate edit here.
     assert_eq!(
         checked,
-        33,
-        "CALIBRATION: {checked} fields were compared across {} shapes, not 33. If a field was \
+        51,
+        "CALIBRATION: {checked} fields were compared across {} shapes, not 51. If a field was \
          added to the CLI's mirrors, update this number; if not, the extractor has stopped \
          matching a field shape and the comparison above is quietly narrower than it reads",
         SHARED_SHAPES.len()

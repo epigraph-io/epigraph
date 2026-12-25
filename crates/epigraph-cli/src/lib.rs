@@ -53,6 +53,7 @@ pub mod k10_retro;
 pub mod matching_client;
 #[cfg(feature = "db")]
 pub mod operator;
+pub mod quiet_args;
 #[cfg(feature = "db")]
 pub mod r131_factor_mint;
 #[cfg(feature = "db")]

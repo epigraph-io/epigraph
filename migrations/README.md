@@ -8034,6 +8034,21 @@ the commit that closes it. No block is open.
   stopped using the column, the installed `experiment` CLI included (`docs/deploy.md`, row 483).
   **Validated on a throwaway database when written.**
 
+- **477**: `evidence_under_seal_guard` and `sealed_claim_owner_guard` (backlog a4bfb534). A sealed
+  claim's own group holds no new plaintext evidence on it. Adds `epigraph_evidence_under_seal_guard()`
+  and `epigraph_sealed_claim_owner_guard()` (SECURITY DEFINER owned by `epigraph_maintenance`,
+  search_path pinned, EXECUTE revoked from PUBLIC; the form 212 and 238 use to read
+  `claim_encryption`). The first, AFTER INSERT OR UPDATE OF `claim_id, owner_group_id` on `evidence`,
+  refuses `EVS01` for a row whose owner group is the claim's while the claim carries ciphertext and
+  the row has no ciphertext record of its own, so a sealed claim still changes group with its
+  encrypted evidence; the owner is judged again when the tenancy triggers settle it, and it takes
+  `FOR KEY SHARE` on the claim before it looks, so it waits for a seal in progress. The second, AFTER
+  UPDATE OF `owner_group_id` on `claims`, refuses `EVS02` when a sealed claim moves to a group that
+  holds a plaintext row on it. Both are 42501 and state guards (`refusal_codes.rs::REGISTRY`).
+  Evidence another group holds is admitted as before; no session is exempt; seal, unseal and existing
+  rows are untouched. Pinned by `epigraph-db/tests/evidence_under_seal_guard.rs`. Undo:
+  `docs/runbooks/477-undo.sql` (md5 precondition on both bodies). **Deploy order:** either.
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

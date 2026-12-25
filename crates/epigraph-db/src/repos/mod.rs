@@ -282,10 +282,11 @@ pub use entity_type::{EntityTypeEntry, EntityTypeRepository, TenancyPrecondition
 pub use event::{
     EventAfter, EventCursor, EventLogCursor, EventPage, EventQuery, EventRepository, EventRow,
 };
+pub use evidence::{evidence_embedding_text, EMBEDDED_EVIDENCE_TYPE};
 pub use evidence::{
     DatasetEvidence, DerivationEvidence, EmbeddingSpace, EvidenceAtTimeRow, EvidenceClaimLink,
     EvidenceDetailRow, EvidenceDirection, EvidenceEdge, EvidenceEdgeRow, EvidenceListFilter,
-    EvidenceListRow, EvidenceRepository, EvidenceSearchResult, EvidenceTenancy,
+    EvidenceListRow, EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, EvidenceToEmbed,
     FigureClaimSearchResult,
 };
 pub use experiment::{

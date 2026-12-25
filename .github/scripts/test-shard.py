@@ -155,6 +155,7 @@ LIGHT_TARGETS = {
         "bba_retract_read_lint",
         "definer_search_path_ratchet",
         "edge_writer_signing_ratchet",
+        "lineage_hull_callers_ratchet",
         "maintenance_surface_register",
         "no_unscoped_pool",
         "personal_group_mint_ratchet",
@@ -242,6 +243,20 @@ WALKERS = {
     "crates/epigraph-db/tests/custodian_role.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/edge_writer_signing_ratchet.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/elevated_access.rs": ("migrations/*",),
+    # Every production source that could call the content-lineage hull.
+    # It also reads tools/, not declared: no other test reads the Python there,
+    # so such a change runs no shard. A call there is caught by a full run.
+    "crates/epigraph-db/tests/lineage_hull_callers_ratchet.rs": (
+        ".github/*",
+        "crates/*/src/*",
+        "deploy/*",
+        "docs/runbooks/*",
+        "experiments/*",
+        "migrations/*",
+        "ops/*",
+        "scripts/*",
+        "services/*",
+    ),
     # Every Cargo.toml in the repository.
     "crates/epigraph-db/tests/locked_decisions.rs": ("*Cargo.toml",),
     "crates/epigraph-db/tests/maintenance_surface_register.rs": (),

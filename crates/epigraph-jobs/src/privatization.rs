@@ -48,6 +48,12 @@
 //! (`PrivatizationRepository::judge_conflicts_conn`). Under `skip` those items
 //! stay with their owner.
 //!
+//! Both directions have a ninth: no claim the run would move is sealed while
+//! carrying evidence that is not (migration 477 refuses that move). Evidence can
+//! still arrive between this check and a batch; a batch a guard trigger refuses
+//! with a guard code rolls back and ends the plan as `failed` ([`Refusal::GuardRefused`]), like a
+//! refusal here.
+//!
 //! **Every refusal writes `privatization_audit(action='plan.abort')` and sets
 //! `state='failed'`**, commits that, and only then returns
 //! [`JobError::PermanentFailure`] — a refusal is not a transient fault and must
@@ -252,7 +258,8 @@ const REFUSABLE_PLAN_STATES: [&str; 6] = [
     "reverting",
 ];
 
-/// Why a run was refused. Each variant is one of [`check`]'s conditions.
+/// Why a run was refused: one of [`check`]'s conditions, or a guard trigger's
+/// refusal of a batch.
 ///
 /// The `Display` text is what lands in `privatization_audit` and in the job's
 /// failure message. It names the condition and NOT the values that failed it: a
@@ -295,6 +302,12 @@ pub enum Refusal {
     /// Condition 8, `on_conflict = 'reassign'`.
     #[error("the dispatcher does not administer every group that owns a conflicting item")]
     ReassignNotAuthorized,
+    /// Condition 9.
+    #[error("the plan would move a sealed claim that carries evidence that is not sealed")]
+    SealedClaimMeetsPlaintext,
+    /// A guard trigger refused a batch, under this code.
+    #[error("the database refused a batch under rule {0}")]
+    GuardRefused(&'static str),
 }
 
 /// Apply a frozen privatization plan.
@@ -481,7 +494,7 @@ async fn run(
     let mut skipped = SkippedItems::default();
     let mut aborted = false;
     loop {
-        match run_batch(
+        let outcome = run_batch(
             pool,
             direction,
             &plan,
@@ -489,9 +502,23 @@ async fn run(
             correlation_id,
             batch_size,
         )
-        .await
-        .map_err(processing_failed)?
-        {
+        .await;
+        // A guard refuses the rows as they stand, so another attempt meets it
+        // again: the plan ends here, not in its running state.
+        let guard = outcome
+            .as_ref()
+            .err()
+            .and_then(epigraph_db::refusal_codes::guard_code);
+        if let Some(code) = guard {
+            let refusal = Refusal::GuardRefused(code);
+            stop_refused_run(pool, direction, plan_id, &refusal, correlation_id).await?;
+            return Err(JobError::PermanentFailure {
+                message: format!(
+                    "privatization plan stopped by the handler after {processed} items: {refusal}"
+                ),
+            });
+        }
+        match outcome.map_err(processing_failed)? {
             BatchOutcome::Decided {
                 items,
                 skipped: passed_over,
@@ -788,8 +815,46 @@ async fn dispatcher_holds_authority_conn(
     Ok(authority.is_instance_admin && authority.is_target_group_admin)
 }
 
+/// End a run whose batch a guard trigger refused with a guard code. The batch rolled back, so the
+/// plan is failed on a transaction of its own; the items decided before it stay
+/// as they are, and a `failed` plan can be reverted. A plan that already left
+/// its running state, or that was dispatched again, keeps the state it was given.
+async fn stop_refused_run(
+    pool: &ScopedPool,
+    direction: Direction,
+    plan_id: Uuid,
+    refusal: &Refusal,
+    correlation_id: &str,
+) -> Result<(), JobError> {
+    let (mut conn, _lease) = pool
+        .unscoped_for_maintenance(reason(direction))
+        .await
+        .map_err(processing_failed)?;
+    let mut tx = sqlx::Connection::begin(&mut *conn)
+        .await
+        .map_err(processing_failed)?;
+    PrivatizationRepository::begin_batch_conn(&mut tx)
+        .await
+        .map_err(processing_failed)?;
+    let plan = PrivatizationRepository::load_plan_for_update_conn(&mut tx, plan_id)
+        .await
+        .map_err(processing_failed)?;
+    // As `run_batch`: a plan dispatched again belongs to the newer run.
+    let superseded =
+        PrivatizationRepository::dispatch_superseded_conn(&mut tx, plan_id, correlation_id)
+            .await
+            .map_err(processing_failed)?;
+    if let Some(plan) = plan.filter(|p| !superseded && p.state == direction.running_state()) {
+        fail_plan_conn(&mut tx, &plan, refusal, correlation_id)
+            .await
+            .map_err(processing_failed)?;
+    }
+    tx.commit().await.map_err(processing_failed)
+}
+
 /// The conditions themselves: §6.5.5's six in its order, then the dispatcher's
-/// own authority, then the apply's `on_conflict`.
+/// own authority, then the apply's `on_conflict`, then the sealed claims either
+/// direction would move.
 ///
 /// Every arm returns `Some(_)` for "no". There is no arm that returns `None`
 /// because a check could not be performed: a database fault propagates as the
@@ -893,6 +958,32 @@ async fn check(
             ConflictVerdict::Abort(_) => return Ok(Some(Refusal::ConflictsUnresolved)),
             ConflictVerdict::NotAdministered(_) => return Ok(Some(Refusal::ReassignNotAuthorized)),
         }
+    }
+
+    // 9. Both directions move claims between groups, and the database refuses a
+    //    sealed one that would meet or carry evidence that is not sealed.
+    let meets_plaintext = match direction {
+        Direction::Apply => {
+            PrivatizationRepository::apply_meets_plaintext_count_conn(
+                conn,
+                plan.id,
+                plan.target_group_id,
+                &plan.on_conflict,
+            )
+            .await
+        }
+        Direction::Revert => {
+            PrivatizationRepository::revert_meets_plaintext_count_conn(
+                conn,
+                plan.id,
+                plan.target_group_id,
+            )
+            .await
+        }
+    }
+    .map_err(processing_failed)?;
+    if meets_plaintext > 0 {
+        return Ok(Some(Refusal::SealedClaimMeetsPlaintext));
     }
 
     Ok(None)
@@ -1738,7 +1829,15 @@ impl JobHandler for PrivatizationResealHandler {
         // key ceremony. Failing the job would put a red row in the queue for a
         // condition only a human with a key can clear, which §6.7 names as the
         // thing not to build. The flag stays set; the gauge keeps counting.
-        let cleared = if stale == 0 {
+        //
+        // A claim a re-seal opened and has not sealed carries no ciphertext, so
+        // it is not in the stale count; it is still unfinished work.
+        let left_open = PrivatizationRepository::left_open_by_reseal_conn(&mut tx, group_id, None)
+            .await
+            .map_err(processing_failed)?
+            .len();
+
+        let cleared = if stale == 0 && left_open == 0 {
             PrivatizationRepository::clear_reseal_required_conn(&mut tx, group_id)
                 .await
                 .map_err(processing_failed)?
@@ -1753,6 +1852,7 @@ impl JobHandler for PrivatizationResealHandler {
         let mut extra = HashMap::new();
         extra.insert("group_id".to_string(), serde_json::json!(group_id));
         extra.insert("stale_epoch_rows".to_string(), serde_json::json!(stale));
+        extra.insert("left_open".to_string(), serde_json::json!(left_open));
         extra.insert("flag_cleared".to_string(), serde_json::json!(cleared == 1));
         extra.insert(
             "correlation_id".to_string(),
@@ -1767,6 +1867,7 @@ impl JobHandler for PrivatizationResealHandler {
             output: serde_json::json!({
                 "group_id": group_id,
                 "stale_epoch_rows": stale,
+                "left_open": left_open,
                 "flag_cleared": cleared == 1,
             }),
             execution_duration: started.elapsed(),

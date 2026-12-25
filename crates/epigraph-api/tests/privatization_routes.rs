@@ -324,6 +324,7 @@ async fn walking_the_item_pages_one_at_a_time_names_no_id_the_actor_cannot_read(
             Query(PlanItemQuery {
                 limit: Some(1),
                 cursor: cursor.clone(),
+                ..PlanItemQuery::default()
             }),
         )
         .await
@@ -375,6 +376,7 @@ async fn walking_the_item_pages_one_at_a_time_names_no_id_the_actor_cannot_read(
         Query(PlanItemQuery {
             limit: Some(1),
             cursor: Some(format!("claim:{unreadable}")),
+            ..PlanItemQuery::default()
         }),
     )
     .await
@@ -533,6 +535,7 @@ async fn every_plan_response_field_names_only_what_the_reader_can_read(pool: PgP
                 Query(PlanItemQuery {
                     limit: Some(1),
                     cursor: cursor.clone(),
+                    ..PlanItemQuery::default()
                 }),
             )
             .await

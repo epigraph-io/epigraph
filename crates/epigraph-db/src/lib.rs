@@ -160,7 +160,7 @@ pub use repos::{
     EventQuery, EventRepository, EventRow, EvidenceAtTimeRow, EvidenceClaimLink, EvidenceDetailRow,
     EvidenceDirection, EvidenceEdge, EvidenceEdgeRow, EvidenceEncryptionRepository,
     EvidenceEncryptionRow, EvidenceListFilter, EvidenceListRow, EvidenceRepository,
-    EvidenceSearchResult, EvidenceTenancy, EvolveStepResult, ExperimentRepository,
+    EvidenceSearchResult, EvidenceTenancy, EvidenceToEmbed, EvolveStepResult, ExperimentRepository,
     ExperimentResultRepository, ExperimentResultRow, ExperimentRow, FactorRepository,
     FigureClaimSearchResult, FlatPage, FlatRanking, FlatWorkflowClaim, FrameClaimBeliefHit,
     FrameRepository, GapChallengeRow, GraphExpansionHit, GraphViewRepository, GroundedNeighbor,
@@ -211,6 +211,7 @@ pub use repos::{
     INGEST_WRITTEN_KEY_RESERVED, INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING,
     INGEST_WRITTEN_SHAPES, OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
 };
+pub use repos::{evidence_embedding_text, EMBEDDED_EVIDENCE_TYPE};
 pub use repos::{
     preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo,
     PrivateReason, ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,

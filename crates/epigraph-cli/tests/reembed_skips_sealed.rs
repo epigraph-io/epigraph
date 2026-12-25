@@ -114,6 +114,13 @@ async fn seed(pool: &PgPool) -> Corpus {
     )
     .await;
 
+    // Deliberately hung off the claim that is sealed next: this row is NOT sealed
+    // and its text is real, so it must still be re-embedded. Written before the
+    // seal, because a sealed claim's group adds no plaintext evidence to it
+    // (migration 477).
+    let plain_evidence =
+        seed_evidence(pool, sealed_claim, "reembed-seal-test evidence plaintext").await;
+
     // The sentinel the seal actually writes, so the `length(content) > 0` guard
     // is exercised against the real shape rather than against a string this
     // test invented.
@@ -139,10 +146,6 @@ async fn seed(pool: &PgPool) -> Corpus {
     .await
     .expect("seal the claim");
 
-    // Deliberately hung off the SEALED claim: this row is NOT sealed and its
-    // text is real, so it must still be re-embedded.
-    let plain_evidence =
-        seed_evidence(pool, sealed_claim, "reembed-seal-test evidence plaintext").await;
     let sealed_evidence = seed_evidence(pool, plain_claim, "[sealed]").await;
 
     sqlx::query(

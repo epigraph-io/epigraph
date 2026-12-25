@@ -176,6 +176,17 @@ pub const AUTHORED_SOURCE_REFUSED: &str = "AUT02";
 /// caller as an authority refusal ([`Answer::Guard`]).
 pub const CLAIM_VERSIONS_FROZEN: &str = "CVF01";
 
+/// `EVS01: ` as `42501` (migration 477): a plaintext evidence row of the claim's
+/// own group, inserted under, re-pointed to or re-owned under a sealed claim. Raised by a
+/// trigger any evidence write can reach, and about the claim's state rather than
+/// the caller's authority ([`Answer::Guard`]).
+pub const EVIDENCE_UNDER_SEAL_REFUSED: &str = "EVS01";
+
+/// `EVS02: ` as `42501` (migration 477): an owner change of a sealed claim to a
+/// group that holds a plaintext evidence row on it. Raised by a trigger, about
+/// the claim's state rather than the caller's authority ([`Answer::Guard`]).
+pub const SEALED_CLAIM_OWNER_REFUSED: &str = "EVS02";
+
 /// `COR02: ` as `42501` (migration 438): a session inserted, re-labelled or
 /// re-pointed a `CORROBORATED` edge that is not its own principal ->
 /// claim in that spelling (or, unstamped, is not privileged). Raised by a
@@ -435,6 +446,12 @@ pub const REGISTRY: &[RefusalCode] = &[
     // Migration 433: an INSERT into the frozen `claim_versions`, by any
     // statement. Only as 42501.
     in_42501(CLAIM_VERSIONS_FROZEN, Answer::Guard(RefusalKind::Authority)),
+    // Migration 477: evidence of the claim's own group under a sealed claim.
+    // Only as 42501.
+    in_42501(EVIDENCE_UNDER_SEAL_REFUSED, Answer::Guard(RefusalKind::State)),
+    // Migration 477: a sealed claim moved to a group that holds plaintext on it.
+    // Only as 42501.
+    in_42501(SEALED_CLAIM_OWNER_REFUSED, Answer::Guard(RefusalKind::State)),
     // Migration 438: the same for a CORROBORATED edge. Only as 42501.
     in_42501(CORROBORATED_SOURCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
     // Migrations 356 and 370: the agent-scope guard's refusal, answered by
@@ -603,6 +620,27 @@ pub fn route_code(e: &DbError) -> Option<&'static str> {
         .map(|c| c.code)
 }
 
+/// The guard trigger's code ([`Answer::Guard`]) a `DbError` carries, whether
+/// the repo converted the driver error (`DbError::Refused`) or kept it
+/// (`DbError::QueryFailed`). A guard refuses a state of the rows, so the same
+/// statement is refused again: a job that meets one stops instead of retrying.
+#[must_use]
+pub fn guard_code(e: &DbError) -> Option<&'static str> {
+    let is_guard = |c: &RefusalCode| matches!(c.answer, Answer::Guard(_));
+    match e {
+        DbError::QueryFailed { source } => lookup(source.as_database_error()?).filter(is_guard),
+        DbError::Refused { message, .. } => {
+            let code = message_code(message)?;
+            REGISTRY
+                .iter()
+                .find(|c| c.code == code && is_guard(c))
+                .copied()
+        }
+        _ => None,
+    }
+    .map(|c| c.code)
+}
+
 /// Every refusal code migration 176 introduced, and the ones migration 359
 /// added when it restated the `*_require_tenancy` bodies.
 #[rustfmt::skip]
@@ -761,6 +799,30 @@ mod tests {
             None,
             "OPL01 is carried by its SQLSTATE"
         );
+    }
+
+    #[test]
+    fn a_guard_code_is_read_from_either_form_of_the_error() {
+        for code in [EVIDENCE_UNDER_SEAL_REFUSED, SEALED_CLAIM_OWNER_REFUSED] {
+            let message = format!("{code}: x");
+            let kept = DbError::QueryFailed {
+                source: error("42501", &message),
+            };
+            assert_eq!(guard_code(&kept), Some(code));
+            assert_eq!(guard_code(&error("42501", &message).into()), Some(code));
+        }
+        let refused = |message: &str| DbError::Refused {
+            kind: RefusalKind::State,
+            message: message.to_string(),
+        };
+        assert_eq!(guard_code(&refused("the pair already holds one")), None);
+        assert_eq!(guard_code(&refused("VIS04: x")), None, "not a guard's");
+        for (state, message) in [("40P01", "deadlock detected"), ("55000", "EVS02: x")] {
+            let e = DbError::QueryFailed {
+                source: error(state, message),
+            };
+            assert_eq!(guard_code(&e), None, "{state} {message}");
+        }
     }
 
     #[test]

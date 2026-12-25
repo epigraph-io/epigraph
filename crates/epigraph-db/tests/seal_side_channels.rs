@@ -1106,20 +1106,16 @@ async fn the_seal_skips_evidence_another_group_holds_on_the_claim(pool: PgPool) 
         .expect("hold the row in the other group");
 
     let mut conn = pool.acquire().await.expect("acquire");
-    let shape = PrivatizationRepository::seal_tcb_shape_conn(&mut conn, &[claim])
+    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim])
         .await
         .expect("tcb shape");
     drop(conn);
     assert_eq!(shape.len(), 1);
     assert!(
-        !shape[0].evidence_ids.contains(&held),
+        !shape[0].evidence.iter().any(|e| e.id == held),
         "the commit's TCB must not require another group's evidence"
     );
-    assert_eq!(
-        shape[0].evidence_ids.len(),
-        1,
-        "the owner's own row is in it"
-    );
+    assert_eq!(shape[0].evidence.len(), 1, "the owner's own row is in it");
 
     // `seal_payload` reads every evidence row of the claim, the held one too.
     let payload = seal_payload(&pool, claim).await;
@@ -1374,11 +1370,10 @@ async fn seed_sibling_group(pool: &PgPool, world: &World) -> Uuid {
 /// The predicate FILTERS: the foreign-bound row is not in the returned set, and
 /// its content, version and ciphertext are left exactly as they were. That is a
 /// property of this statement, and it is the property the assertions below
-/// measure. It is not the same statement as an end-to-end refusal — what a
-/// route built on top of this reports to its caller is the route's own
-/// question, and it is tracked separately under `D-PR21-unseal-commit-shape`
-/// (owner: privatization route layer; analysis held outside this repository).
-/// This test is deliberately not evidence about that.
+/// measure. It is not the same statement as an end-to-end refusal: the route
+/// answers such a claim with a `409`, which
+/// `privatization_seal.rs::an_unseal_commit_counts_only_claims_with_no_ciphertext_as_done`
+/// (`epigraph-api`) asserts. This test is deliberately not evidence about that.
 ///
 /// # Both directions, over one row
 ///
@@ -1531,18 +1526,18 @@ async fn the_tcb_shape_is_read_from_the_database_not_from_the_manifest(pool: PgP
         .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::PrivatizationSelection)
         .await
         .expect("maintenance connection");
-    let shape = PrivatizationRepository::seal_tcb_shape_conn(&mut conn, &[claim])
+    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim])
         .await
         .expect("tcb shape");
     assert_eq!(shape.len(), 1);
     assert_eq!(
-        shape[0].version_ids.len(),
+        shape[0].versions.len(),
         2,
         "the shape must see the row inserted after the manifest was served"
     );
     let covered: std::collections::BTreeSet<Uuid> = payload.versions.iter().map(|v| v.id).collect();
     assert!(
-        shape[0].version_ids.iter().any(|id| !covered.contains(id)),
+        shape[0].versions.iter().any(|v| !covered.contains(&v.id)),
         "an uncovered TCB member must be visible to the commit's completeness check"
     );
 }
