@@ -33,7 +33,7 @@ mod fixture;
 use epigraph_core::ClaimId;
 use epigraph_db::{
     ClaimRepository, ClaimWithdrawalRepository, ConsolidateMode, DuplicateProvenance,
-    NewClaimWithdrawal, ReviveOutcome, SupersedeActor, SupersedeTool,
+    NewClaimWithdrawal, ReviveOutcome, SupersedeActor, SupersedeCause, SupersedeTool,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -166,6 +166,85 @@ async fn supersede_on_a_privileged_session_records_the_named_actor(pool: PgPool)
         ),
         "a privileged revision records the named actor"
     );
+}
+
+/// A cause is recorded and changes nothing else (migration 489): whichever is
+/// given, or none, the act writes the same edges, the same successor and the
+/// same retired row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cause_is_recorded_and_changes_nothing_else(pool: PgPool) {
+    let mut outcomes = Vec::new();
+    let causes = SupersedeCause::ALL.map(Some);
+    for cause in causes.into_iter().chain([None]) {
+        let label = format!("k489-{}", cause.map_or("none", SupersedeCause::as_str));
+        let (agent, group, old) = writer_and_claim(&pool, &label).await;
+        let mut actor = SupersedeActor::new(agent, SupersedeTool::SupersedeClaim);
+        if let Some(cause) = cause {
+            actor = actor.with_cause(cause);
+        }
+        let new = as_app(&pool, agent, &[group], |mut conn| async move {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            let r = ClaimRepository::supersede_act_conn(
+                &mut tx,
+                None,
+                ClaimId::from_uuid(old),
+                "k489: the same new text",
+                epigraph_core::TruthValue::new(0.6).expect("truth"),
+                "k489 probe",
+                actor,
+            )
+            .await
+            .expect("supersede");
+            tx.commit().await.expect("commit");
+            (conn, r.0)
+        })
+        .await;
+        let (column, edge): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT c.retired_cause, e.properties ->> 'kind' FROM claims c \
+               JOIN edges e ON e.target_id = c.id AND e.relationship = 'supersedes' \
+              WHERE c.id = $1",
+        )
+        .bind(old)
+        .fetch_one(&pool)
+        .await
+        .expect("the predecessor and its edge");
+        let want = cause.map(|c| c.as_str().to_string());
+        assert_eq!((column, edge), (want.clone(), want), "{label}");
+        // Everything else the act wrote, with ids and times left out.
+        let edges: Vec<(String, bool, bool, serde_json::Value)> = sqlx::query_as(
+            "SELECT relationship, source_id = $1, target_id = $2, \
+                    (properties - 'kind') #- '{supersede_act}' \
+               FROM edges WHERE source_id IN ($1, $2) OR target_id IN ($1, $2) ORDER BY 1, 2, 3",
+        )
+        .bind(new)
+        .bind(old)
+        .fetch_all(&pool)
+        .await
+        .expect("edges");
+        assert!(!edges.is_empty(), "CALIBRATION: {label}");
+        let claims: Vec<(bool, Option<f64>, Option<f64>, Option<String>, bool)> = sqlx::query_as(
+            "SELECT is_current, truth_value, pignistic_prob, retired_kind, \
+                    COALESCE(supersedes = $2, false) \
+               FROM claims WHERE id IN ($1, $2) ORDER BY is_current",
+        )
+        .bind(new)
+        .bind(old)
+        .fetch_all(&pool)
+        .await
+        .expect("claims");
+        let factors: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM factors WHERE variable_ids && ARRAY[$1, $2]")
+                .bind(new)
+                .bind(old)
+                .fetch_one(&pool)
+                .await
+                .expect("factors");
+        outcomes.push((label, format!("{edges:?} {claims:?} {factors}")));
+    }
+    assert_eq!(outcomes.len(), 4);
+    for (label, outcome) in &outcomes[1..] {
+        assert_eq!(outcome, &outcomes[0].1, "{label} against {}", outcomes[0].0);
+    }
 }
 
 /// `evolve_step`'s `supersedes` arm on an application session: a revision

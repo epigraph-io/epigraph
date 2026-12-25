@@ -207,7 +207,7 @@ pub use claim::{
     HybridPage, LabelFamilyRow, LabelQuery, LevelAndSourceType, LineageHead, MarkedDuplicateRow,
     MarkedDuplicates, MovedBba, NearestClaimHit, PatchClaimDiff, PatchClaimInput,
     PromotionStanding, SemanticFlatPage, SemanticSelectedClaim, SortDirection, SupersedeActor,
-    SupersedeEdgeMigration, SupersedeTool, SweepCandidate, UnmarkedDuplicate,
+    SupersedeCause, SupersedeEdgeMigration, SupersedeTool, SweepCandidate, UnmarkedDuplicate,
     CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES, DEDUP_IDENTITY_KEY_RESERVED,
     DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP,
     EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM, RESERVED_EDGE_PROPERTIES,

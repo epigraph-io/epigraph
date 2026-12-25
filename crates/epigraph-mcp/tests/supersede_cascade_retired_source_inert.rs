@@ -140,6 +140,7 @@ async fn supersede(
             content: format!("k10 successor of {old}"),
             truth_value: 0.5,
             reason: "k10 inert fixture".to_string(),
+            cause: None,
         },
         Some(&auth),
     )
