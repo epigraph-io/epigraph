@@ -5,13 +5,82 @@
 //! * what is recorded, on the application role, and what is not;
 //! * a re-point is recorded, an UPDATE that moves no end is not;
 //! * recording refuses nothing: the link is written, the caller gets the answer
-//!   it always got, and the transaction goes on, even when the record fails;
+//!   it always got, and the transaction goes on, whichever record fails and
+//!   why, and the client is told nothing;
+//! * a recorded row takes one subtransaction, any other link none;
 //! * the application role reaches neither the table nor the function;
 //! * the triggers' types are `RESTATEMENT_EDGE_TYPES`;
 //! * `docs/runbooks/486-undo.sql`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
+
+/// The server's notices as this client receives them. sqlx reports each on the
+/// `tracing` target `sqlx::postgres::notice`; one process-wide subscriber keeps
+/// them by thread (a `#[sqlx::test]` polls its connections on its own thread).
+mod notices {
+    use std::sync::{Mutex, Once};
+    use std::thread::{self, ThreadId};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    const TARGET: &str = "sqlx::postgres::notice";
+    static SEEN: Mutex<Vec<(ThreadId, String, String)>> = Mutex::new(Vec::new());
+
+    struct Keep;
+
+    struct Message(String);
+
+    impl Visit for Message {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}").trim_matches('"').to_string();
+            }
+        }
+    }
+
+    impl Subscriber for Keep {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == TARGET
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            let level = event.metadata().level().to_string();
+            SEEN.lock()
+                .expect("notices")
+                .push((thread::current().id(), level, message.0));
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    pub fn listen() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            tracing::subscriber::set_global_default(Keep).expect("the only subscriber");
+            tracing::callsite::rebuild_interest_cache();
+        });
+        take();
+    }
+
+    /// `(level, message)` of this thread's notices since the last call.
+    pub fn take() -> Vec<(String, String)> {
+        let me = thread::current().id();
+        let mut seen = SEEN.lock().expect("notices");
+        let (mine, rest) = std::mem::take(&mut *seen)
+            .into_iter()
+            .partition(|n| n.0 == me);
+        *seen = rest;
+        mine.into_iter().map(|(_, l, m)| (l, m)).collect()
+    }
+}
 
 use epigraph_db::repos::privatization::{PrivatizationRepository, RESTATEMENT_EDGE_TYPES};
 use epigraph_db::visibility::Viewer;
@@ -301,6 +370,265 @@ async fn a_failed_record_refuses_nothing(pool: PgPool) {
         .expect("count");
     assert_eq!(kept, 2);
     assert_eq!(log(&pool).await, [], "CALIBRATION: the record did fail");
+}
+
+/// Five links in one transaction, of which one's record fails: the 1st, the
+/// 2nd, a middle one or the last, for a constraint, a full disk or a lock
+/// timeout. Every link is written, and only that record is missing. The same
+/// holds when the five are one statement.
+#[sqlx::test(migrations = "../../migrations")]
+async fn whichever_record_fails_every_link_stands(pool: PgPool) {
+    let w = world(&pool).await;
+    let mut sources = Vec::new();
+    for i in 0..5 {
+        sources.push(fixture::seed_public_claim(&pool, w.a, &format!("source {i}")).await);
+    }
+    // Fails the record of the one source named in `break_486`, with its code.
+    sqlx::raw_sql(
+        "CREATE TABLE break_486 (source uuid, code text); \
+         GRANT SELECT ON break_486 TO epigraph_maintenance; \
+         CREATE FUNCTION break_486() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         DECLARE c text; BEGIN \
+           SELECT code INTO c FROM public.break_486 WHERE source = NEW.source_claim; \
+           IF FOUND THEN RAISE EXCEPTION 'broken' USING ERRCODE = c; END IF; \
+           RETURN NEW; END $$; \
+         CREATE TRIGGER break_486 BEFORE INSERT ON public_restatement_log \
+           FOR EACH ROW EXECUTE FUNCTION break_486();",
+    )
+    .execute(&pool)
+    .await
+    .expect("a trigger that fails one record");
+
+    let one = "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+               SELECT s, 'claim', $2, 'claim', 'derived_from' \
+                 FROM unnest($1::uuid[]) WITH ORDINALITY u(s, n) ORDER BY n RETURNING id";
+    for (bad, code) in [(0, "23514"), (1, "53100"), (2, "55P03"), (4, "23514")] {
+        for in_one_statement in [false, true] {
+            let case = format!("record {bad} fails with {code}, one statement: {in_one_statement}");
+            sqlx::raw_sql("TRUNCATE public_restatement_log; TRUNCATE break_486")
+                .execute(&pool)
+                .await
+                .expect("reset");
+            sqlx::query("INSERT INTO break_486 VALUES ($1, $2)")
+                .bind(sources[bad])
+                .bind(code)
+                .execute(&pool)
+                .await
+                .expect("choose the record");
+            let p = pool.clone();
+            let s = sources.clone();
+            let named = case.clone();
+            let edges = fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+                stamp(&mut conn, &p, w.a).await;
+                let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+                let mut edges: Vec<Uuid> = Vec::new();
+                for part in s.chunks(if in_one_statement { 5 } else { 1 }) {
+                    edges.extend(
+                        sqlx::query_scalar::<_, Uuid>(one)
+                            .bind(part.to_vec())
+                            .bind(w.private)
+                            .fetch_all(&mut *tx)
+                            .await
+                            .unwrap_or_else(|e| panic!("{named}: the link is refused: {e}")),
+                    );
+                }
+                tx.commit().await.expect("commit");
+                (conn, edges)
+            })
+            .await;
+            let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM edges WHERE id = ANY($1)")
+                .bind(&edges)
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(kept, 5, "{case}: every link stands");
+            let mut recorded: Vec<Uuid> = log(&pool).await.iter().map(|r| r.source_claim).collect();
+            let mut expected = sources.clone();
+            expected.remove(bad);
+            recorded.sort();
+            expected.sort();
+            assert_eq!(recorded, expected, "{case}: only that record is missing");
+        }
+    }
+}
+
+/// The grant goes away and the table is locked while a transaction that has
+/// already recorded a row is open: its next links stand, without a row, and
+/// recording resumes when it can.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_record_that_starts_to_fail_mid_transaction_refuses_nothing(pool: PgPool) {
+    async fn derived(conn: &mut PgConnection, source: Uuid, target: Uuid) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'derived_from') RETURNING id",
+        )
+        .bind(source)
+        .bind(target)
+        .fetch_one(conn)
+        .await
+        .expect("the link is written")
+    }
+    async fn run(conn: &mut PgConnection, sql: &str) {
+        sqlx::raw_sql(sql).execute(conn).await.expect(sql);
+    }
+    let w = world(&pool).await;
+    let mut other = pool.acquire().await.expect("a second session");
+    let mut tx = pool.begin().await.expect("begin");
+    let first = derived(&mut tx, w.public, w.private).await;
+    run(
+        &mut other,
+        "REVOKE INSERT ON public_restatement_log FROM epigraph_maintenance",
+    )
+    .await;
+    let second = derived(&mut tx, w.public2, w.private).await;
+    run(
+        &mut other,
+        "GRANT INSERT ON public_restatement_log TO epigraph_maintenance",
+    )
+    .await;
+    let third = derived(&mut tx, w.public, w.private2).await;
+    tx.commit().await.expect("commit");
+
+    // A rolled-back savepoint gives back the lock its record took on the table.
+    let mut tx = pool.begin().await.expect("begin");
+    run(&mut tx, "SET LOCAL lock_timeout = '200ms'; SAVEPOINT s").await;
+    let undone = derived(&mut tx, w.public2, w.private2).await;
+    run(&mut tx, "ROLLBACK TO SAVEPOINT s").await;
+    run(
+        &mut other,
+        "BEGIN; LOCK TABLE public_restatement_log IN ACCESS EXCLUSIVE MODE",
+    )
+    .await;
+    let locked = derived(&mut tx, w.public2, w.private2).await;
+    run(&mut other, "ROLLBACK").await;
+    let last = derived(&mut tx, w.public2, w.private2).await;
+    tx.commit().await.expect("commit");
+
+    let mut kept: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM edges WHERE id = ANY($1)")
+        .bind(vec![first, second, third, undone, locked, last])
+        .fetch_all(&pool)
+        .await
+        .expect("edges");
+    let mut links = vec![first, second, third, locked, last];
+    kept.sort();
+    links.sort();
+    assert_eq!(kept, links, "every link but the rolled-back one");
+    let recorded: Vec<Uuid> = log(&pool).await.iter().map(|r| r.edge_id).collect();
+    for (edge, has_row) in [
+        (first, true),
+        (second, false),
+        (third, true),
+        (undone, false),
+        (locked, false),
+        (last, true),
+    ] {
+        assert_eq!(recorded.contains(&edge), has_row, "{recorded:?}");
+    }
+}
+
+/// A failed record tells the client nothing, however much it asks for. What the
+/// server log gets is a WARNING (below `log_min_error_statement`, so without
+/// the statement's text) that names the SQLSTATE and nothing else.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_record_tells_the_client_nothing(pool: PgPool) {
+    notices::listen();
+    let w = world(&pool).await;
+    sqlx::query("REVOKE INSERT ON public_restatement_log FROM epigraph_maintenance")
+        .execute(&pool)
+        .await
+        .expect("break the recorder");
+    let mut conn = pool.acquire().await.expect("acquire");
+    let mut received = Vec::new();
+    for setting in ["pinned", "unpinned"] {
+        if setting == "unpinned" {
+            sqlx::query(
+                "ALTER FUNCTION public.epigraph_edges_record_public_restatement() \
+                 RESET client_min_messages",
+            )
+            .execute(&mut *conn)
+            .await
+            .expect("let the message through");
+        }
+        sqlx::query("SET client_min_messages = log")
+            .execute(&mut *conn)
+            .await
+            .expect("ask for everything");
+        sqlx::raw_sql("DO $$ BEGIN RAISE LOG 'calibration'; END $$")
+            .execute(&mut *conn)
+            .await
+            .expect("a LOG");
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'derived_from')",
+        )
+        .bind(w.public)
+        .bind(w.private)
+        .execute(&mut *conn)
+        .await
+        .expect("the link is written");
+        sqlx::query("RESET client_min_messages")
+            .execute(&mut *conn)
+            .await
+            .expect("reset");
+        received.push(notices::take());
+    }
+    assert_eq!(log(&pool).await, [], "CALIBRATION: both records failed");
+    let calibration = ("TRACE".to_string(), "calibration".to_string());
+    let warning = (
+        "WARN".to_string(),
+        "epigraph: public_restatement_log: one row was not recorded (SQLSTATE 42501)".to_string(),
+    );
+    assert_eq!(
+        received[0],
+        std::slice::from_ref(&calibration),
+        "as migrated"
+    );
+    assert_eq!(
+        received[1],
+        [calibration, warning],
+        "what the server log gets"
+    );
+}
+
+/// One subtransaction for each recorded row, none for any other link.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_recorded_row_takes_a_subtransaction(pool: PgPool) {
+    async fn used(conn: &mut PgConnection) -> i32 {
+        sqlx::query("SELECT pg_stat_clear_snapshot()")
+            .execute(&mut *conn)
+            .await
+            .expect("fresh numbers");
+        sqlx::query_scalar(
+            "SELECT s.subxact_count FROM pg_stat_get_backend_idset() b, \
+                    LATERAL pg_stat_get_backend_subxact(b) s \
+              WHERE pg_stat_get_backend_pid(b) = pg_backend_pid()",
+        )
+        .fetch_one(conn)
+        .await
+        .expect("this backend")
+    }
+    let w = world(&pool).await;
+    let mut tx = pool.begin().await.expect("begin");
+    for (source, relationship, target, total) in [
+        (w.public, "derived_from", w.public2, 0),
+        (w.private, "derived_from", w.private2, 0),
+        (w.public, "supports", w.private, 0),
+        (w.public, "derived_from", w.private, 1),
+        (w.public2, "derived_from", w.private, 2),
+        (w.private, "decomposes_to", w.private2, 2),
+    ] {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', $3)",
+        )
+        .bind(source)
+        .bind(target)
+        .bind(relationship)
+        .execute(&mut *tx)
+        .await
+        .expect("insert");
+        assert_eq!(used(&mut tx).await, total, "{relationship}");
+    }
 }
 
 /// A row is there exactly when its link is.

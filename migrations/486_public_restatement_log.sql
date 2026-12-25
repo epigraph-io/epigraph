@@ -12,8 +12,15 @@
 --
 -- WHAT IT DOES NOT DO
 --   * It refuses nothing and changes no row but its own. A recording that
---     fails (the INSERT into the table) is dropped with one server-log line
---     that names its SQLSTATE and no id; the link is written all the same.
+--     fails (the INSERT into the table, whichever row of a transaction it is)
+--     is dropped, and the link is written all the same. A cancel is no failure
+--     of the record: a `statement_timeout` or a cancel request that arrives
+--     while a link waits here ends that statement, as it does anywhere else.
+--   * A dropped record tells the client nothing, at any `client_min_messages`:
+--     the function sets its own. The server log gets a WARNING that names the
+--     SQLSTATE and no id, with its CONTEXT (the functions it ran in). A WARNING
+--     sorts below `log_min_error_statement` at its default, `error`, so the
+--     statement's text does not follow it; a LOG would sort above.
 --   * It answers nobody. The application role holds no privilege on the table,
 --     no route or tool reads it, and the function returns NULL. Read it on the
 --     maintenance DSN (`docs/tenancy.md`, "The restatement log").
@@ -39,9 +46,19 @@
 -- `epigraph_edges_tenancy`, which fires BEFORE), so a link between public
 -- claims, and any other relationship, never calls the function. A call is one
 -- primary-key scan of `claims` for the two ends, and one INSERT when exactly
--- one end is public. Measured on a throwaway database, 2,000 links in one
--- statement: about 0.09 ms a call without a record and 0.14 ms with one, in a
--- statement that takes 0.5 to 0.9 ms a link in all.
+-- one end is public: 0.05 to 0.5 ms on a throwaway database, for a link that
+-- takes 1 to 2 ms to write.
+--
+-- ONE SUBTRANSACTION PER RECORDED ROW, on purpose. A transaction that records
+-- more than 64 rows outgrows a backend's subtransaction cache, and until it
+-- ends other sessions' large scans of `edges` run slower (reads by index showed
+-- no such change). Signing an edge already costs a savepoint each
+-- (`insert_attested_conn`). The cheaper shapes give up more:
+--   * a block for a transaction's first row only: a later row that fails (a
+--     dropped grant, a full disk, a constraint) would refuse its link;
+--   * one write at COMMIT: a trigger there sees one link at a time, so the list
+--     would have to live in a setting, which the writing session can change, or
+--     in a table, whose write can fail the same way.
 -- The table has no index but its key: it is written often and read by hand.
 --
 -- No foreign key: a row outlives its link and its claims, and a key would add a
@@ -103,11 +120,13 @@ END $$;
 
 -- AFTER ROW, so NEW is the row as every BEFORE trigger left it and row security
 -- has admitted it. A definer because the writing session holds no privilege on
--- the table and may not read both ends.
+-- the table and may not read both ends. client_min_messages = error keeps the
+-- WARNING below from the client.
 CREATE OR REPLACE FUNCTION public.epigraph_edges_record_public_restatement()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp AS $$
+SET search_path = pg_catalog, pg_temp
+SET client_min_messages = error AS $$
 DECLARE sg uuid; sv text; tg uuid; tv text;
 BEGIN
     -- One scan for both ends, so the row policy is set up once.
@@ -120,8 +139,8 @@ BEGIN
     IF sv IS NULL OR tv IS NULL OR (sv = 'public') = (tv = 'public') THEN
         RETURN NULL;
     END IF;
-    -- The block (a subtransaction) is entered only for a row to record. The
-    -- link stands whatever happens to its record.
+    -- The block (a subtransaction) is entered only for a row to record, and for
+    -- every such row: outside it, a record that fails would refuse the link.
     BEGIN
         INSERT INTO public.public_restatement_log
             (operation, edge_id, relationship, source_claim, target_claim, private_end,
@@ -136,9 +155,10 @@ BEGIN
              public.epigraph_principal_id(), session_user,
              NULLIF(pg_catalog.current_setting('application_name', true), ''));
     EXCEPTION WHEN OTHERS THEN
-        -- LOG goes to the server log, not to the client. No id, no message.
-        RAISE LOG 'epigraph: public_restatement_log: one row was not recorded (SQLSTATE %)',
-                  SQLSTATE;
+        -- WARNING, not LOG: the server log then leaves out the statement's
+        -- text. No id and no SQLERRM, which can quote a row.
+        RAISE WARNING 'epigraph: public_restatement_log: one row was not recorded (SQLSTATE %)',
+                      SQLSTATE;
     END;
     RETURN NULL;
 END $$;

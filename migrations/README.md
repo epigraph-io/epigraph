@@ -7901,13 +7901,13 @@ the commit that closes it. No block is open.
   `epigraph_edges_record_public_restatement()` on two AFTER ROW triggers on `edges`,
   `edges_record_public_restatement` (INSERT) and `edges_record_public_restatement_repoint` (an
   UPDATE that moves an end or changes the type). It refuses nothing: a record that fails is dropped
-  with a server-log line, and the link stands. The application role holds no privilege on the table.
-  Links between public claims, and other relationships, do not call the function. No function is
-  re-stated and no row changed. Pinned by `epigraph-db/tests/public_restatement_log_486.rs`.
+  with a server-log WARNING that the client does not get, and the link stands. Each recorded row
+  takes one subtransaction (the header says why). The application role holds no privilege on the
+  table. Links between public claims, and other relationships, do not call the function. No function
+  is re-stated and no row changed. Pinned by `epigraph-db/tests/public_restatement_log_486.rs`.
   **Deploy order:** none against the binaries or the other open migrations; `CREATE TRIGGER` waits
   for open writers of `edges` (`lock_timeout` 3s; re-run on a timeout). Undo:
-  `docs/runbooks/486-undo.sql`, in any order; it keeps the table. **Validated on throwaway databases
-  only.**
+  `docs/runbooks/486-undo.sql`, in any order; it keeps the table. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 
