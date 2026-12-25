@@ -46,7 +46,10 @@
 //!   was written while the ingest was open. That alone does not say who wrote
 //!   it, so the edge's recorded writer (`edges.writer_group_id`, which the
 //!   database sets from the writing session) must also be a home group of the
-//!   agent: its own personal group, or its operator's.
+//!   agent: its own personal group, or its operator's. The maintenance step
+//!   `epigraph_reown_legacy_edges_to_signer` rewrites that column from the
+//!   edge's signing key, so on edges older than its last run the column counts
+//!   as no record. The plan counts its factors by which record they rest on.
 //!
 //! An edge whose recorded writer is not the agent's is never the agent's,
 //! whatever its time. An edge neither rule gives an agent, or that two agents
@@ -88,6 +91,7 @@ use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
 use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
 use epigraph_db::repos::ingest_written::{ingest_written_by_sql, ingest_written_edge_sql};
+use epigraph_db::repos::mass_function::IS_COMPOUND_DEFINER_CALL;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ClaimRepository, FrameRepository, MassFunctionRow};
 use epigraph_engine::belief_modes::{self, BeliefModes};
@@ -261,7 +265,8 @@ pub struct DocEdge {
     pub target_id: Uuid,
     pub relationship: String,
     pub created_at: DateTime<Utc>,
-    /// The group of the session that wrote it, where recorded.
+    /// The group of the session that wrote it, where that is recorded and no
+    /// later maintenance step may have rewritten it.
     writer_group_id: Option<Uuid>,
     ended: bool,
     committed: bool,
@@ -307,6 +312,7 @@ pub struct PlannedWire {
     /// The ingesting agent, who signs the factor.
     pub signer: Uuid,
     pub proof: Proof,
+    pub writer: Writer,
     /// The target's owner group.
     pub owner_group: Uuid,
     /// Source and target belong to different groups.
@@ -355,6 +361,8 @@ pub struct Held {
     pub edge: DocEdge,
     pub paper: Uuid,
     pub why: Hold,
+    /// The source holds a belief today.
+    pub source_believed: bool,
     /// Where the ingesting agent is not proven: the one agent every trace of
     /// its papers names.
     pub likely_agent: Option<Uuid>,
@@ -383,6 +391,18 @@ impl Plan {
             .map(|w| w.paper)
             .collect::<HashSet<_>>()
             .len()
+    }
+
+    /// The edges a plain query finds: in force, no factor, and a source that
+    /// holds a belief already.
+    #[must_use]
+    pub fn census(&self) -> usize {
+        let planned = self.wires.iter().filter(|w| !w.source_gains_belief);
+        let left = self
+            .held
+            .iter()
+            .filter(|h| h.source_believed && !h.edge.ended);
+        planned.count() + left.count()
     }
 
     fn held_by_reason(&self) -> BTreeMap<&'static str, u64> {
@@ -548,7 +568,12 @@ async fn document_edges(
 ) -> anyhow::Result<Vec<DocEdge>> {
     Ok(sqlx::query_as(
         "SELECT e.id, e.source_id, e.target_id, e.relationship::text AS relationship, \
-                e.created_at, e.writer_group_id, \
+                e.created_at, \
+                CASE WHEN e.created_at > COALESCE( \
+                          (SELECT max(r.created_at) FROM public.security_events r \
+                            WHERE r.event_type = 'edges.legacy_signer_reown'), \
+                          '-infinity'::timestamptz) \
+                     THEN e.writer_group_id END AS writer_group_id, \
                 COALESCE(e.valid_to <= now(), false) AS ended, \
                 e.candidate_state = 'committed' AS committed, \
                 COALESCE(e.properties->>'moves_belief' = 'false', false) AS neutral, \
@@ -576,6 +601,28 @@ async fn document_edges(
 /// The times one claim was asserted, each with the ingest its row names.
 type Asserts = Vec<(DateTime<Utc>, Option<Uuid>)>;
 
+/// The writer an edge records, as seen from the agent that signs its factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Writer {
+    /// The agent's own personal group.
+    OwnGroup,
+    /// Its operator's personal group.
+    OperatorGroup,
+    /// None: the agent is proven by the edge's exact instant alone.
+    Unrecorded,
+}
+
+impl Writer {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::OwnGroup => "own_group",
+            Self::OperatorGroup => "operator_group",
+            Self::Unrecorded => "unrecorded",
+        }
+    }
+}
+
 /// What the ingests of the selected papers left behind.
 #[derive(Default)]
 struct Traces {
@@ -587,11 +634,20 @@ struct Traces {
     stamps: HashMap<Uuid, Vec<(DateTime<Utc>, Uuid)>>,
     /// Every agent a trace of the paper names, at any time.
     named: HashMap<Uuid, BTreeSet<Uuid>>,
-    /// The groups a named agent's own writes are recorded under.
-    homes: HashMap<Uuid, HashSet<Uuid>>,
+    /// The groups a named agent's own writes are recorded under, and whose
+    /// they are.
+    homes: HashMap<Uuid, HashMap<Uuid, Writer>>,
 }
 
 impl Traces {
+    /// Whom the edge's recorded writer is to `agent`; `None` for someone else.
+    fn writer(&self, edge: &DocEdge, agent: Uuid) -> Option<Writer> {
+        match edge.writer_group_id {
+            None => Some(Writer::Unrecorded),
+            Some(group) => self.homes.get(&agent)?.get(&group).copied(),
+        }
+    }
+
     /// The latest moment by which an ingest had asserted both ends of `edge`,
     /// before writing it, reading the `asserts` rows whose marker `counts`.
     fn ends_asserted(
@@ -645,15 +701,12 @@ impl Traces {
             } else {
                 continue;
             };
-            let another_wrote_it = edge
-                .writer_group_id
-                .is_some_and(|w| !self.homes.get(&agent).is_some_and(|h| h.contains(&w)));
             found.insert(
                 agent,
-                if another_wrote_it {
-                    Err(Hold::IngestWriterDiffers)
-                } else {
+                if self.writer(edge, agent).is_some() {
                     fit
+                } else {
+                    Err(Hold::IngestWriterDiffers)
                 },
             );
         }
@@ -746,12 +799,11 @@ async fn ingest_traces(
 
 /// The groups the database records as the writer of an agent's edges
 /// (`epigraph_writer_group()`): its personal group, or its operator's, of an
-/// ended operator link too, since the edge may date from then. The operator's
-/// group is shared by all of that operator's agents.
+/// ended operator link too, since the edge may date from then.
 async fn home_groups(
     conn: &mut PgConnection,
     named: &HashMap<Uuid, BTreeSet<Uuid>>,
-) -> anyhow::Result<HashMap<Uuid, HashSet<Uuid>>> {
+) -> anyhow::Result<HashMap<Uuid, HashMap<Uuid, Writer>>> {
     let agents: Vec<Uuid> = named
         .values()
         .flatten()
@@ -759,21 +811,31 @@ async fn home_groups(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT a.id, g.id FROM unnest($1::uuid[]) AS a(id) \
+    let rows: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+        "SELECT a.id, g.id, true FROM unnest($1::uuid[]) AS a(id) \
            JOIN public.groups g ON g.did_key = 'did:epigraph:personal:' || a.id::text \
             AND g.kind = 'personal' AND g.created_by_agent_id = a.id \
           UNION \
-         SELECT a.id, o.operator_group_id FROM unnest($1::uuid[]) AS a(id) \
+         SELECT a.id, o.operator_group_id, false FROM unnest($1::uuid[]) AS a(id) \
           CROSS JOIN LATERAL public.epigraph_operator_of_author(a.id) o \
           WHERE o.operator_group_id IS NOT NULL",
     )
     .bind(&agents)
     .fetch_all(&mut *conn)
     .await?;
-    let mut homes: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
-    for (agent, group) in rows {
-        homes.entry(agent).or_default().insert(group);
+    let mut homes: HashMap<Uuid, HashMap<Uuid, Writer>> = HashMap::new();
+    for (agent, group, own) in rows {
+        let whose = if own {
+            Writer::OwnGroup
+        } else {
+            Writer::OperatorGroup
+        };
+        homes
+            .entry(agent)
+            .or_default()
+            .entry(group)
+            .and_modify(|w| *w = (*w).min(whose))
+            .or_insert(whose);
     }
     Ok(homes)
 }
@@ -815,15 +877,17 @@ async fn claim_rows(
     conn: &mut PgConnection,
     ids: &[Uuid],
 ) -> anyhow::Result<HashMap<Uuid, ClaimRow>> {
-    let rows: Vec<ClaimRow> = sqlx::query_as(
+    // The definer's call, asked per row instead of for one bound claim.
+    let compound = IS_COMPOUND_DEFINER_CALL.replace("$1", "c.id");
+    let rows: Vec<ClaimRow> = sqlx::query_as(&format!(
         "SELECT c.id, COALESCE(c.is_current, true) AS current, \
                 c.candidate_state = 'committed' AS committed, \
                 c.visibility = 'public' AS public, c.owner_group_id, \
-                public.epigraph_claim_is_compound(c.id) AS compound, \
+                {compound} AS compound, \
                 c.belief, c.plausibility, c.pignistic_prob, c.open_world_mass, \
                 c.belief_frame_id \
-           FROM public.claims c WHERE c.id = ANY($1)",
-    )
+           FROM public.claims c WHERE c.id = ANY($1)"
+    ))
     .bind(ids)
     .fetch_all(&mut *conn)
     .await?;
@@ -1063,6 +1127,9 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
                             paper,
                             signer,
                             proof,
+                            writer: traces
+                                .writer(&edges[i], signer)
+                                .unwrap_or(Writer::Unrecorded),
                             owner_group: target.owner_group_id,
                             cross_group: source.owner_group_id != target.owner_group_id,
                             on_cycle: step.cyclic,
@@ -1089,6 +1156,10 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
                 edge: edge.clone(),
                 paper: *paper,
                 why,
+                source_believed: {
+                    let source = claim(edge.source_id)?;
+                    source.belief.is_some() && source.plausibility.is_some()
+                },
                 likely_agent: (*signer == Err(why))
                     .then(|| traces.only_agent(edge))
                     .flatten(),
@@ -1362,6 +1433,7 @@ pub fn counts(p: &Plan) -> Value {
         "by_relationship": count_by(p.wires.iter().map(|w| w.edge.relationship.as_str())),
         "by_owner_group": count_by(p.wires.iter().map(|w| w.owner_group.to_string())),
         "by_signer_proof": count_by(p.wires.iter().map(|w| w.proof.label())),
+        "by_recorded_writer": count_by(p.wires.iter().map(|w| w.writer.label())),
         "claims_by_size_of_change": count_by(p.moved.iter().map(|m| bucket(m.change))),
         "claims_whose_belief_changes_frame": p.moved.iter()
             .filter(|m| m.before.belief_frame_id.is_some()
@@ -1373,6 +1445,7 @@ pub fn counts(p: &Plan) -> Value {
         "across_groups": p.wires.iter().filter(|w| w.cross_group).count(),
         "stored_outside_the_targets_cache": p.outside_cache,
         "stored_on_a_compound": p.on_compounds,
+        "in_force_with_a_believed_source": p.census(),
         "left_without_a_factor": p.held_by_reason(),
         "left_with_one_likely_agent": p.held.iter().filter(|h| h.likely_agent.is_some()).count(),
         "reach": p.reach,
@@ -1399,6 +1472,7 @@ pub fn report(p: &Plan, modes: &Modes, session_user: &str, read_only: bool) -> V
             "relationship": w.edge.relationship,
             "signer": w.signer,
             "signer_proof": w.proof,
+            "recorded_writer": w.writer,
             "owner_group": w.owner_group,
             "across_groups": w.cross_group,
             "on_cycle": w.on_cycle,
@@ -1412,6 +1486,7 @@ pub fn report(p: &Plan, modes: &Modes, session_user: &str, read_only: bool) -> V
             "target": h.edge.target_id,
             "relationship": h.edge.relationship,
             "reason": h.why,
+            "source_believed": h.source_believed,
             "likely_agent": h.likely_agent,
         })).collect::<Vec<_>>(),
     })
@@ -1439,6 +1514,10 @@ pub fn describe(p: &Plan) -> Vec<String> {
         "by_signer_proof",
     );
     table(
+        "the edge's recorded writer is the signer's",
+        "by_recorded_writer",
+    );
+    table(
         "claims by size of change (belief, plausibility or pignistic, the largest)",
         "claims_by_size_of_change",
     );
@@ -1454,8 +1533,12 @@ pub fn describe(p: &Plan) -> Vec<String> {
             "claims_whose_belief_changes_frame",
         ),
         (
-            "factors whose source gains its belief in this run (a plain count of believed sources \
-             misses these)",
+            "edges in force without a factor whose source is believed already, stored or left \
+             (what a plain query counts)",
+            "in_force_with_a_believed_source",
+        ),
+        (
+            "factors whose source gains its belief in this run (not in that count)",
             "source_gains_its_belief_in_this_run",
         ),
         (
@@ -1641,7 +1724,7 @@ mod tests {
             out.name(paper, Uuid::from_u128(agent));
             out.homes.insert(
                 Uuid::from_u128(agent),
-                HashSet::from([Uuid::from_u128(agent + 1000)]),
+                HashMap::from([(Uuid::from_u128(agent + 1000), Writer::OwnGroup)]),
             );
         }
         out

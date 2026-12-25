@@ -595,6 +595,11 @@ async fn a_run_stopped_half_way_is_finished_by_the_next(pool: PgPool) {
     let plan = login.plan();
     assert_eq!(count(&plan, "factors_to_store"), 6, "{plan}");
     assert_eq!(count(&plan, "papers"), 2);
+    assert_eq!(
+        plan["counts"]["by_recorded_writer"],
+        json!({"operator_group": 3, "own_group": 3}),
+        "{plan}"
+    );
     let (run, _) = login.apply(&plan, &["--max-batches", "1"]);
     assert_eq!(run.code, 3, "{}", run.show());
     assert!(
@@ -883,6 +888,8 @@ async fn an_edge_the_job_leaves_is_counted_under_its_reason(pool: PgPool) {
         }),
         "{plan}"
     );
+    // Eight edges: one has ended, and one source holds no belief.
+    assert_eq!(count(&plan, "in_force_with_a_believed_source"), 6, "{plan}");
     let untraced = entry(&plan, edge(&pool, "untraced", 'A', 'B').await);
     assert_eq!(id(&untraced["likely_agent"]), unknown.agent, "{untraced}");
     assert_eq!(count(&plan, "left_with_one_likely_agent"), 1, "{plan}");
@@ -1070,6 +1077,22 @@ async fn an_edge_another_session_may_have_written_is_not_signed(pool: PgPool) {
     }
     let intact = edge(&pool, "writers", 'E', 'F').await;
     assert_eq!(edges_of(&plan), std::collections::BTreeSet::from([intact]));
+
+    // A legacy re-own writes the column from the signing key, so for an edge
+    // older than its last run the column proves nothing.
+    sqlx::query(
+        "INSERT INTO security_events (event_type, agent_id, success, details) \
+         VALUES ('edges.legacy_signer_reown', NULL, true, '{}')",
+    )
+    .execute(&pool)
+    .await
+    .expect("a re-own's record");
+    let plan = login.plan();
+    assert_eq!(
+        left(&plan),
+        &json!({"ingest_writer_unrecorded": 3, "ingest_unmarked": 1}),
+        "{plan}"
+    );
     login.drop(&pool).await;
 }
 
@@ -1097,6 +1120,11 @@ async fn a_document_whose_rows_share_one_unmarked_instant_is_wired(pool: PgPool)
     assert_eq!(
         plan["counts"]["by_signer_proof"],
         json!({"processed_by": 3}),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["counts"]["by_recorded_writer"],
+        json!({"unrecorded": 3}),
         "{plan}"
     );
     let (run, _) = login.apply(&plan, &[]);
