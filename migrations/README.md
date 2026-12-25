@@ -7894,6 +7894,21 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
+- **485**: `tasks_maintenance_only` (backlog f4d3d65f, part of 75d6dd3c). `tasks` (001) names no
+  owner, and none can be derived for a row. Its routes and repository are deleted and nothing else
+  writes it, so, like `experiment_entities` (442), it is MAINTENANCE-ONLY: ENABLE and FORCE row
+  security with one bypass-only policy, `tasks_bypass_only`. The application role loses INSERT,
+  UPDATE and DELETE (118 section 6's rule for a table without a writer) and keeps SELECT, reading
+  zero rows, because `validate_edge_reference` runs as the caller. So an application session can no
+  longer insert or update an edge with a `task` end (23503); existing edges and their readers are
+  unchanged. No row, column or `tenancy_exempt` entry changes. Refuses (55000) over another policy or
+  a tenancy column on the table. A writer needs a new migration that gives the table an owner.
+  Registered in `state.rs` (`FORCE_PROTECTED_SET`), `docs/runbooks/079-undo.sql` and the
+  row-security ratchets. Pinned by `epigraph-db/tests/tasks_maintenance_only_485.rs`. Undo:
+  `docs/runbooks/485-undo.sql` (roll the binary back FIRST; it shares no object with another undo).
+  **Deploy order:** migrate before, or with, the binary, which refuses to serve where the table is
+  not FORCEd; an older binary keeps serving. **Validated on a throwaway database when written.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

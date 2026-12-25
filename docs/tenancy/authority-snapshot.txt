@@ -633,7 +633,7 @@ table | share_settings | owner=<migrator> | rls=false | force_rls=false
 table | source_artifacts | owner=<migrator> | rls=false | force_rls=false
 table | submit_idempotency_records | owner=<migrator> | rls=true | force_rls=true
 table | system_agents | owner=<migrator> | rls=false | force_rls=false
-table | tasks | owner=<migrator> | rls=false | force_rls=false
+table | tasks | owner=<migrator> | rls=true | force_rls=true
 table | team_authority_readers | owner=<migrator> | rls=false | force_rls=false
 table | team_group_roster_grants | owner=<migrator> | rls=false | force_rls=false
 table | tenancy_backfill_progress | owner=<migrator> | rls=false | force_rls=false
@@ -1002,6 +1002,7 @@ policy | submit_idempotency_records | submit_idempotency_records_elevated_no_ins
 policy | submit_idempotency_records | submit_idempotency_records_elevated_no_update | RESTRICTIVE | UPDATE | roles=epigraph_app | using=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated)) | with_check=-
 policy | submit_idempotency_records | submit_idempotency_records_insert | PERMISSIVE | INSERT | roles=public | using=- | with_check=(principal_id = ( SELECT epigraph_principal_id() AS epigraph_principal_id))
 policy | submit_idempotency_records | submit_idempotency_records_read | PERMISSIVE | SELECT | roles=public | using=(principal_id = ( SELECT epigraph_principal_id() AS epigraph_principal_id)) | with_check=-
+policy | tasks | tasks_bypass_only | PERMISSIVE | ALL | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass)) | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass))
 policy | triples | triples_delete_owner | RESTRICTIVE | DELETE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[]))) | with_check=-
 policy | triples | triples_elevated_no_delete | RESTRICTIVE | DELETE | roles=epigraph_app | using=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated)) | with_check=-
 policy | triples | triples_elevated_no_insert | RESTRICTIVE | INSERT | roles=epigraph_app | using=- | with_check=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated))
@@ -1950,7 +1951,7 @@ grant | table | source_artifacts | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | submit_idempotency_records | epigraph_app | INSERT,SELECT
 grant | table | system_agents | epigraph_app | SELECT
 grant | table | system_agents | epigraph_maintenance | INSERT,SELECT
-grant | table | tasks | epigraph_app | DELETE,INSERT,SELECT,UPDATE
+grant | table | tasks | epigraph_app | SELECT
 grant | table | tasks | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | team_authority_readers | epigraph_maintenance | INSERT,SELECT
 grant | table | team_group_roster_grants | epigraph_maintenance | DELETE,INSERT,SELECT
