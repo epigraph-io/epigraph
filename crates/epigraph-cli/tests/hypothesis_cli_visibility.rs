@@ -241,6 +241,43 @@ async fn the_clis_show_and_change_only_what_their_agent_may(pool: PgPool) {
     );
 }
 
+/// `experiment analyze` names the migration it needs on a database without it,
+/// and writes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn analyze_names_the_migration_it_needs(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "analyze-author").await;
+    let hypothesis = fixture::seed_group_claim(&pool, author, group, STATEMENT).await;
+    let result: Uuid = sqlx::query_scalar(
+        "WITH e AS (INSERT INTO experiments (hypothesis_id, created_by) VALUES ($1, $2) \
+                    RETURNING id) \
+         INSERT INTO experiment_results \
+             (experiment_id, data_source, raw_measurements, measurement_count) \
+         SELECT id, 'manual', '[]'::jsonb, 0 FROM e RETURNING id",
+    )
+    .bind(hypothesis)
+    .bind(author)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the result");
+    sqlx::query("ALTER TABLE analyses DROP COLUMN concluded_claim_ids CASCADE")
+        .execute(&pool)
+        .await
+        .expect("a database before 472");
+    let r = run(
+        EXPERIMENT,
+        &["analyze", &result.to_string(), "--direction", "supports"],
+        &fixture::database_url_for(&pool).await,
+        Some(author),
+    );
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stderr.contains("lacks migration 472"), "{}", r.stderr);
+    let analyses: i64 = sqlx::query_scalar("SELECT count(*) FROM analyses")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(analyses, 0);
+}
+
 /// No agent named: clap's usage error, before any connection (the DSN names
 /// nothing that listens).
 #[test]

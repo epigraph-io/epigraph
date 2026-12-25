@@ -373,6 +373,22 @@ async fn analyze(
     // One transaction: an analyze that fails part-way leaves nothing.
     let mut tx = session.begin().await?;
     let (experiment_id, hypothesis_id) = session.require_result(&mut tx, result_id).await?;
+    // An analysis is stored with the claims it concludes on, which decide who
+    // may read it: a column migration 472 adds.
+    let stored: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+                         WHERE attrelid = 'public.analyses'::regclass \
+                           AND attname = 'concluded_claim_ids' AND NOT attisdropped)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !stored {
+        return Err(
+            "this database lacks migration 472 (analyses.concluded_claim_ids), which \
+                    `experiment analyze` needs: apply it first; nothing was written"
+                .into(),
+        );
+    }
     let scope_limitations: Vec<serde_json::Value> = scope_strs
         .iter()
         .map(|s| serde_json::json!({ "type": s }))
