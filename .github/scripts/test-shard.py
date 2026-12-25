@@ -152,6 +152,7 @@ LIGHT_TARGETS = {
         "bba_retract_read_lint",
         "definer_search_path_ratchet",
         "edge_writer_signing_ratchet",
+        "lineage_hull_callers_ratchet",
         "maintenance_surface_register",
         "no_unscoped_pool",
         "personal_group_mint_ratchet",
