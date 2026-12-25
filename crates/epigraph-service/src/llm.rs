@@ -15,7 +15,9 @@
 //!
 //! - [`AnthropicClient`] — direct HTTPS to `api.anthropic.com`, prefers
 //!   `CLAUDE_CODE_OAUTH_TOKEN` (Max plan, `Authorization: Bearer`) and falls
-//!   back to `ANTHROPIC_API_KEY` (`x-api-key`).
+//!   back to `ANTHROPIC_API_KEY` (`x-api-key`). An OAuth token that is replaced
+//!   while the process runs is followed when [`CREDENTIALS_FILE_ENV`] names the
+//!   file that holds the current one.
 //! - [`MockLlmClient`] — pre-configured or empty responses, used by tests.
 //! - [`FixtureLlmClient`] — deterministic, file-driven answers to a
 //!   `decompose_claims` batch prompt. Deliberately NOT registered (see its
@@ -317,12 +319,92 @@ impl LlmProvider for FixtureLlmClient {
 // =============================================================================
 
 /// Authentication method for Anthropic API
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum AuthMethod {
     /// Pay-per-token API key — uses `x-api-key` header
     ApiKey(String),
     /// OAuth token (Max plan subscription) — uses `Authorization: Bearer` header
-    OAuthToken(String),
+    OAuthToken(OAuthToken),
+}
+
+/// Names a file that holds the current Claude login, in the Claude CLI's own
+/// shape (`{"claudeAiOauth": {"accessToken": "..."}}`; anything else in it is
+/// ignored). Set it where another process renews the login: a renewal revokes
+/// the token this process was started with. The file is read only after the API
+/// has answered 401 to an OAuth token, and never written.
+pub const CREDENTIALS_FILE_ENV: &str = "EPIGRAPH_CLAUDE_CREDENTIALS_FILE";
+
+/// How long a refused call waits for the credentials file to hold another
+/// token, and how often it looks: whoever writes the file may do so a moment
+/// after the renewal that revoked the old token.
+const ROTATION_WAIT: Duration = Duration::from_secs(5);
+const ROTATION_POLL: Duration = Duration::from_millis(250);
+
+/// The OAuth token requests carry, and where a newer one can be found.
+struct OAuthToken {
+    current: std::sync::Mutex<String>,
+    file: Option<std::path::PathBuf>,
+    wait: Duration,
+}
+
+/// Never shows the token.
+impl std::fmt::Debug for OAuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthToken")
+            .field("file", &self.file)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OAuthToken {
+    fn new(token: String, file: Option<std::path::PathBuf>) -> Self {
+        Self {
+            current: std::sync::Mutex::new(token),
+            file,
+            wait: ROTATION_WAIT,
+        }
+    }
+
+    fn current(&self) -> std::sync::MutexGuard<'_, String> {
+        self.current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The token to send instead of `refused`, which the API answered 401 to:
+    /// the one another call has adopted meanwhile, else the credentials file's
+    /// once it holds a different one. `None` without a file, or when it holds
+    /// no other token in time.
+    async fn after_refusal(&self, refused: &str) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + self.wait;
+        loop {
+            {
+                let current = self.current();
+                if *current != refused {
+                    return Some(current.clone());
+                }
+            }
+            let read = access_token_in(self.file.as_deref()?).filter(|t| t != refused);
+            if let Some(token) = read {
+                self.current().clone_from(&token);
+                return Some(token);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(ROTATION_POLL).await;
+        }
+    }
+}
+
+/// The access token in a credentials file ([`CREDENTIALS_FILE_ENV`]), or `None`
+/// when the file is missing, unreadable, half-written or holds none.
+fn access_token_in(file: &std::path::Path) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    doc["claudeAiOauth"]["accessToken"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
 }
 
 /// Anthropic Claude API client for structured JSON completion
@@ -408,13 +490,23 @@ impl AnthropicClient {
         }
 
         Ok(Self {
-            auth: AuthMethod::OAuthToken(token),
+            auth: AuthMethod::OAuthToken(OAuthToken::new(token, None)),
             model: model.unwrap_or_else(|| {
                 std::env::var("ENRICHMENT_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string())
             }),
             http_client: http_client(REQUEST_TIMEOUT)?,
             base_url: ANTHROPIC_API_BASE.to_string(),
         })
+    }
+
+    /// Follow the login in `file` when the API refuses the token held
+    /// ([`CREDENTIALS_FILE_ENV`]). No effect on an API-key client.
+    #[must_use]
+    pub fn with_credentials_file(mut self, file: std::path::PathBuf) -> Self {
+        if let AuthMethod::OAuthToken(token) = &mut self.auth {
+            token.file = Some(file);
+        }
+        self
     }
 
     /// Point the client at another API origin (a local mock server).
@@ -455,6 +547,26 @@ impl AnthropicClient {
         }
         body
     }
+
+    /// POST `body` to the Messages API with one credential header.
+    async fn post_messages(
+        &self,
+        body: &serde_json::Value,
+        header: &str,
+        credential: &str,
+    ) -> Result<reqwest::Response, LlmError> {
+        self.http_client
+            .post(format!("{}/v1/messages", self.base_url))
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .header(header, credential)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| LlmError::RequestFailed {
+                message: format!("HTTP request failed: {e}"),
+            })
+    }
 }
 
 #[async_trait]
@@ -474,28 +586,29 @@ impl LlmProvider for AnthropicClient {
     }
 
     async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
-        let body = self.build_request_body(prompt);
+        let body = &self.build_request_body(prompt);
 
-        let request = self
-            .http_client
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json");
-
-        let request = match &self.auth {
-            AuthMethod::ApiKey(key) => request.header("x-api-key", key),
-            AuthMethod::OAuthToken(token) => {
-                request.header("Authorization", format!("Bearer {token}"))
+        let response = match &self.auth {
+            AuthMethod::ApiKey(key) => self.post_messages(body, "x-api-key", key).await?,
+            AuthMethod::OAuthToken(oauth) => {
+                let send = |token: String| async move {
+                    self.post_messages(body, "Authorization", &format!("Bearer {token}"))
+                        .await
+                };
+                let sent = oauth.current().clone();
+                let response = send(sent.clone()).await?;
+                // One retry, with another token: a login renewed while this
+                // process runs. A 401 to that one is the answer.
+                if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    match oauth.after_refusal(&sent).await {
+                        Some(token) => send(token).await?,
+                        None => response,
+                    }
+                } else {
+                    response
+                }
             }
         };
-
-        let response = request
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| LlmError::RequestFailed {
-                message: format!("HTTP request failed: {e}"),
-            })?;
 
         let status = response.status();
 
@@ -604,7 +717,11 @@ pub fn build_anthropic_from_env() -> Option<Result<AnthropicClient, LlmError>> {
     let model = std::env::var("ENRICHMENT_MODEL").ok();
     if let Ok(oauth) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
         if !oauth.is_empty() {
-            return Some(AnthropicClient::with_oauth(oauth, model));
+            let client = AnthropicClient::with_oauth(oauth, model);
+            return Some(match credentials_file_from_env() {
+                Some(file) => client.map(|c| c.with_credentials_file(file)),
+                None => client,
+            });
         }
     }
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
@@ -613,6 +730,13 @@ pub fn build_anthropic_from_env() -> Option<Result<AnthropicClient, LlmError>> {
         }
     }
     None
+}
+
+/// The file [`CREDENTIALS_FILE_ENV`] names, when it is set and not empty.
+fn credentials_file_from_env() -> Option<std::path::PathBuf> {
+    std::env::var_os(CREDENTIALS_FILE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(Into::into)
 }
 
 /// Install the open-kernel built-ins (Anthropic from env when credentials are
@@ -880,6 +1004,30 @@ mod tests {
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
 
+    /// The environment names the file to follow; unset or empty names none.
+    #[test]
+    fn test_create_llm_client_takes_the_credentials_file() {
+        let _env = CREDENTIAL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test");
+        for (value, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("/tmp/fake.json"), Some("/tmp/fake.json")),
+        ] {
+            match value {
+                Some(v) => std::env::set_var(CREDENTIALS_FILE_ENV, v),
+                None => std::env::remove_var(CREDENTIALS_FILE_ENV),
+            }
+            let client = build_anthropic_from_env().unwrap().unwrap();
+            let AuthMethod::OAuthToken(token) = &client.auth else {
+                panic!("the OAuth token is used");
+            };
+            assert_eq!(token.file.as_deref(), expected.map(std::path::Path::new));
+        }
+        std::env::remove_var(CREDENTIALS_FILE_ENV);
+        std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
+    }
+
     #[test]
     fn test_create_llm_client_falls_back_to_api_key() {
         let _env = CREDENTIAL_ENV.lock().unwrap_or_else(|e| e.into_inner());
@@ -1005,6 +1153,152 @@ mod tests {
                 "stop_sequence": null,
                 "usage": {"input_tokens": 1, "output_tokens": 1}
             })
+        }
+
+        /// A credentials file in the Claude CLI's shape, with a made-up token.
+        struct FakeLogin(std::path::PathBuf);
+
+        impl FakeLogin {
+            fn new(token: &str) -> Self {
+                let name = format!("fake-login-{}.json", uuid::Uuid::new_v4());
+                let login = Self(std::env::temp_dir().join(name));
+                login.write(token);
+                login
+            }
+
+            fn write(&self, token: &str) {
+                let doc = serde_json::json!({
+                    "claudeAiOauth": {"accessToken": token, "expiresAt": 1}
+                });
+                std::fs::write(&self.0, doc.to_string()).unwrap();
+            }
+        }
+
+        impl Drop for FakeLogin {
+            fn drop(&mut self) {
+                std::fs::remove_file(&self.0).ok();
+            }
+        }
+
+        /// An API that accepts only `accepted` as bearer token.
+        async fn api_accepting(accepted: &str) -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .and(wiremock::matchers::header(
+                    "authorization",
+                    format!("Bearer {accepted}").as_str(),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(messages_response(
+                    "end_turn",
+                    serde_json::json!([{"type": "text", "text": "{\"a\": 1}"}]),
+                )))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(401).set_body_string("token revoked"))
+                .mount(&server)
+                .await;
+            server
+        }
+
+        fn oauth_client(server: &MockServer, token: &str, wait: Duration) -> AnthropicClient {
+            let mut client = AnthropicClient::with_oauth(token.into(), Some("m".into()))
+                .unwrap()
+                .with_base_url(&server.uri());
+            if let AuthMethod::OAuthToken(t) = &mut client.auth {
+                t.wait = wait;
+            }
+            client
+        }
+
+        /// The bearer tokens the API was sent, in order.
+        async fn sent(server: &MockServer) -> Vec<String> {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.headers["authorization"].to_str().unwrap()[7..].to_string())
+                .collect()
+        }
+
+        /// The login is renewed while the process runs: the refused call is
+        /// sent again with the file's token, and later calls start with it.
+        #[tokio::test]
+        async fn a_revoked_token_is_replaced_from_the_credentials_file() {
+            let server = api_accepting("new").await;
+            let login = FakeLogin::new("new");
+            let client =
+                oauth_client(&server, "old", Duration::ZERO).with_credentials_file(login.0.clone());
+            for _ in 0..2 {
+                let got = client.complete_json("prompt").await.unwrap();
+                assert_eq!(got, serde_json::json!({"a": 1}));
+            }
+            assert_eq!(sent(&server).await, ["old", "new", "new"]);
+        }
+
+        /// The file is rewritten a moment after the API refuses the old token.
+        #[tokio::test]
+        async fn a_token_written_after_the_refusal_is_waited_for() {
+            let server = api_accepting("new").await;
+            let login = FakeLogin::new("old");
+            let client = oauth_client(&server, "old", Duration::from_secs(30))
+                .with_credentials_file(login.0.clone());
+            let renewal = async {
+                while sent(&server).await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                login.write("new");
+            };
+            let (got, ()) = tokio::join!(client.complete_json("prompt"), renewal);
+            assert_eq!(got.unwrap(), serde_json::json!({"a": 1}));
+            assert_eq!(sent(&server).await, ["old", "new"]);
+        }
+
+        /// One retry at most, and none without another token to send. The error
+        /// is the API's 401 and shows no token.
+        #[tokio::test]
+        async fn a_refused_login_with_no_better_token_is_the_401() {
+            let missing = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let (same, refused_too) = (FakeLogin::new("old-tok"), FakeLogin::new("bad-tok"));
+            let empty = FakeLogin::new("");
+            for (file, expected) in [
+                (None, vec!["old-tok"]),
+                (Some(&missing), vec!["old-tok"]),
+                (Some(&empty.0), vec!["old-tok"]),
+                (Some(&same.0), vec!["old-tok"]),
+                (Some(&refused_too.0), vec!["old-tok", "bad-tok"]),
+            ] {
+                let server = api_accepting("another").await;
+                let mut client = oauth_client(&server, "old-tok", Duration::ZERO);
+                if let Some(file) = file {
+                    client = client.with_credentials_file(file.clone());
+                }
+                let err = client.complete_json("prompt").await.unwrap_err();
+                assert!(
+                    matches!(&err, LlmError::RequestFailed { message } if message.contains("401")),
+                    "{file:?}: {err:?}"
+                );
+                assert_eq!(sent(&server).await, expected, "{file:?}");
+                for shown in [format!("{err:?}"), format!("{client:?}")] {
+                    assert!(!shown.contains("-tok"), "{shown}");
+                }
+            }
+        }
+
+        /// An API key has no login to follow: its 401 is final.
+        #[tokio::test]
+        async fn a_refused_api_key_never_reads_the_credentials_file() {
+            let server = api_accepting("new").await;
+            let login = FakeLogin::new("new");
+            let client = AnthropicClient::new("key".into(), Some("m".into()))
+                .unwrap()
+                .with_base_url(&server.uri())
+                .with_credentials_file(login.0.clone());
+            client.complete_json("prompt").await.unwrap_err();
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
         }
 
         /// A server that accepts the request and never answers fails the call
