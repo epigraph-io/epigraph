@@ -331,7 +331,9 @@ async fn tenancy_of(pool: &PgPool, workflow_id: &serde_json::Value) -> (String, 
 ///   (goal text, deviation reasons, outcome_details) onto a public plan. The
 ///   new lineage lands private to the stranger's own group;
 /// * a paraphrase of a plan in its own default tenancy IS matched (the
-///   positive control: the matching runs at all here).
+///   positive control: the matching runs at all here);
+/// * a lineage of its own tenancy whose newer generation it cannot read is
+///   not matched: the generation it can read is not the real head.
 #[sqlx::test(migrations = "../../migrations")]
 async fn matching_never_discloses_a_plan_the_caller_cannot_read(pool: PgPool) {
     let (_, group) = fixture::seed_agent_with_group(&pool, "swm-owner").await;
@@ -416,6 +418,46 @@ async fn matching_never_discloses_a_plan_the_caller_cannot_read(pool: PgPool) {
     let json = first_text(&r);
     assert_eq!(json["matched_existing"], serde_json::json!(true), "{json}");
     assert_eq!(json["workflow_id"], serde_json::json!(own.to_string()));
+
+    let forked = format!("forked-{tag}");
+    let forked_goal = format!("Index the photo archive on the laptop {tag}");
+    let (gen0, gen1) = (Uuid::new_v4(), Uuid::new_v4());
+    seeded_generation(
+        &pool,
+        gen0,
+        &forked,
+        0,
+        None,
+        &forked_goal,
+        "group",
+        own_group,
+    )
+    .await;
+    seeded_generation(
+        &pool,
+        gen1,
+        &forked,
+        1,
+        Some(gen0),
+        &forked_goal,
+        "group",
+        group,
+    )
+    .await;
+    let r = epigraph_mcp::tools::workflows::store_workflow(
+        &server,
+        &stranger,
+        params(&format!("Index photo archive on laptop {tag}"), None),
+        None,
+    )
+    .await
+    .expect("store_workflow");
+    let json = first_text(&r);
+    assert_eq!(
+        json["matched_existing"],
+        serde_json::json!(false),
+        "sent to a generation that is not the lineage's head: {json}"
+    );
 }
 
 /// A keyed TEAM group (kind 'team' carries a 32-byte key) with `member` as a

@@ -55,6 +55,8 @@ fn goal_vector(text: &str) -> Vec<f32> {
     let mut words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty() && !STOP_WORDS.contains(w))
+        // A real embedding hardly moves with a number, so none is counted.
+        .filter(|w| !w.bytes().all(|b| b.is_ascii_digit()))
         .collect();
     words.sort_unstable();
     words.dedup();
@@ -669,4 +671,24 @@ async fn a_declared_ingest_matches_only_in_its_declared_group(pool: PgPool) {
     assert_eq!(into_a["matched_existing"], true, "{into_a}");
     assert_eq!(into_a["workflow_id"], plan_a["workflow_id"], "{into_a}");
     assert_eq!(rows_named(&pool, &format!("reindex-a-{tag}")).await, 0);
+}
+
+/// Two goals that differ only in their date are two plans, though they embed
+/// to the same vector here; the same date worded another way is one plan
+/// (backlog b8dfc935).
+#[sqlx::test(migrations = "../../migrations")]
+async fn ingests_that_differ_in_a_date_are_different_lineages(pool: PgPool) {
+    let (server, viewer, _calls) = server_with_goal_embedder(&pool).await;
+    let mut answers = Vec::new();
+    for (name, goal) in [
+        ("shed-a", "Tidy the garden shed on 2026-10-22"),
+        ("shed-b", "Tidy the garden shed on 2026-10-29"),
+        ("shed-c", "On 2026/10/29, tidy garden shed"),
+    ] {
+        answers.push(ingest(&server, &viewer, extraction(name, goal), None, None).await);
+    }
+    assert_eq!(answers[1]["matched_existing"], false, "{}", answers[1]);
+    assert_ne!(answers[1]["workflow_id"], answers[0]["workflow_id"]);
+    assert_eq!(answers[2]["matched_existing"], true, "{}", answers[2]);
+    assert_eq!(answers[2]["workflow_id"], answers[1]["workflow_id"]);
 }
