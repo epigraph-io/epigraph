@@ -4350,6 +4350,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          404's queued recompute and the read-back that refuses a write which queued nothing \
          share ONE transaction. No viewer filter to splice.",
     ),
+    (
+        "community.rs",
+        "lock_communities_of_perspective",
+        "The communities of one perspective with their member perspectives, locked for the \
+         caller's transaction. Reads and locks `community_members` (no RLS, no tenancy columns: \
+         ids only) and locks `groups` rows by id, which FORCE'd row security filters; nothing \
+         reaches a response. `submit_evidence` folds each community's belief from these ids, \
+         and reads the BBAs themselves through its viewer.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it

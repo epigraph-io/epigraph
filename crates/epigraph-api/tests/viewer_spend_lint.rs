@@ -419,8 +419,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // gated (the claim is read through the viewer on the write transaction
     // first); the reads are the gated claim's own columns, its agent's
     // properties (agents), neighbour truth values for ids that came from
-    // viewer-filtered edges, and best-effort derived rows (community scope,
-    // silence alarm) that reach no response field. narrows: the source count
+    // viewer-filtered edges, and best-effort derived rows (the silence
+    // alarm) that reach no response field. narrows: the source count
     // keeps only the cache-admissible rows of `get_for_claim_frame`, read
     // through the viewer just before it. write (backlog 8fcc36a0): the
     // submission's events INSERT into `events` (no tenancy columns, no row
@@ -431,12 +431,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "belief.rs",
         "submit_evidence",
         &[
-            "CommunityRepository::communities_for_perspective",
-            "CommunityRepository::member_perspective_ids",
             "ConflictDensityRepository::for_frames",
             "EventRepository::publish_or_log_conn",
             "MassFunctionRepository::store_with_perspective",
-            "ScopedBeliefRepository::upsert",
             "ScopedBeliefRepository::upsert",
             "create_edge_under_savepoint",
             "create_edge_under_savepoint",
@@ -459,6 +456,18 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "sqlx::query_as(SELECT).fetch_optional",
             "sqlx::query_as(SELECT).fetch_optional",
             "sqlx::query_scalar(SELECT).fetch_optional",
+        ],
+    ),
+    // gated: the claim is locked through the viewer first, and every BBA and
+    // community the folds read takes the viewer. The membership lock reads
+    // `community_members` (no row security: ids only, none returned); the
+    // write is each scope's fold, on the stamped transaction.
+    (
+        "belief.rs",
+        "write_scoped_beliefs",
+        &[
+            "CommunityRepository::lock_communities_of_perspective",
+            "ScopedBeliefRepository::upsert",
         ],
     ),
     // gated (`ChallengeRepository::admission_of`) then write.
