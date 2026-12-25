@@ -2,7 +2,8 @@
 # to be submitted as its .htaccess once a target is chosen.
 # Replace https://TARGET.example/ns with the public address that serves this
 # repository's ns/ directory. That server must send context.jsonld as
-# application/ld+json, or JSON-LD processors refuse it.
+# application/ld+json, or JSON-LD processors refuse it, and with
+# Access-Control-Allow-Origin: *, or processors in a browser cannot load it.
 Options +FollowSymLinks
 RewriteEngine on
 RewriteRule ^ns/rr/(v[0-9]+)/(context\.jsonld|schema\.json|shapes\.ttl)$ https://TARGET.example/ns/rr/$1/$2 [R=302,L]

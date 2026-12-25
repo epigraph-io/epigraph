@@ -47,16 +47,54 @@ so v0 does not describe them.
   issuing instance (`<base>/r/<kind>/`), so this context does not declare them.
   A document using them declares them itself, after this context.
 
-Left out on purpose: columns that only the database uses (embeddings, scan
-times), key material, free-form `properties` and `metadata`, a run's free-text
-protocol and method list, and the owning group and visibility.
+## What v0 leaves out
+
+Every table also has an `id` (it is in the record's IRI) and most have an
+owning group, a visibility and free-form `properties` or `metadata`. None of
+these are described, nor are:
+
+| Class | Columns not described |
+|---|---|
+| `Claim`, `Request` | candidate state and its decision, retirement, classification, signature and signer, the mass and beta columns behind the belief fields, the belief frame, trace, theme and step lineage, and the embedding, search and scan columns |
+| `Run` | the free-text protocol, its source and the method list |
+| `Protocol` | `truth_value`, and the goal's embedding and its opt-out |
+| `Source` | the abstract and the source digest |
+| `Instrument` | agent type, role, state, ORCID, ROR id, parent agent, public key and key kind, limits, and the profile, default-group and name-scope settings |
+
+So a `Claim` record does not say whether the claim is still a candidate, nor
+why it stopped being current. Whoever writes the records decides which claims
+to include.
+
+Three registered relations are not described: `CORROBORATED`,
+`frame_validates` and `informs`. `generated` is described on a `Run` only; the
+registry also lets a claim, an agent, an activity or a span generate something.
+
+## Validating a record
+
+Use both files. Each accepts records the other refuses:
+
+- **`schema.json` alone** does not see a relation from or to the wrong kind, a
+  `belief` above `plausibility`, a belief field written as `rr:truth_value` or
+  as a full IRI on another kind, or an impossible date such as month 13.
+- **`shapes.ttl` alone** sees only triples, and only on records of a class it
+  knows. It does not see a missing or misspelt `@type`, a missing `labels`, a
+  `null`, text that is not an IRI where one belongs (it becomes a relative
+  IRI), or a number written as a string.
+
+The schema is for documents written in this compact form. Expanding and
+compacting a document keeps it valid, but rebuilding one from RDF triples need
+not: an empty `labels` leaves no triple, though the schema requires the key,
+and a processor may return a typed number as a string. That affects `Claim`,
+`Request` and `Protocol`. Validate such data with the shapes.
 
 ## Checks
 
-- `tests/ci/test_ns_vocabulary.py`: the three files agree with each other, and
-  accepted and refused sample records behave as described.
-- `crates/epigraph-engine/tests/ns_vocabulary.rs`: the namespaces, relations,
-  columns, required fields and run states match the code and the schema.
+- `crates/epigraph-engine/tests/ns_vocabulary.rs` holds `schema.json` to the
+  code and the migrated tables: namespaces, columns, required fields, bounds,
+  run states, and the ends of each relation (`x-epigraph-relations`).
+- `tests/ci/test_ns_vocabulary.py` holds the context and the shapes to
+  `schema.json`, field by field and relation by relation, and checks that
+  sample records are accepted and refused as described here.
 
 A migration that changes one of these columns changes these files with it.
 These files will later be generated from the relation registry.
