@@ -558,10 +558,8 @@ pub struct Options {
     /// Under `--apply`, the digest of the API server's calibration.
     pub confirm_calibration: Option<String>,
     pub apply: bool,
-    /// Under `--apply`, the dry run's count of factors to store.
-    pub confirm_edges: Option<u64>,
-    /// Under `--apply`, the dry run's count of claims whose belief moves.
-    pub confirm_claims: Option<u64>,
+    /// Under `--apply`, the approved plan's [`digest`].
+    pub confirm_plan: Option<String>,
     /// Where the machine-readable plan goes (a new file).
     pub out: Option<PathBuf>,
     /// Where the applied run records what it wrote (a new file).
@@ -576,15 +574,13 @@ pub struct Options {
 /// Refuse a bad option set before any connection.
 ///
 /// # Errors
-/// A dry run without `--out`; `--apply` without both confirmed counts, a new
-/// `--manifest-out` and a `--reason`; a file that exists.
+/// A dry run without `--out`; `--apply` without the plan's digest, the digest
+/// of the server's calibration, a new `--manifest-out` and a `--reason`; a file
+/// that exists.
 pub fn validate(o: &Options) -> anyhow::Result<()> {
     if o.apply {
-        if o.confirm_edges.is_none() || o.confirm_claims.is_none() {
-            bail!(
-                "--apply needs --confirm-edges and --confirm-claims: the dry run's `factors to \
-                 store` and `claims whose belief moves`"
-            );
+        if o.confirm_plan.is_none() {
+            bail!("--apply needs --confirm-plan <the approved dry run's `plan digest`>");
         }
         if o.manifest_out.is_none() {
             bail!("--apply needs --manifest-out <a new file>");
@@ -601,13 +597,12 @@ pub fn validate(o: &Options) -> anyhow::Result<()> {
             bail!("a dry run needs --out <a new file> for its machine-readable plan");
         }
         if o.confirm_calibration.is_some()
-            || o.confirm_edges.is_some()
-            || o.confirm_claims.is_some()
+            || o.confirm_plan.is_some()
             || o.manifest_out.is_some()
             || o.max_batches.is_some()
         {
             bail!(
-                "--confirm-calibration, --confirm-edges, --confirm-claims, --manifest-out and --max-batches go with \
+                "--confirm-calibration, --confirm-plan, --manifest-out and --max-batches go with \
                  --apply; nothing was done"
             );
         }
@@ -1551,6 +1546,45 @@ fn bucket(change: Option<f64>) -> String {
     format!("{from} or more")
 }
 
+/// What an approval of the plan is an approval of: SHA-256 over every factor in
+/// order (its edge, its claim, that claim's group, who signs, and the belief it
+/// gives) and over the belief modes and the calibration they were computed
+/// with. The beliefs enter in millionths, since two folds of the same rows may
+/// differ in the last bits ([`TOLERANCE`]).
+#[must_use]
+pub fn digest(p: &Plan, o: &Options) -> String {
+    // `+ 0.0` turns a negative zero into zero.
+    let millionths = |v: Option<f64>| {
+        v.map_or_else(
+            || "none".to_string(),
+            |v| format!("{:.0}", (v * 1e6).round() + 0.0),
+        )
+    };
+    let mut hash = Sha256::new();
+    hash.update(format!(
+        "{OPERATION} {VERSION}\n{}\n{}\n",
+        o.modes.this_process.summary(),
+        o.calibration.sha256
+    ));
+    for w in &p.wires {
+        let c = &w.cache_after;
+        hash.update(format!(
+            "{} {} {} {} {} {} {} {} {}\n",
+            w.edge.id,
+            w.edge.target_id,
+            w.owner_group,
+            w.signer,
+            millionths(c.belief),
+            millionths(c.plausibility),
+            millionths(c.pignistic_prob),
+            millionths(c.open_world_mass),
+            c.belief_frame_id
+                .map_or_else(|| "none".to_string(), |f| f.to_string()),
+        ));
+    }
+    hex::encode(hash.finalize())
+}
+
 /// The counts, as the report file and the summary give them.
 #[must_use]
 pub fn counts(p: &Plan) -> Value {
@@ -1591,6 +1625,7 @@ pub fn report(p: &Plan, o: &Options, session_user: &str, read_only: bool) -> Val
         "session_default_read_only": read_only,
         "belief_modes": o.modes,
         "calibration": o.calibration,
+        "plan_digest": digest(p, o),
         "counts": counts(p),
         "factors": p.wires.iter().enumerate().map(|(n, w)| json!({
             "order": n,
@@ -1740,7 +1775,8 @@ pub fn describe(p: &Plan) -> Vec<String> {
 /// database.
 ///
 /// # Errors
-/// The plan cannot be read, or the file cannot be created.
+/// The session of a dry run is not read-only by default, the file cannot be
+/// created, or the plan cannot be read.
 pub async fn dry_run(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -1748,11 +1784,33 @@ pub async fn dry_run(
     session_user: &str,
     out: &mut impl Write,
 ) -> anyhow::Result<Plan> {
-    let p = plan(&mut *conn, viewer, &o.statement_timeout).await?;
     let read_only: bool =
         sqlx::query_scalar("SELECT current_setting('default_transaction_read_only')::boolean")
             .fetch_one(&mut *conn)
             .await?;
+    if !o.apply && !read_only {
+        bail!(
+            "a dry run needs a session that is read-only by default: set PGOPTIONS='-c \
+             default_transaction_read_only=on'. Nothing was done"
+        );
+    }
+    // Before the plan, so that a path that cannot be written costs no run.
+    let file = match &o.out {
+        Some(path) => Some((
+            path,
+            super::create_private(path).with_context(|| format!("creating {}", path.display()))?,
+        )),
+        None => None,
+    };
+    let p = match plan(&mut *conn, viewer, &o.statement_timeout).await {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some((path, _)) = &file {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(e);
+        }
+    };
     for line in describe(&p) {
         writeln!(out, "{line}")?;
     }
@@ -1771,9 +1829,9 @@ pub async fn dry_run(
          it: the beliefs above are the server's only if its calibration has this digest",
         o.calibration.source, o.calibration.sha256
     )?;
-    if let Some(path) = &o.out {
-        let mut file =
-            super::create_private(path).with_context(|| format!("creating {}", path.display()))?;
+    let digest = digest(&p, o);
+    writeln!(out, "plan digest: {digest}")?;
+    if let Some((path, mut file)) = file {
         serde_json::to_writer_pretty(&mut file, &report(&p, o, session_user, read_only))?;
         file.write_all(b"\n")?;
         file.sync_all()?;
@@ -1782,13 +1840,9 @@ pub async fn dry_run(
     if !o.apply {
         writeln!(
             out,
-            "DRY RUN: nothing was written (session read-only by default: {}). After approval: \
+            "DRY RUN: nothing was written (session read-only by default: yes). After approval: \
              --apply --confirm-calibration <sha256 of the server's calibration.toml> \
-             --confirm-edges {} --confirm-claims {} --manifest-out <new file> \
-             --reason <text>",
-            if read_only { "yes" } else { "no" },
-            p.wires.len(),
-            p.moved.len()
+             --confirm-plan {digest} --manifest-out <new file> --reason <text>"
         )?;
     }
     Ok(p)

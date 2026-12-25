@@ -2235,8 +2235,8 @@ enum Command {
     /// has no factor. Dry run (default) is read-only, computes each claim's
     /// new belief exactly, prints a summary and writes the plan to `--out`;
     /// it needs nothing but a maintenance login and runs with
-    /// `default_transaction_read_only=on`. `--apply` needs the dry run's two
-    /// counts, stores each factor as the document's ingesting agent, in small
+    /// `default_transaction_read_only=on`. `--apply` needs the dry run's plan
+    /// digest, stores each factor as the document's ingesting agent, in small
     /// batches that can be stopped and resumed. Undone by
     /// `reverse-document-factors --manifest`.
     WireDocumentFactors {
@@ -2251,12 +2251,10 @@ enum Command {
         /// runs with (`sha256sum`). It must be this process's too.
         #[arg(long)]
         confirm_calibration: Option<String>,
-        /// Under `--apply`, the dry run's `factors to store`, repeated back.
+        /// Under `--apply`, the approved dry run's `plan digest`. The plan is
+        /// computed again and must still be that one.
         #[arg(long)]
-        confirm_edges: Option<u64>,
-        /// Under `--apply`, the dry run's `claims whose belief moves`.
-        #[arg(long)]
-        confirm_claims: Option<u64>,
+        confirm_plan: Option<String>,
         /// Under `--apply`, where to record each stored factor (a new file).
         #[arg(long)]
         manifest_out: Option<PathBuf>,
@@ -3384,8 +3382,7 @@ async fn document_factors_validate(
             out,
             apply,
             confirm_calibration,
-            confirm_edges,
-            confirm_claims,
+            confirm_plan,
             manifest_out,
             reason,
             max_batches,
@@ -3398,8 +3395,7 @@ async fn document_factors_validate(
                 confirm_calibration: confirm_calibration.clone(),
                 modes: document_factors::Modes::read(BIN).await,
                 apply: *apply,
-                confirm_edges: *confirm_edges,
-                confirm_claims: *confirm_claims,
+                confirm_plan: confirm_plan.clone(),
                 out: out.clone(),
                 manifest_out: manifest_out.clone(),
                 reason: reason.clone(),
