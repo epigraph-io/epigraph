@@ -846,7 +846,9 @@ async fn a_seal_beside_an_uncommitted_vector_leaves_none(pool: PgPool) {
     }
     assert!(waited, "the seal never reached a lock");
     writer.commit().await.expect("the vector commits first");
-    let sealed = seal.await.expect("the seal then succeeds");
+    let sealed = in_time("the seal, once the vector committed", seal)
+        .await
+        .expect("the seal then succeeds");
     assert_eq!(sealed.committed, 1);
 
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM evidence_embeddings")
@@ -2568,6 +2570,14 @@ async fn a_sealed_claim_is_refused_a_vector_by_both_halves_of_the_restore(pool: 
     );
 }
 
+/// `wait`, for at most a minute: a step that never comes fails the test, and says
+/// which it was, instead of hanging it.
+async fn in_time<F: std::future::Future>(what: &str, wait: F) -> F::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(60), wait)
+        .await
+        .unwrap_or_else(|_| panic!("waited a minute for {what}, which never came"))
+}
+
 /// An embedder that records what it is sent and, when it has no permit, waits
 /// inside the call so a test can change the row meanwhile.
 struct WatchedEmbedder {
@@ -2599,7 +2609,10 @@ impl epigraph_embeddings::EmbeddingService for WatchedEmbedder {
     async fn generate(&self, text: &str) -> Result<Vec<f32>, epigraph_embeddings::EmbeddingError> {
         self.seen.lock().expect("lock").push(text.to_string());
         self.called.notify_one();
-        self.permits.acquire().await.expect("open").forget();
+        in_time("the test's permit to answer", self.permits.acquire())
+            .await
+            .expect("open")
+            .forget();
         self.inner.generate(text).await
     }
 
@@ -3029,7 +3042,7 @@ async fn an_evidence_vector_is_stored_only_on_the_row_it_was_computed_from(pool:
             EvidenceEmbeddingRestoreService::new(std::sync::Arc::clone(&scoped), embedder.clone());
         let run = restore_evidence(&service, evidence);
         let meanwhile = async {
-            embedder.called.notified().await;
+            in_time("the provider call", embedder.called.notified()).await;
             match change {
                 "sealed again" => seal_through_routes(&pool, &world, plan, 1).await,
                 "claim retired" => {
@@ -3238,7 +3251,7 @@ async fn an_evidence_vector_waits_for_a_change_of_its_claim(pool: PgPool) {
     assert!(early.is_err(), "the store did not wait: {early:?}");
     change.commit().await.expect("the change commits first");
     assert_eq!(
-        run.await,
+        in_time("the store, once the change committed", run).await,
         Ok(Outcome::Skipped("not_in_embedded_population"))
     );
     let after = evidence_vectors(&pool, claim).await;
@@ -4323,7 +4336,9 @@ async fn a_commit_made_under_a_retired_epoch_is_refused_and_seals_nothing(pool: 
     rotate_to(&mut rotation, world.target_group, 1).await;
     let commit = until_it_waits(&pool, post_seal_commit(&pool, &world, plan, body)).await;
     rotation.commit().await.expect("the rotation commits first");
-    let err = commit.await.expect_err("epoch 0 is no longer active");
+    let err = in_time("the commit, once the other writer was done", commit)
+        .await
+        .expect_err("epoch 0 is no longer active");
     assert!(
         matches!(&err, ApiError::Conflict { reason } if reason.contains("epoch 0")),
         "expected a 409 naming the epoch, got {err:?}"
@@ -4437,7 +4452,9 @@ async fn an_evidence_row_in_flight_at_the_commit_makes_it_stale(pool: PgPool) {
     let commit = until_it_waits(&pool, post_seal_commit(&pool, &world, plan, body)).await;
     writer.commit().await.expect("the evidence commits first");
 
-    let err = commit.await.expect_err("the set grew");
+    let err = in_time("the commit, once the other writer was done", commit)
+        .await
+        .expect_err("the set grew");
     assert!(
         matches!(&err, ApiError::Conflict { .. }),
         "expected a 409, got {err:?}"
@@ -4808,7 +4825,7 @@ async fn an_owner_change_in_flight_at_the_reseals_unseal_refuses_it(pool: PgPool
         .commit()
         .await
         .expect("the owner change commits first");
-    let err = commit
+    let err = in_time("the commit, once the other writer was done", commit)
         .await
         .map(|r| r.committed)
         .expect_err("the claim has another owner now");
@@ -5072,12 +5089,12 @@ async fn a_commit_sees_another_groups_seal_that_lands_while_it_waits(pool: PgPoo
             let commit = post_unseal_commit(&pool, &world, plan, unseal_body(&to_open, false));
             let commit = until_it_waits(&pool, commit).await;
             other.commit().await.expect("the other seal commits first");
-            commit.await
+            in_time("the commit, once the other writer was done", commit).await
         } else {
             let commit = post_seal_commit(&pool, &world, plan, seal_body(&to_seal).await);
             let commit = until_it_waits(&pool, commit).await;
             other.commit().await.expect("the other seal commits first");
-            commit.await
+            in_time("the commit, once the other writer was done", commit).await
         };
         let err = answer
             .map(|r| (r.committed, r.already_done))
@@ -5521,7 +5538,10 @@ async fn a_seal_that_lands_while_an_unseal_waits_is_seen(pool: PgPool) {
     let early = tokio::time::timeout(std::time::Duration::from_millis(1500), &mut unseal).await;
     assert!(early.is_err(), "PREMISE: the unseal waits for the seal");
     drop(blocker);
-    let (sealed, unsealed) = tokio::join!(seal, unseal);
+    let (sealed, unsealed) = in_time("the seal and the unseal", async {
+        tokio::join!(seal, unseal)
+    })
+    .await;
     assert_eq!(sealed.expect("the seal").committed, 1);
     let err = unsealed
         .map(|r| r.committed)
