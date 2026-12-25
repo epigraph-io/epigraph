@@ -1516,12 +1516,24 @@ async fn verify_covers_the_early_definers_and_the_118_grants(pool: PgPool) {
         code, 1,
         "118 is recorded as applied, so its missing function is a failure; stderr:\n{stderr}"
     );
-    for line in [
-        "FAIL: SECURITY DEFINER function public.epigraph_refresh_token_revoke_by_hash does not \
-         exist",
-        "FAIL: public.epigraph_refresh_token_revoke_by_hash(bytea) does not exist",
+    // Each of the two checks names both causes: a lost function, and an undone
+    // migration whose version row was kept.
+    for subject in [
+        "FAIL: SECURITY DEFINER function public.epigraph_refresh_token_revoke_by_hash ",
+        "FAIL: public.epigraph_refresh_token_revoke_by_hash(bytea) ",
     ] {
-        assert!(stderr.contains(line), "missing `{line}`; stderr:\n{stderr}");
+        let line = stderr
+            .lines()
+            .find(|l| l.starts_with(subject))
+            .unwrap_or_else(|| panic!("no line starts `{subject}`; stderr:\n{stderr}"));
+        for part in [
+            "_sqlx_migrations records migration 118",
+            "dropped by mistake: restore the function, its owner and its grants from 118",
+            "118 was undone and its row kept: there is nothing to restore",
+            "Delete the row only if 118 is to be applied again",
+        ] {
+            assert!(line.contains(part), "missing `{part}` in: {line}");
+        }
     }
     sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 118")
         .execute(&pool)

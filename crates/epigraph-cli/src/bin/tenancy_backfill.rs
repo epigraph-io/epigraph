@@ -3678,6 +3678,20 @@ async fn migration_recorded(conn: &mut sqlx::PgConnection, version: i64) -> anyh
     .await?)
 }
 
+/// What a FAIL says about a function that is absent although `_sqlx_migrations`
+/// records `version`, the migration that installs it. The check cannot tell the
+/// two causes apart, so it names both.
+fn absent_although_recorded(version: i64) -> String {
+    format!(
+        "does not exist, although _sqlx_migrations records migration {version:03}, which \
+         installs it. Either it was dropped by mistake: restore the function, its owner and \
+         its grants from {version:03}. Or {version:03} was undone and its row kept: there is \
+         nothing to restore, and {version:03}'s undo runbook says what to do with the row. \
+         Delete the row only if {version:03} is to be applied again, because the next \
+         epigraph-migrate then re-applies it. While the row stays, this check fails."
+    )
+}
+
 /// The role migration 410 moves DELETE on `frames` to, and the definer it
 /// owns.
 const FRAME_PURGER_ROLE: &str = "epigraph_frame_purger";
@@ -3993,11 +4007,16 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
         match owner {
             None => {
                 failures += 1;
-                eprintln!(
-                    "FAIL: SECURITY DEFINER function public.{f} does not exist. \
-                     Migration {version:03} installs it: apply it, or, if it is recorded as \
-                     applied, restore the function from it."
-                );
+                let mut conn = pool.acquire().await?;
+                let why = if migration_recorded(&mut conn, version).await? {
+                    absent_although_recorded(version)
+                } else {
+                    format!(
+                        "does not exist. Apply migration {version:03}, which installs it, \
+                         before running this."
+                    )
+                };
+                eprintln!("FAIL: SECURITY DEFINER function public.{f} {why}");
             }
             Some((_, true)) => {}
             // 251: the ledger's helper belongs to the ledger's owner, which no
@@ -5648,11 +5667,7 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
             if let Some(version) = grant_signature_version(signature) {
                 if migration_recorded(&mut conn, version).await? {
                     failures += 1;
-                    eprintln!(
-                        "FAIL: {signature} does not exist, although _sqlx_migrations records \
-                         migration {version:03}, which installs it. Restore the function and \
-                         its grants from {version:03}."
-                    );
+                    eprintln!("FAIL: {signature} {}", absent_although_recorded(version));
                     continue;
                 }
             }
