@@ -227,7 +227,7 @@ def train_and_apply(conn, cluster_id: int, run_id: str,
                     silhouette_score = EXCLUDED.silhouette_score,
                     cluster_run_id = EXCLUDED.cluster_run_id,
                     computed_at = NOW()
-            """, (cid, sub_cluster, float(probas[i, int(predictions[i])]),
+            """, (cid, sub_cluster, float(max_probs[i]),
                   float(sorted(probas[i])[-2]) if len(sublabel_names) > 1 else 0.0,
                   new_boundary, float(sil[i]), new_run_id))
 
