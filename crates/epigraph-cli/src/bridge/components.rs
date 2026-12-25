@@ -1,5 +1,6 @@
 //! Connected-component enumeration over the claim graph.
 
+use epigraph_db::repos::edge::EDGE_IN_FORCE_UNALIASED;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -30,6 +31,9 @@ pub struct ComponentSummary {
 
 /// Compute connected components over the claim graph using STRUCTURAL_RELATIONSHIPS.
 ///
+/// Only edges in force join: a retracted edge (`valid_to` in the past)
+/// connects nothing.
+///
 /// Returns one `ComponentSummary` per component, sorted by `size` descending.
 /// Singleton components (claims with no structural edges) are still returned —
 /// callers can filter.
@@ -48,16 +52,17 @@ pub async fn compute_components(pool: &PgPool) -> Result<Vec<ComponentSummary>, 
         index.insert(*id, i);
     }
 
-    // 2. Pull all structural edges (claim-to-claim only).
-    let edge_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+    // 2. Pull all structural edges in force (claim-to-claim only).
+    let edge_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
         r#"
         SELECT source_id, target_id
         FROM edges
         WHERE source_type = 'claim'
           AND target_type = 'claim'
           AND relationship = ANY($1)
-        "#,
-    )
+          AND {EDGE_IN_FORCE_UNALIASED}
+        "#
+    ))
     .bind(STRUCTURAL_RELATIONSHIPS)
     .fetch_all(pool)
     .await?;

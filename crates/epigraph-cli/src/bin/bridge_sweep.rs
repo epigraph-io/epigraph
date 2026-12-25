@@ -5,18 +5,27 @@
 //! components and emits one combined JSON report. Per-component errors are
 //! captured into the report and do not abort the sweep.
 //!
+//! Components are computed over the whole graph; the atoms proposed to the
+//! model are public, current claims.
+//!
 //! See docs/superpowers/specs/2026-05-05-cross-component-bridge-sweep-design.md.
 
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use epigraph_cli::bridge::candidates::{build_candidate_table, CandidateTableLifetime};
+use epigraph_cli::bridge::candidates::{
+    bridgeable_atoms, build_candidate_table, CandidateTableLifetime,
+};
 use epigraph_cli::bridge::components::{compute_components, ComponentSummary};
 use epigraph_cli::bridge::spine::{compute_spine_destination, SpineUmbrella};
-use epigraph_cli::rerank::{find_candidates_from_table, rerank_candidates, RerankConfig};
+use epigraph_cli::rerank::{
+    find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig, RerankReport,
+};
 
 const USAGE: &str = r#"
 bridge-sweep — bridge multiple disconnected components into the giant CC
+
+Candidates are public, current level-3 claims.
 
 USAGE:
   bridge-sweep [--components <UUID,UUID,...> | --all] [OPTIONS]
@@ -41,6 +50,12 @@ OPTIONS:
   --report-out <PATH>        JSON report path (else stdout).
   --limit <N>                Per-component LLM evaluation cap.
   -h, --help
+
+EXIT STATUS:
+  1 when the sweep failed, or, after the report, when a component has an `error`
+  or an incomplete rerank (rerank.complete is false): a model call failed or
+  gave no readable answer, or an accepted edge could not be written. A component
+  with nothing to propose is `skipped`, which is not a failure.
 "#;
 
 #[derive(Debug)]
@@ -237,19 +252,6 @@ fn locate_component(components: &[ComponentSummary], target: &Uuid) -> Option<us
         .position(|c| c.component_id == *target || c.claim_ids.contains(target))
 }
 
-async fn level3_atoms_in_component(
-    pool: &PgPool,
-    component: &ComponentSummary,
-) -> Result<Vec<Uuid>, sqlx::Error> {
-    let rows: Vec<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM claims WHERE id = ANY($1) AND (properties->>'level')::int = 3 AND embedding IS NOT NULL",
-    )
-    .bind(&component.claim_ids)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
-}
-
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
@@ -301,6 +303,15 @@ async fn main() {
         elapsed.as_secs_f64(),
         report.components.len()
     );
+
+    let failed = report.components.iter().filter(|c| c.failed()).count();
+    if failed > 0 {
+        eprintln!(
+            "ERROR: {failed} of {} components failed or are incomplete; see the report",
+            report.components.len()
+        );
+        std::process::exit(1);
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -333,16 +344,16 @@ struct ComponentReport {
     candidates_count: usize,
     spine_top_umbrellas: Vec<SpineUmbrella>,
     rerank: Option<RerankReport>,
+    /// Why there was nothing to do for this component. Not a failure.
+    skipped: Option<String>,
     error: Option<String>,
     duration_ms: u128,
 }
 
-#[derive(serde::Serialize)]
-struct RerankReport {
-    candidates_evaluated: usize,
-    llm_accepted: usize,
-    edges_created: usize,
-    duration_ms: u128,
+impl ComponentReport {
+    fn failed(&self) -> bool {
+        self.error.is_some() || self.rerank.as_ref().is_some_and(|r| !r.complete)
+    }
 }
 
 async fn run_sweep(pool: &PgPool, args: &Args) -> Result<SweepReport, String> {
@@ -449,7 +460,7 @@ async fn process_component(
     started: std::time::Instant,
 ) -> ComponentReport {
     // Step 1: pull source / target atoms.
-    let source_atoms = match level3_atoms_in_component(pool, component).await {
+    let source_atoms = match bridgeable_atoms(pool, &component.claim_ids).await {
         Ok(v) if v.is_empty() => {
             return ComponentReport {
                 component_id: component.component_id,
@@ -458,7 +469,10 @@ async fn process_component(
                 candidates_count: 0,
                 spine_top_umbrellas: Vec::new(),
                 rerank: None,
-                error: Some("source component has no level-3 atoms with embeddings".into()),
+                skipped: Some(
+                    "source component has no public, current level-3 atoms with embeddings".into(),
+                ),
+                error: None,
                 duration_ms: started.elapsed().as_millis(),
             }
         }
@@ -471,13 +485,14 @@ async fn process_component(
                 candidates_count: 0,
                 spine_top_umbrellas: Vec::new(),
                 rerank: None,
+                skipped: None,
                 error: Some(format!("source atoms: {e}")),
                 duration_ms: started.elapsed().as_millis(),
             }
         }
     };
 
-    let target_atoms = match level3_atoms_in_component(pool, target).await {
+    let target_atoms = match bridgeable_atoms(pool, &target.claim_ids).await {
         Ok(v) if v.is_empty() => {
             return ComponentReport {
                 component_id: component.component_id,
@@ -486,7 +501,10 @@ async fn process_component(
                 candidates_count: 0,
                 spine_top_umbrellas: Vec::new(),
                 rerank: None,
-                error: Some("target component has no level-3 atoms with embeddings".into()),
+                skipped: None,
+                error: Some(
+                    "target component has no public, current level-3 atoms with embeddings".into(),
+                ),
                 duration_ms: started.elapsed().as_millis(),
             }
         }
@@ -499,6 +517,7 @@ async fn process_component(
                 candidates_count: 0,
                 spine_top_umbrellas: Vec::new(),
                 rerank: None,
+                skipped: None,
                 error: Some(format!("target atoms: {e}")),
                 duration_ms: started.elapsed().as_millis(),
             }
@@ -513,6 +532,7 @@ async fn process_component(
             candidates_count,
             spine_top_umbrellas: spine,
             rerank: None,
+            skipped: None,
             error: Some(error),
             duration_ms: started.elapsed().as_millis(),
         };
@@ -522,6 +542,7 @@ async fn process_component(
         provider: args.provider.clone(),
         model: args.model.clone(),
         dry_run: !args.apply,
+        scope: ClaimScope::PublicCurrent,
         limit: args.limit,
         verbose: false,
     };
@@ -592,12 +613,7 @@ async fn process_component(
     // Step 4b: rerank the materialized candidates on the pool.
     let rerank = match candidates {
         Some(c) => match rerank_candidates(pool, c, &config).await {
-            Ok(s) => Some(RerankReport {
-                candidates_evaluated: s.candidates_evaluated,
-                llm_accepted: s.llm_accepted,
-                edges_created: s.edges_created,
-                duration_ms: s.duration_ms,
-            }),
+            Ok(s) => Some(RerankReport::from(&s)),
             Err(e) => return fail(candidates_count, spine, format!("rerank: {e}")),
         },
         None => None,
@@ -610,6 +626,7 @@ async fn process_component(
         candidates_count,
         spine_top_umbrellas: spine,
         rerank,
+        skipped: None,
         error: None,
         duration_ms: started.elapsed().as_millis(),
     }

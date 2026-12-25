@@ -6,7 +6,7 @@
 
 #![cfg(feature = "genai")]
 
-use epigraph_cli::rerank::{rerank_candidates_table, RerankConfig};
+use epigraph_cli::rerank::{rerank_candidates_table, ClaimScope, RerankConfig};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -74,6 +74,7 @@ async fn candidates_table_with_mock_provider_returns_summary(pool: PgPool) {
         model: None,
         dry_run: true,
         limit: None,
+        scope: ClaimScope::PublicCurrent,
         verbose: false,
     };
 
@@ -114,6 +115,7 @@ async fn candidates_table_rejects_unsafe_identifier(pool: PgPool) {
         model: None,
         dry_run: true,
         limit: None,
+        scope: ClaimScope::PublicCurrent,
         verbose: false,
     };
 
