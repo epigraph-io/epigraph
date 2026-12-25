@@ -1,10 +1,11 @@
 //! /api/v1/graph/neighborhoods/:id/expand — compound + atomic modes.
 //!
 //! Compound mode (the default): nodes are compound claims (those with
-//! decomposes_to children inside the neighborhood) plus standalone claims
-//! (no decomposes_to in either direction). Edges are induced from atom-level
-//! relationships (mass-weighted by `forward_strength`) plus direct
-//! compound-compound edges that exist outside the decomposition hierarchy.
+//! decomposes_to children inside the neighborhood, and members with children
+//! anywhere) plus standalone claims (no decomposes_to in either direction).
+//! Edges are induced from atom-level relationships (mass-weighted by
+//! `forward_strength`) plus direct compound-compound edges that exist outside
+//! the decomposition hierarchy.
 //!
 //! Atomic mode (`?mode=atomic`) returns the neighborhood's member claims
 //! themselves, the epistemic edges between them (`decomposes_to` excluded,

@@ -197,8 +197,8 @@ pub struct AtomicNodeRow {
 }
 
 /// A node of a compound-mode neighborhood expansion: either a compound (a
-/// claim with `decomposes_to` children in the neighborhood) or a standalone
-/// claim.
+/// claim with `decomposes_to` children in the neighborhood, or a member with
+/// children anywhere) or a standalone claim.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct CompoundNodeRow {
     pub id: Uuid,
@@ -986,7 +986,11 @@ impl GraphViewRepository {
     }
 
     /// Compound-mode nodes of one precomputed neighborhood: each compound that
-    /// owns atoms in the neighborhood, plus each standalone atom.
+    /// owns atoms in the neighborhood, each member that is itself a compound
+    /// (a readable child, in the neighborhood or not), plus each standalone
+    /// atom. So every readable member is served as itself or through a parent.
+    /// `atom_count` counts atoms in the neighborhood, so it is 0 for a member
+    /// whose children are all outside it.
     ///
     /// Both arms of the `UNION ALL` project `claims.content` as `label`, so
     /// **both** carry a visibility marker. A predicate on only one arm would
@@ -1036,10 +1040,20 @@ impl GraphViewRepository {
                 JOIN atoms a ON a.claim_id = e.target_id
                 WHERE e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */
             ),
+            member_compounds AS (
+                SELECT DISTINCT a.claim_id AS id
+                FROM atoms a
+                JOIN edges ch ON ch.source_id = a.claim_id
+                JOIN claims cc ON cc.id = ch.target_id
+                WHERE ch.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ch} */ /* {VISIBILITY:cc} */
+            ),
             compound_nodes AS (
-                SELECT cta.compound_id AS id, COUNT(*)::int AS atom_count
-                FROM compound_to_atoms cta
-                GROUP BY cta.compound_id
+                -- COUNT(atom_id): a member_compounds row adds no atom.
+                SELECT x.id, COUNT(x.atom_id)::int AS atom_count
+                FROM (SELECT compound_id AS id, atom_id FROM compound_to_atoms
+                      UNION ALL
+                      SELECT id, NULL FROM member_compounds) x
+                GROUP BY x.id
             ),
             standalone_nodes AS (
                 SELECT a.claim_id AS id
@@ -1216,7 +1230,8 @@ impl GraphViewRepository {
     /// The compound/standalone classification here MUST be the one
     /// [`Self::neighborhood_compound_nodes`] makes, so it is written the same
     /// way: the same `atoms` CTE, a compound is the source of a readable
-    /// `decomposes_to` edge onto a readable atom, and a standalone is a readable
+    /// `decomposes_to` edge onto a readable atom, or a member with a readable
+    /// one to any readable claim, and a standalone is a readable
     /// atom with no readable `decomposes_to` edge to a readable claim either way
     /// (both predicates sit INSIDE each `NOT EXISTS`, per the module doc). Classified over
     /// unfiltered `edges`, an atom whose only parent edge is hidden was a
@@ -1250,10 +1265,16 @@ impl GraphViewRepository {
                 WHERE m.neighborhood_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:ac} */
             ),
             neighborhood_compounds AS (
-                SELECT DISTINCT d.source_id AS id
+                SELECT d.source_id AS id
                 FROM edges d
                 JOIN atoms a ON a.claim_id = d.target_id
                 WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */
+                UNION
+                SELECT a.claim_id
+                FROM atoms a
+                JOIN edges d ON d.source_id = a.claim_id
+                JOIN claims cc ON cc.id = d.target_id
+                WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */ /* {VISIBILITY:cc} */
             ),
             neighborhood_standalones AS (
                 SELECT a.claim_id AS id
@@ -1288,7 +1309,8 @@ impl GraphViewRepository {
     ///
     /// Every `edges` read carries `{EDGE_VISIBILITY:..}`, and the atoms are the
     /// [`Self::neighborhood_compound_nodes`] `atoms` CTE, so a link exists only
-    /// through edges and atoms the viewer can read. The `shared_ancestor`
+    /// through edges and atoms the viewer can read. A member that is itself a
+    /// compound is a node, so it takes part in `shared_ancestor`, whose
     /// count additionally joins the ancestor's `claims` row with its own marker:
     /// the count is a number of ancestor claims, and a count of claims the
     /// viewer cannot read is a cardinality oracle (`F-atom-count-cardinality`'s
@@ -1318,7 +1340,13 @@ impl GraphViewRepository {
                 WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */
             ),
             nbhd_compounds AS (
-                SELECT DISTINCT parent_id AS id FROM parent_of_atom
+                SELECT parent_id AS id FROM parent_of_atom
+                UNION
+                SELECT a.claim_id
+                FROM atoms a
+                JOIN edges d ON d.source_id = a.claim_id
+                JOIN claims cc ON cc.id = d.target_id
+                WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */ /* {VISIBILITY:cc} */
             ),
             shared_atom_pairs AS (
                 -- Compounds A,B that both parent the same atom in this neighborhood
