@@ -485,6 +485,20 @@ async fn the_485_undo_returns_the_catalog_below_485(pool: PgPool) {
             .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
         assert_eq!(catalog(&pool).await, before, "after the {run} run");
     }
+    // The way back the undo's header gives: the migrator skips the recorded
+    // version, and the file applied by hand restores 485.
+    migrate(&pool, 485).await;
+    assert_eq!(catalog(&pool).await, before, "485 stays recorded");
+    let file = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../migrations/485_tasks_maintenance_only.sql"),
+    )
+    .expect("485");
+    sqlx::raw_sql(&file)
+        .execute(&pool)
+        .await
+        .expect("485 applies again by hand");
+    assert_eq!(catalog(&pool).await, through, "485 is back");
     let kept: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tasks")
         .fetch_all(&pool)
         .await
