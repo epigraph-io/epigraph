@@ -1491,6 +1491,39 @@ async fn logout_does_not_wait_for_a_slow_revocation() {
     );
 }
 
+/// A sign-out does not wait for a refresh in flight either. The pair that
+/// refresh returns is the one revoked.
+#[tokio::test]
+async fn logout_does_not_wait_for_a_refresh_in_flight() {
+    let app = spawn_with(
+        &[
+            (ENV_CLIENT_ID, CLIENT_ID),
+            (ENV_UPSTREAM_TIMEOUT_MS, "30000"),
+        ],
+        Router::new().route("/bff/probe", get(probe)),
+    )
+    .await;
+    let past = Utc::now() - Duration::seconds(5);
+    let sid = app.state.sessions.create("a1".into(), "r1".into(), past);
+    mount_single_use_refresh(&app, StdDuration::from_secs(5)).await;
+    mount_revoke(&app, ResponseTemplate::new(200)).await;
+    abandon_request_mid_refresh(&app, &sid).await;
+
+    let res = post_logout(&app, Some(&sid), Some(ORIGIN)).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    assert_eq!(res.header_all("set-cookie").len(), 2, "cookies cleared");
+    assert!(app.state.sessions.get(&sid).is_none(), "signed out");
+    assert!(revoked(&app).await.is_empty(), "the refresh is not over");
+
+    // Waits for the revocation under way, which waits for the refresh.
+    settle_sessions(&app.state).await;
+    assert_eq!(
+        revoked(&app).await,
+        pairs(&[("r2", "refresh_token"), ("a2", "access_token")])
+    );
+    assert_eq!(token_calls(&app).await, 1, "r1 is presented once");
+}
+
 /// The process is told to stop while a sign-out's revocation is under way: it
 /// revokes both tokens before it is gone.
 #[tokio::test(flavor = "multi_thread")]
