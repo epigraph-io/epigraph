@@ -4,13 +4,22 @@
 //! place can be a key. These name the kind of error and the flag, never a value.
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{Command, Parser};
+use clap::{ArgMatches, Command, Parser};
 
 /// `C::parse()` with a usage error that repeats nothing from the command line.
 /// Help and version print as usual, and a usage error still exits with 2.
 #[must_use]
 pub fn parse_or_exit<C: Parser>() -> C {
-    C::try_parse().unwrap_or_else(|e| match e.kind() {
+    parse_with_matches_or_exit().0
+}
+
+/// [`parse_or_exit`], with the matches, which say where each value came from.
+#[must_use]
+pub fn parse_with_matches_or_exit<C: Parser>() -> (C, ArgMatches) {
+    let parsed = C::command()
+        .try_get_matches()
+        .and_then(|matches| Ok((C::from_arg_matches(&matches)?, matches)));
+    parsed.unwrap_or_else(|e| match e.kind() {
         ErrorKind::DisplayHelp
         | ErrorKind::DisplayVersion
         | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => e.exit(),

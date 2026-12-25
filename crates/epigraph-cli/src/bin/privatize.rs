@@ -25,18 +25,20 @@
 //!
 //! # Key material on the command line
 //!
-//! `--base-key-hex` is accepted for scripting and is the wrong way to do this
-//! in production: an argument is visible in `ps` and in a shell history.
-//! `--base-key-file` reads the same 32 bytes from a file; `reseal` takes its
-//! keys either way too (`--old-base-key-file`, `--new-base-key-file`).
-//! Neither is a KMS;
+//! `--base-key-file` reads a key from a file, in the format `epigraph-group`'s
+//! option of that name reads, or from standard input when the path is `-`;
+//! `reseal` has `--old-base-key-file` and `--new-base-key-file`. A key file that
+//! the group or every local user may read is used, with a warning on stderr.
+//! The `-hex` options still work and warn that they are deprecated: an argument
+//! is visible in `ps` and in a shell history. None of this is a KMS;
 //! §6.5.6's preferred custody is a KMS handle in
 //! `groups.properties->>'kms_key_ref'`, and wiring one is deployment-specific
 //! work this binary deliberately does not guess at.
 //!
 //! # Every key is given with its epoch
 //!
-//! `EPOCH=HEX` or `EPOCH=PATH`. The server says which epoch is active; only the
+//! `EPOCH=PATH` (`EPOCH=-` for standard input) or `EPOCH=HEX`. The server says
+//! which epoch is active; only the
 //! key holder knows which epoch a key belongs to. With both, a key is never used
 //! at another epoch than its own, whatever happens to the group in between: a
 //! ciphertext made with a retiring key and labelled with the new epoch would open
@@ -63,16 +65,22 @@
 //! the nullness rides inside the plaintext where the AAD authenticates it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::process::ExitCode;
 
 use base64::Engine as _;
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, Parser, Subcommand};
+use epigraph_cli::key_input::{is_stdin, read_key_file, warn_key_argument};
 use epigraph_crypto::{base_key_fingerprint, derive_epoch_key, EncryptedPayload};
 use epigraph_privacy::{
     decrypt_content, encrypt_content, encryptor::FieldTag, pad, unpad, PAD_BUCKETS,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// How stderr names this program.
+const PROGRAM: &str = "epigraph-privatize";
 
 /// The client half of the D4 seal ceremony.
 #[derive(Parser, Debug)]
@@ -97,6 +105,8 @@ enum Command {
         #[arg(long)]
         plan: Uuid,
         /// The group base key and its epoch, `EPOCH=HEX` (64 hex characters).
+        /// Deprecated: prefer `--base-key-file`, which keeps the key out of the
+        /// process list. The variable is not deprecated.
         #[arg(
             long,
             value_name = "EPOCH=HEX",
@@ -105,7 +115,8 @@ enum Command {
             conflicts_with = "base_key_file"
         )]
         base_key_hex: Option<String>,
-        /// The key's epoch and a file holding it as 64 hex characters.
+        /// The key's epoch and a file holding it as 64 hex characters; `EPOCH=-`
+        /// reads standard input.
         #[arg(long, value_name = "EPOCH=PATH")]
         base_key_file: Option<String>,
         /// The key's fingerprint, as `epigraph-group` printed it. Needed for the
@@ -120,6 +131,8 @@ enum Command {
         plan: Uuid,
         /// A base key the content was sealed under and its epoch, `EPOCH=HEX`.
         /// Repeat it, or separate with commas, for a plan sealed under several.
+        /// Deprecated: prefer `--base-key-file`, which keeps the key out of the
+        /// process list. The variable is not deprecated.
         #[arg(
             long,
             value_name = "EPOCH=HEX",
@@ -147,6 +160,8 @@ enum Command {
         /// A base key the content is sealed under now and its epoch, `EPOCH=HEX`.
         /// Repeat it, or separate with commas, when more than one epoch has
         /// retired since the plan was sealed.
+        /// Deprecated: prefer `--old-base-key-file`, which keeps the key out of the
+        /// process list. The variable is not deprecated.
         #[arg(
             long,
             value_name = "EPOCH=HEX",
@@ -160,6 +175,8 @@ enum Command {
         old_base_key_file: Vec<String>,
         /// The base key to re-seal under and its epoch, which must be the active
         /// one, `EPOCH=HEX`.
+        /// Deprecated: prefer `--new-base-key-file`, which keeps the key out of the
+        /// process list. The variable is not deprecated.
         #[arg(
             long,
             value_name = "EPOCH=HEX",
@@ -168,7 +185,8 @@ enum Command {
             conflicts_with = "new_base_key_file"
         )]
         new_base_key_hex: Option<String>,
-        /// That epoch and a file holding its base key.
+        /// That epoch and a file holding its base key; `EPOCH=-` reads standard
+        /// input.
         #[arg(long, value_name = "EPOCH=PATH")]
         new_base_key_file: Option<String>,
         /// The new key's fingerprint, as `epigraph-group` printed it. Needed for
@@ -324,7 +342,14 @@ struct CommitResponse {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli: Cli = epigraph_cli::quiet_args::parse_or_exit();
+    let (cli, matches): (Cli, _) = epigraph_cli::quiet_args::parse_with_matches_or_exit();
+    for flag in keys_on_the_command_line(&matches) {
+        warn_key_argument(
+            PROGRAM,
+            &format!("--{flag}-hex"),
+            &format!("--{flag}-file EPOCH=PATH, or --{flag}-file EPOCH=- for standard input"),
+        );
+    }
     match run(cli).await {
         Ok(report) => {
             println!("{report}");
@@ -369,6 +394,7 @@ async fn run(cli: Cli) -> Result<String, String> {
             base_key_hex,
             base_key_file,
         } => {
+            one_reads_stdin(&base_key_file)?;
             let keys = opening_keys("base-key", &base_key_hex, &base_key_file)?;
             let (claims, already) = unseal_plan(&ctx, plan, &keys).await?;
             Ok(format!(
@@ -383,6 +409,7 @@ async fn run(cli: Cli) -> Result<String, String> {
             new_base_key_file,
             first_use,
         } => {
+            one_reads_stdin(old_base_key_file.iter().chain(&new_base_key_file))?;
             let old = opening_keys("old-base-key", &old_base_key_hex, &old_base_key_file)?;
             let new = sealing_key(
                 "new-base-key",
@@ -1116,6 +1143,39 @@ impl EpochKey {
     }
 }
 
+/// The key options, without `-hex`, whose value was typed on the command line.
+/// One from the option's variable is not: that is not in the process list.
+fn keys_on_the_command_line(matches: &ArgMatches) -> Vec<&'static str> {
+    let Some((_, given)) = matches.subcommand() else {
+        return Vec::new();
+    };
+    ["base-key", "old-base-key", "new-base-key"]
+        .into_iter()
+        .filter(|flag| {
+            let id = format!("{}_hex", flag.replace('-', "_"));
+            given.ids().any(|known| known.as_str() == id)
+                && given.value_source(&id) == Some(ValueSource::CommandLine)
+        })
+        .collect()
+}
+
+/// Refuse two keys from standard input, which holds one.
+fn one_reads_stdin<'a>(files: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
+    let from_stdin = files
+        .into_iter()
+        .filter(|f| {
+            f.split_once('=')
+                .is_some_and(|(_, path)| is_stdin(Path::new(path)))
+        })
+        .count();
+    if from_stdin > 1 {
+        return Err(
+            "two keys cannot both read standard input; give all but one a file".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// The base keys that open content, by epoch.
 type Keyring = BTreeMap<u32, [u8; 32]>;
 
@@ -1155,8 +1215,8 @@ fn opening_keys(flag: &str, hex_args: &[String], files: &[String]) -> Result<Key
 
 fn no_key(flag: &str) -> String {
     format!(
-        "supply the group base key and its epoch with --{flag}-hex EPOCH=HEX or --{flag}-file \
-         EPOCH=PATH. The server does not have it and cannot supply it"
+        "supply the group base key and its epoch with --{flag}-file EPOCH=PATH, or EPOCH=- for \
+         standard input. The server does not have it and cannot supply it"
     )
 }
 
@@ -1172,8 +1232,14 @@ fn key_from_file(flag: &str, arg: &str) -> Result<EpochKey, String> {
     let flag = format!("--{flag}-file");
     let (epoch, path) = split_epoch(&flag, "PATH", arg)?;
     // The path is not repeated: a key given to the wrong flag arrives here as one.
-    let contents = std::fs::read_to_string(path)
-        .map_err(|e| format!("the file {flag} names could not be read: {e}"))?;
+    let path = Path::new(path);
+    let contents = read_key_file(PROGRAM, &flag, path).map_err(|e| {
+        if is_stdin(path) {
+            format!("reading {flag} from standard input: {e}")
+        } else {
+            format!("the file {flag} names could not be read: {e}")
+        }
+    })?;
     Ok(EpochKey {
         epoch,
         base_key: parse_base_key(&flag, &contents)?,
@@ -1281,7 +1347,7 @@ mod tests {
         assert_eq!((key.epoch, key.base_key), (3, [0xab; 32]));
         let missing = sealing_key("base-key", None, None).err().unwrap();
         assert!(
-            missing.contains("--base-key-hex") && missing.contains("--base-key-file"),
+            missing.contains("--base-key-file") && !missing.contains("--base-key-hex"),
             "{missing}"
         );
         assert!(sealing_key("base-key", Some(&hex), Some(&file)).is_err());

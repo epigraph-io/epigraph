@@ -506,9 +506,9 @@ impl LlmProvider for AnthropicClient {
         }
 
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let said = epigraph_embeddings::refusal::describe(self.name(), response).await;
             return Err(LlmError::RequestFailed {
-                message: format!("API returned HTTP {status}: {body}"),
+                message: format!("HTTP {status}: {said}"),
             });
         }
 
@@ -533,6 +533,13 @@ impl LlmProvider for AnthropicClient {
             });
         }
 
+        // An answer that cannot be used is described, not quoted: a model can
+        // repeat the prompt.
+        let stop_reason = resp_json["stop_reason"]
+            .as_str()
+            .and_then(epigraph_embeddings::refusal::identifier)
+            .unwrap_or("unknown");
+
         // Extract the answer by block type, never by position: a model that
         // thinks without being asked (`DEFAULT_MODEL` always does) may put
         // `thinking` blocks before the `text` block.
@@ -542,8 +549,7 @@ impl LlmProvider for AnthropicClient {
             .and_then(|block| block["text"].as_str())
             .ok_or_else(|| LlmError::MalformedResponse {
                 message: format!(
-                    "No text content in Anthropic response (stop_reason {})",
-                    resp_json["stop_reason"]
+                    "No text content in Anthropic response (stop_reason {stop_reason})"
                 ),
             })?;
 
@@ -552,8 +558,9 @@ impl LlmProvider for AnthropicClient {
 
         serde_json::from_str(&json_str).map_err(|e| LlmError::MalformedResponse {
             message: format!(
-                "Failed to parse JSON from LLM response (stop_reason {}): {e}. Raw text: {json_str}",
-                resp_json["stop_reason"]
+                "Failed to parse JSON from LLM response (stop_reason {stop_reason}): {e}; answer of {} \
+                 bytes not shown",
+                text.len()
             ),
         })
     }
@@ -981,10 +988,18 @@ mod tests {
         /// Serve `body` as the 200 answer to one `POST /v1/messages` and
         /// return what `complete_json` makes of it.
         async fn complete_against(body: serde_json::Value) -> Result<serde_json::Value, LlmError> {
+            complete_against_status(200, body).await
+        }
+
+        /// [`complete_against`] with `status` as the answer's HTTP status.
+        async fn complete_against_status(
+            status: u16,
+            body: serde_json::Value,
+        ) -> Result<serde_json::Value, LlmError> {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/messages"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -992,6 +1007,72 @@ mod tests {
                 .unwrap()
                 .with_base_url(&server.uri());
             client.complete_json("prompt").await
+        }
+
+        /// The API answers with the prompt it was sent: as an error body, as
+        /// answer text that is not JSON, and as a stop reason. The error names
+        /// what an operator needs and holds none of the prompt.
+        #[tokio::test]
+        async fn an_echoed_prompt_is_in_no_error() {
+            const PROMPT: &str = "quokka prompt 5d1e";
+            let text = |s: &str| serde_json::json!([{"type": "text", "text": s}]);
+            let error = serde_json::json!({"error": {"message": PROMPT}});
+            let length = format!("body of {} bytes not shown", error.to_string().len());
+            for (status, body, wanted) in [
+                (
+                    400,
+                    error,
+                    vec!["HTTP 400", "anthropic", "Bad Request", "req_7f", &length],
+                ),
+                (
+                    200,
+                    messages_response("end_turn", text(PROMPT)),
+                    vec!["end_turn", "answer of 18 bytes not shown"],
+                ),
+                (
+                    200,
+                    messages_response(PROMPT, serde_json::json!([])),
+                    vec!["stop_reason unknown"],
+                ),
+            ] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(
+                        ResponseTemplate::new(status)
+                            .insert_header("request-id", "req_7f")
+                            .set_body_json(body),
+                    )
+                    .mount(&server)
+                    .await;
+                let client = AnthropicClient::new("test-key".to_string(), Some("m".to_string()))
+                    .unwrap()
+                    .with_base_url(&server.uri());
+                let err = client.complete_json(PROMPT).await.unwrap_err();
+                let said = format!("{err}\n{err:?}");
+                assert!(!said.contains("quokka"), "{said}");
+                for part in wanted {
+                    assert!(said.contains(part), "{part}: {said}");
+                }
+            }
+        }
+
+        /// Scripts that watch a run match the status with its standard reason:
+        /// a refused sign-in reads `HTTP 401 Unauthorized`. A 429 is the rate
+        /// limit error, which the callers retry, and has its own words.
+        #[tokio::test]
+        async fn a_refused_sign_in_and_a_rate_limit_keep_their_words() {
+            for (status, wanted) in [
+                (401, "LLM API request failed: HTTP 401 Unauthorized: "),
+                (429, "LLM rate limited, retry after 60s"),
+            ] {
+                let body = serde_json::json!({"error": {"message": "quokka"}});
+                let said = complete_against_status(status, body)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(said.starts_with(wanted), "{said}");
+                assert!(!said.contains("quokka"), "{said}");
+            }
         }
 
         fn messages_response(stop_reason: &str, content: serde_json::Value) -> serde_json::Value {

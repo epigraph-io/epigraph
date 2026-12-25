@@ -51,6 +51,8 @@ epigraph-db = { workspace = true, features = ["test-support"] }
 # `llm::tests::messages_api`: a local mock of the Anthropic Messages API (the
 # version epigraph-api and epigraph-cli already use).
 wiremock = "0.6"
+# `embed::tests`: what the best-effort embed logs (as epigraph-api and epigraph-mcp).
+tracing-test = { version = "0.2", features = ["no-env-filter"] }
 
 [features]
 # `Ctx::seed_agent_id_for_tests`: lets a test fill the resolved-agent cell

@@ -4,6 +4,7 @@
 //! reused by both the original global-join CLI and the new candidates-table
 //! library entry point.
 
+use crate::enrichment::llm_client::typed_answer;
 use crate::rerank::candidates::{
     CandidatePair, DiscardReason, DiscardedEntry, ValidationResult, VALID_RELATIONSHIPS,
 };
@@ -92,32 +93,44 @@ pub(crate) fn truncate(s: &str, max_len: usize) -> String {
 pub(crate) struct ParsedBatch {
     pub results: Vec<ValidationResult>,
     pub discards: Vec<DiscardedEntry>,
+    /// One line per discard, for the operator: what was wrong, where, and how
+    /// long the refused text was. Never the text, which the model wrote.
+    pub warnings: Vec<String>,
 }
 
 /// Parse and validate the LLM's JSON response into `ValidationResult`s,
-/// recording why each rejected entry was dropped.
+/// recording why each rejected entry was dropped and printing it on stderr.
 pub(crate) fn parse_validation_response(
     json: &serde_json::Value,
     batch_size: usize,
 ) -> ParsedBatch {
+    let parsed = read_validation_response(json, batch_size);
+    for warning in &parsed.warnings {
+        eprintln!("  WARNING: {warning}");
+    }
+    parsed
+}
+
+fn read_validation_response(json: &serde_json::Value, batch_size: usize) -> ParsedBatch {
     let arr = match json.as_array() {
         Some(a) => a,
         None => {
-            eprintln!("  WARNING: LLM response is not a JSON array");
             return ParsedBatch {
                 results: Vec::new(),
                 discards: vec![DiscardedEntry {
                     pair_index: None,
                     reason: DiscardReason::ResponseNotArray,
                 }],
+                warnings: vec!["LLM response is not a JSON array".to_string()],
             };
         }
     };
 
     let mut results = Vec::new();
     let mut discards = Vec::new();
-    for item in arr {
-        let parsed: ValidationResult = match serde_json::from_value(item.clone()) {
+    let mut warnings = Vec::new();
+    for (position, item) in arr.iter().enumerate() {
+        let parsed: ValidationResult = match typed_answer(item.clone()) {
             Ok(v) => v,
             Err(e) => {
                 // Read `pair_index` straight off the raw entry: deserialization
@@ -138,7 +151,7 @@ pub(crate) fn parse_validation_response(
                     .and_then(|v| v.as_u64())
                     .map(|v| v as usize)
                     .filter(|i| *i < batch_size);
-                eprintln!("  WARNING: Failed to parse validation item: {e}");
+                warnings.push(format!("validation item {position}: {e}"));
                 discards.push(DiscardedEntry {
                     pair_index,
                     reason: if pair_index.is_some() {
@@ -153,10 +166,10 @@ pub(crate) fn parse_validation_response(
 
         // Bounds check
         if parsed.pair_index >= batch_size {
-            eprintln!(
-                "  WARNING: pair_index {} out of bounds (batch size {})",
+            warnings.push(format!(
+                "pair_index {} out of bounds (batch size {})",
                 parsed.pair_index, batch_size
-            );
+            ));
             discards.push(DiscardedEntry {
                 pair_index: Some(parsed.pair_index),
                 reason: DiscardReason::PairIndexOutOfBounds,
@@ -168,10 +181,11 @@ pub(crate) fn parse_validation_response(
         if parsed.valid {
             if let Some(ref rel) = parsed.relationship {
                 if !VALID_RELATIONSHIPS.contains(&rel.as_str()) {
-                    eprintln!(
-                        "  WARNING: pair {}: invalid relationship '{}', skipping",
-                        parsed.pair_index, rel
-                    );
+                    warnings.push(format!(
+                        "pair {}: invalid relationship ({} bytes, not shown), skipping",
+                        parsed.pair_index,
+                        rel.len()
+                    ));
                     discards.push(DiscardedEntry {
                         pair_index: Some(parsed.pair_index),
                         reason: DiscardReason::RelationshipOutOfVocabulary,
@@ -181,10 +195,10 @@ pub(crate) fn parse_validation_response(
             }
             if let Some(strength) = parsed.strength {
                 if !(0.3..=1.0).contains(&strength) {
-                    eprintln!(
-                        "  WARNING: pair {}: strength {:.2} out of [0.3, 1.0], skipping",
+                    warnings.push(format!(
+                        "pair {}: strength {:.2} out of [0.3, 1.0], skipping",
                         parsed.pair_index, strength
-                    );
+                    ));
                     discards.push(DiscardedEntry {
                         pair_index: Some(parsed.pair_index),
                         reason: DiscardReason::StrengthOutOfRange,
@@ -197,7 +211,11 @@ pub(crate) fn parse_validation_response(
         results.push(parsed);
     }
 
-    ParsedBatch { results, discards }
+    ParsedBatch {
+        results,
+        discards,
+        warnings,
+    }
 }
 
 // =============================================================================
@@ -353,6 +371,32 @@ mod tests {
         assert!(results[0].valid);
         assert_eq!(results[0].relationship.as_deref(), Some("supports"));
         assert!((results[0].strength.unwrap() - 0.75).abs() < f64::EPSILON);
+    }
+
+    /// The warnings are printed, and a model can answer with the claims it was
+    /// shown.
+    #[test]
+    fn a_warning_sizes_a_refused_answer_and_does_not_quote_it() {
+        let item = serde_json::json!({
+            "pair_index": 0, "valid": "quokka\nclaim", "rationale": ""
+        });
+        let bytes = item.to_string().len();
+        let json = serde_json::json!([
+            item,
+            {"pair_index": 1, "valid": true, "relationship": "quokka\nlink", "rationale": ""},
+        ]);
+        let parsed = read_validation_response(&json, 2);
+        assert_eq!(parsed.discards.len(), 2);
+        assert_eq!(
+            parsed.warnings,
+            [
+                format!(
+                    "validation item 0: the answer does not have the expected fields \
+                     ({bytes} bytes, not shown)"
+                ),
+                "pair 1: invalid relationship (11 bytes, not shown), skipping".to_string(),
+            ]
+        );
     }
 
     #[test]

@@ -49,6 +49,7 @@ pub mod evidence_type_backfill;
 pub mod hypothesis_fold_census;
 #[cfg(feature = "db")]
 pub mod k10_retro;
+pub mod key_input;
 #[cfg(feature = "genai")]
 pub mod matching_client;
 #[cfg(feature = "db")]

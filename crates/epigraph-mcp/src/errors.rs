@@ -403,7 +403,8 @@ where
 ///   (the reference extension's `internal_error` formats `e` into the
 ///   message), and this server keeps that text from every caller
 ///   ([`internal_error`]). The caller is told which extension failed; the
-///   downstream's message goes to the server log ([`internal_error_logged`]).
+///   server log has the downstream's code and the message's length
+///   ([`internal_error_logged`]), and the message is in the extension's log.
 ///   The operator ruled redaction over pass-through on 2026-11-16.
 /// - The extension could not be reached, or did not answer in time: a designed
 ///   message naming the extension and what happened, so "the tool is down"
@@ -420,23 +421,25 @@ pub fn federated_call_error(
     e: crate::federation::client::FederationError,
 ) -> McpError {
     use crate::federation::client::FederationError as F;
+    // Under this crate's name, which the default filter keeps: some of the
+    // messages below send the caller's operator to the server log.
+    const TARGET: &str = "epigraph_mcp::federation";
     let (kind, message) = match e {
         F::Downstream(downstream) if downstream.code == ErrorCode::INTERNAL_ERROR => {
             return internal_error_logged(
                 format!(
                     "`{tool}` failed with an internal error in extension `{extension}`; the \
-                     detail is in the server log"
+                     detail is in the extension's log"
                 ),
                 format_args!(
-                    "federated extension `{extension}` answered `{tool}` with an internal \
-                     error: {}",
-                    downstream.message
+                    "`{extension}`, called for `{tool}`: {}",
+                    crate::federation::client::described_answer(&downstream)
                 ),
             );
         }
         F::Downstream(downstream) => {
             tracing::info!(
-                target: "mcp.federation",
+                target: TARGET,
                 extension,
                 tool,
                 code = downstream.code.0,
@@ -445,7 +448,7 @@ pub fn federated_call_error(
             return downstream;
         }
         F::CallTimeout { timeout, .. } => {
-            tracing::warn!(target: "mcp.federation", extension, tool, ?timeout, "federated call timed out");
+            tracing::warn!(target: TARGET, extension, tool, ?timeout, "federated call timed out");
             let message = format!(
                 "extension `{extension}` did not answer `{tool}` within {}s; the gateway \
                  abandoned the call. It may still have run in the extension, so check before \
@@ -457,7 +460,7 @@ pub fn federated_call_error(
             (McpErrorKind::Internal, message)
         }
         ref unreachable @ (F::Timeout(..) | F::Connect { .. }) => {
-            tracing::warn!(target: "mcp.federation", extension, tool, detail = %unreachable, "federated call could not reach the extension");
+            tracing::warn!(target: TARGET, extension, tool, detail = %unreachable, "federated call could not reach the extension");
             (
                 McpErrorKind::Unavailable,
                 format!(
@@ -467,7 +470,7 @@ pub fn federated_call_error(
             )
         }
         F::Exchange(ref detail) => {
-            tracing::warn!(target: "mcp.federation", extension, tool, detail = %detail, "federated call refused: no extension token");
+            tracing::warn!(target: TARGET, extension, tool, detail = %detail, "federated call refused: no extension token");
             (
                 McpErrorKind::Internal,
                 format!(
@@ -477,7 +480,7 @@ pub fn federated_call_error(
             )
         }
         F::Request(ref detail) => {
-            tracing::error!(target: "mcp.federation", extension, tool, detail = %detail, "federated call failed");
+            tracing::error!(target: TARGET, extension, tool, detail = %detail, "federated call failed");
             (
                 McpErrorKind::Internal,
                 format!(

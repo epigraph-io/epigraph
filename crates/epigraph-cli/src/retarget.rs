@@ -260,13 +260,13 @@ fn parse_one_verdict(val: &Value, n_atoms: usize) -> Result<RetargetVerdict, Str
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
             "whole" => Ok(RetargetVerdict::Whole),
             "unclear" => Ok(RetargetVerdict::Unclear),
-            other => Err(format!("unknown verdict string {other:?}")),
+            other => Err(format!("unknown verdict string of {} bytes", other.len())),
         },
         Value::Object(m) => {
             if m.len() != 1 {
                 return Err(format!(
-                    "object answer must have exactly the key \"atoms\", got {:?}",
-                    m.keys().collect::<Vec<_>>()
+                    "object answer must have exactly the key \"atoms\", got {} keys",
+                    m.len()
                 ));
             }
             let Some(Value::Array(arr)) = m.get("atoms") else {
@@ -278,7 +278,7 @@ fn parse_one_verdict(val: &Value, n_atoms: usize) -> Result<RetargetVerdict, Str
             let mut picked = Vec::with_capacity(arr.len());
             for v in arr {
                 let Some(i) = v.as_u64() else {
-                    return Err(format!("atom index {v} is not a non-negative integer"));
+                    return Err("an atom index is not a non-negative integer".to_string());
                 };
                 let i = usize::try_from(i).map_err(|_| format!("atom index {i} overflows"))?;
                 if i >= n_atoms {
@@ -292,7 +292,9 @@ fn parse_one_verdict(val: &Value, n_atoms: usize) -> Result<RetargetVerdict, Str
             picked.sort_unstable();
             Ok(RetargetVerdict::Atoms(picked))
         }
-        other => Err(format!("unsupported answer shape {other}")),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
+            Err("the answer is neither a string nor an object".to_string())
+        }
     }
 }
 
@@ -1332,6 +1334,23 @@ mod tests {
         let out = parse_retarget_response(raw, &counts);
         for i in 0..7 {
             assert!(out[&i].is_err(), "item {i} must be rejected: {:?}", out[&i]);
+        }
+    }
+
+    /// The reasons are printed and kept in the manifest, and a model can answer
+    /// with the claims it was shown.
+    #[test]
+    fn a_rejection_does_not_quote_the_answer() {
+        let raw = r#"{
+            "0": "quokka",
+            "1": {"quokka": 1, "atoms": [0]},
+            "2": {"atoms": ["quokka"]},
+            "3": ["quokka"]
+        }"#;
+        let out = parse_retarget_response(raw, &[2; 4]);
+        for i in 0..4 {
+            let err = out[&i].as_ref().unwrap_err();
+            assert!(!err.contains("quokka"), "item {i}: {err}");
         }
     }
 

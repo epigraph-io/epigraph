@@ -115,6 +115,26 @@ fn default_filter_keeps_tenancy_boot_line_and_hides_debug() {
     assert!(!out.contains("HIDDEN-OWN-DEBUG"), "{out}");
 }
 
+/// A failed federated call tells its caller that the detail is in the server
+/// log, so the default filter keeps that line.
+#[test]
+fn default_filter_keeps_the_detail_a_federated_caller_is_sent_to() {
+    use epigraph_mcp::errors::federated_call_error;
+    use epigraph_mcp::federation::client::FederationError;
+    let mut answer = None;
+    let out = captured(None, false, || {
+        let failure = FederationError::Request("transport closed 7f3a".to_string());
+        answer = Some(federated_call_error("ext", "ext_tool", failure));
+    });
+    let answer = answer.expect("the closure ran").message;
+    assert!(
+        answer.contains("the detail is in the server log"),
+        "{answer}"
+    );
+    assert!(out.contains("transport closed 7f3a"), "{out:?}");
+    assert!(out.contains("ext_tool"), "{out:?}");
+}
+
 /// The positive `KEEP-TENANCY-BOOT` assertion is what this test pins. A
 /// lossy fallback (an empty filter) would drop that INFO line. The `SECRET-`
 /// check is belt and braces: the default filter excludes rmcp with or

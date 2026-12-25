@@ -278,8 +278,11 @@ fn envelope_result(stdout: &str) -> Result<String, BackendError> {
         .trim()
         .to_string();
     if v.get("is_error").and_then(serde_json::Value::as_bool) == Some(true) {
-        let head: String = result.chars().take(200).collect();
-        return Err(BackendError(format!("the CLI reported an error: {head}")));
+        // Described, not quoted: the text can repeat the prompt.
+        return Err(BackendError(format!(
+            "the CLI reported an error ({} bytes of text not shown)",
+            result.len()
+        )));
     }
     if result.is_empty() {
         return Err(BackendError("the CLI returned an empty result".into()));
@@ -593,6 +596,19 @@ mod tests {
                 "{body}"
             );
         }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The CLI's error text can repeat the prompt.
+    #[test]
+    fn an_error_envelope_is_sized_and_not_quoted() {
+        let d = dir();
+        let p = stub(&d, r#"echo '{"is_error":true,"result":"quokka prompt"}'"#);
+        let err = backend(&d, p, Duration::from_secs(10))
+            .complete("quokka prompt")
+            .unwrap_err();
+        assert!(err.0.contains("(13 bytes of text not shown)"), "{err:?}");
+        assert!(!err.0.contains("quokka"), "{err:?}");
         let _ = std::fs::remove_dir_all(d);
     }
 
