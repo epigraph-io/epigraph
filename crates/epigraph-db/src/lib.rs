@@ -189,7 +189,6 @@ pub use repos::{
     SupersedeEdgeMigration, SupersedeTool, SweepCandidate, TeamAuthority, TeamAuthorityOutcome,
     TenancyPrecondition, ThemeMemberRow, ThemeSummaryRow, TraceProvenanceStep, TripleRepository,
     TripleRow, UnmarkedDuplicate, WebhookSubscriptionRepository, WebhookSubscriptionRow,
-    TEXT_LOCK_HOLDER,
     WorkflowExecutionRepository, WorkflowExecutionRow, WorkflowGoalEmbeddingHit, WorkflowListRow,
     WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository, WorkflowRunRepository,
     WorkflowRunRow, DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING,
@@ -197,6 +196,7 @@ pub use repos::{
     NOT_EMBED_OPTED_OUT_PLAN_CLAIM, PRUNABLE_EVENT_TYPES, RESERVED_EDGE_PROPERTIES,
     RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
     SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
+    TEXT_LOCK_HOLDER,
 };
 pub use repos::{
     create_ingest_author_edge_if_absent_conn, AuthorRecord, IngestAuthorRepository,
