@@ -1114,8 +1114,10 @@ const MOVER_COLUMNS: &str = "id, source_id, target_id, relationship, visibility,
 /// execution ran against that version (backlog 4cca5b35).
 ///
 /// A supersession of a workflow STEP also leaves on it, in either direction,
-/// the execution records stored as claims: every edge whose other endpoint is
-/// a claim labelled with one of [`EXECUTION_RECORD_CLAIM_LABELS`], and every
+/// every edge to or from an `experiment`
+/// ([`STEP_EXECUTION_RECORD_ENDPOINT_TYPES`]) and the execution records stored
+/// as claims: every edge whose other endpoint is a claim labelled with one of
+/// [`EXECUTION_RECORD_CLAIM_LABELS`], and every
 /// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`] edge.
 ///
 /// Neither direction moves an edge onto the replacement when a live edge
@@ -1224,18 +1226,20 @@ async fn migrate_superseded_edges(
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+    // Experiments, and execution records stored as claims, stay on the STEP
+    // they ran (see `EXECUTION_RECORD_CLAIM_LABELS`). Read before the re-points
+    // below, which can move the `executes` edge that marks the step.
+    let steps = retired_steps(&mut *conn, &[old_uuid], chain).await?;
+    let (record_labels, record_relationships, step_record_types) =
+        step_record_sets(!steps.is_empty());
+
     // An execution record stays on the claim version it executed, in every
     // supersession (see the constant's doc).
     let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
         .iter()
         .map(|s| (*s).to_string())
+        .chain(step_record_types)
         .collect();
-
-    // Execution records stored as claims stay on the STEP they ran (see
-    // `EXECUTION_RECORD_CLAIM_LABELS`). Read before the re-points below, which
-    // can move the `executes` edge that marks the step.
-    let steps = retired_steps(&mut *conn, &[old_uuid], chain).await?;
-    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
 
     // Migrate incoming edges: redirect edges pointing TO old claim to point
     // to new claim. `NOT (source_type = 'claim' AND source_id = ANY($10))` is

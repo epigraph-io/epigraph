@@ -1646,15 +1646,18 @@ async fn repair_marked_duplicate(
     // An execution record stays on the duplicate, the claim that was executed
     // (backlog 4cca5b35, as in `migrate_superseded_edges`): an edge to a run,
     // span or measured result, and, when the duplicate is a workflow step, an
-    // edge to an `actual` / `observation` claim or a `deviates_from`. The
-    // collision guards skip the claim-to-claim records too: an edge that never
-    // moves cannot collide, and retracting it would drop the record. Read
-    // before the re-points, which can move the step's `executes` edge.
+    // edge to an `experiment` or to an `actual` / `observation` claim, or a
+    // `deviates_from`. The collision guards skip the claim-to-claim records
+    // too: an edge that never moves cannot collide, and retracting it would
+    // drop the record. Read before the re-points, which can move the step's
+    // `executes` edge.
     let steps = retired_steps(&mut *conn, &[dup_uuid], &[canon_uuid]).await?;
-    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
+    let (record_labels, record_relationships, step_record_types) =
+        step_record_sets(!steps.is_empty());
     let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
         .iter()
         .map(|s| (*s).to_string())
+        .chain(step_record_types)
         .collect();
 
     // The act's identity edge, which keys this repair's revert record (a
