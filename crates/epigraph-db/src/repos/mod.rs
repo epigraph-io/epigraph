@@ -350,9 +350,9 @@ pub use workflow::{
     hierarchical_outcome_variance, validate_outcome_idempotency_key, validate_outcome_metrics,
     ExecutedClaim, FlatWorkflowClaim, FrozenPlanEdgeRow, FrozenPlanRead, FrozenPlanRow,
     HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
-    HierarchicalWorkflowRow, NewHierarchicalOutcomeReport, ReporterStanding, ResolvedStep,
-    ScoredHierarchicalWorkflowRow, WorkflowGoalEmbeddingHit, WorkflowListRow, WorkflowRecallResult,
-    WorkflowReferenceRow, WorkflowRepository,
+    HierarchicalWorkflowRow, NewHierarchicalOutcomeReport, PlanStructureEdgeRow, ReporterStanding,
+    ResolvedStep, ScoredHierarchicalWorkflowRow, WorkflowGoalEmbeddingHit, WorkflowListRow,
+    WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository,
 };
 
 // Privacy / encryption repositories

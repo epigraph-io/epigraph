@@ -14,6 +14,11 @@
 //! * it never guesses. An order that is not the only one the edges allow (a
 //!   fork, a break, a cycle, a step under two phases) is reported as
 //!   unresolved, with the reasons and no items at all;
+//! * a retracted `phase_follows` or `step_follows` edge never orders anything,
+//!   but one that says the opposite of the derived order makes the plan
+//!   unresolved. Steps are shared by the generations of one `canonical_name`,
+//!   so what is left after a retraction can be another generation's order. The
+//!   price is that a wrong pair, retracted on purpose, reads the same;
 //! * the operations of one step have no order edges among them. They are
 //!   listed under their step in claim-id order and marked
 //!   [`ReconstructedItem::order_established`]` = false`;
@@ -57,7 +62,7 @@ impl StructureKind {
     }
 }
 
-/// One structure edge in force between two readable members of the plan. The
+/// One structure edge between two readable members of the plan. The
 /// repository read names the member for a `decomposes_to` edge that an
 /// `evolve_step` moved onto a later version of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +70,8 @@ pub struct StructureEdge {
     pub source: Uuid,
     pub target: Uuid,
     pub kind: StructureKind,
+    /// Out of force. Such an edge orders nothing and can only contradict.
+    pub retracted: bool,
 }
 
 /// Why no order was derived. A class, never a claim id.
@@ -96,6 +103,9 @@ pub enum UnresolvedReason {
     StepOrderNotUnique,
     /// A `step_follows` pair runs from a later phase to an earlier one.
     StepOrderContradictsPhases,
+    /// A retracted `phase_follows` or `step_follows` pair says the opposite of
+    /// the order the edges in force give.
+    RetractedOrderContradicts,
 }
 
 /// One item of a [`ReconstructedPlan`]. It has no `plan_index`.
@@ -261,10 +271,15 @@ fn resolve(
     let mut children: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
     let mut phase_pairs = Vec::new();
     let mut step_pairs = Vec::new();
+    let mut retracted_pairs = Vec::new();
     for e in structure {
         let (Some(from), Some(to)) = (levels.get(&e.source), levels.get(&e.target)) else {
             continue; // not between two members
         };
+        if e.retracted {
+            retracted_pairs.push((e.source, e.target));
+            continue;
+        }
         match (e.kind, *from, *to) {
             (StructureKind::DecomposesTo, from, to) if to == from + 1 => {
                 parents.entry(e.target).or_default().insert(e.source);
@@ -278,8 +293,8 @@ fn resolve(
         }
     }
 
-    let [theses, phases, steps, operations] = &by_level;
     let parent_count = |id: &Uuid| parents.get(id).map_or(0, BTreeSet::len);
+    let [theses, phases, steps, operations] = &by_level;
     if theses.len() > 1 {
         reasons.insert(UnresolvedReason::SeveralTheses);
     }
@@ -327,6 +342,20 @@ fn resolve(
     }
     if !reasons.is_empty() {
         return Err(reasons);
+    }
+    let rank: HashMap<Uuid, usize> = phase_order
+        .iter()
+        .flat_map(|p| std::iter::once(p).chain(step_order.get(p).into_iter().flatten()))
+        .enumerate()
+        .map(|(i, id)| (*id, i))
+        .collect();
+    if retracted_pairs
+        .iter()
+        .any(|(a, b)| rank.get(a) > rank.get(b))
+    {
+        return Err(BTreeSet::from([
+            UnresolvedReason::RetractedOrderContradicts,
+        ]));
     }
 
     let item = |id: Uuid| {

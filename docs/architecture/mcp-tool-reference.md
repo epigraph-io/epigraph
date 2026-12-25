@@ -2002,8 +2002,14 @@ own structure edges. `phase_follows` orders the phases, `step_follows` the
 steps of a phase, and `decomposes_to` puts steps under phases and operations
 under steps. `evolve_step` moves a step's `decomposes_to` edges onto its new
 version; they are read as the frozen step's when the caller can read every
-version up to that one, and the item keeps the frozen text with `heads_diverged` set. A plan
-with even one indexed edge has no such field.
+version up to that one, and the item keeps the frozen text with
+`heads_diverged` set. A plan with even one indexed edge has no such field.
+
+A retracted `phase_follows` or `step_follows` pair never orders anything, but
+one that says the opposite of the derived order makes the plan unresolved
+(`retracted_order_contradicts`): the generations of one `canonical_name` share
+their steps, so what is left after a retraction can be another generation's
+order. A wrong pair that was retracted on purpose reads the same.
 
 | Field | Meaning |
 |---|---|
@@ -2015,9 +2021,9 @@ with even one indexed edge has no such field.
 The reasons are `hidden_items` (a counted target the caller cannot read; given
 alone), `repeated_claim`, `level_unknown`, `level_mismatch`, `several_theses`,
 `no_phase`, `missing_parent`, `several_parents`, `phase_order_not_unique`,
-`step_order_not_unique` and `step_order_contradicts_phases`. They never name a
-claim. They describe the items the caller can read, so another reader of the
-same plan can get another answer.
+`step_order_not_unique`, `step_order_contradicts_phases` and
+`retracted_order_contradicts`. They never name a claim. They describe the items
+the caller can read, so another reader of the same plan can get another answer.
 
 A reconstructed order is not the frozen plan. It has no digest to pin, and it
 does not prove the plan complete: an item whose edge the caller cannot see is

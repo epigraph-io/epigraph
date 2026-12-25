@@ -75,6 +75,14 @@ fn pair(source: u128, target: u128, kind: StructureKind) -> StructureEdge {
         source: id(source),
         target: id(target),
         kind,
+        retracted: false,
+    }
+}
+
+fn withdrawn(source: u128, target: u128, kind: StructureKind) -> StructureEdge {
+    StructureEdge {
+        retracted: true,
+        ..pair(source, target, kind)
     }
 }
 
@@ -269,6 +277,30 @@ fn an_order_the_edges_do_not_fix_is_reported_and_nothing_is_listed() {
             with(&[pair(P2, P2, P)]),
             R::PhaseOrderNotUnique,
         ),
+        (
+            "a retracted pair against the order of a phase",
+            with(&[withdrawn(S3, S1, S)]),
+            R::RetractedOrderContradicts,
+        ),
+        (
+            "a retracted pair against the order of the phases",
+            with(&[withdrawn(P2, P1, P)]),
+            R::RetractedOrderContradicts,
+        ),
+        (
+            "a retracted pair from a later phase's step to an earlier one's",
+            with(&[withdrawn(S4, S1, S)]),
+            R::RetractedOrderContradicts,
+        ),
+        (
+            "a retracted pair does not fill a break",
+            {
+                let mut s = without(&[pair(S2, S3, S)]);
+                s.push(withdrawn(S2, S3, S));
+                s
+            },
+            R::StepOrderNotUnique,
+        ),
     ];
     for (name, structure, want) in cases {
         let r = read(edges(), structure);
@@ -281,6 +313,19 @@ fn an_order_the_edges_do_not_fix_is_reported_and_nothing_is_listed() {
 fn a_step_pair_across_phases_that_agrees_with_them_is_accepted() {
     let r = read(edges(), with(&[pair(S3, S4, S)]));
     assert!(r.resolved, "{:?}", r.unresolved_reasons);
+}
+
+#[test]
+fn a_retracted_pair_that_agrees_with_the_order_changes_nothing() {
+    let agreeing = [
+        withdrawn(S1, S3, S),
+        withdrawn(S1, S2, S),
+        withdrawn(S3, S4, S),
+        withdrawn(P1, P2, P),
+    ];
+    let r = read(edges(), with(&agreeing));
+    assert_eq!(r, read(edges(), structure()));
+    assert!(r.resolved);
 }
 
 #[test]

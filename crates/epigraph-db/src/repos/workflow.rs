@@ -4215,15 +4215,17 @@ impl WorkflowRepository {
         Ok(Self::order_by_step_follows(&steps, &follows))
     }
 
-    /// The `(source, target, relationship)` of every `decomposes_to`,
-    /// `step_follows` and `phase_follows` edge between two of `members` that
-    /// `viewer` can see. `members` are the plan's targets the viewer can read,
-    /// so no unreadable claim's id goes in or comes out.
+    /// The `decomposes_to`, `step_follows` and `phase_follows` edges between
+    /// two of `members` that `viewer` can see. `members` are the plan's targets
+    /// the viewer can read, so no unreadable claim's id goes in or comes out.
     ///
-    /// Only edges in force: this read ESTABLISHES an order for a plan with no
-    /// stored one, and a retracted edge is a withdrawn statement. That differs
-    /// from the plan-order readers' walk, which also reads retracted
-    /// `step_follows` pairs.
+    /// This read ESTABLISHES an order for a plan with no stored one, so:
+    /// * a `decomposes_to` edge counts only in force;
+    /// * a chain edge out of force is returned with `retracted` set. It is a
+    ///   withdrawn statement and must not order anything, but members are
+    ///   shared with other generations, so the caller compares it with the
+    ///   order it derives. The plan-order readers' walk differs: it follows
+    ///   retracted `step_follows` pairs.
     ///
     /// # An evolved step
     ///
@@ -4243,7 +4245,7 @@ impl WorkflowRepository {
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         members: &[Uuid],
-    ) -> Result<Vec<(Uuid, Uuid, String)>, DbError> {
+    ) -> Result<Vec<PlanStructureEdgeRow>, DbError> {
         let sql = viewer.splice(
             "WITH RECURSIVE later(id, member) AS ( \
                SELECT c.id, c.id FROM claims c \
@@ -4278,17 +4280,19 @@ impl WorkflowRepository {
             .collect();
 
         let sql = viewer.splice(
-            "SELECT e.source_id, e.target_id, e.relationship FROM edges e \
+            "SELECT e.source_id, e.target_id, e.relationship, \
+                    COALESCE(e.valid_to <= now(), false) AS retracted \
+             FROM edges e \
              WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
                AND ((e.relationship = 'decomposes_to' \
+                     AND (e.valid_to IS NULL OR e.valid_to > now()) \
                      AND e.source_id = ANY($1) AND e.target_id = ANY($1)) \
                  OR (e.relationship IN ('step_follows', 'phase_follows') \
                      AND e.source_id = ANY($2) AND e.target_id = ANY($2))) \
-               AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */",
             3,
         );
-        let mut q = sqlx::query_as::<_, (Uuid, Uuid, String)>(&sql)
+        let mut q = sqlx::query_as::<_, PlanStructureEdgeRow>(&sql)
             .bind(&ends)
             .bind(members);
         if let Some(g) = viewer.group_bind() {
@@ -4298,7 +4302,13 @@ impl WorkflowRepository {
         Ok(q.fetch_all(&mut *conn)
             .await?
             .into_iter()
-            .filter_map(|(source, target, rel)| Some((member(&source)?, member(&target)?, rel)))
+            .filter_map(|e| {
+                Some(PlanStructureEdgeRow {
+                    source_id: member(&e.source_id)?,
+                    target_id: member(&e.target_id)?,
+                    ..e
+                })
+            })
             .collect())
     }
 }
@@ -4324,6 +4334,18 @@ pub fn lineage_heads_in(rows: &[HierarchicalWorkflowRow]) -> HashMap<String, (Uu
         }
     }
     heads
+}
+
+/// One edge of [`WorkflowRepository::plan_structure_edges`], between members
+/// of the plan.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PlanStructureEdgeRow {
+    pub source_id: Uuid,
+    pub target_id: Uuid,
+    /// `decomposes_to`, `step_follows` or `phase_follows`.
+    pub relationship: String,
+    /// Out of force. Never true of a `decomposes_to` edge.
+    pub retracted: bool,
 }
 
 /// The `workflows` row of [`WorkflowRepository::frozen_plan`].

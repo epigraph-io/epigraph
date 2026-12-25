@@ -67,11 +67,12 @@ pub async fn frozen_plan(
         WorkflowRepository::plan_structure_edges(conn, viewer, &members)
             .await?
             .into_iter()
-            .filter_map(|(source, target, relationship)| {
-                StructureKind::from_relationship(&relationship).map(|kind| StructureEdge {
-                    source,
-                    target,
+            .filter_map(|e| {
+                StructureKind::from_relationship(&e.relationship).map(|kind| StructureEdge {
+                    source: e.source_id,
+                    target: e.target_id,
                     kind,
+                    retracted: e.retracted,
                 })
             })
             .collect()

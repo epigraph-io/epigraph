@@ -1507,7 +1507,9 @@ fn reconstructed(p: &Value) -> &Value {
 /// A member reads the order from the structure edges the real ingest wrote:
 /// the vectors' order, except that the two operations of step 1.1 are marked
 /// as not ordered. A second successor of a step makes the order ambiguous and
-/// the read lists nothing; a retracted structure edge does not count.
+/// the read lists nothing. Once that pair is retracted the rest has one order
+/// again, and the read still lists nothing: the retracted pair contradicts it,
+/// and nothing says whether it was wrong or another generation's.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_plan_without_plan_index_is_read_from_its_structure(pool: PgPool) {
     let w = private_workflow(&pool).await;
@@ -1567,7 +1569,70 @@ async fn a_plan_without_plan_index_is_read_from_its_structure(pool: PgPool) {
         .await
         .expect("harness: retract it");
     let p = w.api.plan(&t, w.workflow_id).await;
-    assert_eq!(item_ids(reconstructed(&p)), want, "a retracted pair");
+    let r = reconstructed(&p);
+    assert_eq!(r["resolved"], json!(false), "{r}");
+    assert_eq!(
+        r["unresolved_reasons"],
+        json!(["retracted_order_contradicts"])
+    );
+    assert_eq!(r["items"], json!([]));
+}
+
+/// Two generations share their steps and run them in opposite orders, so the
+/// steps follow each other both ways. Retracting one of the two pairs, as
+/// `delete_edge` does, leaves the OTHER generation's order alone in force: it
+/// must not be reported as this one's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_generations_order_is_not_read_after_a_retraction(pool: PgPool) {
+    let (curator, own) = fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
+    let api = Api::prod_shaped(&pool).await;
+    let t = token(curator, WRITE_SCOPES);
+    let gen0 = api.ingest(&t, &public_in(extraction(), own)).await;
+    strip_plan_index(&pool, gen0).await;
+    let (s1, s2) = (vector_id(2), vector_id(5));
+    let p = api.plan(&t, gen0).await;
+    let truth = p["chain_order"].clone();
+    assert_eq!(reconstructed(&p)["resolved"], json!(true), "{p}");
+
+    let mut swapped = public_in(extraction(), own);
+    swapped["source"]["generation"] = json!(1);
+    swapped["phases"][0]["steps"]
+        .as_array_mut()
+        .expect("steps")
+        .swap(0, 1);
+    let gen1 = api.ingest(&t, &swapped).await;
+    assert_ne!(gen0, gen1);
+    let p = api.plan(&t, gen0).await;
+    assert_eq!(
+        reconstructed(&p)["unresolved_reasons"],
+        json!(["step_order_not_unique"]),
+        "calibration: a pair each way: {p}"
+    );
+
+    let edge: Uuid = sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'step_follows' AND valid_to IS NULL",
+    )
+    .bind(s1)
+    .bind(s2)
+    .fetch_one(&pool)
+    .await
+    .expect("generation 0's own pair");
+    let mut conn = pool.acquire().await.expect("acquire");
+    assert!(epigraph_db::EdgeRepository::retract_by_id(&mut conn, edge)
+        .await
+        .expect("retract"));
+    drop(conn);
+
+    let p = api.plan(&t, gen0).await;
+    assert_eq!(p["chain_order"], truth, "{p}");
+    let r = reconstructed(&p);
+    assert_eq!(r["resolved"], json!(false), "{r}");
+    assert_eq!(
+        r["unresolved_reasons"],
+        json!(["retracted_order_contradicts"])
+    );
+    assert_eq!(r["items"], json!([]));
 }
 
 /// One indexed edge is a mixed plan: the body it has always had.
