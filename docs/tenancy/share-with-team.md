@@ -199,7 +199,8 @@ were ruled on 2026-12-22. Each ruling is followed by how this spec applies it, a
   audit tables: preview, `plan_digest`, approve, apply, revert. Its plan shape is the model for
   section 4.8.
 * **Gaps this spec closes:**
-  * No app path shares a workflow, a subgraph, or any table other than `claims`.
+  * No app path shares a workflow (built since: section 3.2), a subgraph, or any table other than
+    `claims`.
   * No app path moves team → team.
   * Nothing previews or undoes a share. `docs/runbooks/206-undo.sql` drops 206's functions and
     says in as many words that a share or publicize stays done.
@@ -295,7 +296,7 @@ at the 12 rows pinned by `tenancy_coverage.rs::REGISTRY`.
 | `agents`, `jobs`, `claim_encryption`, `claim_version_encryption` | identity, queue, sealed keys | not content |
 | `experiments` | `protocol` disclosed the design for a private hypothesis | exempt when this was measured. Since migration 426 an experiment carries its hypothesis claim's tenancy and its results carry the experiment's, and both **follow** the hypothesis when it is shared or publicized |
 | `counterfactual_scenarios`, `learning_events`, `match_candidates` | free text about two claims | do not follow. `match_candidates` is a near-duplicate oracle and stays exempt. |
-| `behavioral_executions` | a private step's `goal_text` and `goal_embedding` | a workflow share moves nothing here (section 3.2). Since migration 240 (after this measurement) a run carries its workflow's tenancy and follows it; a run of another plan naming a moved step does not |
+| `behavioral_executions` | a private step's `goal_text` and `goal_embedding` | since migration 240 (after this measurement) a run carries its workflow's tenancy and follows it; a run of another plan naming a moved step does not |
 | `alternative_set`, `alt_set_decisions` (views) | closed by 077 (`security_invoker = true`) | follow `edges` and `claims` |
 
 ### 2.5 Untenanted dependencies
@@ -399,18 +400,21 @@ everything in terms of that set.
     the plan.
   * Any other atom is held as `shared-atom`. This is reown-workflows' "claims shared with other
     plans" hold, kept as is.
-* **Executions.** `behavioral_executions`, `workflow_executions` and `tasks` carry no tenancy, so
-  there is nothing to move.
-  * `behavioral_executions.goal_text` was readable before the share and still is (its 069
-    residual).
+* **Executions.** A row's execution records (`behavioral_executions`, since 240) and outcome
+  reports (since 363) carry the workflow's tenancy and follow it, except the ones their reporter
+  owns. `workflow_executions` and `tasks` carry none. `workflow_runs` stay their starter's.
   * Outcome counters live in `workflows.metadata` and move with the row.
 * **Catch-up.** A generation ingested into the source group after the share. 202 already refuses
-  a teammate's write to a lineage with a hidden row, so the lineage cannot fork silently.
-  * The plan records the name, and `share_workflow --catch-up <plan>` moves the new generation
-    under the same manifest. This is reown-workflows' `--catch-up --after-manifest`.
+  a teammate's write to a lineage with a hidden row, so the lineage cannot fork silently. Sharing
+  the workflow again moves what is still at home: rows already with the team need nothing.
 * **Why it needs a new definer.** The `workflows` row cannot be moved by arm (d), and 183's two
   immutability triggers refuse every non-privileged change. A definer owned by
   `epigraph_maintenance` is admitted, which is how 206 gets past 115.
+* **Built (migration 487).** `share_claims_with_team {workflow_id}` shares the lineage of any
+  generation's id, with a dry run, all or nothing; claims shared by id or by selection take the
+  rows along once the team can read the whole plan, and the answer's `workflows` says what stayed
+  and why. `narrow_claims {to: "private", workflow_ids}` is the undo (R7, R8, R12). Every level-3
+  atom stays, and the plan lists it (question 8 is open). Publicizing moves no row.
 
 ### 3.3 Subgraph
 
@@ -1033,7 +1037,7 @@ registrations listed after the table.
 |---|---|---|
 | **P1: claim-set hardening** | **R1's human-only gate on both 206 acts** (`refused_not_human`; drop share's author arm; the target writable by own membership); **recompute or vacate the DS cache of every moved claim (the leak in 4.6)**; `preview` mode on the two 206 acts (classification and dependent counts, no write); re-meet of evidence-endpoint edges in share and publicize; `harvester_sources` follow; `shared-fragment` hold; the lineage hull, on by default with an opt-out (R9); the missing HTTP test for `share-with-team` | yes: `CREATE OR REPLACE` of the 206 definers with a new signature, keeping the old one as a wrapper |
 | **P2: share plans and the windowed undo** | `share_plans`, `share_plan_items`, `share_plan_rows` (FORCE RLS); `share_settings` (maintenance-written, `undo_window` default 48 h); definers `epigraph_share_preview`, `epigraph_share_apply`, `epigraph_share_undo` (R3, R7; refuses all or nothing with `SHR13` when built on, R8); the `share.` prefix policy; MCP and REST surfaces; claim-set unit on plans; boundary edges included at the most restrictive meet (R5) | yes |
-| **P3: workflow unit** | `epigraph_share_workflow_preview/apply`: every generation, level 0–2 claims, siblings, plan edges, exclusive atoms; catch-up; interaction with 202 tested | yes (definers) |
+| **P3: workflow unit** | every generation, level 0–2 claims, siblings, plan edges; catch-up; the undo: built, 487 (section 3.2). Left: exclusive atoms (question 8), publicizing a workflow | yes (definers) |
 | **P4: subgraph selection** | the selection grammar, evaluated on the caller's connection, frozen; boundary report (edges included per R5) | yes (one STABLE invoker function; no new table) |
 | **P5: move team → team** | human admin of the source who writes the target (R1, R2); `readers_losing` computed and any narrowing refused with `SHR11` (R2, R6); the windowed undo of a move (R7, R8); the app counterpart of `regroup-claims`, with the same holds | yes (definer) |
 | **P6: generic registry and ratchet** | `tenancy_share_registry`, seeded from section 2; the catalog ratchet; registries and `harvester_sources` as roots | yes |
