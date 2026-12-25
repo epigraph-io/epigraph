@@ -50,6 +50,14 @@ fn each_verbs_help_opens_with_its_own_description() {
             "withdraw-claims-reverse",
             "Reverse one applied `withdraw-claims` manifest",
         ),
+        (
+            "reown-oauth-clients",
+            "Name another owner for listed ACTIVE agent OAuth clients",
+        ),
+        (
+            "backfill-snapshot-groups",
+            "Record the group of listed prompt snapshots that name none",
+        ),
     ] {
         let out = Command::new(BIN)
             .args([verb, "--help"])
@@ -99,4 +107,20 @@ fn scope_authors_help_says_when_to_run_it_and_what_it_leaves_out() {
     ] {
         assert!(words.contains(said), "{said:?}\n{help}");
     }
+}
+
+/// 388 refuses to change or clear a recorded group, so no reverse verb exists.
+#[test]
+fn the_snapshot_backfills_help_says_it_cannot_be_undone() {
+    let out = Command::new(BIN)
+        .args(["backfill-snapshot-groups", "--help"])
+        .env_remove("DATABASE_URL")
+        .output()
+        .expect("spawn epigraph-operator");
+    let help = String::from_utf8_lossy(&out.stdout);
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("THIS CANNOT BE UNDONE: a recorded group can never be changed or cleared"),
+        "{help}"
+    );
 }

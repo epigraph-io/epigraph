@@ -2344,6 +2344,72 @@ Already-minted access tokens stay valid until they expire, and both verbs
 print when that is. Both are idempotent. `suspend-client` refuses a revoked
 client.
 
+**Changing the owner of an active agent client.** `approve-client` names the
+owner of a pending agent. For an agent client that is already active:
+
+1. Find the candidates, on the maintenance DSN (read-only):
+
+   ```sql
+   SELECT c.id, c.client_id, c.client_name, c.created_at,
+          a.created_at AS agent_created_at,
+          CASE WHEN c.agent_id IS NULL OR a.key_kind = 'derived'
+               THEN 'self-registered' ELSE 'created with an owner' END AS origin,
+          EXISTS (SELECT 1 FROM security_events e
+                   WHERE (e.event_type = 'oauth.client_approved'
+                          AND e.details ->> 'migration' = '348'
+                          AND e.details ->> 'oauth_client_id' = c.id::text
+                          AND e.details ->> 'owner_id' = c.owner_id::text)
+                      OR (e.event_type = 'oauth.client_owners_changed'
+                          AND e.details -> 'clients'
+                              @> jsonb_build_array(jsonb_build_object(
+                                     'client', c.id, 'owner_after', c.owner_id)))
+                 ) AS owner_named,
+          c.owner_id, o.client_name AS owner_name, o.client_type AS owner_type
+     FROM oauth_clients c
+     LEFT JOIN agents a ON a.id = c.agent_id
+     LEFT JOIN oauth_clients o ON o.id = c.owner_id
+    WHERE c.client_type = 'agent' AND c.status = 'active'
+    ORDER BY origin, c.created_at;
+   ```
+
+   `origin` is migration 348's test. Nobody chose the first owner of a
+   `self-registered` client; `owner_named` is true when an operator named the
+   owner it has now, so a reversal that puts the first owner back makes it
+   false again. A client `created with an owner` was given its creator on
+   purpose, with one exception: a self-registered client whose key an agent
+   row already held is linked to that row and reads the same. Check those one
+   by one: an `agent_created_at` well before the client's `created_at` is a
+   hint of the exception, not proof.
+2. `epigraph-operator reown-oauth-clients --clients-file <file> --owner <oauth_clients.id> --reason <text>`
+   (dry run). The file holds `oauth_clients.id`s, one per line. The new owner
+   follows approval's rule: another, existing, `active` client. Every changed
+   client is printed with its origin, its creation time, and its old and new
+   owner; when the new owner is an agent, its own owner is printed too. An id
+   that is unknown, not an agent, not active or the owner itself is `REFUSED`,
+   and so is one the new owner itself answers to, directly or through other
+   owners (an ownership cycle). The run then writes nothing (exit 3).
+3. `umask 077`, then the same with
+   `--apply --confirm-count <N> --confirm-plan <digest> --manifest-out <new file>`,
+   both values from the dry run. The digest covers every old and new owner, so
+   an owner changed since the dry run stops the apply. It is one transaction
+   with one `oauth.client_owners_changed` audit row. Keep the manifest: it is
+   the undo.
+4. Wait out the agents' access-token lifetime (15 minutes), counted from when
+   the apply returned: a token minted while it ran can still name the old
+   owner. An access token
+   carries the owner it was minted with, and the verb revokes nothing, so a
+   token minted before the commit names the old owner until it expires. So does
+   a token exchanged from it, which expires no later. Every other later mint
+   or refresh names the new one. To end one token sooner, POST it to
+   `/oauth/revoke`; `suspend-client` does not end an access token already
+   minted. Records already written keep the owner they were written with.
+
+To undo it: `reown-oauth-clients --reverse --manifest <file> --reason <text> [--apply]`.
+A client is `HELD` (exit 3), and the others are restored, when its owner
+changed again since, its old owner is no longer active, or restoring it would
+leave an ownership cycle. Each line gives the client's status now: a client
+revoked since is restored too. The audit row names the run it reverses.
+
 `epigraph-operator list-dcr-clients [--older-than-hours 24]` lists every
 dynamically registered (RFC 7591) client with its authorization-code count.
 `sweep-dcr-clients [--older-than-hours 24] [--reason <text>] --apply` revokes
@@ -4046,6 +4112,10 @@ node of the run to a row outside the group. Each line says whether the applied
 reversal takes the group off that edge or no run changes it. A repeated reversal exits 3
 too: the rows the first one put back no longer match the manifest.
 
+`reown-oauth-clients` and `backfill-snapshot-groups` exit 3, dry run or not,
+when they refuse a listed line, and nothing is written then.
+`reown-oauth-clients --reverse` exits 3 when it held a client.
+
 | Area | Verbs |
 |---|---|
 | Humans and links | `register-human-operator`, `revoke-human-operator`, `link`, `retire-link`, `link-retired`, `link-legacy-authors`, `arm-operator-binding`, `register-system-agent`, `allow-author-binding-client`, `revoke-author-binding-client` |
@@ -4053,7 +4123,8 @@ too: the rows the first one put back no longer match the manifest.
 | Roles and custodians | `grant-role`, `end-role-assignment`, `list-role-assignments`, `custodial-supersede`, `role-attach`, `role-detach` |
 | Groups | `create-group`, `group-member add\|remove\|set-role`, `define-group-role`, `bind-group-role`, `end-group-role-binding`, `group-roster` |
 | Passkeys and elevation | `passkey-enroll`, `list-passkeys`, `revoke-passkey`, `end-elevation`, `list-elevations`, `verify-confirmations` |
-| OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes` |
+| OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes`, `reown-oauth-clients` (and its `--reverse`) |
+| Prompt history | `backfill-snapshot-groups` (no reversal) |
 | Data hygiene | `delete-frames` |
 
 **`grant-role`: measure, then pick the variant.** The database decides which
@@ -4083,6 +4154,41 @@ audit row. It is required even when the row already holds an owner (a pending
 agent `POST /api/v1/agents` created holds its creator; name it again).
 `--owner` is refused for any other client type, which keeps the owner it was
 created with.
+
+**`backfill-snapshot-groups`: this cannot be undone.** A prompt snapshot with
+no recorded group is readable by admins only (migration 388). This verb
+records the group of listed past snapshots, and 388 then refuses to change or
+clear it, for every role. The list is a tab-separated file of
+`agent<TAB>folder<TAB>group` lines; the folder is matched exactly, and a line
+covers every group-less snapshot of that agent in that folder.
+
+1. `epigraph-operator backfill-snapshot-groups --list <file> --reason <text>`
+   (dry run). Check every `LINE`: `operator_will_read=yes` means the agent's
+   human operator writes the group today, and will read the snapshots once they
+   are recorded. `kind` is the group's kind. `ALREADY-SET` snapshots are never
+   changed. A line with an unknown or inactive group, the world or seed group,
+   or no matching snapshot is `REFUSED`, and the run then writes nothing
+   (exit 3).
+2. Two more lines are `REFUSED` unless a flag accepts them, and the audit row
+   records the flag. A flag covers the whole list, so give such lines a list of
+   their own.
+   - The folder has another group (`--allow-group-mismatch`): one already
+     recorded for the same folder name, under this agent or any other, or one
+     that another line of the list gives it. An agent identity changes with the
+     model or the prompt, so one folder can have snapshots under several
+     agents, normally all in one group. Each other group is printed as
+     `OTHER-GROUP` with its agent, with the flag or without it. Correct the
+     list unless you know the folder changed hands.
+   - The agent has no human operator, or that person does not write the group,
+     so only admins would read the snapshot (`--allow-unreadable`).
+3. Read the `ADMIN-ONLY` lines: the snapshots the list does not cover. 388 has
+   no place to record that one is admin-only on purpose, so note the decision
+   where the run is recorded.
+4. `umask 077`, then the same with
+   `--apply --confirm-count <N> --confirm-plan <digest> --manifest-out <new file>`,
+   both values from the dry run. The digest covers every snapshot, its group,
+   its reader and the folder's other groups. One transaction, one `operator.snapshot_groups_recorded`
+   audit row. The manifest is a record, not an undo.
 
 ## 10. Elevation (migrations 124–132)
 
