@@ -2051,6 +2051,29 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "sealed_for_another_group_conn",
+        "READ of `claim_encryption`, which has no `visibility` column, projecting back ids the \
+         caller passed in: the claims of a commit it is authorised for under §6.6 that hold \
+         another group's ciphertext. Filtered to what the caller may read, it would drop exactly \
+         those, and the commit would count them as done.",
+    ),
+    (
+        "privatization.rs",
+        "seal_holds_text_conn",
+        "READ of one boolean about one claim id: whether it is sealed or due to be. Its callers are \
+         the drain's embedding jobs, which have no principal, on a maintenance connection. A \
+         filtered read would answer `false` for a claim it could not see, and its text would go to \
+         the provider.",
+    ),
+    (
+        "privatization.rs",
+        "embedded_evidence_conn",
+        "READ projecting back ids the caller passed in: the evidence rows of a commit it is \
+         authorised for under §6.6, narrowed to the kind that is embedded. A row the caller \
+         cannot read is restored by the commit all the same and is owed its vector.",
+    ),
+    (
+        "privatization.rs",
         "reseal_check_due_conn",
         "READ of `groups.reseal_required_at` with `stale_epoch_seal_count_conn` and \
          `left_open_by_reseal_conn`, returning a BOOLEAN: whether to queue the re-seal check, \
@@ -7147,6 +7170,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "evidence.rs",
         "store_embedding_in_space_as",
         &["sqlx::query(SELECT).fetch_optional"],
+    ),
+    // write: the claim's `FOR SHARE` and the row's `FOR UPDATE` locks before the `{WRITABLE}`
+    // update; they return nothing.
+    (
+        "evidence.rs",
+        "store_restored_embedding",
+        &[
+            "sqlx::query(SELECT).fetch_optional",
+            "sqlx::query(SELECT).fetch_optional",
+        ],
     ),
     // write: the previous content hash, read inside the write's own transaction and only
     // compared; and the tenancy dedup probe after the `{WRITABLE}` update.

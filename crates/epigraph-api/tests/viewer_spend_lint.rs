@@ -1328,6 +1328,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "enqueue_reseal_check",
             "lifecycle_served",
             "maintenance",
+            "refuse_if_sealed_for_another_group",
             "require_plan_authority",
         ],
     ),
@@ -1352,6 +1353,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "Connection::begin",
             "PrivatizationRepository::active_epoch_conn",
             "PrivatizationRepository::begin_batch_conn",
+            // Only the kind of the evidence rows the full-cover check has just matched
+            // to this plan's locked claims; it returns ids the handler already holds.
+            "PrivatizationRepository::embedded_evidence_conn",
             "PrivatizationRepository::enqueue_job_conn",
             "PrivatizationRepository::lock_claims_for_seal_conn",
             "PrivatizationRepository::plan_contains_conn",
@@ -1361,6 +1365,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "enqueue_reseal_check",
             "lifecycle_served",
             "maintenance",
+            "refuse_if_sealed_for_another_group",
             "require_plan_authority",
             "reseal_refusal",
         ],

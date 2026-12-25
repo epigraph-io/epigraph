@@ -206,6 +206,15 @@ pub fn embedding_service_from_env() -> (
 ///   own doc says why: a lone single-statement `WHERE` does not see a seal that
 ///   commits while the `UPDATE` is blocked on the row.
 ///
+/// # A claim due to be sealed is not sent either
+///
+/// A job queued while a claim was open can run after a re-seal opened the claim's
+/// page again, or while an applied seal plan has yet to seal it. The text is then
+/// readable, but on its way back under a key. [`seal_holds_text`] is asked after
+/// the text is read and again before it is sent, and such a claim is skipped. An
+/// unseal for good queues a new job; a claim whose seal never comes is one
+/// `embed_backfill` covers.
+///
 /// # A vector already present is kept (backlog 1b83b2a1)
 ///
 /// `already_embedded` lets the handler skip a claim that has a vector before
@@ -289,11 +298,17 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
             epigraph_db::visibility::SystemReason::EmbeddingBackfill,
         );
         // `Ok(None)`: the row is outside `EMBEDDABLE_POPULATION`, or gone.
-        epigraph_db::ClaimRepository::claim_text_for_embedding(&mut *conn, &bypass, claim_id)
-            .await
-            .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
-                message: format!("text read failed: {e}"),
-            })
+        let text =
+            epigraph_db::ClaimRepository::claim_text_for_embedding(&mut *conn, &bypass, claim_id)
+                .await
+                .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
+                    message: format!("text read failed: {e}"),
+                })?;
+        // After the read, so a text read from a page a re-seal has open is held.
+        if text.is_some() && seal_holds_text(&mut conn, claim_id).await? {
+            return Ok(None);
+        }
+        Ok(text)
     }
 
     async fn already_embedded(
@@ -347,6 +362,18 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
         claim_id: uuid::Uuid,
         text: &str,
     ) -> Result<Vec<f32>, epigraph_jobs::EmbeddingJobError> {
+        // The text was read on another connection: ask again before it is sent.
+        // `NotFound` makes the handler read the claim again, and skip it.
+        {
+            let (mut conn, _lease) = self
+                .scoped
+                .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+                .await
+                .map_err(|e| job_db_error("no maintenance connection", &e))?;
+            if seal_holds_text(&mut conn, claim_id).await? {
+                return Err(epigraph_jobs::EmbeddingJobError::NotFound { claim_id });
+            }
+        }
         let vector = self
             .embedder
             .generate(text)
@@ -416,6 +443,167 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
         epigraph_jobs::EmbeddingTokenUsage {
             total_tokens: usage.total_tokens,
             prompt_tokens: usage.prompt_tokens,
+        }
+    }
+}
+
+/// The [`epigraph_jobs::EvidenceEmbeddingJobService`] of the drain: the evidence
+/// half of the vectors a seal destroyed.
+///
+/// It fills `evidence.embedding`, the column evidence search reads, from the
+/// same provider and under the same registration gate as
+/// [`ClaimEmbeddingJobService`]
+/// ([`EmbeddingProviderKind::may_restore_claim_embeddings`]: the two columns
+/// share one vector space). The per-space `evidence_embeddings` rows a seal also
+/// deletes hold image vectors of another space and are not rebuilt here.
+///
+/// What may be sent to the provider is the text a submission embeds, a figure's
+/// caption ([`epigraph_db::evidence_embedding_text`]), and no other kind of
+/// evidence. The claim job's rule is asked of the row's claim as well, twice, in
+/// the statement each time: by
+/// [`EvidenceRepository::evidence_for_embedding`], which supplies the text, and
+/// by [`EvidenceRepository::store_restored_embedding`], which writes only while
+/// the row is still what was read.
+///
+/// [`EvidenceRepository::evidence_for_embedding`]: epigraph_db::EvidenceRepository::evidence_for_embedding
+/// [`EvidenceRepository::store_restored_embedding`]: epigraph_db::EvidenceRepository::store_restored_embedding
+#[cfg(feature = "db")]
+pub struct EvidenceEmbeddingRestoreService {
+    scoped: std::sync::Arc<epigraph_db::ScopedPool>,
+    embedder: std::sync::Arc<dyn epigraph_embeddings::EmbeddingService>,
+}
+
+#[cfg(feature = "db")]
+impl EvidenceEmbeddingRestoreService {
+    /// Build the service over the runner's own pool, as
+    /// [`ClaimEmbeddingJobService::new`].
+    #[must_use]
+    pub const fn new(
+        scoped: std::sync::Arc<epigraph_db::ScopedPool>,
+        embedder: std::sync::Arc<dyn epigraph_embeddings::EmbeddingService>,
+    ) -> Self {
+        Self { scoped, embedder }
+    }
+
+    /// The row, or the reason it is owed no vector.
+    async fn read(
+        &self,
+        evidence_id: uuid::Uuid,
+    ) -> Result<Result<epigraph_db::EvidenceToEmbed, &'static str>, epigraph_jobs::EmbeddingJobError>
+    {
+        let (mut conn, lease) = self
+            .scoped
+            .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+            .await
+            .map_err(|e| job_db_error("no maintenance connection", &e))?;
+        let bypass = epigraph_db::visibility::Viewer::system(
+            &lease,
+            epigraph_db::visibility::SystemReason::EmbeddingBackfill,
+        );
+        let row = epigraph_db::EvidenceRepository::evidence_for_embedding(
+            &mut *conn,
+            &bypass,
+            evidence_id,
+        )
+        .await
+        .map_err(|e| job_db_error("evidence read failed", &e))?;
+        let row = match row {
+            None => return Ok(Err("not_in_embedded_population")),
+            Some(row) if row.has_embedding => return Ok(Err("already_embedded")),
+            Some(row) if row.text().is_none_or(|t| t.trim().is_empty()) => {
+                return Ok(Err("no_text"))
+            }
+            Some(row) => row,
+        };
+        // After the read, as in `ClaimEmbeddingJobService::get_claim_text`. The
+        // provider call follows at once, so it is not asked again.
+        if seal_holds_text(&mut conn, row.claim_id).await? {
+            return Ok(Err("held_for_sealing"));
+        }
+        Ok(Ok(row))
+    }
+}
+
+/// Whether the claim is sealed or due to be
+/// ([`PrivatizationRepository::seal_holds_text_conn`]).
+///
+/// [`PrivatizationRepository::seal_holds_text_conn`]: epigraph_db::repos::privatization::PrivatizationRepository::seal_holds_text_conn
+#[cfg(feature = "db")]
+async fn seal_holds_text(
+    conn: &mut sqlx::PgConnection,
+    claim_id: uuid::Uuid,
+) -> Result<bool, epigraph_jobs::EmbeddingJobError> {
+    epigraph_db::repos::privatization::PrivatizationRepository::seal_holds_text_conn(
+        conn,
+        claim_id,
+        crate::routes::privatization::PLAN_TTL_HOURS,
+    )
+    .await
+    .map_err(|e| job_db_error("seal check failed", &e))
+}
+
+#[cfg(feature = "db")]
+fn job_db_error(what: &str, e: &dyn std::fmt::Display) -> epigraph_jobs::EmbeddingJobError {
+    epigraph_jobs::EmbeddingJobError::ApiError {
+        message: format!("{what}: {e}"),
+    }
+}
+
+#[cfg(feature = "db")]
+#[async_trait::async_trait]
+impl epigraph_jobs::EvidenceEmbeddingJobService for EvidenceEmbeddingRestoreService {
+    async fn restore_evidence_embedding(
+        &self,
+        evidence_id: uuid::Uuid,
+    ) -> Result<epigraph_jobs::EvidenceEmbeddingOutcome, epigraph_jobs::EmbeddingJobError> {
+        use epigraph_jobs::EvidenceEmbeddingOutcome::{Skipped, Stored};
+
+        let row = match self.read(evidence_id).await? {
+            Ok(row) => row,
+            Err(why) => return Ok(Skipped(why)),
+        };
+        // No connection is held across the provider call.
+        let vector = self
+            .embedder
+            .generate(row.text().unwrap_or_default())
+            .await
+            .map_err(provider_job_error)?;
+
+        let stored = {
+            let (mut conn, lease) = self
+                .scoped
+                .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+                .await
+                .map_err(|e| job_db_error("no maintenance connection", &e))?;
+            let bypass = epigraph_db::visibility::Viewer::system(
+                &lease,
+                epigraph_db::visibility::SystemReason::EmbeddingBackfill,
+            );
+            epigraph_db::EvidenceRepository::store_restored_embedding(
+                &mut conn,
+                &bypass,
+                &row,
+                &epigraph_db::pgvector_literal(&vector),
+            )
+            .await
+            .map_err(|e| job_db_error("evidence vector store failed", &e))?
+        };
+        if stored {
+            return Ok(Stored {
+                dimension: vector.len(),
+            });
+        }
+        // Nothing was written. A row that is owed no vector any more ends the
+        // job; one that still is changed during the provider call, and the
+        // retry embeds what it says then.
+        match self.read(evidence_id).await? {
+            Err(why) => Ok(Skipped(why)),
+            Ok(_) => Err(epigraph_jobs::EmbeddingJobError::ApiError {
+                message: format!(
+                    "evidence {evidence_id} changed while its text was being embedded; \
+                     nothing was stored"
+                ),
+            }),
         }
     }
 }

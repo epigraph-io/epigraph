@@ -39,6 +39,7 @@ struct Way {
 
 struct Rig {
     pool: PgPool,
+    world: fx::World,
     group: Uuid,
     plan: Uuid,
     claims: Vec<Uuid>,
@@ -84,6 +85,18 @@ async fn rotate(pool: &PgPool, group: Uuid, next: i32) {
     tx.commit().await.expect("commit");
 }
 
+/// An applied seal plan over `claims`.
+async fn applied_plan(pool: &PgPool, world: &fx::World, claims: &[Uuid]) -> Uuid {
+    let (plan, _) = fx::create_plan_with_mode(pool, world, claims, "seal").await;
+    let correlation = fx::dispatch(pool, world, plan, "applying").await;
+    let scoped = fx::scoped(pool).await;
+    fx::run_apply(&scoped, &fx::apply_job(plan, world.actor, &correlation), 50)
+        .await
+        .expect("apply the restrict pass");
+    assert_eq!(fx::plan_state(pool, plan).await, "applied", "PREMISE");
+    plan
+}
+
 impl Rig {
     /// An applied seal plan over `count` claims, none sealed yet, and its server.
     async fn new(pool: &PgPool, count: usize) -> Self {
@@ -118,13 +131,7 @@ impl Rig {
                 .expect("the evidence body");
             claims.push(claim);
         }
-        let (plan, _) = fx::create_plan_with_mode(pool, &world, &claims, "seal").await;
-        let correlation = fx::dispatch(pool, &world, plan, "applying").await;
-        let scoped = fx::scoped(pool).await;
-        fx::run_apply(&scoped, &fx::apply_job(plan, world.actor, &correlation), 50)
-            .await
-            .expect("apply the restrict pass");
-        assert_eq!(fx::plan_state(pool, plan).await, "applied", "PREMISE");
+        let plan = applied_plan(pool, &world, &claims).await;
 
         let way = Arc::new(Mutex::new(Way::default()));
         let on_the_way = {
@@ -162,6 +169,7 @@ impl Rig {
         tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
         Self {
             pool: pool.clone(),
+            world,
             group,
             plan,
             claims,
@@ -351,6 +359,59 @@ async fn a_reseal_takes_the_keys_of_several_retired_epochs(pool: PgPool) {
     rig.run_ok("reseal", &flags).await;
     assert_eq!(rig.epochs().await, [Some(2), Some(2)]);
     rig.assert_opens_with(2).await;
+}
+
+/// A claim of the plan sealed under another group's key stops the plan's `seal` and
+/// `unseal`, which act on whole pages. The way out the refusal names works with this
+/// client: a new plan without that claim seals and opens the others.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_plan_leaves_out_a_claim_sealed_under_another_groups_key(pool: PgPool) {
+    let mut rig = Rig::new(&pool, 3).await;
+    let first_seal = [("--base-key-hex", key(0)), ("--first-use", name(0))];
+    rig.way.lock().unwrap().seal_only_one = true;
+    rig.run_err("seal", &first_seal, "503").await;
+    rig.way.lock().unwrap().seal_only_one = false;
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "other-holder").await;
+    sqlx::query("INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active')")
+        .bind(other_group)
+        .execute(&pool)
+        .await
+        .expect("the other group's epoch");
+    let foreign: Vec<Uuid> =
+        sqlx::query_scalar("UPDATE claim_encryption SET group_id = $1 RETURNING claim_id")
+            .bind(other_group)
+            .fetch_all(&pool)
+            .await
+            .expect("bind the one sealed claim to the other group");
+    assert_eq!(foreign.len(), 1, "PREMISE");
+
+    rig.run_err("seal", &first_seal, "new seal plan").await;
+    assert_eq!(rig.epochs().await.iter().flatten().count(), 1);
+
+    let rest: Vec<Uuid> = rig
+        .claims
+        .iter()
+        .copied()
+        .filter(|c| !foreign.contains(c))
+        .collect();
+    let old_plan = std::mem::replace(&mut rig.plan, applied_plan(&pool, &rig.world, &rest).await);
+    rig.run_ok("seal", &first_seal).await;
+    assert_eq!(rig.epochs().await, [Some(0); 3], "the other two are sealed");
+
+    let new_plan = std::mem::replace(&mut rig.plan, old_plan);
+    let stopped = rig.run("unseal", &[("--base-key-hex", key(0))]).await;
+    assert!(!stopped.ok, "{}", stopped.text);
+    assert_eq!(rig.epochs().await, [Some(0); 3], "and nothing is opened");
+    rig.plan = new_plan;
+    rig.run_ok("unseal", &[("--base-key-hex", key(0))]).await;
+    for (n, claim) in rig.claims.iter().enumerate() {
+        let text: String = sqlx::query_scalar("SELECT content FROM claims WHERE id = $1")
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("read the text");
+        assert_eq!(text == format!("text {n}"), rest.contains(claim), "{text}");
+    }
 }
 
 /// A mistyped sealing key seals nothing: at the first seal of an epoch its

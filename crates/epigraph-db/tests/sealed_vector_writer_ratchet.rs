@@ -401,6 +401,7 @@ fn every_vector_writer_filters_sealed_rows_and_locks_the_row_first() {
         "epigraph-db/src/repos/claim.rs::store_embedding_if_unsealed_and_missing",
         "epigraph-db/src/repos/claim_embedding.rs::store_if_missing",
         "epigraph-db/src/repos/evidence.rs::store_embedding_as",
+        "epigraph-db/src/repos/evidence.rs::store_restored_embedding",
         "epigraph-cli/src/reembed.rs::update_embedding_3072",
     ] {
         assert!(
