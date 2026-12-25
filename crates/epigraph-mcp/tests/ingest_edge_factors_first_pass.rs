@@ -3,8 +3,11 @@
 //! wires an edge from that atom, and wires a claim's incoming edges before its
 //! outgoing ones, so each edge factor is a snapshot of its source's settled
 //! belief. A re-ingest of the same document therefore finds the same rows and
-//! masses, and adds none. An edge left without a factor is reported
-//! (`edges_missing_factor`).
+//! masses, and adds none. An edge still waiting for its factor is reported
+//! (`edges_missing_factor`), and a re-ingest wires it.
+//!
+//! The wiring runs in short transactions, each locking the claims it writes
+//! before its first write and releasing them when it commits.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -44,6 +47,14 @@ fn atom_path(letter: char) -> String {
 /// One paragraph with atoms A, B, C, D and `supports` relationships between
 /// the given paths, in the given order.
 fn document(tag: &str, supports: &[(String, String)]) -> DocumentExtraction {
+    parsed(document_json(tag, supports))
+}
+
+fn parsed(document: serde_json::Value) -> DocumentExtraction {
+    serde_json::from_value(document).expect("fixture parses")
+}
+
+fn document_json(tag: &str, supports: &[(String, String)]) -> serde_json::Value {
     let relationships: Vec<serde_json::Value> = supports
         .iter()
         .map(|(source, target)| {
@@ -57,7 +68,7 @@ fn document(tag: &str, supports: &[(String, String)]) -> DocumentExtraction {
         })
         .collect();
     let atoms = ['A', 'B', 'C', 'D'].map(|l| atom(tag, l));
-    serde_json::from_value(serde_json::json!({
+    serde_json::json!({
         "source": {
             "title": format!("Edge factors: {tag}"),
             "doi": format!("10.9999/edge-factors-{tag}"),
@@ -78,8 +89,7 @@ fn document(tag: &str, supports: &[(String, String)]) -> DocumentExtraction {
             }]
         }],
         "relationships": relationships
-    }))
-    .expect("fixture parses")
+    })
 }
 
 fn between_atoms(pairs: &[(char, char)]) -> Vec<(String, String)> {
@@ -267,47 +277,203 @@ async fn a_retry_after_a_lost_ds_half_stores_the_first_masses(pool: PgPool) {
     assert_eq!(without_row_ids(ds_state(&pool).await), first, "{retry}");
 }
 
-/// A paragraph holds no belief of its own, so its `supports` edge gets no
-/// factor. The response says so, on the first ingest and on a re-ingest.
+/// The path of paragraph `index` of the only section.
+fn paragraph_path(index: usize) -> String {
+    format!("sections/0/paragraphs/{index}")
+}
+
+fn paragraph(tag: &str, index: usize) -> String {
+    format!("Paragraph {index} of the {tag} document, without atoms.")
+}
+
+/// [`document`] with two more paragraphs that have no atoms: a claim the
+/// ingest gives no mass of its own, but which can hold a supporter's.
+fn document_with_bare_paragraphs(tag: &str, supports: &[(String, String)]) -> DocumentExtraction {
+    let mut json = document_json(tag, supports);
+    let paragraphs = json["sections"][0]["paragraphs"]
+        .as_array_mut()
+        .expect("paragraphs");
+    for index in [1, 2] {
+        paragraphs.push(serde_json::json!({
+            "text": paragraph(tag, index),
+            "atoms": [],
+            "generality": [],
+            "confidence": 0.8
+        }));
+    }
+    parsed(json)
+}
+
+/// Two paragraphs without atoms support each other, and an atom supports one
+/// of them. The edge from the other is listed first, before its source has a
+/// belief: it is wired once the step has given it one.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_edge_from_a_claim_without_belief_is_reported(pool: PgPool) {
+async fn a_cycle_of_paragraphs_is_wired_once_a_belief_reaches_it(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = make_server(&pool).await;
-    let doc = document(
-        "paragraph",
+    let doc = document_with_bare_paragraphs(
+        "bare",
         &[
-            ("sections/0/paragraphs/0".to_string(), atom_path('A')),
-            (atom_path('A'), atom_path('B')),
+            (paragraph_path(2), paragraph_path(1)),
+            (paragraph_path(1), paragraph_path(2)),
+            (atom_path('A'), paragraph_path(1)),
         ],
     );
 
     let first = ingest(&server, &viewer, &doc).await;
-    assert_eq!(first["edges_missing_factor"], 1, "{first}");
-    let again = ingest(&server, &viewer, &doc).await;
-    assert_eq!(again["edges_missing_factor"], 1, "{again}");
+    let (one, two) = (
+        id_of(&pool, &paragraph("bare", 1)).await,
+        id_of(&pool, &paragraph("bare", 2)).await,
+    );
+    assert_close(
+        factor_mass(&pool, two, one).await,
+        SUPPORTS * belief(&pool, two).await,
+        "the edge listed before its source had a belief",
+    );
+    assert_eq!(first["edges_missing_factor"], 0, "{first}");
+
+    let before = ds_state(&pool).await;
+    ingest(&server, &viewer, &doc).await;
+    assert_eq!(ds_state(&pool).await, before, "a re-ingest changes nothing");
 }
 
-/// The wiring locks every claim it will write before it writes the first row
-/// of any of them. Its writes follow the document's relationships, which are
-/// in no id order, so taking each claim's lock only when its turn came could
-/// deadlock against another writer of the same claims.
+/// A paragraph holds no belief of its own, and here nothing supports it, so
+/// its `supports` edge can have no factor and is not reported as missing one.
 #[sqlx::test(migrations = "../../migrations")]
-async fn every_claim_is_locked_before_the_first_belief_row(pool: PgPool) {
-    const GATE: i64 = 149_149;
+async fn an_edge_whose_source_never_holds_a_belief_is_not_reported(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = make_server(&pool).await;
-    let doc = document("locks", &between_atoms(&[('B', 'C'), ('A', 'B')]));
-    // Every belief row first files its claim on a frame: hold the first one.
+    let doc = document_with_bare_paragraphs(
+        "paragraph",
+        &[
+            (paragraph_path(1), atom_path('A')),
+            (atom_path('A'), atom_path('B')),
+        ],
+    );
+
+    for _ in 0..2 {
+        let response = ingest(&server, &viewer, &doc).await;
+        assert_eq!(response["edges_missing_factor"], 0, "{response}");
+    }
+    let (p, a) = (
+        id_of(&pool, &paragraph("paragraph", 1)).await,
+        id_of(&pool, &atom("paragraph", 'A')).await,
+    );
+    assert_eq!(factor_mass(&pool, p, a).await, None);
+}
+
+/// Refuse, at `when`, every belief row an edge gives to a claim whose content
+/// is `target`.
+async fn refuse_factors_onto(pool: &PgPool, when: &str, target: &str) {
+    let (kind, timing) = match when {
+        "commit" => ("CONSTRAINT TRIGGER", "DEFERRABLE INITIALLY DEFERRED"),
+        _ => ("TRIGGER", ""),
+    };
+    for ddl in [
+        format!(
+            "CREATE FUNCTION test_refuse_factor() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.slot_kind = 'edge' AND EXISTS (SELECT 1 FROM claims \
+                    WHERE id = NEW.claim_id AND content = '{target}') THEN \
+                 RAISE EXCEPTION 'test: factor refused'; \
+               END IF; RETURN NEW; END $$"
+        ),
+        format!(
+            "CREATE {kind} test_refuse_factor AFTER INSERT ON mass_functions {timing} \
+             FOR EACH ROW EXECUTE FUNCTION test_refuse_factor()"
+        ),
+    ] {
+        sqlx::query(&ddl).execute(pool).await.expect("test trigger");
+    }
+}
+
+/// The wiring commits step by step. When it stops between two steps, what is
+/// committed stays, the response counts every edge left, and a re-ingest wires
+/// those from the same beliefs a complete first ingest would have used.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_half_stopped_between_steps_is_completed_by_a_re_ingest(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    // The cycle A, B is a step of its own, before the edges that leave it.
+    let doc = document(
+        "stopped",
+        &between_atoms(&[('C', 'D'), ('B', 'C'), ('A', 'B'), ('B', 'A')]),
+    );
+    refuse_factors_onto(&pool, "commit", &atom("stopped", 'C')).await;
+
+    let first = ingest(&server, &viewer, &doc).await;
+    assert_eq!(first["claims_missing_bba"], 0, "{first}");
+    assert_eq!(first["edges_missing_factor"], 2, "{first}");
+    let mut ids = Vec::new();
+    for l in ['A', 'B', 'C', 'D'] {
+        ids.push(id_of(&pool, &atom("stopped", l)).await);
+    }
+    let committed = (
+        factor_mass(&pool, ids[0], ids[1]).await,
+        factor_mass(&pool, ids[1], ids[0]).await,
+    );
+    assert!(
+        committed.0.is_some() && committed.1.is_some(),
+        "the step before the stop is stored: {committed:?}"
+    );
+    for w in ids[1..].windows(2) {
+        assert_eq!(factor_mass(&pool, w[0], w[1]).await, None, "{first}");
+    }
+
+    sqlx::query("DROP TRIGGER test_refuse_factor ON mass_functions")
+        .execute(&pool)
+        .await
+        .expect("allow the factors");
+    let again = ingest(&server, &viewer, &doc).await;
+    assert_eq!(again["edges_missing_factor"], 0, "{again}");
+    for w in ids[1..].windows(2) {
+        assert_close(
+            factor_mass(&pool, w[0], w[1]).await,
+            SUPPORTS * belief(&pool, w[0]).await,
+            "an edge wired by the re-ingest",
+        );
+    }
+    let before = ds_state(&pool).await;
+    ingest(&server, &viewer, &doc).await;
+    assert_eq!(ds_state(&pool).await, before, "nothing is left to wire");
+}
+
+/// Two relationships of the document may name one edge; it lacks one factor.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_named_twice_is_counted_once(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    let doc = document("twice", &between_atoms(&[('A', 'B'), ('A', 'B')]));
+    refuse_factors_onto(&pool, "insert", &atom("twice", 'B')).await;
+
+    for _ in 0..2 {
+        let response = ingest(&server, &viewer, &doc).await;
+        assert_eq!(response["edges_missing_factor"], 1, "{response}");
+    }
+}
+
+/// Ingest `doc` with the first `INSERT` into `table` that `condition` admits
+/// held by a gate, and return which atoms of `tag` another session finds locked
+/// meanwhile. The ingest then finishes, with no edge left without a factor.
+async fn locked_while_waiting(
+    pool: &PgPool,
+    tag: &str,
+    doc: DocumentExtraction,
+    (table, condition): (&str, &str),
+) -> Vec<char> {
+    const GATE: i64 = 149_149;
+    let viewer = fixture::public_viewer(pool).await;
+    let server = make_server(pool).await;
     for ddl in [
         format!(
             "CREATE FUNCTION test_hold_wiring() RETURNS trigger LANGUAGE plpgsql AS \
              $$ BEGIN PERFORM pg_advisory_xact_lock({GATE}); RETURN NEW; END $$"
         ),
-        "CREATE TRIGGER test_hold_wiring BEFORE INSERT ON claim_frames \
-         FOR EACH ROW EXECUTE FUNCTION test_hold_wiring()"
-            .to_string(),
+        format!(
+            "CREATE TRIGGER test_hold_wiring BEFORE INSERT ON {table} \
+             FOR EACH ROW WHEN ({condition}) EXECUTE FUNCTION test_hold_wiring()"
+        ),
     ] {
-        sqlx::query(&ddl).execute(&pool).await.expect("test gate");
+        sqlx::query(&ddl).execute(pool).await.expect("test gate");
     }
     let mut gate = pool.begin().await.expect("gate tx");
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -325,7 +491,7 @@ async fn every_claim_is_locked_before_the_first_belief_row(pool: PgPool) {
                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
         )
         .bind(GATE)
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .expect("read pg_locks");
         if waiting || task.is_finished() {
@@ -333,17 +499,43 @@ async fn every_claim_is_locked_before_the_first_belief_row(pool: PgPool) {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(waiting, "the wiring reached its first belief row");
+    assert!(waiting, "the wiring reached the gate");
 
+    let letters = ['A', 'B', 'C', 'D'];
     let free: Vec<String> = sqlx::query_scalar(
         "SELECT content FROM claims WHERE content = ANY($1) FOR NO KEY UPDATE SKIP LOCKED",
     )
-    .bind(['A', 'B', 'C', 'D'].map(|l| atom("locks", l)).to_vec())
-    .fetch_all(&pool)
+    .bind(letters.map(|l| atom(tag, l)).to_vec())
+    .fetch_all(pool)
     .await
     .expect("probe the row locks");
     gate.rollback().await.expect("open the gate");
     let response = task.await.expect("the ingest finishes");
-    assert_eq!(free, Vec::<String>::new(), "claims not locked yet");
     assert_eq!(response["edges_missing_factor"], 0, "{response}");
+    letters
+        .into_iter()
+        .filter(|l| !free.contains(&atom(tag, *l)))
+        .collect()
+}
+
+/// The wiring locks every claim a transaction will write before it writes the
+/// first row of any of them. Its writes follow the document's relationships,
+/// which are in no id order, so taking each claim's lock only when its turn
+/// came could deadlock against another writer of the same claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_atom_is_locked_before_the_first_belief_row(pool: PgPool) {
+    let doc = document("locks", &between_atoms(&[('B', 'C'), ('A', 'B')]));
+    // Every belief row first files its claim on a frame.
+    let locked = locked_while_waiting(&pool, "locks", doc, ("claim_frames", "true")).await;
+    assert_eq!(locked, ['A', 'B', 'C', 'D']);
+}
+
+/// The same for the factors: all targets of the transaction, and no claim
+/// besides. The atoms' own transaction has let go of the others.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_the_targets_are_locked_while_the_factors_are_written(pool: PgPool) {
+    let doc = document("targets", &between_atoms(&[('B', 'C'), ('A', 'B')]));
+    let gate = ("mass_functions", "NEW.slot_kind = 'edge'");
+    let locked = locked_while_waiting(&pool, "targets", doc, gate).await;
+    assert_eq!(locked, ['B', 'C']);
 }

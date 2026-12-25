@@ -1011,8 +1011,7 @@ async fn write_decomposition_edge(
 }
 
 /// One plan edge the walk wrote, carried out of the walk's transaction so its
-/// DS factor can be wired post-commit on a transaction of its own
-/// ([`wire_ds_half`]).
+/// DS factor can be wired post-commit ([`DsHalfRun`]).
 struct PlanEdgeForDs {
     edge_id: Uuid,
     was_created: bool,
@@ -1021,17 +1020,21 @@ struct PlanEdgeForDs {
     target_id: Uuid,
     target_type: String,
     relationship: String,
+    /// The DS half still has to give it a factor ([`belief_edges`]).
+    needs_factor: bool,
 }
 
-/// The edges of `written` (the plan edges a walk wrote or found) that the DS
-/// half still has to give a factor: between two claims, of a relationship
-/// that carries belief, in force, and without a factor. Each edge once: two
-/// plan relationships can name one edge.
+/// The edges of `written` (the plan edges a walk wrote or found) that carry
+/// belief: between two claims, of an epistemic relationship, in force. Each
+/// edge once: two plan relationships can name one edge. Those without a factor
+/// are marked for the DS half; the others only place them in
+/// [`factor_order`], which is then the same however much of the half an
+/// earlier ingest completed.
 ///
 /// # Errors
 /// An internal error when a read fails (the walk's transaction is then
 /// unusable and nothing commits).
-async fn edges_needing_a_factor(
+async fn belief_edges(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     written: Vec<PlanEdgeForDs>,
@@ -1041,8 +1044,8 @@ async fn edges_needing_a_factor(
     };
     let profile = RestrictionProfile::scientific();
     let mut seen: HashSet<Uuid> = HashSet::new();
-    let mut needing = Vec::new();
-    for edge in written {
+    let mut carrying = Vec::new();
+    for mut edge in written {
         if edge.source_type != "claim"
             || edge.target_type != "claim"
             || matches!(
@@ -1053,22 +1056,24 @@ async fn edges_needing_a_factor(
         {
             continue;
         }
-        let needs_one = edge.was_created
-            || (EdgeRepository::is_in_force(&mut *conn, edge.edge_id)
+        if !edge.was_created {
+            if !EdgeRepository::is_in_force(&mut *conn, edge.edge_id)
                 .await
                 .map_err(internal_error)?
-                && !epigraph_db::MassFunctionRepository::exists_for_edge(
-                    &mut *conn,
-                    viewer,
-                    edge.edge_id,
-                )
-                .await
-                .map_err(internal_error)?);
-        if needs_one {
-            needing.push(edge);
+            {
+                continue;
+            }
+            edge.needs_factor = !epigraph_db::MassFunctionRepository::exists_for_edge(
+                &mut *conn,
+                viewer,
+                edge.edge_id,
+            )
+            .await
+            .map_err(internal_error)?;
         }
+        carrying.push(edge);
     }
-    Ok(needing)
+    Ok(carrying)
 }
 
 /// A step of [`factor_order`]: indices into the edges it was given.
@@ -1179,100 +1184,284 @@ fn factor_order(edges: &[(Uuid, Uuid)]) -> Vec<FactorStep> {
         .collect()
 }
 
-/// What [`wire_ds_half`] wired.
-struct DsHalf {
-    /// Atoms given their own BBA, and the default frame; `None` when there
-    /// were none to wire, or the batch failed as a whole.
-    atoms: Option<usize>,
-    frame_id: Option<Uuid>,
-    /// Edges given a factor.
-    factors: usize,
+/// How many atoms, or edges, one transaction of the DS half wires at most.
+/// Each holds the claims it writes until it commits, so this bounds how long
+/// any other writer of one of them waits.
+const DS_BATCH: usize = 10;
+
+/// How many of `claims` (the claims the next items write, in wiring order) the
+/// next batch takes: up to [`DS_BATCH`], and either only claims the session can
+/// lock up front, or one claim it cannot (`not_lockable`), however often. A
+/// claim that cannot be locked up front is locked by its first write, and a
+/// batch must then hold no other claim (see [`DsHalfRun`]).
+fn ds_batch_len(claims: &[Uuid], not_lockable: &HashSet<Uuid>) -> usize {
+    let Some(first) = claims.first() else {
+        return 0;
+    };
+    let alone = not_lockable.contains(first);
+    claims
+        .iter()
+        .take(DS_BATCH)
+        .take_while(|claim| {
+            if alone {
+                *claim == first
+            } else {
+                !not_lockable.contains(claim)
+            }
+        })
+        .count()
 }
 
-/// The DS half of a document walk, on its own transaction `conn`: the BBA of
-/// every atom in `atoms`, then the factor of every edge in `edges`, each
-/// claim's incoming edges before its outgoing ones ([`factor_order`]). An
-/// edge factor is a snapshot of its source's belief, so this order is what
-/// makes a first ingest and a re-ingest store the same masses.
-///
-/// Takes the row lock of every claim it will write and the session may lock
-/// first, in id order: the wiring order is the document's, which two walks
-/// sharing claims do not share. No claim it holds is waited for after that,
-/// by an atom's BBA or by an edge's factor.
-///
-/// Best-effort within: an atom or an edge that fails is logged, undone alone
-/// and not counted.
-///
-/// # Errors
-/// The claims could not be locked; `conn`'s transaction is then unusable.
-async fn wire_ds_half(
-    conn: &mut sqlx::PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    agent_id: Uuid,
-    atoms: &[BatchDsEntry],
-    edges: &[PlanEdgeForDs],
-) -> Result<DsHalf, epigraph_db::DbError> {
-    let written: Vec<Uuid> = atoms
-        .iter()
-        .map(|a| a.claim_id)
-        .chain(edges.iter().map(|e| e.target_id))
-        .collect();
-    ClaimRepository::current_state_locked(&mut *conn, viewer, &written).await?;
+/// The edges to wire as [`factor_order`] has them, in runs: the steps between
+/// two cyclic ones are one run, so a batch may span them. `true` for a cyclic
+/// step. Edges that need no factor are left out.
+fn factor_runs(edges: &[PlanEdgeForDs]) -> Vec<(Vec<usize>, bool)> {
+    let ends: Vec<(Uuid, Uuid)> = edges.iter().map(|e| (e.source_id, e.target_id)).collect();
+    let mut runs: Vec<(Vec<usize>, bool)> = Vec::new();
+    for step in factor_order(&ends) {
+        let open: Vec<usize> = step
+            .edges
+            .into_iter()
+            .filter(|&i| edges[i].needs_factor)
+            .collect();
+        match runs.last_mut() {
+            Some((run, false)) if !step.cyclic => run.extend(open),
+            _ => runs.push((open, step.cyclic)),
+        }
+    }
+    runs
+}
 
-    let mut half = DsHalf {
-        atoms: None,
-        frame_id: None,
-        factors: 0,
-    };
-    if !atoms.is_empty() {
-        match ds_auto::auto_wire_ds_batch(&mut *conn, viewer, atoms, agent_id).await {
-            Ok((frame_id, wired)) => {
-                half.atoms = Some(wired);
-                half.frame_id = Some(frame_id);
+/// What the DS half made of an edge it was to give a factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FactorState {
+    /// The half stopped before the edge, or the wire failed or carried nothing.
+    Missing,
+    /// The source holds no belief to propagate.
+    SourceFactorless,
+    /// The edge has its factor.
+    Wired,
+}
+
+/// How many edges are still waiting for a factor, given each edge's `state`
+/// (`None`: it needed none). Every one without a factor counts, except where
+/// its source can never hold a belief: a node of the document's structure
+/// (`structural`: an ingest gives only atoms a mass of their own) that no edge
+/// still waiting leads into.
+fn factors_missing(
+    edges: &[(Uuid, Uuid)],
+    states: &[Option<FactorState>],
+    structural: &HashSet<Uuid>,
+) -> usize {
+    let mut open: Vec<(Uuid, Uuid)> = Vec::new();
+    let mut idle: Vec<(Uuid, Uuid)> = Vec::new();
+    for (&edge, state) in edges.iter().zip(states) {
+        match state {
+            None | Some(FactorState::Wired) => {}
+            Some(FactorState::SourceFactorless) if structural.contains(&edge.0) => idle.push(edge),
+            Some(_) => open.push(edge),
+        }
+    }
+    let mut fed: HashSet<Uuid> = open.iter().map(|(_, target)| *target).collect();
+    loop {
+        let (waiting, rest): (Vec<_>, Vec<_>) = idle
+            .into_iter()
+            .partition(|(source, _)| fed.contains(source));
+        if waiting.is_empty() {
+            return open.len();
+        }
+        fed.extend(waiting.iter().map(|(_, target)| *target));
+        open.extend(waiting);
+        idle = rest;
+    }
+}
+
+/// What [`DsHalfRun::run`] stored.
+#[derive(Default)]
+struct DsHalf {
+    /// Atoms given their own BBA, and the default frame; `None` when there
+    /// were none to wire, or no batch of them committed.
+    atoms: Option<usize>,
+    frame_id: Option<Uuid>,
+    /// Why the half stopped early, if it did. What it had committed stays.
+    stopped: Option<String>,
+}
+
+/// The DS half of a document walk: the BBA of every atom in `atoms`, then the
+/// factor of every edge in `edges` that needs one, each claim's incoming edges
+/// before its outgoing ones ([`factor_order`]). An edge factor is a snapshot of
+/// its source's belief, so this order is what makes a first ingest and a
+/// re-ingest store the same masses.
+///
+/// In batches, each a transaction of its own that locks the claims it writes
+/// in id order before its first write, and holds them only until it commits
+/// ([`DS_BATCH`]). The wiring order is the document's, which two walks sharing
+/// claims do not share; but a batch waits for a claim only before it holds a
+/// later one, so two walks never wait for each other. A claim the session may
+/// write a belief onto but not lock (another group's public claim) is not in
+/// that order: a batch that writes one writes no other claim. Atoms are taken
+/// by the name of their declared frame, so that two walks creating the same
+/// frames create them in one order too.
+///
+/// A batch that cannot be stored stops the half: an edge after it could take
+/// its factor from a source that is not settled, and an edge that has a factor
+/// is never wired again. A re-ingest takes up what is left, in the same order.
+/// Within a batch the half is best-effort: an atom or an edge that fails is
+/// logged, undone alone and not counted.
+struct DsHalfRun<'a> {
+    server: &'a Ctx,
+    author: crate::write_identity::WriteIdentity,
+    grant: Option<&'a epigraph_db::TeamWriteGrant>,
+    agent_id: Uuid,
+    edges: &'a [PlanEdgeForDs],
+    /// One per edge of `edges`; `None` where it needs no factor.
+    states: Vec<Option<FactorState>>,
+    not_lockable: HashSet<Uuid>,
+}
+
+impl<'a> DsHalfRun<'a> {
+    async fn run(
+        &mut self,
+        viewer: &epigraph_db::visibility::Viewer,
+        mut atoms: Vec<BatchDsEntry>,
+    ) -> DsHalf {
+        let mut half = DsHalf::default();
+        atoms.sort_by(|a, b| {
+            let frame = |e: &BatchDsEntry| e.axis.as_ref().map(|axis| axis.frame.clone());
+            (frame(a), a.claim_id).cmp(&(frame(b), b.claim_id))
+        });
+        let wired = async {
+            self.wire_atoms(viewer, &atoms, &mut half).await?;
+            self.wire_edges(viewer).await
+        }
+        .await;
+        half.stopped = wired.err();
+        half
+    }
+
+    /// Begin the batch that writes the first of `claims`: its transaction,
+    /// holding its claims, and how many of `claims` it covers.
+    async fn begin_batch(
+        &mut self,
+        viewer: &epigraph_db::visibility::Viewer,
+        claims: &[Uuid],
+    ) -> Result<(IngestTx<'a>, usize), String> {
+        loop {
+            let len = ds_batch_len(claims, &self.not_lockable);
+            let batch = &claims[..len];
+            let mut tx =
+                begin_ingest_tx(self.server, self.author, "ingest_document_ds", self.grant)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let locked: HashSet<Uuid> =
+                ClaimRepository::current_state_locked(&mut *tx, viewer, batch)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+            if batch.iter().all(|c| locked.contains(c)) || batch.iter().all(|c| *c == batch[0]) {
+                return Ok((tx, len));
             }
-            Err(e) => tracing::warn!("ds auto-wire batch failed: {e}"),
+            // Nothing is written yet: the locks go with `tx`, and the claims
+            // it could not lock get batches of their own.
+            self.not_lockable
+                .extend(batch.iter().filter(|c| !locked.contains(c)));
         }
     }
 
-    let ends: Vec<(Uuid, Uuid)> = edges.iter().map(|e| (e.source_id, e.target_id)).collect();
-    for step in factor_order(&ends) {
-        let mut open = step.edges;
-        loop {
-            let mut without_source_belief = Vec::new();
-            let mut wired = 0_usize;
-            for &i in &open {
-                let e = &edges[i];
-                match ds_auto::auto_wire_edge_if_epistemic(
-                    &mut *conn,
-                    viewer,
-                    e.was_created,
-                    e.edge_id,
-                    e.source_id,
-                    &e.source_type,
-                    e.target_id,
-                    &e.target_type,
-                    &e.relationship,
-                    agent_id,
-                )
-                .await
-                {
-                    Some(ds_auto::EdgeFactorOutcome::Wired) => wired += 1,
-                    Some(ds_auto::EdgeFactorOutcome::SourceFactorless) => {
-                        without_source_belief.push(i);
+    async fn wire_atoms(
+        &mut self,
+        viewer: &epigraph_db::visibility::Viewer,
+        atoms: &[BatchDsEntry],
+        half: &mut DsHalf,
+    ) -> Result<(), String> {
+        let claims: Vec<Uuid> = atoms.iter().map(|a| a.claim_id).collect();
+        let mut done = 0_usize;
+        while done < atoms.len() {
+            let (mut tx, len) = self.begin_batch(viewer, &claims[done..]).await?;
+            let batch = &atoms[done..done + len];
+            let (frame_id, wired) =
+                ds_auto::auto_wire_ds_batch(&mut tx, viewer, batch, self.agent_id).await?;
+            tx.commit().await?;
+            *half.atoms.get_or_insert(0) += wired;
+            half.frame_id = Some(frame_id);
+            done += len;
+        }
+        Ok(())
+    }
+
+    async fn wire_edges(&mut self, viewer: &epigraph_db::visibility::Viewer) -> Result<(), String> {
+        for (mut open, cyclic) in factor_runs(self.edges) {
+            loop {
+                let mut wired_any = false;
+                let targets: Vec<Uuid> = open.iter().map(|&i| self.edges[i].target_id).collect();
+                let mut done = 0_usize;
+                while done < open.len() {
+                    let (mut tx, len) = self.begin_batch(viewer, &targets[done..]).await?;
+                    let mut states = Vec::with_capacity(len);
+                    for &i in &open[done..done + len] {
+                        states.push((i, self.wire_edge(viewer, &mut tx, &self.edges[i]).await?));
                     }
-                    _ => {}
+                    tx.commit().await?;
+                    for (i, state) in states {
+                        wired_any |= state == FactorState::Wired;
+                        self.states[i] = Some(state);
+                    }
+                    done += len;
+                }
+                // On a cycle an edge wired later in the step may be what gives
+                // an earlier edge's source its belief; elsewhere the source is
+                // settled.
+                open.retain(|&i| self.states[i] == Some(FactorState::SourceFactorless));
+                if !cyclic || !wired_any || open.is_empty() {
+                    break;
                 }
             }
-            half.factors += wired;
-            // On a cycle an edge wired later in the step may be what gives an
-            // earlier edge's source its belief; elsewhere the source is settled.
-            if !step.cyclic || wired == 0 || without_source_belief.is_empty() {
-                break;
-            }
-            open = without_source_belief;
         }
+        Ok(())
     }
-    Ok(half)
+
+    async fn wire_edge(
+        &self,
+        viewer: &epigraph_db::visibility::Viewer,
+        conn: &mut sqlx::PgConnection,
+        e: &PlanEdgeForDs,
+    ) -> Result<FactorState, String> {
+        // `was_created: false`: another walk of the document may have wired
+        // the edge since this one's walk committed, so its factor is looked
+        // for whoever created it.
+        let outcome = ds_auto::auto_wire_edge_if_epistemic(
+            &mut *conn,
+            viewer,
+            false,
+            e.edge_id,
+            e.source_id,
+            &e.source_type,
+            e.target_id,
+            &e.target_type,
+            &e.relationship,
+            self.agent_id,
+        )
+        .await;
+        Ok(match outcome {
+            Some(ds_auto::EdgeFactorOutcome::Wired) => FactorState::Wired,
+            Some(ds_auto::EdgeFactorOutcome::SourceFactorless) => FactorState::SourceFactorless,
+            Some(_) => FactorState::Missing,
+            None => {
+                let wired = epigraph_db::MassFunctionRepository::exists_for_edge(
+                    &mut *conn, viewer, e.edge_id,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                if wired {
+                    FactorState::Wired
+                } else {
+                    FactorState::Missing
+                }
+            }
+        })
+    }
 }
 
 /// A plan edge the planner emitted as an author's attribution of one of the
@@ -2004,6 +2193,8 @@ async fn walk_document(
     let mut para_new_count = 0_usize;
     let mut para_dedup_count = 0_usize;
     let mut new_paragraph_paths: Vec<String> = Vec::new();
+    // Every claim the walk resolved to, to be labelled at its end (step 5d).
+    let mut converged: Vec<Uuid> = Vec::new();
     let mut converged_unlabelled = 0_usize;
     let mut caller_labels_withheld = 0_usize;
     let mut ds_entries: Vec<BatchDsEntry> = Vec::new();
@@ -2014,8 +2205,8 @@ async fn walk_document(
 
     // `decl` was resolved above, before the paper row (see there).
     // Every NEW atom's `(content_hash, agent)` dedup lock, taken here at once
-    // and in key order, before the walk takes any claim row lock (the label
-    // merge onto an existing claim an atom resolves to). Taken one atom at a time in
+    // and in key order, before the walk takes any claim row lock (its label
+    // merges, step 5d). Taken one atom at a time in
     // document order instead, they could deadlock (40P01) against another
     // multi-pair writer meeting the same new atoms in another order, or
     // against a consolidation that holds one of them while it waits on a row
@@ -2078,18 +2269,10 @@ async fn walk_document(
             paper_id,
         )
         .await?;
-        // Idempotent add: also runs on the dedup branch below, so an atom
-        // shared across papers (convergence) picks up every paper's label —
-        // when this author may write it; see `label_resolved_claim`.
+        // An atom shared across papers (convergence) picks up every paper's
+        // label too, at the end of the walk (step 5d).
         if resolved_to_existing {
-            let labels =
-                labels_for_resolved_claim(&mut tx, viewer, persisted_id, agent_id, &claim_labels)
-                    .await?;
-            if !label_resolved_claim(&mut tx, persisted_id, labels).await? {
-                converged_unlabelled += 1;
-            } else if labels.len() < claim_labels.len() {
-                caller_labels_withheld += 1;
-            }
+            converged.push(persisted_id);
         } else {
             ClaimRepository::update_labels_conn(&mut tx, persisted_id, &claim_labels, &[])
                 .await
@@ -2423,7 +2606,7 @@ async fn walk_document(
 
         // The edge's DS factor is wired AFTER the walk commits (step 6), on its
         // own stamped transaction. Record what that needs;
-        // `edges_needing_a_factor` picks the ones that need one.
+        // `belief_edges` picks the ones that carry belief.
         written_edges.push(PlanEdgeForDs {
             edge_id: row.id,
             was_created,
@@ -2432,13 +2615,14 @@ async fn walk_document(
             target_id: tgt,
             target_type: edge.target_type.clone(),
             relationship: edge.relationship.clone(),
+            needs_factor: true,
         });
     }
 
     let factor_edges = if levels == IngestLevels::Spine {
         Vec::new()
     } else {
-        edges_needing_a_factor(&mut tx, viewer, written_edges).await?
+        belief_edges(&mut tx, viewer, written_edges).await?
     };
 
     // ── 5b. Mark paper as processed by this pipeline — INSIDE the walk ──
@@ -2483,20 +2667,36 @@ async fn walk_document(
     .await
     .map_err(internal_error)?;
 
+    // ── 5d. Label the converged claims — INSIDE the walk, last ──
+    // The label is an UPDATE, so it locks the claim until the walk commits. In
+    // id order, the order the DS half and another walk take claims in, not the
+    // document's; and last, so the claims are held no longer than that takes.
+    // An idempotent add, made when this author may write the claim; see
+    // `label_resolved_claim`.
+    converged.sort_unstable();
+    for claim_id in converged {
+        let labels =
+            labels_for_resolved_claim(&mut tx, viewer, claim_id, agent_id, &claim_labels).await?;
+        if !label_resolved_claim(&mut tx, claim_id, labels).await? {
+            converged_unlabelled += 1;
+        } else if labels.len() < claim_labels.len() {
+            caller_labels_withheld += 1;
+        }
+    }
+
     tx.commit().await.map_err(|e| {
         crate::errors::internal_error_logged(format!("{tool_name}: could not commit"), e)
     })?;
 
     // ── 6. DS wiring: per-atom BBAs, then edge factors, POST-COMMIT, best-effort ──
     //
-    // Its own transaction, stamped from the same author, for the reason
+    // Its own transactions, stamped from the same author, for the reason
     // `workflow_ingest::execute_workflow_ingest_with_inserted` records: the DS
     // half is best-effort by this tool's contract, so a DS failure must not roll
-    // back a document that landed. Inside it the per-edge and per-entry work is
-    // SAVEPOINT-wrapped by `auto_wire_edge_if_epistemic` / `auto_wire_ds_batch`,
-    // so one bad entry does not abort the rest (`wire_ds_half`) — and because this connection IS
-    // inside a transaction, their `conn.begin()` is a SAVEPOINT, not the bare
-    // `BEGIN` a pooled checkout would have turned it into.
+    // back a document that landed. Several short ones, not one: see `DsHalfRun`.
+    // Inside each the per-edge and per-entry work is SAVEPOINT-wrapped by
+    // `auto_wire_edge_if_epistemic` / `auto_wire_ds_batch`, so one bad entry does
+    // not abort the rest of its batch.
     //
     // On the unstamped pool this half was refused at `claim_frames` on BOTH
     // schema configurations, so `claims_ds_wired` was never non-zero there.
@@ -2505,54 +2705,55 @@ async fn walk_document(
     // transaction.
     // `claims_missing_bba`: of the atoms queued for a BBA (`ds_entries`: the
     // walk's new atoms and the backfill), how many have none once this half is
-    // done. Every one when the half does not run or does not commit.
-    // `edges_missing_factor`: the same, of the edges that need a factor
-    // (`factor_edges`).
-    let queued_bbas = ds_entries.len();
-    let queued_factors = factor_edges.len();
-    let (claims_ds_wired, ds_frame_id, claims_missing_bba, edges_missing_factor) = if levels
-        == IngestLevels::Spine
-    {
-        (None, None, None, None)
-    } else {
-        match begin_ingest_tx(server, author, "ingest_document_ds", resolution.grant()).await {
-            Ok(mut ds_tx) => {
-                let half =
-                    wire_ds_half(&mut ds_tx, viewer, agent_id, &ds_entries, &factor_edges).await;
-                let committed = match half {
-                    Ok(half) => ds_tx.commit().await.map(|()| half),
-                    Err(e) => Err(e.to_string()),
-                };
-                match committed {
-                    Ok(half) => (
-                        half.atoms,
-                        half.frame_id.map(|id| id.to_string()),
-                        Some(queued_bbas.saturating_sub(half.atoms.unwrap_or(0))),
-                        Some(queued_factors.saturating_sub(half.factors)),
-                    ),
-                    Err(e) => {
-                        tracing::warn!(
-                            paper_id = %paper_id,
-                            "ingest_document ds wiring could not be stored: {e}. The document is \
-                             stored; its atoms carry no BBA and its edges no factor until a \
-                             re-ingest or a recompute reaches them"
-                        );
-                        (None, None, Some(queued_bbas), Some(queued_factors))
-                    }
-                }
-            }
-            Err(e) => {
+    // done or has stopped. `edges_missing_factor`: the same, of the edges that
+    // need a factor (`factors_missing`).
+    let (claims_ds_wired, ds_frame_id, claims_missing_bba, edges_missing_factor) =
+        if levels == IngestLevels::Spine {
+            (None, None, None, None)
+        } else {
+            let queued_bbas = ds_entries.len();
+            let mut run = DsHalfRun {
+                server,
+                author,
+                grant: resolution.grant(),
+                agent_id,
+                edges: &factor_edges,
+                states: factor_edges
+                    .iter()
+                    .map(|e| e.needs_factor.then_some(FactorState::Missing))
+                    .collect(),
+                not_lockable: HashSet::new(),
+            };
+            let half = run.run(viewer, ds_entries).await;
+            let ends: Vec<(Uuid, Uuid)> = factor_edges
+                .iter()
+                .map(|e| (e.source_id, e.target_id))
+                .collect();
+            let structural: HashSet<Uuid> = plan
+                .claims
+                .iter()
+                .filter(|c| c.level < 3)
+                .filter_map(|c| id_map.get(&c.id).copied())
+                .collect();
+            let missing_bbas = queued_bbas.saturating_sub(half.atoms.unwrap_or(0));
+            let missing_factors = factors_missing(&ends, &run.states, &structural);
+            if let Some(e) = &half.stopped {
                 tracing::warn!(
                     paper_id = %paper_id,
-                    "ingest_document ds wiring skipped: {}. The document is stored and intact; \
-                     its new atoms carry no BBA and its edges no factor until a re-ingest or a \
-                     recompute reaches them",
-                    e
+                    missing_bbas,
+                    missing_factors,
+                    "ingest_document ds wiring stopped: {e}. The document is stored and intact; \
+                     the atoms and edges it had not reached carry no BBA and no factor until a \
+                     re-ingest or a recompute reaches them"
                 );
-                (None, None, Some(queued_bbas), Some(queued_factors))
             }
-        }
-    };
+            (
+                half.atoms,
+                half.frame_id.map(|id| id.to_string()),
+                Some(missing_bbas),
+                Some(missing_factors),
+            )
+        };
 
     // ── 8. The embeddings: queued by `walk_document_and_embed`, on the host ──
 
@@ -3578,10 +3779,12 @@ pub struct IngestDocumentResponse {
     /// (`supports`, `contradicts`, ...), written or found by this ingest and
     /// without a factor when it began: how many still have none after it, so
     /// the source moves no belief on the target. 0 when every one was wired.
-    /// An edge from a claim that holds no belief (a paragraph, which has no
-    /// BBA of its own) or only full ignorance stays counted. When the
-    /// post-commit DS half failed, a re-ingest of the same document by the
-    /// same agent, into the same scope, wires them after the atoms.
+    /// An edge from a paragraph, section or thesis that holds no belief, and
+    /// that no edge still waiting for a factor leads into, is not counted: it
+    /// has nothing to propagate. An edge from an atom that holds no belief, or
+    /// from a claim that holds only full ignorance, is. When the post-commit
+    /// DS half failed or stopped part-way, a re-ingest of the same document by
+    /// the same agent, into the same scope, wires what is left.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edges_missing_factor: Option<usize>,
     /// Atoms whose text only a RETIRED claim holds (superseded, or marked a
@@ -3853,6 +4056,101 @@ mod tests {
 
     fn step(edges: &[&str], cyclic: bool) -> (Vec<String>, bool) {
         (edges.iter().map(ToString::to_string).collect(), cyclic)
+    }
+
+    fn named(letters: &str) -> Vec<Uuid> {
+        letters
+            .bytes()
+            .map(|c| Uuid::from_u128(u128::from(c)))
+            .collect()
+    }
+
+    /// [`factor_runs`] on edges named by letter; a lower-case edge needs no
+    /// factor and only takes its place in the order.
+    fn runs_of(edges: &[&str]) -> Vec<(Vec<String>, bool)> {
+        let plan: Vec<PlanEdgeForDs> = edges
+            .iter()
+            .map(|e| {
+                let ends = named(&e.to_uppercase());
+                PlanEdgeForDs {
+                    edge_id: Uuid::new_v4(),
+                    was_created: true,
+                    source_id: ends[0],
+                    source_type: "claim".to_string(),
+                    target_id: ends[1],
+                    target_type: "claim".to_string(),
+                    relationship: "supports".to_string(),
+                    needs_factor: e.chars().all(char::is_uppercase),
+                }
+            })
+            .collect();
+        factor_runs(&plan)
+            .into_iter()
+            .map(|(run, cyclic)| (run.iter().map(|&i| edges[i].to_string()).collect(), cyclic))
+            .collect()
+    }
+
+    /// Steps without a cycle join into one run, a cycle is a run of its own,
+    /// and an edge that has its factor still decides the order of the others.
+    #[test]
+    fn a_run_ends_at_a_cycle() {
+        assert_eq!(
+            runs_of(&["DE", "CD", "BC", "CB", "AB"]),
+            [
+                step(&["AB"], false),
+                step(&["BC", "CB"], true),
+                step(&["CD", "DE"], false)
+            ]
+        );
+        assert_eq!(runs_of(&["CD", "bc", "AB"]), [step(&["AB", "CD"], false)]);
+    }
+
+    #[test]
+    fn a_batch_is_bounded_and_keeps_an_unlockable_claim_alone() {
+        let none = HashSet::new();
+        assert_eq!(ds_batch_len(&[], &none), 0);
+        assert_eq!(ds_batch_len(&named("ABC"), &none), 3);
+        let many: Vec<Uuid> = (0..25).map(Uuid::from_u128).collect();
+        assert_eq!(ds_batch_len(&many, &none), DS_BATCH);
+        let foreign: HashSet<Uuid> = named("X").into_iter().collect();
+        assert_eq!(ds_batch_len(&named("ABXC"), &foreign), 2);
+        assert_eq!(ds_batch_len(&named("XXAB"), &foreign), 2);
+        assert_eq!(ds_batch_len(&named("XAXB"), &foreign), 1);
+    }
+
+    /// `P` and `Q` are structure; every other letter is an atom.
+    #[test]
+    fn an_edge_counts_as_missing_unless_its_source_can_hold_no_belief() {
+        use FactorState::{Missing, SourceFactorless, Wired};
+        let count = |edges: &[(&str, Option<FactorState>)]| {
+            let ends: Vec<(Uuid, Uuid)> = edges
+                .iter()
+                .map(|(e, _)| (named(e)[0], named(e)[1]))
+                .collect();
+            let states: Vec<_> = edges.iter().map(|(_, state)| *state).collect();
+            factors_missing(&ends, &states, &named("PQ").into_iter().collect())
+        };
+        assert_eq!(count(&[("AB", None), ("BC", Some(Wired))]), 0);
+        assert_eq!(count(&[("AB", Some(Missing)), ("PA", Some(Missing))]), 2);
+        // An atom may still get its belief; nothing leads into P.
+        assert_eq!(count(&[("AB", Some(SourceFactorless))]), 1);
+        assert_eq!(count(&[("PA", Some(SourceFactorless))]), 0);
+        assert_eq!(
+            count(&[
+                ("PQ", Some(SourceFactorless)),
+                ("QP", Some(SourceFactorless))
+            ]),
+            0
+        );
+        // An edge still to be wired leads into P, and through P into Q.
+        assert_eq!(
+            count(&[
+                ("QA", Some(SourceFactorless)),
+                ("PQ", Some(SourceFactorless)),
+                ("AP", Some(Missing))
+            ]),
+            3
+        );
     }
 
     #[test]

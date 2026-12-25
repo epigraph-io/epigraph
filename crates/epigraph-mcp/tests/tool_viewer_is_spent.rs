@@ -1554,7 +1554,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ReasoningTraceRepository::create",
             "WorkflowRepository::exists",
             "begin_ingest_tx",
-            "begin_ingest_tx",
             "epigraph_db::create_ingest_author_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
@@ -1575,7 +1574,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // the factor itself takes the viewer.
     (
         "epigraph-service/src/ingest_walk.rs",
-        "edges_needing_a_factor",
+        "belief_edges",
         &["EdgeRepository::is_in_force"],
     ),
     // control check on the walk's own stamped transaction:

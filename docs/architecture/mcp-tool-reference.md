@@ -47,16 +47,22 @@ function: `atom_bbas_backfilled` counts them, and the retry still reports
 `already_ingested: true`. No ingest repairs another agent's atom. A private or
 team ingest repairs only the agent's non-public atoms in the ingest's own
 group, never a public atom (its mass function would be public). A retracted
-mass function is never re-added. 
+mass function is never re-added.
+
 **Edge factors.** A relationship that carries belief (`supports`,
 `contradicts`, ...) moves its target's belief through a mass function of its
 own, the edge factor: a snapshot of the source's belief when it is wired. The
 factors are wired after the atoms' mass functions, each claim's incoming
 relationships before its outgoing ones, so a first ingest and a re-ingest
-store the same masses. `edges_missing_factor` counts the relationships that
-still have no factor: those from a claim that holds no belief (a paragraph
-has no mass function of its own), and all of them when the post-commit wiring
-was lost, which a re-ingest repairs together with the atoms.
+store the same masses. Atoms and factors are wired after the document is
+committed, in short transactions of at most ten, so another writer of a claim
+waits for one of those, not for the whole wiring. (The walk before them is one
+transaction: a claim it labels stays locked until it commits.) When the wiring
+stops part way, what it committed stays and a re-ingest wires the rest in the
+same order.
+`edges_missing_factor` counts the relationships that still wait for a factor.
+One whose source can hold no belief (a thesis, section or paragraph that
+nothing supports) is not counted.
 
 **Which claim an atom resolves to.** A public ingest resolves an atom only to
 an existing PUBLIC claim with the same text: a current one before a retired
