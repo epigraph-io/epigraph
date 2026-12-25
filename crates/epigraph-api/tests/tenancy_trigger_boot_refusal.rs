@@ -44,7 +44,9 @@ async fn a_database_at_head_boots(pool: PgPool) {
 /// database below 354 that holds harvester rows, see 354's header.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_below_354_boots(pool: PgPool) {
-    // 476 re-states 406's paper step, so its undo runs first of all.
+    // 503 re-states 476's merge functions, so its undo runs first of all.
+    undo(&pool, "../../docs/runbooks/503-undo.sql").await;
+    // 476 re-states 406's paper step, so its undo runs next.
     let undo_476 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/476-undo.sql"),
     )
@@ -421,7 +423,9 @@ async fn a_disabled_368_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_368_undone_still_boots(pool: PgPool) {
-    // 475 re-states 368's follower, so its undo runs first, and 476's before it.
+    // 475 re-states 368's follower, so its undo runs first, 476's before it, and
+    // 503's before that.
+    undo(&pool, "../../docs/runbooks/503-undo.sql").await;
     undo(&pool, "../../docs/runbooks/476-undo.sql").await;
     undo(&pool, "../../docs/runbooks/475-undo.sql").await;
     let undo = std::fs::read_to_string(
@@ -577,7 +581,9 @@ async fn a_database_with_426_undone_still_boots(pool: PgPool) {
     // 472's undo first: it re-states an oracle this one restores or drops. Then
     // 470's, whose follow triggers name columns this one drops.
     undo(&pool, "../../docs/runbooks/472-undo.sql").await;
-    // 470's refuses while 475 stands, and 475's while 476 does.
+    // 470's refuses while 475 stands, 475's while 476 does, and 476's while 503
+    // does.
+    undo(&pool, "../../docs/runbooks/503-undo.sql").await;
     undo(&pool, "../../docs/runbooks/476-undo.sql").await;
     undo(&pool, "../../docs/runbooks/475-undo.sql").await;
     undo(&pool, "../../docs/runbooks/470-undo.sql").await;
