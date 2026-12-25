@@ -817,7 +817,7 @@ async fn the_450_undo_restores_260s_record_and_450_re_applies(pool: PgPool) {
         .await
         .expect("rollback");
     drop(conn);
-    for later in ["476", "475", "472", "470"] {
+    for later in ["484", "479", "476", "475", "472", "470"] {
         sqlx::raw_sql(&repo_file(&format!("docs/runbooks/{later}-undo.sql")))
             .execute(&pool)
             .await

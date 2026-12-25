@@ -1,11 +1,14 @@
 -- Undo migration 479 (claim_lock_for_attach_and_share, backlog burndown
 -- M1222-140): restore 469's `epigraph_attach_writer_owner()` and 456's
 -- four-argument `epigraph_share_claims_with_team` byte for byte, and drop the
--- frame-assignment trigger and the three functions 479 added.
+-- frame-assignment trigger and the four functions 479 added.
 --
 -- ORDER: AFTER docs/runbooks/484-undo.sql (484 re-states this attach body), and
--- BEFORE docs/runbooks/469-undo.sql and docs/runbooks/456-undo.sql, whose
--- preconditions refuse 479's bodies. The binaries can stay as they are.
+-- BEFORE docs/runbooks/476-undo.sql (the share calls 476's functions while 479
+-- stands; then 475's), docs/runbooks/469-undo.sql and
+-- docs/runbooks/456-undo.sql, whose preconditions refuse 479's bodies. The
+-- binaries can stay as they are: a share looks the lock function up before it
+-- calls it.
 --
 -- WHAT IT LEAVES: every row, and 479's `_sqlx_migrations` row (re-introducing
 -- the rule is a NEW migration).
@@ -31,7 +34,7 @@ BEGIN
                'public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)');
     IF v_attach IS NULL OR v_share IS NULL
        OR v_attach NOT IN ('18a52556785554d98d57116e3a726e1d', '9c3d9eea0cef6a2cf580ca30518064aa')
-       OR v_share NOT IN ('35e643fc0700e984f0db90752b3ff8f9', '70eca50dbb3eea0accd0fc683c73fef7') THEN
+       OR v_share NOT IN ('408d5c16114035897d61c72cb57beb06', '70eca50dbb3eea0accd0fc683c73fef7') THEN
         RAISE EXCEPTION '479-undo: epigraph_attach_writer_owner (prosrc md5 %) or '
                         'epigraph_share_claims_with_team (prosrc md5 %) is neither 479''s body '
                         'nor the one 479 replaced: a later migration re-stated it. Undo that '
@@ -433,6 +436,7 @@ END $$;
 
 DROP FUNCTION IF EXISTS public.epigraph_claim_frame_attach_lock();
 DROP FUNCTION IF EXISTS public.epigraph_lock_writable_claim_for_attach(uuid);
+DROP FUNCTION IF EXISTS public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_share_lock_set(uuid[], uuid, boolean);
 
 COMMIT;

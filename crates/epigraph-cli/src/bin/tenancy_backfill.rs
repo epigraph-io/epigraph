@@ -3371,13 +3371,14 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_analysis_inherit_tenancy", 472),
     ("epigraph_claim_analyses_follow", 472),
     // 479, the claim lock an attach on a claim of the session's own groups
-    // takes, and the claims a share locks. Both read the FORCEd `claims`
+    // takes, the claims a share locks, and their lock. All read the FORCEd `claims`
     // through `epigraph_definer_bypass()` (the owner). Under a non-member owner
     // the first still finds and locks what the session may read and write; the
-    // second does not name (and so the share does not lock) the claims of other
-    // groups at the far end of an edge: fail OPEN (quiet).
+    // others do not name, and so do not lock, the claims of other groups at the
+    // far end of an edge: fail OPEN (quiet).
     ("epigraph_lock_writable_claim_for_attach", 479),
     ("epigraph_share_lock_set", 479),
+    ("epigraph_lock_claims_for_share", 479),
     // 484, the same lock for an attach on a claim of a team the session's
     // operator writes (392). Under a non-member owner it still finds and locks
     // what the session may read and update.
@@ -4454,7 +4455,8 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     ),
     // 479: the attach trigger runs as the writing session, so without the grant
     // every attach a member makes is 42501. The share's lock set names claims
-    // of any group, so only the share itself calls it.
+    // of any group, so only 479's own lock calls it; the binary calls that lock
+    // before a share, so without the grant every share is 42501.
     (
         "epigraph_lock_writable_claim_for_attach",
         "public.epigraph_lock_writable_claim_for_attach(uuid)",
@@ -4470,6 +4472,11 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_share_lock_set",
         "public.epigraph_share_lock_set(uuid[], uuid, boolean)",
         false,
+    ),
+    (
+        "epigraph_lock_claims_for_share",
+        "public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])",
+        true,
     ),
     // 209: the private-default read runs on every claim write that names
     // no visibility (a missing grant is 42501 on every default write); the

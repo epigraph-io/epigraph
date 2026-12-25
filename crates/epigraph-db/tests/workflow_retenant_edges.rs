@@ -628,8 +628,20 @@ async fn the_368_measure_counts_an_edge_left_in_the_old_group(pool: PgPool) {
     );
 }
 
-#[sqlx::test(migrations = "../../migrations")]
+/// On a database at 476, the newest of the migrations it undoes: a later one's
+/// undo would have to run before 476's.
+#[sqlx::test(migrations = false)]
 async fn the_368_undo_takes_the_trigger_and_its_function_out(pool: PgPool) {
+    let mut to_476 = sqlx::migrate!("../../migrations");
+    to_476.migrations.to_mut().retain(|m| m.version <= 476);
+    let mut conn = pool.acquire().await.expect("acquire");
+    to_476.run(&mut *conn).await.expect("migrate");
+    // 001's pg_dump header leaves session-level SETs behind.
+    sqlx::query("RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("RESET ALL");
+    drop(conn);
     let present = |pool: PgPool| async move {
         let tg: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \

@@ -1553,8 +1553,9 @@ fn the_undo_names_every_older_one_that_breaks_the_rule() {
 
 /// The undos 475's must run before refuse while it stands, and change nothing;
 /// so does 475's own over a body it does not know.
-#[sqlx::test(migrations = "../../migrations")]
+#[sqlx::test(migrations = false)]
 async fn the_older_undos_run_only_after_475s(pool: PgPool) {
+    migrate_to(&pool, 476).await;
     let before = catalog(&pool).await;
     let refused = |sql: String, words: &'static str| {
         let pool = pool.clone();

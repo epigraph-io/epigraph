@@ -2559,6 +2559,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_visibility.rs",
+        "lock_for_share_conn",
+        "LOCK through 479's definer `epigraph_lock_claims_for_share` on a STAMPED transaction: \
+         the claims `share_with_team_conn` locks, for the calls it could admit, and of the ids \
+         the caller passes those the session's own groups read. It answers nothing.",
+    ),
+    (
+        "claim_visibility.rs",
         "narrow_conn",
         "WRITE through 396's definer `epigraph_narrow_claims` on a STAMPED transaction: the \
          definer classifies every id against the session's own readable groups (an unreadable \
@@ -4768,6 +4775,20 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "admin_cascade.rs",
+        "unwalked_widening_acts",
+        "READ of `security_events`: the id and principal of each publicize or share act no \
+         cascade has followed up, for the replay. Maintenance connection only, like \
+         `pending_replays`; it returns audit rows' ids, no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "widening_act",
+        "READ of `security_events`: the claim ids one publicize or share act recorded, and when, \
+         for the replay of that act. Maintenance connection only, like `pending_replays`; no \
+         tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
         "record",
         "INSERT INTO `security_events` (append-only; 077's security_events_append admits a row \
          attributed to the session principal, or any row on the maintenance connection; 117 \
@@ -5328,6 +5349,21 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          DELETE, 126 elevated refusal) against that transaction's GUCs, so it deletes only rows \
          the caller may write and reports the rest as left. Pinned on the application role by \
          `epigraph-api/tests/community_membership_scope_test.rs`.",
+    ),
+    (
+        "scoped_belief.rs",
+        "delete_folds_of_claim",
+        "DELETE of one claim's stored `ds_combined_beliefs` folds, returning a count. Its control \
+         is the table's FORCE'd RLS (077 tenancy, 115 owner-scoped DELETE, 126 elevated refusal) \
+         against the connection's GUCs. The one caller is the replay of a widening act, on the \
+         maintenance connection. Pinned by `epigraph-mcp/tests/\
+         claim_visibility_cascade_app_role.rs`.",
+    ),
+    (
+        "divergence.rs",
+        "delete_for_claim",
+        "DELETE of one claim's `ds_bayesian_divergence` records, returning a count. The control \
+         and the one caller are those of `scoped_belief.rs::delete_folds_of_claim`.",
     ),
     (
         "scoped_belief.rs",

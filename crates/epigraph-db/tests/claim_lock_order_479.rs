@@ -13,6 +13,13 @@
 //!   itself being narrowed, makes the share answer VIS04 (retry);
 //! * an attach that waited while its claim went to another group, still
 //!   public, ends as one started afterwards;
+//! * two shares to one team, and a share and a narrowing to that team, both
+//!   complete when an author of what is shared is credited on a public claim
+//!   the other act holds;
+//! * a share that is handed the claims downstream of it, as the binary does,
+//!   holds only claims that sort before the one it waits for; a claim joined
+//!   between its locks and the act is not waited for; and the lock is taken
+//!   only for a call the share could admit, on claims the session reads;
 //! * attaches, shares, narrowings and publicizes of the same claims, run at
 //!   once and repeatedly, end without a deadlock and with every row on its
 //!   claim's tenancy;
@@ -21,6 +28,7 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+use epigraph_db::ClaimRepository;
 use sqlx::{Executor, PgConnection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
@@ -723,7 +731,586 @@ async fn a_claim_joined_while_the_share_waits_and_held_makes_it_retry(pool: PgPo
 }
 
 // ===========================================================================
-// 3. All of it at once
+// 3. The public claims an author is credited on
+// ===========================================================================
+
+/// An author node in `home`'s scope.
+async fn author(pool: &PgPool, home: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, key_kind, scope_group_id, scoped_name_key) \
+         VALUES (sha256(gen_random_uuid()::text::bytea), $1, 'seed-derived', $2, \
+                 sha256($1::text::bytea)) RETURNING id",
+    )
+    .bind(format!("Author {}", Uuid::new_v4()))
+    .bind(home)
+    .fetch_one(pool)
+    .await
+    .expect("author node")
+}
+
+/// A public claim owned by `group`, published by `agent`.
+async fn published(pool: &PgPool, agent: Uuid, group: Uuid, tag: &str) -> Uuid {
+    let claim = fixture::seed_group_claim(pool, agent, group, tag).await;
+    assert_eq!(
+        alone(pool, agent, Act::Publicize(vec![claim])).await,
+        ["publicized"]
+    );
+    claim
+}
+
+/// A draft of `who` whose author, also `who`'s, is credited on `work`.
+async fn draft_by_an_author_of(pool: &PgPool, who: &Person, work: Uuid) -> Uuid {
+    let draft = fixture::seed_group_claim(pool, who.agent, who.home, "an author's draft").await;
+    let node = author(pool, who.home).await;
+    edge(pool, (node, "agent"), (draft, "claim"), "asserts").await;
+    edge(pool, (node, "agent"), (work, "claim"), "AUTHORED").await;
+    draft
+}
+
+async fn lock_set(pool: &PgPool, claim: Uuid, home: Uuid) -> Vec<Uuid> {
+    let mut set: Vec<Uuid> =
+        sqlx::query_scalar("SELECT unnest(public.epigraph_share_lock_set(ARRAY[$1], $2, true))")
+            .bind(claim)
+            .bind(home)
+            .fetch_all(pool)
+            .await
+            .expect("lock set");
+    set.sort();
+    set
+}
+
+fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
+    ids.sort();
+    ids
+}
+
+type Said = Result<Vec<String>, sqlx::Error>;
+
+/// `first` runs until it is about to update the row `at` of a table; `second`
+/// starts and is given until it waits for the first; `hold` later both go on.
+async fn overlap(
+    pool: &PgPool,
+    at: (&str, Uuid),
+    first: (Uuid, Act),
+    second: (Uuid, Act),
+    hold: Duration,
+) -> (Said, Said) {
+    sqlx::raw_sql(&format!(
+        "CREATE OR REPLACE FUNCTION public.t479_pause() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock(4790); RETURN NEW; END $$; \
+         CREATE TRIGGER aaa_t479_pause BEFORE UPDATE ON public.{} FOR EACH ROW \
+         WHEN (OLD.id = '{}') EXECUTE FUNCTION public.t479_pause()",
+        at.0, at.1
+    ))
+    .execute(pool)
+    .await
+    .expect("pause");
+    let mut gate = pool.acquire().await.expect("acquire").detach();
+    let mut a = session(pool, first.0).await;
+    let mut b = session(pool, second.0).await;
+    let (pid_g, pid_a, pid_b) = (
+        backend(&mut gate).await,
+        backend(&mut a).await,
+        backend(&mut b).await,
+    );
+    gate.execute("BEGIN; SELECT pg_advisory_xact_lock(4790)")
+        .await
+        .expect("shut the gate");
+    let task_a = tokio::spawn(async move { run(&mut a, &first.1).await });
+    assert!(
+        blocked(pool, &task_a, pid_a, pid_g).await,
+        "PREMISE: the first act stops at the gate"
+    );
+    let task_b = tokio::spawn(async move { run(&mut b, &second.1).await });
+    assert!(
+        blocked(pool, &task_b, pid_b, pid_a).await,
+        "PREMISE: the second act waits for the first"
+    );
+    tokio::time::sleep(hold).await;
+    gate.execute("COMMIT").await.expect("open the gate");
+    let limit = Duration::from_secs(60);
+    let a = tokio::time::timeout(limit, task_a).await.expect("in time");
+    let b = tokio::time::timeout(limit, task_b).await.expect("in time");
+    sqlx::raw_sql(&format!("DROP TRIGGER aaa_t479_pause ON public.{}", at.0))
+        .execute(pool)
+        .await
+        .expect("remove the pause");
+    (
+        a.expect("the first session"),
+        b.expect("the second session"),
+    )
+}
+
+fn said(r: Said) -> String {
+    r.map_or_else(|e| e.to_string(), |s| s.join(","))
+}
+
+/// A draft joined to a public claim, and a draft by an author of that claim,
+/// are shared to one team at the same time: by one person, and by two. Both
+/// shares complete.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_shares_to_one_team_around_an_authors_public_claim(pool: PgPool) {
+    let p = person(&pool, "479-two-p").await;
+    let q = person(&pool, "479-two-q").await;
+    member(&pool, p.team, q.agent, "writer").await;
+    let mut ends = Vec::new();
+    for (other, hull) in [(&p, false), (&q, true)] {
+        let work = published(&pool, p.agent, p.home, "work").await;
+        let by = draft_by_an_author_of(&pool, &p, work).await;
+        let joined = fixture::seed_group_claim(&pool, other.agent, other.home, "joined").await;
+        let e = edge(&pool, (joined, "claim"), (work, "claim"), "supports").await;
+        let (first, second) = overlap(
+            &pool,
+            ("claims", joined),
+            (other.agent, Act::Share(vec![joined], p.team, hull)),
+            (p.agent, Act::Share(vec![by], p.team, hull)),
+            Duration::ZERO,
+        )
+        .await;
+        let (is, meet) = edge_and_meet(&pool, e).await;
+        ends.push((said(first), said(second), is == meet));
+    }
+    println!("479 two shares: {ends:?}");
+    let both = ("shared".to_string(), "shared".to_string(), true);
+    assert_eq!(ends, [both.clone(), both]);
+}
+
+/// A team's public claim goes back to the team while a draft by an author of
+/// it is shared to that team, whichever starts first and however long the
+/// first is held. Both complete.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_and_a_narrowing_to_the_same_team_both_complete(pool: PgPool) {
+    let p = person(&pool, "479-same-team").await;
+    let mut ends = Vec::new();
+    for (narrowing_first, hold) in [(true, 0), (true, 1500), (false, 0), (false, 1500)] {
+        let work = published(&pool, p.agent, p.team, "the team's work").await;
+        let draft = draft_by_an_author_of(&pool, &p, work).await;
+        let ev = fixture::seed_evidence(&pool, draft, "document").await;
+        let narrow = (p.agent, Act::Narrow(vec![work], "group"));
+        let share = (p.agent, Act::Share(vec![draft], p.team, true));
+        let hold = Duration::from_millis(hold);
+        // The share is stopped once its claim has moved.
+        let (narrow, share) = if narrowing_first {
+            overlap(&pool, ("claims", work), narrow, share, hold).await
+        } else {
+            let (s, n) = overlap(&pool, ("evidence", ev), share, narrow, hold).await;
+            (n, s)
+        };
+        ends.push((said(narrow), said(share)));
+        println!("479 same team, narrowing first {narrowing_first}: {ends:?}");
+    }
+    let both = ("narrowed".to_string(), "shared".to_string());
+    assert_eq!(ends, vec![both; 4]);
+}
+
+/// The author is recorded only on the team's row of the draft's document, the
+/// one the share merges the group's row into. The claims it is credited on are
+/// in the lock set, and no other author's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_of_the_document_a_share_merges_into_counts(pool: PgPool) {
+    let p = person(&pool, "479-merge-p").await;
+    let q = person(&pool, "479-merge-q").await;
+    member(&pool, p.team, q.agent, "writer").await;
+    let work = published(&pool, p.agent, p.home, "work").await;
+    let draft = fixture::seed_group_claim(&pool, p.agent, p.home, "the draft").await;
+    let (here, there) = (author(&pool, p.home).await, author(&pool, q.home).await);
+    let mut papers = Vec::new();
+    for owner in [p.home, p.team] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO papers (doi, title, visibility, owner_group_id) \
+             VALUES ('10.5555/479-merge', 'one document', 'group', $1) RETURNING id",
+        )
+        .bind(owner)
+        .fetch_one(&pool)
+        .await
+        .expect("paper");
+        papers.push(id);
+    }
+    edge(&pool, (papers[0], "paper"), (draft, "claim"), "asserts").await;
+    edge(&pool, (here, "agent"), (work, "claim"), "AUTHORED").await;
+    assert_eq!(lock_set(&pool, draft, p.home).await, [draft]);
+    // An author of another group's does not follow the act.
+    let elsewhere = published(&pool, q.agent, q.home, "elsewhere").await;
+    edge(&pool, (there, "agent"), (elsewhere, "claim"), "AUTHORED").await;
+    for node in [here, there] {
+        edge(&pool, (node, "agent"), (papers[1], "paper"), "authored").await;
+    }
+    assert_eq!(
+        lock_set(&pool, draft, p.home).await,
+        sorted(vec![draft, work])
+    );
+
+    let joined = fixture::seed_group_claim(&pool, q.agent, q.home, "joined").await;
+    edge(&pool, (joined, "claim"), (work, "claim"), "supports").await;
+    let (first, second) = overlap(
+        &pool,
+        ("claims", joined),
+        (q.agent, Act::Share(vec![joined], p.team, true)),
+        (p.agent, Act::Share(vec![draft], p.team, true)),
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(
+        (said(first), said(second)),
+        ("shared".into(), "shared".into())
+    );
+    let merged: Uuid = sqlx::query_scalar(
+        "SELECT source_id FROM edges WHERE source_type = 'paper' AND target_id = $1",
+    )
+    .bind(draft)
+    .fetch_one(&pool)
+    .await
+    .expect("the document of the draft");
+    assert_eq!(merged, papers[1], "PREMISE: the share merged the documents");
+}
+
+/// A claim credited to an author of the draft that is not public is not in the
+/// lock set, and the share does not wait for it; published, it is.
+/// Mutation: the last arm of the lock set without its public-only condition
+/// fails this.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_credited_claim_that_is_not_public_is_not_waited_for(pool: PgPool) {
+    let p = person(&pool, "479-hidden-p").await;
+    let q = person(&pool, "479-hidden-q").await;
+    let work = published(&pool, p.agent, p.home, "work").await;
+    let draft = fixture::seed_group_claim(&pool, p.agent, p.home, "an author's draft").await;
+    let hidden = fixture::seed_group_claim(&pool, q.agent, q.home, "another person's").await;
+    let node = author(&pool, p.home).await;
+    edge(&pool, (node, "agent"), (draft, "claim"), "asserts").await;
+    for credited in [work, hidden] {
+        edge(&pool, (node, "agent"), (credited, "claim"), "AUTHORED").await;
+    }
+    assert_eq!(reads(&pool, p.agent, "claims", "id", hidden).await, 0);
+    assert_eq!(
+        lock_set(&pool, draft, p.home).await,
+        sorted(vec![draft, work])
+    );
+
+    // Somebody else holds the claim for as long as the share runs.
+    let mut holder = pool.acquire().await.expect("acquire").detach();
+    holder.execute("BEGIN").await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(hidden)
+        .execute(&mut holder)
+        .await
+        .expect("hold the claim");
+    let share = Act::Share(vec![draft], p.team, true);
+    let mut sharer = session(&pool, p.agent).await;
+    let shared = tokio::time::timeout(Duration::from_secs(60), run(&mut sharer, &share))
+        .await
+        .expect("the share does not wait for the held claim");
+    assert_eq!(said(shared), "shared");
+    holder.execute("COMMIT").await.expect("commit");
+
+    // The condition is what kept it out: the same credit counts once public.
+    let next = fixture::seed_group_claim(&pool, p.agent, p.home, "the next draft").await;
+    let node = author(&pool, p.home).await;
+    edge(&pool, (node, "agent"), (next, "claim"), "asserts").await;
+    edge(&pool, (node, "agent"), (hidden, "claim"), "AUTHORED").await;
+    assert_eq!(lock_set(&pool, next, p.home).await, [next]);
+    assert_eq!(
+        alone(&pool, q.agent, Act::Publicize(vec![hidden])).await,
+        ["publicized"]
+    );
+    assert_eq!(
+        lock_set(&pool, next, p.home).await,
+        sorted(vec![next, hidden])
+    );
+}
+
+/// An author merged into the team's record by an earlier share, and recorded on
+/// a draft again since: the public claims of the record it was merged into are
+/// in the lock set. Mutation: the lock set without the step from an author to
+/// the one it was merged into fails this.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_record_an_author_was_merged_into_counts(pool: PgPool) {
+    let p = person(&pool, "479-merged-author").await;
+    let (here, there) = (author(&pool, p.home).await, author(&pool, p.team).await);
+    let first = fixture::seed_group_claim(&pool, p.agent, p.home, "the first draft").await;
+    for (node, owner, doi) in [
+        (here, p.home, "10.5555/479-author-1"),
+        (there, p.team, "10.5555/479-author-2"),
+    ] {
+        let paper: Uuid = sqlx::query_scalar(
+            "INSERT INTO papers (doi, title, visibility, owner_group_id) \
+             VALUES ($1, 'a document', 'group', $2) RETURNING id",
+        )
+        .bind(doi)
+        .bind(owner)
+        .fetch_one(&pool)
+        .await
+        .expect("paper");
+        // As an ingest records an author with an ORCID.
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query(
+            "SELECT set_config('epigraph.ingest_written_edge', 'on', true), \
+                    set_config('epigraph.ingest_record_edge', 'on', true), \
+                    set_config('epigraph.ingest_authorship_edge', 'on', true)",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("ingest settings");
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                properties) \
+             VALUES ($1, 'agent', $2, 'paper', 'authored', jsonb_build_object('position', 0, \
+                     'ingest_written', jsonb_build_object('tool', 'test', 'by', $3::text, \
+                         'author_orcid', '0000-0002-1825-0097', \
+                         'author_spelling', 'Ada Invented')))",
+        )
+        .bind(node)
+        .bind(paper)
+        .bind(p.agent)
+        .execute(&mut *tx)
+        .await
+        .expect("authorship");
+        tx.commit().await.expect("commit");
+        if owner == p.home {
+            edge(&pool, (paper, "paper"), (first, "claim"), "asserts").await;
+        }
+    }
+    edge(&pool, (here, "agent"), (first, "claim"), "asserts").await;
+    let share = Act::Share(vec![first], p.team, true);
+    assert_eq!(alone(&pool, p.agent, share).await, ["shared"]);
+    let merges: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_merges \
+          WHERE merged_agent_id = $1 AND merged_into = $2 AND reverted_at IS NULL",
+    )
+    .bind(here)
+    .bind(there)
+    .fetch_one(&pool)
+    .await
+    .expect("merges");
+    assert_eq!(merges, 1, "PREMISE: the share merged the two records");
+
+    let work = published(&pool, p.agent, p.team, "work").await;
+    edge(&pool, (there, "agent"), (work, "claim"), "AUTHORED").await;
+    let draft = fixture::seed_group_claim(&pool, p.agent, p.home, "the next draft").await;
+    assert_eq!(lock_set(&pool, draft, p.home).await, [draft]);
+    edge(&pool, (here, "agent"), (draft, "claim"), "asserts").await;
+    assert_eq!(
+        lock_set(&pool, draft, p.home).await,
+        sorted(vec![draft, work])
+    );
+}
+
+/// A credit counts whichever end of the edge the author is on.
+/// Mutation: the lock set without the arm that reads the author on the target
+/// end fails this.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_credit_with_the_author_on_the_target_end_counts(pool: PgPool) {
+    let p = person(&pool, "479-target-end").await;
+    let draft = fixture::seed_group_claim(&pool, p.agent, p.home, "an author's draft").await;
+    let node = author(&pool, p.home).await;
+    edge(&pool, (node, "agent"), (draft, "claim"), "asserts").await;
+    let mut set = vec![draft];
+    for relationship in ["authored_by", "ATTRIBUTED_TO"] {
+        let work = published(&pool, p.agent, p.home, relationship).await;
+        edge(&pool, (work, "claim"), (node, "agent"), relationship).await;
+        set.push(work);
+        assert_eq!(lock_set(&pool, draft, p.home).await, sorted(set.clone()));
+    }
+    // An edge that names no author adds nothing.
+    let other = published(&pool, p.agent, p.home, "other").await;
+    edge(&pool, (other, "claim"), (node, "agent"), "mentions").await;
+    assert_eq!(lock_set(&pool, draft, p.home).await, sorted(set));
+}
+
+// ===========================================================================
+// 4. The claims downstream of a share
+// ===========================================================================
+
+/// Those of `ids` that no session holds.
+async fn free(pool: &PgPool, ids: &[Uuid]) -> Vec<Uuid> {
+    sorted(
+        sqlx::query_scalar(
+            "SELECT id FROM claims WHERE id = ANY($1) FOR NO KEY UPDATE SKIP LOCKED",
+        )
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .expect("free claims"),
+    )
+}
+
+/// The act as the binary runs it: the locks, with the claims downstream, and
+/// then the share, on one transaction that the caller ends.
+async fn locked_share(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+    team: Uuid,
+    hull: bool,
+    also: &[Uuid],
+) -> Result<Vec<String>, String> {
+    ClaimRepository::lock_for_share_conn(conn, ids, team, hull, also)
+        .await
+        .map_err(|e| e.to_string())?;
+    run(conn, &Act::Share(ids.to_vec(), team, hull))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A share's own claims and those downstream of it interleave in id order.
+/// Whichever of them another session holds, the share waits there and holds
+/// exactly the claims that sort before it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_and_the_claims_downstream_of_it_are_locked_in_one_order(pool: PgPool) {
+    let p = person(&pool, "479-order").await;
+    let mut ids = Vec::new();
+    for n in 0..6 {
+        ids.push(fixture::seed_group_claim(&pool, p.agent, p.home, &format!("order {n}")).await);
+    }
+    let ids = sorted(ids);
+    // The act moves the third; the first and the fifth are joined to it. The
+    // others are downstream alone.
+    let moved = ids[2];
+    edge(&pool, (ids[0], "claim"), (moved, "claim"), "supports").await;
+    edge(&pool, (moved, "claim"), (ids[4], "claim"), "supports").await;
+    assert_eq!(
+        lock_set(&pool, moved, p.home).await,
+        [ids[0], moved, ids[4]],
+        "PREMISE"
+    );
+    let also = [ids[5], ids[1], moved, ids[3]];
+    let mut seen = Vec::new();
+    for hull in [false, true] {
+        for k in 0..ids.len() {
+            let mut holder = pool.acquire().await.expect("acquire").detach();
+            let mut c = session(&pool, p.agent).await;
+            let (pid_h, pid_c) = (backend(&mut holder).await, backend(&mut c).await);
+            holder.execute("BEGIN").await.expect("begin");
+            sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(ids[k])
+                .execute(&mut holder)
+                .await
+                .expect("hold one");
+            let task = tokio::spawn(async move {
+                c.execute("BEGIN").await.expect("begin");
+                let said = locked_share(&mut c, &[moved], p.team, hull, &also).await;
+                c.execute("ROLLBACK").await.expect("rollback");
+                said
+            });
+            assert!(
+                blocked(&pool, &task, pid_c, pid_h).await,
+                "the share waits for claim {k}"
+            );
+            let free = free(&pool, &ids).await;
+            holder.execute("COMMIT").await.expect("commit");
+            let said = task.await.expect("the share");
+            seen.push((hull, k, free == ids[k + 1..], said));
+        }
+    }
+    println!("479 one order: {seen:?}");
+    for (hull, k, in_order, said) in seen {
+        assert!(in_order, "hull {hull}: it waits for {k} out of order");
+        assert_eq!(said, Ok(vec!["shared".to_string()]), "hull {hull}, {k}");
+    }
+}
+
+/// A claim joined to the draft after its locks were taken and before the
+/// share: held by another session, the share asks for a retry and does not
+/// wait; free, it goes on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_joined_between_the_locks_and_the_share_is_not_waited_for(pool: PgPool) {
+    let p = person(&pool, "479-between").await;
+    let mut said = Vec::new();
+    for held in [true, false] {
+        let draft = fixture::seed_group_claim(&pool, p.agent, p.home, "draft").await;
+        let late = fixture::seed_group_claim(&pool, p.agent, p.home, "late").await;
+        let mut c = session(&pool, p.agent).await;
+        c.execute("SET lock_timeout = '20s'").await.expect("set");
+        c.execute("BEGIN").await.expect("begin");
+        ClaimRepository::lock_for_share_conn(&mut c, &[draft], p.team, true, &[])
+            .await
+            .expect("the locks");
+        assert_eq!(free(&pool, &[draft, late]).await, [late], "PREMISE");
+        let e = edge(&pool, (draft, "claim"), (late, "claim"), "supports").await;
+        let mut holder = pool.begin().await.expect("begin");
+        if held {
+            sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(late)
+                .execute(&mut *holder)
+                .await
+                .expect("hold the late claim");
+        }
+        let one = said_of(run(&mut c, &Act::Share(vec![draft], p.team, true)).await);
+        holder.rollback().await.expect("release");
+        c.execute(if held { "ROLLBACK" } else { "COMMIT" })
+            .await
+            .expect("end");
+        let (is, meet) = edge_and_meet(&pool, e).await;
+        assert_eq!(is, meet, "held {held}");
+        said.push(one);
+    }
+    println!("479 joined between: {said:?}");
+    assert!(
+        said[0].starts_with("40001 VIS04: a claim next to"),
+        "{said:?}"
+    );
+    assert_eq!(said[1], "shared");
+}
+
+fn said_of(r: Said) -> String {
+    match r {
+        Ok(s) => s.join(","),
+        Err(e) => {
+            let db = e.as_database_error().expect("a database error");
+            format!("{} {}", db.code().unwrap_or_default(), db.message())
+        }
+    }
+}
+
+/// The lock answers nothing. It is taken for a share the caller could make,
+/// and of the claims handed to it on those the session reads.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_shares_lock_is_taken_for_its_caller_alone(pool: PgPool) {
+    let p = person(&pool, "479-alone-p").await;
+    let q = person(&pool, "479-alone-q").await;
+    // Not a person: a writer of its own home group and of the team.
+    let (agent, home) = fixture::seed_agent_with_group(&pool, "479-alone-agent").await;
+    member(&pool, p.team, agent, "writer").await;
+    let mine = fixture::seed_group_claim(&pool, p.agent, p.home, "mine").await;
+    let near = fixture::seed_group_claim(&pool, p.agent, p.home, "near").await;
+    edge(&pool, (mine, "claim"), (near, "claim"), "supports").await;
+    let agents = fixture::seed_group_claim(&pool, agent, home, "the agent's").await;
+    let hidden = fixture::seed_group_claim(&pool, q.agent, q.home, "hidden").await;
+    let public = fixture::seed_public_claim(&pool, q.agent, "public").await;
+    let all = [mine, near, agents, hidden, public];
+    let also = [hidden, public];
+    let mut held = Vec::new();
+    for (who, ids, team, named) in [
+        (p.agent, vec![mine], p.team, "a share"),
+        (p.agent, vec![mine], q.team, "into another's team"),
+        (p.agent, vec![mine], p.home, "into the home group"),
+        (q.agent, vec![mine], q.team, "of another's claim"),
+        (agent, vec![agents], p.team, "by an agent"),
+        (p.agent, vec![], p.team, "of nothing"),
+    ] {
+        let mut c = session(&pool, who).await;
+        c.execute("BEGIN").await.expect("begin");
+        ClaimRepository::lock_for_share_conn(&mut c, &ids, team, true, &also)
+            .await
+            .unwrap_or_else(|e| panic!("{named}: {e}"));
+        let free = free(&pool, &all).await;
+        let taken: Vec<Uuid> = all.iter().copied().filter(|c| !free.contains(c)).collect();
+        c.execute("ROLLBACK").await.expect("rollback");
+        held.push((named, taken));
+    }
+    assert_eq!(
+        held,
+        [
+            ("a share", vec![mine, near, public]),
+            ("into another's team", vec![]),
+            ("into the home group", vec![]),
+            ("of another's claim", vec![hidden, public]),
+            ("by an agent", vec![]),
+            ("of nothing", vec![]),
+        ]
+    );
+}
+
+// ===========================================================================
+// 5. All of it at once
 // ===========================================================================
 
 const ROUNDS: usize = 12;
@@ -747,7 +1334,9 @@ async fn transact(conn: &mut PgConnection, acts: &[Act]) -> Result<Vec<String>, 
 
 /// A team's claims are published and narrowed again and again while two
 /// writers attach to them (the frame assignment before the BBA, and evidence
-/// before the frame assignment) and two people share drafts joined to them.
+/// before the frame assignment) and two people share drafts joined to them, and
+/// drafts by authors who are credited on a public claim that the other's are
+/// joined to.
 /// Nothing deadlocks, and at the end every row is on its claim's tenancy and
 /// every edge on the meet of its ends.
 #[sqlx::test(migrations = "../../migrations")]
@@ -765,6 +1354,12 @@ async fn concurrent_acts_neither_deadlock_nor_leave_a_row_behind(pool: PgPool) {
     for n in 0..4 {
         claims.push(fixture::seed_group_claim(&pool, p.agent, p.team, &format!("479 {n}")).await);
     }
+    // Two public claims: one person's authors are credited on the first and the
+    // drafts joined to the second, the other's the other way about.
+    let mut works = Vec::new();
+    for n in 0..2 {
+        works.push(published(&pool, p.agent, p.team, &format!("work {n}")).await);
+    }
     let mut edges = Vec::new();
     let mut jobs: Vec<(&str, Uuid, Vec<Vec<Act>>)> = Vec::new();
     for (who, name) in [(&p, "share p"), (&q, "share q")] {
@@ -781,6 +1376,16 @@ async fn concurrent_acts_neither_deadlock_nor_leave_a_row_behind(pool: PgPool) {
                 edges.push(edge(&pool, end, (*c, "claim"), relationship).await);
             }
             txs.push(vec![Act::Share(vec![draft], who.team, n % 2 == 0)]);
+        }
+        jobs.push((name, who.agent, txs));
+    }
+    member(&pool, p.team, q.agent, "writer").await;
+    for (w, who, name) in [(0, &p, "authors p"), (1, &q, "authors q")] {
+        let mut txs = Vec::new();
+        for n in 0..ROUNDS {
+            let draft = draft_by_an_author_of(&pool, who, works[w]).await;
+            edges.push(edge(&pool, (draft, "claim"), (works[1 - w], "claim"), "supports").await);
+            txs.push(vec![Act::Share(vec![draft], p.team, n % 2 == 0)]);
         }
         jobs.push((name, who.agent, txs));
     }
@@ -859,6 +1464,9 @@ async fn concurrent_acts_neither_deadlock_nor_leave_a_row_behind(pool: PgPool) {
     println!("479 at once: trouble {trouble:?}");
     assert_eq!(trouble, Vec::<String>::new());
 
+    for w in works {
+        assert_eq!(tenancy(&pool, w).await, ("public".into(), p.team));
+    }
     for c in claims {
         let now = tenancy(&pool, c).await;
         assert_eq!(now, ("group".into(), p.team));
@@ -875,7 +1483,7 @@ async fn concurrent_acts_neither_deadlock_nor_leave_a_row_behind(pool: PgPool) {
 }
 
 // ===========================================================================
-// 4. The lock functions, the untouched acts, the precondition and the undo
+// 6. The lock functions, the untouched acts, the precondition and the undo
 // ===========================================================================
 
 /// The attach lock answers for a public claim and for one of a group the
@@ -965,7 +1573,7 @@ fn undo() -> String {
     .expect("479-undo.sql")
 }
 
-/// 479 touches two bodies, adds three functions and a trigger, and nothing
+/// 479 touches two bodies, adds four functions and a trigger, and nothing
 /// else: publicize and narrow are the functions they were. Its undo, run
 /// twice, gives back the schema below it.
 #[sqlx::test(migrations = false)]
@@ -992,6 +1600,7 @@ async fn migration_479_leaves_the_other_acts_alone_and_is_undone(pool: PgPool) {
         [
             "epigraph_attach_writer_owner()",
             "epigraph_claim_frame_attach_lock()",
+            "epigraph_lock_claims_for_share(uuid[],uuid,boolean,uuid[])",
             "epigraph_lock_writable_claim_for_attach(uuid)",
             "epigraph_share_claims_with_team(uuid[],uuid,text,boolean)",
             "epigraph_share_lock_set(uuid[],uuid,boolean)",
@@ -1050,4 +1659,35 @@ async fn migration_479_and_its_undo_refuse_over_another_body(pool: PgPool) {
         assert_eq!(schema(&pool).await, before, "{forged}");
         pool.execute(original.as_str()).await.expect("put it back");
     }
+}
+
+/// The share calls two of 476's functions, so 479 needs that migration.
+#[sqlx::test(migrations = false)]
+async fn migration_479_refuses_without_476(pool: PgPool) {
+    migrate(&pool, 478).await.expect("migrate below 479");
+    for (gone, back) in [
+        (
+            "ALTER FUNCTION public.epigraph_author_credit_names() RENAME TO t479_names",
+            "ALTER FUNCTION public.t479_names() RENAME TO epigraph_author_credit_names",
+        ),
+        (
+            "ALTER FUNCTION public.epigraph_author_widening_candidates(uuid[], uuid[], uuid[]) \
+             RENAME TO t479_candidates",
+            "ALTER FUNCTION public.t479_candidates(uuid[], uuid[], uuid[]) \
+             RENAME TO epigraph_author_widening_candidates",
+        ),
+        (
+            "ALTER TABLE public.agent_merges RENAME TO t479_merges",
+            "ALTER TABLE public.t479_merges RENAME TO agent_merges",
+        ),
+    ] {
+        pool.execute(gone).await.expect("take it away");
+        let e = migrate(&pool, 479).await.expect_err("479 refuses");
+        assert!(
+            format!("{e:?}").contains("migration 476 is not in place"),
+            "{gone}: {e:?}"
+        );
+        pool.execute(back).await.expect("put it back");
+    }
+    migrate(&pool, 479).await.expect("migrate through 479");
 }
