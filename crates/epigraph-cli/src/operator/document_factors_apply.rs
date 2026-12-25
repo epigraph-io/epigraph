@@ -45,10 +45,13 @@
 //! counted, and its earlier values are in the manifest.
 //!
 //! A run that dies while it writes to the manifest leaves an incomplete last
-//! line. Its batch had not been committed, so the reversal goes on without the
-//! line, names it, and asks the database what it may have described: the
-//! header lists the planned edges, and a live factor on one of them that no
-//! line records is reported and left (exit 3).
+//! line: a factor's, whose batch had not been committed, or a
+//! `committed_batch` line, whose batch has all its factor lines before it. So
+//! the reversal goes on without the line, names it, and asks the database what
+//! it may have described: the header lists the planned edges, and a live factor
+//! on one of them that no line records is reported and left (exit 3). A line
+//! whose row does not exist, of a batch that was undone, is counted as never
+//! stored.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;

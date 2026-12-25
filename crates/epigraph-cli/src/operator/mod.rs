@@ -250,7 +250,7 @@
 //! * `wire-document-factors --out <file>`: every claim-to-claim belief edge of
 //!   an ingested paper that has no factor, what storing it would do to each
 //!   claim's belief, and the edges left alone with the reason; read-only.
-//!   `--apply` with the dry run's two counts stores them in the ingest's own
+//!   `--apply` with the dry run's plan digest stores them in the ingest's own
 //!   order, signed by each document's ingesting agent
 //!   ([`document_factors_apply`]); `reverse-document-factors` retracts what a
 //!   manifest's run stored.

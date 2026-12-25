@@ -1197,13 +1197,34 @@ async fn an_incomplete_last_manifest_line_does_not_stop_the_reversal(pool: PgPoo
         );
     }
 
-    // A next batch's line cut off: nothing of it stands.
-    let undone = reverse(&format!("{whole}{{\"batch\":2,\"mass_func"), true);
+    // The `committed_batch` line cut off: the batch stands, and is recorded.
+    let marker = &lines[3][..lines[3].len() - 1];
+    let head = lines[..3].join("\n");
+    let committed = reverse(&format!("{head}\n{marker}"), false);
+    assert_eq!(committed.code, 0, "{}", committed.show());
+    for line in [
+        "that no line records: 0",
+        "Factors --apply would retract: 2;",
+    ] {
+        assert!(
+            committed.stdout.contains(line),
+            "{line}\n{}",
+            committed.show()
+        );
+    }
+
+    // A next batch was undone after one whole line and a part of another:
+    // nothing of it stands, and the run is reversed.
+    let mut lost = second.clone();
+    lost["batch"] = json!(2);
+    lost["mass_function"] = json!(Uuid::new_v4());
+    let undone = reverse(&format!("{whole}{lost}\n{{\"batch\":2,\"mass_func"), true);
     assert_eq!(undone.code, 0, "{}", undone.show());
     for line in [
-        ":5 is incomplete",
+        ":6 is incomplete",
         "that no line records: 0",
         "factors retracted: 2;",
+        "never stored: 1;",
     ] {
         assert!(undone.stdout.contains(line), "{line}\n{}", undone.show());
     }
