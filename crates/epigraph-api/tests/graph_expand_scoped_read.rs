@@ -330,6 +330,40 @@ async fn communities_expand_omits_a_stranger_claim_and_serves_the_viewers_own(po
     );
 }
 
+/// `truncated` says the budget left out a member the viewer can read: a budget
+/// equal to the readable members is a complete answer, whatever else the
+/// cluster holds, and one below it is not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn communities_expand_is_truncated_only_when_the_budget_cuts(pool: PgPool) {
+    let (viewer_agent, _) = seed_agent_with_group(&pool, "gx-fit-mine").await;
+    let (stranger, stranger_group) = seed_agent_with_group(&pool, "gx-fit-theirs").await;
+    let run = seed_run(&pool, 4).await;
+    for i in 0..3 {
+        let claim = seed_public_claim(&pool, viewer_agent, &format!("gx fit: member {i}")).await;
+        join_cluster(&pool, &run, claim).await;
+    }
+    let theirs = seed_group_claim(&pool, stranger, stranger_group, "gx fit: theirs").await;
+    join_cluster(&pool, &run, theirs).await;
+
+    for (budget, returned, truncated) in [(4, 3, false), (3, 3, false), (2, 2, true)] {
+        let out = communities_expand(
+            ViewerExtractor(viewer_for(&pool, viewer_agent).await),
+            State(split_state(&pool).await),
+            Path(run.cluster_id),
+            Query(ExpandParams {
+                budget,
+                relationships: None,
+            }),
+        )
+        .await
+        .expect("three members are public")
+        .0;
+        assert_eq!(out.nodes.len(), returned, "budget {budget}");
+        assert_eq!(out.total_size, 3, "budget {budget}");
+        assert_eq!(out.truncated, truncated, "budget {budget}");
+    }
+}
+
 /// An edge private to a stranger's group between two members the viewer can
 /// read is neither in `edges` nor counted in `filtered_edge_count`, which
 /// would tell the viewer that it exists (backlog 82d84fc9). The same edges

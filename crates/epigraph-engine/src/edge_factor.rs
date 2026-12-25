@@ -672,6 +672,11 @@ pub fn finish_edge_bba(
 /// so the exact string join this replaced silently missed the paper. A
 /// placeholder ("unknown", "n/a") names no document and matches nothing.
 ///
+/// "Asserts" means by an edge in force: once a paper's `asserts` edge is
+/// retracted, evidence from that paper is not the target's own. The matcher's
+/// same-source screen (`matching::source_key::derive_source_key`) reads
+/// retracted paper edges on purpose; its comment says why.
+///
 /// Equivalent semantic: "the supporter is supported by data from the
 /// target's own paper", so its contribution is correlated with the target's
 /// self-evidence and is not an independent observation. Only the source
@@ -697,6 +702,7 @@ pub async fn edge_source_is_intra(
                    WHERE ed_asserts.target_id = $2
                      AND ed_asserts.relationship = 'asserts'
                      AND ed_asserts.source_type = 'paper'
+                     AND (ed_asserts.valid_to IS NULL OR ed_asserts.valid_to > now())
                      AND p.doi IS NOT NULL),
             ARRAY(SELECT e.properties->>'doi'
                     FROM evidence e
