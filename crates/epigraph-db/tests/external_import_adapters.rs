@@ -254,29 +254,32 @@ impl Importer {
         Ok((tx, out))
     }
 
+    /// Return once a session of this database waits for a lock.
+    async fn wait_for_a_lock_wait(&self) {
+        for _ in 0..200 {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                  WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .expect("activity");
+            if waits {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("CALIBRATION: the second writer never met the first");
+    }
+
     /// Run `second` while `first` is open, commit `first` once `second` waits
     /// for a lock, and return what `second` came to.
     async fn while_open<T>(&self, first: ScopedTx<'_>, second: impl Future<Output = T>) -> T {
         let release = async {
-            let mut waited = false;
-            for _ in 0..200 {
-                waited = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                      WHERE datname = current_database() AND wait_event_type = 'Lock')",
-                )
-                .fetch_one(&self.pool)
-                .await
-                .expect("activity");
-                if waited {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            self.wait_for_a_lock_wait().await;
             first.commit().await.expect("commit");
-            waited
         };
-        let (waited, out) = tokio::join!(release, second);
-        assert!(waited, "CALIBRATION: the second import met the first");
+        let ((), out) = tokio::join!(release, second);
         out
     }
 
@@ -1175,6 +1178,60 @@ async fn a_changed_link_never_leaves_its_old_edge_in_force(pool: PgPool) {
         }
     );
     assert_eq!(to.footprint().await, before, "a re-import writes nothing");
+}
+
+/// An edge import and the cascade that moves the same edge onto its claim's
+/// successor take the link lock first, both: whichever has it finishes, and
+/// the other sees what it left.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_import_and_the_edge_cascade_lock_in_one_order(pool: PgPool) {
+    let to = Importer::new(&pool, "k9order").await;
+    let statement = ext("nanopub", "RAend", None);
+    let ExternalImport::Inserted { claim_id: old, .. } =
+        to.claim(&statement, "version one").await.expect("insert")
+    else {
+        panic!("a new identity inserts");
+    };
+    let b = fixture::seed_group_claim(&pool, to.agent, to.group, "end b").await;
+    let link = ext("nanopub", "RAlink", None);
+    let ExternalEdgeImport::Inserted { edge_id } = to
+        .edge(&link, (old, "supports", b), None)
+        .await
+        .expect("insert")
+    else {
+        panic!("a new identity inserts");
+    };
+    let ExternalImport::Superseded { new, .. } =
+        to.claim(&statement, "version two").await.expect("change")
+    else {
+        panic!("changed content supersedes");
+    };
+
+    // The cascade's own first lock (`EdgeRepository::
+    // lock_link_endpoint_for_repoint`), taken here so that the import meets it
+    // before the cascade reaches the edge.
+    let mut cascade = pool.begin().await.expect("begin");
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('epigraph.link_endpoint'), hashtext($1::uuid::text))",
+    )
+    .bind(new)
+    .execute(&mut *cascade)
+    .await
+    .expect("link lock");
+    let rest = async {
+        to.wait_for_a_lock_wait().await;
+        ClaimRepository::migrate_superseded_edges_conn(&mut cascade, old, new)
+            .await
+            .expect("the cascade finishes");
+        cascade.commit().await.expect("commit");
+    };
+    let ((), imported) = tokio::join!(rest, to.edge(&link, (new, "supports", b), None));
+    assert_eq!(
+        imported.expect("the import finishes"),
+        ExternalEdgeImport::Unchanged { edge_id },
+        "the cascade moved the edge to where the source now states it"
+    );
+    assert!(in_force(&pool, edge_id).await);
 }
 
 async fn plain_paper(pool: &PgPool, key: &str, visibility: &str, group: Uuid) -> Uuid {

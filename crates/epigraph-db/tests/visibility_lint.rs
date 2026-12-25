@@ -7246,6 +7246,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::retract_by_id",
             "EdgeRepository::withdraw_edge_bbas_conn",
             "lock_identity",
+            "lock_link_endpoints",
             "sqlx::query_as(dynamic).fetch_all",
             "sqlx::query_scalar(dynamic).fetch_optional",
             "sqlx::query_scalar(dynamic).fetch_optional",

@@ -66,7 +66,8 @@ use uuid::Uuid;
 use crate::errors::DbError;
 use crate::repos::claim::{ClaimRepository, SupersedeActor};
 use crate::repos::edge::{
-    EdgeRepository, EdgeWithdrawal, EDGE_IN_FORCE, EDGE_RETRACT_DEFERRAL_REASON,
+    lock_link_endpoints, EdgeRepository, EdgeWithdrawal, EDGE_IN_FORCE,
+    EDGE_RETRACT_DEFERRAL_REASON,
 };
 use crate::repos::edge_signature::EdgeSigningKey;
 use crate::repos::paper::{
@@ -634,6 +635,10 @@ impl ExternalIdentityRepository {
         }
 
         lock_identity(&mut *conn, import.owner_group_id, ext).await?;
+        // The link lock before any edge row, the order a supersession's edge
+        // cascade takes them in. The reads below then see what a cascade that
+        // was moving this identity's edge left.
+        lock_link_endpoints(&mut *conn, (source, "claim"), (target, "claim")).await?;
 
         // Every record of the identity in the owner group, the current one
         // first, and whether it states what the source states now.

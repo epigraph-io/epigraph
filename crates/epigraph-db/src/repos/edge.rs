@@ -537,7 +537,7 @@ const LINK_ENDPOINT_LOCK: &str = "epigraph.link_endpoint";
 /// exclusive lock while it waits for the chain's rows, so a transaction that
 /// updated an existing head's row and then links that head deadlocks with it.
 /// A claim the transaction itself inserted is exempt: no cascade can name it.
-async fn lock_link_endpoints(
+pub(crate) async fn lock_link_endpoints(
     conn: &mut sqlx::PgConnection,
     source: (Uuid, &str),
     target: (Uuid, &str),
