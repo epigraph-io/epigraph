@@ -22,7 +22,7 @@ use epigraph_db::visibility::Viewer;
 use epigraph_db::{DbError, WorkflowRepository};
 use uuid::Uuid;
 
-use crate::goal_tokens::same_distinguishing_tokens;
+use crate::goal_tokens::GoalTokens;
 
 /// Cosine similarity at or above which a store treats a new goal as a
 /// rewording of an existing hierarchical workflow's goal (backlog 5e54282f).
@@ -222,7 +222,8 @@ pub async fn matching_workflow_conn(
         {
             // Rules out this row only: another generation of the lineage may
             // carry the tokens.
-            if !rows_seen.insert(hit.id) || !same_distinguishing_tokens(query.goal, &hit.goal) {
+            if !rows_seen.insert(hit.id) || GoalTokens::of(query.goal) != GoalTokens::of(&hit.goal)
+            {
                 continue;
             }
             if !lineages_seen.insert(hit.canonical_name.clone()) {
@@ -248,7 +249,7 @@ pub async fn matching_workflow_conn(
             if head.retired_at.is_some() || head.truth_value < 0.3 {
                 continue;
             }
-            if !same_distinguishing_tokens(query.goal, &head.goal) {
+            if GoalTokens::of(query.goal) != GoalTokens::of(&head.goal) {
                 continue;
             }
             let Some((visibility, owner_group_id)) =

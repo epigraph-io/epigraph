@@ -526,7 +526,7 @@ async fn a_match_names_the_lineage_head_not_a_superseded_generation(pool: PgPool
     let gen1 = Uuid::new_v4();
     let goal0 = format!("Archive the stale build caches on the runners {tag}");
     // The head's goal was reworded enough that it is NOT itself a hit.
-    let goal1 = format!("Prune runner disk space weekly with a retention policy {tag}");
+    let goal1 = format!("Prune runner disk space with a retention policy {tag}");
     seeded_generation(&pool, gen0, &canonical, 0, None, &goal0, "group", own_group).await;
     seeded_generation(
         &pool,
