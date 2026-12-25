@@ -1559,7 +1559,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Resolve an abbreviated id (the 8-hex form prose cites, e.g. 30d8b667; 8 to 32 hex digits, hyphens and case ignored) to the records whose ids start with it: claims, or edges or papers with kind. Returns {prefix, matches: [{id, content (first 300 characters), content_truncated, is_current}], ambiguous, truncated}, in id order. Only records you may read match: a prefix naming only hidden ones returns no match, exactly like one naming nothing."
+        description = "Resolve an abbreviated id (the 8-hex form prose cites, e.g. 30d8b667; 8 to 32 hex digits, hyphens and case ignored) to the records whose ids start with it: claims, or with kind edges, papers, evidence, runs or analyses. Returns {prefix, matches: [{id, content (first 300 characters), content_truncated, is_current}], ambiguous, truncated}, in id order. Only records you may read match: a prefix naming only hidden ones returns no match, exactly like one naming nothing."
     )]
     async fn resolve_claim_id_prefix(
         &self,

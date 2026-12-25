@@ -286,7 +286,8 @@ pub use experiment::{
     ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,
 };
 pub use external_identity::{
-    ClaimImport, ExternalIdMatch, ExternalIdentityRepository, ExternalImport, ExternalRef,
+    ClaimImport, EdgeImport, ExternalEdgeImport, ExternalIdMatch, ExternalIdentityRepository,
+    ExternalImport, ExternalPaperImport, ExternalRef, PaperImport, IMPORTABLE_EDGE_RELATIONSHIPS,
     MAX_EXTERNAL_ID_CHARS, MAX_EXTERNAL_VERSION_CHARS,
 };
 pub use factor::FactorRepository;

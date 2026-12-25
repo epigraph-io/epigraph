@@ -170,7 +170,7 @@ async fn an_external_id_resolves_for_a_reader_and_reads_as_unknown_to_anyone_els
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_id_prefix_resolves_edges_and_papers_and_hides_the_unreadable(pool: PgPool) {
+async fn an_id_prefix_resolves_every_kind_and_hides_the_unreadable(pool: PgPool) {
     let (router, server) = surfaces(&pool).await;
     let (member, group) = fixture::seed_agent_with_group(&pool, "k9prefix").await;
     let (stranger, _) = fixture::seed_agent_with_group(&pool, "k9prefix-stranger").await;
@@ -186,7 +186,33 @@ async fn an_id_prefix_resolves_edges_and_papers_and_hides_the_unreadable(pool: P
     .await
     .expect("paper");
 
-    for (kind, record) in [("edge", edge), ("paper", paper)] {
+    let evidence = fixture::seed_evidence(&pool, private, "document").await;
+    let run: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'cool, then scan') RETURNING id",
+    )
+    .bind(private)
+    .bind(member)
+    .fetch_one(&pool)
+    .await
+    .expect("run");
+    let analysis: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, agent_id, owner_group_id, \
+         visibility) VALUES ('statistical', 'a t-test', $1, $2, 'group') RETURNING id",
+    )
+    .bind(member)
+    .bind(group)
+    .fetch_one(&pool)
+    .await
+    .expect("analysis");
+
+    for (kind, record) in [
+        ("edge", edge),
+        ("paper", paper),
+        ("evidence", evidence),
+        ("run", run),
+        ("analysis", analysis),
+    ] {
         let prefix = record.simple().to_string()[..12].to_string();
         let mut answers = Vec::new();
         for agent in [member, stranger] {
@@ -259,7 +285,10 @@ async fn an_id_prefix_resolves_edges_and_papers_and_hides_the_unreadable(pool: P
         refused.message.as_ref(),
         "{body}"
     );
-    assert_eq!(refused.message, "kind must be claim, edge or paper");
+    assert_eq!(
+        refused.message,
+        "kind must be claim, edge, paper, evidence, run or analysis"
+    );
 }
 
 /// `ambiguous` counts current holders only: an identity with one current

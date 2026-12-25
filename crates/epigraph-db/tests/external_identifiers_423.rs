@@ -123,7 +123,7 @@ async fn the_crosswalk_follows_properties_external_for_every_kind(pool: PgPool) 
             (
                 "claim".into(),
                 "doi".into(),
-                "10.1000/A1".into(),
+                "10.1000/a1".into(),
                 Some("2".into()),
                 group,
                 true
@@ -137,7 +137,8 @@ async fn the_crosswalk_follows_properties_external_for_every_kind(pool: PgPool) 
                 true
             ),
         ],
-        "the scheme is lower-cased, the id and version trimmed, a repeated entry kept once"
+        "the scheme and a DOI are lower-cased (493), the id and version trimmed, a repeated \
+         entry kept once"
     );
 
     // A rewrite replaces the record's rows; removing the key removes them.
@@ -387,7 +388,33 @@ async fn a_hidden_record_resolves_exactly_like_an_unknown_one(pool: PgPool) {
     );
 
     // Prefix resolution, generalised: the same rule for each kind.
-    for (kind, record) in [(IdPrefixKind::Edge, edge), (IdPrefixKind::Paper, paper)] {
+    let evidence = fixture::seed_evidence(&pool, claim, "document").await;
+    let run: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'cool, then scan') RETURNING id",
+    )
+    .bind(claim)
+    .bind(member)
+    .fetch_one(&pool)
+    .await
+    .expect("run");
+    let analysis: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, agent_id, owner_group_id, \
+         visibility) VALUES ('statistical', 'a t-test', $1, $2, 'group') RETURNING id",
+    )
+    .bind(member)
+    .bind(group)
+    .fetch_one(&pool)
+    .await
+    .expect("analysis");
+    for (kind, record) in [
+        (IdPrefixKind::Claim, claim),
+        (IdPrefixKind::Edge, edge),
+        (IdPrefixKind::Paper, paper),
+        (IdPrefixKind::Evidence, evidence),
+        (IdPrefixKind::Run, run),
+        (IdPrefixKind::Analysis, analysis),
+    ] {
         let (lo, hi) = id_prefix_bounds(&record.to_string()).expect("full id");
         let mut conn = pool.acquire().await.expect("conn");
         let seen = IdPrefixRepository::matches(&mut *conn, &member_v, kind, lo, hi, 5)

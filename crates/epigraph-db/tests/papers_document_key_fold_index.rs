@@ -13,7 +13,8 @@
 //! there would pass whatever the index could do for the application.
 
 use epigraph_db::repos::paper::{
-    document_key_first_in_sql, document_key_spellings, in_scope_predicate, DOCUMENT_KEY_FOLD,
+    document_key_first_in_sql, document_key_spellings, doi_ignoring_case_sql, in_scope_predicate,
+    DOCUMENT_KEY_FOLD,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -61,6 +62,26 @@ async fn the_bare_doi_miss_path_is_an_index_probe_under_row_security(pool: PgPoo
             && index_cond_on(&plan, "epigraph_document_key_fold(doi)"),
         "under papers' row security the case-variant arm must probe 351's index with \
          the folded key as an index condition. Plan:\n{plan}"
+    );
+}
+
+/// The external import's lookup of a DOI in any letter case probes the same
+/// index.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_any_letter_case_lookup_is_an_index_probe_under_row_security(pool: PgPool) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    for stmt in ["SET ROLE epigraph_app", "SET enable_seqscan = off"] {
+        sqlx::query(stmt)
+            .execute(&mut *conn)
+            .await
+            .unwrap_or_else(|e| panic!("{stmt}: {e}"));
+    }
+    let sql = doi_ignoring_case_sql(1, &in_scope_predicate(2, 3));
+    let plan = explain_miss(&mut conn, &sql).await;
+    assert!(
+        plan.contains("papers_doi_fold_idx")
+            && index_cond_on(&plan, "epigraph_document_key_fold(doi)"),
+        "Plan:\n{plan}"
     );
 }
 
