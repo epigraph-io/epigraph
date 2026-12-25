@@ -723,7 +723,9 @@ async fn a_sealed_claim_is_superseded_only_by_an_encrypted_successor(pool: PgPoo
     let (status, reason) = rendered(refused).await;
     assert_eq!(status, 409, "{reason}");
     assert!(
-        reason.starts_with("SEAL01: ") && reason.contains(&claim.to_string()),
+        reason.starts_with("SEAL01: ")
+            && reason.contains(&claim.to_string())
+            && reason.contains("unseal it first"),
         "{reason}"
     );
     assert_nothing_written(&pool, claim, "sealed").await;
@@ -776,6 +778,9 @@ async fn a_sealed_claim_that_changed_owner_is_still_refused(pool: PgPool) {
         .expect_err("a moved sealed claim is not superseded in plaintext");
     let (status, reason) = rendered(refused).await;
     assert_eq!(status, 409, "{reason}");
-    assert!(reason.starts_with("SEAL01: "), "{reason}");
+    assert!(
+        reason.starts_with("SEAL01: ") && !reason.contains("unseal it first"),
+        "no ciphertext is seen, so none is offered to unseal: {reason}"
+    );
     assert_nothing_written(&pool, claim, "sealed, then moved").await;
 }

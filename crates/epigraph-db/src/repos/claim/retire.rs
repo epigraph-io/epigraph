@@ -12,8 +12,8 @@ use super::*;
 
 /// Refuse to supersede `claim` with a plaintext successor while it is current
 /// and sealed: a sealed claim is superseded only by an encrypted successor, and
-/// neither act that calls this (`supersede_act_conn`, `evolve_step_conn`)
-/// stores one.
+/// no act that calls this (`supersede_act_conn`, `evolve_step_conn`, a merging
+/// `consolidate_act_conn`) stores one.
 ///
 /// Runs under the claim's row lock and as its own statement: a seal locks the
 /// claim before it writes its row
@@ -27,32 +27,38 @@ use super::*;
 /// (a plan that reassigns another group's private claim) is written by a group
 /// that may not see it; the body says it is sealed to every writer.
 ///
+/// "Unseal it first" is said only where the ciphertext row is seen. A
+/// resolution whose words went with a sealed claim's (migration 471) carries
+/// the sealed body and no ciphertext, and cannot be unsealed.
+///
 /// # Errors
 /// `DbError::Refused` of kind `State`, its message opening with `SEAL01`.
 pub(super) async fn refuse_sealed_predecessor(
     conn: &mut sqlx::PgConnection,
     claim: Uuid,
 ) -> Result<(), DbError> {
-    let sealed: Option<bool> = sqlx::query_scalar(
+    let sealed: Option<(bool, bool)> = sqlx::query_as(
         r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read guards the mutation it precedes, not a disclosure to a caller.
-        SELECT c.content = $2
-               OR EXISTS (SELECT 1 FROM claim_encryption e WHERE e.claim_id = c.id)
+        SELECT c.content = $2,
+               EXISTS (SELECT 1 FROM claim_encryption e WHERE e.claim_id = c.id)
           FROM claims c WHERE c.id = $1 AND c.is_current"#,
     )
     .bind(claim)
     .bind(crate::repos::privatization::seal_content_sentinel(claim))
     .fetch_optional(&mut *conn)
     .await?;
-    if sealed == Some(true) {
-        return Err(DbError::Refused {
-            kind: crate::RefusalKind::State,
-            message: format!(
-                "SEAL01: claim {claim} is sealed, and a sealed claim is superseded only by an \
-                 encrypted successor; unseal it first"
-            ),
-        });
-    }
-    Ok(())
+    let advice = match sealed {
+        Some((_, true)) => "; unseal it first",
+        Some((true, false)) => "",
+        Some((false, false)) | None => return Ok(()),
+    };
+    Err(DbError::Refused {
+        kind: crate::RefusalKind::State,
+        message: format!(
+            "SEAL01: claim {claim} is sealed, and a sealed claim is superseded only by an \
+             encrypted successor{advice}"
+        ),
+    })
 }
 
 /// The agent that PERFORMS a supersession, and the write path it came through
@@ -132,7 +138,9 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// - `DbError::NotFound` if the old claim doesn't exist
-    /// - `DbError::QueryFailed` if the old claim is already superseded or DB fails
+    /// - `DbError::Refused` of kind `State` if the old claim is already
+    ///   superseded, or sealed (`SEAL01`)
+    /// - `DbError::QueryFailed` if the DB fails
     ///
     /// # Implementation Notes
     /// The UPDATE that marks the old claim `is_current = false` also sets
