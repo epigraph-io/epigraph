@@ -148,7 +148,7 @@ pub async fn source_keys_for_rows<'e, E: sqlx::PgExecutor<'e>>(
 /// change), on a frame larger than [`MAX_CAUTIOUS_HYPOTHESES`], vacuous, or
 /// carrying more than one non-Θ focal element (legacy mixed BBAs, or conflict
 /// mass).
-fn simple_support_focus(m: &MassFunction) -> Option<FocalElement> {
+pub(crate) fn simple_support_focus(m: &MassFunction) -> Option<FocalElement> {
     if !m.is_classical() || m.frame().hypothesis_count() > MAX_CAUTIOUS_HYPOTHESES {
         return None;
     }
@@ -195,7 +195,7 @@ pub fn combine_with_source_dependence(
 /// The same-source reduction of [`combine_with_source_dependence`], before
 /// its Dempster fold: one BBA per (source, focal element) slot plus every
 /// unkeyed or non-simple-support BBA on its own, in first-appearance order.
-fn same_source_slots(
+pub(crate) fn same_source_slots(
     items: Vec<(Option<SourceKey>, MassFunction)>,
 ) -> Result<Vec<MassFunction>, DsError> {
     // One slot per (source, focal element), in first-appearance order so the
