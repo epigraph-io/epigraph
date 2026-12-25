@@ -316,6 +316,11 @@ path = "tests/recompute_betp_cohort.rs"
 required-features = ["db"]
 
 [[test]]
+name = "operator_document_factors"
+path = "tests/operator_document_factors.rs"
+required-features = ["db"]
+
+[[test]]
 name = "operator_reown"
 path = "tests/operator_reown.rs"
 required-features = ["db"]

@@ -1,0 +1,1563 @@
+//! `wire-document-factors`: find the claim-to-claim belief edges a document
+//! ingest wrote but gave no edge factor, say what giving each one its factor
+//! would do, and (with `--apply`, [`super::document_factors_apply`]) do it.
+//!
+//! # Why
+//!
+//! An ingest used to wire a paper's claim-to-claim edges before all of the
+//! paper's atoms held a belief, so an edge out of a claim with no belief yet
+//! stored nothing. A first ingest now wires every edge, and a re-ingest adds
+//! the factors an older one missed (`epigraph_service::ingest`'s document
+//! walk). This verb does for papers nobody will ingest again what that
+//! re-ingest would.
+//!
+//! # What is selected
+//!
+//! An edge between two claims, of a relationship that carries belief
+//! (`restriction_kind_with_profile`, the wire's own test), both of whose ends
+//! ONE paper asserts, with no `mass_functions` row on its slot (a retracted
+//! row counts as one: an edge whose factor was withdrawn is not wired again).
+//! Unlike a census in plain SQL, an edge whose source has no belief YET is
+//! selected too, because an earlier edge of the run may give it one.
+//!
+//! # Order
+//!
+//! The order is the ingest's own [`factor_order`] over all belief edges of the
+//! selected papers: every edge into a claim before any edge out of it, a cycle
+//! as one step whose still-unfed edges are tried again while the step wires
+//! something. Within a step the edges go by (paper, `created_at`, edge id).
+//! The document's own order inside a cycle is not stored, so a cycle's factors
+//! can differ from a fresh ingest's; edges on a cycle are counted.
+//!
+//! # Whose factor it is
+//!
+//! A factor is signed by the agent that ingested the document, never by the
+//! operator. (`edges.signer_id` is no help: it names the key of the server
+//! that ran the ingest.) The agent is PROVEN per edge, from what the ingest
+//! writes in the edge's own transaction ([`Traces::ingester`]):
+//!
+//! * edges are written in the order `paper -asserts-> claim`, the document's
+//!   relationships, `paper -processed_by-> agent`. An edge written after both
+//!   its ends were asserted, and no later than the first stamp after that,
+//!   belongs to the stamp's agent, whose transaction was still open. An
+//!   `asserts` row that names its ingester (the ingest marker's `by`) is
+//!   matched with that agent's stamps only;
+//! * an ingest from before edges were attested gave all its rows one
+//!   `created_at`, so a marker, a `paper_ingest_records` row or a stamp of
+//!   exactly the edge's instant names the agent too.
+//!
+//! An edge neither rule gives an agent, or that two agents fit, is held.
+//!
+//! # What is held
+//!
+//! See [`Hold`]. An edge behind one that is held for a reason a later decision
+//! could lift is held too (`behind_held`): a factor is a snapshot of its
+//! source's belief and is never taken again, so wiring it now would freeze a
+//! belief that lacks the held edge.
+//!
+//! # The prediction is exact, or absent
+//!
+//! The dry run computes each factor with the functions the wire uses
+//! ([`build_edge_bba`]) and folds it with the target's stored rows through the
+//! recompute's own fold ([`preview_claim_belief_with_prospective`]), carrying
+//! each predicted belief on to the edges behind it. Where a wire would do
+//! something this cannot state (a hypothesis target, whose evidence is filed
+//! on another frame; a target assigned another hypothesis; no `binary_truth`
+//! frame) the edge is held as `not_predicted`, so no figure is an estimate.
+//! Values agree with the applied run's to [`TOLERANCE`] (rows stored at one
+//! instant have no defined fold order).
+//!
+//! # Read-only
+//!
+//! The dry run is one `REPEATABLE READ, READ ONLY` transaction that is rolled
+//! back; it takes no lock and creates no temporary table, so it runs in a
+//! session with `default_transaction_read_only = on`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Write;
+use std::path::PathBuf;
+
+use anyhow::{anyhow, bail, Context};
+use chrono::{DateTime, Utc};
+use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
+use epigraph_db::repos::ingest_written::{ingest_written_by_sql, ingest_written_edge_sql};
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ClaimRepository, FrameRepository, MassFunctionRow};
+use epigraph_engine::belief_profile::BeliefProfile;
+use epigraph_engine::edge_factor::{
+    build_edge_bba, edge_intra_locality_factor, edge_source_is_intra, find_binary_frame,
+    preview_claim_belief_with_prospective, EdgeBbaBuild,
+};
+use epigraph_engine::sheaf::{restriction_kind_with_profile, RestrictionKind, RestrictionProfile};
+use epigraph_service::ingest::factor_order;
+use serde::Serialize;
+use serde_json::{json, Value};
+use sqlx::{Connection, PgConnection};
+use uuid::Uuid;
+
+/// The report's and the manifest's `operation`.
+pub const OPERATION: &str = "wire-document-factors";
+/// The report and manifest format version.
+pub const VERSION: i64 = 1;
+/// How far a predicted and a written belief may differ and still be the same
+/// number (see the module doc).
+pub const TOLERANCE: f64 = 1e-9;
+/// How many of the largest belief changes the summary prints.
+const LARGEST_PRINTED: usize = 20;
+/// Upper bounds of the change buckets, by the largest change of belief,
+/// plausibility or pignistic probability.
+const BUCKETS: [f64; 5] = [0.001, 0.01, 0.05, 0.1, 0.25];
+
+/// Why an edge without a factor is left without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hold {
+    /// The edge has ended (`valid_to`).
+    EndedEdge,
+    /// The edge or its source is a candidate or was rejected.
+    Candidate,
+    /// The edge is marked `moves_belief: false`.
+    BeliefNeutral,
+    /// One of its claims is no longer current.
+    RetiredEnd,
+    /// No single ingesting agent is proven for the edge, so nobody can sign
+    /// its factor.
+    IngestAgentUnproven,
+    /// The ingesting agent may not read the source claim today.
+    SourceNotReadable,
+    /// The ingesting agent may not write in the target claim's group today.
+    TargetNotWritable,
+    /// Its exact effect cannot be computed without writing it (module doc).
+    NotPredicted,
+    /// Its source waits for an edge held for one of the four reasons above.
+    BehindHeld,
+    /// The source holds no belief, and nothing in this run gives it one.
+    SourceWithoutBelief,
+    /// The source's belief says nothing through this relationship: a wire
+    /// stores nothing.
+    Vacuous,
+}
+
+impl Hold {
+    /// Whether the edges out of this edge's target wait with it.
+    const fn holds_downstream(self) -> bool {
+        matches!(
+            self,
+            Self::IngestAgentUnproven
+                | Self::SourceNotReadable
+                | Self::TargetNotWritable
+                | Self::NotPredicted
+                | Self::BehindHeld
+        )
+    }
+
+    /// The reason's name, as in the report.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::EndedEdge => "ended_edge",
+            Self::Candidate => "candidate",
+            Self::BeliefNeutral => "belief_neutral",
+            Self::RetiredEnd => "retired_end",
+            Self::IngestAgentUnproven => "ingest_agent_unproven",
+            Self::SourceNotReadable => "source_not_readable",
+            Self::TargetNotWritable => "target_not_writable",
+            Self::NotPredicted => "not_predicted",
+            Self::BehindHeld => "behind_held",
+            Self::SourceWithoutBelief => "source_without_belief",
+            Self::Vacuous => "vacuous",
+        }
+    }
+}
+
+/// Which trace proved the ingesting agent (strongest first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Proof {
+    /// The ingest-written marker's `by` (with that agent's stamp, or at the
+    /// edge's own instant).
+    Marker,
+    /// The `paper_ingest_records` row.
+    IngestRecord,
+    /// The pipeline's `processed_by` stamp alone.
+    ProcessedBy,
+}
+
+impl Proof {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Marker => "marker",
+            Self::IngestRecord => "ingest_record",
+            Self::ProcessedBy => "processed_by",
+        }
+    }
+}
+
+/// The part of a claim's cached belief this verb predicts and compares.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Cache {
+    pub belief: Option<f64>,
+    pub plausibility: Option<f64>,
+    pub pignistic_prob: Option<f64>,
+    pub open_world_mass: Option<f64>,
+    pub belief_frame_id: Option<Uuid>,
+}
+
+impl Cache {
+    /// The largest change of belief, plausibility or pignistic probability
+    /// between the two; `None` when one side has a value the other lacks.
+    #[must_use]
+    pub fn distance(&self, other: &Self) -> Option<f64> {
+        [
+            (self.belief, other.belief),
+            (self.plausibility, other.plausibility),
+            (self.pignistic_prob, other.pignistic_prob),
+        ]
+        .into_iter()
+        .try_fold(0.0_f64, |most, pair| match pair {
+            (Some(a), Some(b)) => Some(most.max((a - b).abs())),
+            (None, None) => Some(most),
+            _ => None,
+        })
+    }
+
+    /// The same belief on the same frame, to [`TOLERANCE`].
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        self.belief_frame_id == other.belief_frame_id
+            && self.distance(other).is_some_and(|d| d <= TOLERANCE)
+    }
+}
+
+/// One claim-to-claim belief edge inside a paper.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DocEdge {
+    pub id: Uuid,
+    pub source_id: Uuid,
+    pub target_id: Uuid,
+    pub relationship: String,
+    pub created_at: DateTime<Utc>,
+    ended: bool,
+    committed: bool,
+    neutral: bool,
+    has_factor: bool,
+    /// The papers that assert both ends, by id.
+    papers: Vec<Uuid>,
+}
+
+/// What the plan reads of a claim.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ClaimRow {
+    id: Uuid,
+    current: bool,
+    committed: bool,
+    public: bool,
+    owner_group_id: Uuid,
+    compound: bool,
+    belief: Option<f64>,
+    plausibility: Option<f64>,
+    pignistic_prob: Option<f64>,
+    open_world_mass: Option<f64>,
+    belief_frame_id: Option<Uuid>,
+}
+
+impl ClaimRow {
+    const fn cache(&self) -> Cache {
+        Cache {
+            belief: self.belief,
+            plausibility: self.plausibility,
+            pignistic_prob: self.pignistic_prob,
+            open_world_mass: self.open_world_mass,
+            belief_frame_id: self.belief_frame_id,
+        }
+    }
+}
+
+/// One factor the applied run stores, in the order it stores them.
+#[derive(Debug, Clone)]
+pub struct PlannedWire {
+    pub edge: DocEdge,
+    pub paper: Uuid,
+    /// The ingesting agent, who signs the factor.
+    pub signer: Uuid,
+    pub proof: Proof,
+    /// The target's owner group.
+    pub owner_group: Uuid,
+    /// Source and target belong to different groups.
+    pub cross_group: bool,
+    /// The edge lies on a cycle.
+    pub on_cycle: bool,
+    /// The source had no belief before the run.
+    pub source_gains_belief: bool,
+    /// The target's cache once this factor is stored.
+    pub cache_after: Cache,
+}
+
+/// A claim whose cached belief the run changes.
+#[derive(Debug, Clone, Serialize)]
+pub struct MovedClaim {
+    pub claim: Uuid,
+    pub owner_group: Uuid,
+    /// The largest change of belief, plausibility or pignistic probability;
+    /// `None` for a claim that had no belief.
+    pub change: Option<f64>,
+    pub before: Cache,
+    pub after: Cache,
+}
+
+/// Counts of what the run does not touch but a reader should know of.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Reach {
+    /// Moved claims another paper asserts too.
+    pub moved_claims_in_other_papers: i64,
+    /// Existing factors taken from a claim this run moves: they keep the
+    /// belief they were taken from.
+    pub existing_factors_from_moved_claims: i64,
+    /// The claims those factors sit on.
+    pub claims_holding_them: i64,
+    /// Compound claims directly above a moved claim: their belief is computed
+    /// from their parts when it is read, so it moves with them.
+    pub compounds_above_moved_claims: i64,
+    /// Claims of this run whose own atom row carries its confidence without
+    /// the methodology weight, as an older repair stored it.
+    pub atoms_with_unweighted_mass: i64,
+}
+
+/// The plan.
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    pub wires: Vec<PlannedWire>,
+    pub held: Vec<(DocEdge, Uuid, Hold)>,
+    pub moved: Vec<MovedClaim>,
+    pub reach: Reach,
+    /// Factors that are stored but may not enter the target's cache (the
+    /// source or the edge is narrower than the target).
+    pub outside_cache: u64,
+    /// Factors on a compound claim, whose cache is not a fold of its rows.
+    pub on_compounds: u64,
+}
+
+impl Plan {
+    /// The papers the run writes for.
+    #[must_use]
+    pub fn papers(&self) -> usize {
+        self.wires
+            .iter()
+            .map(|w| w.paper)
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    fn held_by_reason(&self) -> BTreeMap<&'static str, u64> {
+        count_by(self.held.iter().map(|(_, _, why)| why.label()))
+    }
+}
+
+fn count_by<K: Ord>(keys: impl Iterator<Item = K>) -> BTreeMap<K, u64> {
+    let mut out = BTreeMap::new();
+    for key in keys {
+        *out.entry(key).or_default() += 1;
+    }
+    out
+}
+
+/// The run's options.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub apply: bool,
+    /// Under `--apply`, the dry run's count of factors to store.
+    pub confirm_edges: Option<u64>,
+    /// Under `--apply`, the dry run's count of claims whose belief moves.
+    pub confirm_claims: Option<u64>,
+    /// Where the machine-readable plan goes (a new file).
+    pub out: Option<PathBuf>,
+    /// Where the applied run records what it wrote (a new file).
+    pub manifest_out: Option<PathBuf>,
+    pub reason: String,
+    /// Stop after this many committed batches.
+    pub max_batches: Option<usize>,
+    pub lock_timeout: String,
+    pub statement_timeout: String,
+}
+
+/// Refuse a bad option set before any connection.
+///
+/// # Errors
+/// A dry run without `--out`; `--apply` without both confirmed counts, a new
+/// `--manifest-out` and a `--reason`; a file that exists.
+pub fn validate(o: &Options) -> anyhow::Result<()> {
+    if o.apply {
+        if o.confirm_edges.is_none() || o.confirm_claims.is_none() {
+            bail!(
+                "--apply needs --confirm-edges and --confirm-claims: the dry run's `factors to \
+                 store` and `claims whose belief moves`"
+            );
+        }
+        if o.manifest_out.is_none() {
+            bail!("--apply needs --manifest-out <a new file>");
+        }
+        if o.reason.trim().is_empty() {
+            bail!("--apply needs --reason <text>");
+        }
+        if o.max_batches == Some(0) {
+            bail!("--max-batches must be at least 1");
+        }
+    } else {
+        if o.out.is_none() {
+            bail!("a dry run needs --out <a new file> for its machine-readable plan");
+        }
+        if o.confirm_edges.is_some()
+            || o.confirm_claims.is_some()
+            || o.manifest_out.is_some()
+            || o.max_batches.is_some()
+        {
+            bail!(
+                "--confirm-edges, --confirm-claims, --manifest-out and --max-batches go with \
+                 --apply; nothing was done"
+            );
+        }
+    }
+    for path in [&o.out, &o.manifest_out].into_iter().flatten() {
+        if path.exists() {
+            bail!("{} exists; a run never overwrites a file", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// Read the plan on one read-only snapshot. Writes nothing.
+///
+/// # Errors
+/// A statement fails, or a stored belief cannot be folded.
+pub async fn plan(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    statement_timeout: &str,
+) -> anyhow::Result<Plan> {
+    let mut tx = conn.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(statement_timeout)
+        .execute(&mut *tx)
+        .await?;
+    let plan = plan_on(&mut tx, viewer).await?;
+    tx.rollback().await?;
+    Ok(plan)
+}
+
+/// The relationships in use between claims that carry belief, as stored.
+async fn belief_relationships(conn: &mut PgConnection) -> anyhow::Result<Vec<String>> {
+    let used: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT e.relationship::text FROM public.edges e \
+          WHERE e.source_type = 'claim' AND e.target_type = 'claim'",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let profile = RestrictionProfile::scientific();
+    Ok(used
+        .into_iter()
+        .filter(|r| {
+            !matches!(
+                restriction_kind_with_profile(r, &profile),
+                RestrictionKind::Neutral
+            )
+        })
+        .collect())
+}
+
+/// Every belief edge whose two ends one paper asserts, with or without a
+/// factor.
+async fn document_edges(
+    conn: &mut PgConnection,
+    relationships: &[String],
+) -> anyhow::Result<Vec<DocEdge>> {
+    Ok(sqlx::query_as(
+        "SELECT e.id, e.source_id, e.target_id, e.relationship::text AS relationship, \
+                e.created_at, \
+                COALESCE(e.valid_to <= now(), false) AS ended, \
+                e.candidate_state = 'committed' AS committed, \
+                COALESCE(e.properties->>'moves_belief' = 'false', false) AS neutral, \
+                EXISTS (SELECT 1 FROM public.mass_functions mf \
+                         WHERE mf.slot_kind = 'edge' AND mf.slot_id = e.id) AS has_factor, \
+                p.papers \
+           FROM public.edges e \
+          CROSS JOIN LATERAL ( \
+                SELECT array_agg(DISTINCT a.source_id ORDER BY a.source_id) AS papers \
+                  FROM public.edges a \
+                  JOIN public.edges b ON b.source_id = a.source_id \
+                   AND b.source_type = 'paper' AND b.target_type = 'claim' \
+                   AND b.relationship = 'asserts' AND b.target_id = e.target_id \
+                 WHERE a.source_type = 'paper' AND a.target_type = 'claim' \
+                   AND a.relationship = 'asserts' AND a.target_id = e.source_id) p \
+          WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
+            AND e.relationship::text = ANY($1) AND p.papers IS NOT NULL \
+          ORDER BY e.created_at, e.id",
+    )
+    .bind(relationships)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// What the ingests of the selected papers left behind.
+#[derive(Default)]
+struct Traces {
+    /// The agents a trace of one instant names, each with the strongest.
+    instants: HashMap<(Uuid, DateTime<Utc>), BTreeMap<Uuid, Proof>>,
+    /// When (paper, claim) was asserted, and by whose ingest if marked.
+    asserted: HashMap<(Uuid, Uuid), Vec<(DateTime<Utc>, Option<Uuid>)>>,
+    /// The paper's `processed_by` stamps, oldest first.
+    stamps: HashMap<Uuid, Vec<(DateTime<Utc>, Uuid)>>,
+}
+
+impl Traces {
+    /// The latest moment by which an ingest had asserted both ends of `edge`,
+    /// before writing it, reading the `asserts` rows whose marker `counts`.
+    fn ends_asserted(
+        &self,
+        paper: Uuid,
+        edge: &DocEdge,
+        counts: impl Fn(Option<Uuid>) -> bool,
+    ) -> Option<DateTime<Utc>> {
+        let asserted = |claim: Uuid| {
+            self.asserted
+                .get(&(paper, claim))?
+                .iter()
+                .filter(|(at, marked)| *at <= edge.created_at && counts(*marked))
+                .map(|(at, _)| *at)
+                .max()
+        };
+        Some(asserted(edge.source_id)?.max(asserted(edge.target_id)?))
+    }
+
+    /// The agents whose ingest of `paper` may have written `edge` (module doc,
+    /// "Whose factor it is").
+    fn ingester(&self, paper: Uuid, edge: &DocEdge) -> BTreeMap<Uuid, Proof> {
+        let mut found = self
+            .instants
+            .get(&(paper, edge.created_at))
+            .cloned()
+            .unwrap_or_default();
+        let mut add = |agent: Uuid, proof: Proof| {
+            found
+                .entry(agent)
+                .and_modify(|p| *p = (*p).min(proof))
+                .or_insert(proof);
+        };
+        let stamps = self.stamps.get(&paper).map_or(&[][..], Vec::as_slice);
+        for agent in stamps.iter().map(|(_, a)| *a).collect::<BTreeSet<_>>() {
+            let open_at_the_edge = |stamp: Option<&(DateTime<Utc>, Uuid)>| {
+                stamp.is_some_and(|(at, by)| *by == agent && *at >= edge.created_at)
+            };
+            let own = self
+                .ends_asserted(paper, edge, |by| by == Some(agent))
+                .and_then(|from| stamps.iter().find(|(at, by)| *by == agent && *at >= from));
+            if open_at_the_edge(own) {
+                add(agent, Proof::Marker);
+            }
+            // A row that names nobody: the first stamp after it, whoever's,
+            // closes the ingest that wrote it.
+            let any = self
+                .ends_asserted(paper, edge, |by| by.is_none() || by == Some(agent))
+                .and_then(|from| stamps.iter().find(|(at, _)| *at >= from));
+            if open_at_the_edge(any) {
+                add(agent, Proof::ProcessedBy);
+            }
+        }
+        found
+    }
+}
+
+async fn ingest_traces(
+    conn: &mut PgConnection,
+    papers: &[Uuid],
+    claims: &[Uuid],
+) -> anyhow::Result<Traces> {
+    let marked = ingest_written_edge_sql("e");
+    let by = ingest_written_by_sql("e");
+    let agent = |paper: Uuid, by: &str| {
+        Uuid::parse_str(by)
+            .with_context(|| format!("paper {paper}: its ingest marker names no agent id"))
+    };
+    let mut traces = Traces::default();
+    let asserted: Vec<(Uuid, Uuid, DateTime<Utc>, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT e.source_id, e.target_id, e.created_at, \
+                CASE WHEN {marked} THEN {by} END \
+           FROM public.edges e \
+          WHERE e.source_type = 'paper' AND e.target_type = 'claim' \
+            AND e.relationship = 'asserts' AND e.source_id = ANY($1) \
+            AND e.target_id = ANY($2)"
+    ))
+    .bind(papers)
+    .bind(claims)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (paper, claim, at, by) in asserted {
+        let by = by.map(|by| agent(paper, &by)).transpose()?;
+        traces
+            .asserted
+            .entry((paper, claim))
+            .or_default()
+            .push((at, by));
+        if let Some(by) = by {
+            traces
+                .instants
+                .entry((paper, at))
+                .or_default()
+                .insert(by, Proof::Marker);
+        }
+    }
+    let records: Vec<(Uuid, DateTime<Utc>, Uuid)> = sqlx::query_as(
+        "SELECT r.paper_id, r.ingested_at, r.ingested_by \
+           FROM public.paper_ingest_records r WHERE r.paper_id = ANY($1)",
+    )
+    .bind(papers)
+    .fetch_all(&mut *conn)
+    .await?;
+    let stamps: Vec<(Uuid, DateTime<Utc>, Uuid)> = sqlx::query_as(
+        "SELECT e.source_id, e.created_at, e.target_id FROM public.edges e \
+          WHERE e.source_type = 'paper' AND e.target_type = 'agent' \
+            AND e.relationship = 'processed_by' AND e.source_id = ANY($1) \
+          ORDER BY e.created_at, e.id",
+    )
+    .bind(papers)
+    .fetch_all(&mut *conn)
+    .await?;
+    for &(paper, at, by) in &stamps {
+        traces.stamps.entry(paper).or_default().push((at, by));
+    }
+    // Weakest last: a stronger trace of the same instant stands.
+    for (rows, proof) in [(records, Proof::IngestRecord), (stamps, Proof::ProcessedBy)] {
+        for (paper, at, by) in rows {
+            traces
+                .instants
+                .entry((paper, at))
+                .or_default()
+                .entry(by)
+                .or_insert(proof);
+        }
+    }
+    Ok(traces)
+}
+
+/// The paper an edge is counted under, and the agent whose ingest wrote it
+/// when exactly one is proven.
+fn attribute(edge: &DocEdge, traces: &Traces) -> (Uuid, Option<(Uuid, Proof)>) {
+    let mut agents: BTreeMap<Uuid, Proof> = BTreeMap::new();
+    let mut traced = None;
+    for &paper in &edge.papers {
+        for (agent, proof) in traces.ingester(paper, edge) {
+            traced = traced.or(Some(paper));
+            agents
+                .entry(agent)
+                .and_modify(|p| *p = (*p).min(proof))
+                .or_insert(proof);
+        }
+    }
+    let paper = traced
+        .or_else(|| edge.papers.first().copied())
+        .unwrap_or_default();
+    let mut agents = agents.into_iter();
+    match (agents.next(), agents.next()) {
+        (Some(only), None) => (paper, Some(only)),
+        _ => (paper, None),
+    }
+}
+
+async fn claim_rows(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+) -> anyhow::Result<HashMap<Uuid, ClaimRow>> {
+    let rows: Vec<ClaimRow> = sqlx::query_as(
+        "SELECT c.id, COALESCE(c.is_current, true) AS current, \
+                c.candidate_state = 'committed' AS committed, \
+                c.visibility = 'public' AS public, c.owner_group_id, \
+                public.epigraph_claim_is_compound(c.id) AS compound, \
+                c.belief, c.plausibility, c.pignistic_prob, c.open_world_mass, \
+                c.belief_frame_id \
+           FROM public.claims c WHERE c.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+/// The groups an ingesting agent reads and writes today, as its own ingest
+/// would resolve them: its memberships, and the teams its operator writes.
+struct AgentGroups {
+    reads: HashSet<Uuid>,
+    writes: HashSet<Uuid>,
+}
+
+async fn agent_groups(conn: &mut PgConnection, agent: Uuid) -> anyhow::Result<AgentGroups> {
+    // The reads stamp the agent as principal: in a savepoint always rolled back.
+    let mut sp = conn.begin().await?;
+    let read = async {
+        let viewer = Viewer::resolve_conn(&mut sp, agent).await?;
+        let teams = ClaimRepository::writable_teams(&mut sp, agent).await?;
+        Ok::<_, epigraph_db::DbError>((viewer, teams))
+    }
+    .await;
+    sp.rollback().await?;
+    let (viewer, teams) = read.with_context(|| format!("reading the groups of agent {agent}"))?;
+    let teams = || teams.iter().map(|(group, _)| *group);
+    Ok(AgentGroups {
+        reads: viewer
+            .group_bind()
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .chain(teams())
+            .collect(),
+        writes: viewer
+            .writable_groups()
+            .iter()
+            .copied()
+            .chain(teams())
+            .collect(),
+    })
+}
+
+/// The targets whose exact new belief the prediction cannot state.
+async fn unpredictable(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    frame: Option<Uuid>,
+    targets: &BTreeSet<Uuid>,
+) -> anyhow::Result<HashSet<Uuid>> {
+    let mut out = HashSet::new();
+    for &target in targets {
+        let Some(frame) = frame else {
+            out.insert(target);
+            continue;
+        };
+        if files_elsewhere(&mut *conn, viewer, frame, target).await? {
+            out.insert(target);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether an edge factor on `target` would be filed on another frame than
+/// `frame` (`binary_truth`), or would reassign the hypothesis the claim is
+/// about there.
+pub(super) async fn files_elsewhere(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    frame: Uuid,
+    target: Uuid,
+) -> anyhow::Result<bool> {
+    if epigraph_engine::promotion::hypothesis_filing_frame(&mut *conn, viewer, target)
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    let assigned = FrameRepository::get_claim_assignment(&mut *conn, viewer, target, frame).await?;
+    Ok(assigned
+        .and_then(|a| a.hypothesis_index)
+        .is_some_and(|index| index != 0))
+}
+
+async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Plan> {
+    let relationships = belief_relationships(&mut *conn).await?;
+    let mut edges = document_edges(&mut *conn, &relationships).await?;
+    let selected: Vec<Uuid> = edges
+        .iter()
+        .filter(|e| !e.has_factor)
+        .flat_map(|e| e.papers.iter().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if selected.is_empty() {
+        return Ok(Plan::default());
+    }
+    let in_selected: HashSet<Uuid> = selected.iter().copied().collect();
+    // An ended edge that has no factor is only counted; it orders nothing.
+    edges.retain(|e| {
+        !e.has_factor || (!e.ended && e.papers.iter().any(|p| in_selected.contains(p)))
+    });
+    let ends: Vec<Uuid> = edges
+        .iter()
+        .flat_map(|e| [e.source_id, e.target_id])
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let traces = ingest_traces(&mut *conn, &selected, &ends).await?;
+    let attributed: Vec<(Uuid, Option<(Uuid, Proof)>)> =
+        edges.iter().map(|e| attribute(e, &traces)).collect();
+    let claims = claim_rows(&mut *conn, &ends).await?;
+    let claim = |id: Uuid| {
+        claims
+            .get(&id)
+            .ok_or_else(|| anyhow!("claim {id} of a belief edge has no row"))
+    };
+    let frame = find_binary_frame(&mut *conn, viewer)
+        .await
+        .map_err(|e| anyhow!(e))?;
+    let mut groups: HashMap<Uuid, AgentGroups> = HashMap::new();
+    for (_, signer) in &attributed {
+        if let Some((agent, _)) = signer {
+            if !groups.contains_key(agent) {
+                let found = agent_groups(&mut *conn, *agent).await?;
+                groups.insert(*agent, found);
+            }
+        }
+    }
+    let targets: BTreeSet<Uuid> = edges
+        .iter()
+        .filter(|e| !e.has_factor)
+        .map(|e| e.target_id)
+        .collect();
+    let unpredictable = unpredictable(&mut *conn, viewer, frame, &targets).await?;
+
+    let mut holds: Vec<Option<Hold>> = Vec::with_capacity(edges.len());
+    for (e, (_, signer)) in edges.iter().zip(&attributed) {
+        let (source, target) = (claim(e.source_id)?, claim(e.target_id)?);
+        let reach = signer.and_then(|(agent, _)| groups.get(&agent));
+        holds.push(if e.has_factor {
+            None
+        } else if e.ended {
+            Some(Hold::EndedEdge)
+        } else if !e.committed || !source.committed {
+            Some(Hold::Candidate)
+        } else if e.neutral {
+            Some(Hold::BeliefNeutral)
+        } else if !source.current || !target.current {
+            Some(Hold::RetiredEnd)
+        } else if let Some(reach) = reach {
+            if !source.public && !reach.reads.contains(&source.owner_group_id) {
+                Some(Hold::SourceNotReadable)
+            } else if !reach.writes.contains(&target.owner_group_id) {
+                Some(Hold::TargetNotWritable)
+            } else if unpredictable.contains(&e.target_id) {
+                Some(Hold::NotPredicted)
+            } else {
+                None
+            }
+        } else {
+            Some(Hold::IngestAgentUnproven)
+        });
+    }
+    hold_downstream(&edges, &mut holds);
+
+    // `document_edges` answers by (created_at, id); a stable sort by paper
+    // puts the edges of one document together.
+    let mut order: Vec<usize> = (0..edges.len()).filter(|&i| !edges[i].ended).collect();
+    order.sort_by_key(|&i| attributed[i].0);
+    let pairs: Vec<(Uuid, Uuid)> = order
+        .iter()
+        .map(|&i| (edges[i].source_id, edges[i].target_id))
+        .collect();
+
+    let mut plan = Plan::default();
+    let mut predicted = Predicted {
+        frame,
+        intra_factor: match frame {
+            Some(frame) => edge_intra_locality_factor(&mut *conn, frame, BeliefProfile::served())
+                .await
+                .map_err(|e| anyhow!(e))?,
+            None => 0.0,
+        },
+        caches: claims.iter().map(|(&id, c)| (id, c.cache())).collect(),
+        rows: HashMap::new(),
+    };
+    for step in factor_order(&pairs) {
+        let mut open: Vec<usize> = step
+            .edges
+            .iter()
+            .map(|&k| order[k])
+            .filter(|&i| !edges[i].has_factor && holds[i].is_none())
+            .collect();
+        loop {
+            let mut wired_any = false;
+            let mut unfed = Vec::new();
+            for i in open {
+                let (paper, signer) = attributed[i];
+                let Some((signer, proof)) = signer else {
+                    bail!("edge {} is planned without a signer", edges[i].id);
+                };
+                let (source, target) = (claim(edges[i].source_id)?, claim(edges[i].target_id)?);
+                match predicted
+                    .wire(&mut *conn, viewer, &edges[i], signer, target.compound)
+                    .await?
+                {
+                    Wire::SourceWithoutBelief => unfed.push(i),
+                    Wire::Vacuous => holds[i] = Some(Hold::Vacuous),
+                    Wire::Stored(place) => {
+                        wired_any = true;
+                        match place {
+                            Place::InCache => {}
+                            Place::OutsideCache => plan.outside_cache += 1,
+                            Place::OnCompound => plan.on_compounds += 1,
+                        }
+                        plan.wires.push(PlannedWire {
+                            edge: edges[i].clone(),
+                            paper,
+                            signer,
+                            proof,
+                            owner_group: target.owner_group_id,
+                            cross_group: source.owner_group_id != target.owner_group_id,
+                            on_cycle: step.cyclic,
+                            source_gains_belief: source.belief.is_none()
+                                || source.plausibility.is_none(),
+                            cache_after: predicted.caches[&edges[i].target_id],
+                        });
+                    }
+                }
+            }
+            if step.cyclic && wired_any && !unfed.is_empty() {
+                open = unfed;
+                continue;
+            }
+            for i in unfed {
+                holds[i] = Some(Hold::SourceWithoutBelief);
+            }
+            break;
+        }
+    }
+    for ((edge, (paper, _)), hold) in edges.iter().zip(&attributed).zip(&holds) {
+        if let Some(hold) = hold {
+            plan.held.push((edge.clone(), *paper, *hold));
+        }
+    }
+    let wired: BTreeSet<Uuid> = plan.wires.iter().map(|w| w.edge.target_id).collect();
+    for id in wired {
+        let row = claim(id)?;
+        let (before, after) = (row.cache(), predicted.caches[&id]);
+        if !before.same(&after) {
+            plan.moved.push(MovedClaim {
+                claim: id,
+                owner_group: row.owner_group_id,
+                change: before.distance(&after),
+                before,
+                after,
+            });
+        }
+    }
+    let size = |m: &MovedClaim| m.change.unwrap_or(f64::INFINITY);
+    plan.moved
+        .sort_by(|a, b| size(b).total_cmp(&size(a)).then(a.claim.cmp(&b.claim)));
+    plan.reach = reach(&mut *conn, &plan).await?;
+    Ok(plan)
+}
+
+/// Hold every edge without a factor that leaves the target of an edge held for
+/// a reason a later decision could lift, and so on down.
+fn hold_downstream(edges: &[DocEdge], holds: &mut [Option<Hold>]) {
+    let mut out: HashMap<Uuid, Vec<usize>> = HashMap::new();
+    for (i, e) in edges.iter().enumerate() {
+        if !e.has_factor {
+            out.entry(e.source_id).or_default().push(i);
+        }
+    }
+    let mut waiting: Vec<Uuid> = edges
+        .iter()
+        .zip(holds.iter())
+        .filter(|(_, h)| h.is_some_and(Hold::holds_downstream))
+        .map(|(e, _)| e.target_id)
+        .collect();
+    let mut seen: HashSet<Uuid> = waiting.iter().copied().collect();
+    while let Some(claim) = waiting.pop() {
+        for &i in out.get(&claim).into_iter().flatten() {
+            if holds[i].is_none() {
+                holds[i] = Some(Hold::BehindHeld);
+                if seen.insert(edges[i].target_id) {
+                    waiting.push(edges[i].target_id);
+                }
+            }
+        }
+    }
+}
+
+/// Where a predicted factor lands.
+enum Place {
+    InCache,
+    OutsideCache,
+    OnCompound,
+}
+
+enum Wire {
+    SourceWithoutBelief,
+    Vacuous,
+    Stored(Place),
+}
+
+/// The state the run would have reached so far: the cache of every claim, and
+/// the rows it would have stored that enter one.
+struct Predicted {
+    frame: Option<Uuid>,
+    intra_factor: f64,
+    caches: HashMap<Uuid, Cache>,
+    rows: HashMap<Uuid, Vec<MassFunctionRow>>,
+}
+
+impl Predicted {
+    /// What `epigraph_engine::edge_factor::auto_wire_ds_for_edge` would do
+    /// with `edge` now, in the same steps, writing nothing.
+    async fn wire(
+        &mut self,
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        edge: &DocEdge,
+        signer: Uuid,
+        compound: bool,
+    ) -> anyhow::Result<Wire> {
+        let frame = self
+            .frame
+            .ok_or_else(|| anyhow!("a wire was predicted without the binary frame"))?;
+        let source = self.caches[&edge.source_id];
+        let (Some(belief), Some(plausibility)) = (source.belief, source.plausibility) else {
+            return Ok(Wire::SourceWithoutBelief);
+        };
+        let intra = edge_source_is_intra(&mut *conn, edge.source_id, edge.target_id)
+            .await
+            .map_err(|e| anyhow!(e))?;
+        let bba = match build_edge_bba(
+            (belief, plausibility, source.open_world_mass),
+            &edge.relationship,
+            intra,
+            self.intra_factor,
+            BeliefProfile::served(),
+        )
+        .map_err(|e| anyhow!("edge {}: {e}", edge.id))?
+        {
+            EdgeBbaBuild::Built(bba) => bba,
+            EdgeBbaBuild::Vacuous => return Ok(Wire::Vacuous),
+            EdgeBbaBuild::NonEpistemic => bail!("edge {} carries no belief", edge.id),
+        };
+        if !DerivationScopeRepository::edge_factor_would_be_admissible(
+            &mut *conn,
+            edge.id,
+            edge.target_id,
+        )
+        .await?
+        {
+            return Ok(Wire::Stored(Place::OutsideCache));
+        }
+        if compound {
+            return Ok(Wire::Stored(Place::OnCompound));
+        }
+        let rows = self.rows.entry(edge.target_id).or_default();
+        rows.push(MassFunctionRow {
+            id: Uuid::new_v4(),
+            claim_id: edge.target_id,
+            frame_id: frame,
+            source_agent_id: Some(signer),
+            perspective_id: None,
+            slot_kind: Some("edge".to_string()),
+            slot_id: Some(edge.id),
+            masses: bba.masses_json,
+            conflict_k: None,
+            combination_method: Some("edge_factor".to_string()),
+            source_strength: Some(bba.source_strength),
+            evidence_type: Some(bba.evidence_type),
+            locality_tag: bba.locality_tag.to_string(),
+            evidence_id: None,
+            class_weight_baked: false,
+            created_at: Utc::now(),
+        });
+        let folded =
+            preview_claim_belief_with_prospective(&mut *conn, viewer, edge.target_id, frame, rows)
+                .await
+                .map_err(|e| anyhow!("claim {}: {e}", edge.target_id))?
+                .ok_or_else(|| {
+                    anyhow!("claim {}: a fold of a stored row is empty", edge.target_id)
+                })?;
+        // As `MassFunctionRepository::update_claim_belief` stores it.
+        let (belief, plausibility, pignistic_prob, _, _) =
+            epigraph_ds::measures::clamp_claim_belief_measures(
+                folded.belief,
+                folded.plausibility,
+                Some(folded.pignistic_prob),
+                folded.conflict_k,
+                folded.missing_mass,
+            );
+        self.caches.insert(
+            edge.target_id,
+            Cache {
+                belief: Some(belief),
+                plausibility: Some(plausibility),
+                pignistic_prob,
+                open_world_mass: Some(epigraph_ds::measures::clamp_open_world_mass(
+                    folded.open_world_mass,
+                )),
+                belief_frame_id: Some(frame),
+            },
+        );
+        Ok(Wire::Stored(Place::InCache))
+    }
+}
+
+async fn reach(conn: &mut PgConnection, plan: &Plan) -> anyhow::Result<Reach> {
+    let moved: Vec<Uuid> = plan.moved.iter().map(|m| m.claim).collect();
+    let papers: HashMap<Uuid, BTreeSet<Uuid>> =
+        plan.wires.iter().fold(HashMap::new(), |mut by, w| {
+            by.entry(w.edge.target_id)
+                .or_insert_with(BTreeSet::new)
+                .insert(w.paper);
+            by
+        });
+    let asserted: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT e.target_id, e.source_id FROM public.edges e \
+          WHERE e.source_type = 'paper' AND e.target_type = 'claim' \
+            AND e.relationship = 'asserts' AND e.target_id = ANY($1) \
+            AND (e.valid_to IS NULL OR e.valid_to > now())",
+    )
+    .bind(&moved)
+    .fetch_all(&mut *conn)
+    .await?;
+    let elsewhere: HashSet<Uuid> = asserted
+        .into_iter()
+        .filter(|(claim, paper)| !papers.get(claim).is_some_and(|p| p.contains(paper)))
+        .map(|(claim, _)| claim)
+        .collect();
+    let (existing_factors_from_moved_claims, claims_holding_them): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(DISTINCT mf.claim_id) FROM public.edges e \
+           JOIN public.mass_functions mf ON mf.slot_kind = 'edge' AND mf.slot_id = e.id \
+          WHERE e.source_type = 'claim' AND e.source_id = ANY($1) \
+            AND mf.retracted_at IS NULL",
+    )
+    .bind(&moved)
+    .fetch_one(&mut *conn)
+    .await?;
+    let compounds_above_moved_claims: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT e.source_id) FROM public.edges e \
+          WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
+            AND e.relationship = 'decomposes_to' AND e.target_id = ANY($1) \
+            AND (e.valid_to IS NULL OR e.valid_to > now())",
+    )
+    .bind(&moved)
+    .fetch_one(&mut *conn)
+    .await?;
+    let ends: Vec<Uuid> = plan
+        .wires
+        .iter()
+        .flat_map(|w| [w.edge.source_id, w.edge.target_id])
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // The ingest stores a typed atom's mass as confidence times methodology
+    // weight, which is also the claim's first truth value; an older repair
+    // stored the confidence alone, with the weight beside it.
+    let atoms_with_unweighted_mass: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT c.id) FROM public.mass_functions mf \
+           JOIN public.claims c ON c.id = mf.claim_id \
+           JOIN public.claim_frames cf ON cf.claim_id = mf.claim_id AND cf.frame_id = mf.frame_id \
+          CROSS JOIN LATERAL (SELECT (mf.masses ->> cf.hypothesis_index::text)::float8 AS m) v \
+          WHERE mf.claim_id = ANY($1) AND mf.combination_method = 'auto_wire' \
+            AND mf.perspective_id IS NULL AND mf.slot_kind IS NULL \
+            AND mf.retracted_at IS NULL AND mf.evidence_type IS NOT NULL \
+            AND mf.source_strength <> 1 \
+            AND abs(v.m * mf.source_strength - c.truth_value) < 1e-6 \
+            AND abs(v.m - c.truth_value) > 1e-6",
+    )
+    .bind(&ends)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(Reach {
+        moved_claims_in_other_papers: i64::try_from(elsewhere.len())?,
+        existing_factors_from_moved_claims,
+        claims_holding_them,
+        compounds_above_moved_claims,
+        atoms_with_unweighted_mass,
+    })
+}
+
+fn bucket(change: Option<f64>) -> String {
+    let Some(change) = change else {
+        return "had no belief".to_string();
+    };
+    let mut from = 0.0;
+    for to in BUCKETS {
+        if change < to {
+            return format!("{from} to {to}");
+        }
+        from = to;
+    }
+    format!("{from} or more")
+}
+
+/// The counts, as the report file and the summary give them.
+#[must_use]
+pub fn counts(p: &Plan) -> Value {
+    json!({
+        "factors_to_store": p.wires.len(),
+        "claims_whose_belief_moves": p.moved.len(),
+        "papers": p.papers(),
+        "by_relationship": count_by(p.wires.iter().map(|w| w.edge.relationship.as_str())),
+        "by_owner_group": count_by(p.wires.iter().map(|w| w.owner_group.to_string())),
+        "by_signer_proof": count_by(p.wires.iter().map(|w| w.proof.label())),
+        "claims_by_size_of_change": count_by(p.moved.iter().map(|m| bucket(m.change))),
+        "claims_whose_belief_changes_frame": p.moved.iter()
+            .filter(|m| m.before.belief_frame_id.is_some()
+                && m.before.belief_frame_id != m.after.belief_frame_id)
+            .count(),
+        "source_gains_its_belief_in_this_run": p.wires.iter()
+            .filter(|w| w.source_gains_belief).count(),
+        "on_a_cycle": p.wires.iter().filter(|w| w.on_cycle).count(),
+        "across_groups": p.wires.iter().filter(|w| w.cross_group).count(),
+        "stored_outside_the_targets_cache": p.outside_cache,
+        "stored_on_a_compound": p.on_compounds,
+        "left_without_a_factor": p.held_by_reason(),
+        "reach": p.reach,
+    })
+}
+
+/// The machine-readable report.
+#[must_use]
+pub fn report(p: &Plan, session_user: &str, read_only: bool) -> Value {
+    json!({
+        "operation": OPERATION,
+        "version": VERSION,
+        "created_at": Utc::now().to_rfc3339(),
+        "session_user": session_user,
+        "session_default_read_only": read_only,
+        "counts": counts(p),
+        "factors": p.wires.iter().enumerate().map(|(n, w)| json!({
+            "order": n,
+            "edge": w.edge.id,
+            "paper": w.paper,
+            "source": w.edge.source_id,
+            "target": w.edge.target_id,
+            "relationship": w.edge.relationship,
+            "signer": w.signer,
+            "signer_proof": w.proof,
+            "owner_group": w.owner_group,
+            "across_groups": w.cross_group,
+            "on_cycle": w.on_cycle,
+            "target_cache_after": w.cache_after,
+        })).collect::<Vec<_>>(),
+        "claims": p.moved,
+        "left": p.held.iter().map(|(e, paper, why)| json!({
+            "edge": e.id,
+            "paper": paper,
+            "source": e.source_id,
+            "target": e.target_id,
+            "relationship": e.relationship,
+            "reason": why,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The summary, one line each.
+#[must_use]
+pub fn describe(p: &Plan) -> Vec<String> {
+    let c = counts(p);
+    let mut out = vec![
+        format!("factors to store: {}", p.wires.len()),
+        format!("claims whose belief moves: {}", p.moved.len()),
+        format!("papers: {}", p.papers()),
+    ];
+    let mut table = |title: &str, key: &str| {
+        out.push(format!("{title}:"));
+        for (name, n) in c[key].as_object().into_iter().flatten() {
+            out.push(format!("  {name}: {n}"));
+        }
+    };
+    table("by relationship", "by_relationship");
+    table("by owner group of the target", "by_owner_group");
+    table(
+        "signed by the ingesting agent, proven by",
+        "by_signer_proof",
+    );
+    table(
+        "claims by size of change (belief, plausibility or pignistic, the largest)",
+        "claims_by_size_of_change",
+    );
+    table("left without a factor", "left_without_a_factor");
+    for (title, key) in [
+        (
+            "claims whose cached belief moves to the binary frame from another",
+            "claims_whose_belief_changes_frame",
+        ),
+        (
+            "factors whose source gains its belief in this run (a plain count of believed sources \
+             misses these)",
+            "source_gains_its_belief_in_this_run",
+        ),
+        (
+            "factors on a cycle (the document's own order there is not stored; a fresh ingest may \
+             differ)",
+            "on_a_cycle",
+        ),
+        ("factors across two owner groups", "across_groups"),
+        (
+            "factors stored but kept out of the target's belief (source or edge narrower than the \
+             target)",
+            "stored_outside_the_targets_cache",
+        ),
+        ("factors on a compound claim", "stored_on_a_compound"),
+    ] {
+        out.push(format!("{title}: {}", c[key]));
+    }
+    out.push(
+        "claims refolded beyond the targets above: 0 (a wire refolds its own target only)"
+            .to_string(),
+    );
+    let r = &p.reach;
+    out.push(format!(
+        "moved claims another paper asserts too: {}",
+        r.moved_claims_in_other_papers
+    ));
+    out.push(format!(
+        "existing factors taken from a moved claim: {} on {} claim(s); they keep the belief they \
+         were taken from",
+        r.existing_factors_from_moved_claims, r.claims_holding_them
+    ));
+    out.push(format!(
+        "compound claims directly above a moved claim: {} (computed from their parts when read)",
+        r.compounds_above_moved_claims
+    ));
+    out.push(format!(
+        "atoms holding their confidence without the methodology weight: {} (reported only)",
+        r.atoms_with_unweighted_mass
+    ));
+    if !p.moved.is_empty() {
+        out.push(format!(
+            "largest changes (first {}):",
+            p.moved.len().min(LARGEST_PRINTED)
+        ));
+        let show = |v: Option<f64>| v.map_or_else(|| "none".to_string(), |v| format!("{v:.4}"));
+        for m in p.moved.iter().take(LARGEST_PRINTED) {
+            out.push(format!(
+                "  {}: belief {} -> {}, plausibility {} -> {}, pignistic {} -> {}",
+                m.claim,
+                show(m.before.belief),
+                show(m.after.belief),
+                show(m.before.plausibility),
+                show(m.after.plausibility),
+                show(m.before.pignistic_prob),
+                show(m.after.pignistic_prob),
+            ));
+        }
+    }
+    out
+}
+
+/// Plan, print the summary and write the report file. Writes nothing to the
+/// database.
+///
+/// # Errors
+/// The plan cannot be read, or the file cannot be created.
+pub async fn dry_run(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    o: &Options,
+    session_user: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<Plan> {
+    let p = plan(&mut *conn, viewer, &o.statement_timeout).await?;
+    let read_only: bool =
+        sqlx::query_scalar("SELECT current_setting('default_transaction_read_only')::boolean")
+            .fetch_one(&mut *conn)
+            .await?;
+    for line in describe(&p) {
+        writeln!(out, "{line}")?;
+    }
+    if let Some(path) = &o.out {
+        let mut file =
+            super::create_private(path).with_context(|| format!("creating {}", path.display()))?;
+        serde_json::to_writer_pretty(&mut file, &report(&p, session_user, read_only))?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        writeln!(out, "plan: {}", path.display())?;
+    }
+    if !o.apply {
+        writeln!(
+            out,
+            "DRY RUN: nothing was written (session read-only by default: {}). After approval: \
+             --apply --confirm-edges {} --confirm-claims {} --manifest-out <new file> \
+             --reason <text>",
+            if read_only { "yes" } else { "no" },
+            p.wires.len(),
+            p.moved.len()
+        )?;
+    }
+    Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(source: u128, target: u128, has_factor: bool) -> DocEdge {
+        DocEdge {
+            id: Uuid::new_v4(),
+            source_id: Uuid::from_u128(source),
+            target_id: Uuid::from_u128(target),
+            relationship: "supports".to_string(),
+            created_at: DateTime::UNIX_EPOCH,
+            ended: false,
+            committed: true,
+            neutral: false,
+            has_factor,
+            papers: vec![Uuid::from_u128(100), Uuid::from_u128(200)],
+        }
+    }
+
+    #[test]
+    fn a_hold_reaches_every_unwired_edge_behind_it_and_stops_at_a_stored_factor() {
+        let edges = [
+            edge(1, 2, false),
+            edge(2, 3, false),
+            edge(3, 4, false),
+            edge(2, 5, true),
+            edge(5, 6, false),
+        ];
+        let mut holds = vec![None; edges.len()];
+        holds[0] = Some(Hold::TargetNotWritable);
+        hold_downstream(&edges, &mut holds);
+        assert_eq!(
+            holds,
+            [
+                Some(Hold::TargetNotWritable),
+                Some(Hold::BehindHeld),
+                Some(Hold::BehindHeld),
+                None,
+                None
+            ]
+        );
+        // What an ingest would leave unwired for good holds nothing back.
+        let mut holds = vec![None; edges.len()];
+        holds[0] = Some(Hold::EndedEdge);
+        hold_downstream(&edges, &mut holds);
+        assert_eq!(holds[1], None);
+    }
+
+    /// Traces of one paper (100): `asserts` rows as (minute, claim, marker)
+    /// and stamps as (minute, agent).
+    fn traces(asserted: &[(i64, u128, Option<u128>)], stamps: &[(i64, u128)]) -> Traces {
+        let mut out = Traces::default();
+        let paper = Uuid::from_u128(100);
+        for &(at, claim, by) in asserted {
+            out.asserted
+                .entry((paper, Uuid::from_u128(claim)))
+                .or_default()
+                .push((minute(at), by.map(Uuid::from_u128)));
+        }
+        for &(at, by) in stamps {
+            out.stamps
+                .entry(paper)
+                .or_default()
+                .push((minute(at), Uuid::from_u128(by)));
+        }
+        out
+    }
+
+    fn minute(n: i64) -> DateTime<Utc> {
+        DateTime::UNIX_EPOCH + chrono::Duration::minutes(n)
+    }
+
+    /// The agent proven for an edge 1 -> 2 written at minute 10.
+    fn proven(traces: &Traces) -> Option<(u128, Proof)> {
+        let mut e = edge(1, 2, false);
+        e.created_at = minute(10);
+        let (paper, agent) = attribute(&e, traces);
+        assert_eq!(paper, Uuid::from_u128(100));
+        agent.map(|(a, proof)| (a.as_u128(), proof))
+    }
+
+    #[test]
+    fn an_edge_belongs_to_the_ingest_that_was_still_open_when_it_was_written() {
+        let (x, y) = (7, 8);
+        let by_x = [(5, 1, Some(x)), (6, 2, Some(x))];
+        assert_eq!(
+            proven(&traces(&by_x, &[(12, x)])),
+            Some((x, Proof::Marker)),
+            "asserted, written, stamped"
+        );
+        assert_eq!(
+            proven(&traces(&by_x, &[(8, x), (12, x)])),
+            None,
+            "written after that ingest had ended, whatever a later one stamps"
+        );
+        assert_eq!(proven(&traces(&by_x, &[(8, x)])), None, "no later stamp");
+        assert_eq!(
+            proven(&traces(&by_x, &[(12, y)])),
+            None,
+            "another agent's stamp"
+        );
+        assert_eq!(
+            proven(&traces(&by_x[..1], &[(12, x)])),
+            None,
+            "only one end asserted"
+        );
+        assert_eq!(
+            proven(&traces(&[(5, 1, Some(x)), (11, 2, Some(x))], &[(12, x)])),
+            None,
+            "an end asserted after the edge"
+        );
+        let both = [by_x, [(5, 1, Some(y)), (6, 2, Some(y))]].concat();
+        assert_eq!(
+            proven(&traces(&both, &[(8, x), (12, y)])),
+            Some((y, Proof::Marker)),
+            "the second agent's ingest wrote it"
+        );
+        assert_eq!(
+            proven(&traces(&both, &[(12, x), (13, y)])),
+            None,
+            "two ingests were open"
+        );
+    }
+
+    #[test]
+    fn an_unmarked_row_is_closed_by_the_first_stamp_of_anyone() {
+        let (x, y) = (7, 8);
+        let unmarked = [(5, 1, None), (6, 2, None)];
+        assert_eq!(
+            proven(&traces(&unmarked, &[(12, x)])),
+            Some((x, Proof::ProcessedBy))
+        );
+        assert_eq!(
+            proven(&traces(&unmarked, &[(8, x), (12, y)])),
+            None,
+            "written between two ingests"
+        );
+        assert_eq!(
+            proven(&traces(
+                &[(2, 1, None), (6, 2, Some(y))],
+                &[(3, x), (12, y)]
+            )),
+            Some((y, Proof::ProcessedBy)),
+            "a later ingest's own claim, joined to an earlier unmarked one"
+        );
+    }
+
+    #[test]
+    fn a_trace_of_the_edges_own_instant_names_the_agent() {
+        let (x, y) = (Uuid::from_u128(7), Uuid::from_u128(8));
+        let (first, second) = (Uuid::from_u128(100), Uuid::from_u128(200));
+        let mut e = edge(1, 2, false);
+        e.created_at = minute(10);
+        let mut traces = Traces::default();
+        assert_eq!(attribute(&e, &traces), (first, None), "no trace");
+        traces
+            .instants
+            .insert((first, minute(11)), BTreeMap::from([(y, Proof::Marker)]));
+        assert_eq!(attribute(&e, &traces), (first, None), "another instant");
+        traces.instants.insert(
+            (second, minute(10)),
+            BTreeMap::from([(x, Proof::IngestRecord)]),
+        );
+        assert_eq!(
+            attribute(&e, &traces),
+            (second, Some((x, Proof::IngestRecord))),
+            "the paper that holds the trace, not the lowest"
+        );
+        traces
+            .instants
+            .insert((first, minute(10)), BTreeMap::from([(y, Proof::Marker)]));
+        assert_eq!(attribute(&e, &traces), (first, None), "two agents");
+    }
+
+    #[test]
+    fn changes_fall_into_the_bucket_that_holds_them() {
+        assert_eq!(bucket(None), "had no belief");
+        assert_eq!(bucket(Some(0.0005)), "0 to 0.001");
+        assert_eq!(bucket(Some(0.05)), "0.05 to 0.1");
+        assert_eq!(bucket(Some(0.9)), "0.25 or more");
+    }
+}

@@ -308,13 +308,14 @@ use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, author_orcid_report, authority_scope,
     backfill_markers, bind, binding_client, clear_belief_cache, client_scope, client_status,
-    confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation, evidence_edges,
-    evidence_strip, factor_audit, frame_belief_profile, group_role, hallucination_screen,
-    hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_papers,
-    paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
-    reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
-    scope_authors, split_paper, split_plans, system_agent, team_authority_reader, team_group,
-    type_retirements, withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
+    confirmations, custodian, dcr_sweep, default_group, delete_frames, document_factors,
+    document_factors_apply, elevation, evidence_edges, evidence_strip, factor_audit,
+    frame_belief_profile, group_role, hallucination_screen, hash_agent_duplicates, hide, human,
+    legacy, legacy_dedup_residue, link, merge_papers, paper_correct, passkey, privatization,
+    reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
+    retire_link, reverse, role_agent, role_restore, scope_authors, split_paper, split_plans,
+    system_agent, team_authority_reader, team_group, type_retirements, withdraw_claims,
+    workflow_edges, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -2229,6 +2230,71 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Store the belief factors older document ingests left out: every
+    /// claim-to-claim belief edge whose two claims one paper asserts and that
+    /// has no factor. Dry run (default) is read-only, computes each claim's
+    /// new belief exactly, prints a summary and writes the plan to `--out`;
+    /// it needs nothing but a maintenance login and runs with
+    /// `default_transaction_read_only=on`. `--apply` needs the dry run's two
+    /// counts, stores each factor as the document's ingesting agent, in small
+    /// batches that can be stopped and resumed. Undone by
+    /// `reverse-document-factors --manifest`.
+    WireDocumentFactors {
+        /// Where to write the machine-readable plan (a new file, readable by
+        /// its owner only). Required without `--apply`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Store the factors. Without it, the dry run.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `factors to store`, repeated back.
+        #[arg(long)]
+        confirm_edges: Option<u64>,
+        /// Under `--apply`, the dry run's `claims whose belief moves`.
+        #[arg(long)]
+        confirm_claims: Option<u64>,
+        /// Under `--apply`, where to record each stored factor (a new file).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Stop after this many committed batches; a new dry run and
+        /// `--apply` go on from there.
+        #[arg(long)]
+        max_batches: Option<usize>,
+        /// `lock_timeout` for each batch (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for each statement of the plan.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
+        /// Apply although the API server's belief modes cannot be read or
+        /// differ from this process's.
+        #[arg(long)]
+        allow_mode_skew: bool,
+    },
+    /// Retract the factors a `wire-document-factors` run stored, from its
+    /// manifest, newest first, each as its signer, and refold each claim.
+    /// Dry run (default) counts the rows that still stand.
+    ReverseDocumentFactors {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Retract. Without it, the count only.
+        #[arg(long)]
+        apply: bool,
+        /// Why; recorded on each retracted row. Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for each row.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// Apply although the API server's belief modes cannot be read or
+        /// differ from this process's.
+        #[arg(long)]
+        allow_mode_skew: bool,
+    },
     /// Split a placeholder-keyed paper that merged several works into one
     /// paper per work (backlog 4ef74e83): each work's thesis subtrees move to
     /// a new `urn:epigraph:doc:` paper, their `asserts` edges and
@@ -3298,6 +3364,56 @@ async fn run_withdraw(
     }
 }
 
+/// `wire-document-factors`' options, checked before connecting, and the belief
+/// modes of a run (it or its reversal) that writes beliefs.
+async fn document_factors_validate(
+    command: &Command,
+) -> anyhow::Result<Option<document_factors::Options>> {
+    use epigraph_cli::belief_mode_check::{enforce_build_fold_or_exit, enforce_or_exit, RunIntent};
+    let (opts, writes, skew) = match command {
+        Command::WireDocumentFactors {
+            out,
+            apply,
+            confirm_edges,
+            confirm_claims,
+            manifest_out,
+            reason,
+            max_batches,
+            lock_timeout,
+            statement_timeout,
+            allow_mode_skew,
+        } => {
+            let o = document_factors::Options {
+                apply: *apply,
+                confirm_edges: *confirm_edges,
+                confirm_claims: *confirm_claims,
+                out: out.clone(),
+                manifest_out: manifest_out.clone(),
+                reason: reason.clone(),
+                max_batches: *max_batches,
+                lock_timeout: lock_timeout.clone(),
+                statement_timeout: statement_timeout.clone(),
+            };
+            document_factors::validate(&o)?;
+            (Some(o), *apply, *allow_mode_skew)
+        }
+        Command::ReverseDocumentFactors {
+            apply,
+            allow_mode_skew,
+            ..
+        } => (None, *apply, *allow_mode_skew),
+        _ => return Ok(None),
+    };
+    let intent = if writes {
+        RunIntent::Writes
+    } else {
+        RunIntent::WritesNothing
+    };
+    enforce_or_exit("epigraph-operator wire-document-factors", intent, skew).await;
+    enforce_build_fold_or_exit("epigraph-operator wire-document-factors", intent);
+    Ok(opts)
+}
+
 async fn main_inner() -> anyhow::Result<i32> {
     let cli = Cli::parse();
     // Refuse a blank switch reason before any connection is made.
@@ -3806,6 +3922,9 @@ async fn main_inner() -> anyhow::Result<i32> {
     } else {
         None
     };
+    // wire-document-factors' options, likewise refused before any connection,
+    // and a writing run (either way) only under the server's belief modes.
+    let document_factor_opts = document_factors_validate(&cli.command).await?;
     // split-paper's options, likewise refused before any connection.
     let split_opts = if let Command::SplitPaper {
         paper,
@@ -5762,6 +5881,53 @@ async fn main_inner() -> anyhow::Result<i32> {
             )
             .await?;
             Ok(r.exit_code())
+        }
+        Command::WireDocumentFactors { .. } => {
+            let opts = document_factor_opts.expect("built above");
+            let mut session = db
+                .session(epigraph_db::visibility::SystemReason::BeliefRecomputation)
+                .await?;
+            session.assert_privileged().await?;
+            let (conn, viewer) = session.split();
+            if opts.apply {
+                let applied = document_factors_apply::apply(
+                    conn,
+                    viewer,
+                    &opts,
+                    &db.session_user,
+                    &mut stdout,
+                )
+                .await?;
+                Ok(applied.exit_code())
+            } else {
+                document_factors::dry_run(conn, viewer, &opts, &db.session_user, &mut stdout)
+                    .await?;
+                Ok(0)
+            }
+        }
+        Command::ReverseDocumentFactors {
+            manifest,
+            apply,
+            reason,
+            lock_timeout,
+            ..
+        } => {
+            let mut session = db
+                .session(epigraph_db::visibility::SystemReason::BeliefRecomputation)
+                .await?;
+            session.assert_privileged().await?;
+            let (conn, viewer) = session.split();
+            let reversed = document_factors_apply::reverse(
+                conn,
+                viewer,
+                &manifest,
+                apply,
+                &reason,
+                &lock_timeout,
+                &mut stdout,
+            )
+            .await?;
+            Ok(reversed.exit_code())
         }
         Command::SplitPaper { .. } => {
             let opts = split_opts.expect("built above");
