@@ -1399,13 +1399,22 @@ async fn a_reused_claim_private_to_a_group_the_caller_does_not_write_refuses_the
 
 /// Re-ingesting an existing public `(name, generation)` with a declared
 /// tenancy changes nothing: `already_ingested`, every planned claim listed as
-/// public, no claim re-tenanted.
+/// public in plan order, no claim re-tenanted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_declared_re_ingest_lists_every_claim_and_re_tenants_nothing(pool: PgPool) {
     let w = world(&pool).await;
     let name = "acme-tenancy-reingest";
     let h = token(w.h, WRITE_SCOPES);
-    let body = extraction(name, 0, &[&["acme reingest operation"], &[]]);
+    let body = extraction(
+        name,
+        0,
+        &[
+            &["acme reingest operation"],
+            &[],
+            &["acme later operation"],
+            &[],
+        ],
+    );
     let first = w.api.ingest_ok(&h, &public_decl(body.clone(), w.g)).await;
     let wf = uuid_of(&first["workflow_id"]);
     let before = plan_tenancy(&pool, wf).await;
@@ -1417,6 +1426,16 @@ async fn a_declared_re_ingest_lists_every_claim_and_re_tenants_nothing(pool: PgP
         listed.keys().copied().collect::<BTreeSet<_>>(),
         before.iter().map(|p| p.0).collect::<BTreeSet<_>>(),
         "every planned claim is listed: {again}"
+    );
+    assert_eq!(
+        again["reused_items"]
+            .as_array()
+            .expect("reused_items is an array")
+            .iter()
+            .map(|i| uuid_of(&i["claim_id"]))
+            .collect::<Vec<_>>(),
+        before.iter().map(|p| p.0).collect::<Vec<_>>(),
+        "the claims are listed in plan order: {again}"
     );
     assert!(
         listed.values().all(|(v, _)| v == &json!("public")),
