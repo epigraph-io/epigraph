@@ -151,6 +151,8 @@ pub mod rulings_docket;
 #[cfg(feature = "db")]
 pub mod rulings_record;
 #[cfg(feature = "db")]
+pub mod runs;
+#[cfg(feature = "db")]
 pub mod search;
 /// Image (sketch) query over figure evidence (`POST /api/v1/search/sketch`).
 #[cfg(feature = "db")]
@@ -782,6 +784,8 @@ pub fn create_router_with_extensions(
             "/api/v1/experiments/:eid/results/:rid/analyze",
             post(experiment_loop::analyze_result),
         )
+        .route("/api/v1/runs", post(runs::create_run))
+        .route("/api/v1/runs/:id/revisions", post(runs::revise_run))
         .route("/api/v1/bp/propagate", post(computation::propagate_beliefs))
         .route(
             "/api/v1/sheaf/reconcile",
@@ -1360,6 +1364,9 @@ pub fn create_router_with_extensions(
             "/api/v1/experiments",
             get(experiment_loop::list_experiments),
         )
+        .route("/api/v1/runs", get(runs::list_runs))
+        .route("/api/v1/runs/:id", get(runs::get_run))
+        .route("/api/v1/runs/:id/revisions", get(runs::list_run_revisions))
         .route("/api/v1/methods/:id", get(methods::get_method))
         // The agent epistemic profile (the Explorer's agent page). The
         // political-monitoring routes that were mounted around it were deleted

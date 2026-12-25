@@ -400,6 +400,13 @@ const REGISTER: &[Site] = &[
     ),
     // 2 -> 1 (backlog 97ae5b9c): one signed call in the loop over the structural
     // edges, whatever the claim's visibility.
+    // A run's `tests_hypothesis` edge (backlog 4e639884).
+    site(
+        "crates/epigraph-api/src/routes/runs.rs",
+        "create_run",
+        1,
+        Signed,
+    ),
     site(
         "crates/epigraph-api/src/routes/claims.rs",
         "create_claim_core",

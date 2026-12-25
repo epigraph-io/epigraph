@@ -1407,6 +1407,29 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "ingest_document_spine",
         &["McpWriteHost::from_state"],
     ),
+    // gated (the parent run and the group that will own the run are read from
+    // the viewer, a hypothesis through `require_hypothesis`) then write: the
+    // run, its ledger row and its `tests_hypothesis` edge, on ONE transaction
+    // stamped with this viewer (backlog 4e639884).
+    (
+        "runs.rs",
+        "create_run",
+        &[
+            "EdgeRepository::create_signed_conn",
+            "RunRepository::create_conn",
+            "check_agents",
+            "recording",
+        ],
+    ),
+    // gated (`RunRepository::get` through the viewer, its group writable) then
+    // write: that run's next revision and its ledger row, on the caller's
+    // stamped transaction. In both, `check_agents` asks which of the caller's
+    // own ids name no agent, and `recording` runs no SQL.
+    (
+        "runs.rs",
+        "revise_run",
+        &["RunRepository::revise_conn", "check_agents", "recording"],
+    ),
     // The Rulings Docket write path (backlog f717ae8c) left this directory
     // for `epigraph-service`'s `rulings_docket::record` (backlog 3ed8be55),
     // whose doc carries the reasons its gate's and write's unviewed calls had
