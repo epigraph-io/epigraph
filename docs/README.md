@@ -40,7 +40,8 @@ added here with a line saying what it is for.
   retirement, revoking a source, duplicates versus index hygiene,
   label-family dedup, git history on `main` (bisecting with
   `--first-parent`), REST pagination, `/api/v1` versus the deprecated
-  unversioned aliases, and what a bug report's reporter sees of its triage.
+  unversioned aliases, the `lock_conflict` answer a client retries, and what
+  a bug report's reporter sees of its triage.
 - [`governance/`](governance/): policy notes and preregistrations (the
   release gate; the experiment preregistrations).
 - [`decisions/`](decisions/README.md): decision records. Retrospective

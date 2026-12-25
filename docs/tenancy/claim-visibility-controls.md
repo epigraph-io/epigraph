@@ -548,7 +548,10 @@ Share and publicize **preview by default** (MCP and REST alike): the act runs on
 * REST `POST /api/v1/claims/publicize`, `POST /api/v1/claims/share-with-team`,
   `PUT /api/v1/agents/me/default-group` and (209) `PUT /api/v1/agents/:id/default-group`, with
   the same bodies and the `claims:write` scope, on
-  `AppState::write_as`. Refusals map by kind: 400 input, 403 authority, 409 state. A claim the
+  `AppState::write_as`. Refusals map by kind: 400 input, 403 authority, 409 state. An act that
+  lost a deadlock, or a share that met a late claim another change holds, is a 409 with the code `lock_conflict`
+  (`docs/conventions/lock-conflict-retry.md`): nothing moved, send it again (a share: preview
+  it again first). A claim the
   caller cannot read is 404, exactly as a missing one.
 
 Repo wrappers: `ClaimRepository::publicize_conn`, `share_with_team_conn` and

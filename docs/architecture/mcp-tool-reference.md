@@ -25,6 +25,17 @@ descriptions to tighter caps (1,500 per tool and 100,000 in total on
 descriptions; where a description still leaves out part of its pre-trim
 text, the tool's section keeps that text verbatim.
 
+## The `data` of an error
+
+Every tool error carries `data` with `kind` (`forbidden`, `not_found`,
+`conflict`, `invalid`, `unavailable` or `internal`) and `code` (a refusal code,
+or null). One code is an instruction to the client: `lock_conflict`, with
+`retryable: true` beside it, says that the database stopped the call over a
+lock another change held, that nothing was changed, and that the same call can
+be sent again. Recognise it by the code, not by the words or the kind. The
+exact answers, and which tools give them, are in
+[`docs/conventions/lock-conflict-retry.md`](../conventions/lock-conflict-retry.md).
+
 ## ingest_document_inline
 
 Ingests a hierarchical `DocumentExtraction` (thesis -> sections -> paragraphs
@@ -2448,8 +2459,10 @@ was wired, and the deduplicated block when the entry matched an existing
 claim, as submit_claim documents), or {index, status: 'error', error, kind,
 code}, error_details carrying the same {index, error, kind, code} (error the
 message, kind one of forbidden, not_found, conflict, invalid, unavailable,
-internal, code the refusal code or null). An entry that repeats an earlier
-entry of the same batch, or an existing claim, is reported with deduplicated
+internal, code the refusal code or null). An entry the database stopped over a
+lock has code 'lock_conflict' and also carries retryable: true: nothing of it
+was written, and that entry alone can be sent again. An entry that repeats an
+earlier entry of the same batch, or an existing claim, is reported with deduplicated
 rather than as a new insert; its inputs_applied / inputs_discarded name only
 fields the entry supplied, so an omitted (defaulted) methodology or
 confidence appears in neither. A refused entry (an unknown methodology or

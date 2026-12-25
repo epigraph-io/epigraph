@@ -3,8 +3,9 @@
 -- four-argument `epigraph_share_claims_with_team` byte for byte, and drop the
 -- frame-assignment trigger and the four functions 479 added.
 --
--- ORDER: BEFORE docs/runbooks/476-undo.sql (the share calls 476's functions
--- while 479 stands; then 475's), and BEFORE docs/runbooks/469-undo.sql and
+-- ORDER: AFTER docs/runbooks/484-undo.sql (484 re-states this attach body), and
+-- BEFORE docs/runbooks/476-undo.sql (the share calls 476's functions while 479
+-- stands; then 475's), docs/runbooks/469-undo.sql and
 -- docs/runbooks/456-undo.sql, whose preconditions refuse 479's bodies. The
 -- binaries can stay as they are: a share looks the lock function up before it
 -- calls it.

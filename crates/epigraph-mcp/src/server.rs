@@ -2772,7 +2772,7 @@ impl EpiGraphMcpFull {
     // ── Batch / Stats (2 tools) ──
 
     #[tool(
-        description = "Submit multiple claims in a single batch (max 100). Each entry takes the submit_claim fields: content, evidence_data and evidence_type are required; methodology (default inductive_generalization), confidence (default 0.5), source_url, reasoning, labels and novelty_threshold are optional. Entries are submitted one at a time, exactly as submit_claim, each on its own transaction; a refused entry writes nothing and the other entries still land. The response has submitted and errors (counts), error_details ({index, error, kind, code} per refused entry) and results, one per entry in input order: {index, status: 'ok', ...} carrying that entry's full submit_claim response (with its deduplicated block when it repeats an earlier entry or an existing claim; a repeat writes a CORROBORATED edge, not AUTHORED), or {index, status: 'error', error, kind, code}. kind is one of forbidden, not_found, conflict, invalid, unavailable, internal; code is the refusal code or null. When every entry is refused the result is also marked isError, with the same body; replaying a batch that landed does this, each entry carrying refusal: 'duplicate_evidence' and the existing claim_id. If the calling agent's personal-group membership was revoked (or, over HTTP, it has no live writable membership), every entry is refused; restoring it is an operator action. Details: docs/architecture/mcp-tool-reference.md#batch_submit_claims"
+        description = "Submit multiple claims in a single batch (max 100). Each entry takes the submit_claim fields: content, evidence_data and evidence_type are required; methodology (default inductive_generalization), confidence (default 0.5), source_url, reasoning, labels and novelty_threshold are optional. Entries are submitted one at a time, exactly as submit_claim, each on its own transaction; a refused entry writes nothing and the other entries still land. The response has submitted and errors (counts), error_details ({index, error, kind, code} per refused entry) and results, one per entry in input order: {index, status: 'ok', ...} carrying that entry's full submit_claim response (with its deduplicated block when it repeats an earlier entry or an existing claim; a repeat writes a CORROBORATED edge, not AUTHORED), or {index, status: 'error', error, kind, code}. kind is one of forbidden, not_found, conflict, invalid, unavailable, internal; code is the refusal code or null; code 'lock_conflict' with retryable: true means nothing of that entry was written and it can be sent again. When every entry is refused the result is also marked isError, with the same body; replaying a batch that landed does this, each entry carrying refusal: 'duplicate_evidence' and the existing claim_id. If the calling agent's personal-group membership was revoked (or, over HTTP, it has no live writable membership), every entry is refused; restoring it is an operator action. Details: docs/architecture/mcp-tool-reference.md#batch_submit_claims"
     )]
     async fn batch_submit_claims(
         &self,
@@ -3625,6 +3625,7 @@ impl ServerHandler for EpiGraphMcpFull {
             crate::errors::embedded_parameters_hint(&tool.input_schema, request.arguments.as_ref())
         });
 
+        let tool_name = request.name.clone();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let mut result = tools::viewer::with_admitted_delegation(
             admitted_delegation,
@@ -3670,7 +3671,11 @@ impl ServerHandler for EpiGraphMcpFull {
         // for an error built elsewhere (rmcp's argument refusal, a tool's own
         // `data` body). A federated answer returned above and is not touched:
         // a downstream's refusal reaches the caller unchanged.
-        answer.map_err(crate::errors::with_kind)
+        // Before that, an attach that lost a lock conflict is told to send the
+        // call again (`errors::ATTACH_TOOLS`).
+        answer.map_err(|e| {
+            crate::errors::with_kind(crate::errors::lock_conflict_answer(&tool_name, e))
+        })
     }
 
     async fn list_tools(

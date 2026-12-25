@@ -1,0 +1,502 @@
+//! A tool that attaches a row to a claim and loses a lock conflict tells its
+//! caller to retry.
+//!
+//! An attach takes the claim's lock, as a publish, a share and a narrowing do,
+//! so PostgreSQL may end it to let the other act through (`40P01`), or end its
+//! wait in a session that sets a `lock_timeout` (`55P03`). Every tool of
+//! `ATTACH_TOOLS` answers that as `publicize_claims` and
+//! `share_claims_with_team` do: `LOCK_CONFLICT_RETRY`, kind `conflict`, code
+//! `lock_conflict`, and nothing written.
+//!
+//! The table raises each SQLSTATE from a trigger on the attached tables, then
+//! sends the same calls with the trigger gone and expects each to succeed, so
+//! a call that never reaches its insert cannot pass. Every call goes through
+//! the real dispatcher, on the application role.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+#[path = "../../epigraph-db/tests/support/deadlock_fixture.rs"]
+mod deadlock_fixture;
+
+#[path = "../../epigraph-db/tests/support/attach_lock_fault.rs"]
+mod attach_lock_fault;
+
+mod common;
+use common::*;
+
+use epigraph_db::{ScopedPool, SessionGucMode, DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
+use epigraph_mcp::errors::ATTACH_TOOLS;
+use epigraph_mcp::EpiGraphMcpFull;
+use rmcp::model::{CallToolRequestParams, ErrorCode, ErrorData};
+use rmcp::service::RunningService;
+use rmcp::{RoleClient, ServiceExt};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+type Client = RunningService<RoleClient, ()>;
+
+const ATTACHED: [&str; 5] = [
+    "evidence",
+    "mass_functions",
+    "claim_frames",
+    "reasoning_traces",
+    "challenges",
+];
+
+/// A client of an app-role server over the stdio transport, the server's own
+/// agent and that agent's personal group.
+async fn connect(pool: &PgPool) -> (Client, Uuid, Uuid) {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: every arm here is vacuous"
+    );
+    fixture::papers_default_to_an_open_licence(pool).await;
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let server: EpiGraphMcpFull = build_scoped_test_server(plain, scoped);
+    let agent = server.server_agent_id().await.expect("server agent");
+    let group = personal_group_of(pool, agent).await;
+    let (server_io, client_io) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move {
+        if let Ok(running) = server.serve(server_io).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let client = ().serve(client_io).await.expect("stdio-shaped client");
+    (client, agent, group)
+}
+
+async fn call(client: &Client, tool: &str, args: &Value) -> Result<Value, ErrorData> {
+    let mut params = CallToolRequestParams::new(tool.to_string());
+    params.arguments = args.as_object().cloned();
+    match client.peer().call_tool(params).await {
+        Ok(result) => {
+            // A batch whose every entry failed says so in `is_error`.
+            assert!(
+                tool == "batch_submit_claims" || result.is_error != Some(true),
+                "{tool}: {result:?}"
+            );
+            Ok(first_text(&result))
+        }
+        Err(rmcp::ServiceError::McpError(e)) => Err(e),
+        Err(other) => panic!("{tool}: not a JSON-RPC answer: {other:?}"),
+    }
+}
+
+/// Every insert into (or update of) `tables` ends as `sqlstate` / `message`.
+async fn fault(pool: &PgPool, tables: &[&str], sqlstate: &str, message: &str) {
+    sqlx::query(&format!(
+        "CREATE OR REPLACE FUNCTION test_attach_fault() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION USING ERRCODE = '{sqlstate}', MESSAGE = '{message}'; END $$"
+    ))
+    .execute(pool)
+    .await
+    .expect("fault function");
+    for table in tables {
+        sqlx::query(&format!(
+            "CREATE OR REPLACE TRIGGER zz_test_attach_fault BEFORE INSERT OR UPDATE ON {table} \
+             FOR EACH ROW EXECUTE FUNCTION test_attach_fault()"
+        ))
+        .execute(pool)
+        .await
+        .expect("fault trigger");
+    }
+}
+
+async fn no_fault(pool: &PgPool) {
+    sqlx::query("DROP FUNCTION test_attach_fault() CASCADE")
+        .execute(pool)
+        .await
+        .expect("drop the fault");
+}
+
+async fn rows(pool: &PgPool) -> Vec<(String, i64)> {
+    let mut out = Vec::new();
+    for table in ATTACHED.iter().chain(&["claims", "edges"]) {
+        let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(pool)
+            .await
+            .expect("count");
+        out.push(((*table).to_string(), n));
+    }
+    out
+}
+
+/// A file removed on drop.
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn extraction(doi: &str, atoms: bool) -> Value {
+    json!({
+        "source": { "title": format!("Attach {doi}"), "doi": doi,
+                    "source_type": "Paper", "authors": [] },
+        "thesis": format!("Attach thesis {doi}"),
+        "thesis_derivation": "TopDown",
+        "sections": [{ "title": "S", "paragraphs": [{
+            "text": format!("Attach paragraph {doi}"),
+            "atoms": if atoms { json!([format!("Attach atom {doi}")]) } else { json!([]) },
+            "generality": if atoms { json!([3]) } else { json!([]) },
+            "confidence": 0.8
+        }]}],
+        "relationships": []
+    })
+}
+
+fn submission(content: &str) -> Value {
+    json!({ "content": content, "methodology": "deductive", "evidence_data": "seen in a test",
+            "evidence_type": "empirical", "confidence": 0.7 })
+}
+
+/// A public claim the server's agent controls.
+async fn own_claim(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, $2, $3, 0.6, $4, true, 'public', $5)",
+    )
+    .bind(id)
+    .bind(content)
+    .bind(blake3::hash(content.as_bytes()).as_bytes().as_slice())
+    .bind(agent)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    id
+}
+
+/// One call per attach tool, each on claims of its own.
+async fn calls(
+    pool: &PgPool,
+    client: &Client,
+    agent: Uuid,
+    group: Uuid,
+    file: &TempFile,
+) -> Vec<(&'static str, Value)> {
+    let mut c = Vec::new();
+    for n in 0..5 {
+        c.push(own_claim(pool, agent, group, &format!("attach target {n}")).await);
+    }
+    let challenge = call(
+        client,
+        "challenge_claim",
+        &json!({ "claim_id": c[0], "challenge_type": "factual_error",
+                 "explanation": "to be settled" }),
+    )
+    .await
+    .expect("seed a challenge")["challenge_id"]
+        .clone();
+    sqlx::query("UPDATE claims SET labels = ARRAY['backlog'] WHERE id = $1")
+        .bind(c[1])
+        .execute(pool)
+        .await
+        .expect("a backlog item");
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) \
+         VALUES ('attach_test_frame', ARRAY['true','false']::text[]) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("frame");
+    let workflow = seed_workflow_claim(pool, "attach plan goal", &["attach plan step"]).await;
+    sqlx::query("UPDATE claims SET agent_id = $2, owner_group_id = $3 WHERE id = $1")
+        .bind(workflow)
+        .bind(agent)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("the server agent's plan");
+
+    std::fs::write(&file.0, extraction("10.5555/attach-file", true).to_string())
+        .expect("write the extraction");
+    vec![
+        (
+            "batch_submit_claims",
+            json!({ "claims": [submission("attach batch claim")] }),
+        ),
+        (
+            "challenge_claim",
+            json!({ "claim_id": c[2], "challenge_type": "factual_error",
+                    "explanation": "the figure is wrong" }),
+        ),
+        (
+            "ingest_document",
+            json!({ "file_path": file.0.display().to_string(), "wait": true,
+                    "visibility": "public" }),
+        ),
+        (
+            "ingest_document_inline",
+            json!({ "extraction": extraction("10.5555/attach-inline", true),
+                    "visibility": "public" }),
+        ),
+        (
+            "ingest_document_spine",
+            json!({ "extraction": extraction("10.5555/attach-spine", false),
+                    "visibility": "public" }),
+        ),
+        (
+            "memorize",
+            json!({ "content": "attach memory", "confidence": 0.7 }),
+        ),
+        (
+            "report_workflow_outcome",
+            json!({ "workflow_id": workflow, "success": true, "outcome_details": "it ran",
+                    "execution_log": [{ "step_index": 0, "planned": "attach plan step",
+                                        "actual": "attach plan step", "deviated": false }] }),
+        ),
+        (
+            "resolve_backlog_item",
+            json!({ "original_id": c[1], "resolution_content": "done in a test" }),
+        ),
+        (
+            "resolve_challenge",
+            json!({ "challenge_id": challenge, "state": "rejected" }),
+        ),
+        ("submit_claim", submission("attach single claim")),
+        (
+            "submit_ds_evidence",
+            json!({ "claim_id": c[3], "frame_id": frame, "hypothesis_index": 0,
+                    "masses": { "0": 0.6, "0,1": 0.4 } }),
+        ),
+        (
+            "update_with_evidence",
+            json!({ "claim_id": c[4], "evidence_data": "a second reading",
+                    "evidence_type": "empirical", "supports": true, "strength": 0.6 }),
+        ),
+    ]
+}
+
+fn is_retry(e: &ErrorData) -> bool {
+    e.code == ErrorCode::INVALID_REQUEST
+        && e.message == LOCK_CONFLICT_RETRY
+        && e.data == Some(json!({ "kind": "conflict", "code": "lock_conflict", "retryable": true }))
+}
+
+/// Whether `got` is the answer `tool` owes for a fault of `sqlstate`.
+fn right_answer(tool: &str, sqlstate: &str, got: &Result<Value, ErrorData>) -> bool {
+    // A batch answers per entry.
+    if tool == "batch_submit_claims" {
+        let Ok(batch) = got else { return false };
+        let text = batch.to_string();
+        return if sqlstate == "XX000" {
+            text.contains("\"internal\"")
+                && !text.contains(LOCK_CONFLICT_RETRY)
+                && !text.contains("lock_conflict")
+                && !text.contains("retryable")
+        } else {
+            batch["error_details"]
+                == json!([{ "index": 0, "error": LOCK_CONFLICT_RETRY, "kind": "conflict",
+                            "code": "lock_conflict", "retryable": true }])
+        };
+    }
+    let Err(e) = got else { return false };
+    match (tool, sqlstate) {
+        (_, "XX000") => {
+            e.code == ErrorCode::INTERNAL_ERROR
+                && e.data.as_ref().is_some_and(|d| {
+                    d["kind"] == "internal"
+                        && d["code"].is_null()
+                        && d.get("retryable").is_none()
+                        && d.get("lock_conflict").is_none()
+                })
+        }
+        // It had its own words for a deadlock; the kind, code and flag are the same.
+        ("resolve_challenge", "40P01") => {
+            e.message == DEADLOCK_RETRY
+                && e.data.as_ref().is_some_and(|d| {
+                    d["kind"] == "conflict"
+                        && d["code"] == "lock_conflict"
+                        && d["retryable"] == true
+                })
+        }
+        _ => is_retry(e),
+    }
+}
+
+/// Every attach tool answers a lost lock conflict with the retryable refusal
+/// and writes nothing; another fault of the same write stays an internal
+/// error; and with no fault each of these calls succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_attach_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
+    let (client, agent, group) = connect(&pool).await;
+    let file = TempFile(
+        std::env::current_dir()
+            .expect("current dir")
+            .join(format!("attach-lock-{}.json", Uuid::new_v4())),
+    );
+    let calls = calls(&pool, &client, agent, group, &file).await;
+    assert_eq!(
+        calls.iter().map(|c| c.0).collect::<Vec<_>>(),
+        ATTACH_TOOLS,
+        "one call per attach tool"
+    );
+
+    let before = rows(&pool).await;
+    let mut wrong = Vec::new();
+    for (sqlstate, message) in [
+        ("40P01", "deadlock detected"),
+        ("55P03", "canceling statement due to lock timeout"),
+        ("XX000", "attach fault marker"),
+    ] {
+        fault(&pool, &ATTACHED, sqlstate, message).await;
+        for (tool, args) in &calls {
+            let got = call(&client, tool, args).await;
+            if !right_answer(tool, sqlstate, &got) {
+                wrong.push(format!("{sqlstate} {tool}: {got:?}"));
+            }
+        }
+        no_fault(&pool).await;
+        let after = rows(&pool).await;
+        if after != before {
+            wrong.push(format!("{sqlstate} wrote rows: {before:?} -> {after:?}"));
+        }
+    }
+    for (tool, args) in &calls {
+        match call(&client, tool, args).await {
+            Ok(out) if *tool == "batch_submit_claims" && out.to_string().contains("\"kind\"") => {
+                wrong.push(format!("CALIBRATION {tool}: {out}"));
+            }
+            Ok(_) => {}
+            Err(e) => wrong.push(format!("CALIBRATION {tool}: {e:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let _ = client.cancel().await;
+}
+
+/// The same answer when the attach loses at its lock step, before the row is
+/// written; nothing is written, and with the lock step back each call succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_attach_tool_that_loses_at_its_lock_step_is_told_to_retry(pool: PgPool) {
+    let (client, agent, group) = connect(&pool).await;
+    let file = TempFile(
+        std::env::current_dir()
+            .expect("current dir")
+            .join(format!("attach-lock-step-{}.json", Uuid::new_v4())),
+    );
+    let calls = calls(&pool, &client, agent, group, &file).await;
+    let before = rows(&pool).await;
+    let lock_step = attach_lock_fault::LockStep::read(&pool).await;
+    let mut wrong = Vec::new();
+    for (sqlstate, message) in [
+        ("40P01", "deadlock detected"),
+        ("55P03", "canceling statement due to lock timeout"),
+    ] {
+        lock_step.fail(&pool, sqlstate, message).await;
+        for (tool, args) in &calls {
+            let got = call(&client, tool, args).await;
+            if !right_answer(tool, sqlstate, &got) {
+                wrong.push(format!("{sqlstate} {tool}: {got:?}"));
+            }
+        }
+        let after = rows(&pool).await;
+        if after != before {
+            wrong.push(format!("{sqlstate} wrote rows: {before:?} -> {after:?}"));
+        }
+    }
+    lock_step.restore(&pool).await;
+    for (tool, args) in &calls {
+        match call(&client, tool, args).await {
+            Ok(out) if *tool == "batch_submit_claims" && out.to_string().contains("\"kind\"") => {
+                wrong.push(format!("CALIBRATION {tool}: {out}"));
+            }
+            Ok(_) => {}
+            Err(e) => wrong.push(format!("CALIBRATION {tool}: {e:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let _ = client.cancel().await;
+}
+
+/// A tool that is not an attach keeps its answer: an internal error whose data
+/// does not say why.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_tools_lock_conflict_keeps_its_answer(pool: PgPool) {
+    let (client, agent, group) = connect(&pool).await;
+    let claim = own_claim(&pool, agent, group, "labelled claim").await;
+    let args = json!({ "claim_id": claim, "add": ["attach-test"] });
+    fault(&pool, &["claims"], "40P01", "deadlock detected").await;
+    let e = call(&client, "update_labels", &args)
+        .await
+        .expect_err("the label write failed");
+    assert_eq!(e.code, ErrorCode::INTERNAL_ERROR, "{e:?}");
+    assert!(
+        !e.data
+            .clone()
+            .unwrap_or_default()
+            .to_string()
+            .contains("lock_conflict"),
+        "{e:?}"
+    );
+    no_fault(&pool).await;
+    call(&client, "update_labels", &args)
+        .await
+        .expect("CALIBRATION: the label write reaches the row");
+    let _ = client.cancel().await;
+}
+
+/// A real deadlock: the attach holds its claim and asks for a second one that
+/// another transaction holds, and that transaction asks for the first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_challenge_that_loses_a_deadlock_is_told_to_retry(pool: PgPool) {
+    deadlock_fixture::slow_check(&pool).await;
+    let (client, agent, group) = connect(&pool).await;
+    let one = own_claim(&pool, agent, group, "deadlock one").await;
+    let two = own_claim(&pool, agent, group, "deadlock two").await;
+    let (low, high) = (one.min(two), one.max(two));
+    // After the attach's own claim lock (triggers run in name order), take a
+    // second claim's in the same statement.
+    sqlx::query(&format!(
+        "CREATE FUNCTION test_second_claim() RETURNS trigger LANGUAGE plpgsql \
+         SECURITY DEFINER AS $$ BEGIN \
+           PERFORM 1 FROM public.claims WHERE id = '{high}' FOR UPDATE; RETURN NEW; END $$"
+    ))
+    .execute(&pool)
+    .await
+    .expect("function");
+    sqlx::query(
+        "CREATE TRIGGER zz_test_second_claim BEFORE INSERT ON challenges \
+         FOR EACH ROW EXECUTE FUNCTION test_second_claim()",
+    )
+    .execute(&pool)
+    .await
+    .expect("trigger");
+    let args = json!({ "claim_id": low, "challenge_type": "factual_error",
+                       "explanation": "the figure is wrong" });
+    let filed = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM challenges WHERE claim_id = $1")
+            .bind(low)
+            .fetch_one(&pool)
+            .await
+            .expect("challenges")
+    };
+
+    let e =
+        deadlock_fixture::as_victim(&pool, [low, high], call(&client, "challenge_claim", &args))
+            .await
+            .expect_err("the attach lost the deadlock");
+    assert!(is_retry(&e), "{e:?}");
+    assert_eq!(filed().await, 0);
+    call(&client, "challenge_claim", &args)
+        .await
+        .expect("the retry");
+    assert_eq!(filed().await, 1);
+    let _ = client.cancel().await;
+}

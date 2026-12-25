@@ -411,12 +411,7 @@ pub fn deadlock_as_retry(e: DbError) -> DbError {
 /// The refusal of [`deadlock_as_retry`].
 #[must_use]
 pub fn deadlock_refusal() -> DbError {
-    DbError::Refused {
-        kind: RefusalKind::State,
-        message: "another change to the same claims was running at the same time, so the \
-                  database stopped this one; nothing was changed: retry the call"
-            .to_string(),
-    }
+    crate::errors::lock_conflict_refusal()
 }
 
 /// Whether a widening act's refusal is about the claim's STATE (a conflict the

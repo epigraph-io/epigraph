@@ -61,7 +61,7 @@ takes no lock on a claim its session cannot read, so it does not wait for one.
 Two sessions that each read a different side of a conflict meet on the challenge
 rows that show its answer: whoever comes second works them out again. A
 deadlock with a writer outside this path is answered as
-"retry", and nothing was written.
+"retry", with the code `lock_conflict`, and nothing was written.
 
 ## Which resolution is in force
 

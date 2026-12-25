@@ -22,7 +22,8 @@
 -- edge write on that team's claims again. Re-add any bridge membership the
 -- agents need BEFORE running this.
 --
--- ORDER: after docs/runbooks/469-undo.sql, and with binaries built with 469
+-- ORDER: after docs/runbooks/469-undo.sql (itself after 484's and 479's undos),
+-- and with binaries built with 469
 -- rolled back first: their attach path (`foreign_attach.rs`) calls
 -- `epigraph_session_operator_teams`, which this file drops.
 --

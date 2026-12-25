@@ -1510,7 +1510,10 @@ async fn attach_body(pool: &PgPool) -> (String, String, String, bool, String) {
 async fn the_469_undo_restores_the_writer_owned_row(pool: PgPool) {
     let w = world(&pool).await;
     publish(&pool, &w).await;
-    // 479 re-states 469's body, so its undo runs first.
+    // 479 re-states 469's body and 484 re-states 479's, so their undos run first.
+    pool.execute(repo_text("docs/runbooks/484-undo.sql").as_str())
+        .await
+        .expect("the 484 undo applies at head");
     pool.execute(repo_text("docs/runbooks/479-undo.sql").as_str())
         .await
         .expect("the 479 undo applies at head");
