@@ -17,6 +17,7 @@ use axum::Router;
 use epigraph_api::boot::{boot, BootHandles, BootRefusal};
 use epigraph_api::RouterExtension;
 use epigraph_auth::AccessTokenBinding;
+use epigraph_crypto::AgentSigner;
 use sqlx::PgPool;
 use tower::ServiceExt as _;
 use uuid::Uuid;
@@ -84,6 +85,27 @@ async fn refused(extensions: Vec<RouterExtension>, var: &str, value: &OsStr) -> 
         "{var}={value:?}: {tasks_before} tasks before the refused boot, {tasks_after} after"
     );
     refusal
+}
+
+/// The file of a fresh key that is an active signing key of its signer agent.
+async fn admitted_key_file(pool: &PgPool) -> std::path::PathBuf {
+    let key = AgentSigner::generate();
+    let signer_id = epigraph_api::edge_signer::resolve_signer_agent(pool, &key)
+        .await
+        .expect("a signer agent for the key");
+    sqlx::query(
+        "INSERT INTO agent_keys (id, agent_id, public_key, key_type, status, valid_from) \
+         VALUES ($1, $2, $3, 'signing', 'active', now() - interval '1 minute')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(signer_id)
+    .bind(key.public_key().as_slice())
+    .execute(pool)
+    .await
+    .expect("register the key");
+    let path = std::env::temp_dir().join(format!("library-boot-{}.hex", Uuid::new_v4()));
+    std::fs::write(&path, hex::encode(key.secret_key())).expect("key file");
+    path
 }
 
 async fn get_ping(router: &Router, bearer: Option<&str>) -> (StatusCode, String) {
@@ -164,6 +186,35 @@ async fn an_embedder_gets_the_servers_refusals_and_a_router_with_its_extension(p
         assert!(!shown.contains("MARKER"), "{shown}");
     }
 
+    // The session-GUC probe. New connections resolve `set_config` to a function
+    // that forgets the value with the statement's transaction, which is what
+    // a transaction-mode pooler does to it.
+    let name: String = sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(&pool)
+        .await
+        .expect("database name");
+    sqlx::raw_sql(&format!(
+        "CREATE SCHEMA pooler; \
+         CREATE FUNCTION pooler.set_config(text, text, boolean) RETURNS text LANGUAGE sql \
+             AS 'SELECT pg_catalog.set_config($1, $2, true)'; \
+         ALTER DATABASE \"{name}\" SET search_path = pooler, public, pg_catalog"
+    ))
+    .execute(&pool)
+    .await
+    .expect("shadow set_config");
+    let r = refused_with("EPIGRAPH_ENV", "test").await;
+    assert!(
+        r.to_string()
+            .starts_with("FATAL: session GUCs do not survive between statements"),
+        "{r}"
+    );
+    sqlx::raw_sql(&format!(
+        "ALTER DATABASE \"{name}\" RESET search_path; DROP SCHEMA pooler CASCADE"
+    ))
+    .execute(&pool)
+    .await
+    .expect("restore set_config");
+
     // The database posture.
     sqlx::query("ALTER TABLE public.claims DISABLE TRIGGER claims_require_tenancy")
         .execute(&pool)
@@ -188,6 +239,25 @@ async fn an_embedder_gets_the_servers_refusals_and_a_router_with_its_extension(p
     assert!(matches!(r, BootRefusal::EdgeSigner(_)), "{r:?}");
     let r = refused_with("EPIGRAPH_ASSERTION_V1", "maybe").await;
     assert!(matches!(r, BootRefusal::Startup(_)), "{r:?}");
+    sqlx::query("ALTER TABLE public.entity_types RENAME TO entity_types_away")
+        .execute(&pool)
+        .await
+        .expect("hide the registry");
+    let r = refused_with("EPIGRAPH_ENV", "test").await;
+    assert!(
+        r.to_string()
+            .starts_with("Failed to load entity_types registry cache: "),
+        "{r}"
+    );
+    sqlx::query("ALTER TABLE public.entity_types_away RENAME TO entity_types")
+        .execute(&pool)
+        .await
+        .expect("restore the registry");
+
+    // The last step that can refuse, under an admitted signing key, so both
+    // watches would be left behind had they started before it.
+    let key_file = admitted_key_file(&pool).await;
+    std::env::set_var("EPIGRAPH_API_SIGNING_KEY_FILE", &key_file);
     let r = refused_with("EPIGRAPH_PROVIDERS_CONFIG", "/nonexistent/providers.toml").await;
     assert!(
         r.to_string()
@@ -202,9 +272,11 @@ async fn an_embedder_gets_the_servers_refusals_and_a_router_with_its_extension(p
         Err(refusal) => panic!("the boot must succeed: {refusal}"),
     };
     assert!(
-        settled_tasks().await >= tasks_before + 3,
-        "the posture watch, the sampler and the metrics listener"
+        settled_tasks().await >= tasks_before + 4,
+        "two watches, the sampler and the metrics listener"
     );
+    assert!(handles.state.edge_signer.is_some(), "signs its edges");
+    std::fs::remove_file(&key_file).ok();
     assert_eq!(handles.serve.bind_ip.to_string(), "0.0.0.0");
     assert!(handles.metrics_listener.is_some(), "metrics are served");
     assert!(!handles.tenancy_sampler.is_finished());
