@@ -1529,6 +1529,30 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "agents_past_the_pair_limit",
+        "NO ROW READ. Decides which agents lock_pairs_in_key_order locks as a whole, from the \
+         lock-table settings and this session's own entries in pg_locks, and tries one advisory \
+         lock (a bulk slot). It reads no table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "refuse_agent_lock_upgrade",
+        "NO ROW READ. Looks in pg_locks for a shared agent lock this session already holds, \
+         before lock_pairs_in_key_order asks for it exclusively. It reads no table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "share_agents_or_give_up",
+        "NO ROW READ. Takes the agents' shared advisory locks under a short lock_timeout, for \
+         lock_content_hash_agent and lock_pairs_in_key_order. It reads no table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "set_lock_timeout",
+        "NO ROW READ. Sets the transaction-local lock_timeout for share_agents_or_give_up.",
+    ),
+    (
+        "claim.rs",
         "update_trace_id_conn",
         "WRITE, by delegation only: a one-line wrapper over the generic-executor \
          update_trace_id (EXECUTOR_WITHOUT_VIEWER), kept so callers can pass `&mut tx` by \
