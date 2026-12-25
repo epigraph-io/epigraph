@@ -2,7 +2,7 @@
 //! what it connects, whether it moves belief, its PROV-O term and whether it
 //! is a structural verb (backlog 0bd0d926).
 //!
-//! Migrations 416 and 438 mirror [`REGISTRY`] in `public.relation_registry` for
+//! Migrations 416, 438 and 500 mirror [`REGISTRY`] in `public.relation_registry` for
 //! future SQL readers (none reads it yet: 175 and 386 keep their own lists);
 //! `epigraph-db/tests/relation_registry_416.rs` fails when the two differ,
 //! and checks 386's belief movers against [`RelationSpec::moves_belief`] in
@@ -24,7 +24,11 @@
 //!   `based_on`, `associated_with`, `tests_hypothesis`. None moves belief or
 //!   mints a factor;
 //! * `CORROBORATED`, the act-only record of an agent re-asserting a claim
-//!   (migration 438). Registration describes it; it admits no writer.
+//!   (migration 438). Registration describes it; it admits no writer;
+//! * `OPERATED_BY` and `MANUFACTURED_BY`, between two agents (migration 500).
+//!   Only recording an operator link writes `OPERATED_BY`.
+//!
+//! `refines` and `derived_from` are not registered.
 //!
 //! An unregistered relationship is unconstrained: [`admits`] returns `true`
 //! and [`write_refusal`] returns `None` for it.
@@ -38,12 +42,12 @@
 //!   `relation_types` module, which also lists the writers outside it), so
 //!   the MCP tools, the ingests and the engine follow it; `POST
 //!   /api/v1/edges` asks [`write_refusal`] first, to answer before it looks
-//!   an endpoint up. Enforced today: the relations this registry introduced
-//!   (`used`, `based_on`), and `CORROBORATED`, whose endpoint types the
-//!   database enforces on every stamped session too (migration 438, `COR02`).
+//!   an endpoint up. Enforced today: every registered relation with typed ends
+//!   but `generated`, which is report-only. The endpoint types of
+//!   `CORROBORATED` are enforced by the database on every stamped session too
+//!   (migration 438, `COR02`).
 //!   `None` from [`write_refusal`] is not permission to write: an act-only
-//!   name is refused by `is_act_only_corroborated` first. A reused verb is
-//!   report-only.
+//!   name is refused by `is_act_only_corroborated` first.
 //! * Readers: only the PROV-O export (`epigraph_engine::export::prov`) drops
 //!   an edge [`admits`] refuses today, whether or not writes are enforced, so
 //!   a wrong-typed row already stored is not exported as the relation it
@@ -121,6 +125,17 @@ const EPISTEMIC: RelationSpec = RelationSpec {
     enforced_on_write: false,
 };
 
+/// A structural verb from one agent to another, with no PROV-O term.
+const BETWEEN_AGENTS: RelationSpec = RelationSpec {
+    name: "",
+    domain: Endpoint::OneOf(&["agent"]),
+    range: Endpoint::OneOf(&["agent"]),
+    moves_belief: false,
+    prov_term: None,
+    verb_event: true,
+    enforced_on_write: true,
+};
+
 /// Every registered relation, sorted by name.
 pub const REGISTRY: &[RelationSpec] = &[
     // Agent -> a claim it re-asserted without writing it. Being registered
@@ -136,6 +151,17 @@ pub const REGISTRY: &[RelationSpec] = &[
         verb_event: true,
         enforced_on_write: true,
     },
+    // Instrument agent -> the organization agent that made it.
+    RelationSpec {
+        name: crate::edge::relationships::MANUFACTURED_BY,
+        ..BETWEEN_AGENTS
+    },
+    // Software agent or instrument -> the person who operates it. Written only
+    // when an operator link is recorded; the edge routes refuse the name.
+    RelationSpec {
+        name: crate::edge::relationships::OPERATED_BY,
+        ..BETWEEN_AGENTS
+    },
     // Activity -> the agent it was carried out by or for. Written by the
     // literature ingest and the claim ingest as activity -> agent.
     RelationSpec {
@@ -145,7 +171,7 @@ pub const REGISTRY: &[RelationSpec] = &[
         moves_belief: false,
         prov_term: Some("prov:wasAssociatedWith"),
         verb_event: true,
-        enforced_on_write: false,
+        enforced_on_write: true,
     },
     // Artifact -> the artifact it was derived from (role: derivation). The
     // observation -> artifact form waits for the observation kind.
@@ -218,7 +244,7 @@ pub const REGISTRY: &[RelationSpec] = &[
         moves_belief: false,
         prov_term: None,
         verb_event: true,
-        enforced_on_write: false,
+        enforced_on_write: true,
     },
     // Activity or run -> an artifact it used, or the instrument agent it ran
     // on.
@@ -393,18 +419,25 @@ mod tests {
         for (rel, source, target) in [
             ("used", "claim", "claim"),
             ("based_on", "source_artifact", "claim"),
+            ("tests_hypothesis", "claim", "claim"),
+            ("associated_with", "claim", "agent"),
+            ("OPERATED_BY", "agent", "claim"),
+            ("MANUFACTURED_BY", "claim", "agent"),
         ] {
             assert!(matches!(
                 check_write(rel, source, target),
                 WriteCheck::Refused(_)
             ));
         }
-        let WriteCheck::Reported(reason) = check_write("tests_hypothesis", "claim", "claim") else {
+        let WriteCheck::Reported(reason) = check_write("generated", "evidence", "claim") else {
             panic!("an unenforced relation is reported, not refused or passed over");
         };
-        assert!(reason.contains("source of type experiment"), "{reason}");
+        assert!(reason.contains("source of type activity"), "{reason}");
         for (rel, source, target) in [
             ("tests_hypothesis", "experiment", "claim"),
+            ("associated_with", "activity", "agent"),
+            ("OPERATED_BY", "agent", "agent"),
+            ("MANUFACTURED_BY", "agent", "agent"),
             ("used", "activity", "agent"),
             ("supports", "agent", "claim"),
             ("refines", "claim", "evidence"),
@@ -414,11 +447,9 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_verb_is_read_typed_but_not_write_refused() {
-        assert!(!admits("associated_with", "claim", "claim"));
-        assert!(write_refusal("associated_with", "claim", "claim").is_none());
-        assert!(admits("associated_with", "activity", "agent"));
-        assert!(!admits("tests_hypothesis", "claim", "claim"));
+    fn generated_is_read_typed_but_not_write_refused() {
+        assert!(!admits("generated", "evidence", "claim"));
+        assert!(write_refusal("generated", "evidence", "claim").is_none());
         assert!(admits("generated", "span", "claim"));
     }
 

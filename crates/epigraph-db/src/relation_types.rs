@@ -11,9 +11,8 @@
 //!   (`DbError::InvalidData`: 400 over HTTP) and nothing is written;
 //! * a registered relation that is not enforced yet is REPORT-ONLY: the write
 //!   goes on and one warning names the relation and the two types, never an
-//!   id. It can fire for `associated_with`, `generated` and
-//!   `tests_hypothesis`: the epistemic relations are registered with
-//!   unconstrained ends;
+//!   id. It can fire for `generated` only: the epistemic relations are
+//!   registered with unconstrained ends;
 //! * an unregistered relation is unconstrained.
 //!
 //! It judges the edge submitted, not the row written. The create-if-absent
@@ -26,7 +25,9 @@
 //! `CONTRIBUTES_TO`), of the bridge reranker (its `VALID_RELATIONSHIPS`), of
 //! the legacy dedup identity backfill (the duplicate-identity link), and the
 //! database functions `edge_writer_signing_ratchet.rs` registers (the plan
-//! membership definer writes only `executes`). `CORROBORATED` has a database
+//! membership definer writes only `executes`). The operator-link functions
+//! write one enforced relation, `OPERATED_BY`, always between two agents.
+//! `CORROBORATED` has a database
 //! guard as well (migration 438).
 
 use crate::errors::DbError;
@@ -100,16 +101,16 @@ mod tests {
     fn only_an_unenforced_relation_outside_the_registry_is_reported() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Capture(Arc::clone(&seen)), || {
-            check("tests_hypothesis", "claim", "claim").expect("report-only: written");
-            check("tests_hypothesis", "experiment", "claim").expect("admitted");
+            check("generated", "evidence", "claim").expect("report-only: written");
+            check("generated", "activity", "claim").expect("admitted");
             check("refines", "claim", "evidence").expect("unregistered");
             check("used", "claim", "claim").expect_err("enforced: refused");
         });
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(
-            seen[0].contains("relationship=\"tests_hypothesis\"")
-                && seen[0].contains("source_type=\"claim\""),
+            seen[0].contains("relationship=\"generated\"")
+                && seen[0].contains("source_type=\"evidence\""),
             "{seen:?}"
         );
     }
