@@ -2110,8 +2110,26 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "write_record.rs",
         "append",
-        "WRITE, append-only (backlog 49efaec1): the module-private step of the three below that \
-         appends the `provenance_log` row. Returns nothing.",
+        "WRITE, append-only (backlog 49efaec1): the module-private step of the five below that \
+         appends the `provenance_log` row, under a SAVEPOINT. Returns only why a row was refused.",
+    ),
+    (
+        "write_record.rs",
+        "append_or_log",
+        "WRITE, append-only (backlog 49efaec1): `append`, with a refusal logged. Returns nothing.",
+    ),
+    (
+        "write_record.rs",
+        "claim_created",
+        "WRITE, append-only (backlog 49efaec1): the `provenance_log` row of a claim the caller has \
+         just inserted in the same transaction. Returns nothing.",
+    ),
+    (
+        "write_record.rs",
+        "claim_patched",
+        "WRITE, append-only (backlog 49efaec1): as `claim_created`, for a claim the caller has just \
+         patched. The before and after values it stores are the ones the caller's own patch \
+         returned. Returns only why the row was refused.",
     ),
     (
         "write_record.rs",
