@@ -7274,6 +7274,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "pool::restore_statement_timeout",
         ],
     ),
+    // write: the publisher's own unpublished run, cleared in the transaction that publishes it, for
+    // the claims `claim_encryption` holds, whoever asks. It returns nothing to the caller. The
+    // counter read before it takes the viewer.
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_run_since_conn",
+        &["Self::clear_atlas_runs"],
+    ),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     (
         "semantic_link.rs",
