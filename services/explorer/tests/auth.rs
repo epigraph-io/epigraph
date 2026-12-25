@@ -1818,6 +1818,47 @@ async fn a_redeemed_sign_in_ends_the_session_it_replaces() {
     assert_eq!(revoked(&app).await, expected, "nothing else is revoked");
 }
 
+/// A popup sign-in whose code is never redeemed leaves a session no browser
+/// can use: it ends with its tokens revoked, and its code is then worthless.
+/// A redeemed one is kept.
+#[tokio::test]
+async fn an_unredeemed_popup_session_ends_and_a_redeemed_one_stays() {
+    let past = Duration::seconds(-1);
+    for redeemed in [false, true] {
+        let app = app().await;
+        mount_revoke(&app, ResponseTemplate::new(200)).await;
+        any_token_call()
+            .respond_with(ResponseTemplate::new(200).set_body_json(token_json("a1", "r1")))
+            .mount(&app.upstream)
+            .await;
+        let started = start_login(&app, "?mode=popup").await;
+        let res = finish_login(&app, &started, "&code=c").await;
+        let code = attr(&res.body, "data-handoff").unwrap().to_string();
+        let redeem = || async {
+            let body = format!("code={code}");
+            let h = [("origin", ORIGIN)];
+            send_with(&app, Method::POST, "/explorer/auth/redeem", &h, &body).await
+        };
+        if redeemed {
+            assert_eq!(redeem().await.status, StatusCode::NO_CONTENT);
+        }
+
+        let ended = app.state.sessions.end_unredeemed(past);
+        settle_sessions(&app.state).await;
+        if redeemed {
+            assert_eq!((ended, app.state.sessions.len()), (0, 1));
+            assert_eq!(revoked(&app).await, pairs(&[]));
+        } else {
+            assert_eq!((ended, app.state.sessions.len()), (1, 0));
+            assert_eq!(
+                revoked(&app).await,
+                pairs(&[("r1", "refresh_token"), ("a1", "access_token")])
+            );
+            assert_eq!(redeem().await.status, StatusCode::BAD_REQUEST);
+        }
+    }
+}
+
 // ---- housekeeping -----------------------------------------------------------------
 
 /// Upstream spends `r1` and its answer comes after the Explorer stopped

@@ -202,6 +202,9 @@ struct Entry {
     /// Set by [`SessionStore::end`]. An ended session is invisible to every
     /// request; the entry stays only until its tokens are revoked.
     ended_at: Option<Instant>,
+    /// A popup sign-in's session whose handoff code has not been redeemed: no
+    /// browser holds its cookie yet ([`SessionStore::end_unredeemed`]).
+    awaiting_redeem: bool,
 }
 
 impl Entry {
@@ -248,6 +251,7 @@ impl SessionStore {
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             refresh_token: RefreshToken::Usable,
             ended_at: None,
+            awaiting_redeem: false,
         };
         self.write().insert(id.0.clone(), entry);
         id
@@ -258,6 +262,26 @@ impl SessionStore {
             .get(&id.0)
             .filter(|e| e.is_live())
             .map(|e| e.session.clone())
+    }
+
+    /// Mark a popup sign-in's session: it ends unless [`SessionStore::redeem`]
+    /// is called in time.
+    pub fn await_redeem(&self, id: &SessionId) {
+        if let Some(e) = self.write().get_mut(&id.0) {
+            e.awaiting_redeem = true;
+        }
+    }
+
+    /// Hand a session to the browser that presented its handoff code: it no
+    /// longer ends for want of one. Returns false if it is not live.
+    pub fn redeem(&self, id: &SessionId) -> bool {
+        match self.write().get_mut(&id.0).filter(|e| e.is_live()) {
+            Some(e) => {
+                e.awaiting_redeem = false;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Replace the tokens after a refresh. Returns false if the session is
@@ -332,6 +356,12 @@ impl SessionStore {
         *ended_at = ended_at.checked_sub(by).unwrap();
     }
 
+    /// Move a session's creation `by` into the past.
+    #[cfg(test)]
+    pub(crate) fn backdate_created(&self, id: &SessionId, by: chrono::Duration) {
+        self.write().get_mut(&id.0).unwrap().session.created_at -= by;
+    }
+
     /// Forget an ended session. Hold its refresh lock: a rotated pair stored
     /// after the last look at the tokens would be lost otherwise.
     pub(super) fn forget_ended(&self, id: &SessionId) {
@@ -392,9 +422,25 @@ impl SessionStore {
     /// issues a new one), so they are kept for revocation like any other
     /// ended session's.
     pub fn end_older_than(&self, max_age: chrono::Duration) -> usize {
-        let cutoff = Utc::now() - max_age;
-        let aged = self.ids_where(|e| e.is_live() && e.session.created_at <= cutoff);
-        aged.iter().filter(|id| self.end(id)).count()
+        self.end_created_before(Utc::now() - max_age, |_| true)
+    }
+
+    /// End the live sessions still awaiting their redeem more than `max_age`
+    /// after they were created, as [`SessionStore::end_older_than`] does.
+    pub fn end_unredeemed(&self, max_age: chrono::Duration) -> usize {
+        self.end_created_before(Utc::now() - max_age, |e| e.awaiting_redeem)
+    }
+
+    /// One critical section, so that a session redeemed meanwhile is not ended.
+    fn end_created_before(&self, cutoff: DateTime<Utc>, wanted: impl Fn(&Entry) -> bool) -> usize {
+        let mut ended = 0;
+        for e in self.write().values_mut() {
+            if e.is_live() && e.session.created_at <= cutoff && wanted(e) {
+                e.ended_at = Some(Instant::now());
+                ended += 1;
+            }
+        }
+        ended
     }
 
     /// Live sessions.

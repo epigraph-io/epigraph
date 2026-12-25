@@ -22,6 +22,7 @@
 //!   `SameSite=None; Partitioned` cookie the iframe can hold, and ends the
 //!   session the iframe presented, if that was another one. The popup's
 //!   callback ends none: the cookie it sees may be in use in another tab.
+//!   A popup session nobody redeems ends with its code (housekeeping).
 //! - `POST /auth/logout` (Origin-checked) ends the session, revokes its tokens
 //!   upstream (`end.rs`) and clears both cookies. It waits at most
 //!   [`SIGN_OUT_WAIT`] for the revocation, which goes on without it.
@@ -530,6 +531,8 @@ async fn callback(
     );
 
     if pending.popup {
+        // No cookie names this session until the code is redeemed.
+        state.sessions.await_redeem(&session_id);
         let code = random_token(32);
         state.auth_flow.handoffs.insert(
             code.clone(),
@@ -618,7 +621,7 @@ async fn redeem(
     let handoff = code
         .filter(|c| flow::is_token_shaped(c))
         .and_then(|c| state.auth_flow.handoffs.take(&c))
-        .filter(|h| state.sessions.get(&h.session_id).is_some());
+        .filter(|h| state.sessions.redeem(&h.session_id));
     let Some(handoff) = handoff else {
         return Err(AppError::BadRequest(
             "This sign-in code has expired or was already used. Sign in again.".into(),

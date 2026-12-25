@@ -400,7 +400,8 @@ Fixed limits, which are not configurable:
   is never replayed to another host);
 - `max_degree` is at most 80 (default 40), provenance depth 1–8, and a search
   page at most 50 results;
-- a session lasts at most 30 days, the lifetime of an upstream refresh token;
+- a session lasts at most 30 days, the lifetime of an upstream refresh token,
+  and one whose embed sign-in is never finished about a minute or two;
 - a sign-out waits at most 2 s for the API to revoke the session's tokens.
 
 Here is an example environment file for production (`/etc/epigraph/explorer.env`):
@@ -820,7 +821,8 @@ Then sign in through the browser and open a claim.
   not answer is repeated once a minute for up to 24 hours. The browser is
   answered after at most 2 s, and the revocation goes on without it. Every
   other way a session ends (a refused refresh, a second 401, the 30-day limit,
-  a sign-in that replaces it) revokes the same tokens. A restart forgets the tokens still waiting.
+  a sign-in that replaces it, an embed handoff code nobody redeemed) revokes
+  the same tokens. A restart forgets the tokens still waiting.
 - **Headers.** Every response carries:
 
   ```
@@ -859,6 +861,8 @@ Then sign in through the browser and open a claim.
      lives in the iframe's partitioned jar. A session the iframe already had
      is ended, like the one a page-mode sign-in replaces. The popup leaves its
      own browser session alone, because another tab may be using it.
+  4. A code nobody redeems expires, and housekeeping then ends the session it
+     stood for.
 
   The embedding origins must be listed in `EPIGRAPH_EXPLORER_FRAME_ANCESTORS`,
   which defaults to Notion's.

@@ -49,6 +49,9 @@ pub const RESERVED_BASE_PATH_SEGMENTS: &[&str] = &[
 ];
 /// Sessions older than the upstream refresh-token lifetime are ended.
 pub const SESSION_MAX_AGE: chrono::Duration = chrono::Duration::days(30);
+/// A popup session older than its handoff code can be is no longer redeemable.
+const UNREDEEMED_MAX_AGE: chrono::Duration =
+    chrono::Duration::seconds(auth::flow::HANDOFF_TTL.as_secs() as i64);
 /// Global bound on the per-viewer response cache, enforced by housekeeping.
 pub const RESPONSE_CACHE_MAX_ENTRIES: usize = 10_000;
 
@@ -207,8 +210,8 @@ fn top_level_segments() -> Vec<String> {
     segments
 }
 
-/// Once a minute: end sessions past [`SESSION_MAX_AGE`], purge expired pending
-/// logins, handoff codes and cache entries, and settle the sessions that need
+/// Once a minute: end sessions past [`SESSION_MAX_AGE`] and popup sessions
+/// whose handoff code expired unredeemed, purge expired pending logins, handoff codes and cache entries, and settle the sessions that need
 /// an answer from upstream (`auth::settle_sessions`). The last runs beside
 /// the purges, which must not wait for a slow upstream.
 pub fn spawn_housekeeping(state: AppState) -> tokio::task::JoinHandle<()> {
@@ -231,7 +234,8 @@ async fn purge_every_minute(state: &AppState) {
     let mut tick = tokio::time::interval(Duration::from_secs(60));
     loop {
         tick.tick().await;
-        let sessions = state.sessions.end_older_than(SESSION_MAX_AGE);
+        let sessions = state.sessions.end_older_than(SESSION_MAX_AGE)
+            + state.sessions.end_unredeemed(UNREDEEMED_MAX_AGE);
         let flow = state.auth_flow.purge_expired();
         let unconfirmed = state.claim_writes.purge_expired();
         let cached = state.cache.purge_expired();
@@ -252,6 +256,48 @@ async fn purge_every_minute(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Config, ENV_API_URL, ENV_PUBLIC_BASE_URL};
+
+    /// Housekeeping ends a popup session once its handoff code has expired
+    /// unredeemed, and no other session of that age.
+    #[tokio::test]
+    async fn housekeeping_ends_a_popup_session_nobody_redeemed() {
+        let env = std::collections::HashMap::from([
+            (ENV_PUBLIC_BASE_URL, "https://explorer.example.com"),
+            (ENV_API_URL, "http://127.0.0.1:9"),
+        ]);
+        let config = Config::from_lookup(|k| env.get(k).map(|v| (*v).to_string())).unwrap();
+        let state = AppState::new(config).unwrap();
+        let session = |popup: bool, age: Duration| {
+            let hour = chrono::Utc::now() + chrono::Duration::hours(1);
+            let id = state.sessions.create("a".into(), "r".into(), hour);
+            if popup {
+                state.sessions.await_redeem(&id);
+            }
+            let age = chrono::Duration::from_std(age).unwrap();
+            state.sessions.backdate_created(&id, age);
+            id
+        };
+        let ttl = auth::flow::HANDOFF_TTL;
+        let expired = session(true, ttl);
+        let redeemable = session(true, ttl - Duration::from_secs(20));
+        let redeemed = session(true, ttl);
+        assert!(state.sessions.redeem(&redeemed));
+        let page_mode = session(false, ttl);
+
+        // The first tick runs immediately.
+        let task = spawn_housekeeping(state.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        assert!(state.sessions.get(&expired).is_none(), "ended");
+        for (id, what) in [
+            (redeemable, "its code is still good"),
+            (redeemed, "redeemed"),
+            (page_mode, "page mode"),
+        ] {
+            assert!(state.sessions.get(&id).is_some(), "{what}");
+        }
+    }
 
     /// `RESERVED_BASE_PATH_SEGMENTS` is what stops a colliding base path from
     /// panicking the router build, so it must list exactly the segments the
