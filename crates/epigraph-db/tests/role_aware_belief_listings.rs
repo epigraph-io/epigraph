@@ -34,8 +34,8 @@ mod fixture;
 use std::collections::BTreeSet;
 
 use epigraph_db::{
-    AnalysisRecord, AnalysisRepository, ClaimListFilter, ClaimRepository, ClaimSortField,
-    ClaimSortOrder, EdgeRepository, LabelQuery,
+    AnalysisRepository, ClaimListFilter, ClaimRepository, ClaimSortField, ClaimSortOrder,
+    EdgeRepository, LabelQuery, NewAnalysis,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -480,14 +480,13 @@ async fn get_claims_for_analysis_orders_atoms_by_truth_then_compounds(pool: PgPo
     let atom_low = claim(&pool, a, "concluded atom low", 0.3, &[]).await;
     let compound_high = compound(&pool, a, "concluded compound", 0.95, &[]).await;
     let atom_high = claim(&pool, a, "concluded atom high", 0.7, &[]).await;
-    let record = AnalysisRecord {
+    let record = NewAnalysis {
         id: Uuid::new_v4(),
         analysis_type: "role-aware test".to_string(),
         method_description: "fixture".to_string(),
         inference_path: "fixture".to_string(),
         constraints: None,
         coverage_context: serde_json::json!({}),
-        input_evidence_ids: Vec::new(),
         agent_id: a,
         properties: serde_json::json!({}),
         created_at: chrono::Utc::now(),

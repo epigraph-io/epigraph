@@ -6,18 +6,32 @@
 //! # An analysis's inputs
 //!
 //! The `evidence --interpreted_by--> analysis` edges are the record of what an
-//! analysis interpreted. `analyses.input_evidence_ids` is the older record and
-//! is due to be dropped; until it is, every read reports the union of the two
-//! (`inputs_sql`, backlog 6e68279f), so a legacy analysis whose inputs live
-//! only in the array keeps them and one written with edges only reports them.
+//! analysis interpreted, and the only one (`input_links_sql`, backlog
+//! 93184de6). No statement here names the older `analyses.input_evidence_ids`
+//! column, so this code runs the same with it and without it.
 
 use crate::errors::DbError;
 use crate::repos::claim_role::is_compound_sql;
-use crate::repos::edge::EdgeRepository;
+use crate::repos::edge::{EdgeRepository, EDGE_IN_FORCE};
 use crate::repos::edge_signature::EdgeSigningKey;
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
+
+/// An analysis to file. It has no field for its inputs: they are the
+/// `interpreted_by` edges its writer creates beside it.
+#[derive(Debug, Clone)]
+pub struct NewAnalysis {
+    pub id: Uuid,
+    pub analysis_type: String,
+    pub method_description: String,
+    pub inference_path: String,
+    pub constraints: Option<String>,
+    pub coverage_context: serde_json::Value,
+    pub agent_id: Uuid,
+    pub properties: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
 
 /// Public analysis record.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -28,6 +42,8 @@ pub struct AnalysisRecord {
     pub inference_path: String,
     pub constraints: Option<String>,
     pub coverage_context: serde_json::Value,
+    /// The evidence it interpreted: the sources of its `interpreted_by` edges
+    /// in force that the reader can see, by first link, then by id.
     pub input_evidence_ids: Vec<Uuid>,
     pub agent_id: Uuid,
     pub properties: serde_json::Value,
@@ -65,30 +81,38 @@ struct ClaimSummaryRow {
     created_at: DateTime<Utc>,
 }
 
-/// The `input_evidence_ids` projection of an analysis aliased `a`: the
-/// legacy array, in its order, then the source of every current
-/// `evidence --interpreted_by--> a` edge not already in it, by the edge's
-/// creation (backlog 6e68279f).
+/// The inputs of `analysis` (a column or a bind): the source of every
+/// `evidence --interpreted_by--> analysis` edge in force ([`EDGE_IN_FORCE`]: a
+/// link that ends later still counts), once each (backlog 6e68279f).
 ///
-/// `edge_filter` is appended to the edge read's `WHERE`: a viewer-taking read
-/// passes the `/* {EDGE_VISIBILITY:ie} */` marker, so an input edge the
-/// viewer cannot see is not reported; a viewer-less read passes `""` and the
-/// connection's own row security decides. A NULL array reads as empty
-/// (the column has a default but no NOT NULL), and `<> ALL` over a NULL
-/// array would drop every edge.
+/// ORDER: by when the input was first linked, then by evidence id. Every link
+/// filed in one transaction carries that transaction's time, so the inputs of
+/// one request come back by id, not in the order the request listed them.
+///
+/// `edge_filter` is appended to the `WHERE`: a viewer-taking read passes the
+/// `/* {EDGE_VISIBILITY:ie} */` marker, so an input edge the viewer cannot see
+/// is not reported; a viewer-less read passes `""` and the connection's own
+/// row security decides.
+fn input_links_sql(analysis: &str, edge_filter: &str) -> String {
+    let in_force = EDGE_IN_FORCE.replace("e.", "ie.");
+    format!(
+        "SELECT ie.source_id FROM edges ie \
+          WHERE ie.target_id = {analysis} \
+            AND ie.target_type = 'analysis' \
+            AND ie.source_type = 'evidence' \
+            AND ie.relationship = 'interpreted_by' \
+            AND {in_force} \
+            {edge_filter} \
+          GROUP BY ie.source_id \
+          ORDER BY min(ie.created_at), ie.source_id"
+    )
+}
+
+/// The `input_evidence_ids` projection of an analysis aliased `a`.
 fn inputs_sql(edge_filter: &str) -> String {
     format!(
-        "(COALESCE(a.input_evidence_ids, '{{}}'::uuid[]) || ARRAY( \
-            SELECT ie.source_id FROM edges ie \
-             WHERE ie.target_id = a.id \
-               AND ie.target_type = 'analysis' \
-               AND ie.source_type = 'evidence' \
-               AND ie.relationship = 'interpreted_by' \
-               AND ie.valid_to IS NULL \
-               AND ie.source_id <> ALL (COALESCE(a.input_evidence_ids, '{{}}'::uuid[])) \
-               {edge_filter} \
-             GROUP BY ie.source_id \
-             ORDER BY min(ie.created_at), ie.source_id)) AS input_evidence_ids"
+        "ARRAY({}) AS input_evidence_ids",
+        input_links_sql("a.id", edge_filter)
     )
 }
 
@@ -124,14 +148,14 @@ impl AnalysisRepository {
     /// a session that does not write the group the conclusions give the row.
     pub async fn insert<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
-        analysis: &AnalysisRecord,
+        analysis: &NewAnalysis,
         concluded_claim_ids: &[Uuid],
     ) -> Result<Uuid, DbError> {
         sqlx::query(
             "INSERT INTO analyses (id, analysis_type, method_description, inference_path, \
-             constraints, coverage_context, input_evidence_ids, agent_id, properties, created_at, \
+             constraints, coverage_context, agent_id, properties, created_at, \
              concluded_claim_ids) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(analysis.id)
         .bind(&analysis.analysis_type)
@@ -139,7 +163,6 @@ impl AnalysisRepository {
         .bind(&analysis.inference_path)
         .bind(analysis.constraints.as_deref())
         .bind(&analysis.coverage_context)
-        .bind(&analysis.input_evidence_ids)
         .bind(analysis.agent_id)
         .bind(&analysis.properties)
         .bind(analysis.created_at)
@@ -149,9 +172,8 @@ impl AnalysisRepository {
         Ok(analysis.id)
     }
 
-    /// Retrieve an analysis by ID. Its inputs are the union of its
-    /// `interpreted_by` edges and the legacy array (`inputs_sql`); the edges
-    /// are read under the connection's own row security.
+    /// Retrieve an analysis by ID. Its inputs are its `interpreted_by` edges,
+    /// read under the connection's own row security.
     pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<AnalysisRecord>, DbError> {
         let sql = format!(
             "SELECT a.id, a.analysis_type, a.method_description, a.inference_path, \
@@ -165,8 +187,7 @@ impl AnalysisRepository {
     }
 
     /// Find all analyses that produced a given claim (via `concludes` edges).
-    /// Each one's inputs are the union of its `interpreted_by` edges the
-    /// viewer can see and the legacy array (`inputs_sql`).
+    /// Each one's inputs are its `interpreted_by` edges the viewer can see.
     pub async fn get_for_claim<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
@@ -195,6 +216,22 @@ impl AnalysisRepository {
         }
         let rows: Vec<AnalysisRow> = q.fetch_all(executor).await?;
         Ok(rows.into_iter().map(from_row).collect())
+    }
+
+    /// The evidence an analysis interpreted: the source of every
+    /// `interpreted_by` edge in force onto it that `viewer` can see, once each,
+    /// by first link, then by id.
+    pub async fn visible_input_ids<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        analysis_id: Uuid,
+    ) -> Result<Vec<Uuid>, DbError> {
+        let sql = viewer.splice(&input_links_sql("$1", "/* {EDGE_VISIBILITY:ie} */"), 2);
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(analysis_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
     }
 
     /// Find all claims produced by an analysis (via `concludes` edges).
@@ -258,7 +295,7 @@ impl AnalysisRepository {
     pub async fn persist_bundle(
         conn: &mut PgConnection,
         key: Option<EdgeSigningKey<'_>>,
-        analysis: &AnalysisRecord,
+        analysis: &NewAnalysis,
         claim_ids: &[Uuid],
         evidence_ids: &[Uuid],
     ) -> Result<Uuid, DbError> {

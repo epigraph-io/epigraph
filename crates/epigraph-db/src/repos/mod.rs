@@ -163,7 +163,7 @@ pub use agent_lookup::{
 };
 pub use agent_profile::{AgentClaimProfileRow, AgentProfileRepository, EvidenceTypeCount};
 pub use alternative_set::{AlternativePairRow, AlternativeSetRepository};
-pub use analysis::{AnalysisRecord, AnalysisRepository, ClaimSummary};
+pub use analysis::{AnalysisRecord, AnalysisRepository, ClaimSummary, NewAnalysis};
 pub use atlas_flow::{AtlasFlowRepository, EvidenceMassRow, FlowInputs};
 pub use atlas_layout::{
     AtlasLayoutRepository, DetailPart, LayoutBuild, LayoutLinkCursor, LayoutLinkOut, LayoutLinkRow,
