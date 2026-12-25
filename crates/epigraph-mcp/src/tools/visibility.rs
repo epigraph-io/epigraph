@@ -45,6 +45,24 @@ fn parse_ids(raw: &[String]) -> Result<Vec<Uuid>, McpError> {
         .collect()
 }
 
+/// The workflow a share names instead of claims (migration 487).
+fn workflow_target(params: &ShareClaimsWithTeamParams) -> Result<Option<ActTarget>, McpError> {
+    let Some(raw) = params.workflow_id.as_deref() else {
+        return Ok(None);
+    };
+    if !params.claim_ids.is_empty() || params.selection.is_some() {
+        return Err(invalid_params(
+            "give workflow_id, claim_ids or selection, only one of them",
+        ));
+    }
+    parse_workflow_id(raw).map(|id| Some(ActTarget::Workflow(id)))
+}
+
+fn parse_workflow_id(raw: &str) -> Result<Uuid, McpError> {
+    Uuid::parse_str(raw.trim())
+        .map_err(|_| invalid_params(format!("workflow id {raw:?} is not a uuid")))
+}
+
 /// What the call names: `claim_ids` (#784) or a `selection` (backlog
 /// 02d9e9a1), exactly one.
 fn target_of(
@@ -95,6 +113,7 @@ fn respond(report: ActReport, dry_run: bool) -> Result<CallToolResult, McpError>
         next_step,
         undo: report.undo,
         revisions_left_behind: report.revisions_left_behind,
+        workflows: report.workflows,
     })
 }
 
@@ -170,7 +189,8 @@ pub async fn publicize_claims(
 }
 
 /// `share_claims_with_team`: private → a team the caller writes. By explicit
-/// ids or by a selection, with their saved revisions unless `hull` is false;
+/// ids or by a selection, with their saved revisions unless `hull` is false,
+/// or a whole workflow (`workflow_id`: its rows, edges and plan claims);
 /// `dry_run` as [`publicize_claims`].
 ///
 /// # Errors
@@ -182,7 +202,10 @@ pub async fn share_claims_with_team(
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     require_person(auth, "share_claims_with_team")?;
-    let target = target_of(&params.claim_ids, params.selection.as_ref())?;
+    let target = match workflow_target(&params)? {
+        Some(workflow) => workflow,
+        None => target_of(&params.claim_ids, params.selection.as_ref())?,
+    };
     let dry_run = params.dry_run.unwrap_or(true);
     let group = Uuid::parse_str(params.group_id.trim())
         .map_err(|_| invalid_params(format!("group_id {:?} is not a uuid", params.group_id)))?;
@@ -231,7 +254,16 @@ pub async fn narrow_claims(
     params: NarrowClaimsParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
-    let ids = parse_ids(&params.claim_ids)?;
+    let workflows = params
+        .workflow_ids
+        .iter()
+        .map(|raw| parse_workflow_id(raw))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ids = if params.claim_ids.is_empty() && !workflows.is_empty() {
+        Vec::new()
+    } else {
+        parse_ids(&params.claim_ids)?
+    };
     let to = epigraph_db::NarrowTo::parse(&params.to).ok_or_else(|| {
         invalid_params(format!(
             "to {:?} is neither \"group\" (leave public) nor \"private\" (leave a team)",
@@ -248,12 +280,14 @@ pub async fn narrow_claims(
         to,
         &params.reason,
         is_own_sign_in(auth),
+        &workflows,
     )
     .await
     .map_err(act_error)?;
     tx.commit().await.map_err(internal_error)?;
     success_json(&NarrowClaimsResponse {
         revisions_left_behind: report.revisions_left_behind,
+        workflows: report.workflows,
         results: report
             .results
             .into_iter()

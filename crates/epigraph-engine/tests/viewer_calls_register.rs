@@ -625,7 +625,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "visibility_act.rs",
         "narrow_claims",
-        &["ClaimRepository::narrow_conn"],
+        &[
+            "ClaimRepository::narrow_conn",
+            "WorkflowRepository::return_rows_conn",
+        ],
     ),
     // write: the act, after `scoped_keys` read the claims through the viewer;
     // the repo act decides the caller's authority itself.
@@ -680,14 +683,30 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["ClaimRepository::claims_not_writable_on_session"],
     ),
     // write, after the act's own preview names the revisions it will take
-    // (their scoped keys are read through the viewer before it runs).
+    // (their scoped keys are read through the viewer before it runs), then the
+    // rows' definer (487), which decides on the session's principal.
     (
         "visibility_act.rs",
         "share_claims_with_team",
         &[
             "ClaimRepository::preview_share_with_team_conn",
             "ClaimRepository::share_with_team_conn",
+            "WorkflowRepository::share_rows_conn",
         ],
+    ),
+    // session: locks the rows the STAMPED session reads (237's lock definer) of
+    // the lineages the act names or found through the viewer
+    // (`WorkflowRepository::plans_over_claims`), and returns nothing to the
+    // caller. `act` takes them before the plan is read.
+    (
+        "visibility_act.rs",
+        "act",
+        &["WorkflowRepository::lock_lineages_for_deprecation"],
+    ),
+    (
+        "visibility_act.rs",
+        "lock_plans",
+        &["WorkflowRepository::lock_lineages_for_deprecation"],
     ),
 ];
 

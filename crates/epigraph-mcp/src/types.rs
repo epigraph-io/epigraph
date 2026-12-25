@@ -3549,6 +3549,12 @@ pub struct ShareClaimsWithTeamParams {
     pub selection: Option<SelectionParams>,
 
     #[schemars(
+        description = "Instead of claim_ids or selection: the UUID of a hierarchical workflow (any generation). Shares the WHOLE workflow: every generation's row, its edges, and every thesis, phase and step claim, with every version of its steps, so the team can find and run it, and its writers can add and change steps. All or nothing: refused if any of them may not move. Its execution records and outcome reports go with it, except the ones their reporter owns. Its level-3 operation atoms do not (plan.workflow.operation_atoms_left lists them; share them by claim_ids, or a teammate's new generation that repeats one is refused). Also moves a workflow whose claims are already the team's and whose row was left behind."
+    )]
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+
+    #[schemars(
         description = "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, revisions_left_behind, undo), measured by running it and rolling it back. false: do it. Show the person the preview before you send false."
     )]
     #[serde(default)]
@@ -3575,9 +3581,16 @@ pub struct ShareClaimsWithTeamParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct NarrowClaimsParams {
     #[schemars(
-        description = "UUIDs to narrow (1 to 500): claims you or an agent you operate wrote, or ones your own share or publicize moved. All or nothing."
+        description = "UUIDs to narrow (1 to 500): claims you or an agent you operate wrote, or ones your own share or publicize moved. All or nothing. May be empty with workflow_ids."
     )]
+    #[serde(default)]
     pub claim_ids: Vec<String>,
+
+    #[schemars(
+        description = "Only with to: \"private\": UUIDs of workflows your own share_claims_with_team moved into a team (undo.workflow_ids of that call), to take back with their claims. If one cannot go back, nothing changes. A workflow whose claims you take back on your own sign-in without naming it goes back too when it can, and is listed in workflows when it cannot."
+    )]
+    #[serde(default)]
+    pub workflow_ids: Vec<String>,
 
     #[schemars(
         description = "\"group\": take PUBLIC claims back to their owning group (the inverse of publicize_claims; you must be a live member of that group). \"private\": take TEAM claims back to your home group (the inverse of share_claims_with_team). A public claim goes to \"group\" first."
@@ -3596,6 +3609,10 @@ pub struct NarrowClaimsResponse {
     /// narrow them too to take the history back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<uuid::Uuid>,
+    /// The workflows these claims are the plan of: `returned`, or still with
+    /// the team and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3686,6 +3703,10 @@ pub struct VisibilityActResponse {
     /// Saved revisions you read that the new audience cannot open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<uuid::Uuid>,
+    /// A share's workflows: `shared` when the row moved with its plan, or
+    /// still in your home group and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
 }
 
 #[derive(Debug, Serialize)]
