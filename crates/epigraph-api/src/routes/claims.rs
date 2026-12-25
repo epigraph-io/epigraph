@@ -283,6 +283,15 @@ pub struct RetirementView {
     /// for some claims retired before typed records existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why, within the kind: `correction`, `update` or `restatement` for a
+    /// `revision`; `withdrawn`, `refuted`, `expired` or `deprecated` for a
+    /// `withdrawal`. Omitted when the act named none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// `live`: written by the act that retired the claim. `backfilled`: typed
+    /// afterwards from other records. Omitted when not recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
 }
 
 #[cfg(feature = "db")]
@@ -292,6 +301,8 @@ impl From<epigraph_db::repos::claim_retraction::RetirementRecord> for Retirement
             kind: r.kind,
             retired_into: r.retired_into,
             retired_at: r.retired_at,
+            cause: r.cause,
+            provenance: r.provenance,
         }
     }
 }

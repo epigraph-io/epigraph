@@ -40,4 +40,5 @@ Afterwards:
   `security_events`). A reopen on a session whose principal has no `agents` row therefore fails with
   23503, `security_events_agent_id_fkey`. Register the agent, or run it on a maintenance session with
   no principal; do not work around the audit.
-- Undo: `docs/runbooks/446-undo.sql`, before `398-undo.sql`.
+- Undo: `docs/runbooks/446-undo.sql`, before `398-undo.sql` and after
+  `489-undo.sql` when 489 is applied.

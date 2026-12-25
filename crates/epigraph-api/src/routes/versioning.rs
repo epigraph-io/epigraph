@@ -156,6 +156,11 @@ pub struct SupersedeRequest {
     pub truth_value: f64,
     /// Why the claim is being superseded
     pub reason: String,
+    /// `correction` (the default: the old claim was wrong), `update` (it was
+    /// right, and what it describes changed) or `restatement` (the same,
+    /// reworded). Recorded only; any other value is refused.
+    #[serde(default)]
+    pub cause: Option<String>,
 }
 
 /// Response for a successful supersession
@@ -239,6 +244,7 @@ pub struct VersionHistoryResponse {
 /// - truth_value must be in [0.0, 1.0]
 /// - content must be non-empty
 /// - reason must be non-empty
+/// - cause, when given, must be `correction`, `update` or `restatement`
 /// - The target claim must exist
 /// - The target claim must be current (cannot supersede an already-superseded claim)
 ///
@@ -330,6 +336,15 @@ pub async fn supersede_claim(
         TruthValue::new(request.truth_value).map_err(|_| ApiError::ValidationError {
             field: "truth_value".to_string(),
             reason: "Truth value must be between 0.0 and 1.0".to_string(),
+        })?;
+
+    // 5b. Validate the cause
+    let cause =
+        epigraph_db::SupersedeCause::from_request(request.cause.as_deref()).map_err(|reason| {
+            ApiError::ValidationError {
+                field: "cause".to_string(),
+                reason,
+            }
         })?;
 
     // 6. The claim's author and owning group, which the authority gate below
@@ -434,7 +449,8 @@ pub async fn supersede_claim(
         &request.content,
         truth_value,
         &request.reason,
-        epigraph_db::SupersedeActor::new(acting_agent, epigraph_db::SupersedeTool::SupersedeClaim),
+        epigraph_db::SupersedeActor::new(acting_agent, epigraph_db::SupersedeTool::SupersedeClaim)
+            .with_cause(cause),
     )
     .await
     .map_err(|e| supersede_refusal(claim_id, e))?;

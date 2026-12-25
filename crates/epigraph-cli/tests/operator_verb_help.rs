@@ -47,6 +47,10 @@ fn each_verbs_help_opens_with_its_own_description() {
             "List the workflows whose row, claims and `executes` edges",
         ),
         (
+            "retirement-drift",
+            "Compare each retired claim's typed record",
+        ),
+        (
             "retire-repeated-edges",
             "Retire every in-force edge that repeats another",
         ),

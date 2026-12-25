@@ -3223,6 +3223,13 @@ pub struct SupersedeClaimParams {
     pub truth_value: f64,
     #[schemars(description = "Why the previous claim is being superseded")]
     pub reason: String,
+    #[schemars(
+        description = "correction (default: the old claim was wrong), update (it was right, and \
+                       what it describes changed) or restatement (the same, reworded). Recorded \
+                       only."
+    )]
+    #[serde(default)]
+    pub cause: Option<String>,
 }
 
 /// `submit_bug_report` (migration 207's intake).

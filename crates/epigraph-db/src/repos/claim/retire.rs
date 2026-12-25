@@ -86,13 +86,27 @@ pub struct SupersedeActor {
     /// The write path, recorded as the edge's `tool` property and its
     /// [`SUPERSEDE_ACT_PROPERTY`] marker.
     pub tool: SupersedeTool,
+    /// Why, when the caller was asked ([`Self::with_cause`]); `None` records
+    /// no cause.
+    pub cause: Option<SupersedeCause>,
 }
 
 impl SupersedeActor {
     /// `agent` acting through `tool`.
     #[must_use]
     pub const fn new(agent: Uuid, tool: SupersedeTool) -> Self {
-        Self { agent, tool }
+        Self {
+            agent,
+            tool,
+            cause: None,
+        }
+    }
+
+    /// The same act, recording `cause`.
+    #[must_use]
+    pub const fn with_cause(mut self, cause: SupersedeCause) -> Self {
+        self.cause = Some(cause);
+        self
     }
 }
 
@@ -416,7 +430,7 @@ impl ClaimRepository {
         let retire_sql = format!(
             "{drop_space_vectors}\
              UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
-             {record}, updated_at = NOW() WHERE id = $1 AND is_current \
+             {record}, retired_cause = $4, updated_at = NOW() WHERE id = $1 AND is_current \
              RETURNING COALESCE(labels, ARRAY[]::text[])",
             drop_space_vectors = drop_space_vectors_cte("= $1"),
             record = retirement_record_set_sql("$2", "NULL", "$3"),
@@ -425,6 +439,7 @@ impl ClaimRepository {
             .bind(old_uuid)
             .bind(RETIRED_KIND_REVISION)
             .bind(actor.agent)
+            .bind(actor.cause.map(SupersedeCause::as_str))
             .fetch_optional(&mut *conn)
             .await?;
 
@@ -505,7 +520,11 @@ impl ClaimRepository {
 
         // Insert supersedes edge for graph traversal. Signed at INSERT when
         // the caller passes its key; the edge then carries the writer's clock,
-        // not the transaction's `NOW()`.
+        // not the transaction's `NOW()`. The recorded cause goes with the reason.
+        let mut lineage = serde_json::json!({ "reason": reason });
+        if let Some(cause) = actor.cause {
+            lineage["kind"] = cause.as_str().into();
+        }
         crate::repos::edge::EdgeRepository::create_signed_conn(
             &mut *conn,
             key,
@@ -514,7 +533,7 @@ impl ClaimRepository {
             old_uuid,
             "claim",
             "supersedes",
-            Some(serde_json::json!({ "reason": reason })),
+            Some(lineage),
             None,
             None,
         )

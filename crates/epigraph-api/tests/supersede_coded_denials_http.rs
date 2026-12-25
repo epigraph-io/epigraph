@@ -203,6 +203,7 @@ async fn http_supersede(
             content: format!("a correction of {claim}"),
             truth_value: 0.6,
             reason: "k5 coded denial".to_string(),
+            cause: None,
         }),
     )
     .await

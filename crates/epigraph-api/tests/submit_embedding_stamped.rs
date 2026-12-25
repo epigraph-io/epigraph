@@ -551,6 +551,7 @@ async fn supersede_embeds_the_replacement_on_the_callers_stamp(pool: PgPool) {
             content: restated.clone(),
             truth_value: 0.7,
             reason: "wording".to_string(),
+            cause: None,
         }),
     )
     .await

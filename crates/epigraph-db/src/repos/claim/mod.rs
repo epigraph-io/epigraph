@@ -18,9 +18,11 @@ use uuid::Uuid;
 mod dedup;
 mod retire;
 mod search;
+mod supersede_cause;
 
 pub use retire::{SupersedeActor, SupersedeTool};
 pub use search::{EmbeddingPage, HybridCandidates};
+pub use supersede_cause::SupersedeCause;
 
 /// A claim's cached `(belief, plausibility, open_world_mass)`, each NULL when
 /// never combined: what [`ClaimRepository::edge_source_interval`] returns.
@@ -1562,6 +1564,10 @@ pub const RETIRED_KIND_WITHDRAWAL: &str = "withdrawal";
 /// (`epigraph_admin_borrow_caller`, migration 440), else the session
 /// principal. No other session setting is read. The statement must update
 /// `claims` unaliased: the fragment names `claims.id`.
+///
+/// Migration 489's guard adds `retired_on_behalf_of` and `retired_provenance`
+/// (`live`) to a statement that retires a claim, on every session. A writer
+/// that has a `retired_cause` sets it beside this fragment.
 #[must_use]
 pub fn retirement_record_set_sql(kind: &str, into: &str, actor: &str) -> String {
     format!(
@@ -1576,6 +1582,8 @@ pub fn retirement_record_set_sql(kind: &str, into: &str, actor: &str) -> String 
 
 /// The SET-list fragment that CLEARS the typed retirement record, for every
 /// path that makes a retired claim current again (an un-mark, a revival).
+/// Migration 489's guard takes `retired_cause`, `retired_on_behalf_of` and
+/// `retired_provenance` away with the kind.
 pub const RETIREMENT_RECORD_CLEAR_SQL: &str =
     "retired_kind = NULL, retired_into = NULL, retired_at = NULL, retired_by = NULL";
 
