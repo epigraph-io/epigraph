@@ -294,15 +294,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ("agents.rs", "get_me", &["AgentRepository::get_by_id"]),
     // `create_agent` takes a viewer only for a find-hit's NAME: the stamped
     // disclosure (as `get_agent`) on `read_as(viewer)`. The create itself and
-    // the optional login client are the pre-existing writes on the pool,
-    // gated by `agents:write` / `claims:admin` as before.
+    // the optional login client run on one `AppState::write_as` transaction
+    // stamped from it (backlog 97ae5b9c), gated by `agents:write` /
+    // `claims:admin` as before.
     (
         "agents.rs",
         "create_agent",
         &[
             "AgentDisclosureRepository::disclosure",
-            "AgentRepository::create_or_get_declaring",
-            "OAuthClientRepository::create",
+            "AgentRepository::create_or_get_declaring_conn",
+            "OAuthClientRepository::create_conn",
         ],
     ),
     // `update_agent` takes a viewer only for the profile opt-in (migration
@@ -392,6 +393,22 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "bba_retract.rs",
         "unretract_bba",
         &["MassFunctionRepository::unretract_conn"],
+    ),
+    // write (backlog 97ae5b9c): `frames` has no owner, so the viewer is spent on
+    // the stamp of the one `AppState::write_as` transaction both calls run on.
+    (
+        "belief.rs",
+        "create_frame",
+        &[
+            "EventRepository::publish_or_log_conn",
+            "FrameRepository::create",
+        ],
+    ),
+    // write (backlog 97ae5b9c): as `create_frame`, for a context.
+    (
+        "context.rs",
+        "create_context",
+        &["ContextRepository::create"],
     ),
     // gated (parent frame) then write.
     (
@@ -577,7 +594,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "add_member",
         &[
             "CommunityRepository::add_member",
-            "EdgeRepository::create_signed",
+            "EdgeRepository::create_signed_conn",
         ],
     ),
     // ... and, when the removal applied, the delete of the community's stale
@@ -719,12 +736,11 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "cross_source.rs",
         "decide_candidate",
         &[
-            "MatchCandidateRepo::get",
-            "MatchCandidateRepo::get",
-            "MatchCandidateRepo::get",
-            "MatchCandidateRepo::new",
-            "MatchCandidateRepo::promote_if_pending",
-            "MatchCandidateRepo::reject_if_pending",
+            "MatchCandidateRepo::get_conn",
+            "MatchCandidateRepo::get_conn",
+            "MatchCandidateRepo::get_conn",
+            "MatchCandidateRepo::promote_if_pending_conn",
+            "MatchCandidateRepo::reject_if_pending_conn",
             "admin_cascade::record_deferral",
         ],
     ),
@@ -817,16 +833,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "upsert_cluster",
         &["FrameRepository::assign_claim", "FrameRepository::create"],
     ),
-    // stamped: `edges` id projections for a claim already read through the
-    // viewer (see viewer_route_table_lint.rs's note on this handler).
-    (
-        "edges.rs",
-        "claim_provenance",
-        &[
-            "sqlx::query_as(SELECT).fetch_all",
-            "sqlx::query_as(SELECT).fetch_all",
-        ],
-    ),
     // write on a transaction stamped with the caller's viewer: the endpoint
     // existence checks run on it, and the edge trigger and WITH CHECK decide
     // the write. `AgentRepository::speaks_for` is an authority check, not a
@@ -878,14 +884,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::withdraw_edge_bbas_conn",
             "WriteRecord::edge_deleted",
         ],
-    ),
-    // stamped: the claim edge naming an evidence row already read through
-    // the viewer (F-edges-unfiltered owns its predicate). The agent is the
-    // row's own signer, read with the row, not from an edge.
-    (
-        "edges.rs",
-        "get_evidence",
-        &["sqlx::query_as(SELECT).fetch_optional"],
     ),
     // write: the `edge.updated` / `edge.retired` events and the
     // `provenance_log` row are appended on the patch's transaction (backlogs
@@ -1559,7 +1557,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "deprecate_workflow",
         &[
             "ClaimRepository::deprecate_claim",
-            "EventRepository::insert",
+            "EventRepository::publish_or_log_conn",
             "WorkflowRepository::retire_if_live",
             "WorkflowRepository::retired_at_of",
             "WorkflowRepository::retired_at_of",
@@ -1579,7 +1577,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // write on a transaction stamped with the caller's viewer, after the
     // database's lineage-authority check for the caller. The lineage lock
     // (backlog bf2e9aa6) locks the parent's row and takes an advisory lock on
-    // the same stamped transaction; it returns nothing to the caller.
+    // the same stamped transaction; it returns nothing to the caller. Nor do
+    // the plan locks of the workflows the authority passes returned.
     // stamped: `WorkflowRepository::embed_opt_out_any`, one boolean about the
     // workflows the locked authority pass returned (migration 382), under the
     // `workflows` table's row security on that transaction; a row it cannot
@@ -1590,6 +1589,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::evolve_step_conn",
             "WorkflowRepository::embed_opt_out_any",
+            "WorkflowRepository::lock_plans_for_evolve",
+            "WorkflowRepository::lock_plans_for_evolve",
             "WorkflowRepository::lock_step_lineage_for_evolve",
             "record_api_lineage_writes",
             "versioning::admin_session_or_deferral",
@@ -1688,7 +1689,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "workflows.rs",
         "store_workflow",
         &[
-            "EventRepository::insert",
+            "EventRepository::publish_or_log_conn",
             "record_api_authorship",
             "record_api_embed_opt_out",
         ],
@@ -1704,9 +1705,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // stamped from this viewer, backlog f712db53), then that group's current key epoch,
     // read only after the membership check passed; the author's agent row.
     // write: everything else runs on the claim-write transaction stamped with
-    // this viewer, except the AUTHORED / HAS_TRACE / DERIVED_FROM edges and
-    // provenance row, which are raw-pool writes for a row this call created
-    // (`was_created`; ROUTE_LAYER_WRITES in viewer_route_table_lint.rs). The
+    // this viewer; the AUTHORED / HAS_TRACE / DERIVED_FROM edges and the
+    // provenance row follow on transactions of their own with the same stamp. The
     // best-effort post-commit embedding now receives the viewer
     // (`AppState::store_claim_embedding_as`, backlog 1e2315a9), so one
     // `sqlx::query(UPDATE).execute` left this list.
@@ -1718,10 +1718,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // `write_tenancy_report` reads back the row this call wrote or found on a
     // `begin_claim_write` transaction stamped with this viewer (it takes the
     // connection, not the viewer), and falls back to the declaration only when
-    // that read fails. The structural edges now run on ONE loop
-    // site each way: `create_signed` on the raw pool for a public claim (as
-    // before), `create_signed_conn` on a `begin_claim_write` transaction
-    // stamped with this viewer for a group-visible one. Backlog 900c2cb0
+    // that read fails. The structural edges run at ONE loop
+    // site, `create_signed_conn` on a `begin_claim_write` transaction stamped
+    // with this viewer (backlog 97ae5b9c). Backlog 900c2cb0
     // retired the `fully_private` create tier, and with it the sealed
     // submit's membership read, its epoch read and its `claim_encryption`
     // insert.
@@ -1734,7 +1733,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::lock_content_hash_agent",
             "ClaimRepository::resolve_write_decl",
             "ClaimRepository::write_tenancy_report",
-            "EdgeRepository::create_signed",
             "EdgeRepository::create_signed_conn",
             "Viewer::resolve",
             "db_pool.acquire",

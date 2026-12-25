@@ -141,7 +141,7 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     // `embedding_declined`, `get_claim_text`, `generate_and_store`.
     (
         "crates/epigraph-api/src/embedding_restore.rs",
-        "unscoped_for_maintenance(",
+        "maintenance_session(",
         4,
     ),
 ];

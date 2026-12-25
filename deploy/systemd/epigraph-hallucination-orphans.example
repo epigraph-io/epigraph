@@ -1,0 +1,48 @@
+#!/bin/sh
+# Write the `epigraph-operator hallucination-screen orphans` report to a
+# private folder, one file per run date: orphans-<YYYY-MM-DD>.json (UTC).
+#
+# A TEMPLATE: install it by hand, mode 0755, as
+# /usr/local/bin/epigraph-hallucination-orphans (docs/deploy.md, step 10). Run
+# by epigraph-hallucination-orphans.service.
+#
+#   EPIGRAPH_SCREEN_VIEWER      the agent whose read scope the screen applies
+#   EPIGRAPH_SCREEN_OUTPUT_DIR  an existing folder with no group or other access
+#   EPIGRAPH_OPERATOR_BIN       default /usr/local/bin/epigraph-operator
+#
+# The date is in the file name only. The report's own `run_date` is a label the
+# screen copies from its command line, so it is passed as one fixed value:
+# otherwise two runs on an unchanged corpus would differ in it. An edge whose
+# validity window closes between two runs still changes the report.
+#
+# The report quotes claims the viewer may read, private ones included.
+set -eu
+umask 077
+
+fail() {
+    echo "epigraph-hallucination-orphans: $*" >&2
+    exit 1
+}
+
+viewer=${EPIGRAPH_SCREEN_VIEWER:-}
+dir=${EPIGRAPH_SCREEN_OUTPUT_DIR:-}
+operator=${EPIGRAPH_OPERATOR_BIN:-/usr/local/bin/epigraph-operator}
+[ -n "$viewer" ] || fail "EPIGRAPH_SCREEN_VIEWER is not set"
+[ -n "$dir" ] || fail "EPIGRAPH_SCREEN_OUTPUT_DIR is not set"
+[ -d "$dir" ] || fail "the output folder does not exist"
+mode=$(stat -L -c %a -- "$dir") || fail "cannot read the output folder's mode"
+case $mode in
+*00) ;;
+*) fail "the output folder is open to group or others (mode $mode)" ;;
+esac
+
+out=$dir/orphans-$(date -u +%Y-%m-%d).json
+# In the same folder, so the rename is atomic: a failed run leaves no partial
+# report and does not touch an earlier one.
+tmp=$(mktemp "$dir/.orphans.XXXXXX") || fail "cannot write to the output folder"
+trap 'rm -f -- "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+"$operator" hallucination-screen orphans --viewer "$viewer" --run-date 1970-01-01 >"$tmp" ||
+    fail "the screen failed; no report written"
+[ -s "$tmp" ] || fail "the screen printed nothing; no report written"
+mv -f -- "$tmp" "$out"

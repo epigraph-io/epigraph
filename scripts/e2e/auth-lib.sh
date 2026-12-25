@@ -19,7 +19,8 @@
 #                      definer), the caller every write arm acts as; agents
 #                      survive TRUNCATE, so each run makes a new one.
 #   E2E_WRITER_GROUP   that personal group.
-#   E2E_WRITER_BEARER  a claims:read,claims:write bearer for E2E_WRITER.
+#   E2E_WRITER_BEARER  a claims:read,claims:write,edges:write,evidence:write
+#                      bearer for E2E_WRITER.
 #   E2E_AUTH           curl arguments carrying that bearer (an array).
 # and provides:
 #   e2e_mint <sub> <agent> <scopes> [client_type]   a bearer under the secret,
@@ -76,7 +77,7 @@ e2e_auth_init() {  # <label>
   E2E_WRITER_GROUP=$(q "SELECT id FROM groups WHERE did_key = 'did:epigraph:personal:$E2E_WRITER'")
   [ -n "$E2E_WRITER" ] && [ -n "$E2E_WRITER_GROUP" ] \
     || { echo "FAIL: could not seed the writer agent and its personal group" >&2; exit 1; }
-  E2E_WRITER_BEARER="$(e2e_mint "$(q "SELECT gen_random_uuid()")" "$E2E_WRITER" claims:read,claims:write)"
+  E2E_WRITER_BEARER="$(e2e_mint "$(q "SELECT gen_random_uuid()")" "$E2E_WRITER" claims:read,claims:write,edges:write,evidence:write)"
   E2E_AUTH=(-H "Authorization: Bearer $E2E_WRITER_BEARER")
   echo "### listener: --jwt-secret (per-run secret); writer agent=$E2E_WRITER group=$E2E_WRITER_GROUP"
 }

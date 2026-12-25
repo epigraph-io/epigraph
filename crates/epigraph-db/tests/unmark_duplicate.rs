@@ -25,7 +25,7 @@ fn csv(ids: &[Uuid]) -> String {
 }
 
 /// The bypass viewer a privileged (harness superuser) session acts with.
-async fn bypass_viewer(pool: &PgPool) -> Viewer {
+async fn bypass_viewer(pool: &PgPool) -> fixture::BypassViewer {
     fixture::bypass(pool).await.1
 }
 
@@ -267,7 +267,7 @@ async fn mark_then_unmark_restores_every_row_the_dedup_touched(pool: PgPool) {
 
     let (unmarked, reversal) = ClaimRepository::unmark_duplicate_with_reversal_conn(
         &mut conn,
-        &bypass_viewer(&pool).await,
+        &*bypass_viewer(&pool).await,
         ClaimId::from_uuid(dup),
         &repair.revert,
     )
@@ -313,7 +313,7 @@ async fn mark_then_unmark_restores_every_row_the_dedup_touched(pool: PgPool) {
     // And the first mark's record no longer matches the duplicate.
     let err = ClaimRepository::unmark_duplicate_with_reversal_conn(
         &mut conn,
-        &bypass_viewer(&pool).await,
+        &*bypass_viewer(&pool).await,
         ClaimId::from_uuid(dup),
         &repair.revert,
     )
@@ -370,7 +370,7 @@ async fn unmark_refuses_a_claim_no_dedup_marked(pool: PgPool) {
     for (what, id) in [("a current claim", current), ("a consolidated source", s1)] {
         let err = ClaimRepository::unmark_duplicate_act_conn(
             &mut conn,
-            &bypass_viewer(&pool).await,
+            &*bypass_viewer(&pool).await,
             ClaimId::from_uuid(id),
         )
         .await
@@ -521,7 +521,7 @@ async fn unmark_does_not_resurrect_an_edge_retracted_again_after_the_mark(pool: 
 
     let (_, reversal) = ClaimRepository::unmark_duplicate_with_reversal_conn(
         &mut conn,
-        &bypass_viewer(&pool).await,
+        &*bypass_viewer(&pool).await,
         ClaimId::from_uuid(dup),
         &repair.revert,
     )
@@ -605,7 +605,7 @@ async fn a_chain_of_dedups_unmarks_in_reverse_order(pool: PgPool) {
 
     let err = ClaimRepository::unmark_duplicate_with_reversal_conn(
         &mut conn,
-        &bypass_viewer(&pool).await,
+        &*bypass_viewer(&pool).await,
         ClaimId::from_uuid(d1),
         &r1.revert,
     )
@@ -615,7 +615,7 @@ async fn a_chain_of_dedups_unmarks_in_reverse_order(pool: PgPool) {
 
     ClaimRepository::unmark_duplicate_with_reversal_conn(
         &mut conn,
-        &bypass_viewer(&pool).await,
+        &*bypass_viewer(&pool).await,
         ClaimId::from_uuid(c1),
         &r2.revert,
     )
@@ -623,7 +623,7 @@ async fn a_chain_of_dedups_unmarks_in_reverse_order(pool: PgPool) {
     .expect("un-mark c1");
     let (_, reversal) = ClaimRepository::unmark_duplicate_with_reversal_conn(
         &mut conn,
-        &bypass_viewer(&pool).await,
+        &*bypass_viewer(&pool).await,
         ClaimId::from_uuid(d1),
         &r1.revert,
     )
@@ -713,7 +713,7 @@ async fn unmark(
     let mut conn = pool.acquire().await.expect("acquire");
     ClaimRepository::unmark_duplicate_with_reversal_conn(
         &mut conn,
-        &bypass_viewer(pool).await,
+        &*bypass_viewer(pool).await,
         ClaimId::from_uuid(dup),
         record,
     )
@@ -935,7 +935,7 @@ async fn unmark_refuses_a_plain_same_as_and_an_unknown_claim(pool: PgPool) {
     let mut conn = pool.acquire().await.expect("acquire");
     let err = ClaimRepository::unmark_duplicate_act_conn(
         &mut conn,
-        &bypass_viewer(&pool).await,
+        &*bypass_viewer(&pool).await,
         ClaimId::from_uuid(retired),
     )
     .await
@@ -946,7 +946,7 @@ async fn unmark_refuses_a_plain_same_as_and_an_unknown_claim(pool: PgPool) {
     );
     let err = ClaimRepository::unmark_duplicate_act_conn(
         &mut conn,
-        &bypass_viewer(&pool).await,
+        &*bypass_viewer(&pool).await,
         ClaimId::from_uuid(Uuid::new_v4()),
     )
     .await
@@ -1898,7 +1898,7 @@ async fn settling_a_declared_edge_is_bound_by_the_viewer(pool: PgPool) {
     let theirs = Viewer::resolve(&pool, kk).await.expect("K's viewer");
     let own = Viewer::resolve(&pool, hh).await.expect("H's viewer");
 
-    for v in [&bypass, &own, &theirs] {
+    for v in [&*bypass, &own, &theirs] {
         assert!(!edge.settle(conn, v, &[h]).await.expect("already stands"));
     }
     // The connection is the harness superuser's: only the viewer can refuse.

@@ -19,7 +19,8 @@
 //!   `revoke-team-authority-reader`, `grant-client-scope`,
 //!   `revoke-client-scope`, `grant-authority-scope`,
 //!   `revoke-authority-scope`, `list-dcr-clients`, `sweep-dcr-clients`,
-//!   `reprovision-write-scopes`;
+//!   `reprovision-write-scopes`, `reown-oauth-clients` (and its `--reverse`);
+//! * prompt history, set once with no reverse: `backfill-snapshot-groups`;
 //! * custody, ownership and restriction: `custodial-supersede`,
 //!   `reown-claims`, `reown-linked`, `restrict-claims`, `regroup-claims`,
 //!   `reown-workflows`, `hide-evidence`, `set-workflow-submitter`,
@@ -33,6 +34,7 @@
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
 //!   `reown-workflow-edges` / `reverse-workflow-edges`,
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
+//!   `retire-repeated-edges` / `reverse-repeated-edges`,
 //!   `split-paper` / `reverse-split-paper`,
 //!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
 //!   `scope-authors` / `reverse-scope-authors`,
@@ -74,9 +76,11 @@
 //! committed and recorded. Their dry run exits 0 and prints what it holds.
 //! `reverse-ingest-markers`, `reverse-retirement-types`,
 //! `reverse-evidence-edges`, `reverse-reciprocal-edges`,
-//! `reverse-merge-papers` and `reverse-scope-authors` exit 3, dry run or not,
+//! `reverse-repeated-edges`, `reverse-merge-papers` and
+//! `reverse-scope-authors` exit 3, dry run or not,
 //! when a recorded row was held, kept or no longer matched. A row an earlier reversal of the same manifest
 //! put back no longer matches either, so a repeated reversal exits 3.
+//! `retire-repeated-edges --apply` exits 3 when a listed edge was left in force.
 //! `scope-authors --apply` and `reverse-scope-authors` also exit 3 when an edge
 //! joins a node of the run to a row outside the group (an ingest in flight).
 //! `arm-operator-binding --apply` exits 1 when the census of unbound
@@ -97,6 +101,9 @@
 //! to retire, usually a mistyped id); a link already retired exits 0.
 //! `reprovision-write-scopes --reverse` exits 3 when it held at least one
 //! client or chain (changed since the run) or a client no longer exists.
+//! `reown-oauth-clients` and `backfill-snapshot-groups` exit 3 when they refused
+//! a listed line (nothing is written then, even under `--apply`), and
+//! `reown-oauth-clients --reverse` when it held a client.
 //! `set-default-group` exits 1 when `--operator` is not a registered live
 //! human operator, or the definer refused an agent (REFUSED: not the
 //! operator's live-linked agent, or a team the agent may not write); nothing
@@ -252,6 +259,14 @@
 //!         [--apply --confirm-count N --manifest-out rws-1.jsonl]
 //!     epigraph-operator reprovision-write-scopes --reverse --manifest rws-1.jsonl --reason TEXT \
 //!         [--apply]
+//!     epigraph-operator reown-oauth-clients --clients-file clients.txt --owner <uuid> \
+//!         --reason TEXT [--apply --confirm-count N --confirm-plan D \
+//!         --manifest-out owners-1.jsonl]
+//!     epigraph-operator reown-oauth-clients --reverse --manifest owners-1.jsonl --reason TEXT \
+//!         [--apply]
+//!     epigraph-operator backfill-snapshot-groups --list snapshots.tsv --reason TEXT \
+//!         [--allow-group-mismatch] [--allow-unreadable] \
+//!         [--apply --confirm-count N --confirm-plan D --manifest-out snapshots-1.jsonl]
 //!     epigraph-operator approve-client (--client <uuid> | --client-id <string>) \
 //!         --scope S [--scope S ...] [--approved-by <uuid>] [--owner <uuid>] --reason TEXT [--apply]
 //!         (--owner is required for an agent client and refused otherwise: migration 348)
@@ -312,10 +327,12 @@ use epigraph_cli::operator::{
     evidence_strip, factor_audit, frame_belief_profile, group_role, hallucination_screen,
     hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_papers,
     paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
-    reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
-    scope_authors, split_paper, split_plans, system_agent, team_authority_reader, team_group,
-    type_retirements, withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
+    reown_seed, reown_workflows, repeated_edges, restrict, retire_link, reverse, role_agent,
+    role_restore, scope_authors, split_paper, split_plans, system_agent, team_authority_reader,
+    team_group, type_retirements, withdraw_claims, workflow_edges, workflow_submitter,
+    write_scopes,
 };
+use epigraph_cli::operator::{backfill_snapshot_groups, reown_oauth_clients};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -2073,6 +2090,88 @@ enum Command {
         #[arg(long, requires = "reverse")]
         manifest: Option<PathBuf>,
     },
+    /// Name another owner for listed ACTIVE agent OAuth clients.
+    /// The owner must be another, active client, as at approval. One listed id
+    /// that breaks a rule stops the whole run (exit 3). Dry run (default) rolls
+    /// back and prints old and new owner, and whether each client was
+    /// self-registered or created with an owner. A change that would close an
+    /// ownership cycle is refused. Nothing is revoked: an access token already
+    /// minted names the old owner until it expires (at most 15 minutes for an
+    /// agent client). `--reverse --manifest F` restores the recorded
+    /// owners (exit 3: a client changed since and was held).
+    ReownOauthClients {
+        /// `oauth_clients.id`s, one per line (`#` comments allowed).
+        #[arg(long, required_unless_present = "reverse", conflicts_with = "reverse")]
+        clients_file: Option<PathBuf>,
+        /// The `oauth_clients.id` that answers for the listed agents.
+        #[arg(long, required_unless_present = "reverse", conflicts_with = "reverse")]
+        owner: Option<Uuid>,
+        /// Recorded in the audit row and the manifest.
+        #[arg(long)]
+        reason: String,
+        /// Commit. A forward run needs `--confirm-count` and `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under a forward `--apply`, the dry run's count, repeated back.
+        #[arg(long, conflicts_with = "reverse")]
+        confirm_count: Option<usize>,
+        /// Under a forward `--apply`, the dry run's digest of every old and new
+        /// owner, repeated back.
+        #[arg(long, conflicts_with = "reverse")]
+        confirm_plan: Option<String>,
+        /// Under a forward `--apply`, the undo manifest to write (must not exist).
+        #[arg(long, conflicts_with = "reverse")]
+        manifest_out: Option<PathBuf>,
+        /// Undo a run from its manifest instead (`--manifest`).
+        #[arg(long, requires = "manifest")]
+        reverse: bool,
+        /// The run's manifest, for `--reverse`.
+        #[arg(long, requires = "reverse")]
+        manifest: Option<PathBuf>,
+    },
+    /// Record the group of listed prompt snapshots that name none. THIS CANNOT
+    /// BE UNDONE: a recorded group can never be changed or cleared (migration
+    /// 388), and no reverse verb exists. The agent's operator can read the
+    /// snapshot from then on if that person writes the group. A snapshot that
+    /// already has a group is reported and never changed; one the list does
+    /// not cover stays readable by admins only and is listed. A line that
+    /// differs from a group recorded for the same folder under any agent, or
+    /// from another line of the list for that folder, or whose snapshots the
+    /// agent's operator could not read, is refused unless the matching
+    /// `--allow-` flag is given. One line that cannot be applied stops the
+    /// whole run (exit 3). Dry run (default) rolls back.
+    BackfillSnapshotGroups {
+        /// Tab-separated lines `agent<TAB>folder<TAB>group` (two uuids and the
+        /// snapshot's exact folder name; `#` comments allowed).
+        #[arg(long)]
+        list: PathBuf,
+        /// Recorded in the audit row and the manifest.
+        #[arg(long)]
+        reason: String,
+        /// Commit; needs `--confirm-count` and `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's snapshot count, repeated back.
+        #[arg(long)]
+        confirm_count: Option<usize>,
+        /// Under `--apply`, the dry run's digest of the snapshots, their
+        /// groups, their readers and the folders' other groups, repeated back.
+        #[arg(long)]
+        confirm_plan: Option<String>,
+        /// Under `--apply`, where to write the record of what was set (must
+        /// not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Accept a line whose folder has another group, recorded under any
+        /// agent or given by another line. Recorded in the audit row.
+        #[arg(long)]
+        allow_group_mismatch: bool,
+        /// Accept a line whose snapshots only admins would read: the agent has
+        /// no human operator, or that person does not write the group. Recorded
+        /// in the audit row.
+        #[arg(long)]
+        allow_unreadable: bool,
+    },
     /// Arm migration 128's admin-scope switch: from then on every mint strips
     /// the admin-only scopes and every path that hands scopes out refuses
     /// them. Audited. Without `--apply`, the change is rolled back.
@@ -2219,6 +2318,71 @@ enum Command {
     /// runs between the recorded endpoints and carries the exact `valid_to`
     /// the run left. Dry run rolls back.
     ReverseReciprocalEdges {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, every batch is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for each batch.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Retire every in-force edge that repeats another in-force edge of the
+    /// same source, target and relationship, keeping one (backlog 54ae8f50).
+    /// A row that says anything the kept row does not (another ingest,
+    /// position, pipeline, rationale, reader or signer) stays in force and is
+    /// listed with the reason; a repeat that keys a live BBA is held. Dry run
+    /// (default) is read-only and writes the repeats' ids to `--list-out`;
+    /// `--apply` retires the ids of `--list`. Nothing is deleted. Before the
+    /// first `--apply`, every binary that writes edges (API, MCP, ingest) must
+    /// run this build or a later one: an older one does not record a fact again
+    /// once a row of it is retired. Run it when supersessions are quiet: both
+    /// lock the same edges. Exit 2 means the run stopped at a failed batch,
+    /// which the output names; the batches before it stand. Take a new dry run
+    /// and apply its list with a new manifest; keep both manifests. Reversed by
+    /// `reverse-repeated-edges --manifest`.
+    RetireRepeatedEdges {
+        /// A relationship, exactly as stored (repeatable): authored, AUTHORED,
+        /// asserts, ingested_claim, processed_by, cites, qualifies, supports
+        /// or decomposes_to.
+        #[arg(long = "relationship", required = true)]
+        relationships: Vec<String>,
+        /// Dry run: write the repeats' edge ids, one per line, to this new file.
+        #[arg(long)]
+        list_out: Option<PathBuf>,
+        /// Under `--apply`, the reviewed list: only these edges are retired.
+        #[arg(long)]
+        list: Option<PathBuf>,
+        /// Retire. Without it, the census only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the number of ids in `--list`.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist; nor may
+        /// `<file>.claims`, the touched claims). Required under `--apply`.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit rows). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Edges per transaction.
+        #[arg(long, default_value_t = 200)]
+        batch_size: usize,
+        /// `lock_timeout` for each batch (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the read-only census.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
+    },
+    /// Reverse a `retire-repeated-edges` run from its manifest: put back in
+    /// force exactly the edges it retired, each only while it carries the
+    /// exact `valid_to` the run left. A repeat whose kept edge was withdrawn
+    /// since is held; one restored on a claim that is no longer current is
+    /// listed. Dry run rolls back.
+    ReverseRepeatedEdges {
         /// The run's manifest.
         #[arg(long)]
         manifest: PathBuf,
@@ -3335,6 +3499,57 @@ async fn main_inner() -> anyhow::Result<i32> {
     } else {
         None
     };
+    let reown_clients_opts = if let Command::ReownOauthClients {
+        clients_file: Some(file),
+        owner: Some(owner),
+        reason,
+        apply,
+        confirm_count,
+        confirm_plan,
+        manifest_out,
+        ..
+    } = &cli.command
+    {
+        let o = reown_oauth_clients::Options {
+            clients: operator::read_ids_file(file)?,
+            owner: *owner,
+            reason: reason.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            confirm_plan: confirm_plan.clone(),
+            manifest_out: manifest_out.clone(),
+        };
+        reown_oauth_clients::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    let snapshot_groups_opts = if let Command::BackfillSnapshotGroups {
+        list,
+        reason,
+        apply,
+        confirm_count,
+        confirm_plan,
+        manifest_out,
+        allow_group_mismatch,
+        allow_unreadable,
+    } = &cli.command
+    {
+        let o = backfill_snapshot_groups::Options {
+            entries: backfill_snapshot_groups::read_list(list)?,
+            reason: reason.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            confirm_plan: confirm_plan.clone(),
+            manifest_out: manifest_out.clone(),
+            allow_group_mismatch: *allow_group_mismatch,
+            allow_unreadable: *allow_unreadable,
+        };
+        o.validate()?;
+        Some(o)
+    } else {
+        None
+    };
     // Refuse a non-admin-only scope before any connection is made.
     if let Command::GrantClientScope(a) | Command::RevokeClientScope(a) = &cli.command {
         client_scope::validate_scope(&a.scope)?;
@@ -3802,6 +4017,36 @@ async fn main_inner() -> anyhow::Result<i32> {
             statement_timeout: statement_timeout.clone(),
         };
         reciprocal_edges::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    let repeated_opts = if let Command::RetireRepeatedEdges {
+        relationships,
+        list_out,
+        list,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        batch_size,
+        lock_timeout,
+        statement_timeout,
+    } = &cli.command
+    {
+        let o = repeated_edges::Options {
+            relationships: relationships.clone(),
+            list_out: list_out.clone(),
+            list: list.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            batch_size: *batch_size,
+            lock_timeout: lock_timeout.clone(),
+            statement_timeout: statement_timeout.clone(),
+        };
+        repeated_edges::validate(&o)?;
         Some(o)
     } else {
         None
@@ -5600,6 +5845,40 @@ async fn main_inner() -> anyhow::Result<i32> {
             }
             Ok(0)
         }
+        Command::ReownOauthClients {
+            reverse: true,
+            manifest,
+            reason,
+            apply,
+            ..
+        } => {
+            let manifest = manifest.expect("clap: --reverse requires --manifest");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let o =
+                reown_oauth_clients::reverse(&mut conn, &manifest, &reason, apply, &who).await?;
+            for line in reown_oauth_clients::describe_reverse(&o) {
+                println!("{line}");
+            }
+            Ok(o.exit_code())
+        }
+        Command::ReownOauthClients { .. } => {
+            let opts = reown_clients_opts.expect("built above");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let o = reown_oauth_clients::run(&mut conn, &opts, &who).await?;
+            for line in reown_oauth_clients::describe(&o) {
+                println!("{line}");
+            }
+            Ok(o.exit_code())
+        }
+        Command::BackfillSnapshotGroups { .. } => {
+            let opts = snapshot_groups_opts.expect("built above");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let o = backfill_snapshot_groups::run(&mut conn, &opts, &who).await?;
+            for line in backfill_snapshot_groups::describe(&o) {
+                println!("{line}");
+            }
+            Ok(o.exit_code())
+        }
         Command::ListDcrClients { older_than_hours } => {
             let rows = dcr_sweep::census(&mut conn, older_than_hours).await?;
             if rows.is_empty() {
@@ -5753,6 +6032,27 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout,
         } => {
             let r = reciprocal_edges::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(r.exit_code())
+        }
+        Command::RetireRepeatedEdges { .. } => {
+            let opts = repeated_opts.expect("built above");
+            let r = repeated_edges::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(r.exit_code())
+        }
+        Command::ReverseRepeatedEdges {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            let r = repeated_edges::reverse(
                 &mut conn,
                 &manifest,
                 apply,

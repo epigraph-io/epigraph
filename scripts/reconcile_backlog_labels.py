@@ -7,6 +7,25 @@ RECON_WINDOW_DAYS that mention the backlog UUID. PATCHes unambiguous matches.
 Ambiguous matches are appended to docs/superpowers/reports/reconciler-needs-review.log
 for human triage.
 
+A match is unambiguous when exactly one [resolved] claim names the item, that
+claim STATES that it resolves it (`match_resolutions`: a plain "Resolves <id>."
+is the whole claim), and no other open item shares the 8-character prefix it
+used. An item named near a resolution word in any other wording, or beside any
+other sentence, goes to review and is never patched.
+
+A resolution claim that is no longer current (retracted, replaced) is ignored.
+Two kinds of named item always go to review:
+
+- An item that is itself no longer current. The log line gives how it was
+  retired and the open item it leads to, if there is one.
+- An item that changed after the resolution claim was written. Taking the
+  `resolved` label off by hand is such a change, and no API route tells it from
+  another one (a belief update, a theme assignment), so an item someone may have
+  reopened is not closed again on the same claim.
+
+An item that already has the `resolved` label when it is read again was closed
+during the run: it is neither patched, logged nor counted.
+
 Output, last line: `Reconciler: patched=N needs_review=M apply=<bool>`.
 
 - Dry run (default): N is the number of unambiguous matches an `--apply`
@@ -62,13 +81,86 @@ AUTH_HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 # claim was written between two page reads (backlog b444e39f).
 NEXT_CURSOR_HEADER = "x-next-cursor"
 
-# Shared with cleanup_backlog_labels.py — same convention.
+_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?"
+# A MENTION: an id within ~40 characters after a resolution word. It says the
+# claim is about the item, not that the item is done: "Does not resolve <id>"
+# and "fixes the parser; the rest is filed as <id>" match too. So a mention
+# alone only sends the item to review. Shared with cleanup_backlog_labels.py.
 KEYWORD_RE = re.compile(
-    r"\b(?:resolves?|supersedes?|closes?|fixes?)\b[^\n]{0,40}?"
-    r"\b([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)\b",
+    r"\b(?:resolv(?:es?|ed|ing)|supersed(?:es?|ed|ing)|clos(?:es?|ed|ing)|fix(?:es|ed|ing)?)\b"
+    rf"[\s\S]{{0,40}}?\b({_ID})\b",
     re.IGNORECASE,
 )
+# The next id of a list that starts with a mention: "Resolves <id>, <id> and <id>".
+LISTED_RE = re.compile(
+    r"(?:[\s,/&+;:*_`#()\[\]-]"
+    r"|\b(?:and|or|plus|also|the|open|backlog|items?|claims?|issues?|bugs?)\b)+"
+    rf"\b({_ID})\b",
+    re.IGNORECASE,
+)
+_CHANGE = r"(?:(?i:PR|pull[ \t]request)[ \t]*#?\d+|\#\d+|(?i:commit)[ \t]+[0-9a-f]{7,40})"
+# A STATEMENT that the item is resolved is the WHOLE claim (`fullmatch`): the
+# resolution word, the id on the same line with at most markup or words like
+# "backlog item" between, then at most the change that did it ("(PR #12)", "in
+# PR 12", "in commit <sha>"), a word for done (": done") and a full stop. This is
+# an allow-list: any other text may qualify the statement, in the same sentence
+# ("<id>'s parser half", "<id>: step 1 of 3") or in one beside it ("Awaiting
+# merge."), so the id is then only a mention. The runs of markup after the id are
+# bounded: next to each other, unbounded ones take quadratic time on a long run.
+STATEMENT_RE = re.compile(
+    r"[\s*_#]*(?i:resolves|supersedes|closes|fixes)"
+    r"[ \t:*_`#(\[]+(?:(?i:the|open|backlog|item|claim|issue|bug)[ \t:*_`#(\[]+){0,4}"
+    rf"(?P<id>(?i:{_ID}))\b[*_`)\]]{{0,8}}"
+    rf"(?:[ \t]+(?:\({_CHANGE}\)|(?i:in|by|via)[ \t]+{_CHANGE}))?"
+    r"(?:[ \t]*:[ \t]*(?i:done|fixed|completed?|merged|implemented|shipped)\b)?"
+    r"[*_`]{0,8}(?:[.!][*_`]{0,8})?\s*"
+)
 RECON_WINDOW_DAYS = int(os.environ.get("RECON_WINDOW_DAYS", "7"))
+
+
+def match_resolutions(
+    open_backlog: list[dict], resolved: list[dict]
+) -> tuple[dict[str, list[dict]], set[str]]:
+    """Which [resolved] claims name which open backlog items, and how.
+
+    Returns `(matches, unclear)`: the resolved claims naming each backlog id,
+    and the backlog ids with at least one mention that is not a statement that
+    the item is resolved. An `unclear` item must not be closed automatically,
+    even when another mention of it is a plain statement. A resolved claim that
+    is no longer current says nothing. Shared with cleanup_backlog_labels.py.
+    """
+    by_full = {bc["id"].lower(): bc for bc in open_backlog}
+    by_prefix: dict[str, list[dict]] = {}
+    for bc in open_backlog:
+        by_prefix.setdefault(bc["id"][:8].lower(), []).append(bc)
+
+    matches: dict[str, list[dict]] = {}
+    unclear: set[str] = set()
+    for rc in resolved:
+        if not rc.get("is_current", True):
+            continue
+        text = rc["content"]
+        found = {}  # position of an id in the text -> the id
+        for m in KEYWORD_RE.finditer(text):
+            while m:
+                found[m.start(1)] = m.group(1).lower()
+                m = LISTED_RE.match(text, m.end())
+        statement = STATEMENT_RE.fullmatch(text)
+        stated_at = statement.start("id") if statement else None
+        if statement:
+            found[stated_at] = statement.group("id").lower()
+        for pos, token in found.items():
+            if len(token) == 36:
+                named = [by_full[token]] if token in by_full else []
+            else:
+                named = by_prefix.get(token, [])
+            for bc in named:
+                claims = matches.setdefault(bc["id"], [])
+                if not any(c is rc for c in claims):
+                    claims.append(rc)
+                if pos != stated_at:
+                    unclear.add(bc["id"])
+    return matches, unclear
 
 
 def page_claims(base_url: str, labels: list[str], exclude: list[str]) -> list[dict]:
@@ -139,6 +231,63 @@ def patch_labels(base_url: str, claim_id: str, add: list[str]) -> dict:
     return r.json()
 
 
+def fetch_claim(base_url: str, claim_id: str) -> dict:
+    r = httpx.get(
+        f"{base_url}/api/v1/claims/{claim_id}",
+        headers=AUTH_HEADERS,
+        timeout=30,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def parse_time(value: str) -> datetime.datetime:
+    return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+# `changed_since`'s reason for an item closed since the open items were listed.
+ALREADY_RESOLVED = "already labelled resolved"
+
+
+def changed_since(base_url: str, item: dict, resolution: dict) -> str | None:
+    """Why `item` must not be closed on `resolution` although it states it, or None.
+
+    Any change to the item's row after the resolution claim was written may be
+    somebody reopening it: every update moves `updated_at`, and the API keeps no
+    history of label edits. An item that cannot be read is not closed either.
+    """
+    try:
+        row = fetch_claim(base_url, item["id"])
+    except httpx.HTTPError as e:
+        return f"item not read: {e}"
+    if "resolved" in (row.get("labels") or []):
+        return ALREADY_RESOLVED
+    updated = row.get("updated_at")
+    if not updated:
+        return "item has no updated_at"
+    if parse_time(updated) > parse_time(resolution["created_at"]):
+        return f"item changed at {updated}, after the resolution claim; it may have been reopened"
+    return None
+
+
+def open_successor(base_url: str, retirement: dict, open_ids: set[str]) -> str | None:
+    """The open, current backlog item a retired one leads to, or None.
+
+    Follows `retired_into` through later retirements. `open_ids` are the ids of
+    the open backlog items that are current."""
+    seen: set[str] = set()
+    into = retirement.get("retired_into")
+    while into and into not in seen:
+        if into in open_ids:
+            return into
+        seen.add(into)
+        try:
+            into = (fetch_claim(base_url, into).get("retirement") or {}).get("retired_into")
+        except httpx.HTTPError:
+            return None
+    return None
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     # Default DRY-RUN. Cron entry MUST pass --apply explicitly.
@@ -148,7 +297,6 @@ def main() -> int:
 
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=RECON_WINDOW_DAYS)
     open_backlog = page_claims(args.base_url, ["backlog"], ["resolved"])
-    backlog_by_full = {bc["id"].lower(): bc for bc in open_backlog}
     backlog_by_prefix: dict[str, list[dict]] = {}
     for bc in open_backlog:
         backlog_by_prefix.setdefault(bc["id"][:8].lower(), []).append(bc)
@@ -157,24 +305,11 @@ def main() -> int:
     resolved_page = page_claims(args.base_url, ["resolved"], [])
     resolved_recent = [
         rc for rc in resolved_page
-        if datetime.datetime.fromisoformat(rc["created_at"].replace("Z", "+00:00")) >= cutoff
+        if parse_time(rc["created_at"]) >= cutoff
     ]
 
-    matches_for_backlog: dict[str, list[dict]] = {}
-    for rc in resolved_recent:
-        seen_in_this_rc: set[str] = set()
-        for m in KEYWORD_RE.finditer(rc["content"]):
-            token = m.group(1).lower()
-            candidates: list[dict] = []
-            if len(token) == 36 and token in backlog_by_full:
-                candidates = [backlog_by_full[token]]
-            elif len(token) == 8:
-                candidates = backlog_by_prefix.get(token, [])
-            for bc in candidates:
-                if bc["id"] in seen_in_this_rc:
-                    continue
-                seen_in_this_rc.add(bc["id"])
-                matches_for_backlog.setdefault(bc["id"], []).append(rc)
+    matches_for_backlog, unclear = match_resolutions(open_backlog, resolved_recent)
+    open_ids = {bc["id"] for bc in open_backlog if bc.get("is_current", True)}
 
     log_path = Path("docs/superpowers/reports/reconciler-needs-review.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,7 +324,26 @@ def main() -> int:
         prefix_ambiguous = len(prefix_peers) > 1
         if not matches:
             continue
-        if len(matches) == 1 and not prefix_ambiguous:
+        close = len(matches) == 1 and not prefix_ambiguous and bc["id"] not in unclear
+        note = ""
+        if not bc.get("is_current", True):
+            close = False
+            try:
+                retirement = fetch_claim(args.base_url, bc["id"]).get("retirement") or {}
+                note = (
+                    f" not_current={retirement.get('kind', 'no_record')}"
+                    f" open_successor={open_successor(args.base_url, retirement, open_ids)}"
+                )
+            except httpx.HTTPError as e:
+                note = f" not_current=not_read ({e})"
+        elif close:
+            reason = changed_since(args.base_url, bc, matches[0])
+            if reason == ALREADY_RESOLVED:
+                continue
+            if reason:
+                close = False
+                note = f" ({reason})"
+        if close:
             if args.apply:
                 try:
                     patch_labels(args.base_url, bc["id"], ["resolved"])
@@ -204,7 +358,8 @@ def main() -> int:
             with log_path.open("a") as f:
                 f.write(
                     f"{datetime.datetime.utcnow().isoformat()} AMBIGUOUS {bc['id']} "
-                    f"matches={[m['id'] for m in matches]} prefix_peers={len(prefix_peers)}\n"
+                    f"matches={[m['id'] for m in matches]} prefix_peers={len(prefix_peers)} "
+                    f"states_resolution={bc['id'] not in unclear}{note}\n"
                 )
             review += 1
 

@@ -1130,8 +1130,9 @@ async fn verify_covers_the_086_read_definer_once_its_migration_is_applied(pool: 
 /// was supposed to be permissive turns out to be fatal on the one day it runs.
 ///
 /// The fixture reproduces that state by DROPPING the function, which is exactly
-/// what a pre-086 database looks like to this gate. It deliberately does NOT
-/// touch `_sqlx_migrations`: the gate reads `pg_proc`, and
+/// what a pre-086 database looks like to this gate, and by deleting the version
+/// row: with 086 still recorded as applied, the missing function is a failure,
+/// which the first half pins.
 /// [`verify_still_checks_the_086_definer_when_its_migration_row_is_missing`]
 /// below pins the fact that bookkeeping alone can no longer switch it off.
 ///
@@ -1151,6 +1152,22 @@ async fn verify_skips_the_086_definer_and_still_passes_before_that_migration_app
         .execute(&pool)
         .await
         .expect("drop the 086 read definer");
+
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(
+        code, 1,
+        "086 is recorded as applied, so its missing function is a failure; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "FAIL: SECURITY DEFINER function public.epigraph_claim_tenancy_by_ids does not exist"
+        ),
+        "and verify must name it; stderr:\n{stderr}"
+    );
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 86")
+        .execute(&pool)
+        .await
+        .expect("remove the 086 bookkeeping row");
 
     let (code, stderr) = run_backfill(&pool, &["verify"]).await;
     assert_eq!(
@@ -1385,6 +1402,154 @@ async fn verify_checks_the_operator_function_grants_to_the_app_role(pool: PgPool
     assert!(
         stderr.contains("epigraph_link_retired_agent") && stderr.contains("CAN EXECUTE"),
         "and it must NAME the function; stderr:\n{stderr}"
+    );
+}
+
+/// `verify` covers the seven definers of 074, 077 and 106, the application
+/// role's EXECUTE on the five of them the request path calls and on migration
+/// 118's functions, and says so when a registered
+/// function is absent.
+///
+/// CALIBRATION: at head `verify` passes and skips no EXECUTE check, so every
+/// NOTE and FAIL below is caused by the change made just before it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn verify_covers_the_early_definers_and_the_118_grants(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    seed_undeclared_claim(&pool, agent, "ordinary").await;
+    let (code, stderr) = run_backfill(&pool, &["run", "--legacy-owner", "operator"]).await;
+    assert_eq!(code, 0, "baseline run must pass; stderr:\n{stderr}");
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(
+        code, 0,
+        "CALIBRATION: verify passes at head; stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("skipping the EXECUTE check"),
+        "CALIBRATION: every registered signature exists at head; stderr:\n{stderr}"
+    );
+
+    // Each definer, owned by a role outside `epigraph_maintenance`, is named.
+    let definers = [
+        "epigraph_derived_require_tenancy()",
+        "epigraph_root_require_tenancy()",
+        "epigraph_is_group_creator(uuid)",
+        "epigraph_ensure_personal_group(uuid)",
+        "epigraph_provision_oauth_agent(bytea, text, text)",
+        "epigraph_community_add_member(uuid, uuid, uuid)",
+        "epigraph_community_remove_member(uuid, uuid, uuid)",
+    ];
+    async fn own(pool: &PgPool, signatures: &[&str], owner: &str) {
+        for sig in signatures {
+            sqlx::query(&format!("ALTER FUNCTION public.{sig} OWNER TO {owner}"))
+                .execute(pool)
+                .await
+                .unwrap_or_else(|e| panic!("re-own {sig}: {e}"));
+        }
+    }
+    own(&pool, &definers, "epigraph_app").await;
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(code, 1, "misowned definers fail verify; stderr:\n{stderr}");
+    for sig in &definers {
+        let name = &sig[..sig.find('(').expect("a signature")];
+        assert!(
+            stderr.contains(&format!("FAIL: public.{name} is owned by 'epigraph_app'")),
+            "verify must name {name}; stderr:\n{stderr}"
+        );
+    }
+    // And the migration that re-owns each, not another one.
+    for version in ["074", "077", "106"] {
+        assert!(
+            stderr.contains(&format!("Re-apply {version}'s ALTER FUNCTION")),
+            "verify must point at {version}; stderr:\n{stderr}"
+        );
+    }
+    assert!(!stderr.contains("Re-apply 070"), "stderr:\n{stderr}");
+    own(&pool, &definers, "epigraph_maintenance").await;
+    // The round trip dropped the application role's grants with its ownership.
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(code, 1, "missing grants fail verify; stderr:\n{stderr}");
+    for sig in &definers[2..] {
+        assert!(
+            stderr.contains(&format!("epigraph_app cannot EXECUTE public.{sig}")),
+            "verify must name {sig}; stderr:\n{stderr}"
+        );
+        sqlx::query(&format!(
+            "GRANT EXECUTE ON FUNCTION public.{sig} TO epigraph_app"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("re-grant {sig}: {e}"));
+    }
+
+    // Both directions of 118's grants: a request-path function the application
+    // role lost, and the approval that is a maintenance act.
+    for stmt in [
+        "REVOKE EXECUTE ON FUNCTION public.epigraph_refresh_token_check(bytea) FROM epigraph_app",
+        "REVOKE EXECUTE ON FUNCTION public.epigraph_lockdown_privileged() FROM epigraph_app",
+        "GRANT EXECUTE ON FUNCTION \
+         public.epigraph_oauth_client_approve(uuid, text[], uuid, uuid) TO epigraph_app",
+    ] {
+        sqlx::query(stmt).execute(&pool).await.expect(stmt);
+    }
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(code, 1, "grant drift fails verify; stderr:\n{stderr}");
+    for line in [
+        "epigraph_app cannot EXECUTE public.epigraph_refresh_token_check(bytea)",
+        "epigraph_app cannot EXECUTE public.epigraph_lockdown_privileged()",
+        "epigraph_app CAN EXECUTE public.epigraph_oauth_client_approve(uuid, text[], uuid, uuid)",
+    ] {
+        assert!(stderr.contains(line), "missing `{line}`; stderr:\n{stderr}");
+    }
+    for stmt in [
+        "GRANT EXECUTE ON FUNCTION public.epigraph_refresh_token_check(bytea) TO epigraph_app",
+        "GRANT EXECUTE ON FUNCTION public.epigraph_lockdown_privileged() TO epigraph_app",
+        "REVOKE EXECUTE ON FUNCTION \
+         public.epigraph_oauth_client_approve(uuid, text[], uuid, uuid) FROM epigraph_app",
+        // An absent function: a failure while its migration is recorded, and
+        // otherwise skipped and announced.
+        "DROP FUNCTION public.epigraph_refresh_token_revoke_by_hash(bytea)",
+    ] {
+        sqlx::query(stmt).execute(&pool).await.expect(stmt);
+    }
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(
+        code, 1,
+        "118 is recorded as applied, so its missing function is a failure; stderr:\n{stderr}"
+    );
+    // Each of the two checks names both causes: a lost function, and an undone
+    // migration whose version row was kept.
+    for subject in [
+        "FAIL: SECURITY DEFINER function public.epigraph_refresh_token_revoke_by_hash ",
+        "FAIL: public.epigraph_refresh_token_revoke_by_hash(bytea) ",
+    ] {
+        let line = stderr
+            .lines()
+            .find(|l| l.starts_with(subject))
+            .unwrap_or_else(|| panic!("no line starts `{subject}`; stderr:\n{stderr}"));
+        for part in [
+            "_sqlx_migrations records migration 118",
+            "dropped by mistake: restore the function, its owner and its grants from 118",
+            "118 was undone and its row kept: there is nothing to restore",
+            "Delete the row only if 118 is to be applied again",
+        ] {
+            assert!(line.contains(part), "missing `{part}` in: {line}");
+        }
+    }
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 118")
+        .execute(&pool)
+        .await
+        .expect("unrecord 118");
+    let (code, stderr) = run_backfill(&pool, &["verify"]).await;
+    assert_eq!(
+        code, 0,
+        "a function whose migration is not recorded is not a failure; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "NOTE: skipping the EXECUTE check for \
+             public.epigraph_refresh_token_revoke_by_hash(bytea): the function does not exist"
+        ),
+        "verify must say the grant is unchecked; stderr:\n{stderr}"
     );
 }
 
@@ -1666,6 +1831,19 @@ async fn undo_to_below_258(pool: &PgPool) {
             .execute(pool)
             .await
             .unwrap_or_else(|e| panic!("run the {runbook} runbook: {e}"));
+        // The runbook leaves the version row; a database below the migration has
+        // none, and `verify` fails a recorded migration whose function is gone.
+        let version: i64 = runbook
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix("-undo.sql"))
+            .and_then(|version| version.parse().ok())
+            .expect("a runbook is named by its version");
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
+            .bind(version)
+            .execute(pool)
+            .await
+            .expect("unrecord the migration");
     }
 }
 

@@ -224,14 +224,13 @@ fn the_elevated_shape_is_built_only_after_the_database_check() {
 fn maintenance_lease_has_no_public_constructor() {
     let code = strip_line_comments(&visibility_source());
     assert!(
-        code.contains("pub struct MaintenanceLease(pub(crate) ())"),
-        "MaintenanceLease's field must stay `pub(crate)`. If it becomes `pub`, \
-         any crate can construct a lease with `MaintenanceLease(())` and \
-         `Viewer::system` stops being a type-level guarantee."
+        code.contains("pub struct MaintenanceLease {\n    viewer: Viewer,\n}"),
+        "MaintenanceLease must own its viewer in a PRIVATE field. If the field \
+         becomes `pub`, any crate can build a lease or move the viewer out of \
+         one, and `Viewer::system` stops being a type-level guarantee."
     );
     assert!(
-        !code.contains("pub const fn new() -> Self")
-            || code.contains("pub(crate) const fn new() -> Self"),
+        code.contains("pub(crate) const fn new(reason: SystemReason) -> Self {"),
         "MaintenanceLease::new must stay crate-private."
     );
 }

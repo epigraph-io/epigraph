@@ -211,6 +211,9 @@ fn format_challenge_type(ct: ChallengeType) -> String {
 ///   caller, an elevated (read-only) request, or no authority to challenge a
 ///   claim the caller can read
 /// - 404 Not Found: the claim does not exist or the caller cannot read it
+/// - 409 Conflict (`duplicate_challenge`): the caller's own challenge with this
+///   type and explanation is still open on the claim; `details.challenge_id`
+///   names it
 /// - 201 Created: Challenge submitted successfully
 pub async fn submit_challenge(
     #[cfg(feature = "db")] ViewerExtractor(viewer): ViewerExtractor,
@@ -323,6 +326,28 @@ pub async fn submit_challenge(
                         .to_string(),
                 })
             }
+        }
+
+        // 4c. The caller's own open challenge, word for word, is not filed twice.
+        if let Some(existing) = epigraph_db::ChallengeRepository::open_duplicate_of(
+            &mut tx,
+            &viewer,
+            claim_id,
+            caller,
+            &request.challenge_type,
+            &request.explanation,
+        )
+        .await?
+        {
+            return Err(ApiError::refused_with(
+                crate::errors::RefusalStatus::Conflict,
+                "duplicate_challenge",
+                format!(
+                    "the caller already has an open challenge on claim {claim_id} with this \
+                     type and explanation: {existing}; nothing was written"
+                ),
+                serde_json::json!({ "claim_id": claim_id, "challenge_id": existing }),
+            ));
         }
 
         let challenge_id = epigraph_db::ChallengeRepository::create(

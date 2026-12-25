@@ -1947,8 +1947,10 @@ async fn finish_entity(pool: &PgPool, entity: &str, rows_done: i64) -> anyhow::R
 ///
 /// Gating on the object is strictly stronger and costs nothing operationally:
 /// at step 11c the function legitimately does not exist yet, so the skip still
-/// fires exactly where it was designed to. The version in the tuple survives
-/// only to name the migration in the NOTE an operator reads.
+/// fires exactly where it was designed to. The version in the tuple names the
+/// migration in the NOTE an operator reads, and turns that NOTE into a FAIL when
+/// `_sqlx_migrations` records it as applied: the function is then gone, not yet
+/// to come.
 const DEFINER_FUNCTIONS: &[&str] = &[
     "epigraph_claims_require_tenancy",
     // Last redefined by migration 219 (the `workflow` arm; CREATE OR REPLACE
@@ -1956,9 +1958,9 @@ const DEFINER_FUNCTIONS: &[&str] = &[
     "epigraph_node_tenancy",
     // Last redefined by migration 120 (writer-owned edges: CREATE OR REPLACE,
     // re-owned in its section 9). Kept HERE, unconditional, rather than moved
-    // to `DEFERRED_DEFINER_FUNCTIONS` at 120: both exist since 070, and the
-    // deferred register is presence-gated, so moving them would turn "a
-    // missing 070 body is a finding" into "skipped".
+    // to `DEFERRED_DEFINER_FUNCTIONS` at 120: both exist since 070, and an
+    // absent deferred entry is skipped where its migration is not recorded, so
+    // moving them would turn "a missing 070 body is a finding" into "skipped".
     "epigraph_edges_tenancy",
     "epigraph_inherit_tenancy_stmt",
     // Last redefined by migration 219 (168's body, itself 122's set-based
@@ -1976,7 +1978,8 @@ const DEFINER_FUNCTIONS: &[&str] = &[
 ///
 /// The version is NOT the gate — [`applicable_definer_functions`] gates on the
 /// function's presence in `pg_proc`. It is carried so the skip NOTE can name the
-/// migration an operator has to apply. See [`DEFINER_FUNCTIONS`]' last section.
+/// migration an operator has to apply, and so an absent function whose migration
+/// is recorded as applied fails instead. See [`DEFINER_FUNCTIONS`]' last section.
 /// `epigraph_is_instance_admin` (83) is deferred for the same reason as 086's
 /// entry and carries the same stake in a different direction. Its `ALTER
 /// FUNCTION ... OWNER TO epigraph_maintenance` is inside 083's guarded `DO`
@@ -2018,6 +2021,34 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_claim_tenancy_by_ids", 86),
     ("epigraph_is_instance_admin", 83),
     ("epigraph_group_roster_admits_principal", 92),
+    // 074, the two generic BEFORE INSERT stamps. Under a non-member owner the
+    // derived one reads `claims` through the row policies: a parent the owner
+    // cannot see is "not found", so the insert is refused TEN04 (loud), as a
+    // write onto a nonexistent claim would be. The root one reads no table; it
+    // is checked because it is a definer the re-own names.
+    ("epigraph_derived_require_tenancy", 74),
+    ("epigraph_root_require_tenancy", 74),
+    // 077 (re-owned by 092 too), the creator arm of the group policies. Under a
+    // non-member owner its `groups` read is policy-filtered, so a group that
+    // policy hides answers false (closed): its creator cannot seat the first
+    // member.
+    ("epigraph_is_group_creator", 77),
+    // 077 (re-owned by 105 too), the first-write provisioning of an agent's
+    // personal group. Under a non-member owner its reads and INSERTs run under
+    // the row policies, so a first write errors instead of seating the agent
+    // (loud).
+    ("epigraph_ensure_personal_group", 77),
+    // 077, the agent row of an OAuth principal. Under a non-member owner its
+    // `agents` upsert is policy-checked, so a principal's first login errors
+    // (loud).
+    ("epigraph_provision_oauth_agent", 77),
+    // 106, the community roster verbs. Both decide from `group_memberships`
+    // rows the caller cannot see. Under a non-member owner that roster is
+    // policy-filtered, so "is the owner a removed member" and "is there another
+    // admin" are answered from a partial roster (106's own ownership note):
+    // a wrong decision and not only an error, so it must not go unchecked.
+    ("epigraph_community_add_member", 106),
+    ("epigraph_community_remove_member", 106),
     // 107, operator-scoped ownership. Deferred for the same structural reason
     // as 092. All fail CLOSED under a non-member owner: the two reads
     // (`epigraph_operator_actor`, `epigraph_operator_of_author`) read no link
@@ -2706,7 +2737,7 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // principal stamped yet (`Viewer::resolve` runs before the stamp exists):
     // under a non-member owner both reads are filtered to nothing, and every
     // viewer resolves to public-only (loud, fail-closed).
-    ("epigraph_live_memberships", 164),
+    ("epigraph_live_memberships", 77),
     // 165, role-derived group membership. The four table triggers of
     // `group_role_bindings` read `platform_roles` and `groups` and write
     // `security_events` (`platform.` family): under a non-member owner the
@@ -3029,7 +3060,7 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // owner without UPDATE on `mass_functions` every promotion is refused
     // 42501 (loud).
     ("epigraph_promote_hypothesis_bbas", 422),
-    // 346, 077's group-admin predicate re-bodied over 236's bound
+    // 077's group-admin predicate, re-bodied by 346 over 236's bound
     // `epigraph_live_memberships(principal)`. It is the WITH CHECK of 077's
     // `group_memberships_tenancy` and an arm of the privatization plan
     // policies, and 181's re-key mark asks it. Its body reads no table
@@ -3038,7 +3069,7 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // owner that may not EXECUTE the bound read every call raises 42501 (every
     // roster write refused: loud, fail-closed). Registered so the pre-flight
     // sees an owner the guarded `OWNER TO` failed to set.
-    ("epigraph_is_group_admin", 346),
+    ("epigraph_is_group_admin", 77),
     // 356 (backlog d7ee64a6), the declared agent scopes record: the audit
     // trigger and the two maintenance verbs. All three write through row
     // security and 123's reserved-prefix policy, whose arms a maintenance or
@@ -3647,6 +3678,20 @@ async fn migration_recorded(conn: &mut sqlx::PgConnection, version: i64) -> anyh
     .await?)
 }
 
+/// What a FAIL says about a function that is absent although `_sqlx_migrations`
+/// records `version`, the migration that installs it. The check cannot tell the
+/// two causes apart, so it names both.
+fn absent_although_recorded(version: i64) -> String {
+    format!(
+        "does not exist, although _sqlx_migrations records migration {version:03}, which \
+         installs it. Either it was dropped by mistake: restore the function, its owner and \
+         its grants from {version:03}. Or {version:03} was undone and its row kept: there is \
+         nothing to restore, and {version:03}'s undo runbook says what to do with the row. \
+         Delete the row only if {version:03} is to be applied again, because the next \
+         epigraph-migrate then re-applies it. While the row stays, this check fails."
+    )
+}
+
 /// The role migration 410 moves DELETE on `frames` to, and the definer it
 /// owns.
 const FRAME_PURGER_ROLE: &str = "epigraph_frame_purger";
@@ -3803,8 +3848,9 @@ async fn verify_identity_attestor_isolation(
     Ok(faults.len())
 }
 
-/// [`DEFINER_FUNCTIONS`] plus every [`DEFERRED_DEFINER_FUNCTIONS`] entry that
-/// actually EXISTS on this database.
+/// [`DEFINER_FUNCTIONS`] (all installed by 070) plus every
+/// [`DEFERRED_DEFINER_FUNCTIONS`] entry that actually EXISTS on this database,
+/// each with the migration a FAIL should name.
 ///
 /// Presence is read from `pg_proc`, not from `_sqlx_migrations`: a database can
 /// hold the function without the bookkeeping row (a deleted version row after a
@@ -3814,25 +3860,29 @@ async fn verify_identity_attestor_isolation(
 ///
 /// A skipped entry is announced on stderr rather than dropped silently: an
 /// operator reading a green `verify` must be able to tell "checked and passed"
-/// from "not checked yet".
-async fn applicable_definer_functions(pool: &PgPool) -> anyhow::Result<Vec<String>> {
-    let mut out: Vec<String> = DEFINER_FUNCTIONS.iter().map(|s| (*s).to_string()).collect();
-    for (name, version) in DEFERRED_DEFINER_FUNCTIONS {
+/// from "not checked yet". When `_sqlx_migrations` records the entry's migration
+/// the entry is not skipped but kept, and the caller reports the missing
+/// function: the bookkeeping only ever turns a skip into a failure, never a
+/// check into a skip.
+async fn applicable_definer_functions(pool: &PgPool) -> anyhow::Result<Vec<(&'static str, i64)>> {
+    let mut conn = pool.acquire().await?;
+    let mut out: Vec<(&'static str, i64)> = DEFINER_FUNCTIONS.iter().map(|f| (*f, 70)).collect();
+    for &(name, version) in DEFERRED_DEFINER_FUNCTIONS {
         let present: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_proc p
                               JOIN pg_namespace n ON n.oid = p.pronamespace
                              WHERE n.nspname = 'public' AND p.proname = $1)",
         )
         .bind(name)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await?;
-        if present {
-            out.push((*name).to_string());
+        if present || migration_recorded(&mut conn, version).await? {
+            out.push((name, version));
         } else {
             eprintln!(
                 "NOTE: skipping the ownership check for public.{name} — the function does not \
-                 exist on this database, so migration {version}, which installs it, has not \
-                 been applied. That is the \
+                 exist on this database, and no readable _sqlx_migrations row records \
+                 migration {version}, which installs it. That is the \
                  EXPECTED state at plan 9.2 step 11c, which runs this pre-flight before the \
                  later migrations. Re-run verify after {version} applies; until then this \
                  definer body is UNCHECKED, not passing."
@@ -3842,7 +3892,8 @@ async fn applicable_definer_functions(pool: &PgPool) -> anyhow::Result<Vec<Strin
     Ok(out)
 }
 
-/// Assert that migrations 070/086 actually re-owned their `SECURITY DEFINER`
+/// Assert that the migrations in [`DEFINER_FUNCTIONS`] and
+/// [`DEFERRED_DEFINER_FUNCTIONS`] actually re-owned their `SECURITY DEFINER`
 /// bodies. Returns the number of failing checks.
 ///
 /// # Why this is a `verify` check and not a migration assertion
@@ -3889,8 +3940,8 @@ async fn applicable_definer_functions(pool: &PgPool) -> anyhow::Result<Vec<Strin
 /// loop). `verify`'s exit code is the documented week-11c pre-flight, so the
 /// check belongs here, where an operator can act on it.
 ///
-/// A missing FUNCTION is reported too: 070/086 may have been rolled back
-/// without the code being rolled back with them.
+/// A missing FUNCTION is reported too, once its migration is recorded: the
+/// function may have been dropped or rolled back without its version row.
 async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
     // The role must exist at all. `epigraph_definer_bypass()` is written to
     // return FALSE rather than error when it is missing, so every definer body
@@ -3903,16 +3954,17 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
     if !role_exists {
         eprintln!(
             "FAIL: role '{MAINTENANCE_ROLE}' does not exist. Migration 060 only RAISE NOTICEs \
-             when the migration role lacks CREATEROLE, and 070 and 086 then SKIP their \
-             ALTER FUNCTION ... OWNER TO, so both migrations reported success with the \
-             control absent. This branch returns BEFORE the per-function checks below, so \
-             none of them ran. Provision the role out of band and re-apply 070 and 086."
+             when the migration role lacks CREATEROLE, and every later migration that re-owns \
+             a SECURITY DEFINER function to it then SKIPS its ALTER FUNCTION ... OWNER TO and \
+             still reports success. This branch returns BEFORE the per-function checks below, \
+             so none of them ran. Provision the role out of band and re-run verify, which \
+             then names each function to re-own."
         );
         return Ok(1);
     }
 
     let mut failures = 0usize;
-    for f in &applicable_definer_functions(pool).await? {
+    for (f, version) in applicable_definer_functions(pool).await? {
         // ==============================================================
         // THE PREDICATE IS `pg_has_role(owner, epigraph_maintenance,
         // MEMBER)`, NOT `rolname = 'epigraph_maintenance'`.
@@ -3955,26 +4007,42 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
         match owner {
             None => {
                 failures += 1;
-                eprintln!(
-                    "FAIL: SECURITY DEFINER function public.{f} does not exist. \
-                     Apply migrations 070 and 086 before running this."
-                );
+                let mut conn = pool.acquire().await?;
+                let why = if migration_recorded(&mut conn, version).await? {
+                    absent_although_recorded(version)
+                } else {
+                    format!(
+                        "does not exist. Apply migration {version:03}, which installs it, \
+                         before running this."
+                    )
+                };
+                eprintln!("FAIL: SECURITY DEFINER function public.{f} {why}");
             }
             Some((_, true)) => {}
             // 251: the ledger's helper belongs to the ledger's owner, which no
             // login can act as; `verify_bba_guard_owner` checks it in full.
             Some((rolname, false))
-                if rolname == LEDGER_OWNER_ROLE && LEDGER_OWNED_DEFINERS.contains(&f.as_str()) => {}
+                if rolname == LEDGER_OWNER_ROLE && LEDGER_OWNED_DEFINERS.contains(&f) => {}
             Some((rolname, false)) => {
                 failures += 1;
+                let stake = match version {
+                    70 => {
+                        " For 070's bodies that stamps a private endpoint PUBLIC (arm (b) of \
+                         the tenancy derivation)."
+                    }
+                    86 => {
+                        " For 086's read helper that degrades the read-side suppression \
+                         control it backs."
+                    }
+                    _ => "",
+                };
                 eprintln!(
                     "FAIL: public.{f} is owned by '{rolname}', which is not a member of \
-                     '{MAINTENANCE_ROLE}'. Migrations 070/086 skip their ALTER FUNCTION \
-                     when the role is absent (060 only NOTICEs on insufficient_privilege), so \
-                     this is a SILENT no-op: 070's bodies become RLS-filtered at PR-17 -- arm \
-                     (b) then stamps a private endpoint PUBLIC -- and 086's read helper returns \
-                     fewer rows with no error, which degrades the read-side suppression control \
-                     it backs. Re-apply 070 and 086 with the role provisioned."
+                     '{MAINTENANCE_ROLE}'. Migration {version:03} re-owns it only when the role \
+                     exists (060 only NOTICEs on insufficient_privilege), so without the role \
+                     that is a SILENT no-op. The body then runs with that owner's rights, and \
+                     row security can filter what it reads with no error.{stake} Re-apply \
+                     {version:03}'s ALTER FUNCTION ... OWNER TO with the role provisioned."
                 );
             }
         }
@@ -3989,6 +4057,124 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
 /// checked. Module scope so the tests can hold it against
 /// [`DEFERRED_DEFINER_FUNCTIONS`] (backlog a2b079a1).
 const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
+    // 077 (re-granted by 092): the group policies call it on the application
+    // role's own reads and writes of `group_memberships` and
+    // `group_key_epochs`.
+    (
+        "epigraph_is_group_creator",
+        "public.epigraph_is_group_creator(uuid)",
+        true,
+    ),
+    // 077 (re-granted by 105): `AgentRepository::ensure_personal_group`.
+    (
+        "epigraph_ensure_personal_group",
+        "public.epigraph_ensure_personal_group(uuid)",
+        true,
+    ),
+    // 077: the agent upsert at client provisioning, in `AgentRepository`.
+    (
+        "epigraph_provision_oauth_agent",
+        "public.epigraph_provision_oauth_agent(bytea, text, text)",
+        true,
+    ),
+    // 106: the two membership writes of `CommunityRepository`.
+    (
+        "epigraph_community_add_member",
+        "public.epigraph_community_add_member(uuid, uuid, uuid)",
+        true,
+    ),
+    (
+        "epigraph_community_remove_member",
+        "public.epigraph_community_remove_member(uuid, uuid, uuid)",
+        true,
+    ),
+    // 118: the privileged-session predicate. The application role's own
+    // statements call it through SECURITY INVOKER trigger bodies
+    // (`match_candidates`, `agents`), so without EXECUTE those writes are 42501.
+    (
+        "epigraph_lockdown_privileged",
+        "public.epigraph_lockdown_privileged()",
+        true,
+    ),
+    // 118: the credential definers. 118 leaves the application role no direct
+    // UPDATE or DELETE on the credential tables, so the login, token, session,
+    // client-link and agent-key paths call these as the request DSN: without
+    // EXECUTE every login and token refresh fails 42501.
+    (
+        "epigraph_refresh_token_check",
+        "public.epigraph_refresh_token_check(bytea)",
+        true,
+    ),
+    (
+        "epigraph_refresh_token_rotate",
+        "public.epigraph_refresh_token_rotate(bytea, bytea, timestamptz)",
+        true,
+    ),
+    (
+        "epigraph_refresh_token_revoke",
+        "public.epigraph_refresh_token_revoke(uuid, text)",
+        true,
+    ),
+    (
+        "epigraph_refresh_token_revoke_by_hash",
+        "public.epigraph_refresh_token_revoke_by_hash(bytea)",
+        true,
+    ),
+    (
+        "epigraph_refresh_token_revoke_client",
+        "public.epigraph_refresh_token_revoke_client(uuid)",
+        true,
+    ),
+    (
+        "epigraph_oauth_code_consume",
+        "public.epigraph_oauth_code_consume(bytea)",
+        true,
+    ),
+    (
+        "epigraph_oauth_session_to_consent",
+        "public.epigraph_oauth_session_to_consent(text, text, uuid, text[])",
+        true,
+    ),
+    (
+        "epigraph_oauth_session_take",
+        "public.epigraph_oauth_session_take(text)",
+        true,
+    ),
+    (
+        "epigraph_oauth_client_lock_for_link",
+        "public.epigraph_oauth_client_lock_for_link(uuid)",
+        true,
+    ),
+    (
+        "epigraph_oauth_client_link_agent",
+        "public.epigraph_oauth_client_link_agent(uuid, uuid)",
+        true,
+    ),
+    (
+        "epigraph_agent_key_set_status",
+        "public.epigraph_agent_key_set_status(uuid, text, text, uuid)",
+        true,
+    ),
+    // 118: the reuse response, reached only from the check and rotate definers
+    // as their owner. 118 grants it to no one.
+    (
+        "epigraph_refresh_token_on_reuse",
+        "public.epigraph_refresh_token_on_reuse(bytea)",
+        false,
+    ),
+    // 118 granted the approval to the application role; 188 revoked it, and
+    // 348's owner-naming overload never had it: approving a client is a
+    // maintenance act.
+    (
+        "epigraph_oauth_client_approve",
+        "public.epigraph_oauth_client_approve(uuid, text[], uuid)",
+        false,
+    ),
+    (
+        "epigraph_oauth_client_approve",
+        "public.epigraph_oauth_client_approve(uuid, text[], uuid, uuid)",
+        false,
+    ),
     // 472: what an analysis's conclusions decide. It answers for any claim id,
     // so only the maintenance-owned definers and the operator tools call it.
     (
@@ -5364,8 +5550,64 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     ),
 ];
 
+/// The registered signatures whose installing migration is not the one
+/// [`DEFERRED_DEFINER_FUNCTIONS`] gives for their name: overloads added later,
+/// and functions that register does not hold.
+const GRANT_SIGNATURE_VERSIONS: &[(&str, i64)] = &[
+    ("public.epigraph_lockdown_privileged()", 118),
+    (
+        "public.epigraph_grant_role(text, uuid, timestamp with time zone, timestamp with time zone, uuid, text, uuid)",
+        130,
+    ),
+    (
+        "public.epigraph_end_role_assignment(uuid, text, uuid)",
+        130,
+    ),
+    (
+        "public.epigraph_record_custodial_act(uuid, uuid, text, text, uuid, jsonb, uuid)",
+        130,
+    ),
+    (
+        "public.epigraph_create_passkey_enrollment(uuid, text, text, uuid)",
+        130,
+    ),
+    ("public.epigraph_link_operator_body(uuid, uuid, jsonb)", 161),
+    (
+        "public.epigraph_bind_group_role(text, uuid, text, text, text)",
+        179,
+    ),
+    (
+        "public.epigraph_define_group_role(text, text, uuid, text, text, text)",
+        179,
+    ),
+    (
+        "public.epigraph_oauth_client_approve(uuid, text[], uuid, uuid)",
+        348,
+    ),
+    (FRAME_PURGER_DEFINER, 410),
+    (
+        "public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)",
+        456,
+    ),
+];
+
+/// The migration that installs a registered signature.
+fn grant_signature_version(signature: &str) -> Option<i64> {
+    if let Some((_, version)) = GRANT_SIGNATURE_VERSIONS
+        .iter()
+        .find(|(s, _)| *s == signature)
+    {
+        return Some(*version);
+    }
+    let name = signature.strip_prefix("public.")?.split('(').next()?;
+    DEFERRED_DEFINER_FUNCTIONS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, version)| *version)
+}
+
 /// The EXECUTE grants to `epigraph_app` of the definers in
-/// [`OPERATOR_FUNCTION_GRANTS`] (migration 107's first, then every deferred
+/// [`OPERATOR_FUNCTION_GRANTS`] (those of 077, 106, 107 and 118, then every deferred
 /// definer from 161 on that is not a trigger), which the ownership check above
 /// does not see. Returns the number of failing checks.
 ///
@@ -5394,9 +5636,11 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
 ///   grant), a `false` one what an app grant would let the request DSN do.
 ///   The FAIL lines below are worded for any entry, and point there.
 ///
-/// Each function is checked only when it exists (the same deferral as
-/// [`DEFERRED_DEFINER_FUNCTIONS`]), and the whole check only when the app role
-/// exists — with no `epigraph_app` there is no grant to be wrong.
+/// Each function is checked only when it exists. An absent one FAILS when
+/// `_sqlx_migrations` records the migration that installs its signature
+/// ([`grant_signature_version`]) and is announced by a NOTE when it does not
+/// (the same deferral as [`DEFERRED_DEFINER_FUNCTIONS`]). The whole check runs
+/// only when the app role exists — with no `epigraph_app` there is no grant to be wrong.
 async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize> {
     const APP_ROLE: &str = "epigraph_app";
     let app_exists: bool =
@@ -5407,6 +5651,7 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
     if !app_exists {
         return Ok(0);
     }
+    let mut conn = pool.acquire().await?;
     let mut failures = 0usize;
     for (name, signature, app_must_execute) in OPERATOR_FUNCTION_GRANTS {
         // Presence by SIGNATURE, not by name: a name can exist through an
@@ -5416,16 +5661,23 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
         // it cannot resolve, which would abort this pre-flight.
         let present: bool = sqlx::query_scalar("SELECT to_regprocedure($1) IS NOT NULL")
             .bind(signature)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
         if !present {
+            if let Some(version) = grant_signature_version(signature) {
+                if migration_recorded(&mut conn, version).await? {
+                    failures += 1;
+                    eprintln!("FAIL: {signature} {}", absent_although_recorded(version));
+                    continue;
+                }
+            }
             let name_exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_proc p
                                   JOIN pg_namespace n ON n.oid = p.pronamespace
                                  WHERE n.nspname = 'public' AND p.proname = $1)",
             )
             .bind(name)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
             if name_exists {
                 eprintln!(
@@ -5433,13 +5685,20 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
                      not with that signature (the migration that installs it is not applied \
                      yet, or the register drifted). That signature is UNCHECKED, not passing."
                 );
+            } else {
+                eprintln!(
+                    "NOTE: skipping the EXECUTE check for {signature}: the function does not \
+                     exist on this database (the migration that installs it is not applied \
+                     yet, or a later one dropped it). Until it exists this grant is \
+                     UNCHECKED, not passing."
+                );
             }
             continue;
         }
         let app_can: bool = sqlx::query_scalar("SELECT has_function_privilege($1, $2, 'EXECUTE')")
             .bind(APP_ROLE)
             .bind(signature)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
         if app_can != *app_must_execute {
             failures += 1;
@@ -6063,9 +6322,8 @@ async fn print_offenders(pool: &PgPool, table: &str) -> anyhow::Result<()> {
 /// * a register entry is re-owned by no migration (a typo or a dead entry), or
 ///   a deferred entry names a migration that does not re-own it;
 /// * an exemption is stale, overlaps the register, or no longer holds its
-///   reason (an "invoker" is now `SECURITY DEFINER`; a "pre-register" definer is
-///   re-owned again by a migration after 110, or was added to the frozen
-///   baseline; a "dropped" body is not dropped).
+///   reason (an "invoker" is now `SECURITY DEFINER`; a "dropped" body is not
+///   dropped).
 ///
 /// The static scan matches on a NORMALISED text (comments stripped, lowercased,
 /// whitespace collapsed), so `owner to`, `OWNER  TO` and a line-broken
@@ -6155,51 +6413,6 @@ mod definer_register_tests {
         "epigraph_visibility_act_block",
         "epigraph_share_readers_losing",
     ];
-
-    /// `SECURITY DEFINER` bodies re-owned ONLY by migrations at or below 110,
-    /// before every re-own was expected to be registered here. Each still needs
-    /// its own stake judgement (what a non-member owner breaks, and in which
-    /// direction) before it moves into [`DEFERRED_DEFINER_FUNCTIONS`]. FROZEN:
-    /// the list may only shrink, and `pre_register_definers_stay_frozen` fails
-    /// as soon as a migration after 110 re-owns one of them again, which forces
-    /// that judgement at the point the body changes.
-    const PRE_REGISTER_DEFINERS: &[&str] = &[
-        // Keep in step with PRE_REGISTER_BASELINE: an entry may be removed from
-        // both, never added to either.
-        "epigraph_derived_require_tenancy",
-        "epigraph_root_require_tenancy",
-        // epigraph_is_group_admin: re-stated and re-owned by 346 (moved to
-        // DEFERRED_DEFINER_FUNCTIONS with its stake).
-        // epigraph_live_memberships: re-stated and re-owned by 164 (moved to
-        // DEFINER_FUNCTIONS with its stake).
-        "epigraph_is_group_creator",
-        "epigraph_ensure_personal_group",
-        "epigraph_provision_oauth_agent",
-        "epigraph_community_add_member",
-        "epigraph_community_remove_member",
-    ];
-
-    /// [`PRE_REGISTER_DEFINERS`] as it stood when the ratchet landed (nine
-    /// names). NEVER ADD TO THIS LIST. It exists so the "may only shrink" rule
-    /// is enforced rather than documented: moving a registered definer out of
-    /// [`DEFERRED_DEFINER_FUNCTIONS`] into [`PRE_REGISTER_DEFINERS`] leaves the
-    /// union of all lists unchanged (so neither the static scan nor the catalog
-    /// test notices), and silently drops that body from `verify`'s pre-flight.
-    /// `pre_register_definers_only_shrink` fails on any name not listed here.
-    const PRE_REGISTER_BASELINE: [&str; 9] = [
-        "epigraph_derived_require_tenancy",
-        "epigraph_root_require_tenancy",
-        "epigraph_is_group_admin",
-        "epigraph_live_memberships",
-        "epigraph_is_group_creator",
-        "epigraph_ensure_personal_group",
-        "epigraph_provision_oauth_agent",
-        "epigraph_community_add_member",
-        "epigraph_community_remove_member",
-    ];
-
-    /// Last migration version whose re-owns may go unregistered.
-    const PRE_REGISTER_CEILING: i64 = 110;
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.
     const DROPPED: &[(&str, i64)] = &[
@@ -6440,7 +6653,6 @@ mod definer_register_tests {
         let register = register();
         let exempt: BTreeSet<&str> = INVOKER_EXEMPT
             .iter()
-            .chain(PRE_REGISTER_DEFINERS)
             .copied()
             .chain(DROPPED.iter().map(|(n, _)| *n))
             .collect();
@@ -6489,9 +6701,8 @@ mod definer_register_tests {
         let migs = migrations();
         let reowned = reowned(&migs);
         let register = register();
-        let lists: [(&str, Vec<&str>); 3] = [
+        let lists: [(&str, Vec<&str>); 2] = [
             ("INVOKER_EXEMPT", INVOKER_EXEMPT.to_vec()),
-            ("PRE_REGISTER_DEFINERS", PRE_REGISTER_DEFINERS.to_vec()),
             ("DROPPED", DROPPED.iter().map(|(n, _)| *n).collect()),
         ];
         let mut seen = BTreeSet::new();
@@ -6525,29 +6736,6 @@ mod definer_register_tests {
                  or ALTER ({file}: {header:?}) does not declare SECURITY INVOKER; if it is now a \
                  definer, register it in DEFERRED_DEFINER_FUNCTIONS with its stake and drop it \
                  from INVOKER_EXEMPT"
-            );
-        }
-    }
-
-    #[test]
-    fn pre_register_definers_stay_frozen() {
-        let migs = migrations();
-        let reowned = reowned(&migs);
-        for name in PRE_REGISTER_DEFINERS {
-            let later: Vec<i64> = reowned
-                .get(*name)
-                .map(|v| {
-                    v.iter()
-                        .copied()
-                        .filter(|v| *v > PRE_REGISTER_CEILING)
-                        .collect()
-                })
-                .unwrap_or_default();
-            assert!(
-                later.is_empty(),
-                "public.{name} is exempt only as a pre-register re-own (at or below \
-                 {PRE_REGISTER_CEILING}), but migration(s) {later:?} re-own it again; judge its \
-                 stake and move it into DEFERRED_DEFINER_FUNCTIONS"
             );
         }
     }
@@ -6602,7 +6790,6 @@ mod definer_register_tests {
         let listed: BTreeSet<&str> = register()
             .into_iter()
             .chain(INVOKER_EXEMPT.iter().copied())
-            .chain(PRE_REGISTER_DEFINERS.iter().copied())
             .filter(|n| !dedicated.contains(n))
             .filter(|n| !ledger_owned.contains(n))
             .collect();
@@ -6684,19 +6871,6 @@ mod definer_register_tests {
              {definer_exempt:?}; register each in DEFERRED_DEFINER_FUNCTIONS with its stake and \
              drop it from INVOKER_EXEMPT"
         );
-    }
-
-    #[test]
-    fn pre_register_definers_only_shrink() {
-        for name in PRE_REGISTER_DEFINERS {
-            assert!(
-                PRE_REGISTER_BASELINE.contains(name),
-                "public.{name} was added to PRE_REGISTER_DEFINERS, which may only shrink. A \
-                 definer re-owned after the register existed must be registered in \
-                 DEFERRED_DEFINER_FUNCTIONS with its stake; moving it into the baseline \
-                 removes it from verify's ownership pre-flight"
-            );
-        }
     }
 
     #[test]
@@ -7053,6 +7227,7 @@ mod definer_register_tests {
     /// `epigraph_bind_group_role` / `epigraph_define_group_role` but not 179's
     /// text overloads) must be CHECKED, not aborted: an entry whose SIGNATURE
     /// is not installed is skipped, although a function of that NAME exists.
+    /// With 179 recorded as applied, each missing overload is a failure.
     /// CONTROL: at head every entry is checked and passes, and a stray grant
     /// on an overload that IS installed is still reported.
     #[sqlx::test(migrations = "../../migrations")]
@@ -7070,6 +7245,17 @@ mod definer_register_tests {
         ] {
             sqlx::query(stmt).execute(&pool).await.expect(stmt);
         }
+        assert_eq!(
+            super::verify_operator_function_grants(&pool)
+                .await
+                .expect("a database that lost 179's overloads"),
+            2,
+            "179 is recorded as applied, so each missing overload is reported"
+        );
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 179")
+            .execute(&pool)
+            .await
+            .expect("unrecord 179");
         assert_eq!(
             super::verify_operator_function_grants(&pool)
                 .await
@@ -7189,6 +7375,46 @@ mod definer_register_tests {
         }
     }
 
+    /// `verify`'s app-grant check covers the seven definers of 077 and 106 that the
+    /// request path calls: each one the application role cannot EXECUTE is
+    /// reported. CONTROL: at head all pass.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_grant_check_covers_the_077_and_106_definers(pool: sqlx::PgPool) {
+        assert_eq!(
+            super::verify_operator_function_grants(&pool)
+                .await
+                .expect("check at head"),
+            0,
+            "a database migrated to head passes"
+        );
+        for (n, signature) in [
+            "public.epigraph_is_group_admin(uuid)",
+            "public.epigraph_live_memberships(uuid)",
+            "public.epigraph_is_group_creator(uuid)",
+            "public.epigraph_ensure_personal_group(uuid)",
+            "public.epigraph_provision_oauth_agent(bytea, text, text)",
+            "public.epigraph_community_add_member(uuid, uuid, uuid)",
+            "public.epigraph_community_remove_member(uuid, uuid, uuid)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(&format!(
+                "REVOKE EXECUTE ON FUNCTION {signature} FROM epigraph_app"
+            ))
+            .execute(&pool)
+            .await
+            .expect(signature);
+            assert_eq!(
+                super::verify_operator_function_grants(&pool)
+                    .await
+                    .expect("check"),
+                n + 1,
+                "{signature} is reported"
+            );
+        }
+    }
+
     /// `verify` reports a ledger the owner no longer alone writes (251,
     /// backlog 6bdac68f): a login granted INSERT on it, and row security
     /// enabled on it, are each a failure. CONTROL: at head it passes. Both
@@ -7242,7 +7468,8 @@ mod definer_register_tests {
     /// From this migration on, every [`DEFERRED_DEFINER_FUNCTIONS`] entry has
     /// an EXECUTE expectation in [`OPERATOR_FUNCTION_GRANTS`] or is a named
     /// exemption below. 161 is where the register was last audited complete;
-    /// the earlier deferred definers predate it and are not held to it.
+    /// the earlier deferred definers predate it and are not held to it, except
+    /// 118's ([`every_118_definer_has_an_execute_expectation`]).
     const GRANT_REGISTER_COMPLETE_FROM: i64 = 161;
 
     /// Deferred definers from [`GRANT_REGISTER_COMPLETE_FROM`] on with no
@@ -7423,6 +7650,142 @@ mod definer_register_tests {
              or a missing application-role grant; a trigger function goes in \
              GRANT_EXEMPT_TRIGGERS instead"
         );
+    }
+
+    /// 118's credential definers are the only way the request DSN rotates,
+    /// revokes or consumes a credential, so each carries an EXECUTE
+    /// expectation although it predates [`GRANT_REGISTER_COMPLETE_FROM`].
+    #[test]
+    fn every_118_definer_has_an_execute_expectation() {
+        let granted = granted_function_names();
+        let of_118: Vec<&str> = DEFERRED_DEFINER_FUNCTIONS
+            .iter()
+            .filter(|(_, version)| *version == 118)
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(of_118.len(), 13, "118 re-owns 13 definers: {of_118:?}");
+        let missing: Vec<&&str> = of_118.iter().filter(|n| !granted.contains(*n)).collect();
+        assert!(
+            missing.is_empty(),
+            "118 definers with no EXECUTE expectation in OPERATOR_FUNCTION_GRANTS: {missing:?}"
+        );
+    }
+
+    /// The argument types of a function, from the text between the parentheses of
+    /// its `CREATE FUNCTION` or of a registered signature: names, modes and
+    /// defaults dropped, `OUT` arguments left out, and one spelling per type.
+    fn argument_types(args: &str) -> Vec<String> {
+        let mut parts = vec![String::new()];
+        let (mut depth, mut quoted) = (0, false);
+        for c in args.chars() {
+            match c {
+                '\'' => quoted = !quoted,
+                '(' | '[' if !quoted => depth += 1,
+                ')' | ']' if !quoted => depth -= 1,
+                ',' if !quoted && depth == 0 => {
+                    parts.push(String::new());
+                    continue;
+                }
+                _ => {}
+            }
+            parts.last_mut().expect("never empty").push(c);
+        }
+        let mut types = Vec::new();
+        for part in &parts {
+            let mut arg = part.trim();
+            for default in [" default ", ":=", "="] {
+                arg = arg.split(default).next().expect("a first piece").trim();
+            }
+            if arg.is_empty() || arg.starts_with("out ") {
+                continue;
+            }
+            for mode in ["in ", "variadic "] {
+                arg = arg.strip_prefix(mode).unwrap_or(arg);
+            }
+            let two_word_type = ["timestamp with", "double precision"]
+                .iter()
+                .any(|t| arg.starts_with(t));
+            if !two_word_type {
+                arg = arg.split_once(' ').map_or(arg, |(_name, ty)| ty);
+            }
+            let (base, array) = arg.strip_suffix("[]").map_or((arg, ""), |b| (b, "[]"));
+            let base = match base {
+                "timestamptz" => "timestamp with time zone",
+                "int" | "int4" => "integer",
+                "int8" => "bigint",
+                "bool" => "boolean",
+                "float8" => "double precision",
+                other => other,
+            };
+            types.push(format!("{base}{array}"));
+        }
+        types
+    }
+
+    /// The first migration that creates each function, by name and argument types.
+    fn first_creators(migs: &[Migration]) -> BTreeMap<(String, Vec<String>), i64> {
+        let mut out = BTreeMap::new();
+        for m in migs {
+            for (i, name) in function_refs(&m.sql) {
+                let before = m.sql[..i].trim_end();
+                if !before.ends_with("create or replace function")
+                    && !before.ends_with("create function")
+                {
+                    continue;
+                }
+                let tail = &m.sql[i..];
+                let open = tail.find('(').expect("an argument list");
+                let mut depth = 0;
+                let close = tail[open..]
+                    .find(|c| {
+                        match c {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0
+                    })
+                    .expect("a closed argument list");
+                let types = argument_types(&tail[open + 1..open + close]);
+                out.entry((name, types)).or_insert(m.version);
+            }
+        }
+        out
+    }
+
+    /// Each registered signature, argument types included, resolves to the FIRST
+    /// migration that creates it: an earlier number would fail a database that
+    /// is only behind, a later one would pass over a lost function. No entry of
+    /// the overload table is stale.
+    #[test]
+    fn every_registered_signature_names_the_migration_that_installs_it() {
+        let creators = first_creators(&migrations());
+        let mut bad = Vec::new();
+        for (_, signature, _) in OPERATOR_FUNCTION_GRANTS {
+            let registered = super::grant_signature_version(signature);
+            let (name, args) = signature
+                .strip_prefix("public.")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.split_once('('))
+                .expect("a register signature is public.<name>(<types>)");
+            let created = creators
+                .get(&(name.to_string(), argument_types(args)))
+                .copied();
+            if created.is_none() || registered != created {
+                bad.push(format!(
+                    "{signature}: registered at {registered:?}, first created by {created:?}"
+                ));
+            }
+        }
+        for (signature, _) in super::GRANT_SIGNATURE_VERSIONS {
+            if !OPERATOR_FUNCTION_GRANTS
+                .iter()
+                .any(|(_, s, _)| s == signature)
+            {
+                bad.push(format!("{signature}: not a registered signature"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// MUTATION PROBE: the ratchet is not vacuous. Dropping any one non-exempt

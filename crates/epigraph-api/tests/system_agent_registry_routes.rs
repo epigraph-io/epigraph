@@ -297,10 +297,11 @@ async fn rest_add_step_on_an_armed_unregistered_database_needs_no_system_agent(p
 
 const RESERVED_AUTHOR: &str = "Workflow-Ingest-System.";
 
-/// A superuser `AppState`: `create_agent` runs on the raw pool, and no
-/// tenancy question is asked here.
-fn superuser_state(pool: &PgPool) -> AppState {
-    AppState::with_db(pool.clone(), ApiConfig::default())
+/// A superuser `AppState`, both pools: no tenancy question is asked here.
+async fn superuser_state(pool: &PgPool) -> AppState {
+    let mut state = AppState::with_db(pool.clone(), ApiConfig::default());
+    state.scoped = Some(viewer_fixture::scoped_pool(pool).await);
+    state
 }
 
 /// `set_provenance` as the claim's filer `owner`, on the application role
@@ -508,7 +509,7 @@ async fn provenance_refuses_an_author_resolving_to_the_registered_agent(pool: Pg
 /// system agent itself (registered, a find-hit).
 #[sqlx::test(migrations = "../../migrations")]
 async fn post_agents_refuses_a_reserved_key(pool: PgPool) {
-    let state = superuser_state(&pool);
+    let state = superuser_state(&pool).await;
     let k_hex = hex::encode(SystemAgentRole::WorkflowIngest.legacy_public_key());
     let (caller, _) = seed_agent_with_group(&pool, "agents-writer").await;
     let mut auth = token(caller, ClientType::Service);

@@ -26,6 +26,7 @@ same shape as tests/theme/conftest.py. It writes and deletes its own rows only.
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
 import re
@@ -196,10 +197,10 @@ def _drop_pair(db, ids: list[str]) -> None:
 
 @pytest.fixture
 def writer_pair(db):
-    """A canonical and its duplicate AUTHORED by the writer token's agent, in
+    """A public canonical and its duplicate AUTHORED by the writer token's agent, in
     the personal group that agent is admin of: the claim act's author arm
     (`claim_act_arm`: writes the owning group AND is the author)."""
-    ids = _seed_pair(db, WRITER_AGENT, WRITER_GROUP, "group")
+    ids = _seed_pair(db, WRITER_AGENT, WRITER_GROUP, "public")
     yield ids
     _drop_pair(db, ids)
 
@@ -363,16 +364,42 @@ def test_an_author_with_claims_write_only_removes_its_own_duplicate_from_recall(
 def test_another_groups_private_cluster_is_read_whole(db, other_groups_private_pair, tmp_path):
     """The script's reads must see every member, whoever owns it: a session row
     security narrowed (an application login) finds no live member, so the
-    cluster reads as already deduped and the duplicate is never marked. Run as
-    the maintenance login (tests/db_roles.py), the cluster counts."""
+    cluster reads as already deduped. Run as the maintenance login
+    (tests/db_roles.py), it is read, and left alone because it is not public."""
     canonical, dup = other_groups_private_pair
 
     stdout = run_script(
         tmp_path, [{"rep": canonical, "members": [canonical, dup]}], execute=False
     )
 
-    assert re.search(r"^duplicates_would_mark:\s+1$", stdout, re.M), stdout
-    assert re.search(r"^clusters_skipped_already_deduped:\s+0$", stdout, re.M), stdout
+    assert re.search(r"^duplicates_would_mark:\s+0$", stdout, re.M), stdout
+    assert re.search(r"^duplicates_skipped_not_public:\s+1$", stdout, re.M), stdout
+
+
+@pytest.mark.skipif(
+    not (API_BASE and API_TOKEN and WRITER_AGENT and WRITER_GROUP),
+    reason="needs DEDUP_TEST_API_BASE, DEDUP_TEST_TOKEN and the DEDUP_TEST_WRITER_* agent and group",
+)
+@pytest.mark.parametrize("narrowed", ["canonical", "duplicate"])
+def test_a_claim_narrowed_after_the_snapshot_is_not_marked(db, writer_pair, tmp_path, narrowed):
+    """The snapshot names both claims; one is no longer public when the run
+    comes to it (the same as a snapshot built without the visibility rule)."""
+    canonical, dup = writer_pair
+    with db.cursor() as cur:
+        cur.execute(
+            "UPDATE claims SET visibility = 'group' WHERE id = %s::uuid",
+            (canonical if narrowed == "canonical" else dup,),
+        )
+    db.commit()
+
+    stdout = run_script(
+        tmp_path, [{"rep": canonical, "members": [canonical, dup]}], execute=True,
+        token=API_TOKEN,
+    )
+
+    assert recallable(db, canonical) and recallable(db, dup), stdout
+    assert re.search(r"^duplicates_marked:\s+0$", stdout, re.M), stdout
+    assert re.search(r"^duplicates_skipped_not_public:\s+1$", stdout, re.M), stdout
 
 
 def test_execute_without_a_token_refuses_and_writes_nothing(db, seeded, tmp_path):
@@ -426,3 +453,30 @@ def test_an_already_superseded_duplicate_keeps_its_lineage(db, seeded, tmp_path)
             "lineage the earlier retraction recorded"
         )
     assert "duplicates_skipped_already_superseded: 1" in stdout
+
+
+def _unit_vector(degrees: float) -> str:
+    """A unit vector in the plane of two axes no other fixture here uses; two of
+    them have cosine similarity cos(difference)."""
+    v = [0.0] * 1536
+    v[700], v[701] = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+    return "[" + ",".join(f"{x:.6f}" for x in v) + "]"
+
+
+def test_a_chain_is_not_marked_onto_its_far_end(db, seeded, tmp_path):
+    """Neighbours 15 degrees apart are within 0.95 (0.966) and the two ends of
+    the chain, 30 apart, are not (0.866): only the near member is a duplicate."""
+    canonical, near, _already, far = seeded
+    with db.cursor() as cur:
+        for cid, degrees in ((canonical, 0), (near, 15), (far, 30)):
+            cur.execute(
+                "UPDATE claims SET embedding = %s::vector WHERE id = %s::uuid",
+                (_unit_vector(degrees), cid),
+            )
+    db.commit()
+
+    group = {"rep": canonical, "members": [canonical, near, far]}
+    stdout = run_script(tmp_path, [group], execute=False)
+
+    assert re.search(r"^duplicates_would_mark:\s+1$", stdout, re.M), stdout
+    assert re.search(r"^duplicates_skipped_not_similar:\s+1$", stdout, re.M), stdout

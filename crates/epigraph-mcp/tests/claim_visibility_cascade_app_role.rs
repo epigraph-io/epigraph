@@ -58,6 +58,11 @@
 //!   it is served exactly the track of a control claim that only ever had the
 //!   readable evidence, and a claim with nothing readable left is back at the
 //!   `Beta(1, 1)` prior.
+//! * backlog a9fb90d0 and 34ce3bac: the BBAs a moved claim's edges give other
+//!   claims are derived anew from the value its new audience is served, and
+//!   those claims refolded, down the chain, in cycles, and in whatever order
+//!   the claims of a chain move. What the act's caller cannot repair is left
+//!   whole for the maintenance replay, and its answer names none of it.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -67,7 +72,7 @@ use common::*;
 
 use epigraph_auth::{AuthContext, ClientType};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{MassFunctionRepository, ScopedPool, SessionGucMode};
+use epigraph_db::{DivergenceRepository, MassFunctionRepository, ScopedPool, SessionGucMode};
 use epigraph_engine::edge_factor::{
     auto_wire_ds_for_edge, ensure_binary_frame, recompute_claim_cached_belief,
     resolve_claim_validity_frame, EdgeFactorOutcome,
@@ -1433,6 +1438,443 @@ async fn publicize_keeps_a_compounds_cache_folded_before_its_hidden_input_was_st
     );
 }
 
+/// `agent` is served full ignorance and a `truth_value` of 0.5.
+async fn assert_vacated_for(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid) {
+    let served = served_cache(pool, s, agent, claim).await;
+    assert!(vacuous(&served), "a stranger is served {served:?}");
+    let (truth_served, _) = served_truth(pool, s, agent, claim).await;
+    assert!((truth_served - 0.5).abs() < 1e-12, "read {truth_served}");
+}
+
+/// A team compound whose cache folded a team source that was then retired: the
+/// source's BBA is gone and the cascade kept the cache. The app role, the
+/// team's admin, a stranger, and the compound.
+async fn compound_outliving_its_source(pool: &PgPool) -> (AppRole, Uuid, Uuid, Uuid) {
+    let s = app_role(pool).await;
+    let t = team(pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(pool, "cmp-gone-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(pool, "cmp-gone-stranger").await;
+    add_member(pool, t, eve, "admin").await;
+    let c = write(pool, &s, eve, "a compound with a source", "team", Some(t)).await;
+    let part = write(pool, &s, eve, "one part of it", "team", Some(t)).await;
+    decompose(pool, c, part).await;
+    let own = write(pool, &s, eve, "a source of its own", "team", Some(t)).await;
+    wire_refutation(pool, own, eve, c).await;
+    support_through_mcp(pool, &s, eve, c).await;
+    let folded = cache(pool, c).await;
+
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(own)
+        .execute(pool)
+        .await
+        .expect("retire the source");
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    let report = epigraph_engine::retraction_cascade::cascade_after_retraction(
+        &mut pool.acquire().await.expect("acquire"),
+        &bypass,
+        own,
+    )
+    .await;
+    assert!(
+        report.invalidated_bbas == 1 && report.unchanged == vec![c],
+        "PREMISE: the source's BBA is gone and the compound's cache is kept: {report:?}"
+    );
+    assert_eq!(cache(pool, c).await, folded, "PREMISE");
+
+    (s, eve, carol, c)
+}
+
+/// A private compound's cache folded a private source that is since retired:
+/// its BBA is gone and the compound's cache was kept. Published, the compound
+/// serves full ignorance, whether or not a row it must not show is still there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_compounds_cache_that_folded_a_since_retired_source(pool: PgPool) {
+    let (s, eve, carol, c) = compound_outliving_its_source(&pool).await;
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    assert_vacated_for(&pool, &s, carol, c).await;
+}
+
+/// The same once the claim is no compound any more and holds no BBA.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_former_compounds_kept_cache(pool: PgPool) {
+    publicize_a_former_compound(&pool, false, false).await;
+}
+
+/// The same with one BBA on the owner frame, stored after the cache was
+/// written, that does not go public with the claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_former_compounds_cache_older_than_its_only_input(pool: PgPool) {
+    publicize_a_former_compound(&pool, true, false).await;
+}
+
+/// The same again for a claim that was then retired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_retired_claims_cache_older_than_its_only_input(pool: PgPool) {
+    publicize_a_former_compound(&pool, true, true).await;
+}
+
+/// [`compound_outliving_its_source`], its parts and its BBAs then gone; with a
+/// late input the public may not read, retired, or neither. Published, it
+/// serves full ignorance.
+async fn publicize_a_former_compound(pool: &PgPool, late_input: bool, retired: bool) {
+    let (binary, _) = frames(pool).await;
+    let (s, eve, carol, c) = compound_outliving_its_source(pool).await;
+    let kept = cache(pool, c).await;
+    for sql in [
+        "UPDATE edges SET valid_to = now() WHERE source_id = $1 \
+            AND relationship = 'decomposes_to'",
+        "DELETE FROM mass_functions WHERE claim_id = $1",
+    ] {
+        sqlx::query(sql).bind(c).execute(pool).await.expect(sql);
+    }
+    if late_input {
+        let late = fixture::seed_evidence(pool, c, "reference").await;
+        pin(pool, late, eve).await;
+        bba_on(pool, c, binary, eve, late, 0.9).await;
+    }
+    if retired {
+        sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+            .bind(c)
+            .execute(pool)
+            .await
+            .expect("retire the claim");
+    }
+    assert_eq!(cache(pool, c).await, kept, "PREMISE: still kept");
+
+    publicize(pool, &s, eve, &[c]).await.expect("publicized");
+
+    assert_vacated_for(pool, &s, carol, c).await;
+}
+
+/// A compound whose cache is the fold of what goes public with it keeps the
+/// cache, and `truth_value` follows it, whatever another writer had left there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_brings_truth_value_into_line_with_a_kept_cache(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "cmp-line-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-line-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = write(&pool, &s, eve, "a compound in the open", "team", Some(t)).await;
+    let part = write(&pool, &s, eve, "one part of it", "team", Some(t)).await;
+    decompose(&pool, c, part).await;
+    support_through_mcp(&pool, &s, eve, c).await;
+    let folded = cache(&pool, c).await;
+    sqlx::query("UPDATE claims SET truth_value = 0.11 WHERE id = $1")
+        .bind(c)
+        .execute(&pool)
+        .await
+        .expect("a value that is not the cache's");
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    let served = served_cache(&pool, &s, carol, c).await;
+    assert!(same(&served, &folded), "kept {folded:?}; read {served:?}");
+    let (truth_served, betp) = served_truth(&pool, &s, carol, c).await;
+    assert!(
+        betp.is_some_and(|p| (p - truth_served).abs() < 1e-12),
+        "truth_value {truth_served} against the cache's {betp:?}"
+    );
+}
+
+/// An input beside an ingest template, as the act's caller finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    Retracted,
+    HiddenFromTheCaller,
+    InadmissibleOnTheOwnerFrame,
+}
+
+/// Leave `claim` with one ingest template row and the cache that is its fold.
+async fn template_cache(pool: &PgPool, claim: Uuid, agent: Uuid) -> Cache {
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) \
+         VALUES ('research_validity', ARRAY['supported', 'unsupported']) \
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("the template's frame");
+    let masses = serde_json::json!({"0": 0.1, "0,1": 0.9});
+    MassFunctionRepository::store(
+        pool,
+        claim,
+        frame,
+        Some(agent),
+        &masses,
+        None,
+        None,
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("the template row");
+    sqlx::query(
+        "UPDATE mass_functions SET source_strength = 0.3 WHERE claim_id = $1 AND frame_id = $2",
+    )
+    .bind(claim)
+    .bind(frame)
+    .execute(pool)
+    .await
+    .expect("the template's strength");
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    let fold = epigraph_engine::edge_factor::preview_claim_belief_on_frame(
+        &mut pool.acquire().await.expect("acquire"),
+        &bypass,
+        claim,
+        frame,
+    )
+    .await
+    .expect("preview")
+    .expect("a fold");
+    sqlx::query(
+        "UPDATE claims SET belief = $2, plausibility = $3, pignistic_prob = $4, \
+                mass_on_empty = $5, mass_on_missing = $6, open_world_mass = $7, \
+                classification = $8, belief_frame_id = $9 WHERE id = $1",
+    )
+    .bind(claim)
+    .bind(fold.belief)
+    .bind(fold.plausibility)
+    .bind(fold.pignistic_prob)
+    .bind(fold.conflict_k)
+    .bind(fold.missing_mass)
+    .bind(fold.open_world_mass)
+    .bind(&fold.classification)
+    .bind(frame)
+    .execute(pool)
+    .await
+    .expect("the template's cache");
+    cache(pool, claim).await
+}
+
+/// Take away the BBAs the submit wrote.
+async fn drop_bbas(pool: &PgPool, claim: Uuid) {
+    sqlx::query("DELETE FROM mass_functions WHERE claim_id = $1")
+        .bind(claim)
+        .execute(pool)
+        .await
+        .expect("drop the submit's BBAs");
+}
+
+/// A template's cache stays, and `truth_value` takes it, when the claim also
+/// has an input that is retracted, that the caller cannot read, or that sits
+/// on the owner frame and stays behind.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_gives_truth_value_the_templates_cache_beside_another_input(pool: PgPool) {
+    const COPIED: f64 = 0.17;
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let other = team(&pool, "another team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "tpl-admin").await;
+    let (mate, _) = fixture::seed_human_operator(&pool, "tpl-mate").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "tpl-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    add_member(&pool, other, mate, "admin").await;
+    let mut wrong = Vec::new();
+    for beside in [
+        Beside::Retracted,
+        Beside::HiddenFromTheCaller,
+        Beside::InadmissibleOnTheOwnerFrame,
+    ] {
+        let hidden = beside == Beside::HiddenFromTheCaller;
+        let c = write(&pool, &s, eve, &format!("{beside:?}"), "team", Some(t)).await;
+        drop_bbas(&pool, c).await;
+        let (by, home) = if hidden { (mate, other) } else { (eve, t) };
+        let source = format!("the source of {beside:?}");
+        let source = write(&pool, &s, by, &source, "team", Some(home)).await;
+        wire_refutation(&pool, source, by, c).await;
+        let row: Uuid = sqlx::query_scalar(
+            "UPDATE mass_functions SET visibility = 'group', owner_group_id = $2 \
+              WHERE claim_id = $1 RETURNING id",
+        )
+        .bind(c)
+        .bind(home)
+        .fetch_one(&pool)
+        .await
+        .expect("the edge's BBA, owned by its source's team");
+        let mut tx = s
+            .scoped
+            .begin_as(&viewer(&pool, eve).await)
+            .await
+            .expect("the admin's own");
+        if beside == Beside::Retracted {
+            MassFunctionRepository::retract_conn(&mut tx, row, "fixture", None)
+                .await
+                .expect("retract");
+        }
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM mass_functions WHERE claim_id = $1 AND retracted_at IS NULL",
+        )
+        .bind(c)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count");
+        tx.commit().await.expect("commit");
+        assert_eq!(
+            live,
+            i64::from(beside == Beside::InadmissibleOnTheOwnerFrame),
+            "PREMISE: the live inputs the caller reads, {beside:?}"
+        );
+        let kept = template_cache(&pool, c, eve).await;
+        sqlx::query("UPDATE claims SET truth_value = $2 WHERE id = $1")
+            .bind(c)
+            .bind(COPIED)
+            .execute(&pool)
+            .await
+            .expect("a copy of the input's fold");
+
+        publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+        let served = served_cache(&pool, &s, carol, c).await;
+        assert!(
+            same(&served, &kept),
+            "{beside:?}: {kept:?}, read {served:?}"
+        );
+        let (truth_served, betp) = served_truth(&pool, &s, carol, c).await;
+        if betp.is_none_or(|p| (p - truth_served).abs() > 1e-12) {
+            wrong.push((beside, truth_served, betp));
+        }
+    }
+    assert!(wrong.is_empty(), "truth_value beside the cache: {wrong:?}");
+}
+
+/// An authored `truth_value` on a claim that has no cache survives the act:
+/// there is no fold to put in its place.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_keeps_an_authored_truth_value_where_there_is_no_cache(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "authored-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "authored-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = write(&pool, &s, eve, "an authored confidence", "team", Some(t)).await;
+    drop_bbas(&pool, c).await;
+    sqlx::query(
+        "UPDATE claims SET truth_value = 0.83, belief = NULL, plausibility = NULL, \
+                pignistic_prob = NULL, belief_frame_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(c)
+    .execute(&pool)
+    .await
+    .expect("no cache");
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    let served = served_truth(&pool, &s, carol, c).await;
+    assert_eq!(served, (0.83, None));
+}
+
+/// The same for a compound that was marked a duplicate: retired, no longer a
+/// compound, its cache kept for the un-mark. Published, it serves full
+/// ignorance.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_retired_duplicates_kept_compound_cache(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "cmp-dup-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-dup-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = write(&pool, &s, eve, "a compound, merged away", "team", Some(t)).await;
+    let part = write(&pool, &s, eve, "one part of it", "team", Some(t)).await;
+    decompose(&pool, c, part).await;
+    let own = write(&pool, &s, eve, "a source of its own", "team", Some(t)).await;
+    wire_refutation(&pool, own, eve, c).await;
+    support_through_mcp(&pool, &s, eve, c).await;
+    let kept = cache(&pool, c).await;
+    // By another agent, so that no BBA of the duplicate stays on it.
+    let (mate, _) = fixture::seed_human_operator(&pool, "cmp-dup-mate").await;
+    add_member(&pool, t, mate, "admin").await;
+    let canonical = write(&pool, &s, mate, "the claim it repeats", "team", Some(t)).await;
+    let (_scoped, bypass) = fixture::bypass(&pool).await;
+    epigraph_engine::retraction_cascade::mark_duplicate_with_cascade(
+        &mut pool.acquire().await.expect("acquire"),
+        &bypass,
+        c,
+        canonical,
+    )
+    .await
+    .expect("mark");
+    assert_eq!(cache(&pool, c).await, kept, "PREMISE: the mark keeps it");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE claim_id = $1")
+        .bind(c)
+        .fetch_one(&pool)
+        .await
+        .expect("count BBAs");
+    assert_eq!(left, 0, "PREMISE: its BBAs went to the canonical");
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    let served = served_cache(&pool, &s, carol, c).await;
+    assert!(vacuous(&served), "a stranger is served {served:?}");
+}
+
+/// An in-force `source -refutes-> claim` edge and its BBA.
+async fn wire_refutation(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid) {
+    wire(pool, source, agent, claim, "refutes").await;
+}
+
+/// Write an edge of `relationship` from `source` to `claim` and its BBA; the
+/// edge.
+async fn wire(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid, relationship: &str) -> Uuid {
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', $3) RETURNING id",
+    )
+    .bind(source)
+    .bind(claim)
+    .bind(relationship)
+    .fetch_one(pool)
+    .await
+    .expect("refutes");
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    let wired = epigraph_engine::edge_factor::auto_wire_ds_for_edge(
+        &mut pool.acquire().await.expect("acquire"),
+        &bypass,
+        edge,
+        agent,
+        source,
+        claim,
+        relationship,
+    )
+    .await
+    .expect("wire");
+    assert_eq!(
+        wired,
+        epigraph_engine::edge_factor::EdgeFactorOutcome::Wired,
+        "PREMISE"
+    );
+    edge
+}
+
+/// `agent` adds supporting evidence through MCP `update_with_evidence`, which
+/// writes the claim's cache as a fold of all its BBAs.
+async fn support_through_mcp(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid) {
+    let before = cache(pool, claim).await;
+    update_with_evidence(
+        &s.server,
+        &viewer(pool, agent).await,
+        UpdateWithEvidenceParams {
+            claim_id: claim.to_string(),
+            canonical_name: None,
+            step_index: None,
+            evidence_data: format!("an observation for {claim}"),
+            evidence_type: "empirical".to_string(),
+            supports: true,
+            strength: 0.8,
+            source_url: None,
+            labels: vec![],
+        },
+        Some(&token(agent)),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("update_with_evidence on {claim}: {e:?}"));
+    assert_ne!(before, cache(pool, claim).await, "PREMISE: a fold wrote it");
+}
+
 /// Set `truth_value` to the claim's cached BetP, as the mirroring writers
 /// (`submit_claim`, `update_with_evidence`) persist it.
 async fn copy_cache_into_truth(pool: &PgPool, claim: Uuid) {
@@ -2250,4 +2692,1099 @@ async fn the_one_off_rebuild_fixes_a_claim_shared_before_the_act_rebuilt_its_tra
         0,
         "the divergence row recorded from the stale track is deleted"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The claims downstream of a moved one
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Run every administrative repair that is due, on the maintenance connection.
+async fn replay(pool: &PgPool) -> epigraph_engine::admin_cascade::ReplayReport {
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    let report = epigraph_engine::admin_cascade::replay_deferred(
+        &mut pool.acquire().await.expect("acquire"),
+        &bypass,
+        "test",
+        1_000,
+        5,
+    )
+    .await
+    .expect("replay");
+    assert_eq!(
+        (report.failed, report.unreadable, report.stuck.len()),
+        (0, 0, 0),
+        "{report:?}"
+    );
+    report
+}
+
+/// Give `claim` a BBA on evidence that stays where it is, of mass `t`, and
+/// refold its cache with it.
+async fn hide_input(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid, t: f64) {
+    let (binary, _) = frames(pool).await;
+    let ev = fixture::seed_evidence(pool, claim, "reference").await;
+    pin(pool, ev, agent).await;
+    bba_on(pool, claim, binary, agent, ev, t).await;
+    refold(pool, s, agent, claim).await;
+}
+
+/// Retire `claim` and run the cascade of its retirement.
+async fn retire(pool: &PgPool, claim: Uuid) {
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(claim)
+        .execute(pool)
+        .await
+        .expect("retire");
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    let report = epigraph_engine::retraction_cascade::cascade_after_retraction(
+        &mut pool.acquire().await.expect("acquire"),
+        &bypass,
+        claim,
+    )
+    .await;
+    assert!(report.errors.is_empty(), "{report:?}");
+}
+
+/// Every number `reader` is served about `claim`: its cache, its truth value
+/// (`with_truth`), the BBAs its readers' folds take in and its scoped rows.
+/// Rounded, and without an id, so
+/// that two claims with the same inputs read the same.
+async fn numbers(
+    pool: &PgPool,
+    s: &AppRole,
+    reader: Uuid,
+    claim: Uuid,
+    with_truth: bool,
+) -> String {
+    let v = viewer(pool, reader).await;
+    let mut conn = s.scoped.acquire_as(&v).await.expect("stamped connection");
+    let row: String = sqlx::query_scalar(
+        "SELECT jsonb_build_array(round(belief::numeric, 9), round(plausibility::numeric, 9), \
+                    round(pignistic_prob::numeric, 9), round(mass_on_empty::numeric, 9), \
+                    round(mass_on_missing::numeric, 9), round(open_world_mass::numeric, 9), \
+                    classification, CASE WHEN $2 THEN round(truth_value::numeric, 9) END)::text \
+           FROM claims WHERE id = $1",
+    )
+    .bind(claim)
+    .bind(with_truth)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap_or_else(|e| panic!("{reader} reads {claim}: {e}"));
+    let bbas: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT concat_ws(' ', mf.slot_kind, round(mf.source_strength::numeric, 9), \
+                (SELECT string_agg(k || '=' || round(v::numeric, 9)::text, ',' ORDER BY k) \
+                   FROM jsonb_each_text(mf.masses) AS m(k, v))) \
+           FROM mass_functions mf JOIN claims c ON c.id = mf.claim_id \
+          WHERE mf.claim_id = $1 AND {} ORDER BY 1",
+        epigraph_db::repos::derivation_scope::cache_admissible_predicate("mf", "c"),
+    ))
+    .bind(claim)
+    .fetch_all(&mut *conn)
+    .await
+    .expect("BBAs");
+    let scoped: Vec<String> = sqlx::query_scalar(
+        "SELECT scope_type || ' ' || round(belief::numeric, 9)::text || ' ' || \
+                round(plausibility::numeric, 9)::text \
+           FROM ds_combined_beliefs WHERE claim_id = $1 ORDER BY 1",
+    )
+    .bind(claim)
+    .fetch_all(&mut *conn)
+    .await
+    .expect("scoped rows");
+    format!("{row} {bbas:?} {scoped:?}")
+}
+
+/// How the claims of a [`chain`] hang together. In each, one input stays with
+/// the author; what differs between two chains is only that input's mass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// `s -> t`; `s` has the input.
+    Pair,
+    /// `s -> c -> t -> u`; `s` has the input.
+    Long,
+    /// `h -> c -> t`; `h` stays, `c` and `t` move.
+    SourceStays,
+    /// The same, `h` retired before the act.
+    SourceRetired,
+    /// The same, `c` a compound whose cache folded `h`.
+    CompoundSourceStays,
+    /// The same, `h` retired before the act and the compound's cache kept.
+    CompoundSourceRetired,
+    /// `h -> c -> t`, `t` a compound whose cache folded `c`.
+    CompoundTarget,
+    /// `a -> b` and `b -> a`; `a` has the input.
+    Reciprocal,
+    /// `a -> b -> c -> a`; `b` has the input.
+    Ring,
+}
+
+/// Build `shape` from private claims of `agent`, its input of mass `t` where
+/// given; the claims that will move, sources first.
+async fn chain(pool: &PgPool, s: &AppRole, agent: Uuid, shape: Shape, t: Option<f64>) -> Vec<Uuid> {
+    let mut ids = Vec::new();
+    let claims = match shape {
+        Shape::Pair | Shape::Reciprocal => 2,
+        Shape::Long => 4,
+        _ => 3,
+    };
+    for name in 0..claims {
+        let text = format!("{shape:?} {name} {}", Uuid::new_v4());
+        ids.push(write(pool, s, agent, &text, "private", None).await);
+    }
+    // Sources get the higher ids, so that id order is not the order to walk
+    // in. A cycle is broken by id: there both chains get the same order.
+    ids.sort();
+    if !matches!(shape, Shape::Reciprocal | Shape::Ring) {
+        ids.reverse();
+    }
+    let compound = |id: Uuid| async move {
+        let part = write(pool, s, agent, &format!("a part of {id}"), "private", None).await;
+        decompose(pool, id, part).await;
+    };
+    match shape {
+        Shape::Pair => {
+            if let Some(t) = t {
+                hide_input(pool, s, agent, ids[0], t).await;
+            }
+            wire_refutation(pool, ids[0], agent, ids[1]).await;
+            ids[..2].to_vec()
+        }
+        Shape::Long => {
+            if let Some(t) = t {
+                hide_input(pool, s, agent, ids[0], t).await;
+            }
+            for i in 0..3 {
+                wire_refutation(pool, ids[i], agent, ids[i + 1]).await;
+            }
+            ids
+        }
+        Shape::SourceStays
+        | Shape::SourceRetired
+        | Shape::CompoundSourceStays
+        | Shape::CompoundSourceRetired
+        | Shape::CompoundTarget => {
+            if let Some(t) = t {
+                hide_input(pool, s, agent, ids[0], t).await;
+            }
+            let by_compound = matches!(
+                shape,
+                Shape::CompoundSourceStays | Shape::CompoundSourceRetired
+            );
+            if by_compound {
+                compound(ids[1]).await;
+            }
+            wire_refutation(pool, ids[0], agent, ids[1]).await;
+            if by_compound {
+                support_through_mcp(pool, s, agent, ids[1]).await;
+            }
+            if shape == Shape::CompoundTarget {
+                compound(ids[2]).await;
+            }
+            wire_refutation(pool, ids[1], agent, ids[2]).await;
+            if shape == Shape::CompoundTarget {
+                support_through_mcp(pool, s, agent, ids[2]).await;
+            }
+            if matches!(shape, Shape::SourceRetired | Shape::CompoundSourceRetired) {
+                retire(pool, ids[0]).await;
+            }
+            ids[1..3].to_vec()
+        }
+        Shape::Reciprocal => {
+            if let Some(t) = t {
+                hide_input(pool, s, agent, ids[0], t).await;
+            }
+            wire_refutation(pool, ids[0], agent, ids[1]).await;
+            wire_refutation(pool, ids[1], agent, ids[0]).await;
+            ids[..2].to_vec()
+        }
+        Shape::Ring => {
+            if let Some(t) = t {
+                hide_input(pool, s, agent, ids[1], t).await;
+            }
+            wire_refutation(pool, ids[1], agent, ids[2]).await;
+            wire_refutation(pool, ids[2], agent, ids[0]).await;
+            wire_refutation(pool, ids[0], agent, ids[1]).await;
+            ids[..3].to_vec()
+        }
+    }
+}
+
+/// Move two chains that differ only in the mass of an input that stays with
+/// the author, all claims in one act, or one act each in both orders. After
+/// every act, each claim `reader` may read by then serves it the same numbers
+/// in both, and at the end a recompute changes nothing. Where the input is the
+/// first claim's, both also end as a chain that never had it.
+async fn assert_chains_read_alike(pool: PgPool, into_team: bool, cases: &[(Shape, &[&str])]) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "chain-author").await;
+    let (reader, _) = fixture::seed_agent_with_group(&pool, "chain-reader").await;
+    add_member(&pool, t, eve, "writer").await;
+    if into_team {
+        add_member(&pool, t, reader, "reader").await;
+    }
+    let mut wrong = Vec::new();
+    for &(shape, orders) in cases {
+        for &order in orders {
+            let high = chain(&pool, &s, eve, shape, Some(0.9)).await;
+            let low = chain(&pool, &s, eve, shape, Some(0.1)).await;
+            let last = high.len() - 1;
+            assert_ne!(
+                numbers(&pool, &s, eve, high[last], false).await,
+                numbers(&pool, &s, eve, low[last], false).await,
+                "PREMISE: {shape:?}: the author's input reached the last claim"
+            );
+            let n = high.len();
+            let acts: Vec<Vec<usize>> = match order {
+                "together" => vec![(0..n).collect()],
+                "sources first" => (0..n).map(|i| vec![i]).collect(),
+                _ => (0..n).rev().map(|i| vec![i]).collect(),
+            };
+            let mut readable = Vec::new();
+            for act in acts {
+                for ids in [&high, &low] {
+                    let ids: Vec<Uuid> = act.iter().map(|i| ids[*i]).collect();
+                    if into_team {
+                        share(&pool, &s, eve, &ids, t).await.expect("shared");
+                    } else {
+                        publicize(&pool, &s, eve, &ids).await.expect("publicized");
+                    }
+                }
+                readable.extend(act.iter().copied());
+                for i in &readable {
+                    let h = numbers(&pool, &s, reader, high[*i], true).await;
+                    let l = numbers(&pool, &s, reader, low[*i], true).await;
+                    if h != l {
+                        wrong.push(format!(
+                            "{shape:?} {order} after {act:?}, claim {i}: {h} against {l}"
+                        ));
+                    }
+                }
+            }
+            // A cycle may be one step behind (`retraction_cascade`, "After a
+            // widening act"), so only its caches' agreement is asked above.
+            if matches!(shape, Shape::Reciprocal | Shape::Ring) {
+                continue;
+            }
+            if matches!(shape, Shape::Pair | Shape::Long) {
+                let never = chain(&pool, &s, eve, shape, None).await;
+                for (i, never) in never.into_iter().enumerate() {
+                    // For its classification, which a submission leaves unset.
+                    refold(&pool, &s, eve, never).await;
+                    let h = numbers(&pool, &s, reader, high[i], false).await;
+                    let n = numbers(&pool, &s, eve, never, false).await;
+                    if h != n {
+                        wrong.push(format!(
+                            "{shape:?} {order}, claim {i}: {h}, and without the input {n}"
+                        ));
+                    }
+                }
+            }
+            for claim in high {
+                let served = numbers(&pool, &s, reader, claim, false).await;
+                refold(&pool, &s, eve, claim).await;
+                let again = numbers(&pool, &s, reader, claim, false).await;
+                if served != again {
+                    wrong.push(format!("{shape:?} {order}, recompute: {served} to {again}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// Publicize: what a claim gives the claims it supports or refutes is derived
+/// from the value the public is served, down the chain and in any order.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_rederives_what_the_moved_claims_give_downstream(pool: PgPool) {
+    assert_chains_read_alike(
+        pool,
+        false,
+        &[
+            (Shape::Pair, &["together", "sources first", "targets first"]),
+            (Shape::Long, &["together", "targets first"]),
+            (Shape::Reciprocal, &["together", "sources first"]),
+            (Shape::Ring, &["together", "targets first"]),
+        ],
+    )
+    .await;
+}
+
+/// The same where the input came through a claim that stays, live or since
+/// retired, and through a compound, whose cache no cascade refolds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_rederives_what_a_moved_claim_gives_downstream_of_one_that_stays(pool: PgPool) {
+    let orders: &[&str] = &["together", "sources first", "targets first"];
+    assert_chains_read_alike(
+        pool,
+        false,
+        &[
+            (Shape::SourceRetired, orders),
+            (Shape::CompoundSourceRetired, orders),
+            (Shape::CompoundSourceStays, &["targets first"]),
+            (Shape::CompoundTarget, &["sources first"]),
+        ],
+    )
+    .await;
+}
+
+/// The same for a share, as a teammate is served it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_rederives_what_the_moved_claims_give_downstream(pool: PgPool) {
+    assert_chains_read_alike(
+        pool,
+        true,
+        &[
+            (Shape::Pair, &["sources first"]),
+            (Shape::SourceStays, &["sources first"]),
+            (Shape::CompoundSourceRetired, &["together", "targets first"]),
+        ],
+    )
+    .await;
+}
+
+/// Whose the claims downstream of the moved one are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Theirs {
+    /// Another member's public claims: the caller reads them, and may not
+    /// replace their BBAs.
+    Public,
+    /// Of a team the caller only reads.
+    ReadOnly,
+    /// Of a team the caller is not in.
+    Unread,
+    /// The first the caller's own, the second of a team the caller only reads;
+    /// the moved claim has nothing else, so it gives nothing once it moved.
+    OwnThenReadOnly,
+}
+
+/// `s -> t -> u`: a team claim `s` with an input that stays, and two claims
+/// downstream, one or both of others. The caller's answer names neither, whatever became of
+/// them. What the act cannot repair keeps its BBA and its cache as they were,
+/// and the maintenance replay finishes it, once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_leaves_what_its_caller_cannot_repair_to_the_replay(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let ours = team(&pool, "team").await;
+    let other = team(&pool, "other team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "down-admin").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "down-owner").await;
+    add_member(&pool, ours, eve, "admin").await;
+    add_member(&pool, other, dora, "admin").await;
+    let mut wrong = Vec::new();
+    for theirs in [
+        Theirs::Unread,
+        Theirs::Public,
+        Theirs::OwnThenReadOnly,
+        Theirs::ReadOnly,
+    ] {
+        if theirs == Theirs::OwnThenReadOnly {
+            add_member(&pool, other, eve, "reader").await;
+        }
+        let home = |public: bool| {
+            if public {
+                ("public", None)
+            } else {
+                ("team", Some(other))
+            }
+        };
+        let (t_home, u_home) = match theirs {
+            Theirs::Public => (home(true), home(true)),
+            Theirs::OwnThenReadOnly => (home(true), home(false)),
+            Theirs::ReadOnly | Theirs::Unread => (home(false), home(false)),
+        };
+        let t_owner = if theirs == Theirs::OwnThenReadOnly {
+            eve
+        } else {
+            dora
+        };
+        let mut worlds = Vec::new();
+        for mass in [0.9, 0.1] {
+            let name = |n: &str| format!("{theirs:?} {mass} {n}");
+            let from = write(&pool, &s, eve, &name("moved"), "team", Some(ours)).await;
+            let t = write(&pool, &s, t_owner, &name("t"), t_home.0, t_home.1).await;
+            let u = write(&pool, &s, dora, &name("u"), u_home.0, u_home.1).await;
+            if theirs == Theirs::OwnThenReadOnly {
+                drop_bbas(&pool, from).await;
+            }
+            hide_input(&pool, &s, eve, from, mass).await;
+            wire_refutation(&pool, from, eve, t).await;
+            wire_refutation(&pool, t, dora, u).await;
+            worlds.push((from, [t, u]));
+        }
+        // As the database holds them, whoever may read them.
+        let stored = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let row: String = sqlx::query_scalar(
+                    "SELECT jsonb_build_array(c.belief, c.plausibility, c.pignistic_prob, \
+                                              c.belief_folded_at, \
+                         (SELECT jsonb_agg(jsonb_build_array(m.id, m.masses) ORDER BY m.id) \
+                            FROM mass_functions m WHERE m.claim_id = c.id))::text \
+                       FROM claims c WHERE c.id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("the stored claim");
+                row
+            }
+        };
+        for (from, down) in &worlds {
+            let mut before = Vec::new();
+            for id in down {
+                before.push(stored(*id).await);
+            }
+            let answer = publicize(&pool, &s, eve, &[*from])
+                .await
+                .expect("publicized");
+            let answer = answer.to_string();
+            assert!(answer.contains(&from.to_string()), "PREMISE: {answer}");
+            for id in down {
+                if answer.contains(&id.to_string()) {
+                    wrong.push(format!("{theirs:?}: the answer names a claim downstream"));
+                }
+            }
+            let mut left_whole = Vec::new();
+            for (id, was) in down.iter().zip(&before) {
+                left_whole.push(stored(*id).await == *was);
+            }
+            let expected = match theirs {
+                Theirs::OwnThenReadOnly => [false, true],
+                Theirs::Public | Theirs::ReadOnly | Theirs::Unread => [true, true],
+            };
+            if left_whole != expected {
+                wrong.push(format!(
+                    "{theirs:?}: left whole by the act: {left_whole:?}, expected {expected:?}"
+                ));
+            }
+        }
+        let read_alike = || async {
+            let mut differ = Vec::new();
+            for i in 0..2 {
+                let h = numbers(&pool, &s, dora, worlds[0].1[i], true).await;
+                let l = numbers(&pool, &s, dora, worlds[1].1[i], true).await;
+                if h != l {
+                    differ.push(format!("claim {i}: {h} against {l}"));
+                }
+            }
+            differ
+        };
+        let report = replay(&pool).await;
+        if (report.pending, report.applied) != (2, 2) {
+            wrong.push(format!("{theirs:?}: the replay of two acts: {report:?}"));
+        }
+        let differ = read_alike().await;
+        if !differ.is_empty() {
+            wrong.push(format!("{theirs:?} after the replay: {differ:?}"));
+        }
+        for (_, down) in &worlds {
+            for (id, owner) in down.iter().zip([t_owner, dora]) {
+                let served = numbers(&pool, &s, dora, *id, false).await;
+                refold(&pool, &s, owner, *id).await;
+                let again = numbers(&pool, &s, dora, *id, false).await;
+                if served != again {
+                    wrong.push(format!("{theirs:?}, recompute: {served} to {again}"));
+                }
+            }
+        }
+        let settled = stored(worlds[0].1[1]).await;
+        let second = replay(&pool).await;
+        if second.pending != 0 || stored(worlds[0].1[1]).await != settled {
+            wrong.push(format!("{theirs:?}: a second replay ran: {second:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// A replay stopped by its limit with an old BBA left keeps what it repaired
+/// and stays pending; the next one goes on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replay_stopped_downstream_at_its_limit_stays_pending(pool: PgPool) {
+    use epigraph_engine::admin_cascade::{
+        apply_after_widening, CascadeCause, CascadeState, CascadeTrigger,
+    };
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "limit-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "limit-owner").await;
+    let mut worlds = Vec::new();
+    for mass in [0.9, 0.1] {
+        let from = write(&pool, &s, eve, &format!("moved {mass}"), "private", None).await;
+        hide_input(&pool, &s, eve, from, mass).await;
+        let mut chain = vec![from];
+        for i in 0..3 {
+            let next = write(&pool, &s, dora, &format!("{i} {mass}"), "public", None).await;
+            wire_refutation(&pool, chain[i], dora, next).await;
+            chain.push(next);
+        }
+        publicize(&pool, &s, eve, &[from])
+            .await
+            .expect("publicized");
+        worlds.push(chain);
+    }
+    let differing = || async {
+        let mut n = 0;
+        for i in 1..4 {
+            let h = numbers(&pool, &s, dora, worlds[0][i], true).await;
+            n += usize::from(h != numbers(&pool, &s, dora, worlds[1][i], true).await);
+        }
+        n
+    };
+    assert!(
+        differing().await > 0,
+        "PREMISE: the act could not repair them"
+    );
+    let acts: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM security_events WHERE event_type = 'claim.publicized' ORDER BY created_at",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the acts");
+    assert_eq!(acts.len(), 2, "PREMISE");
+    let (_scoped, bypass) = fixture::bypass(&pool).await;
+    for act in acts {
+        let trigger = CascadeTrigger::new(CascadeCause::Widening, Some(eve), None, act, None);
+        let mut conn = pool.acquire().await.expect("acquire");
+        let status = apply_after_widening(&mut conn, &bypass, &trigger, 0).await;
+        assert_eq!(status.status, CascadeState::Failed, "{status:?}");
+    }
+    let report = replay(&pool).await;
+    assert_eq!((report.pending, report.applied), (2, 2), "{report:?}");
+    assert_eq!(differing().await, 0);
+    assert_eq!(replay(&pool).await.pending, 0);
+}
+
+/// An act repairs up to its limit of claims downstream; the replay finishes the
+/// rest.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_leaves_the_claims_downstream_past_its_limit_to_the_replay(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "wide-author").await;
+    let from = write(&pool, &s, eve, "moved", "private", None).await;
+    hide_input(&pool, &s, eve, from, 0.9).await;
+    let past = 2;
+    for i in 0..epigraph_engine::retraction_cascade::MAX_ACT_DOWNSTREAM + past {
+        let to = write(&pool, &s, eve, &format!("target {i}"), "public", None).await;
+        wire_refutation(&pool, from, eve, to).await;
+    }
+    let kinds = || async {
+        let counts: Vec<i64> = sqlx::query_scalar(
+            "SELECT count(*) FROM mass_functions m JOIN edges e ON e.id = m.slot_id \
+              WHERE e.source_id = $1 AND m.slot_kind = 'edge' GROUP BY m.masses ORDER BY 1",
+        )
+        .bind(from)
+        .fetch_all(&pool)
+        .await
+        .expect("the edge BBAs");
+        counts
+    };
+    let all = i64::try_from(epigraph_engine::retraction_cascade::MAX_ACT_DOWNSTREAM + past)
+        .expect("a small count");
+    assert_eq!(kinds().await, vec![all], "PREMISE");
+    publicize(&pool, &s, eve, &[from])
+        .await
+        .expect("publicized");
+    assert_eq!(kinds().await, vec![2, all - 2], "the act");
+    replay(&pool).await;
+    assert_eq!(kinds().await, vec![all], "the replay");
+}
+
+/// The stored scoped row of a claim downstream is a fold of its BBAs too: the
+/// replay writes it afresh.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_writes_a_downstream_claims_scoped_row_afresh(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let ours = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "down-scoped-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "down-scoped-other").await;
+    add_member(&pool, ours, eve, "admin").await;
+    let (binary, _) = frames(&pool).await;
+    let mut served = Vec::new();
+    for mass in [0.9, 0.1] {
+        let from = write(&pool, &s, eve, &format!("moved {mass}"), "team", Some(ours)).await;
+        let t = write(&pool, &s, carol, &format!("theirs {mass}"), "public", None).await;
+        hide_input(&pool, &s, eve, from, mass).await;
+        wire_refutation(&pool, from, eve, t).await;
+        stale_scoped_row(&pool, t, binary, "global", None).await;
+        let stale = served_scoped(&pool, &s, carol, t, "global", None).await;
+        publicize(&pool, &s, eve, &[from])
+            .await
+            .expect("publicized");
+        replay(&pool).await;
+        let fresh = served_scoped(&pool, &s, carol, t, "global", None).await;
+        assert!(fresh.is_some() && fresh != stale, "{stale:?} to {fresh:?}");
+        served.push(numbers(&pool, &s, carol, t, true).await);
+    }
+    assert_eq!(served[0], served[1]);
+}
+
+/// What the replay cannot fold again for a claim downstream is gone, not left
+/// as it was: a key with no input, a scope the claim's readers may not read, a
+/// community that has an override by now, and the divergence record. That
+/// holds for a claim the act left, one it repaired, and a moved claim fed by
+/// the first. A community's own override is no fold of the claim's BBAs and
+/// stays, and so do the rows of a claim no moved one feeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_removes_the_stored_folds_it_cannot_write_again(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let ours = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "gone-admin").await;
+    let (carol, carols) = fixture::seed_agent_with_group(&pool, "gone-other").await;
+    add_member(&pool, ours, eve, "admin").await;
+    let (binary, _) = frames(&pool).await;
+    let open = lens(&pool, "open", carol).await;
+    let empty = lens(&pool, "no input", carol).await;
+    let closed = lens(&pool, "not public", carol).await;
+    sqlx::query("UPDATE perspectives SET owner_group_id = $2 WHERE id = $1")
+        .bind(closed)
+        .bind(carols)
+        .execute(&pool)
+        .await
+        .expect("own the perspective");
+    make_group_private(&pool, "perspectives", closed).await;
+    let masses = serde_json::json!({ binary.to_string(): { "0": 0.99, "0,1": 0.01 } });
+    let since = community_of(&pool, carols, &[open], Some(masses.clone())).await;
+    let own = community_of(&pool, carols, &[open], Some(masses)).await;
+    let mut worlds = Vec::new();
+    let mut wrong = Vec::new();
+    for mass in [0.9, 0.1] {
+        let name = |n: &str| format!("{n} {mass}");
+        let from = write(&pool, &s, eve, &name("moved"), "team", Some(ours)).await;
+        let left = write(&pool, &s, carol, &name("left"), "public", None).await;
+        let repaired = write(&pool, &s, eve, &name("repaired"), "public", None).await;
+        let fed = write(&pool, &s, eve, &name("moved too"), "team", Some(ours)).await;
+        let apart = write(&pool, &s, carol, &name("apart"), "public", None).await;
+        hide_input(&pool, &s, eve, from, mass).await;
+        for claim in [left, repaired, apart] {
+            let ev = fixture::seed_evidence(&pool, claim, "observation").await;
+            bba_under_lens(&pool, claim, binary, carol, open, ev, 0.7).await;
+            bba_under_lens(&pool, claim, binary, carol, closed, ev, 0.7).await;
+        }
+        wire_refutation(&pool, from, eve, left).await;
+        wire_refutation(&pool, from, eve, repaired).await;
+        wire_refutation(&pool, left, carol, fed).await;
+        for claim in [left, repaired, fed, apart] {
+            stale_scoped_row(&pool, claim, binary, "global", None).await;
+            for id in [open, empty, closed] {
+                stale_scoped_row(&pool, claim, binary, "perspective", Some(id)).await;
+            }
+            for id in [since, own] {
+                stale_scoped_row(&pool, claim, binary, "community", Some(id)).await;
+            }
+            DivergenceRepository::store(&pool, claim, binary, 0.15, 0.8, 0.4, None)
+                .await
+                .expect("a divergence record");
+        }
+        sqlx::query(
+            "UPDATE ds_combined_beliefs SET strategy_used = 'override' WHERE scope_id = $1",
+        )
+        .bind(own)
+        .execute(&pool)
+        .await
+        .expect("mark the override");
+
+        publicize(&pool, &s, eve, &[from, fed])
+            .await
+            .expect("publicized");
+        // What the act writes for a moved claim fed by one past its limit: a
+        // fold of that claim's earlier value.
+        let stale: Cache = (Some(0.15), Some(0.1), Some(0.2));
+        sqlx::query(
+            "UPDATE ds_combined_beliefs SET belief = 0.1, plausibility = 0.2, \
+                                            pignistic_prob = 0.15 \
+              WHERE claim_id = $1 AND scope_type = 'global'",
+        )
+        .bind(fed)
+        .execute(&pool)
+        .await
+        .expect("an earlier fold");
+        replay(&pool).await;
+
+        for (claim, kept) in [
+            (left, [1, 0, 0, 0, 1, 0]),
+            (repaired, [1, 0, 0, 0, 1, 0]),
+            // The act deleted all of a moved claim's; it has no BBA under a lens.
+            (fed, [0, 0, 0, 0, 0, 0]),
+            (apart, [1, 1, 1, 1, 1, 1]),
+        ] {
+            let mut rows = Vec::new();
+            for id in [open, empty, closed, since, own] {
+                rows.push(rows_at_scope(&pool, claim, id).await);
+            }
+            rows.push(divergence_rows(&pool, claim).await);
+            if rows != kept {
+                wrong.push(format!("{claim} of {mass}: {rows:?}, expected {kept:?}"));
+            }
+            let global = served_scoped(&pool, &s, carol, claim, "global", None).await;
+            if global.is_none_or(|g| same(&g, &stale) != (claim == apart)) {
+                wrong.push(format!("{claim} of {mass}: its global row"));
+            }
+        }
+        worlds.push([left, repaired, fed]);
+    }
+    for i in 0..3 {
+        let h = numbers(&pool, &s, carol, worlds[0][i], true).await;
+        let l = numbers(&pool, &s, carol, worlds[1][i], true).await;
+        if h != l {
+            wrong.push(format!("claim {i}: {h} against {l}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// The same for a compound the act took a BBA from: its cache stays, the moved
+/// claim gives it nothing any more, and its stored folds follow all the same.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_reaches_the_stored_folds_of_a_compound_that_lost_its_input(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "compound-author").await;
+    let (binary, _) = frames(&pool).await;
+    let from = write(&pool, &s, eve, "moved", "private", None).await;
+    drop_bbas(&pool, from).await;
+    hide_input(&pool, &s, eve, from, 0.9).await;
+    let compound = write(&pool, &s, eve, "a compound", "public", None).await;
+    let part = write(&pool, &s, eve, "its part", "public", None).await;
+    decompose(&pool, compound, part).await;
+    let edge = wire(&pool, from, eve, compound, "refutes").await;
+    stale_scoped_row(&pool, compound, binary, "global", None).await;
+    let empty = lens(&pool, "no input", eve).await;
+    stale_scoped_row(&pool, compound, binary, "perspective", Some(empty)).await;
+    DivergenceRepository::store(&pool, compound, binary, 0.15, 0.8, 0.4, None)
+        .await
+        .expect("a divergence record");
+    let folded_at = || async {
+        sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            "SELECT belief_folded_at FROM claims WHERE id = $1",
+        )
+        .bind(compound)
+        .fetch_one(&pool)
+        .await
+        .expect("when it was folded")
+    };
+    let before = folded_at().await;
+    publicize(&pool, &s, eve, &[from])
+        .await
+        .expect("publicized");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE slot_id = $1")
+        .bind(edge)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!((left, folded_at().await), (0, before), "PREMISE");
+    replay(&pool).await;
+    assert_eq!(rows_at_scope(&pool, compound, empty).await, 0);
+    assert_eq!(divergence_rows(&pool, compound).await, 0);
+    let stale: Cache = (Some(0.15), Some(0.1), Some(0.2));
+    let global = served_scoped(&pool, &s, eve, compound, "global", None).await;
+    assert!(global.is_some_and(|g| !same(&g, &stale)));
+}
+
+/// Edges wired from a claim while an act on it runs. On a claim the act has
+/// locked, the wire waits and derives its BBA from the new value. On one the
+/// act does not know, the wire reads the value of before, and stores its BBA
+/// later than the act's own time; the replay derives that one anew. (A third
+/// connection holds the moved claim's evidence, which stops the act after it
+/// has its first locks.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_wired_while_the_act_runs_ends_on_the_new_value(
+    pool_opts: sqlx::postgres::PgPoolOptions,
+    conn_opts: sqlx::postgres::PgConnectOptions,
+) {
+    let pool = pool_opts
+        .max_connections(12)
+        .connect_with(conn_opts)
+        .await
+        .expect("pool");
+    let s = std::sync::Arc::new(app_role(&pool).await);
+    let (eve, _) = fixture::seed_human_operator(&pool, "race-author").await;
+    let masses = |edge: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT masses FROM mass_functions WHERE slot_kind = 'edge' AND slot_id = $1",
+            )
+            .bind(edge)
+            .fetch_one(&pool)
+            .await
+            .expect("the edge's BBA")
+        }
+    };
+    let mut worlds = Vec::new();
+    for mass in [0.9, 0.1] {
+        let mut ids = Vec::new();
+        for name in ["moved", "known", "unknown"] {
+            let text = format!("{name} {mass}");
+            ids.push(write(&pool, &s, eve, &text, "private", None).await);
+        }
+        let (from, known, unknown) = (ids[0], ids[1], ids[2]);
+        hide_input(&pool, &s, eve, from, mass).await;
+        wire_refutation(&pool, from, eve, known).await;
+
+        let mut held = pool.begin().await.expect("begin");
+        sqlx::query("SELECT 1 FROM evidence WHERE claim_id = $1 FOR UPDATE")
+            .bind(from)
+            .execute(&mut *held)
+            .await
+            .expect("hold the evidence");
+        let act = {
+            let (pool, s) = (pool.clone(), s.clone());
+            tokio::spawn(async move {
+                publicize(&pool, &s, eve, &[from])
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.message.to_string())
+            })
+        };
+        until_waiting(&pool, 1, &act).await;
+        let unseen = wire(&pool, from, eve, unknown, "supports").await;
+        let waiting = {
+            let pool = pool.clone();
+            tokio::spawn(async move { wire(&pool, from, eve, known, "supports").await })
+        };
+        until_waiting(&pool, 2, &waiting).await;
+        held.commit().await.expect("release");
+        act.await.expect("the act's task").expect("publicized");
+        let waited = waiting.await.expect("the wire's task");
+        worlds.push((waited, unseen, known, unknown));
+    }
+    let [(waited, unseen, known, unknown), (waited_low, unseen_low, known_low, unknown_low)] =
+        worlds[..]
+    else {
+        panic!("two worlds");
+    };
+    assert_eq!(
+        masses(waited).await,
+        masses(waited_low).await,
+        "on a claim the act had locked, right after the act"
+    );
+    assert_ne!(
+        masses(unseen).await,
+        masses(unseen_low).await,
+        "PREMISE: the other wire read the value of before the act"
+    );
+    let late: bool = sqlx::query_scalar(
+        "SELECT bool_and(m.created_at > (SELECT max(e.created_at) FROM security_events e \
+                                          WHERE e.event_type = 'claim.publicized')) \
+           FROM mass_functions m WHERE m.slot_id = $1",
+    )
+    .bind(unseen_low)
+    .fetch_one(&pool)
+    .await
+    .expect("the times");
+    assert!(late, "PREMISE: it was stored after the act's time");
+
+    let report = replay(&pool).await;
+    assert_eq!((report.pending, report.applied), (2, 2), "{report:?}");
+    assert_eq!(masses(unseen).await, masses(unseen_low).await);
+    for (high, low) in [(known, known_low), (unknown, unknown_low)] {
+        assert_eq!(
+            numbers(&pool, &s, eve, high, true).await,
+            numbers(&pool, &s, eve, low, true).await,
+        );
+    }
+}
+
+/// An act is followed up however long the replay was away, and counted until
+/// it is. One from before the fixed first act is historical: neither.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_waits_for_the_replay_without_a_time_limit_and_is_counted(pool: PgPool) {
+    use epigraph_db::repos::admin_cascade::{pending_summary, WIDENING_ACTS_FROM};
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "old-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "old-owner").await;
+    let mut targets = Vec::new();
+    for seconds in [1.0, -1.0] {
+        let from = write(&pool, &s, eve, &format!("moved {seconds}"), "private", None).await;
+        hide_input(&pool, &s, eve, from, 0.9).await;
+        let to = write(
+            &pool,
+            &s,
+            dora,
+            &format!("theirs {seconds}"),
+            "public",
+            None,
+        )
+        .await;
+        wire_refutation(&pool, from, dora, to).await;
+        publicize(&pool, &s, eve, &[from])
+            .await
+            .expect("publicized");
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .expect("the audit table is append-only");
+        let aged = sqlx::query(
+            "UPDATE security_events SET created_at = $2::timestamptz + make_interval(secs => $3) \
+              WHERE event_type = 'claim.publicized' AND details->'claim_ids' ? $1",
+        )
+        .bind(from.to_string())
+        .bind(WIDENING_ACTS_FROM)
+        .bind(seconds)
+        .execute(&mut *tx)
+        .await
+        .expect("age the act")
+        .rows_affected();
+        assert_eq!(aged, 1, "PREMISE");
+        tx.commit().await.expect("commit");
+        targets.push(to);
+    }
+    let edge_bba = |claim: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM mass_functions WHERE claim_id = $1 AND slot_kind = 'edge'",
+            )
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("the edge's BBA")
+        }
+    };
+    let before = [edge_bba(targets[0]).await, edge_bba(targets[1]).await];
+    let summary = pending_summary(&pool, 5).await.expect("summary");
+    assert_eq!((summary.pending, summary.unwalked), (0, 1), "{summary:?}");
+    assert!(
+        summary.oldest_unwalked_age_s.is_some_and(|age| age > 0),
+        "{summary:?}"
+    );
+    let report = replay(&pool).await;
+    assert_eq!((report.pending, report.applied), (1, 1), "{report:?}");
+    assert_ne!(edge_bba(targets[0]).await, before[0], "derived anew");
+    assert_eq!(edge_bba(targets[1]).await, before[1], "historical");
+    let summary = pending_summary(&pool, 5).await.expect("summary");
+    assert_eq!((summary.pending, summary.unwalked), (0, 0), "{summary:?}");
+    assert_eq!(summary.oldest_unwalked_age_s, None);
+}
+
+/// Wait until `n` backends of this database wait on a lock; panic when `task`
+/// finishes first or the deadline passes.
+async fn until_waiting<T>(pool: &PgPool, n: i64, task: &tokio::task::JoinHandle<T>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND pid <> pg_backend_pid()",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waiting >= n {
+            return;
+        }
+        assert!(!task.is_finished(), "finished before it met a lock");
+        assert!(std::time::Instant::now() < deadline, "never met a lock");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+/// An act on a claim, and the marking of a duplicate that supports or refutes
+/// it, at the same time: both take the claim, then the edge, so the second
+/// waits and neither is refused. (The third connection holds the claim's
+/// evidence, which stops the act after it has its first locks.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_and_a_mark_that_meet_on_a_claim_both_finish(
+    pool_opts: sqlx::postgres::PgPoolOptions,
+    conn_opts: sqlx::postgres::PgConnectOptions,
+) {
+    let pool = pool_opts
+        .max_connections(12)
+        .connect_with(conn_opts)
+        .await
+        .expect("pool");
+    let s = std::sync::Arc::new(app_role(&pool).await);
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "meet-author").await;
+    add_member(&pool, t, eve, "writer").await;
+    for into_team in [false, true] {
+        let duplicate = write(
+            &pool,
+            &s,
+            eve,
+            &format!("the duplicate, {into_team}"),
+            "private",
+            None,
+        )
+        .await;
+        let canonical = write(
+            &pool,
+            &s,
+            eve,
+            &format!("the canonical, {into_team}"),
+            "private",
+            None,
+        )
+        .await;
+        let target = write(
+            &pool,
+            &s,
+            eve,
+            &format!("what they refute, {into_team}"),
+            "private",
+            None,
+        )
+        .await;
+        for id in [duplicate, canonical] {
+            if into_team {
+                share(&pool, &s, eve, &[id], t).await.expect("shared");
+            } else {
+                publicize(&pool, &s, eve, &[id]).await.expect("publicized");
+            }
+        }
+        wire_refutation(&pool, duplicate, eve, target).await;
+
+        let mut held = pool.begin().await.expect("begin");
+        let rows = sqlx::query("SELECT 1 FROM evidence WHERE claim_id = $1 FOR UPDATE")
+            .bind(target)
+            .execute(&mut *held)
+            .await
+            .expect("hold the evidence")
+            .rows_affected();
+        assert_eq!(rows, 1, "PREMISE");
+        let act = {
+            let (pool, s) = (pool.clone(), s.clone());
+            tokio::spawn(async move {
+                if into_team {
+                    share(&pool, &s, eve, &[target], t).await
+                } else {
+                    publicize(&pool, &s, eve, &[target]).await
+                }
+                .map_err(|e| e.message.to_string())
+            })
+        };
+        until_waiting(&pool, 1, &act).await;
+        let mark = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                let (_scoped, bypass) = fixture::bypass(&pool).await;
+                epigraph_engine::retraction_cascade::mark_duplicate_with_cascade(
+                    &mut pool.acquire().await.expect("acquire"),
+                    &bypass,
+                    duplicate,
+                    canonical,
+                )
+                .await
+            })
+        };
+        until_waiting(&pool, 2, &mark).await;
+        held.commit().await.expect("release");
+        act.await
+            .expect("the act's task")
+            .unwrap_or_else(|e| panic!("into_team={into_team}: the act: {e}"));
+        let marked = mark.await.expect("the mark's task").expect("the mark");
+        assert!(
+            marked.errors.is_empty(),
+            "into_team={into_team}: {marked:?}"
+        );
+        let edges: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT e.source_id FROM mass_functions m JOIN edges e ON e.id = m.slot_id \
+              WHERE m.claim_id = $1 AND m.slot_kind = 'edge'",
+        )
+        .bind(target)
+        .fetch_all(&pool)
+        .await
+        .expect("the target's edge BBAs");
+        assert_eq!(edges, vec![canonical], "into_team={into_team}");
+    }
 }

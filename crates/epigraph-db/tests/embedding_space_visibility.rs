@@ -174,11 +174,13 @@ async fn every_claim_read_of_a_space_hides_another_groups_claims_by_itself(pool:
     ] {
         // With a document filter and without: two statements.
         for doi in [None, Some(DOI)] {
-            let since = ClaimRepository::search_by_embedding_in_space_since_conn(
+            let since = ClaimRepository::search_by_embedding_page_conn(
                 &mut conn,
                 viewer,
-                &c.space,
+                Some(&c.space),
                 QUERY,
+                // Selects nothing when a space is given.
+                1536,
                 10,
                 doi,
                 None,
@@ -187,7 +189,7 @@ async fn every_claim_read_of_a_space_hides_another_groups_claims_by_itself(pool:
             .await
             .expect("since");
             assert_eq!(
-                sorted(since.iter().map(|h| h.claim_id)),
+                sorted(since.hits.iter().map(|h| h.claim_id)),
                 vectors,
                 "{who}: since, {doi:?}"
             );

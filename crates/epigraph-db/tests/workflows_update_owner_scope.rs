@@ -596,7 +596,7 @@ async fn the_recorded_submitter_is_write_once(pool: PgPool) {
 async fn the_plan_edit_lock_holds_a_readable_row_the_caller_does_not_write(pool: PgPool) {
     let w = world(&pool).await;
     let mut tx = w.scoped.begin_as(&w.stranger).await.expect("stamped tx");
-    let locked = epigraph_db::WorkflowRepository::lock_for_plan_edit(&mut *tx, w.public)
+    let locked = epigraph_db::WorkflowRepository::lock_for_plan_edit(&mut tx, w.public)
         .await
         .expect("lock_for_plan_edit");
     assert!(locked, "a reader of the public row locks it");
@@ -610,16 +610,34 @@ async fn the_plan_edit_lock_holds_a_readable_row_the_caller_does_not_write(pool:
                 .unwrap_or_default()
         });
     assert_eq!(held.map(|_| ()), Err("55P03".into()), "the row is held");
-    let unreadable = epigraph_db::WorkflowRepository::lock_for_plan_edit(&mut *tx, w.private)
+    let unreadable = epigraph_db::WorkflowRepository::lock_for_plan_edit(&mut tx, w.private)
         .await
         .expect("lock_for_plan_edit");
     assert!(!unreadable, "a row the caller cannot read is not locked");
+    // Its plan is still held, on the advisory key, so the plan's own edits
+    // wait for this caller.
+    let advisory_free = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))",
+            )
+            .bind(epigraph_db::repos::workflow::PLAN_EDIT_LOCK)
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("probe the plan's advisory lock")
+        }
+    };
+    assert!(!advisory_free(w.private).await, "the unread plan is held");
+    assert!(!advisory_free(w.public).await, "so is the read one");
     tx.rollback().await.expect("rollback");
     sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE NOWAIT")
         .bind(w.public)
         .execute(&pool)
         .await
         .expect("released with the transaction");
+    assert!(advisory_free(w.private).await, "released with it");
 }
 
 // ===================================================================
