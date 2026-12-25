@@ -11,10 +11,15 @@
 //! A field whose name ends like a secret and is not one is registered in
 //! [`NOT_SECRET`] with the reason; an entry that no longer matches fails.
 //!
-//! Limits: the scan goes by NAME, so a secret in a field called `value` or
-//! `code`, one inside another type (a map, a nested struct) and one in a
-//! hand-written `Debug` are not seen. Test directories are not scanned. The
-//! scan is textual and adds no dependency.
+//! Limits. The scan is textual and adds no dependency. It does not see:
+//! - by NAME: a field whose name does not end like [`SECRET_NAME_ENDINGS`]
+//!   (`value`, `code`, `state`, a plural, `token_value`);
+//! - by TYPE: a field whose type does not spell `String`, `str` or `u8` (a type
+//!   alias, a generic `T`, `OsString`, `HeaderValue`, `Bytes`, a JSON value, a
+//!   nested struct);
+//! - other printers: a hand-written `Debug`, a `tracing` field or an
+//!   `#[instrument]` argument;
+//! - test directories.
 //!
 //! CI selection: declared in `.github/scripts/test-shard.py` (WALKERS).
 
@@ -33,6 +38,8 @@ const SECRET_NAME_ENDINGS: &[&str] = &[
     "apikey",
     "privatekey",
     "signingkey",
+    "secretkey",
+    "encryptionkey",
     "agentkey",
     "basekey",
     "basekeyhex",
@@ -162,12 +169,14 @@ fn words(s: &[char]) -> Vec<String> {
         .collect()
 }
 
-/// `s` split at its top-level commas (`<` and `>` count as brackets).
+/// `s` split at its top-level commas (`<` and `>` count as brackets, the `>`
+/// of `->` does not).
 fn split_commas(s: &[char]) -> Vec<&[char]> {
     let (mut depth, mut from, mut parts) = (0, 0, Vec::new());
     for (i, c) in s.iter().enumerate() {
         match c {
             '(' | '[' | '{' | '<' => depth += 1,
+            '>' if i > 0 && s[i - 1] == '-' => {}
             ')' | ']' | '}' | '>' => depth -= 1,
             ',' if depth == 0 => {
                 parts.push(&s[from..i]);
@@ -391,6 +400,14 @@ fn the_scan_reads_each_shape_of_declaration() {
             "RawToken.RawToken",
             "K.base_key"
         ]
+    );
+    // A function-typed field does not hide the ones after it.
+    assert_eq!(
+        hits(
+            "#[derive(Debug)] struct F { f: fn(u8) -> u8, token: String, \
+             secret_key: Vec<u8>, encryption_key: [u8; 32] }"
+        ),
+        ["F.token", "F.secret_key", "F.encryption_key"]
     );
     // Not secrets, or not derived.
     assert_eq!(
