@@ -1077,10 +1077,21 @@ pub async fn run(
             .execute(&mut *tx)
             .await?;
         let shape = read_shape(&mut tx, o.paper, false).await?;
+        let requires_title = PaperRepository::requires_title(&mut tx).await?;
         tx.rollback().await?;
         let works = given.unwrap_or_else(|| proposed_works(&shape));
         let p = plan(&shape, &works, o.work_visibility)?;
         describe(&shape, &p, o.work_visibility, out)?;
+        if requires_title {
+            for w in p.works.iter().filter(|w| w.title.is_none()) {
+                writeln!(
+                    out,
+                    "work {:?} has no title, and this database's `papers` requires one: --apply \
+                     refuses until the works file gives it",
+                    w.label
+                )?;
+            }
+        }
         if let Some(path) = &o.works_out {
             write_works(path, &shape, &works)?;
             writeln!(out, "works file written to {}", path.display())?;

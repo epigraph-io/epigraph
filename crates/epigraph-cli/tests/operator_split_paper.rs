@@ -439,6 +439,10 @@ async fn a_work_key_someone_already_holds_is_refused(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_work_without_a_title_is_refused_where_titles_are_required(pool: PgPool) {
     let fx = seed(&pool, "unknown").await;
+    let warns = "has no title, and this database's `papers` requires one: --apply refuses";
+    let dry = run_op(&pool, &["split-paper", "--paper", &fx.merged.to_string()]).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(!dry.stdout.contains(warns), "001's table: {}", dry.show());
     sqlx::query("ALTER TABLE papers ALTER COLUMN title SET NOT NULL")
         .execute(&pool)
         .await
@@ -463,6 +467,10 @@ async fn a_work_without_a_title_is_refused_where_titles_are_required(pool: PgPoo
     ];
 
     std::fs::write(&works, format!("{}\t{label}\n", fx.t3)).unwrap();
+    let dry = run_op(&pool, &args[..5]).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    let warning = format!("work {label:?} {warns}");
+    assert!(dry.stdout.contains(&warning), "{}", dry.show());
     let r = apply_op(&pool, &args).await;
     assert_eq!(r.code, 1, "{}", r.show());
     assert!(
@@ -474,6 +482,8 @@ async fn a_work_without_a_title_is_refused_where_titles_are_required(pool: PgPoo
     assert!(!manifest.exists(), "a refused apply leaves no manifest");
 
     std::fs::write(&works, format!("{}\t{label}\tA Report\n", fx.t3)).unwrap();
+    let dry = run_op(&pool, &args[..5]).await;
+    assert!(!dry.stdout.contains(warns), "{}", dry.show());
     let r = apply_op(&pool, &args).await;
     assert_eq!(r.code, 0, "{}", r.show());
     let key = work_key(fx.merged, &label, Some("A Report"));
