@@ -2636,7 +2636,8 @@ enum Command {
         /// arXiv paper is `10.48550/arXiv.<id>`, with no version). Omit to leave
         /// it. Refused when another paper of the same scope holds it under any
         /// spelling, or while this paper carries a licence set for its current
-        /// key.
+        /// key; another scope's holder is only named. `doi:<key>` labels keep
+        /// the old key.
         #[arg(long)]
         doi: Option<String>,
         /// The corrected title (omit to leave it).

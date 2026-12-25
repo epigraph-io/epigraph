@@ -2529,11 +2529,22 @@ row written before they did, `retype-agents` stores it:
     WHERE a.agent_type = 'human'
       AND NOT EXISTS (SELECT 1 FROM human_operators h WHERE h.agent_id = a.id)
       AND NOT EXISTS (SELECT 1 FROM oauth_clients c
-                       WHERE c.agent_id = a.id AND c.client_type = 'human')
+                       WHERE c.client_type = 'human'
+                         AND (c.agent_id = a.id
+                              OR a.public_key = uuid_send(c.id) || uuid_send(c.id)))
+      AND NOT ('oauth-principal' = ANY (COALESCE(a.labels, '{}'::text[])))
+      AND NOT EXISTS (SELECT 1 FROM operator_links l WHERE l.operator_id = a.id)
+      AND a.orcid IS NULL
+      AND NOT EXISTS (SELECT 1 FROM edges e
+                       WHERE e.source_id = a.id AND e.source_type = 'agent'
+                         AND e.target_type = 'paper'
+                         AND lower(e.relationship) = 'authored')
+      AND (a.properties ? 'llm_model' OR NOT epigraph_is_legacy_fleet_parent(a.id))
     ORDER BY a.created_at;
    ```
 
-   People are among them: a named author of a paper is `human` too. Take only
+   It leaves out every row the verb refuses. People can still be among the
+   rest: a person need not have any of these records. Take only
    the rows you know are software, one list per type.
 2. `epigraph-operator retype-agents --agents-file <file> --to llm|software_agent --reason <text>`
    (dry run). It refuses an agent that any record says is a person, and one

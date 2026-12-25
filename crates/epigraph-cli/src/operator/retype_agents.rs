@@ -23,7 +23,8 @@
 //! * **Dry run by default.** Without `--apply` the same statements, the audit
 //!   row included, run in a transaction that is rolled back.
 //! * **Confirmed.** `--apply` needs `--confirm-count N` and `--confirm-plan D`,
-//!   the dry run's count and its digest of the ids and the type.
+//!   the dry run's count and its digest of the ids, the type and the
+//!   LEGACY-PARENT marks.
 //! * **Audited.** One `agent.types_changed` row per run, listing every agent.
 //! * **Reversible.** `--apply` needs `--manifest-out`, written and fsynced
 //!   BEFORE the commit. `--reverse --manifest F` restores `'human'` on each
@@ -42,6 +43,10 @@
 //! recording a legacy succession FROM it, which asks for the `'human'` default
 //! itself. The dry run marks those agents `LEGACY-PARENT`: record their
 //! successions first.
+//!
+//! An agent typed `'human'` is never attached to a role, and a retyped one can
+//! be. An agent attached to a role holds that role's standing, and the
+//! transactions that use it must be READ COMMITTED (migration 166).
 
 use super::client_scope::Operator;
 use super::manifest::Writer;
@@ -356,7 +361,14 @@ pub async fn run(
         }
     }
 
-    let digest = plan_digest(changed.iter().map(|a| format!("{} {to}", a.id)));
+    let digest = plan_digest(changed.iter().map(|a| {
+        let mark = if a.legacy_parent {
+            " LEGACY-PARENT"
+        } else {
+            ""
+        };
+        format!("{} {to}{mark}", a.id)
+    }));
     let mut out = Outcome {
         to: opts.to,
         changed,
@@ -384,7 +396,7 @@ pub async fn run(
     if opts.apply && opts.confirm_plan.as_deref() != Some(out.digest.as_str()) {
         tx.rollback().await.context("rolling back")?;
         bail!(
-            "--confirm-plan is not the digest of this run's agents and type ({}). Nothing was \
+            "--confirm-plan is not the digest of this run's agents, type and marks ({}). Nothing was \
              written. Re-run the dry run and read its AGENT lines.",
             out.digest
         );

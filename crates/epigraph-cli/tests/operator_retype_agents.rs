@@ -12,7 +12,7 @@
 
 mod viewer_fixture;
 
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool, Row};
 use std::path::PathBuf;
 use std::process::Command;
 use uuid::Uuid;
@@ -65,14 +65,20 @@ impl Bench {
         }
     }
 
-    fn verb(&self, args: &[&str]) -> Run {
-        let out = Command::new(BIN)
-            .args(["retype-agents", "--reason", "type repair"])
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.args(["retype-agents", "--reason", "type repair"])
             .args(args)
             .env("RUST_LOG", "warn")
             .env_remove("DATABASE_URL")
             .env_remove("MAINTENANCE_DATABASE_URL")
-            .env(DSN_ENV, &self.dsn)
+            .env(DSN_ENV, &self.dsn);
+        cmd
+    }
+
+    fn verb(&self, args: &[&str]) -> Run {
+        let out = self
+            .command(args)
             .output()
             .expect("spawn epigraph-operator");
         Run {
@@ -120,6 +126,22 @@ impl Bench {
             ],
         );
         (r, m)
+    }
+
+    /// What the candidate query of docs/deploy.md lists, run as this login.
+    async fn candidates(&self) -> Vec<Uuid> {
+        let doc = include_str!("../../../docs/deploy.md");
+        let (_, at) = doc
+            .split_once("**Retyping software agents stored as `human`")
+            .expect("the section");
+        let (_, sql) = at.split_once("```sql\n").expect("the query");
+        let (sql, _) = sql.split_once("```").expect("its end");
+        let mut conn = sqlx::PgConnection::connect(&self.dsn)
+            .await
+            .expect("connect");
+        let rows = sqlx::query(sql).fetch_all(&mut conn).await.expect("run it");
+        conn.close().await.expect("close");
+        rows.iter().map(|r| r.get("id")).collect()
     }
 
     async fn done(self, pool: &PgPool) {
@@ -451,6 +473,13 @@ async fn a_person_or_a_typed_agent_stops_the_whole_run(pool: PgPool) {
     );
     assert!(events(&pool).await.is_empty());
     assert_eq!(types(&pool, &[stand_in]).await, ["human"]);
+    let listed = b.candidates().await;
+    assert!(listed.contains(&software), "the runbook lists it");
+    for id in [
+        operator, signed_in, stand_in, principal, orcid, author, role,
+    ] {
+        assert!(!listed.contains(&id), "the runbook lists a refused {id}");
+    }
     b.done(&pool).await;
 }
 
@@ -495,6 +524,7 @@ async fn a_link_refuses_its_operator_and_marks_a_legacy_parent(pool: PgPool) {
             "a legacy fleet parent with no llm_model",
         ],
     );
+    assert!(!b.candidates().await.contains(&fleet));
     sqlx::query("UPDATE agents SET properties = '{\"llm_model\": \"m\"}' WHERE id = $1")
         .bind(fleet)
         .execute(&pool)
@@ -504,6 +534,21 @@ async fn a_link_refuses_its_operator_and_marks_a_legacy_parent(pool: PgPool) {
         0,
         &["(1 LEGACY-PARENT)", "\tLEGACY-PARENT", "record it first"],
     );
+    assert!(b.candidates().await.contains(&fleet));
+
+    // The digest covers the mark: without its legacy key the agent is still
+    // retyped, and the plan that showed the mark no longer confirms it.
+    let plan = b.plan(&[fleet], "llm");
+    sqlx::query("DELETE FROM agent_keys WHERE agent_id = $1")
+        .bind(fleet)
+        .execute(&pool)
+        .await
+        .expect("drop the legacy key");
+    b.retype(&[fleet], "llm", &[])
+        .expect(0, &["1 agent(s) to change (0 LEGACY-PARENT)"]);
+    let (r, _) = b.apply(&[fleet], "llm", "1", &plan);
+    r.expect(1, &["--confirm-plan is not the digest"]);
+    assert_eq!(types(&pool, &[fleet]).await, ["human"]);
 
     // The link alone refuses its operator: the registry row and client go.
     sqlx::query("ALTER TABLE human_operators DISABLE TRIGGER USER")
@@ -518,6 +563,56 @@ async fn a_link_refuses_its_operator_and_marks_a_legacy_parent(pool: PgPool) {
     unlink_clients(&pool, operator).await;
     b.retype(&[operator], "llm", &[])
         .expect(3, &["an operator link names it as the operator"]);
+    assert!(!b.candidates().await.contains(&operator));
+    b.done(&pool).await;
+}
+
+/// The listed rows are locked before they are read: a record of a person that
+/// another transaction is writing when the run starts is seen, not missed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_in_progress_is_waited_for_and_seen(pool: PgPool) {
+    let b = Bench::new(&pool, "epigraph_maintenance").await;
+    let id = agent(&pool, "software so far", None).await;
+    let plan = b.plan(&[id], "software_agent");
+    let (list, manifest) = (b.path("txt"), b.path("jsonl"));
+    std::fs::write(&list, id.to_string()).expect("list");
+
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("UPDATE agents SET orcid = '0000-0002-1825-0097' WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .expect("orcid");
+    let child = b
+        .command(&["--agents-file", &list, "--to", "software_agent", "--apply"])
+        .args(["--confirm-count", "1", "--confirm-plan", &plan])
+        .args(["--manifest-out", &manifest])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn epigraph-operator");
+    let mut waiting = false;
+    for _ in 0..200 {
+        waiting = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE usename = $1 AND wait_event_type = 'Lock')",
+        )
+        .bind(&b.role)
+        .fetch_one(&pool)
+        .await
+        .expect("activity");
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tx.commit().await.expect("commit");
+    let out = child.wait_with_output().expect("wait");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(waiting, "PREMISE: the run waited for the row");
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    assert!(said.contains("it has an ORCID"), "{said}");
+    assert_eq!(types(&pool, &[id]).await, ["human"]);
     b.done(&pool).await;
 }
 

@@ -474,6 +474,7 @@ async fn a_key_another_paper_holds_in_any_spelling_is_refused(pool: PgPool) {
         "{}",
         r.show()
     );
+    assert!(r.stdout.contains("visibility public)"), "{}", r.show());
     assert!(!r.stdout.contains(&twin.to_string()), "{}", r.show());
     assert_eq!(key(&pool, id).await, new);
     drop_login(&pool, &login).await;

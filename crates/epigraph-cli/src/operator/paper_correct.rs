@@ -24,6 +24,11 @@
 //! version). Another paper of the same scope that holds the key under any
 //! spelling refuses it. The two rows are then one paper, and joining them is
 //! `merge-papers`'s job, not this verb's.
+//!
+//! A paper of another scope may hold the same key, as migration 376 allows; the
+//! verb names it in a NOTE line, and its first line says whether the corrected
+//! paper is public. The `doi:<key>` labels on claims are not rewritten: they
+//! keep the key they were written with.
 
 use anyhow::bail;
 use epigraph_db::repos::paper::{canonical_document_key, is_bare_doi, ARXIV_DOI_PREFIX};
@@ -122,15 +127,20 @@ pub async fn run(
     out: &mut impl Write,
 ) -> anyhow::Result<Report> {
     let mut tx = conn.begin().await?;
-    let row: Option<(String, Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT doi, title, journal FROM public.papers WHERE id = $1")
-            .bind(o.paper)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((doi, old_title, old_journal)) = row else {
+    let row: Option<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT doi, title, journal, visibility::text FROM public.papers WHERE id = $1",
+    )
+    .bind(o.paper)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((doi, old_title, old_journal, visibility)) = row else {
         bail!("no paper {}; nothing was changed", o.paper);
     };
-    writeln!(out, "paper {} (key {doi:?})", o.paper)?;
+    writeln!(
+        out,
+        "paper {} (key {doi:?}, visibility {visibility})",
+        o.paper
+    )?;
     writeln!(
         out,
         "doi: {doi:?} -> {:?}",
