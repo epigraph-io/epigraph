@@ -1,0 +1,21 @@
+{
+  "items": [
+    {
+      "DOI": "10.5555/ABC.2026.01",
+      "title": ["Tip-induced transfer of single atoms"],
+      "container-title": ["Journal of Examples"],
+      "findings": [
+        { "accession": "EX-0001/1", "text": "Transfer succeeds below 5 K." },
+        { "accession": "EX-0001/2", "text": "Transfer fails on an oxidised surface." }
+      ]
+    },
+    {
+      "DOI": "10.5555/xyz.2026.02",
+      "title": ["A survey of surface passivation"],
+      "container-title": [],
+      "findings": [
+        { "accession": "EX-0002/1", "text": "Hydrogen passivation is stable for one hour." }
+      ]
+    }
+  ]
+}

@@ -142,9 +142,13 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // transaction. `import_claim_conn`'s reads (the identity's current holder
     // in the declared owner group; the written claim read back) only decide
     // the import they guard; `declare_conn`'s UPDATE is spliced on the
-    // viewer's writable set.
+    // viewer's writable set. `import_edge_conn` splices the viewer into the
+    // read of both ends; its exempt reads are the identity's records in the
+    // declared owner group, the dedup probe of the edge writers between two
+    // ends the viewer reads, and the written edge read back.
     ("external_identity.rs", "declare_conn"),
     ("external_identity.rs", "import_claim_conn"),
+    ("external_identity.rs", "import_edge_conn"),
     ("mass_function.rs", "list_claim_ids"),
     ("semantic_link.rs", "retract"),
     ("triple.rs", "index_counts"),
@@ -1068,6 +1072,28 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          read back to the caller; the viewer is spent on the stamp.",
     ),
     (
+        "external_identity.rs",
+        "import_paper_conn",
+        "WRITE (get-or-create) of one `papers` row in the scope its declared `TenancyDecl` \
+         names, on the importer's stamped connection (backlog 16f30831). Its one read of its \
+         own is the identity's current holder in that owner group, which 423's row policy \
+         filters; the paper goes through `find_in_scope` and `get_or_create_declaring`. It \
+         returns the id of the scope's own row and whether that row differs.",
+    ),
+    (
+        "external_identity.rs",
+        "lock_identity",
+        "Takes one transaction-scoped advisory lock keyed on an owner group and an external \
+         identity. It reads no table.",
+    ),
+    (
+        "external_identity.rs",
+        "paper_fields",
+        "READ of one `papers` row by the id `import_paper_conn` just resolved in the declared \
+         scope, on the importer's stamped connection, whose row security filters `papers` and \
+         `external_identifiers`. The values are only compared; none is returned to the caller.",
+    ),
+    (
         "paper.rs",
         "get_or_create",
         "WRITE of one `papers` row through `get_or_create_stored`, returning only its id: the \
@@ -1083,6 +1109,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          writes, and the scope's conflicting row is always one the writer reads (public, or \
          its own group's). The id and title it returns are the writer's own row's; it reads \
          nothing else.",
+    ),
+    (
+        "paper.rs",
+        "get_or_create_declaring",
+        "The body of `get_or_create_stored` (same statement, same scope, same row security), \
+         which also sets a NEW row's `properties`; a hit never touches the stored ones.",
     ),
     (
         "paper.rs",
@@ -7521,8 +7553,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write (backlog 16f30831, K9 import), all on the caller's stamped
     // transaction: the transaction-scoped advisory lock that serializes one
-    // identity's imports; the read of its current holder in the declared owner
-    // group (423's row policy and claims' row security hide one the session
+    // identity's imports (`lock_identity`); the read of its current holder in
+    // the declared owner group, the check for a retired record of the same
+    // content (423's row policy and claims' row security hide what the session
     // cannot read) and the read-back of the claim just written, each only
     // compared to decide the import; and the two writes, whose WITH CHECK
     // judges the stamp. The declaration itself (`declare_conn`) is spliced.
@@ -7532,9 +7565,29 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::create_signed_reporting_conn",
             "ClaimRepository::supersede_act_conn",
-            "sqlx::query(SELECT).execute",
+            "lock_identity",
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_as(dynamic).fetch_optional",
+            "sqlx::query_scalar(dynamic).fetch_one",
+        ],
+    ),
+    // write (backlog 16f30831, K9 import), as above, after a spliced read of
+    // both ends: the lock, the identity's records in the declared owner group,
+    // the edge writers' dedup probe between those ends, the retraction of the
+    // edge the import replaces with its belief inputs, the insert, and the
+    // read-back of the written edge's owner group.
+    (
+        "external_identity.rs",
+        "import_edge_conn",
+        &[
+            "EdgeRepository::create_if_not_exists_signed_conn",
+            "EdgeRepository::create_symmetric_if_absent_row_signed_conn",
+            "EdgeRepository::retract_by_id",
+            "EdgeRepository::withdraw_edge_bbas_conn",
+            "lock_identity",
+            "sqlx::query_as(dynamic).fetch_all",
+            "sqlx::query_scalar(dynamic).fetch_optional",
+            "sqlx::query_scalar(dynamic).fetch_optional",
         ],
     ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.

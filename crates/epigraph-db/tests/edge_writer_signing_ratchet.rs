@@ -538,6 +538,14 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // An external import's edge, symmetric or directed (backlog 16f30831),
+    // signed with the key its caller passes.
+    site(
+        "crates/epigraph-db/src/repos/external_identity.rs",
+        "import_edge_conn",
+        2,
+        Signed,
+    ),
     site(
         "crates/epigraph-db/src/repos/claim_ingest.rs",
         "record_signed_conn",

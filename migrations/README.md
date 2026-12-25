@@ -7924,6 +7924,21 @@ the commit that closes it. No block is open.
   (section 0 has the definitions; it then takes no lock on those tables), or run it at a quiet moment.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
+- **477**: `evidence_under_seal_guard` and `sealed_claim_owner_guard` (backlog a4bfb534). A sealed
+  claim's own group holds no new plaintext evidence on it. Adds `epigraph_evidence_under_seal_guard()`
+  and `epigraph_sealed_claim_owner_guard()` (SECURITY DEFINER owned by `epigraph_maintenance`,
+  search_path pinned, EXECUTE revoked from PUBLIC; the form 212 and 238 use to read
+  `claim_encryption`). The first, AFTER INSERT OR UPDATE OF `claim_id, owner_group_id` on `evidence`,
+  refuses `EVS01` for a row whose owner group is the claim's while the claim carries ciphertext and
+  the row has no ciphertext record of its own, so a sealed claim still changes group with its
+  encrypted evidence; the owner is judged again when the tenancy triggers settle it, and it takes
+  `FOR KEY SHARE` on the claim before it looks, so it waits for a seal in progress. The second, AFTER
+  UPDATE OF `owner_group_id` on `claims`, refuses `EVS02` when a sealed claim moves to a group that
+  holds a plaintext row on it. Both are 42501 and state guards (`refusal_codes.rs::REGISTRY`).
+  Evidence another group holds is admitted as before; no session is exempt; seal, unseal and existing
+  rows are untouched. Pinned by `epigraph-db/tests/evidence_under_seal_guard.rs`. Undo:
+  `docs/runbooks/477-undo.sql` (md5 precondition on both bodies). **Deploy order:** either.
+
 - **479**: `claim_lock_for_attach_and_share` (backlog burndown M1222-140). An attach by a member of
   the claim's group, and a share, take the claim row lock `epigraph_narrow_claims` and
   `epigraph_publicize_claims` take, first and in id order. `epigraph_attach_writer_owner()` (469)
@@ -7969,6 +7984,44 @@ the commit that closes it. No block is open.
   refused (55000). Claims
   that came back earlier get no job: `embed_backfill` fills them. Undo: `docs/runbooks/480-undo.sql`.
   **Validated on throwaway databases only.**
+- **482**: `public_claim_links_source_owned` (backlog 63018764, ruling 88a74b48). An edge between two
+  public claims is owned by the group that owns its SOURCE claim, so any writer of that group creates,
+  patches and retires it. Until now it was its writer's (120). NEW `epigraph_edge_claim_source_owner`
+  states the rule; 413's `epigraph_edges_tenancy` and 455's `epigraph_publicize_claims`, both
+  md5-guarded, are re-stated to read it. NEW BEFORE INSERT trigger `edges_tenancy_source_claim_guard`
+  (SECURITY INVOKER): a session that does not write for the source claim's group is refused `LNK01`
+  (42501), and nothing is written; an agent whose human operator writes the team is admitted, by 392's
+  INSERT policy, but only a writer of the team patches or retires the link. NEW SECURITY DEFINER
+  `epigraph_add_plan_claim_link`: a workflow edit's link out of a plan claim its caller does not write
+  for. It re-checks 435's edit authority (`WFO07`), takes only two public claims in force in that plan
+  (`WFO08`) whose source is the plan's own (else `LNK01`) and a relationship from its list, stamps the
+  source claim's group and writes one `workflows.plan_claim_link_write` audit row. NEW SECURITY DEFINER
+  `epigraph_remove_plan_step_link`: its twin for the `step_follows` link a mid-chain insert replaces,
+  under the same authority and source rule. It deletes only links the source claim's group owns, never
+  a pair another workflow row executes too, withdraws the belief rows keyed on the link, and writes one
+  `workflows.plan_step_link_remove` audit row per link. Unchanged: a world-owned source claim (the writer's
+  group, as 120), who may edit a workflow, that by any other path only a link's owner retires it,
+  every edge with an evidence, synthesis or workflow end, `epigraph_edge_source_owned`, `writer_group_id`,
+  and every visibility. **No backfill**: no row is rewritten. Pinned by
+  `epigraph-db/tests/claim_link_source_owned_482.rs` and `workflow_plan_claim_link_482.rs`. **Deploy
+  order:** migrate, then the binary: a 482 binary's privatization apply and revert, and some workflow
+  edits, call the new functions (`42883` without them); an older binary on
+  a 482 database answers `LNK01` without its class and fails a whole document ingest that meets it.
+  Undo: `docs/runbooks/482-undo.sql`, after rolling the binaries back and BEFORE `455-undo.sql` and
+  `413-undo.sql`, which refuse (55000) while 482 stands. **Validated on throwaway databases only.**
+
+- **483**: `drop_analyses_input_evidence_ids` (backlog 93184de6). Drops
+  `analyses.input_evidence_ids` (001), the older record of an analysis's inputs; the `evidence
+  --interpreted_by--> analysis` edges are the only one. Refuses (55000, nothing changed) while an
+  array names an id that exists as evidence or as a claim and has no `interpreted_by` edge, current
+  or retired, onto that analysis, and names the first; an id that names no row is dropped and
+  counted in a NOTICE. Refuses (42501) a role that cannot read every row. Pinned by
+  `epigraph-db/tests/analyses_inputs_column_483.rs`. Undo: `docs/runbooks/483-undo.sql` (the column
+  comes back EMPTY, so save the arrays to a private file before 483; run it BEFORE rolling back to a
+  binary that names the column). **Deploy order:** at least one deploy AFTER the binaries that
+  stopped using the column, the installed `experiment` CLI included (`docs/deploy.md`, row 483).
+  **Validated on a throwaway database when written.**
+
 - **484**: `operator_team_attach_lock` (backlog burndown M1222-179). An attach by an operated agent
   on a claim of a team its human operator writes (392) takes the claim row lock 479 has a direct
   member's attach take, and is decided on the locked row: evidence, BBAs, reasoning traces,
@@ -7981,6 +8034,134 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/operated_attach_lock_484.rs`. **Deploy order:** after 479, whose
   order against the binaries it shares. Undo: `docs/runbooks/484-undo.sql` (md5-guarded, idempotent), BEFORE `479-undo.sql`.
   **Validated on throwaway databases only.**
+- **485**: `tasks_maintenance_only` (backlog f4d3d65f, part of 75d6dd3c). `tasks` (001) names no
+  owner, and none can be derived for a row. Its routes and repository are deleted and nothing else
+  writes it, so, like `experiment_entities` (442), it is MAINTENANCE-ONLY: ENABLE and FORCE row
+  security with one bypass-only policy, `tasks_bypass_only`. The application role loses INSERT,
+  UPDATE and DELETE (118 section 6's rule for a table without a writer) and keeps SELECT, reading
+  zero rows, because `validate_edge_reference` runs as the caller. So an application session can no
+  longer insert or update an edge with a `task` end (23503); existing edges and their readers are
+  unchanged. No row, column or `tenancy_exempt` entry changes. Refuses (55000) over another policy or
+  a tenancy column on the table. A writer needs a new migration that gives the table an owner.
+  Registered in `state.rs` (`FORCE_PROTECTED_SET`), `docs/runbooks/079-undo.sql` and the
+  row-security ratchets. Pinned by `epigraph-db/tests/tasks_maintenance_only_485.rs`. Undo:
+  `docs/runbooks/485-undo.sql` (roll the binary back FIRST; it shares no object with another undo).
+  **Deploy order:** migrate before, or with, the binary, which refuses to serve where the table is
+  not FORCEd; an older binary keeps serving. **Validated on a throwaway database when written.**
+
+- **486**: `public_restatement_log` (backlog 8c1cd095, first step). NEW table
+  `public_restatement_log`: one row per `decomposes_to` or `derived_from` link written between two
+  claims of which exactly one is public (ids, owners, which end is the group's, the session
+  principal, the login role; never content). Filled by NEW definer
+  `epigraph_edges_record_public_restatement()` on two AFTER ROW triggers on `edges`,
+  `edges_record_public_restatement` (INSERT) and `edges_record_public_restatement_repoint` (an
+  UPDATE that moves an end or changes the type). It refuses nothing: a record that fails is dropped
+  with a server-log line, and the link stands. The application role holds no privilege on the table.
+  Links between public claims, and other relationships, do not call the function. No function is
+  re-stated and no row changed. Pinned by `epigraph-db/tests/public_restatement_log_486.rs`.
+  **Deploy order:** none against the binaries or the other open migrations; `CREATE TRIGGER` waits
+  for open writers of `edges` (`lock_timeout` 3s; re-run on a timeout). Undo:
+  `docs/runbooks/486-undo.sql`, in any order; it keeps the table. **Validated on throwaway databases
+  only.**
+
+- **488**: `membership_removal_clears_community_folds` (backlog 8d720490, part 3). NEW trigger
+  `community_members_clear_folds` (AFTER DELETE, per row) and its body
+  `epigraph_community_member_clear_folds()`, owned by `epigraph_maintenance` and executable by nobody
+  else: when a community membership ends, the community's stored scoped beliefs
+  (`ds_combined_beliefs`) on every (claim, frame) where that perspective holds a live BBA go with
+  it, whichever group owns the claim. The community's mass override, keys only other members back,
+  and the perspective's own row stay. An error inside the cleanup is a WARNING and never keeps the
+  membership. No row is changed by the file: a row that went stale before it is not looked for.
+  Pinned by `epigraph-api/tests/community_membership_scope_test.rs` and
+  `epigraph-api/tests/scoped_beliefs_follow_their_inputs.rs`. **Deploy order:** before the binary of
+  the same change, which has no cleanup of its own; an older binary keeps working on the migrated
+  database. Undo: `docs/runbooks/488-undo.sql` (idempotent), after rolling that binary back.
+  **Validated on a throwaway database when written.**
+- **489**: `retirement_cause_operator_provenance` (backlog de65d02f, partial). Completes 398's typed
+  retirement record with three nullable columns on `claims`. `retired_cause`: a revision is a
+  `correction`, an `update` or a `restatement`; a withdrawal was `withdrawn`, `refuted`, `expired`
+  or `deprecated`; no other kind has one (CHECK). `retired_on_behalf_of`: the operator the retirer
+  acted for by a live operator link, as it was at the act. `retired_provenance`: `live` or
+  `backfilled`. The last two are the database's word on an application session: 398's guard (440's
+  body) stamps them in the statement that retires the claim and later statements keep them; a
+  privileged session keeps what it supplies. 446's two functions cover the three as they do the
+  other four: SR02, SR04, the clearing on a reopen, and the reopen's audited prior record. Refuses
+  (55000, nothing changed) unless the three functions have 440's and 446's bodies. No row is
+  changed: a claim retired before 489 keeps the three NULL. The three CHECKs are NOT VALID.
+  Pinned by `epigraph-db/tests/retirement_record_489.rs`. **Deploy order:** BEFORE the binary built
+  with it (a supersession names `retired_cause`); an older binary keeps working. Undo:
+  `docs/runbooks/489-undo.sql`, before `446-undo.sql`, `440-undo.sql` and `398-undo.sql`.
+  **Validated on throwaway databases only.**
+
+- **491**: `last_definers_pg_catalog_path` (backlog 368ce622, after 447). The last 14 SECURITY
+  DEFINER functions whose path listed `public` run on `search_path = pg_catalog, pg_temp`, so the
+  ratchet's `PUBLIC_PATH_REGISTER` is empty (`HIGH_WATER` 14 -> 0). Ten move by `ALTER FUNCTION`
+  alone. Four are re-stated from their latest body with a name written out:
+  `epigraph_foreign_belief_cache` (267's) names `public.evidence`, `public.edges` and
+  `public.claims`; `epigraph_inherit_tenancy_stmt` (168's) and `epigraph_propagate_tenancy` (420's)
+  build `public.%I`; `epigraph_register_agent_identity` (459's) drops the `public.` a rendered
+  `regclass` gains, so AID09 reads as before. No owner, grant, signature or behaviour changes. A
+  precondition checks the md5 of every body and the path it has (55000, nothing changed, over
+  anything else). **A later migration that re-states one of the 14 writes `SET search_path =
+  pg_catalog, pg_temp`.** Pinned by `epigraph-db/tests/definer_search_path_ratchet.rs`
+  (`the_491_bodies_do_not_depend_on_public`, `migration_491_changes_only_its_paths_and_four_bodies`,
+  `migration_491_refuses_another_body_or_path`,
+  `the_491_undo_restores_the_bodies_and_paths_below_it`,
+  `the_role_attach_counts_with_the_built_in_from_491`). **Measure first:**
+  `docs/runbooks/491-precheck.sql` (read-only) returns one row per function 491 would refuse, and
+  one per trigger function that pins no path; expect none. Undo: `docs/runbooks/491-undo.sql` (md5-guarded, idempotent), BEFORE 459-undo, 420-undo,
+  271-undo, 267-undo and the older undos its header lists. **Deploy order:** after 459; no binary
+  depends on it. **Validated on throwaway databases only.**
+
+- **493**: `external_identifiers_doi_case` (backlog 16f30831, K9). A DOI is one external identity
+  whatever its letter case. Re-states `epigraph_sync_external_identifiers` (md5 precondition on
+  429's body, 55000 otherwise; owner and ACL unchanged) to key an id of scheme `doi` on its
+  ASCII-lower-cased form; every other scheme stays case-exact and `properties.external` is never
+  rewritten. Re-derives the crosswalk rows of the records holding an unfolded `doi` row (a record
+  declaring two spellings of one DOI keeps one row, its first entry's) and adds CHECK
+  `external_identifiers_doi_folded`. Refused 23505, nothing changed, when two CURRENT records of
+  one owner group declare one DOI in different case; the header has the query that lists them.
+  Refused 55000, nothing changed, when a record's rows cannot be re-derived (a migrating role
+  that does not read it): apply as a superuser or a maintenance login.
+  Pinned by `epigraph-db/tests/external_identifiers_doi_case_493.rs`. Undo:
+  `docs/runbooks/493-undo.sql` (md5-guarded, idempotent; re-derives the rows as written), before
+  `429-undo.sql`. **Deploy order:** migrate, then the binaries at once: a binary without it looks
+  a DOI up as typed. Run the listing query first. **Validated on throwaway databases only.**
+- **494**: `run_columns` (backlog 4e639884, the columns that need no plan pin). An `experiments` row
+  can describe a run: `kind`, `parent_run_id`, `conditions`, `operator_agent_ids`,
+  `controller_agent_id`, `outcome`, `outcome_details`, an `idempotency_key` unique per owner group,
+  and the current `revision` with its hash and signature. `hypothesis_id` may be NULL: such a run is
+  gated on its OWN `owner_group_id` / `visibility`, which its writer must state (RUN01, 23502); one
+  with a hypothesis carries its claim's pair as before. NEW `epigraph_run_guard()` (BEFORE INSERT OR
+  UPDATE): a parent the session does not read is a missing one (RUN02, 23503), one it may not write
+  is RUN03 (42501), kind, parent and key never change (RUN04, 42501), and the recorded columns change
+  only with the next revision (RUN05 and RUN06, 55000); a run that moves to a group already using its
+  key loses the key. Each revision is one `provenance_log` row (record type `experiment`, action
+  `revise`) holding the whole record: NEW `epigraph_run_revision_guard()` admits only the record of
+  the current revision (RUN07, 55000), and NEW `epigraph_run_revision_recorded()`, at COMMIT, refuses
+  a revision without one (RUN08, 55000). `epigraph_experiment_inherit_tenancy` (426's body),
+  `epigraph_provenance_record_tenancy` (472's) and `epigraph_agent_principal_reason` (475's), all
+  md5-guarded, gain the run arms; `experiments_provenance_log_inherit_tenancy` has the ledger rows
+  follow the run (457's function). No row is changed: existing rows read `experiment` at revision 0.
+  Registered in `state.rs` (the marker-gated `TENANCY_TRIGGERS_494` boot check) and the operator
+  CLI's `tables::RunsFollow` census. Pinned by `epigraph-db/tests/run_columns_494.rs` and
+  `epigraph-api/tests/runs_app_role.rs`. **Deploy order:** before the binary that reads the columns.
+  Undo: `docs/runbooks/494-undo.sql` (roll the binary back FIRST), before 475's, 472's, 457's, 426's
+  and 421's; it refuses (55000) while a run without a hypothesis exists. **Validated on throwaway
+  databases only.**
+
+- **496**: `restore_edge_checks`. An `edges` table created before migration 001 was written can lack
+  two CHECKs that 001 defines, while the ledger records 001 as applied: `edges_no_self_loop` and
+  `edges_relationship_not_empty`. 496 adds each one that is missing, with 001's name and rule,
+  `NOT VALID`: every later INSERT and UPDATE is checked, the rows already there are neither read nor
+  changed. A row that breaks a rule can still be deleted, but not updated (23514), so retire it first
+  if it is to be retired. Where both stand (every database built from 001) it does nothing and takes
+  no lock on `edges`; otherwise ACCESS EXCLUSIVE for a catalog change, waiting at most 3 s. Count the
+  rows and validate by hand as `docs/deploy.md`, row 496, says. Pinned by
+  `epigraph-db/tests/edge_checks_restored_496.rs`. **Deploy order:** none; no binary depends on it.
+  Undo: `docs/runbooks/496-undo.sql` drops only what 496 added (it marks them with a comment).
+  **Validated on a throwaway database when written.**
+
 - **498**: `revoke_claim_signature` (backlog 02962931).
   `POST /api/v1/claims/:id/revoke-signature` cleared the signature on an unstamped application
   transaction, which `claims_tenancy` refuses, so on the application role it revoked nothing. Adds
@@ -8022,173 +8203,6 @@ the commit that closes it. No block is open.
   `after` requests fail. **Validated on a throwaway database when written.**
 
 
-- **483**: `drop_analyses_input_evidence_ids` (backlog 93184de6). Drops
-  `analyses.input_evidence_ids` (001), the older record of an analysis's inputs; the `evidence
-  --interpreted_by--> analysis` edges are the only one. Refuses (55000, nothing changed) while an
-  array names an id that exists as evidence or as a claim and has no `interpreted_by` edge, current
-  or retired, onto that analysis, and names the first; an id that names no row is dropped and
-  counted in a NOTICE. Refuses (42501) a role that cannot read every row. Pinned by
-  `epigraph-db/tests/analyses_inputs_column_483.rs`. Undo: `docs/runbooks/483-undo.sql` (the column
-  comes back EMPTY, so save the arrays to a private file before 483; run it BEFORE rolling back to a
-  binary that names the column). **Deploy order:** at least one deploy AFTER the binaries that
-  stopped using the column, the installed `experiment` CLI included (`docs/deploy.md`, row 483).
-  **Validated on a throwaway database when written.**
-
-- **477**: `evidence_under_seal_guard` and `sealed_claim_owner_guard` (backlog a4bfb534). A sealed
-  claim's own group holds no new plaintext evidence on it. Adds `epigraph_evidence_under_seal_guard()`
-  and `epigraph_sealed_claim_owner_guard()` (SECURITY DEFINER owned by `epigraph_maintenance`,
-  search_path pinned, EXECUTE revoked from PUBLIC; the form 212 and 238 use to read
-  `claim_encryption`). The first, AFTER INSERT OR UPDATE OF `claim_id, owner_group_id` on `evidence`,
-  refuses `EVS01` for a row whose owner group is the claim's while the claim carries ciphertext and
-  the row has no ciphertext record of its own, so a sealed claim still changes group with its
-  encrypted evidence; the owner is judged again when the tenancy triggers settle it, and it takes
-  `FOR KEY SHARE` on the claim before it looks, so it waits for a seal in progress. The second, AFTER
-  UPDATE OF `owner_group_id` on `claims`, refuses `EVS02` when a sealed claim moves to a group that
-  holds a plaintext row on it. Both are 42501 and state guards (`refusal_codes.rs::REGISTRY`).
-  Evidence another group holds is admitted as before; no session is exempt; seal, unseal and existing
-  rows are untouched. Pinned by `epigraph-db/tests/evidence_under_seal_guard.rs`. Undo:
-  `docs/runbooks/477-undo.sql` (md5 precondition on both bodies). **Deploy order:** either.
-
-- **482**: `public_claim_links_source_owned` (backlog 63018764, ruling 88a74b48). An edge between two
-  public claims is owned by the group that owns its SOURCE claim, so any writer of that group creates,
-  patches and retires it. Until now it was its writer's (120). NEW `epigraph_edge_claim_source_owner`
-  states the rule; 413's `epigraph_edges_tenancy` and 455's `epigraph_publicize_claims`, both
-  md5-guarded, are re-stated to read it. NEW BEFORE INSERT trigger `edges_tenancy_source_claim_guard`
-  (SECURITY INVOKER): a session that does not write for the source claim's group is refused `LNK01`
-  (42501), and nothing is written; an agent whose human operator writes the team is admitted, by 392's
-  INSERT policy, but only a writer of the team patches or retires the link. NEW SECURITY DEFINER
-  `epigraph_add_plan_claim_link`: a workflow edit's link out of a plan claim its caller does not write
-  for. It re-checks 435's edit authority (`WFO07`), takes only two public claims in force in that plan
-  (`WFO08`) whose source is the plan's own (else `LNK01`) and a relationship from its list, stamps the
-  source claim's group and writes one `workflows.plan_claim_link_write` audit row. NEW SECURITY DEFINER
-  `epigraph_remove_plan_step_link`: its twin for the `step_follows` link a mid-chain insert replaces,
-  under the same authority and source rule. It deletes only links the source claim's group owns, never
-  a pair another workflow row executes too, withdraws the belief rows keyed on the link, and writes one
-  `workflows.plan_step_link_remove` audit row per link. Unchanged: a world-owned source claim (the writer's
-  group, as 120), who may edit a workflow, that by any other path only a link's owner retires it,
-  every edge with an evidence, synthesis or workflow end, `epigraph_edge_source_owned`, `writer_group_id`,
-  and every visibility. **No backfill**: no row is rewritten. Pinned by
-  `epigraph-db/tests/claim_link_source_owned_482.rs` and `workflow_plan_claim_link_482.rs`. **Deploy
-  order:** migrate, then the binary: a 482 binary's privatization apply and revert, and some workflow
-  edits, call the new functions (`42883` without them); an older binary on
-  a 482 database answers `LNK01` without its class and fails a whole document ingest that meets it.
-  Undo: `docs/runbooks/482-undo.sql`, after rolling the binaries back and BEFORE `455-undo.sql` and
-  `413-undo.sql`, which refuse (55000) while 482 stands. **Validated on throwaway databases only.**
-
-- **485**: `tasks_maintenance_only` (backlog f4d3d65f, part of 75d6dd3c). `tasks` (001) names no
-  owner, and none can be derived for a row. Its routes and repository are deleted and nothing else
-  writes it, so, like `experiment_entities` (442), it is MAINTENANCE-ONLY: ENABLE and FORCE row
-  security with one bypass-only policy, `tasks_bypass_only`. The application role loses INSERT,
-  UPDATE and DELETE (118 section 6's rule for a table without a writer) and keeps SELECT, reading
-  zero rows, because `validate_edge_reference` runs as the caller. So an application session can no
-  longer insert or update an edge with a `task` end (23503); existing edges and their readers are
-  unchanged. No row, column or `tenancy_exempt` entry changes. Refuses (55000) over another policy or
-  a tenancy column on the table. A writer needs a new migration that gives the table an owner.
-  Registered in `state.rs` (`FORCE_PROTECTED_SET`), `docs/runbooks/079-undo.sql` and the
-  row-security ratchets. Pinned by `epigraph-db/tests/tasks_maintenance_only_485.rs`. Undo:
-  `docs/runbooks/485-undo.sql` (roll the binary back FIRST; it shares no object with another undo).
-  **Deploy order:** migrate before, or with, the binary, which refuses to serve where the table is
-  not FORCEd; an older binary keeps serving. **Validated on a throwaway database when written.**
-
-- **494**: `run_columns` (backlog 4e639884, the columns that need no plan pin). An `experiments` row
-  can describe a run: `kind`, `parent_run_id`, `conditions`, `operator_agent_ids`,
-  `controller_agent_id`, `outcome`, `outcome_details`, an `idempotency_key` unique per owner group,
-  and the current `revision` with its hash and signature. `hypothesis_id` may be NULL: such a run is
-  gated on its OWN `owner_group_id` / `visibility`, which its writer must state (RUN01, 23502); one
-  with a hypothesis carries its claim's pair as before. NEW `epigraph_run_guard()` (BEFORE INSERT OR
-  UPDATE): a parent the session does not read is a missing one (RUN02, 23503), one it may not write
-  is RUN03 (42501), kind, parent and key never change (RUN04, 42501), and the recorded columns change
-  only with the next revision (RUN05 and RUN06, 55000); a run that moves to a group already using its
-  key loses the key. Each revision is one `provenance_log` row (record type `experiment`, action
-  `revise`) holding the whole record: NEW `epigraph_run_revision_guard()` admits only the record of
-  the current revision (RUN07, 55000), and NEW `epigraph_run_revision_recorded()`, at COMMIT, refuses
-  a revision without one (RUN08, 55000). `epigraph_experiment_inherit_tenancy` (426's body),
-  `epigraph_provenance_record_tenancy` (472's) and `epigraph_agent_principal_reason` (475's), all
-  md5-guarded, gain the run arms; `experiments_provenance_log_inherit_tenancy` has the ledger rows
-  follow the run (457's function). No row is changed: existing rows read `experiment` at revision 0.
-  Registered in `state.rs` (the marker-gated `TENANCY_TRIGGERS_494` boot check) and the operator
-  CLI's `tables::RunsFollow` census. Pinned by `epigraph-db/tests/run_columns_494.rs` and
-  `epigraph-api/tests/runs_app_role.rs`. **Deploy order:** before the binary that reads the columns.
-  Undo: `docs/runbooks/494-undo.sql` (roll the binary back FIRST), before 475's, 472's, 457's, 426's
-  and 421's; it refuses (55000) while a run without a hypothesis exists. **Validated on throwaway
-  databases only.**
-
-- **491**: `last_definers_pg_catalog_path` (backlog 368ce622, after 447). The last 14 SECURITY
-  DEFINER functions whose path listed `public` run on `search_path = pg_catalog, pg_temp`, so the
-  ratchet's `PUBLIC_PATH_REGISTER` is empty (`HIGH_WATER` 14 -> 0). Ten move by `ALTER FUNCTION`
-  alone. Four are re-stated from their latest body with a name written out:
-  `epigraph_foreign_belief_cache` (267's) names `public.evidence`, `public.edges` and
-  `public.claims`; `epigraph_inherit_tenancy_stmt` (168's) and `epigraph_propagate_tenancy` (420's)
-  build `public.%I`; `epigraph_register_agent_identity` (459's) drops the `public.` a rendered
-  `regclass` gains, so AID09 reads as before. No owner, grant, signature or behaviour changes. A
-  precondition checks the md5 of every body and the path it has (55000, nothing changed, over
-  anything else). **A later migration that re-states one of the 14 writes `SET search_path =
-  pg_catalog, pg_temp`.** Pinned by `epigraph-db/tests/definer_search_path_ratchet.rs`
-  (`the_491_bodies_do_not_depend_on_public`, `migration_491_changes_only_its_paths_and_four_bodies`,
-  `migration_491_refuses_another_body_or_path`,
-  `the_491_undo_restores_the_bodies_and_paths_below_it`,
-  `the_role_attach_counts_with_the_built_in_from_491`). **Measure first:**
-  `docs/runbooks/491-precheck.sql` (read-only) returns one row per function 491 would refuse, and
-  one per trigger function that pins no path; expect none. Undo: `docs/runbooks/491-undo.sql` (md5-guarded, idempotent), BEFORE 459-undo, 420-undo,
-  271-undo, 267-undo and the older undos its header lists. **Deploy order:** after 459; no binary
-  depends on it. **Validated on throwaway databases only.**
-
-- **489**: `retirement_cause_operator_provenance` (backlog de65d02f, partial). Completes 398's typed
-  retirement record with three nullable columns on `claims`. `retired_cause`: a revision is a
-  `correction`, an `update` or a `restatement`; a withdrawal was `withdrawn`, `refuted`, `expired`
-  or `deprecated`; no other kind has one (CHECK). `retired_on_behalf_of`: the operator the retirer
-  acted for by a live operator link, as it was at the act. `retired_provenance`: `live` or
-  `backfilled`. The last two are the database's word on an application session: 398's guard (440's
-  body) stamps them in the statement that retires the claim and later statements keep them; a
-  privileged session keeps what it supplies. 446's two functions cover the three as they do the
-  other four: SR02, SR04, the clearing on a reopen, and the reopen's audited prior record. Refuses
-  (55000, nothing changed) unless the three functions have 440's and 446's bodies. No row is
-  changed: a claim retired before 489 keeps the three NULL. The three CHECKs are NOT VALID.
-  Pinned by `epigraph-db/tests/retirement_record_489.rs`. **Deploy order:** BEFORE the binary built
-  with it (a supersession names `retired_cause`); an older binary keeps working. Undo:
-  `docs/runbooks/489-undo.sql`, before `446-undo.sql`, `440-undo.sql` and `398-undo.sql`.
-  **Validated on throwaway databases only.**
-
-- **496**: `restore_edge_checks`. An `edges` table created before migration 001 was written can lack
-  two CHECKs that 001 defines, while the ledger records 001 as applied: `edges_no_self_loop` and
-  `edges_relationship_not_empty`. 496 adds each one that is missing, with 001's name and rule,
-  `NOT VALID`: every later INSERT and UPDATE is checked, the rows already there are neither read nor
-  changed. A row that breaks a rule can still be deleted, but not updated (23514), so retire it first
-  if it is to be retired. Where both stand (every database built from 001) it does nothing and takes
-  no lock on `edges`; otherwise ACCESS EXCLUSIVE for a catalog change, waiting at most 3 s. Count the
-  rows and validate by hand as `docs/deploy.md`, row 496, says. Pinned by
-  `epigraph-db/tests/edge_checks_restored_496.rs`. **Deploy order:** none; no binary depends on it.
-  Undo: `docs/runbooks/496-undo.sql` drops only what 496 added (it marks them with a comment).
-  **Validated on a throwaway database when written.**
-
-- **486**: `public_restatement_log` (backlog 8c1cd095, first step). NEW table
-  `public_restatement_log`: one row per `decomposes_to` or `derived_from` link written between two
-  claims of which exactly one is public (ids, owners, which end is the group's, the session
-  principal, the login role; never content). Filled by NEW definer
-  `epigraph_edges_record_public_restatement()` on two AFTER ROW triggers on `edges`,
-  `edges_record_public_restatement` (INSERT) and `edges_record_public_restatement_repoint` (an
-  UPDATE that moves an end or changes the type). It refuses nothing: a record that fails is dropped
-  with a server-log line, and the link stands. The application role holds no privilege on the table.
-  Links between public claims, and other relationships, do not call the function. No function is
-  re-stated and no row changed. Pinned by `epigraph-db/tests/public_restatement_log_486.rs`.
-  **Deploy order:** none against the binaries or the other open migrations; `CREATE TRIGGER` waits
-  for open writers of `edges` (`lock_timeout` 3s; re-run on a timeout). Undo:
-  `docs/runbooks/486-undo.sql`, in any order; it keeps the table. **Validated on throwaway databases
-  only.**
-
-- **488**: `membership_removal_clears_community_folds` (backlog 8d720490, part 3). NEW trigger
-  `community_members_clear_folds` (AFTER DELETE, per row) and its body
-  `epigraph_community_member_clear_folds()`, owned by `epigraph_maintenance` and executable by nobody
-  else: when a community membership ends, the community's stored scoped beliefs
-  (`ds_combined_beliefs`) on every (claim, frame) where that perspective holds a live BBA go with
-  it, whichever group owns the claim. The community's mass override, keys only other members back,
-  and the perspective's own row stay. An error inside the cleanup is a WARNING and never keeps the
-  membership. No row is changed by the file: a row that went stale before it is not looked for.
-  Pinned by `epigraph-api/tests/community_membership_scope_test.rs` and
-  `epigraph-api/tests/scoped_beliefs_follow_their_inputs.rs`. **Deploy order:** before the binary of
-  the same change, which has no cleanup of its own; an older binary keeps working on the migrated
-  database. Undo: `docs/runbooks/488-undo.sql` (idempotent), after rolling that binary back.
-  **Validated on a throwaway database when written.**
 
 ## `-- no-transaction` migrations
 
