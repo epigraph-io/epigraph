@@ -959,6 +959,158 @@ async fn an_author_of_the_document_a_share_merges_into_counts(pool: PgPool) {
     assert_eq!(merged, papers[1], "PREMISE: the share merged the documents");
 }
 
+/// A claim credited to an author of the draft that is not public is not in the
+/// lock set, and the share does not wait for it; published, it is.
+/// Mutation: the last arm of the lock set without its public-only condition
+/// fails this.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_credited_claim_that_is_not_public_is_not_waited_for(pool: PgPool) {
+    let p = person(&pool, "479-hidden-p").await;
+    let q = person(&pool, "479-hidden-q").await;
+    let work = published(&pool, p.agent, p.home, "work").await;
+    let draft = fixture::seed_group_claim(&pool, p.agent, p.home, "an author's draft").await;
+    let hidden = fixture::seed_group_claim(&pool, q.agent, q.home, "another person's").await;
+    let node = author(&pool, p.home).await;
+    edge(&pool, (node, "agent"), (draft, "claim"), "asserts").await;
+    for credited in [work, hidden] {
+        edge(&pool, (node, "agent"), (credited, "claim"), "AUTHORED").await;
+    }
+    assert_eq!(reads(&pool, p.agent, "claims", "id", hidden).await, 0);
+    assert_eq!(
+        lock_set(&pool, draft, p.home).await,
+        sorted(vec![draft, work])
+    );
+
+    // Somebody else holds the claim for as long as the share runs.
+    let mut holder = pool.acquire().await.expect("acquire").detach();
+    holder.execute("BEGIN").await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(hidden)
+        .execute(&mut holder)
+        .await
+        .expect("hold the claim");
+    let share = Act::Share(vec![draft], p.team, true);
+    let mut sharer = session(&pool, p.agent).await;
+    let shared = tokio::time::timeout(Duration::from_secs(60), run(&mut sharer, &share))
+        .await
+        .expect("the share does not wait for the held claim");
+    assert_eq!(said(shared), "shared");
+    holder.execute("COMMIT").await.expect("commit");
+
+    // The condition is what kept it out: the same credit counts once public.
+    let next = fixture::seed_group_claim(&pool, p.agent, p.home, "the next draft").await;
+    let node = author(&pool, p.home).await;
+    edge(&pool, (node, "agent"), (next, "claim"), "asserts").await;
+    edge(&pool, (node, "agent"), (hidden, "claim"), "AUTHORED").await;
+    assert_eq!(lock_set(&pool, next, p.home).await, [next]);
+    assert_eq!(
+        alone(&pool, q.agent, Act::Publicize(vec![hidden])).await,
+        ["publicized"]
+    );
+    assert_eq!(
+        lock_set(&pool, next, p.home).await,
+        sorted(vec![next, hidden])
+    );
+}
+
+/// An author merged into the team's record by an earlier share, and recorded on
+/// a draft again since: the public claims of the record it was merged into are
+/// in the lock set. Mutation: the lock set without the step from an author to
+/// the one it was merged into fails this.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_record_an_author_was_merged_into_counts(pool: PgPool) {
+    let p = person(&pool, "479-merged-author").await;
+    let (here, there) = (author(&pool, p.home).await, author(&pool, p.team).await);
+    let first = fixture::seed_group_claim(&pool, p.agent, p.home, "the first draft").await;
+    for (node, owner, doi) in [
+        (here, p.home, "10.5555/479-author-1"),
+        (there, p.team, "10.5555/479-author-2"),
+    ] {
+        let paper: Uuid = sqlx::query_scalar(
+            "INSERT INTO papers (doi, title, visibility, owner_group_id) \
+             VALUES ($1, 'a document', 'group', $2) RETURNING id",
+        )
+        .bind(doi)
+        .bind(owner)
+        .fetch_one(&pool)
+        .await
+        .expect("paper");
+        // As an ingest records an author with an ORCID.
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query(
+            "SELECT set_config('epigraph.ingest_written_edge', 'on', true), \
+                    set_config('epigraph.ingest_record_edge', 'on', true), \
+                    set_config('epigraph.ingest_authorship_edge', 'on', true)",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("ingest settings");
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                properties) \
+             VALUES ($1, 'agent', $2, 'paper', 'authored', jsonb_build_object('position', 0, \
+                     'ingest_written', jsonb_build_object('tool', 'test', 'by', $3::text, \
+                         'author_orcid', '0000-0002-1825-0097', \
+                         'author_spelling', 'Ada Invented')))",
+        )
+        .bind(node)
+        .bind(paper)
+        .bind(p.agent)
+        .execute(&mut *tx)
+        .await
+        .expect("authorship");
+        tx.commit().await.expect("commit");
+        if owner == p.home {
+            edge(&pool, (paper, "paper"), (first, "claim"), "asserts").await;
+        }
+    }
+    edge(&pool, (here, "agent"), (first, "claim"), "asserts").await;
+    let share = Act::Share(vec![first], p.team, true);
+    assert_eq!(alone(&pool, p.agent, share).await, ["shared"]);
+    let merges: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_merges \
+          WHERE merged_agent_id = $1 AND merged_into = $2 AND reverted_at IS NULL",
+    )
+    .bind(here)
+    .bind(there)
+    .fetch_one(&pool)
+    .await
+    .expect("merges");
+    assert_eq!(merges, 1, "PREMISE: the share merged the two records");
+
+    let work = published(&pool, p.agent, p.team, "work").await;
+    edge(&pool, (there, "agent"), (work, "claim"), "AUTHORED").await;
+    let draft = fixture::seed_group_claim(&pool, p.agent, p.home, "the next draft").await;
+    assert_eq!(lock_set(&pool, draft, p.home).await, [draft]);
+    edge(&pool, (here, "agent"), (draft, "claim"), "asserts").await;
+    assert_eq!(
+        lock_set(&pool, draft, p.home).await,
+        sorted(vec![draft, work])
+    );
+}
+
+/// A credit counts whichever end of the edge the author is on.
+/// Mutation: the lock set without the arm that reads the author on the target
+/// end fails this.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_credit_with_the_author_on_the_target_end_counts(pool: PgPool) {
+    let p = person(&pool, "479-target-end").await;
+    let draft = fixture::seed_group_claim(&pool, p.agent, p.home, "an author's draft").await;
+    let node = author(&pool, p.home).await;
+    edge(&pool, (node, "agent"), (draft, "claim"), "asserts").await;
+    let mut set = vec![draft];
+    for relationship in ["authored_by", "ATTRIBUTED_TO"] {
+        let work = published(&pool, p.agent, p.home, relationship).await;
+        edge(&pool, (work, "claim"), (node, "agent"), relationship).await;
+        set.push(work);
+        assert_eq!(lock_set(&pool, draft, p.home).await, sorted(set.clone()));
+    }
+    // An edge that names no author adds nothing.
+    let other = published(&pool, p.agent, p.home, "other").await;
+    edge(&pool, (other, "claim"), (node, "agent"), "mentions").await;
+    assert_eq!(lock_set(&pool, draft, p.home).await, sorted(set));
+}
+
 // ===========================================================================
 // 4. All of it at once
 // ===========================================================================
