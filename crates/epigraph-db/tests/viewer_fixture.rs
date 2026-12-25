@@ -1535,3 +1535,31 @@ pub async fn admit_every_claims_update(pool: &PgPool) {
     .await
     .expect("permissive UPDATE policy");
 }
+
+/// Seal `claim` (owned by `group`, with no version or evidence row) through
+/// [`epigraph_db::repos::privatization::PrivatizationRepository::seal_claims_conn`],
+/// in the caller's transaction. The ciphertext is a stand-in.
+pub async fn seal_bare_claim(conn: &mut sqlx::PgConnection, group: Uuid, claim: Uuid) {
+    use epigraph_db::repos::privatization::{PrivatizationRepository, SealCommitItem};
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(&mut *conn)
+    .await
+    .expect("seed the key epoch");
+    let item = SealCommitItem {
+        claim_id: claim,
+        content_ct: vec![0x5a; 64],
+        labels_ct: vec![0x5b; 64],
+        properties_ct: vec![0x5c; 64],
+        content_hash: claim.as_bytes().repeat(2),
+        versions: Vec::new(),
+        evidence: Vec::new(),
+    };
+    let sealed = PrivatizationRepository::seal_claims_conn(conn, group, 0, &[item], None)
+        .await
+        .expect("seal the claim");
+    assert_eq!(sealed, [claim]);
+}
