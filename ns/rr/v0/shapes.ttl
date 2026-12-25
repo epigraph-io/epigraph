@@ -1,0 +1,162 @@
+# SHACL shapes for the EpiGraph research-record vocabulary, v0.
+# The fields and bounds are those of schema.json; on top of them these shapes
+# check the ends of the relations. Shapes are open: an undescribed property is
+# not an error.
+@prefix rr: <https://w3id.org/epigraph/ns/rr#> .
+@prefix shape: <https://w3id.org/epigraph/ns/rr/v0/shapes.ttl#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+# ---- Kinds ----
+
+shape:Claim a sh:NodeShape ;
+    sh:targetClass rr:Claim ;
+    sh:nodeKind sh:IRI ;
+    sh:property
+        [ sh:path rr:content ; sh:datatype xsd:string ; sh:pattern "[^ ]" ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:content_hash ; sh:datatype xsd:string ; sh:pattern "^[0-9a-f]{64}$" ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:truth_value ; sh:datatype xsd:double ; sh:minInclusive 0 ; sh:maxInclusive 1 ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:belief ; sh:datatype xsd:double ; sh:minInclusive 0 ; sh:maxInclusive 1 ; sh:maxCount 1 ;
+          sh:lessThanOrEquals rr:plausibility ] ,
+        [ sh:path rr:plausibility ; sh:datatype xsd:double ; sh:minInclusive 0 ; sh:maxInclusive 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:pignistic_prob ; sh:datatype xsd:double ; sh:minInclusive 0 ; sh:maxInclusive 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:agent_id ; sh:node shape:AgentReference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:labels ; sh:datatype xsd:string ] ,
+        [ sh:path rr:supersedes ; sh:node shape:ClaimReference ; sh:maxCount 1 ] ,
+        [ sh:path rr:is_current ; sh:datatype xsd:boolean ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:created_at ; sh:datatype xsd:dateTime ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:updated_at ; sh:datatype xsd:dateTime ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        # The relation registry does not constrain the ends of these yet.
+        [ sh:path rr:contradicts ; sh:nodeKind sh:IRI ] ,
+        [ sh:path rr:corroborates ; sh:nodeKind sh:IRI ] ,
+        [ sh:path rr:elaborates ; sh:nodeKind sh:IRI ] ,
+        [ sh:path rr:generalizes ; sh:nodeKind sh:IRI ] ,
+        [ sh:path rr:refutes ; sh:nodeKind sh:IRI ] ,
+        [ sh:path rr:specializes ; sh:nodeKind sh:IRI ] ,
+        [ sh:path rr:supports ; sh:nodeKind sh:IRI ] .
+
+# A request is a claim labelled `request`, typed as both.
+shape:Request a sh:NodeShape ;
+    sh:targetClass rr:Request ;
+    sh:class rr:Claim ;
+    sh:property [ sh:path rr:labels ; sh:hasValue "request" ] .
+
+shape:Run a sh:NodeShape ;
+    sh:targetClass rr:Run ;
+    sh:nodeKind sh:IRI ;
+    sh:node shape:CarriesNoBelief ;
+    sh:property
+        [ sh:path rr:hypothesis_id ; sh:node shape:ClaimReference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:created_by ; sh:node shape:AgentReference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:status ; sh:in ( "designed" "running" "collecting" "analyzing" "complete" "failed" ) ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:started_at ; sh:datatype xsd:dateTime ; sh:maxCount 1 ] ,
+        [ sh:path rr:completed_at ; sh:datatype xsd:dateTime ; sh:maxCount 1 ] ,
+        [ sh:path rr:created_at ; sh:datatype xsd:dateTime ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:associated_with ; sh:node shape:AgentReference ] ,
+        [ sh:path rr:generated ; sh:nodeKind sh:IRI ] ,
+        [ sh:path rr:tests_hypothesis ; sh:node shape:ClaimReference ] ,
+        [ sh:path rr:used ; sh:node shape:ArtifactOrAgentReference ] .
+
+shape:Protocol a sh:NodeShape ;
+    sh:targetClass rr:Protocol ;
+    sh:nodeKind sh:IRI ;
+    sh:node shape:CarriesNoBelief ;
+    sh:property
+        [ sh:path rr:canonical_name ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:generation ; sh:datatype xsd:integer ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:goal ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:parent_id ; sh:node shape:ProtocolReference ; sh:maxCount 1 ] ,
+        [ sh:path rr:created_at ; sh:datatype xsd:dateTime ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:retired_at ; sh:datatype xsd:dateTime ; sh:maxCount 1 ] .
+
+shape:Artifact a sh:NodeShape ;
+    sh:targetClass rr:Artifact ;
+    sh:nodeKind sh:IRI ;
+    sh:node shape:CarriesNoBelief ;
+    sh:property
+        [ sh:path rr:name ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:artifact_type ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:source_url ; sh:datatype xsd:string ; sh:maxCount 1 ] ,
+        [ sh:path rr:content_hash ; sh:datatype xsd:string ; sh:pattern "^([0-9a-f]{2})*$" ; sh:maxCount 1 ] ,
+        [ sh:path rr:agent_id ; sh:node shape:AgentReference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:created_at ; sh:datatype xsd:dateTime ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:based_on ; sh:node shape:ArtifactReference ] .
+
+shape:Source a sh:NodeShape ;
+    sh:targetClass rr:Source ;
+    sh:nodeKind sh:IRI ;
+    sh:node shape:CarriesNoBelief ;
+    sh:property
+        [ sh:path rr:doi ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:title ; sh:datatype xsd:string ; sh:maxCount 1 ] ,
+        [ sh:path rr:journal ; sh:datatype xsd:string ; sh:maxCount 1 ] ,
+        [ sh:path rr:licence ; sh:datatype xsd:string ; sh:maxCount 1 ] ,
+        [ sh:path rr:created_at ; sh:datatype xsd:dateTime ; sh:maxCount 1 ] .
+
+shape:Instrument a sh:NodeShape ;
+    sh:targetClass rr:Instrument ;
+    sh:nodeKind sh:IRI ;
+    sh:node shape:CarriesNoBelief ;
+    sh:property
+        [ sh:path rr:display_name ; sh:datatype xsd:string ; sh:pattern "[^ ]" ; sh:maxCount 1 ] ,
+        [ sh:path rr:labels ; sh:datatype xsd:string ; sh:hasValue "instrument" ] ,
+        [ sh:path rr:created_at ; sh:datatype xsd:dateTime ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:updated_at ; sh:datatype xsd:dateTime ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Only claims carry belief.
+shape:CarriesNoBelief a sh:NodeShape ;
+    sh:property
+        [ sh:path rr:truth_value ; sh:maxCount 0 ] ,
+        [ sh:path rr:belief ; sh:maxCount 0 ] ,
+        [ sh:path rr:plausibility ; sh:maxCount 0 ] ,
+        [ sh:path rr:pignistic_prob ; sh:maxCount 0 ] .
+
+# ---- References ----
+# A document may name a record without describing it, so an untyped node is
+# accepted; a node the data types must have the right type.
+
+shape:Untyped a sh:NodeShape ;
+    sh:property [ sh:path rdf:type ; sh:maxCount 0 ] .
+
+shape:ClaimReference a sh:NodeShape ;
+    sh:nodeKind sh:IRI ;
+    sh:or ( [ sh:class rr:Claim ] shape:Untyped ) .
+
+shape:ProtocolReference a sh:NodeShape ;
+    sh:nodeKind sh:IRI ;
+    sh:or ( [ sh:class rr:Protocol ] shape:Untyped ) .
+
+shape:ArtifactReference a sh:NodeShape ;
+    sh:nodeKind sh:IRI ;
+    sh:or ( [ sh:class rr:Artifact ] shape:Untyped ) .
+
+# v0 describes one kind of agent, the instrument. An agent of another kind has
+# no class here, so what is refused is a node typed as a non-agent kind.
+shape:AgentReference a sh:NodeShape ;
+    sh:nodeKind sh:IRI ;
+    sh:not [ sh:class rr:Claim ] , [ sh:class rr:Run ] , [ sh:class rr:Protocol ] ,
+        [ sh:class rr:Artifact ] , [ sh:class rr:Source ] .
+
+shape:ArtifactOrAgentReference a sh:NodeShape ;
+    sh:nodeKind sh:IRI ;
+    sh:not [ sh:class rr:Claim ] , [ sh:class rr:Run ] , [ sh:class rr:Protocol ] ,
+        [ sh:class rr:Source ] .
+
+# ---- Relation subjects ----
+# The registry's source types. It also admits types v0 has no class for (an
+# activity, a span), so what is refused is a described kind it does not name.
+
+shape:RunRelationSubject a sh:NodeShape ;
+    sh:targetSubjectsOf rr:used , rr:associated_with , rr:tests_hypothesis ;
+    sh:not [ sh:class rr:Claim ] , [ sh:class rr:Protocol ] , [ sh:class rr:Artifact ] ,
+        [ sh:class rr:Source ] , [ sh:class rr:Instrument ] .
+
+shape:GeneratedSubject a sh:NodeShape ;
+    sh:targetSubjectsOf rr:generated ;
+    sh:not [ sh:class rr:Protocol ] , [ sh:class rr:Artifact ] , [ sh:class rr:Source ] .
+
+shape:BasedOnSubject a sh:NodeShape ;
+    sh:targetSubjectsOf rr:based_on ;
+    sh:not [ sh:class rr:Claim ] , [ sh:class rr:Run ] , [ sh:class rr:Protocol ] ,
+        [ sh:class rr:Source ] , [ sh:class rr:Instrument ] .

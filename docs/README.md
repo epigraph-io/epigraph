@@ -36,6 +36,8 @@ added here with a line saying what it is for.
   A doc with a `**Status:**` line at its top says there whether it is
   canonical or informational; one without that line (the memory-features
   design) makes no claim to match the current code.
+- [`ns/`](../ns/README.md) (at the repository root): the record vocabulary,
+  as a JSON-LD context, a JSON Schema and SHACL shapes.
 - [`conventions/`](conventions/): how recurring work is done: backlog
   retirement, revoking a source, duplicates versus index hygiene,
   label-family dedup, git history on `main` (bisecting with

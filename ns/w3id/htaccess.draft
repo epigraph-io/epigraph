@@ -1,0 +1,9 @@
+# DRAFT, not registered. The redirects for the w3id.org directory `epigraph/`,
+# to be submitted as its .htaccess once a target is chosen.
+# Replace https://TARGET.example/ns with the public address that serves this
+# repository's ns/ directory. That server must send context.jsonld as
+# application/ld+json, or JSON-LD processors refuse it.
+Options +FollowSymLinks
+RewriteEngine on
+RewriteRule ^ns/rr/(v[0-9]+)/(context\.jsonld|schema\.json|shapes\.ttl)$ https://TARGET.example/ns/rr/$1/$2 [R=302,L]
+RewriteRule ^ns/rr/?$ https://TARGET.example/ns/README.md [R=302,L]
