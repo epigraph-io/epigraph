@@ -74,8 +74,10 @@ holds the text it is still used, and `converged_atoms_retired` counts it.
 
 **The document key.** `source.doi`, else a `source.uri` that names an
 identifier. A resolver link, a publisher's page with the DOI in its path
-(`https://<host>/doi/10.x/y`, `/doi/pdf/...`) and the bare DOI are one key; a
-link's query, fragment and trailing `/` are not part of it. Every spelling of
+(`https://<host>/doi/10.x/y`, `/doi/pdf/...`, `/doi/10.x/y/full`) and the bare
+DOI are one key; a link's query, fragment and trailing `/` are not part of it,
+and its `%2F` is a `/`. A supplement's page (`/doi/suppl/...`) keeps its own
+key. Every spelling of
 an arXiv paper, old-style ids (`hep-th/9901001`) included, is the key
 `10.48550/arXiv.<id>` without a version. A uri on another site is searched for
 an arXiv id only when it names arXiv.

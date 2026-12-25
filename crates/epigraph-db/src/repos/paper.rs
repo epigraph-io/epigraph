@@ -2451,7 +2451,7 @@ pub fn is_bare_doi(s: &str) -> bool {
 /// when what follows is a bare DOI. A publisher's page that names the DOI in
 /// its path (`https://<host>/doi/pdf/10.x/y`, see [`publisher_path_doi`]) is
 /// that DOI too. Of a link, the query, the fragment and a trailing `/` are no
-/// part of the DOI. Anything else is returned trimmed and otherwise
+/// part of the DOI, and its `%2F` is a `/`. Anything else is returned trimmed and otherwise
 /// unchanged. This is the spelling every writer stores.
 ///
 /// An arXiv identifier (an `arxiv.org` abs or pdf link, `arXiv:<id>`, or a
@@ -2470,8 +2470,19 @@ pub fn canonical_document_key(raw: &str) -> String {
     if let Some(id) = arxiv_id(t) {
         return format!("{ARXIV_DOI_PREFIX}{id}");
     }
-    let link = is_link(t).then(|| link_tail_stripped(t));
-    if let Some(link) = link {
+    if is_link(t) {
+        let link = link_tail_stripped(t);
+        let decoded = slashes_decoded(link);
+        if decoded != link {
+            // The same link with its `/` written out; there is none to decode
+            // the second time. A link that names no DOI stays as given.
+            let key = canonical_document_key(&decoded);
+            return if is_bare_doi(&key) {
+                key
+            } else {
+                t.to_string()
+            };
+        }
         let key = doi_prefix_stripped(link);
         if is_bare_doi(&key) {
             return key;
@@ -2481,6 +2492,12 @@ pub fn canonical_document_key(raw: &str) -> String {
         }
     }
     doi_prefix_stripped(t)
+}
+
+/// `link` with each percent-encoded `/` (`%2F`) written out. A `%2F` that
+/// belongs to a DOI is `%252F` in a link, which holds none.
+fn slashes_decoded(link: &str) -> String {
+    link.replace("%2F", "/").replace("%2f", "/")
 }
 
 /// Whether `t` is a link: a URL, or a scheme-less DOI resolver address. Not
@@ -2508,7 +2525,9 @@ fn link_tail_stripped(t: &str) -> &str {
 }
 
 /// The DOI in the path of a publisher's page: `/doi/<doi>`, with at most one
-/// segment between that names a view of the same article (`/doi/pdf/<doi>`).
+/// segment between that names a view of the same article (`/doi/pdf/<doi>`),
+/// or with `/full` behind it. A supplement (`/doi/suppl/<doi>`) is a document
+/// of its own, not the article: it keeps its own key.
 fn publisher_path_doi(link: &str) -> Option<&str> {
     const VIEWS: [&str; 9] = [
         "abs",
@@ -2527,6 +2546,12 @@ fn publisher_path_doi(link: &str) -> Option<&str> {
     let doi = match path.split_once('/') {
         Some((view, rest)) if VIEWS.iter().any(|v| v.eq_ignore_ascii_case(view)) => rest,
         _ => path,
+    };
+    let doi = match doi.rsplit_once('/') {
+        Some((article, view)) if view.eq_ignore_ascii_case("full") && is_bare_doi(article) => {
+            article
+        }
+        _ => doi,
     };
     is_bare_doi(doi).then_some(doi)
 }
@@ -2819,8 +2844,8 @@ pub fn peel_document_key_prefixes(t: &str) -> Option<&str> {
 /// a DOI). Percent-encoded DOIs are not decoded, so one DOI written both ways
 /// stays two identities.
 ///
-/// Every DOI-resolver spelling [`canonical_document_key`] folds together has
-/// one identity here, so two such values the stored key treats as one
+/// Every other DOI-resolver spelling [`canonical_document_key`] folds together
+/// has one identity here, so two such values the stored key treats as one
 /// document are never two sources to the belief engine. The arXiv spellings
 /// it folds onto the arXiv DOI (an abs or pdf link, `arXiv:<id>`, a bare id;
 /// backlog 82ae05b3) are NOT folded here yet: an arXiv link is still a web
@@ -3291,15 +3316,57 @@ mod document_key_tests {
             ("https://pubs.example/doi/10.5555/a.1", "10.5555/a.1"),
             ("https://pubs.example/doi/pdf/10.5555/a.1", "10.5555/a.1"),
             ("HTTPS://PUBS.EXAMPLE/DOI/FULL/10.5555/a.B", "10.5555/a.B"),
+            ("https://pubs.example/doi/10.5555/a.1/full", "10.5555/a.1"),
+            ("https://pubs.example/doi/10.5555/a/b/FULL/", "10.5555/a/b"),
+            (
+                "https://pubs.example/doi/10.5555/a.1/full?x=1",
+                "10.5555/a.1",
+            ),
+            // `full` is the DOI's own here: the whole suffix, part of a
+            // segment, not the last segment, or no publisher's page.
+            ("https://pubs.example/doi/10.5555/full", "10.5555/full"),
+            ("https://pubs.example/doi/10.5555/a.full", "10.5555/a.full"),
+            ("https://pubs.example/doi/10.5555/full/a", "10.5555/full/a"),
+            ("https://doi.org/10.5555/a.1/full", "10.5555/a.1/full"),
+            ("10.5555/a.1/full", "10.5555/a.1/full"),
         ] {
             assert_eq!(canonical_document_key(raw), key, "{raw:?}");
         }
         for raw in [
+            "https://pubs.example/doi/suppl/10.5555/a.1",
             "https://pubs.example/doi/suppl/10.5555/a.1/file.zip",
             "https://pubs.example/doi/about",
             "https://pubs.example/articles/10.5555/a.1",
         ] {
             assert_eq!(canonical_document_key(raw), raw, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn an_encoded_slash_in_a_link_is_a_slash() {
+        for (raw, key) in [
+            ("https://doi.org/10.5555%2Fa.1", "10.5555/a.1"),
+            ("https://doi.org/10.5555%2fa%2Fb?x=1", "10.5555/a/b"),
+            ("doi.org/10.5555%2Fa.1", "10.5555/a.1"),
+            ("https://pubs.example/doi/pdf/10.5555%2Fa.1", "10.5555/a.1"),
+            (
+                "https://doi.org/10.48550%2FarXiv.2601.01234v2",
+                "10.48550/arXiv.2601.01234",
+            ),
+            // The DOI's own `%2F`, as a link has to write it.
+            ("https://doi.org/10.5555/a%252Fb", "10.5555/a%252Fb"),
+            // No link, or no DOI: as given.
+            ("10.5555/a%2Fb", "10.5555/a%2Fb"),
+            (
+                "https://example.org/get?file=x%2Fy",
+                "https://example.org/get?file=x%2Fy",
+            ),
+            (
+                "https://example.org/x%2Fy#top",
+                "https://example.org/x%2Fy#top",
+            ),
+        ] {
+            assert_eq!(canonical_document_key(raw), key, "{raw:?}");
         }
     }
 
