@@ -87,8 +87,10 @@ async fn seed_completed_analysis(pool: &PgPool, agent: Uuid, hypothesis: Uuid) {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn cli_promote_leaves_the_evidence_on_one_binary_frame(pool: PgPool) {
-    let (agent, _group) = fixture::seed_agent_with_group(&pool, "846b808e-cli").await;
-    let claim = fixture::seed_public_claim(&pool, agent, "846b808e cli promoted hypothesis").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "846b808e-cli").await;
+    let claim =
+        fixture::seed_owned_public_claim(&pool, agent, group, "846b808e cli promoted hypothesis")
+            .await;
     let hyp_frame = binary_frame(&pool, "hypothesis_assessment").await;
     let rv_frame = binary_frame(&pool, "research_validity").await;
     seed_completed_analysis(&pool, agent, claim).await;
@@ -117,6 +119,7 @@ async fn cli_promote_leaves_the_evidence_on_one_binary_frame(pool: PgPool) {
     let url = fixture::database_url_for(&pool).await;
     let out = Command::new(BIN)
         .args(["promote", &claim.to_string()])
+        .env("EPIGRAPH_AGENT_ID", agent.to_string())
         .env("DATABASE_URL", &url)
         .env("MAINTENANCE_DATABASE_URL", &url)
         .env("RUST_LOG", "warn")
@@ -173,9 +176,11 @@ async fn cli_promote_leaves_the_evidence_on_one_binary_frame(pool: PgPool) {
 /// BBA another agent filed there after the promotion.
 #[sqlx::test(migrations = "../../migrations")]
 async fn cli_status_of_a_promoted_hypothesis_reads_research_validity(pool: PgPool) {
-    let (agent, _group) = fixture::seed_agent_with_group(&pool, "090221d9-cli").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "090221d9-cli").await;
     let (later, _) = fixture::seed_agent_with_group(&pool, "090221d9-cli-later").await;
-    let claim = fixture::seed_public_claim(&pool, agent, "090221d9 cli promoted hypothesis").await;
+    let claim =
+        fixture::seed_owned_public_claim(&pool, agent, group, "090221d9 cli promoted hypothesis")
+            .await;
     let hyp_frame = binary_frame(&pool, "hypothesis_assessment").await;
     binary_frame(&pool, "research_validity").await;
     seed_completed_analysis(&pool, agent, claim).await;
@@ -208,6 +213,7 @@ async fn cli_status_of_a_promoted_hypothesis_reads_research_validity(pool: PgPoo
     let run = |args: [&str; 2]| {
         let out = Command::new(BIN)
             .args(args)
+            .env("EPIGRAPH_AGENT_ID", agent.to_string())
             .env("DATABASE_URL", &url)
             .env("MAINTENANCE_DATABASE_URL", &url)
             .env("RUST_LOG", "warn")
@@ -243,9 +249,12 @@ async fn cli_status_of_a_promoted_hypothesis_reads_research_validity(pool: PgPoo
 /// every reader of the promoted hypothesis.
 #[sqlx::test(migrations = "../../migrations")]
 async fn cli_analyze_after_promotion_files_on_research_validity(pool: PgPool) {
-    let (agent, _group) = fixture::seed_agent_with_group(&pool, "r8-cli").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "r8-cli").await;
     let (later, _) = fixture::seed_agent_with_group(&pool, "r8-cli-later").await;
-    let claim = fixture::seed_public_claim(&pool, agent, "r8 cli hypothesis analyzed later").await;
+    fixture::seed_membership(&pool, later, group, "writer").await;
+    let claim =
+        fixture::seed_owned_public_claim(&pool, agent, group, "r8 cli hypothesis analyzed later")
+            .await;
     let hyp_frame = binary_frame(&pool, "hypothesis_assessment").await;
     let rv_frame = binary_frame(&pool, "research_validity").await;
     seed_completed_analysis(&pool, agent, claim).await;
@@ -272,6 +281,7 @@ async fn cli_analyze_after_promotion_files_on_research_validity(pool: PgPool) {
     let run = |bin: &str, args: &[&str]| {
         let out = Command::new(bin)
             .args(args)
+            .env("EPIGRAPH_AGENT_ID", agent.to_string())
             .env("DATABASE_URL", &url)
             .env("MAINTENANCE_DATABASE_URL", &url)
             .env("RUST_LOG", "warn")
@@ -385,8 +395,9 @@ async fn frame_rows(pool: &PgPool, claim: Uuid, frame: Uuid) -> Vec<(Uuid, serde
 /// A promotable hypothesis: a completed analysis with an explicit scope and a
 /// `hypothesis_assessment` BBA whose Bel(supported) 0.8 clears the gate.
 async fn promotable(pool: &PgPool, tag: &str) -> (Uuid, Uuid, Uuid, Uuid) {
-    let (agent, _group) = fixture::seed_agent_with_group(pool, tag).await;
-    let claim = fixture::seed_public_claim(pool, agent, &format!("{tag} hypothesis")).await;
+    let (agent, group) = fixture::seed_agent_with_group(pool, tag).await;
+    let claim =
+        fixture::seed_owned_public_claim(pool, agent, group, &format!("{tag} hypothesis")).await;
     let hyp_frame = binary_frame(pool, "hypothesis_assessment").await;
     let rv_frame = binary_frame(pool, "research_validity").await;
     seed_completed_analysis(pool, agent, claim).await;
@@ -428,9 +439,10 @@ async fn store_assessment(
     .expect("seed a hypothesis_assessment BBA")
 }
 
-fn promote_cmd(url: &str, claim: Uuid) -> Command {
+fn promote_cmd(url: &str, agent: Uuid, claim: Uuid) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.args(["promote", &claim.to_string()])
+        .env("EPIGRAPH_AGENT_ID", agent.to_string())
         .env("DATABASE_URL", url)
         .env("MAINTENANCE_DATABASE_URL", url)
         .env("RUST_LOG", "warn");
@@ -446,7 +458,9 @@ fn promote_cmd(url: &str, claim: Uuid) -> Command {
 async fn cli_refuses_to_promote_an_already_promoted_hypothesis(pool: PgPool) {
     let (agent, claim, hyp_frame, rv_frame) = promotable(&pool, "03b1508f-cli-twice").await;
     let url = fixture::database_url_for(&pool).await;
-    let first = promote_cmd(&url, claim).output().expect("spawn hypothesis");
+    let first = promote_cmd(&url, agent, claim)
+        .output()
+        .expect("spawn hypothesis");
     assert!(
         first.status.success(),
         "CALIBRATION: the first promotion runs: {}",
@@ -463,7 +477,9 @@ async fn cli_refuses_to_promote_an_already_promoted_hypothesis(pool: PgPool) {
         serde_json::json!({"0": 0.95, "0,1": 0.05}),
     )
     .await;
-    let again = promote_cmd(&url, claim).output().expect("spawn hypothesis");
+    let again = promote_cmd(&url, agent, claim)
+        .output()
+        .expect("spawn hypothesis");
     let stderr = String::from_utf8_lossy(&again.stderr);
     assert!(
         !again.status.success(),
@@ -502,7 +518,7 @@ async fn cli_refuses_to_promote_an_already_promoted_hypothesis(pool: PgPool) {
 /// and the second promotion moved the evidence again (exit 0).
 #[sqlx::test(migrations = "../../migrations")]
 async fn cli_promotion_racing_a_committed_promotion_is_refused(pool: PgPool) {
-    let (_agent, claim, hyp_frame, rv_frame) = promotable(&pool, "03b1508f-cli-race").await;
+    let (agent, claim, hyp_frame, rv_frame) = promotable(&pool, "03b1508f-cli-race").await;
     let source = frame_rows(&pool, claim, hyp_frame).await;
     assert_eq!(source.len(), 1, "CALIBRATION: one source BBA");
     let url = fixture::database_url_for(&pool).await;
@@ -524,7 +540,7 @@ async fn cli_promotion_racing_a_committed_promotion_is_refused(pool: PgPool) {
     .await
     .expect("the other promotion's status write");
 
-    let child = promote_cmd(&url, claim)
+    let child = promote_cmd(&url, agent, claim)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -583,8 +599,10 @@ async fn cli_promotion_racing_a_committed_promotion_is_refused(pool: PgPool) {
 /// CLI too, with nothing written and its status unchanged.
 #[sqlx::test(migrations = "../../migrations")]
 async fn cli_refuses_to_promote_a_hypothesis_that_is_not_ready(pool: PgPool) {
-    let (agent, _group) = fixture::seed_agent_with_group(&pool, "03b1508f-cli-not-ready").await;
-    let claim = fixture::seed_public_claim(&pool, agent, "03b1508f not ready hypothesis").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "03b1508f-cli-not-ready").await;
+    let claim =
+        fixture::seed_owned_public_claim(&pool, agent, group, "03b1508f not ready hypothesis")
+            .await;
     let hyp_frame = binary_frame(&pool, "hypothesis_assessment").await;
     let rv_frame = binary_frame(&pool, "research_validity").await;
     let source = store_assessment(
@@ -597,7 +615,9 @@ async fn cli_refuses_to_promote_a_hypothesis_that_is_not_ready(pool: PgPool) {
     .await;
     let url = fixture::database_url_for(&pool).await;
 
-    let out = promote_cmd(&url, claim).output().expect("spawn hypothesis");
+    let out = promote_cmd(&url, agent, claim)
+        .output()
+        .expect("spawn hypothesis");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
@@ -680,9 +700,11 @@ async fn seed_analysis(pool: &PgPool, agent: Uuid, scope: serde_json::Value) -> 
 /// analysis also `analyzes` the result, the same hypothesis promotes.
 #[sqlx::test(migrations = "../../migrations")]
 async fn cli_gate_ignores_a_scoped_analysis_that_analyzed_no_experiment(pool: PgPool) {
-    let (agent, _group) = fixture::seed_agent_with_group(&pool, "6e68279f-cli-gate").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "6e68279f-cli-gate").await;
     let (outsider, _) = fixture::seed_agent_with_group(&pool, "6e68279f-cli-outsider").await;
-    let claim = fixture::seed_public_claim(&pool, agent, "6e68279f cli gated hypothesis").await;
+    let claim =
+        fixture::seed_owned_public_claim(&pool, agent, group, "6e68279f cli gated hypothesis")
+            .await;
     let hyp_frame = binary_frame(&pool, "hypothesis_assessment").await;
     binary_frame(&pool, "research_validity").await;
     store_assessment(
@@ -724,6 +746,7 @@ async fn cli_gate_ignores_a_scoped_analysis_that_analyzed_no_experiment(pool: Pg
     let url = fixture::database_url_for(&pool).await;
     let status_out = Command::new(BIN)
         .args(["status", &claim.to_string()])
+        .env("EPIGRAPH_AGENT_ID", agent.to_string())
         .env("DATABASE_URL", &url)
         .env("MAINTENANCE_DATABASE_URL", &url)
         .env("RUST_LOG", "warn")
@@ -740,7 +763,9 @@ async fn cli_gate_ignores_a_scoped_analysis_that_analyzed_no_experiment(pool: Pg
         !printed.contains("NoRealEvidence") && !printed.contains("InsufficientBelief"),
         "CALIBRATION: the scope is the only failing criterion:\n{printed}"
     );
-    let out = promote_cmd(&url, claim).output().expect("spawn promote");
+    let out = promote_cmd(&url, agent, claim)
+        .output()
+        .expect("spawn promote");
     assert!(
         !out.status.success(),
         "promote must refuse: {}",
@@ -749,7 +774,9 @@ async fn cli_gate_ignores_a_scoped_analysis_that_analyzed_no_experiment(pool: Pg
 
     // CONTROL: the same scoped analysis, once it analyzes the result.
     seed_analysis_edge(&pool, forged, result, "experiment_result", "analyzes").await;
-    let out = promote_cmd(&url, claim).output().expect("spawn promote");
+    let out = promote_cmd(&url, agent, claim)
+        .output()
+        .expect("spawn promote");
     assert!(
         out.status.success(),
         "CONTROL: with the analyzes edge the gate passes: {}",
@@ -766,8 +793,9 @@ async fn cli_gate_ignores_a_scoped_analysis_that_analyzed_no_experiment(pool: Pg
 /// 4146768d: keyed on the fresh `analyses` row, it added one).
 #[sqlx::test(migrations = "../../migrations")]
 async fn cli_repeat_analyses_by_one_agent_are_one_row_per_result(pool: PgPool) {
-    let (agent, _group) = fixture::seed_agent_with_group(&pool, "4146768d-cli-repeat").await;
-    let claim = fixture::seed_public_claim(&pool, agent, "4146768d cli repeat analyses").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "4146768d-cli-repeat").await;
+    let claim =
+        fixture::seed_owned_public_claim(&pool, agent, group, "4146768d cli repeat analyses").await;
     let hyp_frame = binary_frame(&pool, "hypothesis_assessment").await;
     binary_frame(&pool, "research_validity").await;
     sqlx::query(

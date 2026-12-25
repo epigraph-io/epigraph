@@ -1716,6 +1716,15 @@ receives nothing.
   rule: `--public` counts public neighbours, `--group <uuid>` also counts that
   group's. `publicize_claims` and `share_claims_with_team` give the hypothesis
   other readers, so they remove the stored score in the same transaction.
+- **The `hypothesis` and `experiment` commands run as a named agent.** Each
+  command needs `--agent-id <uuid>` (or `EPIGRAPH_AGENT_ID`) and exits 2
+  without it. It connects with `DATABASE_URL`, which should be the application
+  login, and states that agent on the connection, as the server does for a
+  request: a hypothesis or experiment the agent may not read is reported as not
+  found, and one it may read but not write is refused with nothing written.
+  They no longer use the maintenance DSN, except `experiment design --llm` and
+  `experiment search-methods`: after the same check, those two run
+  `protocol_gen` and `method_search`, which do.
 - **A measurement's `source` is a claim the hypothesis's readers may read.**
   `POST /api/v1/experiments/:eid/results/:rid/analyze` stores the measurements
   in evidence on the hypothesis. A `source` that is a claim id (bare or as
@@ -2506,6 +2515,53 @@ A client is `HELD` (exit 3), and the others are restored, when its owner
 changed again since, its old owner is no longer active, or restoring it would
 leave an ownership cycle. Each line gives the client's status now: a client
 revoked since is restored too. The audit row names the run it reverses.
+
+**Retyping software agents stored as `human` (backlog 9d4673a0).** `human` is
+the default of `agents.agent_type`, and the API, the MCP server and the
+operator's own creator name the type of each software agent they create. For a
+row written before they did, `retype-agents` stores it:
+
+1. List the candidates, with what an operator can judge them by:
+
+   ```sql
+   SELECT a.id, a.display_name, a.key_kind, a.labels, a.created_at
+     FROM agents a
+    WHERE a.agent_type = 'human'
+      AND NOT EXISTS (SELECT 1 FROM human_operators h WHERE h.agent_id = a.id)
+      AND NOT EXISTS (SELECT 1 FROM oauth_clients c
+                       WHERE c.client_type = 'human'
+                         AND (c.agent_id = a.id
+                              OR a.public_key = uuid_send(c.id) || uuid_send(c.id)))
+      AND NOT ('oauth-principal' = ANY (COALESCE(a.labels, '{}'::text[])))
+      AND NOT EXISTS (SELECT 1 FROM operator_links l WHERE l.operator_id = a.id)
+      AND a.orcid IS NULL
+      AND NOT EXISTS (SELECT 1 FROM edges e
+                       WHERE e.source_id = a.id AND e.source_type = 'agent'
+                         AND e.target_type = 'paper'
+                         AND lower(e.relationship) = 'authored')
+      AND (a.properties ? 'llm_model' OR NOT epigraph_is_legacy_fleet_parent(a.id))
+    ORDER BY a.created_at;
+   ```
+
+   It leaves out every row the verb refuses. People can still be among the
+   rest: a person need not have any of these records. Take only
+   the rows you know are software, one list per type.
+2. `epigraph-operator retype-agents --agents-file <file> --to llm|software_agent --reason <text>`
+   (dry run). It refuses an agent that any record says is a person, and one
+   typed anything but `human`; the run then writes nothing (exit 3). Read every
+   `AGENT` line. For one marked `LEGACY-PARENT`, record its legacy successions
+   first (`epigraph_record_legacy_succession`): that asks for the `human`
+   default. A legacy parent whose properties name no `llm_model` is refused,
+   because no later registration could name it as its parent.
+3. `umask 077`, then the same with
+   `--apply --confirm-count <N> --confirm-plan <digest> --manifest-out <new file>`,
+   both values from the dry run. One transaction, one `agent.types_changed`
+   audit row. Keep the manifest: it is the undo.
+
+To undo it: `retype-agents --reverse --manifest <file> --reason <text> [--apply]`.
+An agent whose row changed since, by a newer run or any other write, or that is
+attached to a role is `HELD` with the reason and left alone (exit 3); the others
+are restored. A manifest whose run is not on record is refused.
 
 `epigraph-operator list-dcr-clients [--older-than-hours 24]` lists every
 dynamically registered (RFC 7591) client with its authorization-code count.
@@ -4212,9 +4268,12 @@ too: the rows the first one put back no longer match the manifest.
 `reown-oauth-clients` and `backfill-snapshot-groups` exit 3, dry run or not,
 when they refuse a listed line, and nothing is written then.
 `reown-oauth-clients --reverse` exits 3 when it held a client.
+`retype-agents` does the same for a listed agent, and its `--reverse` for one
+retyped again since.
 
 | Area | Verbs |
 |---|---|
+| Agent types | `retype-agents` (and its `--reverse`) |
 | Humans and links | `register-human-operator`, `revoke-human-operator`, `link`, `retire-link`, `link-retired`, `link-legacy-authors`, `arm-operator-binding`, `register-system-agent`, `allow-author-binding-client`, `revoke-author-binding-client` |
 | Ownership | `reown-linked`, `reown-claims`, `hide-evidence`, `restrict-claims`, `reown-reverse`, `set-workflow-submitter` (and its `--reverse`), `reown-workflow-edges` (reversed by `reverse-workflow-edges`), `list-split-plans` (read-only), `scope-authors` (reversed by `reverse-scope-authors`) |
 | Roles and custodians | `grant-role`, `end-role-assignment`, `list-role-assignments`, `custodial-supersede`, `role-attach`, `role-detach` |

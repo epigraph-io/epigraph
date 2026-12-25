@@ -1,4 +1,6 @@
 #[cfg(feature = "db")]
+pub mod agent_session;
+#[cfg(feature = "db")]
 pub mod analyze_graph;
 pub mod atlas_layout;
 #[cfg(feature = "db")]

@@ -42,8 +42,10 @@ fn run(url: &str, args: &[&str]) -> Uuid {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_analyzed_result_is_evidence_the_analysis_interprets(pool: PgPool) {
-    let (agent, _group) = fixture::seed_agent_with_group(&pool, "2e64b8a2-graph").await;
-    let claim = fixture::seed_public_claim(&pool, agent, "2e64b8a2 hypothesis in the graph").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "2e64b8a2-graph").await;
+    let claim =
+        fixture::seed_owned_public_claim(&pool, agent, group, "2e64b8a2 hypothesis in the graph")
+            .await;
     sqlx::query(
         "INSERT INTO frames (name, hypotheses) \
          VALUES ('hypothesis_assessment', ARRAY['true','false']::text[]) ON CONFLICT DO NOTHING",
@@ -66,7 +68,13 @@ async fn an_analyzed_result_is_evidence_the_analysis_interprets(pool: PgPool) {
     let experiment_arg = experiment.to_string();
     let result = run(
         &url,
-        &["submit", &experiment_arg, file.to_str().expect("utf-8")],
+        &[
+            "submit",
+            &experiment_arg,
+            file.to_str().expect("utf-8"),
+            "--agent-id",
+            &agent_arg,
+        ],
     );
 
     // Two analyses of one result, in opposite directions.

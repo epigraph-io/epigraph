@@ -82,8 +82,8 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `calibrate_matcher` | experiment | SciFact-driven calibration harness for the cross-source matcher thresholds. |
 | `contamination_split` | experiment | Post-sweep contamination split of a cross-source run's pairs. |
 | `reembed` | experiment | Batch re-embedding at 3072 dimensions for side-by-side large-model experiments. Needs `OPENAI_API_KEY`. |
-| `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. |
-| `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. |
+| `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. Runs as the agent named by `--agent-id` (or `EPIGRAPH_AGENT_ID`) on `DATABASE_URL`, and reads and writes only what that agent may. |
+| `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. Runs as the agent named by `--agent-id`, like `hypothesis`; `design --llm` and `search-methods` also need the maintenance DSN of `protocol_gen` and `method_search`. |
 | `method_search` | experiment | List the methods of a hypothesis's experiments that lack evidence and print unverified leads recalled by an LLM. Runs no search and stores nothing. |
 | `protocol_gen` | experiment | LLM-generated experimental protocol for a hypothesis, from the claims every reader of the hypothesis may read. Keeps an existing protocol unless `--overwrite` is given. |
 

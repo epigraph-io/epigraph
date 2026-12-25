@@ -1,19 +1,15 @@
-//! Who can read a group-private hypothesis and its experiments through the
-//! `experiment` and `hypothesis` binaries (backlog d24cfff7).
+//! What the `experiment` and `hypothesis` binaries show and change, by the
+//! agent they run as (backlog d24cfff7).
 //!
-//! Both are operator tools: they connect with
-//! `epigraph_cli::MaintenancePool` and read with a bypass viewer, so they have
-//! no notion of a calling member and nothing to filter by. What keeps a
-//! private hypothesis from a caller who may not see it is that the binaries
-//! refuse to run on an ordinary application login. That is what is pinned
-//! here, on real NOSUPERUSER logins: an `epigraph_app` login gets the
-//! privilege refusal and none of the private text, whether the login arrives
-//! as `MAINTENANCE_DATABASE_URL` or through the `DATABASE_URL` fallback, and a
-//! write command changes nothing. An `epigraph_maintenance` login reads it
-//! all, which is the design and shows the refusals are not some other failure.
-//!
-//! The per-member filtering of the same reads belongs to the HTTP and MCP
-//! surfaces, and is tested there.
+//! Both run as the agent `--agent-id` names, on the application login in
+//! `DATABASE_URL`, stamped with that agent's viewer. Pinned here on a real
+//! NOSUPERUSER `epigraph_app` login: a writer of the hypothesis's group reads
+//! and changes it; a reader of the group reads it and changes nothing; an
+//! agent outside the group gets the answer a hypothesis that does not exist
+//! gets, none of the private text, and changes nothing. The same holds on a
+//! login that row security does not bind, so the commands' own gate is
+//! measured and not only the policies. Without an agent both binaries stop
+//! before connecting.
 
 mod viewer_fixture;
 
@@ -28,12 +24,14 @@ const HYPOTHESIS: &str = env!("CARGO_BIN_EXE_hypothesis");
 
 const STATEMENT: &str = "private hypothesis: the seeded surface stays passivated";
 
-/// A NOSUPERUSER login in `parent`: `(role, dsn)`. The caller drops the role.
-async fn create_login(pool: &PgPool, parent: &str) -> (String, String) {
+/// A NOSUPERUSER login in `epigraph_app`: `(role, dsn)`. The caller drops the
+/// role.
+async fn app_login(pool: &PgPool) -> (String, String) {
     let role = format!("hypcli_{}", Uuid::new_v4().simple());
     let password = Uuid::new_v4().simple().to_string();
     sqlx::query(&format!(
-        "CREATE ROLE {role} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{password}' IN ROLE {parent}"
+        "CREATE ROLE {role} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{password}' \
+         IN ROLE epigraph_app"
     ))
     .execute(pool)
     .await
@@ -46,42 +44,65 @@ async fn create_login(pool: &PgPool, parent: &str) -> (String, String) {
 }
 
 struct Run {
-    ok: bool,
+    code: Option<i32>,
     stdout: String,
     stderr: String,
 }
 
-/// Run `bin` with only the two DSNs in its environment. Both are always set
-/// (an empty `MAINTENANCE_DATABASE_URL` counts as absent), so a `.env` file
-/// near the working directory cannot supply either.
-fn run(bin: &str, args: &[&str], database_url: &str, maintenance_url: &str) -> Run {
-    let out = Command::new(bin)
-        .env_clear()
+/// Run `bin` with only the DSN and the agent in its environment, and no
+/// maintenance DSN. `PATH` is empty, so a delegated program is never found.
+fn run(bin: &str, args: &[&str], database_url: &str, agent: Option<Uuid>) -> Run {
+    let mut cmd = Command::new(bin);
+    cmd.env_clear()
         .env("DATABASE_URL", database_url)
-        .env("MAINTENANCE_DATABASE_URL", maintenance_url)
+        .env("MAINTENANCE_DATABASE_URL", "")
+        .env("PATH", "")
         .env("RUST_LOG", "warn")
         .args(args)
-        .current_dir(std::env::temp_dir())
-        .output()
-        .expect("run the binary");
+        .current_dir(std::env::temp_dir());
+    if let Some(agent) = agent {
+        cmd.env("EPIGRAPH_AGENT_ID", agent.to_string());
+    }
+    let out = cmd.output().expect("run the binary");
     Run {
-        ok: out.status.success(),
+        code: out.status.code(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     }
 }
 
-async fn status_of(pool: &PgPool, experiment: Uuid) -> String {
-    sqlx::query_scalar("SELECT status FROM experiments WHERE id = $1")
-        .bind(experiment)
-        .fetch_one(pool)
-        .await
-        .expect("experiment status")
+/// Everything a refused command must leave alone: the experiment's status, its
+/// result's measurement count, and how many rows of each kind there are.
+async fn state(pool: &PgPool, experiment: Uuid) -> (String, i32, i64, i64, i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT e.status, r.measurement_count, \
+                (SELECT count(*) FROM experiments), \
+                (SELECT count(*) FROM experiment_results), \
+                (SELECT count(*) FROM analyses), \
+                (SELECT count(*) FROM evidence), \
+                (SELECT count(*) FROM edges) \
+           FROM experiments e JOIN experiment_results r ON r.experiment_id = e.id \
+          WHERE e.id = $1 ORDER BY r.created_at LIMIT 1",
+    )
+    .bind(experiment)
+    .fetch_one(pool)
+    .await
+    .expect("state")
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn only_a_maintenance_login_reads_a_private_hypothesis_through_the_clis(pool: PgPool) {
+async fn the_clis_show_and_change_only_what_their_agent_may(pool: PgPool) {
     let (author, group) = fixture::seed_agent_with_group(&pool, "hypothesis-cli-author").await;
+    let (reader, _) = fixture::seed_agent_with_group(&pool, "hypothesis-cli-reader").await;
+    fixture::seed_membership(&pool, reader, group, "reader").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "hypothesis-cli-stranger").await;
+    sqlx::query(
+        "INSERT INTO frames (name, hypotheses) \
+         VALUES ('hypothesis_assessment', ARRAY['true','false']::text[]) ON CONFLICT DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed the frame");
     let hypothesis = fixture::seed_group_claim(&pool, author, group, STATEMENT).await;
     let experiment: Uuid = sqlx::query_scalar(
         "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
@@ -92,61 +113,182 @@ async fn only_a_maintenance_login_reads_a_private_hypothesis_through_the_clis(po
     .fetch_one(&pool)
     .await
     .expect("seed experiment");
-    let before = status_of(&pool, experiment).await;
+    let measurement = r#"{"value": 1.2, "random_error": 0.05, "systematic_error": 0.02}"#;
+    let result: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results \
+             (experiment_id, data_source, raw_measurements, measurement_count) \
+         VALUES ($1, 'manual', $2::jsonb, 1) RETURNING id",
+    )
+    .bind(experiment)
+    .bind(format!("[{measurement}]"))
+    .fetch_one(&pool)
+    .await
+    .expect("seed result");
 
-    let (hyp, exp) = (hypothesis.to_string(), experiment.to_string());
-    let design = ["design", hyp.as_str()];
-    let status = ["status", hyp.as_str()];
-    let start = ["start", exp.as_str()];
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-{experiment}"));
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let results = dir.join("results.json").display().to_string();
+    let more = dir.join("more.json").display().to_string();
+    std::fs::write(&results, format!(r#"{{"measurements": [{measurement}]}}"#)).expect("results");
+    std::fs::write(&more, format!("[{measurement}]")).expect("measurements");
 
-    let (app_role, app) = create_login(&pool, "epigraph_app").await;
-    let (maint_role, maint) = create_login(&pool, "epigraph_maintenance").await;
-    let refused: Vec<(&str, Run)> = [
-        ("design, fallback", run(EXPERIMENT, &design, &app, "")),
-        ("design", run(EXPERIMENT, &design, &app, &app)),
-        ("status, fallback", run(HYPOTHESIS, &status, &app, "")),
-        ("status", run(HYPOTHESIS, &status, &app, &app)),
-        ("start, fallback", run(EXPERIMENT, &start, &app, "")),
-        ("start", run(EXPERIMENT, &start, &app, &app)),
-    ]
-    .into();
-    let after_refusals = status_of(&pool, experiment).await;
-    let read_design = run(EXPERIMENT, &design, &app, &maint);
-    let read_status = run(HYPOTHESIS, &status, &app, &maint);
-    // Roles are cluster-global: drop them before any assertion can fail.
-    for role in [&app_role, &maint_role] {
-        let _ = sqlx::query(&format!("DROP ROLE IF EXISTS {role}"))
-            .execute(&pool)
-            .await;
-    }
+    let (hyp, exp, res) = (
+        hypothesis.to_string(),
+        experiment.to_string(),
+        result.to_string(),
+    );
+    // What each reads or changes, and the entity its "not found" names.
+    let reads: [(&str, Vec<&str>); 2] = [
+        (HYPOTHESIS, vec!["status", &hyp]),
+        (EXPERIMENT, vec!["design", &hyp]),
+    ];
+    let writes: [(&str, Vec<&str>); 7] = [
+        (HYPOTHESIS, vec!["promote", &hyp]),
+        (EXPERIMENT, vec!["create", &hyp]),
+        (EXPERIMENT, vec!["design", &hyp, "--llm"]),
+        (EXPERIMENT, vec!["start", &exp]),
+        (EXPERIMENT, vec!["submit", &exp, &results]),
+        (EXPERIMENT, vec!["add", &res, &more]),
+        (EXPERIMENT, vec!["analyze", &res, "--direction", "supports"]),
+    ];
+    let search = (EXPERIMENT, vec!["search-methods", hyp.as_str()]);
 
-    for (what, r) in &refused {
-        assert!(!r.ok, "{what}: an application login must be refused");
-        assert!(
-            r.stderr.contains("does not satisfy epigraph_bypass()"),
-            "{what}: refused for another reason:\n{}",
-            r.stderr
-        );
-        for private in [STATEMENT, "private protocol", exp.as_str()] {
-            assert!(
-                !r.stdout.contains(private) && !r.stderr.contains(private),
-                "{what}: disclosed {private:?}"
-            );
+    let before = state(&pool, experiment).await;
+    let (app_role, app) = app_login(&pool).await;
+    let owner = fixture::database_url_for(&pool).await;
+    let mut strangers = Vec::new();
+    let mut readers = Vec::new();
+    for (login, dsn) in [("app", app.as_str()), ("row security not binding", &owner)] {
+        for (bin, args) in reads.iter().chain(&writes).chain([&search]) {
+            strangers.push((login, args.clone(), run(bin, args, dsn, Some(stranger))));
+        }
+        for (bin, args) in &writes {
+            readers.push((login, args.clone(), run(bin, args, dsn, Some(reader))));
         }
     }
-    assert_eq!(after_refusals, before, "a refused `start` changed the row");
+    let reader_reads: Vec<Run> = reads
+        .iter()
+        .map(|(bin, args)| run(bin, args, &app, Some(reader)))
+        .collect();
+    let after_refusals = state(&pool, experiment).await;
+    // Every experiment write, on the application login, as the author.
+    let author_reads: Vec<Run> = reads
+        .iter()
+        .map(|(bin, args)| run(bin, args, &app, Some(author)))
+        .collect();
+    let author_writes: Vec<(&Vec<&str>, Run)> = writes[1..]
+        .iter()
+        .filter(|(_, args)| !args.contains(&"--llm"))
+        .map(|(bin, args)| (args, run(bin, args, &app, Some(author))))
+        .collect();
+    let after = state(&pool, experiment).await;
+    let authored: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM analyses WHERE agent_id = $1), \
+                (SELECT count(*) FROM experiments WHERE created_by = $1)",
+    )
+    .bind(author)
+    .fetch_one(&pool)
+    .await
+    .expect("authorship");
+    // Roles are cluster-global: drop it before any assertion can fail.
+    let _ = sqlx::query(&format!("DROP ROLE IF EXISTS {app_role}"))
+        .execute(&pool)
+        .await;
+    std::fs::remove_dir_all(&dir).expect("remove the scratch directory");
 
-    // The positive control: the same commands on a maintenance login.
-    assert!(read_design.ok, "design:\n{}", read_design.stderr);
-    assert!(
-        read_design.stdout.contains(STATEMENT) && read_design.stdout.contains(&exp),
-        "design must print the statement and the experiment:\n{}",
-        read_design.stdout
+    for (login, args, r) in &strangers {
+        assert_eq!(r.code, Some(1), "{login} {args:?}:\n{}", r.stderr);
+        let id = args[1];
+        assert!(
+            r.stderr.contains(&format!("{id} not found")),
+            "{login} {args:?}: a non-member is told what an unknown id is told:\n{}",
+            r.stderr
+        );
+        for private in [STATEMENT, "private protocol"] {
+            assert!(
+                !r.stdout.contains(private) && !r.stderr.contains(private),
+                "{login} {args:?}: disclosed {private:?}"
+            );
+        }
+        assert_eq!(r.stdout, "", "{login} {args:?}: nothing is printed");
+    }
+    for (login, args, r) in &readers {
+        assert_eq!(r.code, Some(1), "{login} {args:?}:\n{}", r.stderr);
+        assert!(
+            r.stderr.contains("holds no admin or writer membership"),
+            "{login} {args:?}: a reader is refused by the gate:\n{}",
+            r.stderr
+        );
+    }
+    assert_eq!(after_refusals, before, "a refused command changed a row");
+
+    for (who, runs) in [("reader", &reader_reads), ("author", &author_reads)] {
+        for r in runs {
+            assert_eq!(r.code, Some(0), "{who}:\n{}", r.stderr);
+            assert!(r.stdout.contains(STATEMENT), "{who}:\n{}", r.stdout);
+        }
+        assert!(runs[1].stdout.contains(&exp), "{who}:\n{}", runs[1].stdout);
+    }
+    for (args, r) in &author_writes {
+        assert_eq!(r.code, Some(0), "author {args:?}:\n{}", r.stderr);
+    }
+    assert_eq!(after.1, 2, "`add` added one measurement");
+    assert_eq!(after.3, before.3 + 1, "`submit` filed one result");
+    assert_eq!(
+        authored,
+        (1, 2),
+        "the agent the command runs as authors what it writes"
     );
-    assert!(read_status.ok, "status:\n{}", read_status.stderr);
-    assert!(
-        read_status.stdout.contains(STATEMENT),
-        "status must print the statement:\n{}",
-        read_status.stdout
+}
+
+/// `experiment analyze` names the migration it needs on a database without it,
+/// and writes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn analyze_names_the_migration_it_needs(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "analyze-author").await;
+    let hypothesis = fixture::seed_group_claim(&pool, author, group, STATEMENT).await;
+    let result: Uuid = sqlx::query_scalar(
+        "WITH e AS (INSERT INTO experiments (hypothesis_id, created_by) VALUES ($1, $2) \
+                    RETURNING id) \
+         INSERT INTO experiment_results \
+             (experiment_id, data_source, raw_measurements, measurement_count) \
+         SELECT id, 'manual', '[]'::jsonb, 0 FROM e RETURNING id",
+    )
+    .bind(hypothesis)
+    .bind(author)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the result");
+    sqlx::query("ALTER TABLE analyses DROP COLUMN concluded_claim_ids CASCADE")
+        .execute(&pool)
+        .await
+        .expect("a database before 472");
+    let r = run(
+        EXPERIMENT,
+        &["analyze", &result.to_string(), "--direction", "supports"],
+        &fixture::database_url_for(&pool).await,
+        Some(author),
     );
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stderr.contains("lacks migration 472"), "{}", r.stderr);
+    let analyses: i64 = sqlx::query_scalar("SELECT count(*) FROM analyses")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(analyses, 0);
+}
+
+/// No agent named: clap's usage error, before any connection (the DSN names
+/// nothing that listens).
+#[test]
+fn both_clis_stop_without_an_agent() {
+    let id = Uuid::new_v4().to_string();
+    for (bin, args) in [
+        (HYPOTHESIS, ["status", id.as_str()]),
+        (EXPERIMENT, ["start", id.as_str()]),
+    ] {
+        let r = run(bin, &args, "postgres://nobody@127.0.0.1:1/none", None);
+        assert_eq!(r.code, Some(2), "{args:?}:\n{}", r.stderr);
+        assert!(r.stderr.contains("--agent-id"), "{args:?}:\n{}", r.stderr);
+    }
 }
