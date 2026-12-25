@@ -8153,14 +8153,14 @@ the commit that closes it. No block is open.
   `revise`) holding the whole record: NEW `epigraph_run_revision_guard()` admits only the record of
   the current revision (RUN07, 55000), and NEW `epigraph_run_revision_recorded()`, at COMMIT, refuses
   a revision without one (RUN08, 55000). `epigraph_experiment_inherit_tenancy` (426's body),
-  `epigraph_provenance_record_tenancy` (472's) and `epigraph_agent_principal_reason` (475's), all
-  md5-guarded, gain the run arms; `experiments_provenance_log_inherit_tenancy` has the ledger rows
+  `epigraph_provenance_record_tenancy` (472's) and `epigraph_agent_principal_reason` (475's, with
+  478's `source_artifacts` arm), all md5-guarded, gain the run arms; `experiments_provenance_log_inherit_tenancy` has the ledger rows
   follow the run (457's function). No row is changed: existing rows read `experiment` at revision 0.
   Registered in `state.rs` (the marker-gated `TENANCY_TRIGGERS_494` boot check) and the operator
   CLI's `tables::RunsFollow` census. Pinned by `epigraph-db/tests/run_columns_494.rs` and
   `epigraph-api/tests/runs_app_role.rs`. **Deploy order:** before the binary that reads the columns.
-  Undo: `docs/runbooks/494-undo.sql` (roll the binary back FIRST), before 475's, 472's, 457's, 426's
-  and 421's; it refuses (55000) while a run without a hypothesis exists. **Validated on throwaway
+  Undo: `docs/runbooks/494-undo.sql` (roll the binary back FIRST), before 478's, 475's, 472's, 457's,
+  426's and 421's; it refuses (55000) while a run without a hypothesis exists. **Validated on throwaway
   databases only.**
 
 - **496**: `restore_edge_checks`. An `edges` table created before migration 001 was written can lack

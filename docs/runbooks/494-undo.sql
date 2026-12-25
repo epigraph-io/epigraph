@@ -10,7 +10,8 @@
 -- constraints and twelve columns; makes `hypothesis_id` NOT NULL again; restores
 -- 426's `epigraph_experiment_inherit_tenancy`, 472's
 -- `epigraph_provenance_record_tenancy` and, where the function still exists,
--- 475's `epigraph_agent_principal_reason`, byte for byte.
+-- `epigraph_agent_principal_reason` as 478 left it (475's body with 478's
+-- `source_artifacts` arm), byte for byte.
 --
 -- IT REFUSES (55000, nothing changed)
 --   * while a run without a hypothesis exists: the row has no parent whose
@@ -23,8 +24,9 @@
 -- follow the run no longer. 494's `_sqlx_migrations` row stays: re-introducing
 -- the columns is a NEW migration, never a re-run of 494.
 --
--- ORDER: before the undos of 475, 472, 457, 426 and 421, whose bodies or columns
--- this file restores or reads. Idempotent.
+-- ORDER: before the undos of 478, 475, 472, 457, 426 and 421, whose bodies or
+-- columns this file restores or reads (478's undo rewrites the arm this file
+-- expects). Idempotent.
 -- ===================================================================
 
 BEGIN;
@@ -40,7 +42,7 @@ BEGIN
         ('public.epigraph_provenance_record_tenancy(text, uuid)', false,
          ARRAY['9d5efe547f4503fb687b5a54cd099b1a', 'aaffabe02d6907082ed7c9ae507a6a9b']),
         ('public.epigraph_agent_principal_reason(uuid)', true,
-         ARRAY['d4093ca5ad9c0e42b2a9fc92faf1fd99', '758b406d78f92be6584e5e31a602e19f'])) AS x(sig, may_be_gone, md5s)
+         ARRAY['3a70313ab8905ed2b7aea5b997049936', 'f71658877ca57507c79c9f4e53cb898a'])) AS x(sig, may_be_gone, md5s)
     LOOP
         SELECT pg_catalog.md5(p.prosrc) INTO v_md5 FROM pg_catalog.pg_proc p
          WHERE p.oid = pg_catalog.to_regprocedure(r.sig);
@@ -273,7 +275,8 @@ BEGIN
             THEN 'the principal of a recall'
         WHEN EXISTS (SELECT 1 FROM public.security_events x WHERE x.agent_id = p_agent)
             THEN 'the principal of a security event'
-        WHEN EXISTS (SELECT 1 FROM public.source_artifacts x WHERE x.agent_id = p_agent)
+        WHEN EXISTS (SELECT 1 FROM (SELECT NULL::uuid AS agent_id) absent
+                      WHERE EXISTS (SELECT 1 FROM public.source_artifacts WHERE agent_id = p_agent))
             THEN 'the owner of a source artifact'
         WHEN EXISTS (SELECT 1 FROM public.tasks x WHERE x.assigned_agent = p_agent)
             THEN 'the agent a task is assigned to'

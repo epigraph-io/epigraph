@@ -54,7 +54,8 @@
 --      `experiment` arm, and `experiments_provenance_log_inherit_tenancy` makes
 --      the rows follow the run (457's function: a revision written while the run
 --      was private stays with its group when the run is published).
---   6. `epigraph_agent_principal_reason` (475's body, md5-guarded) counts an
+--   6. `epigraph_agent_principal_reason` (475's body with 478's `source_artifacts`
+--      arm, md5-guarded) counts an
 --      operator, a controller and a signer of a run as a principal.
 --
 -- NOT changed: any existing row's values; 426's follow of the hypothesis, its
@@ -92,7 +93,7 @@ BEGIN
         ('public.epigraph_provenance_record_tenancy(text, uuid)',
          'aaffabe02d6907082ed7c9ae507a6a9b'),
         ('public.epigraph_agent_principal_reason(uuid)',
-         '758b406d78f92be6584e5e31a602e19f')) AS x(sig, md5)
+         'f71658877ca57507c79c9f4e53cb898a')) AS x(sig, md5)
     LOOP
         SELECT pg_catalog.md5(p.prosrc) INTO v_md5 FROM pg_catalog.pg_proc p
          WHERE p.oid = pg_catalog.to_regprocedure(r.sig);
@@ -371,7 +372,8 @@ CREATE TRIGGER experiments_provenance_log_inherit_tenancy
     EXECUTE FUNCTION public.epigraph_provenance_log_follow('experiment');
 
 -- ===================================================================
--- 6. WHO IS A PRINCIPAL: 475's body plus the run arms
+-- 6. WHO IS A PRINCIPAL: 475's body, with the `source_artifacts` arm as 478
+-- rewrote it, plus the run arms
 -- ===================================================================
 CREATE OR REPLACE FUNCTION public.epigraph_agent_principal_reason(p_agent uuid)
 RETURNS text
@@ -522,7 +524,8 @@ BEGIN
             THEN 'the principal of a recall'
         WHEN EXISTS (SELECT 1 FROM public.security_events x WHERE x.agent_id = p_agent)
             THEN 'the principal of a security event'
-        WHEN EXISTS (SELECT 1 FROM public.source_artifacts x WHERE x.agent_id = p_agent)
+        WHEN EXISTS (SELECT 1 FROM (SELECT NULL::uuid AS agent_id) absent
+                      WHERE EXISTS (SELECT 1 FROM public.source_artifacts WHERE agent_id = p_agent))
             THEN 'the owner of a source artifact'
         WHEN EXISTS (SELECT 1 FROM public.tasks x WHERE x.assigned_agent = p_agent)
             THEN 'the agent a task is assigned to'
