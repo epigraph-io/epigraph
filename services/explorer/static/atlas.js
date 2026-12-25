@@ -21,8 +21,9 @@
  * - Deep links: selecting a claim writes #c-<32 hex> with replaceState;
  *   #t-… prototype links are resolved here, through a claim key only.
  *   #tc-<32 hex> opens a claim in its theme's Timeline and #xc-<32 hex> the
- *   source of a claim in its theme's Sources; where those views are not
- *   offered, both open the claim on the map.
+ *   source of a claim in its theme's Sources, on the picked map when there
+ *   is a map list; where those views are not offered, both open the claim on
+ *   the map.
  * - Nested levels (backlog W11): below a theme, when the page carries
  *   data-atlas-maps (contract atlas_maps v1: the maps the viewer may pick,
  *   each with its own level URL and each theme's name, count and root level
@@ -32,14 +33,15 @@
  *   simulation. Every level request names the map, the hierarchy and the
  *   level. The rules (flow styles, switch, placement, addressing) live in
  *   atlas_nested.js. Without the attribute themes behave as before.
- * - Sources and Timeline (P3b, P3c): without a map list, a theme's panel
- *   offers its sources
- *   (data-sources-url: papers with authors and DOI, agents, web domains)
+ * - Sources and Timeline (P3b, P3c): a theme's panel offers its sources
+ *   (data-sources-url: papers with authors and DOI, agents with the people
+ *   they filed for, web domains)
  *   and its timeline (data-timeline-url: its claims by filing date, with
  *   arcs between linked claims, zoomed and panned with buttons, on one lane
  *   or one per source from data-timeline-sources-url), drawn in the panel as
- *   lists and SVG lanes built with createElementNS. The rules live in
- *   atlas_views.js.
+ *   lists and SVG lanes built with createElementNS. With a map list every
+ *   such read names the picked map (pickedMap), so both show what that map
+ *   draws in the theme. The rules live in atlas_views.js.
  * - Safety: untrusted strings reach the DOM only through textContent or
  *   setAttribute on non-URL attributes. Local URLs from data must pass
  *   localPath; the only external link is a DOI that passes doiHref. No
@@ -1267,6 +1269,8 @@
       applyMapToTheme(t);
     }
     S.selected = null;
+    // Links, Sources and Timeline show the map they were opened on.
+    if (viewOpen && S.root) showNodePanel(S.root);
     if (PREVIEW) loadPreviewTop();
     else fitRoot(true);
     redraw();
@@ -1629,6 +1633,7 @@
       if (!PREVIEW && cfg.claimPage && uuid(node.id)) dom.panelBody.appendChild(link(cfg.claimPage + node.id, 'Open the claim', 'small'));
     }
     const leaf = node.parent;
+    if (node.sub === 'claim' && leaf && leaf.doc) viewButtonsFor(uuid(node.id), S.themesById.get(leaf.doc.theme_id));
     const edges = (leaf && leaf.doc && leaf.doc.edges) || [];
     for (const [title, mine, otherEnd] of [
       ['Into it', (e) => e.target === node.id, (e) => e.source],
@@ -2625,13 +2630,18 @@
   // ---- sources and timeline (P3b, P3c) --------------------------------------
 
   /**
-   * A theme's Sources and Timeline buttons, when the page has the routes and
-   * no map list: both read the viewer's own claims in the theme, and with a
-   * map list the picked map, not the viewer's layout, decides what a theme
-   * shows (as for the theme-claims reads).
+   * The key of the picked map, or null on a page without a map list. A view
+   * takes it once, when it opens, so its later pages stay on that map.
+   */
+  function pickedMap() {
+    return NS.on ? NS.map.key : null;
+  }
+
+  /**
+   * A theme's Sources and Timeline buttons, when the page has the routes. A
+   * theme that is off the picked map has no such buttons (showNodePanel).
    */
   function themeViewButtons(theme) {
-    if (NS.on) return;
     if (!VIEWS || !uuid(theme.id) || (!cfg.sources && !cfg.timeline)) return;
     const s = section(null);
     s.className = 'atlas__section atlas__views';
@@ -2644,8 +2654,14 @@
     const id = uuid(node.id);
     const themeId = body.claim.theme ? uuid(body.claim.theme.id) : null;
     const theme = themeId ? S.themesById.get(themeId) : null;
-    if (NS.on || !VIEWS || !id || !theme) return;
-    if (body.claim.is_current === false || (!cfg.sources && !cfg.timeline)) return;
+    // On a map its own leaf, not the viewer's layout, says which theme holds a claim.
+    if (NS.on || body.claim.is_current === false) return;
+    viewButtonsFor(id, theme);
+  }
+
+  /** The buttons that open a claim in its theme's Timeline and Sources. */
+  function viewButtonsFor(id, theme) {
+    if (!VIEWS || !id || !theme || (!cfg.sources && !cfg.timeline)) return;
     const s = section(null);
     s.className = 'atlas__section atlas__views';
     if (cfg.timeline) s.appendChild(button('button-quiet', 'Show in Timeline', () => showTimelinePanel(theme, id)));
@@ -2667,16 +2683,19 @@
     setPanelStatus('Loading sources…');
     const signal = signalFor('panel');
     const box = section(null);
+    const map = pickedMap();
     let all = [];
     let pages = 0;
     let wanted = null;
     let retired = false;
     let here = null;
+    let noPeople = false;
     const draw = (next) => {
       while (box.firstChild) box.removeChild(box.firstChild);
       here = null;
       const groups = VIEWS.sourceGroups(all);
       if (!groups.length) box.appendChild(el('p', 'small muted', 'No sources you can read in this theme.'));
+      if (noPeople) box.appendChild(el('p', 'small muted', 'Some of the people these agents filed for could not be looked up in time.'));
       for (const g of groups) {
         box.appendChild(el('h4', 'small', g.title));
         const ul = el('ul', 'atlas__list');
@@ -2685,6 +2704,7 @@
           li.appendChild(sourceName(it));
           li.appendChild(el('span', 'small muted', ' · ' + VIEWS.countWords(it.count)));
           if (it.detail) li.appendChild(el('div', 'small muted', it.detail));
+          if (it.filedFor) li.appendChild(filedForLine(it.filedFor));
           if (wanted && it.key === wanted) {
             here = li;
             li.className = 'atlas__source--here';
@@ -2698,12 +2718,13 @@
       if (next) box.appendChild(button('button-quiet', 'Show more sources', () => load(next)));
     };
     const load = async (after) => {
-      const url = VIEWS.sourcesUrl(cfg.sources, theme.id, after);
+      const url = VIEWS.sourcesUrl(cfg.sources, theme.id, after, map);
       if (!url) return;
       try {
         const body = await getJSON(url, signal);
         setPanelStatus('');
         all = all.concat(Array.isArray(body.sources) ? body.sources : []);
+        noPeople = noPeople || body.people_unavailable === true;
         pages += 1;
         draw(body.next);
         if (claimId && !wanted) {
@@ -2735,6 +2756,17 @@
       await load(null);
     };
     start();
+  }
+
+  /** "Filed for" and the people behind an agent's claims, each a profile link. */
+  function filedForLine(filedFor) {
+    const line = el('div', 'small muted', 'Filed for ');
+    filedFor.people.forEach((p, i) => {
+      if (i) line.appendChild(document.createTextNode(', '));
+      line.appendChild(p.href ? link(p.href, p.label) : document.createTextNode(p.label));
+    });
+    if (filedFor.more) line.appendChild(document.createTextNode(' and perhaps others'));
+    return line;
   }
 
   /** A source's name: a DOI link, a link to its agent page, or plain text. */
@@ -2887,10 +2919,12 @@
     controls.className = 'atlas__section atlas__views';
     controls.hidden = true;
     const box = section(null);
+    const map = pickedMap();
     const tl = { page: { claims: [], links: [] }, range: null, lanes: 'one', sources: null, selected: null };
     let from = null;
     let next = null;
     let truncated = false;
+    let across = true;
     let pages = 0;
     let asking = false;
 
@@ -2926,7 +2960,7 @@
       const dot = drawTimeline(box, tl, pick);
       const notes = [];
       if (truncated) notes.push('Not every link between these claims is drawn.');
-      if (pages > 1 || next) notes.push('Links are drawn within each page of claims, not between pages.');
+      if (!across && (pages > 1 || next)) notes.push('Links are drawn within each page of claims, not between pages.');
       if (from) notes.push('Starts at the claim you followed; earlier claims are not loaded.');
       for (const n of notes) box.appendChild(el('p', 'small muted', n));
       if (from) box.appendChild(button('button-quiet', 'Show from the start', () => showTimelinePanel(theme)));
@@ -2944,13 +2978,14 @@
     };
     /** Read the next page; the caller draws. */
     const load = async () => {
-      const url = VIEWS.timelineUrl(cfg.timeline, theme.id, next, from);
+      const url = VIEWS.timelineUrl(cfg.timeline, theme.id, next, from, map);
       if (!url) return;
       const body = await getJSON(url, signal);
       tl.page = VIEWS.mergePages(tl.page, body);
       next = body.next || null;
       pages += 1;
       truncated = truncated || body.links_truncated === true;
+      across = across && body.links_across_pages === true;
     };
     const failed = (e) => {
       if (isAbort(e)) return;
@@ -3016,18 +3051,19 @@
       if (!Number.isFinite(at)) return;
       // `from` is inclusive. The step back only guards against rounding: a
       // Date holds milliseconds, and claims are filed to the microsecond.
-      const kept = { page: tl.page, next, pages, truncated };
+      const kept = { page: tl.page, next, pages, truncated, across };
       from = new Date(at - 1).toISOString();
       tl.page = { claims: [], links: [] };
       next = null;
       pages = 0;
       truncated = false;
+      across = true;
       try {
         await load();
       } catch (e) {
         // Nothing replaces the pages already read until the restart answers.
         tl.page = kept.page;
-        ({ next, pages, truncated } = kept);
+        ({ next, pages, truncated, across } = kept);
         from = null;
         throw e;
       }
@@ -3134,14 +3170,16 @@
 
   /**
    * A #tc- or #xc- link: the claim's theme on the map, then the claim in its
-   * Timeline or Sources. A page that does not offer the view (a map list, or
-   * no route) shows the claim on the map instead and says so.
+   * Timeline or Sources. With a map list the picked map's own lookup says
+   * which theme holds the claim, and a claim it does not draw opens nothing.
+   * A page that does not offer the view (no route, or a map list without the
+   * lookup) shows the claim on the map instead and says so.
    */
   async function goToView(res, view) {
-    const offered = !NS.on && cfg[view];
+    const offered = VIEWS && cfg[view] && (!NS.on || cfg.claimLeaf);
     const claimId = uuid(res.claim_id);
     if (!offered || !claimId) {
-      const lead = 'The ' + (view === 'timeline' ? 'Timeline' : 'Sources') + ' view is not offered on this map, so the link goes to the claim on the map.';
+      const lead = 'The ' + (view === 'timeline' ? 'Timeline' : 'Sources') + ' view is not offered here, so the link goes to the claim on the map.';
       noticeLead = lead;
       setNotice('');
       try {
@@ -3151,7 +3189,20 @@
       }
       return;
     }
-    const theme = await resolvedTheme(res);
+    let theme = await resolvedTheme(res);
+    if (NS.on) {
+      const map = NS.map;
+      const place = await NESTED.lookupClaimLeaf((url) => getJSON(url, signalFor('resolve')), cfg.claimLeaf, map, NS.hierarchy, claimId);
+      // The viewer picked another map while this one was asked.
+      if (NS.map !== map) return;
+      const landing = NESTED.coldClaimHome(theme, place, (id) => S.themesById.get(id));
+      if (!landing.home) {
+        if (theme) select(theme, true);
+        setNotice(landing.notice);
+        return;
+      }
+      theme = landing.home;
+    }
     if (!theme) {
       setNotice('This claim is not on the map yet.');
       return;

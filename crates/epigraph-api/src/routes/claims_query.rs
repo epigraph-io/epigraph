@@ -46,7 +46,7 @@ const _: () = assert!(
 /// The page size both arms serve: `PageParams::limit(DEFAULT_LIMIT,
 /// MAX_LIMIT)` on the request's `limit`. The query and the response keep
 /// their `u32` type, so a negative `limit` is still a 400 from the extractor.
-fn served_limit(requested: Option<u32>) -> u32 {
+pub(crate) fn served_limit(requested: Option<u32>) -> u32 {
     let limit = PageParams {
         after: None,
         limit: requested.map(i64::from),
@@ -141,6 +141,16 @@ pub struct ClaimQueryParams {
     /// returned page, so a timeline can draw the page with its connections.
     pub include_links: Option<bool>,
 
+    /// `true`: `links` also holds the links between a claim of this page and a
+    /// claim of an earlier page of the same walk, so a client that keeps the
+    /// pages it has loaded can draw a link that crosses a page boundary; each
+    /// arrives once, with its later end. Needs `include_links=true`,
+    /// `theme_id` and `sort_by=created_at`. The earlier claim is one of the
+    /// theme that `is_current` and the walk's starting date admit; the other
+    /// filters narrow the page, not which earlier claim a link may lead to.
+    #[serde(default)]
+    pub links_across_pages: Option<bool>,
+
     /// Opaque keyset cursor: the previous page's `next_cursor`, passed back
     /// unchanged. Returns the claims strictly after that page's last row in
     /// the `(created_at, id)` order `sort_order` names, so a page boundary
@@ -150,7 +160,7 @@ pub struct ClaimQueryParams {
     pub after: Option<String>,
 }
 
-/// One claim-to-claim link among the claims of a page.
+/// One claim-to-claim link of a page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimLink {
     /// The edge's id.
@@ -224,14 +234,56 @@ pub struct ClaimListResponse {
 
     /// With `include_links=true`: the in-force epistemic edges among the
     /// claims of this page that the caller may read, oldest first, at most
-    /// [`MAX_PAGE_LINKS`]. Absent otherwise.
+    /// [`MAX_PAGE_LINKS`]. With `links_across_pages=true` the links to earlier
+    /// pages' claims follow them. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<Vec<ClaimLink>>,
 
-    /// More than [`MAX_PAGE_LINKS`] links exist among the page's claims.
-    /// Present with `links`.
+    /// More than [`MAX_PAGE_LINKS`] such links exist. Present with `links`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links_truncated: Option<bool>,
+
+    /// `true` when `links_across_pages=true` was honoured. Absent otherwise,
+    /// so a client can tell an API that ignored the parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links_across_pages: Option<bool>,
+}
+
+#[cfg(feature = "db")]
+impl From<epigraph_core::Claim> for ClaimSummary {
+    fn from(c: epigraph_core::Claim) -> Self {
+        Self {
+            id: c.id.as_uuid(),
+            statement: c.content.clone(),
+            content: c.content,
+            truth_value: c.truth_value.value(),
+            agent_id: c.agent_id.as_uuid(),
+            is_current: c.is_current,
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+        }
+    }
+}
+
+#[cfg(feature = "db")]
+impl From<epigraph_db::ClaimLinkRow> for ClaimLink {
+    fn from(l: epigraph_db::ClaimLinkRow) -> Self {
+        Self {
+            id: l.id,
+            source_id: l.source_id,
+            target_id: l.target_id,
+            relationship: l.relationship,
+        }
+    }
+}
+
+/// At most [`MAX_PAGE_LINKS`] of `found` (read with one more than the cap
+/// asked for), and whether any was cut.
+#[cfg(feature = "db")]
+pub(crate) fn capped_links(mut found: Vec<epigraph_db::ClaimLinkRow>) -> (Vec<ClaimLink>, bool) {
+    let truncated = found.len() > MAX_PAGE_LINKS;
+    found.truncate(MAX_PAGE_LINKS);
+    (found.into_iter().map(ClaimLink::from).collect(), truncated)
 }
 
 // ============================================================================
@@ -414,6 +466,26 @@ pub async fn list_claims_query(
         }
     };
 
+    // ---- Validate the cross-page links ----
+    let links_across = params.links_across_pages.unwrap_or(false);
+    if links_across {
+        let missing = if !params.include_links.unwrap_or(false) {
+            Some("`links_across_pages` needs `include_links=true`")
+        } else if params.theme_id.is_none() {
+            Some("`links_across_pages` needs `theme_id`")
+        } else if sort_by != "created_at" {
+            Some("`links_across_pages` needs `sort_by=created_at`")
+        } else {
+            None
+        };
+        if let Some(reason) = missing {
+            return Err(ApiError::ValidationError {
+                field: "links_across_pages".to_string(),
+                reason: reason.to_string(),
+            });
+        }
+    }
+
     // ---- The one viewer-stamped connection every read below runs on ----
     //
     // Acquired HERE and not at the top of the function: the eight validation
@@ -549,56 +621,50 @@ pub async fn list_claims_query(
         .flatten()
         .map(|c| LabelCursor::of(c).encode());
 
-    // The links among the page's claims, on the same stamped handle. One more
+    // The links among the page's claims (and, when asked, onto the pages before
+    // it), on the same stamped handle. One more
     // than the cap is asked for, so the response can say whether it is whole.
     let links = if params.include_links.unwrap_or(false) {
         let page_ids: Vec<uuid::Uuid> = rows.iter().map(|c| c.id.as_uuid()).collect();
-        let mut found = epigraph_db::EdgeRepository::links_among_claims(
-            &mut *read,
-            &viewer,
-            &page_ids,
-            MAX_PAGE_LINKS as i64 + 1,
-        )
-        .await
+        let ask = MAX_PAGE_LINKS as i64 + 1;
+        let found = match (rows.last(), &theme_ids) {
+            (Some(last), Some(among)) if links_across => {
+                let among: Vec<uuid::Uuid> = among.iter().copied().collect();
+                epigraph_db::EdgeRepository::links_onto_page(
+                    &mut *read,
+                    &viewer,
+                    &epigraph_db::PageLinkScope {
+                        page: &page_ids,
+                        among: &among,
+                        last: LabelCursor::of(last),
+                        order: filter.sort_order,
+                        start: match filter.sort_order {
+                            epigraph_db::ClaimSortOrder::Asc => params.created_after,
+                            epigraph_db::ClaimSortOrder::Desc => params.created_before,
+                        },
+                        is_current: params.is_current,
+                    },
+                    ask,
+                )
+                .await
+            }
+            _ => {
+                epigraph_db::EdgeRepository::links_among_claims(&mut *read, &viewer, &page_ids, ask)
+                    .await
+            }
+        }
         .map_err(|e| scoped_read_failure(&e, "Link query failed"))?;
-        let truncated = found.len() > MAX_PAGE_LINKS;
-        found.truncate(MAX_PAGE_LINKS);
-        Some((found, truncated))
+        Some(capped_links(found))
     } else {
         None
     };
 
     crate::routes::finish_scoped_read(read, "list_claims_query").await?;
 
-    let paginated: Vec<ClaimSummary> = rows
-        .into_iter()
-        .map(|c| ClaimSummary {
-            id: c.id.as_uuid(),
-            statement: c.content.clone(),
-            content: c.content,
-            truth_value: c.truth_value.value(),
-            agent_id: c.agent_id.as_uuid(),
-            is_current: c.is_current,
-            created_at: c.created_at,
-            updated_at: c.updated_at,
-        })
-        .collect();
+    let paginated: Vec<ClaimSummary> = rows.into_iter().map(ClaimSummary::from).collect();
 
     let (links, links_truncated) = match links {
-        Some((found, truncated)) => (
-            Some(
-                found
-                    .into_iter()
-                    .map(|l| ClaimLink {
-                        id: l.id,
-                        source_id: l.source_id,
-                        target_id: l.target_id,
-                        relationship: l.relationship,
-                    })
-                    .collect(),
-            ),
-            Some(truncated),
-        ),
+        Some((found, truncated)) => (Some(found), Some(truncated)),
         None => (None, None),
     };
 
@@ -610,6 +676,7 @@ pub async fn list_claims_query(
         next_cursor,
         links,
         links_truncated,
+        links_across_pages: links_across.then_some(true),
     }))
 }
 
@@ -724,6 +791,10 @@ pub async fn list_claims_query(
             params.after.as_deref().is_some_and(|a| !a.is_empty()),
         ),
         ("include_links", params.include_links == Some(true)),
+        (
+            "links_across_pages",
+            params.links_across_pages == Some(true),
+        ),
     ] {
         if given {
             return Err(ApiError::ValidationError {
@@ -836,6 +907,7 @@ pub async fn list_claims_query(
             next_cursor: None,
             links: None,
             links_truncated: None,
+            links_across_pages: None,
         }));
     }
 
@@ -946,6 +1018,7 @@ pub async fn list_claims_query(
         next_cursor: None,
         links: None,
         links_truncated: None,
+        links_across_pages: None,
     }))
 }
 

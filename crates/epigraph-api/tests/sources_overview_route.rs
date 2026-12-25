@@ -33,6 +33,10 @@ use uuid::Uuid;
 use viewer_fixture::{database_url_for, downgraded_pool};
 
 async fn app_role_state(pool: &PgPool) -> AppState {
+    app_role_state_in(pool, SessionGucMode::Session).await
+}
+
+async fn app_role_state_in(pool: &PgPool, mode: SessionGucMode) -> AppState {
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(pool)
@@ -43,10 +47,9 @@ async fn app_role_state(pool: &PgPool) -> AppState {
         "epigraph_app holds BYPASSRLS: every arm here is vacuous"
     );
     let url = database_url_for(pool).await;
-    let scoped =
-        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
-            .await
-            .expect("app-role ScopedPool");
+    let scoped = ScopedPool::connect_downgraded_for_tests(&url, mode, "epigraph_app")
+        .await
+        .expect("app-role ScopedPool");
     let raw = downgraded_pool(pool, "epigraph_app").await;
     let mut state = AppState::with_db(raw, ApiConfig::default());
     state.scoped = Some(scoped);
@@ -609,10 +612,13 @@ async fn the_overview_gives_up_at_its_time_bound_and_restores_the_connection(poo
         epigraph_db::SourceOverviewRepository::page_bounded(
             &mut read,
             &viewer,
-            Some(t),
-            None,
-            None,
-            50,
+            &epigraph_db::SourceQuery {
+                scope: epigraph_db::SourceScope::Theme(t),
+                kind: None,
+                after: None,
+                limit: 50,
+                people: true,
+            },
             std::time::Duration::from_millis(300),
         ),
     )
@@ -644,10 +650,13 @@ async fn the_overview_gives_up_at_its_time_bound_and_restores_the_connection(poo
     let page = epigraph_db::SourceOverviewRepository::page_bounded(
         &mut read,
         &viewer,
-        Some(t),
-        None,
-        None,
-        50,
+        &epigraph_db::SourceQuery {
+            scope: epigraph_db::SourceScope::Theme(t),
+            kind: None,
+            after: None,
+            limit: 50,
+            people: true,
+        },
         epigraph_db::SOURCES_OVERVIEW_STATEMENT_TIMEOUT,
     )
     .await
@@ -711,6 +720,552 @@ async fn the_viewer_scoped_reads_are_not_cacheable_across_callers(pool: PgPool) 
                 .and_then(|v| v.to_str().ok()),
             Some("Authorization"),
             "{uri}"
+        );
+    }
+}
+
+/// `include_people=true` names, on each agent entry of a theme, the human the
+/// agent was bound to when it filed: the same person the claim's own
+/// `authored_by.human` names. An agent bound to nobody when it filed, and a
+/// registered human's own entry, list nobody. The parameter needs a theme, and
+/// without it the entry has no `people` key.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_people_behind_an_agent_are_the_claims_own_humans(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (reader, _) = agent(&pool, "reader-fixture").await;
+    let (operator, operator_group) = agent(&pool, "Operator Fixture").await;
+    viewer_fixture::make_human_operator(&pool, operator).await;
+    let (bot, _) = agent(&pool, "bot-fixture").await;
+    let (early, _) = agent(&pool, "early-fixture").await;
+    for a in [bot, early] {
+        sqlx::query(
+            "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(a)
+        .bind(operator)
+        .bind(operator_group)
+        .execute(&pool)
+        .await
+        .expect("bind the agent");
+    }
+    let t = theme(&pool, "people-theme").await;
+    let b1 = viewer_fixture::seed_public_claim(&pool, bot, "bot claim one").await;
+    let b2 = viewer_fixture::seed_public_claim(&pool, bot, "bot claim two").await;
+    let e1 = viewer_fixture::seed_public_claim(&pool, early, "filed before the binding").await;
+    let o1 = viewer_fixture::seed_public_claim(&pool, operator, "the person's own claim").await;
+    for c in [b1, b2, e1, o1] {
+        set_theme(&pool, c, t).await;
+    }
+    sqlx::query("UPDATE claims SET created_at = now() - interval '30 days' WHERE id = $1")
+        .bind(e1)
+        .execute(&pool)
+        .await
+        .expect("backdate");
+
+    let token = common::mint_token_with_agent(&["claims:read"], reader);
+    let resp = create_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/claims/{b1}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let claim: Value = serde_json::from_slice(&bytes).expect("json");
+    let human = claim["authored_by"]["human"].clone();
+    assert_eq!(human["id"], json!(operator), "CALIBRATION: {claim}");
+
+    let list = sources(&state, reader, &format!("theme_id={t}&include_people=true")).await;
+    let of = |id: Uuid| entry(&list, "agent", "id", &json!(id)).expect("listed");
+    assert_eq!(of(bot)["claim_count"], json!(2));
+    assert_eq!(of(bot)["people"], json!([human]), "{list:?}");
+    assert_eq!(of(bot)["people_truncated"], json!(false));
+    assert_eq!(of(early)["people"], json!([]), "bound after it filed");
+    assert_eq!(
+        of(operator)["people"],
+        json!([]),
+        "a person is not behind themself"
+    );
+
+    let plain = sources(&state, reader, &format!("theme_id={t}")).await;
+    assert!(plain.iter().all(|s| s.get("people").is_none()), "{plain:?}");
+    for bad in [
+        "include_people=true".to_string(),
+        format!("theme_id={t}&include_people=1"),
+    ] {
+        let (status, body) = get(&state, reader, &bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+}
+
+/// An agent's people are read from its newest `SOURCE_PEOPLE_CLAIMS_MAX`
+/// claims: at that many the list is whole, and one claim more pushes the
+/// oldest out of the look-up and says the list may be incomplete.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_people_behind_an_agent_come_from_its_newest_claims(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (reader, _) = agent(&pool, "reader-fixture").await;
+    let (operator, operator_group) = agent(&pool, "Operator Fixture").await;
+    viewer_fixture::make_human_operator(&pool, operator).await;
+    let (bot, _) = agent(&pool, "bot-fixture").await;
+    // A link recorded as already retired: the claims filed before it are the
+    // operator's, the later ones are nobody's.
+    sqlx::query(
+        "INSERT INTO operator_links \
+             (agent_id, operator_id, operator_group_id, created_at, retired) \
+         VALUES ($1, $2, $3, now() - interval '10 days', true)",
+    )
+    .bind(bot)
+    .bind(operator)
+    .bind(operator_group)
+    .execute(&pool)
+    .await
+    .expect("bind the agent");
+    let t = theme(&pool, "capped-theme").await;
+    let oldest = viewer_fixture::seed_public_claim(&pool, bot, "the bound claim").await;
+    set_theme(&pool, oldest, t).await;
+    sqlx::query("UPDATE claims SET created_at = now() - interval '30 days' WHERE id = $1")
+        .bind(oldest)
+        .execute(&pool)
+        .await
+        .expect("backdate");
+    let file_newer = |tag: &'static str, n: i64| {
+        let pool = pool.clone();
+        async move {
+            let filed = sqlx::query(
+                "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, \
+                                     is_current, visibility, owner_group_id, theme_id) \
+                 SELECT gen_random_uuid(), $2 || g, sha256(convert_to($2 || g, 'UTF8')), 0.8, \
+                        agent_id, true, visibility, owner_group_id, theme_id \
+                   FROM claims, generate_series(1, $3::bigint) g WHERE id = $1",
+            )
+            .bind(oldest)
+            .bind(tag)
+            .bind(n)
+            .execute(&pool)
+            .await
+            .expect("newer claims")
+            .rows_affected();
+            assert_eq!(filed as i64, n);
+        }
+    };
+    let query = format!("theme_id={t}&include_people=true");
+    let of_bot = |list: &[Value]| entry(list, "agent", "id", &json!(bot)).expect("listed");
+
+    file_newer("first ", epigraph_db::SOURCE_PEOPLE_CLAIMS_MAX - 1).await;
+    let whole = of_bot(&sources(&state, reader, &query).await);
+    assert_eq!(whole["people"][0]["id"], json!(operator), "{whole}");
+    assert_eq!(whole["people_truncated"], json!(false), "{whole}");
+
+    file_newer("second ", 1).await;
+    let cut = of_bot(&sources(&state, reader, &query).await);
+    assert_eq!(cut["people"], json!([]), "{cut}");
+    assert_eq!(cut["people_truncated"], json!(true), "{cut}");
+}
+
+/// Bind `agent` to `operator` by a link created `days` ago and recorded as
+/// already retired: the claims filed before the link are the operator's, the
+/// later ones are nobody's.
+async fn retired_link(pool: &PgPool, agent: Uuid, operator: (Uuid, Uuid), days: i32) {
+    sqlx::query(
+        "INSERT INTO operator_links \
+             (agent_id, operator_id, operator_group_id, created_at, retired) \
+         VALUES ($1, $2, $3, now() - make_interval(days => $4), true)",
+    )
+    .bind(agent)
+    .bind(operator.0)
+    .bind(operator.1)
+    .bind(days)
+    .execute(pool)
+    .await
+    .expect("record the link");
+}
+
+/// A public claim of `agent` in `theme`, filed `days` ago.
+async fn filed(pool: &PgPool, agent: Uuid, theme: Uuid, content: &str, days: i32) -> Uuid {
+    let c = viewer_fixture::seed_public_claim(pool, agent, content).await;
+    sqlx::query(
+        "UPDATE claims SET theme_id = $2, created_at = now() - make_interval(days => $3) \
+         WHERE id = $1",
+    )
+    .bind(c)
+    .bind(theme)
+    .bind(days)
+    .execute(pool)
+    .await
+    .expect("file the claim");
+    c
+}
+
+/// `scope`'s first page with its people, as `caller`.
+async fn page_with_people(
+    state: &AppState,
+    pool: &PgPool,
+    caller: Uuid,
+    scope: epigraph_db::SourceScope<'_>,
+) -> epigraph_db::SourcePage {
+    let viewer = epigraph_db::Viewer::resolve(pool, caller)
+        .await
+        .expect("resolve the caller");
+    let mut read = state.read_as(&viewer).await.expect("stamped read");
+    let page = epigraph_db::SourceOverviewRepository::page(
+        &mut read,
+        &viewer,
+        &epigraph_db::SourceQuery {
+            scope,
+            kind: None,
+            after: None,
+            limit: 50,
+            people: true,
+        },
+    )
+    .await
+    .expect("the page");
+    read.commit().await.expect("finish the read");
+    page
+}
+
+/// The people listed behind `agent` on `page`.
+fn people_of(page: &epigraph_db::SourcePage, agent: Uuid) -> Vec<Uuid> {
+    page.sources
+        .iter()
+        .find_map(|s| match &s.detail {
+            epigraph_db::SourceDetail::Agent { id, people, .. } if *id == agent => {
+                Some(people.as_ref().expect("looked up"))
+            }
+            _ => None,
+        })
+        .expect("the agent is listed")
+        .people
+        .iter()
+        .map(|p| p.agent_id)
+        .collect()
+}
+
+/// The entry of a person the caller is not shown by name carries the name the
+/// claim's own `authored_by.human` carries, never the display name.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_person_the_caller_is_not_shown_by_name_keeps_the_placeholder(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (reader, _) = agent(&pool, "reader-fixture").await;
+    let operator = agent(&pool, "Operator Fixture").await;
+    viewer_fixture::make_human_operator(&pool, operator.0).await;
+    let (bot, _) = agent(&pool, "bot-fixture").await;
+    retired_link(&pool, bot, operator, 10).await;
+    let t = theme(&pool, "placeholder-theme").await;
+    let claim = filed(&pool, bot, t, "filed before the link", 30).await;
+
+    let token = common::mint_token_with_agent(&["claims:read"], reader);
+    let resp = create_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/claims/{claim}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).expect("json");
+    let human = body["authored_by"]["human"].clone();
+    assert_eq!(human["id"], json!(operator.0), "CALIBRATION: {body}");
+
+    let query = format!("theme_id={t}&include_people=true");
+    let of_bot = |list: &[Value]| entry(list, "agent", "id", &json!(bot)).expect("listed");
+    let shown = of_bot(&sources(&state, reader, &query).await);
+    assert_eq!(shown["people"], json!([human]), "{shown}");
+    assert!(!shown.to_string().contains("Operator Fixture"), "{shown}");
+    // CALIBRATION: the person themself is shown the name.
+    let own = of_bot(&sources(&state, operator.0, &query).await);
+    assert_eq!(own["people"][0]["display_name"], json!("Operator Fixture"));
+}
+
+/// Only a claim the entry counts names a person. Each agent here filed one
+/// counted claim that is nobody's and one that is the operator's but does not
+/// count: superseded, in another theme, asserted by a paper, or outside the
+/// given set of claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_is_not_counted_names_nobody(pool: PgPool) {
+    use epigraph_db::SourceScope;
+    let state = app_role_state(&pool).await;
+    let (reader, _) = agent(&pool, "reader-fixture").await;
+    let operator = agent(&pool, "Operator Fixture").await;
+    viewer_fixture::make_human_operator(&pool, operator.0).await;
+    let t = theme(&pool, "counted-theme").await;
+    let elsewhere = theme(&pool, "other-theme").await;
+    let mut agents = Vec::new();
+    let mut counted = Vec::new();
+    for name in ["superseded", "elsewhere", "asserted", "outside"] {
+        let (a, _) = agent(&pool, name).await;
+        retired_link(&pool, a, operator, 10).await;
+        counted.push(filed(&pool, a, t, &format!("{name}: counted"), 0).await);
+        let old = filed(&pool, a, t, &format!("{name}: the operator's"), 30).await;
+        agents.push((a, old));
+    }
+    // CALIBRATION: while the second claim counts, it names the operator.
+    let page = page_with_people(&state, &pool, reader, SourceScope::Theme(t)).await;
+    for (a, _) in &agents {
+        assert_eq!(people_of(&page, *a), vec![operator.0]);
+    }
+
+    let [superseded, other, asserted, outside] = agents[..] else {
+        unreachable!()
+    };
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(superseded.1)
+        .execute(&pool)
+        .await
+        .expect("supersede");
+    set_theme(&pool, other.1, elsewhere).await;
+    let p = paper(&pool, "10.1234/people", "A paper").await;
+    asserts(&pool, p, asserted.1, asserted.0).await;
+
+    let page = page_with_people(&state, &pool, reader, SourceScope::Theme(t)).await;
+    for (what, a) in [
+        ("superseded", superseded.0),
+        ("another theme", other.0),
+        ("asserted by a paper", asserted.0),
+    ] {
+        assert_eq!(people_of(&page, a), Vec::<Uuid>::new(), "{what}");
+    }
+    assert_eq!(people_of(&page, outside.0), vec![operator.0]);
+    let page = page_with_people(&state, &pool, reader, SourceScope::Claims(&counted)).await;
+    assert_eq!(
+        people_of(&page, outside.0),
+        Vec::<Uuid>::new(),
+        "outside the given claims"
+    );
+}
+
+/// The people behind an agent come by how many of its claims are theirs. Two
+/// agents with opposite counts, so no order by id serves both.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_people_with_more_claims_come_first(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (reader, _) = agent(&pool, "reader-fixture").await;
+    let first = agent(&pool, "First Operator").await;
+    let second = agent(&pool, "Second Operator").await;
+    for p in [first, second] {
+        viewer_fixture::make_human_operator(&pool, p.0).await;
+    }
+    let t = theme(&pool, "ordered-theme").await;
+    let mut want = Vec::new();
+    for (name, of_first, of_second) in [("mostly-first", 2, 1), ("mostly-second", 1, 2)] {
+        let (a, _) = agent(&pool, name).await;
+        // The first operator's until the second's allowance began 20 days ago.
+        retired_link(&pool, a, first, 10).await;
+        let client: Uuid = sqlx::query_scalar(
+            "INSERT INTO oauth_clients (client_id, client_name, client_type, allowed_scopes, \
+                                        status, agent_id, legal_entity_name, legal_contact_email) \
+             VALUES ($1, 'fixture service', 'service', ARRAY['claims:write'], 'active', $2, \
+                     'Fixture Org', 'fixture@example.invalid') RETURNING id",
+        )
+        .bind(format!("fixture-{a}"))
+        .bind(a)
+        .fetch_one(&pool)
+        .await
+        .expect("the agent's client");
+        // Planted past the insert guard: a past window is not one it writes.
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .expect("replica");
+        sqlx::query(
+            "INSERT INTO author_binding_clients (client_id, agent_id, operator_id, reason, \
+                                                 added_at, revoked_at, revoked_by, \
+                                                 revoked_reason) \
+             VALUES ($1, $2, $3, 'fixture', now() - interval '20 days', \
+                     now() - interval '5 days', 'fixture', 'fixture')",
+        )
+        .bind(client)
+        .bind(a)
+        .bind(second.0)
+        .execute(&mut *tx)
+        .await
+        .expect("a past allowance");
+        tx.commit().await.expect("commit");
+        for (n, days) in [(of_first, 30), (of_second, 15)] {
+            for i in 0..n {
+                filed(&pool, a, t, &format!("{name} {days} {i}"), days).await;
+            }
+        }
+        want.push((
+            a,
+            if of_first > of_second {
+                vec![first.0, second.0]
+            } else {
+                vec![second.0, first.0]
+            },
+        ));
+    }
+    let page = page_with_people(&state, &pool, reader, epigraph_db::SourceScope::Theme(t)).await;
+    for (a, people) in want {
+        assert_eq!(people_of(&page, a), people);
+    }
+}
+
+/// The binding is looked up once per claim looked at. Counted, not timed, and
+/// both before and after the planner has statistics.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_binding_is_looked_up_once_per_claim(pool: PgPool) {
+    const CALLS: &str = "SELECT COALESCE(sum(calls), 0)::bigint \
+                           FROM pg_stat_xact_user_functions \
+                          WHERE funcname = 'epigraph_operator_bound_at'";
+    let operator = agent(&pool, "Operator Fixture").await;
+    viewer_fixture::make_human_operator(&pool, operator.0).await;
+    let t = theme(&pool, "calls-theme").await;
+    for k in 0..3 {
+        let (bot, _) = agent(&pool, &format!("bot-{k}")).await;
+        retired_link(&pool, bot, operator, 10).await;
+        for i in 0..20 {
+            filed(&pool, bot, t, &format!("claim {k} {i}"), 30).await;
+        }
+    }
+    let viewer = viewer_fixture::public_viewer(&pool).await;
+    for analyzed in [false, true] {
+        if analyzed {
+            sqlx::query("ANALYZE")
+                .execute(&pool)
+                .await
+                .expect("ANALYZE");
+        }
+        // The superuser pool: `track_functions` is not the application's to set.
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL track_functions = 'all'")
+            .execute(&mut *tx)
+            .await
+            .expect("count function calls");
+        let before: i64 = sqlx::query_scalar(CALLS)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("calls before");
+        let page = epigraph_db::SourceOverviewRepository::page(
+            &mut tx,
+            &viewer,
+            &epigraph_db::SourceQuery {
+                scope: epigraph_db::SourceScope::Theme(t),
+                kind: None,
+                after: None,
+                limit: 50,
+                people: true,
+            },
+        )
+        .await
+        .expect("the page");
+        assert_eq!(page.sources.len(), 3);
+        assert!(!page.people_unavailable);
+        let after: i64 = sqlx::query_scalar(CALLS)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("calls after");
+        assert_eq!(after - before, 60, "analyzed: {analyzed}");
+    }
+}
+
+/// Put `body` in front of the binding look-up of `agent`.
+async fn wrap_the_binding(pool: &PgPool, agent: Uuid, body: &str) {
+    sqlx::query(&format!(
+        "CREATE OR REPLACE FUNCTION public.epigraph_operator_bound_at(p_agent uuid, \
+                                                                      p_at timestamptz) \
+         RETURNS uuid LANGUAGE plpgsql STABLE SECURITY DEFINER \
+         SET search_path = pg_catalog, pg_temp AS $$ \
+         BEGIN \
+             IF p_agent = '{agent}'::uuid THEN {body} END IF; \
+             RETURN public.fixture_bound_at(p_agent, p_at); \
+         END $$"
+    ))
+    .execute(pool)
+    .await
+    .expect("wrap the look-up");
+    sqlx::query(
+        "GRANT EXECUTE ON FUNCTION public.epigraph_operator_bound_at(uuid, timestamptz) \
+         TO epigraph_app",
+    )
+    .execute(pool)
+    .await
+    .expect("grant");
+}
+
+/// People that cannot be looked up in time cost the page its people and
+/// nothing else: the same sources and counts, a flag, and the connection as it
+/// was. Any other failure of the look-up still fails the read. On a session
+/// connection and inside a transaction, where a cancelled statement would
+/// otherwise abort the rest of the read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_slow_look_up_of_people_costs_the_page_its_people_only(pool: PgPool) {
+    let (reader, _) = agent(&pool, "reader-fixture").await;
+    let operator = agent(&pool, "Operator Fixture").await;
+    viewer_fixture::make_human_operator(&pool, operator.0).await;
+    let (slow, _) = agent(&pool, "slow-fixture").await;
+    let (quick, _) = agent(&pool, "quick-fixture").await;
+    let t = theme(&pool, "slow-theme").await;
+    for a in [slow, quick] {
+        retired_link(&pool, a, operator, 10).await;
+        let c = filed(&pool, a, t, &format!("claim of {a}"), 30).await;
+        // A web source: read after the people, on the same connection.
+        linked_evidence(&pool, c, "https://example.org/page").await;
+    }
+    sqlx::query(
+        "ALTER FUNCTION public.epigraph_operator_bound_at(uuid, timestamptz) \
+         RENAME TO fixture_bound_at",
+    )
+    .execute(&pool)
+    .await
+    .expect("set the look-up aside");
+    wrap_the_binding(&pool, slow, "NULL;").await;
+    let with_people = format!("theme_id={t}&include_people=true");
+    let viewer = epigraph_db::Viewer::resolve(&pool, reader)
+        .await
+        .expect("resolve the reader");
+
+    for mode in [SessionGucMode::Session, SessionGucMode::Transaction] {
+        let state = app_role_state_in(&pool, mode).await;
+        wrap_the_binding(&pool, slow, "NULL;").await;
+        let (_, plain) = get(&state, reader, &format!("theme_id={t}")).await;
+        assert_eq!(plain["sources"].as_array().expect("sources").len(), 3);
+        let (status, whole) = get(&state, reader, &with_people).await;
+        assert_eq!(status, StatusCode::OK, "{whole}");
+        assert!(whole.get("people_unavailable").is_none(), "{whole}");
+        assert_eq!(whole["sources"][0]["people"][0]["id"], json!(operator.0));
+
+        wrap_the_binding(&pool, slow, "PERFORM pg_sleep(60);").await;
+        let (status, late) = get(&state, reader, &with_people).await;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {late}");
+        assert_eq!(late["people_unavailable"], json!(true), "{mode:?}: {late}");
+        assert_eq!(late["sources"], plain["sources"], "{mode:?}");
+
+        let mut read = state.read_as(&viewer).await.expect("stamped read");
+        let before = show_statement_timeout(&mut read).await;
+        let page = epigraph_db::SourceOverviewRepository::page_bounded(
+            &mut read,
+            &viewer,
+            &epigraph_db::SourceQuery {
+                scope: epigraph_db::SourceScope::Theme(t),
+                kind: None,
+                after: None,
+                limit: 50,
+                people: true,
+            },
+            epigraph_db::SOURCES_OVERVIEW_STATEMENT_TIMEOUT,
+        )
+        .await
+        .expect("the page without its people");
+        assert!(page.people_unavailable);
+        assert_eq!(show_statement_timeout(&mut read).await, before, "{mode:?}");
+        read.commit().await.expect("finish the read");
+
+        wrap_the_binding(&pool, slow, "RAISE EXCEPTION 'fixture';").await;
+        let (status, body) = get(&state, reader, &with_people).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{mode:?}: {body}"
         );
     }
 }

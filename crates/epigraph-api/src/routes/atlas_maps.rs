@@ -4,11 +4,26 @@
 //! |---|---|
 //! | `GET /api/v1/atlas/maps` | the maps the caller can see |
 //! | `GET /api/v1/atlas/maps/:map/themes` | each theme's name, claim count and root level per hierarchy on that map |
+//! | `GET /api/v1/atlas/maps/:map/themes/:theme_id/claims` | the current claims that map draws in a theme, oldest first, with the links between them |
+//! | `GET /api/v1/atlas/maps/:map/themes/:theme_id/sources` | who said those claims |
 //! | `GET /api/v1/atlas/maps/:map/:hierarchy/levels/:id` | one level document (contract `atlas_level` v1) |
 //! | `GET /api/v1/atlas/maps/:map/:hierarchy/claims/:claim_id/leaf` | the leaf holding a claim (contract `atlas_claim_leaf` v1) |
 //!
 //! `:map` is `public` or a team group's id; `:hierarchy` is `meaning` or
 //! `links`.
+//!
+//! # A theme as a map draws it
+//!
+//! `GET /api/v1/claims?theme_id=` and `GET /api/v1/sources/overview?theme_id=`
+//! answer for every claim the CALLER can read in a theme, which on a map is
+//! the wrong set: a member looking at the public map can also read their own
+//! team's claims, which that map does not draw. The two theme reads here
+//! answer for the claims the served run draws under the theme
+//! (`AtlasServeRepository::theme_claims`), less what the caller cannot read
+//! and what is no longer current. They are paged by cursor: `claims` takes
+//! `after`, `limit` (1..=100, default 20), `created_after` and
+//! `created_before`; `sources` takes `kind`, `after` and `limit` as
+//! `/sources/overview` does and names the people behind each agent.
 //!
 //! # Precomputed rows only
 //!
@@ -56,7 +71,9 @@
 //! this viewer, and a stored document that is not v1 or does not describe the
 //! map, hierarchy, level and run it is stored under (a builder fault, logged).
 //! So nothing tells "exists, not yours" from "does not exist". The theme
-//! route's refusals are `NotFound { entity: "atlas_map", id }`, the
+//! route's refusals are `NotFound { entity: "atlas_map", id }`, the two theme
+//! reads' `NotFound { entity: "atlas_map_theme", id }` (a theme the map draws
+//! nothing of for this caller included), the
 //! claim-to-leaf route's `NotFound { entity: "atlas_claim_leaf", id }`.
 //!
 //! # Not cacheable across viewers
@@ -70,11 +87,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderValue},
     response::{IntoResponse, Response},
     Json,
 };
+use chrono::{DateTime, Utc};
 use epigraph_atlas::atlas_flow::weigh_leaf_edges;
 use epigraph_atlas_contract::{
     ClaimLeaf, Hierarchy, LevelDocument, MapScope, Node, CLAIM_LEAF_SCHEMA_VERSION, SCHEMA_VERSION,
@@ -82,13 +100,24 @@ use epigraph_atlas_contract::{
 use epigraph_db::repos::atlas_leaf::LeafNode;
 use epigraph_db::repos::atlas_map::{AtlasHierarchy, AtlasMap, MapLevel};
 use epigraph_db::repos::atlas_serve::ThemeRoot;
-use epigraph_db::{AtlasMapRepository, AtlasServeRepository, Viewer};
-use serde::Serialize;
+use epigraph_db::repos::claim::LabelCursor;
+use epigraph_db::{
+    AtlasMapRepository, AtlasServeRepository, ClaimListFilter, ClaimRepository, ClaimSortField,
+    ClaimSortOrder, EdgeRepository, PageLinkScope, SourceOverviewRepository, SourceQuery,
+    SourceScope, Viewer, SOURCES_OVERVIEW_STATEMENT_TIMEOUT,
+};
+use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::errors::ApiError;
 use crate::middleware::bearer::ViewerExtractor;
+use crate::routes::claims_query::{
+    capped_links, served_limit, ClaimLink, ClaimSummary, MAX_PAGE_LINKS,
+};
+use crate::routes::sources::{
+    overview_read_failed, sources_page_params, sources_response, SourcesOverviewQuery,
+};
 use crate::state::AppState;
 
 /// The label of the public map in the map list.
@@ -119,6 +148,13 @@ fn map_not_found(segment: &str) -> ApiError {
     ApiError::NotFound {
         entity: "atlas_map".to_string(),
         id: segment.to_string(),
+    }
+}
+
+fn map_theme_not_found(id: Uuid) -> ApiError {
+    ApiError::NotFound {
+        entity: "atlas_map_theme".to_string(),
+        id: id.to_string(),
     }
 }
 
@@ -451,6 +487,166 @@ pub async fn atlas_map_themes(
         run_id: run.run_id,
         themes: fold_theme_roots(rows),
     }))
+}
+
+// ── GET /api/v1/atlas/maps/:map/themes/:theme_id/{claims,sources} ───────────
+
+/// The claims `map` draws under `theme_id` that `viewer` can read, or `None`
+/// for every refusal: an unserved map (a non-member's, one something left)
+/// and a theme it draws nothing of for this viewer.
+async fn drawn_claims(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    map: AtlasMap,
+    theme_id: Uuid,
+) -> Result<Option<Vec<Uuid>>, ApiError> {
+    let run = AtlasServeRepository::served_run(conn, viewer, map).await?;
+    let Some(run) = run.filter(|r| r.nothing_left) else {
+        return Ok(None);
+    };
+    let ids = AtlasServeRepository::theme_claims(conn, viewer, map, run.run_id, theme_id).await?;
+    Ok((!ids.is_empty()).then_some(ids))
+}
+
+/// Query of `GET /api/v1/atlas/maps/:map/themes/:theme_id/claims`.
+#[derive(Debug, Deserialize)]
+pub struct MapThemeClaimsQuery {
+    /// Page size, 1..=100, default 20.
+    pub limit: Option<u32>,
+    /// The previous page's `next_cursor`.
+    pub after: Option<String>,
+    /// Inclusive bounds on `created_at`.
+    pub created_after: Option<DateTime<Utc>>,
+    pub created_before: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MapThemeClaimsResponse {
+    pub theme_id: Uuid,
+    /// Oldest first.
+    pub claims: Vec<ClaimSummary>,
+    /// `null` on the last page.
+    pub next_cursor: Option<String>,
+    /// The in-force epistemic links between a claim of this page and a claim
+    /// of this page or an earlier one, at most `MAX_PAGE_LINKS`: each link
+    /// arrives once, with its later end.
+    pub links: Vec<ClaimLink>,
+    pub links_truncated: bool,
+}
+
+/// `GET /api/v1/atlas/maps/:map/themes/:theme_id/claims`.
+pub async fn atlas_map_theme_claims(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    Path((segment, theme_id)): Path<(String, Uuid)>,
+    Query(q): Query<MapThemeClaimsQuery>,
+) -> Result<Response, ApiError> {
+    let after = match q.after.as_deref().filter(|s| !s.is_empty()) {
+        None => None,
+        Some(token) => Some(LabelCursor::decode(token).ok_or_else(|| {
+            ApiError::ValidationError {
+                field: "after".to_string(),
+                reason: "malformed `after` cursor; pass back a page's `next_cursor` unchanged"
+                    .to_string(),
+            }
+        })?),
+    };
+    let limit = served_limit(q.limit);
+    let Some(map) = parse_map(&segment) else {
+        return Err(map_theme_not_found(theme_id));
+    };
+    let mut read = state
+        .read_as(&viewer)
+        .await
+        .map_err(|e| scoped_read_failed(e, "atlas_map_theme_claims"))?;
+    let Some(drawn) = drawn_claims(&mut read, &viewer, map, theme_id).await? else {
+        crate::routes::finish_scoped_read(read, "atlas_map_theme_claims").await?;
+        return Err(map_theme_not_found(theme_id));
+    };
+    let filter = ClaimListFilter {
+        is_current: Some(true),
+        created_after: q.created_after,
+        created_before: q.created_before,
+        ids: Some(&drawn),
+        sort_by: ClaimSortField::CreatedAt,
+        sort_order: ClaimSortOrder::Asc,
+        after,
+        ..Default::default()
+    };
+    let rows =
+        ClaimRepository::list_filtered(&mut *read, &viewer, &filter, i64::from(limit), 0).await?;
+    let last = rows.last().map(LabelCursor::of);
+    let page: Vec<Uuid> = rows.iter().map(|c| c.id.as_uuid()).collect();
+    let found = match last {
+        None => Vec::new(),
+        Some(last) => {
+            EdgeRepository::links_onto_page(
+                &mut *read,
+                &viewer,
+                &PageLinkScope {
+                    page: &page,
+                    among: &drawn,
+                    last,
+                    order: ClaimSortOrder::Asc,
+                    start: q.created_after,
+                    is_current: Some(true),
+                },
+                MAX_PAGE_LINKS as i64 + 1,
+            )
+            .await?
+        }
+    };
+    crate::routes::finish_scoped_read(read, "atlas_map_theme_claims").await?;
+    let (links, links_truncated) = capped_links(found);
+    Ok(private_json(MapThemeClaimsResponse {
+        theme_id,
+        next_cursor: last
+            .filter(|_| rows.len() >= limit as usize)
+            .map(|c| c.encode()),
+        claims: rows.into_iter().map(ClaimSummary::from).collect(),
+        links,
+        links_truncated,
+    }))
+}
+
+/// `GET /api/v1/atlas/maps/:map/themes/:theme_id/sources`: the body of
+/// `GET /api/v1/sources/overview`, over the claims the map draws, with the
+/// people behind each agent. The time bounds of `routes::sources` cover the
+/// page's statements, not the read before them of the claims the map draws.
+pub async fn atlas_map_theme_sources(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    Path((segment, theme_id)): Path<(String, Uuid)>,
+    Query(q): Query<SourcesOverviewQuery>,
+) -> Result<Response, ApiError> {
+    let params = sources_page_params(&q)?;
+    let Some(map) = parse_map(&segment) else {
+        return Err(map_theme_not_found(theme_id));
+    };
+    let mut read = state
+        .read_as(&viewer)
+        .await
+        .map_err(|e| scoped_read_failed(e, "atlas_map_theme_sources"))?;
+    let Some(drawn) = drawn_claims(&mut read, &viewer, map, theme_id).await? else {
+        crate::routes::finish_scoped_read(read, "atlas_map_theme_sources").await?;
+        return Err(map_theme_not_found(theme_id));
+    };
+    let page = SourceOverviewRepository::page_bounded(
+        &mut read,
+        &viewer,
+        &SourceQuery {
+            scope: SourceScope::Claims(&drawn),
+            kind: params.kind,
+            after: params.after.as_ref(),
+            limit: params.limit,
+            people: true,
+        },
+        SOURCES_OVERVIEW_STATEMENT_TIMEOUT,
+    )
+    .await
+    .map_err(|e| overview_read_failed(&e))?;
+    crate::routes::finish_scoped_read(read, "atlas_map_theme_sources").await?;
+    Ok(private_json(sources_response(page)))
 }
 
 // ── GET /api/v1/atlas/maps/:map/:hierarchy/levels/:id ───────────────────────

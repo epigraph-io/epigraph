@@ -1,6 +1,7 @@
 #![cfg(feature = "db")]
 //! The per-team Atlas maps' nested-level routes (Atlas W10, backlog 083c97b9):
 //! `GET /api/v1/atlas/maps`, `/maps/:map/themes`,
+//! `/maps/:map/themes/:theme_id/{claims,sources}`,
 //! `/maps/:map/:hierarchy/levels/:id` and
 //! `/maps/:map/:hierarchy/claims/:claim_id/leaf`.
 //!
@@ -2410,4 +2411,243 @@ async fn an_unreadable_public_epoch_withholds(pool: PgPool) {
         .await
         .expect("no public row");
     assert_eq!(e.served(&r, "no public row").await, NONE);
+}
+
+// ---- a theme as a map draws it --------------------------------------------------------
+
+fn theme_path(map: AtlasMap, theme: Uuid, what: &str) -> String {
+    format!("/api/v1/atlas/maps/{}/themes/{theme}/{what}", seg(map))
+}
+
+fn claim_ids(a: &Answer) -> Vec<Uuid> {
+    let v = a.json();
+    v["claims"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no claims: {v}"))
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().parse().unwrap())
+        .collect()
+}
+
+async fn file_at(pool: &PgPool, claim: Uuid, at: &str) {
+    sqlx::query("UPDATE claims SET created_at = $2::timestamptz WHERE id = $1")
+        .bind(claim)
+        .bind(at)
+        .execute(pool)
+        .await
+        .expect("set the filing date");
+}
+
+/// The two theme reads answer for what the MAP draws, not for what the caller
+/// can read: a member who reads X1 and X2 gets neither on the public map. A
+/// claim the map draws and the caller cannot read is never served, nor is one
+/// superseded since the build.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_theme_read_is_scoped_to_what_the_map_draws(pool: PgPool) {
+    let w = World::seed(&pool).await;
+    for (c, at) in [
+        (w.x1, "2026-01-01T00:00:00Z"),
+        (w.x2, "2026-01-02T00:00:00Z"),
+        (w.p, "2026-01-03T00:00:00Z"),
+        (w.z, "2026-01-04T00:00:00Z"),
+    ] {
+        file_at(&pool, c, at).await;
+    }
+    let r = router(&pool).await;
+
+    // CALIBRATION: by theme alone the member reads all three.
+    let by_theme = get(
+        &r,
+        &format!("/api/v1/claims?theme_id={}&sort_order=asc", w.theme),
+        w.m,
+    )
+    .await;
+    assert_eq!(claim_ids(&by_theme), vec![w.x1, w.x2, w.p]);
+
+    let filed = |a: &Answer| {
+        a.json()["sources"]
+            .as_array()
+            .expect("sources")
+            .iter()
+            .find(|s| s["kind"] == "agent" && s["id"] == serde_json::json!(w.m))
+            .cloned()
+            .expect("the member is a source")
+    };
+    for (map, who, want) in [
+        (AtlasMap::Public, w.m, vec![w.p]),
+        (AtlasMap::Public, w.s, vec![w.p]),
+        (w.team(), w.m, vec![w.x1, w.x2, w.p]),
+    ] {
+        let got = get(&r, &theme_path(map, w.theme, "claims"), who).await;
+        assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+        assert_private(&got, "a theme's claims");
+        assert_eq!(claim_ids(&got), want, "oldest first");
+        let got = get(&r, &theme_path(map, w.theme, "sources"), who).await;
+        assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+        assert_private(&got, "a theme's sources");
+        let m = filed(&got);
+        assert_eq!(m["claim_count"], serde_json::json!(want.len()), "{m}");
+        assert_eq!(m["people"], serde_json::json!([]), "{m}");
+        assert_eq!(
+            got.json()["sources"].as_array().unwrap().len(),
+            1,
+            "B's filer is not named: {}",
+            got.text()
+        );
+    }
+
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(w.x2)
+        .execute(&pool)
+        .await
+        .expect("supersede");
+    let got = get(&r, &theme_path(w.team(), w.theme, "claims"), w.m).await;
+    assert_eq!(claim_ids(&got), vec![w.x1, w.p]);
+    let got = get(&r, &theme_path(w.team(), w.theme, "sources"), w.m).await;
+    assert_eq!(filed(&got)["claim_count"], serde_json::json!(2));
+}
+
+/// The claims read pages by cursor, and a link between two pages arrives with
+/// its later end; a link to a claim the map does not draw never arrives.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_maps_theme_claims_page_with_the_links_between_pages(pool: PgPool) {
+    let w = World::seed(&pool).await;
+    let undrawn = fixture::seed_public_claim(&pool, w.m, "filed after the build").await;
+    set_theme(&pool, undrawn, w.theme).await;
+    for (c, at) in [
+        (w.x1, "2026-01-01T00:00:00Z"),
+        (undrawn, "2026-01-01T12:00:00Z"),
+        (w.x2, "2026-01-02T00:00:00Z"),
+        (w.p, "2026-01-03T00:00:00Z"),
+    ] {
+        file_at(&pool, c, at).await;
+    }
+    let link = fixture::seed_edge_owned_by(&pool, w.x2, w.x1, "group", w.a).await;
+    fixture::seed_edge(&pool, w.p, undrawn).await;
+    let r = router(&pool).await;
+    let base = theme_path(w.team(), w.theme, "claims");
+    let mut seen = Vec::new();
+    let mut after = String::new();
+    loop {
+        let got = get(&r, &format!("{base}?limit=1&after={after}"), w.m).await;
+        assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+        let v = got.json();
+        let links: Vec<Uuid> = v["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_str().unwrap().parse().unwrap())
+            .collect();
+        seen.push((claim_ids(&got), links));
+        assert!(seen.len() < 9, "the walk does not end");
+        match v["next_cursor"].as_str() {
+            Some(c) => after = c.to_string(),
+            None => break,
+        }
+    }
+    seen.retain(|(claims, _)| !claims.is_empty());
+    assert_eq!(
+        seen,
+        vec![
+            (vec![w.x1], vec![]),
+            (vec![w.x2], vec![link]),
+            (vec![w.p], vec![]),
+        ]
+    );
+    let got = get(&r, &format!("{base}?after=nope"), w.m).await;
+    assert_eq!(got.status, StatusCode::BAD_REQUEST);
+}
+
+/// Every refusal of a theme read is one body: a non-member, a map that names
+/// nothing, a theme the map does not draw, and a run something left.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_theme_read_does_not_say_why(pool: PgPool) {
+    let w = World::seed(&pool).await;
+    let r = router(&pool).await;
+    for what in ["claims", "sources"] {
+        let unknown = get(
+            &r,
+            &theme_path(AtlasMap::Team(Uuid::new_v4()), w.theme, what),
+            w.m,
+        )
+        .await;
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text());
+        for (path, who) in [
+            (theme_path(w.team(), w.theme, what), w.s),
+            (
+                format!("/api/v1/atlas/maps/nope/themes/{}/{what}", w.theme),
+                w.m,
+            ),
+        ] {
+            let got = get(&r, &path, who).await;
+            assert_indistinguishable(
+                (got.status.as_u16(), &got.body),
+                (unknown.status.as_u16(), &unknown.body),
+            );
+        }
+        let other = Uuid::new_v4();
+        let absent = get(&r, &theme_path(w.team(), other, what), w.m).await;
+        assert_eq!(absent.status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            absent
+                .text()
+                .replace(&other.to_string(), &w.theme.to_string()),
+            unknown.text()
+        );
+    }
+    // A claim leaves the map: the run is no longer served.
+    retenant(&pool, &[w.x2], w.b).await;
+    for what in ["claims", "sources"] {
+        let got = get(&r, &theme_path(w.team(), w.theme, what), w.m).await;
+        assert_eq!(got.status, StatusCode::NOT_FOUND, "{}", got.text());
+    }
+}
+
+/// Only the map's latest run is read: a theme an older run drew and the latest
+/// does not is refused as a theme the map never drew is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_theme_only_an_older_run_draws_is_refused(pool: PgPool) {
+    let w = World::seed(&pool).await;
+    let r = router(&pool).await;
+    for what in ["claims", "sources"] {
+        let got = get(&r, &theme_path(AtlasMap::Public, w.theme, what), w.m).await;
+        assert_eq!(got.status, StatusCode::OK, "CALIBRATION: {}", got.text());
+    }
+    let theme = seed_theme(&pool).await;
+    let claim = fixture::seed_public_claim(&pool, w.m, "drawn by the latest run").await;
+    set_theme(&pool, claim, theme).await;
+    build_run(&pool, AtlasMap::Public, |run| {
+        let c = Ctx {
+            map: AtlasMap::Public,
+            theme,
+            run,
+        };
+        let (rm, lm, rl, ll) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let node = || vec![claim_node(claim, "drawn by the latest run", 0.0)];
+        vec![
+            root(&c, AtlasHierarchy::Meaning, rm, "meaning", lm, 1, rl),
+            leaf(&c, AtlasHierarchy::Meaning, lm, rm, ll, node(), vec![]),
+            root(&c, AtlasHierarchy::Links, rl, "links", ll, 1, rm),
+            leaf(&c, AtlasHierarchy::Links, ll, rl, lm, node(), vec![]),
+        ]
+    })
+    .await;
+    for what in ["claims", "sources"] {
+        let got = get(&r, &theme_path(AtlasMap::Public, theme, what), w.m).await;
+        assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+        let never = Uuid::new_v4();
+        let absent = get(&r, &theme_path(AtlasMap::Public, never, what), w.m).await;
+        assert_eq!(absent.status, StatusCode::NOT_FOUND, "{}", absent.text());
+        let old = get(&r, &theme_path(AtlasMap::Public, w.theme, what), w.m).await;
+        assert_eq!(old.status, StatusCode::NOT_FOUND, "{}", old.text());
+        assert_eq!(
+            old.text().replace(&w.theme.to_string(), &never.to_string()),
+            absent.text()
+        );
+    }
 }

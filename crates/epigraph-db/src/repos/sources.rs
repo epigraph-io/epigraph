@@ -37,6 +37,24 @@
 //! `papers` and `agents` carry no tenancy columns (migration 062); a paper or
 //! an agent is named only through a readable claim.
 //!
+//! # Scope
+//!
+//! [`SourceScope`]: the corpus, one theme's claims (`claims.theme_id`), or a
+//! given set of claims (a theme as an Atlas map draws it). A scope narrows
+//! the claims counted; it never widens past the viewer predicate.
+//!
+//! # The people behind an agent
+//!
+//! With [`SourceQuery::people`], each `agent` entry also names the people it
+//! filed those claims for: the human `public.epigraph_operator_bound_at`
+//! binds the agent to at each claim's `created_at`, the rule the claim's own
+//! `authored_by.human` follows (`AuthoredByRepository`), so the two never
+//! disagree. Most claims first, at most [`SOURCE_PEOPLE_MAX`]; a person is
+//! named under the same disclosure rule as any agent, and a registered
+//! human's own entry lists nobody. The binding is a function call per claim,
+//! so at most the [`SOURCE_PEOPLE_CLAIMS_MAX`] newest claims of each agent are
+//! looked at, and `truncated` says when either cap cut something.
+//!
 //! # Order and cursor
 //!
 //! Within a kind: `claim_count DESC`, then the key (`id` as text, or the
@@ -48,13 +66,18 @@
 //!
 //! # Time bound
 //!
-//! Without a `theme_id` a page re-aggregates EVERY readable current claim
+//! Unscoped, a page re-aggregates EVERY readable current claim
 //! (the grouping cannot be cut off before the `LIMIT`), and the API's scoped
 //! pool sets no `statement_timeout`. So the route reads through
 //! [`SourceOverviewRepository::page_bounded`], which runs the page under its
 //! own `statement_timeout` ([`SOURCES_OVERVIEW_STATEMENT_TIMEOUT`]) and puts
 //! the connection's previous value back on every exit. An overrun is a `57014
 //! query_canceled`, which the route answers with a 503.
+//!
+//! The people are extra to the list, so their look-up has a shorter bound of
+//! its own ([`SOURCE_PEOPLE_STATEMENT_TIMEOUT`]) on a nested transaction. When
+//! it runs past that, the page is served without people and says so
+//! ([`SourcePage::people_unavailable`]); any other failure fails the page.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -73,7 +96,18 @@ pub const SOURCES_PAGE_DEFAULT: i64 = 50;
 pub const SOURCE_AUTHORS_MAX: i64 = 10;
 /// Longest paper title or agent display name served, in characters.
 pub const SOURCE_TEXT_MAX: i32 = 300;
-/// The bound on each statement of one overview page
+/// Most people listed per agent; [`SourcePeople::truncated`] says more may
+/// exist.
+pub const SOURCE_PEOPLE_MAX: usize = 10;
+/// Most claims of one agent whose human is looked up, newest first. The
+/// look-up is one function call per claim, so a page costs at most this many
+/// calls per agent it lists.
+pub const SOURCE_PEOPLE_CLAIMS_MAX: i64 = 200;
+/// The bound on the look-up of a page's people, after which the page is served
+/// without them. Well under [`SOURCES_OVERVIEW_STATEMENT_TIMEOUT`], so that a
+/// client that waits less than that bound still gets the list.
+pub const SOURCE_PEOPLE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The bound on each other statement of one overview page
 /// ([`SourceOverviewRepository::page_bounded`]). A placeholder until the
 /// unthemed overview has been measured at production scale: without it an
 /// unthemed request in a loop is an unbounded aggregation of the corpus per
@@ -173,6 +207,66 @@ pub struct SourceAuthor {
     pub pending_countersign: bool,
 }
 
+/// One person an agent filed for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcePerson {
+    pub agent_id: Uuid,
+    /// Clipped to [`SOURCE_TEXT_MAX`] characters.
+    pub display_name: Option<String>,
+}
+
+/// The people behind one agent's counted claims (see the module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SourcePeople {
+    /// Most claims first, then by id.
+    pub people: Vec<SourcePerson>,
+    /// A cap was reached: another person may be behind other claims.
+    pub truncated: bool,
+}
+
+/// Which claims an overview counts, before the viewer predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceScope<'a> {
+    /// Every claim.
+    All,
+    /// The claims whose `theme_id` is this.
+    Theme(Uuid),
+    /// These claims; an empty set counts nothing.
+    Claims(&'a [Uuid]),
+}
+
+impl<'a> SourceScope<'a> {
+    fn theme(self) -> Option<Uuid> {
+        match self {
+            SourceScope::Theme(t) => Some(t),
+            SourceScope::All | SourceScope::Claims(_) => None,
+        }
+    }
+
+    fn claims(self) -> Option<&'a [Uuid]> {
+        match self {
+            SourceScope::Claims(ids) => Some(ids),
+            SourceScope::All | SourceScope::Theme(_) => None,
+        }
+    }
+}
+
+/// What one overview page asks for.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceQuery<'a> {
+    pub scope: SourceScope<'a>,
+    /// Only this kind; `None` lists every kind.
+    pub kind: Option<SourceKind>,
+    /// Resume after this entry. A cursor of a kind the page does not list
+    /// (the caller changed `kind` between pages) resumes nothing: the caller
+    /// refuses it first.
+    pub after: Option<&'a SourceCursor>,
+    /// Clamped to `1..=`[`SOURCES_PAGE_MAX`].
+    pub limit: i64,
+    /// Also name the people behind each `agent` entry.
+    pub people: bool,
+}
+
 /// What a source is, by kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceDetail {
@@ -190,6 +284,10 @@ pub enum SourceDetail {
         id: Uuid,
         /// Clipped to [`SOURCE_TEXT_MAX`] characters.
         display_name: Option<String>,
+        /// The people it filed the counted claims for; `None` when the query
+        /// did not ask ([`SourceQuery::people`]) or the look-up ran past its
+        /// bound ([`SourcePage::people_unavailable`]).
+        people: Option<SourcePeople>,
     },
     Web {
         domain: String,
@@ -212,6 +310,9 @@ pub struct SourcePage {
     pub sources: Vec<SourceEntry>,
     /// `Some` when more may follow; pass it back as `after`.
     pub next: Option<SourceCursor>,
+    /// The people were asked for, and their look-up ran past
+    /// [`SOURCE_PEOPLE_STATEMENT_TIMEOUT`]: no entry has any.
+    pub people_unavailable: bool,
 }
 
 /// The keyset filter, order and cap every kind's statement ends with, over a
@@ -226,24 +327,25 @@ pub struct SourceOverviewRepository;
 
 impl SourceOverviewRepository {
     /// One page of the sources of the current claims `viewer` may read,
-    /// `paper` then `agent` then `web` (or the one `kind`), restricted to
-    /// `theme_id`'s claims when given. `limit` is clamped to
-    /// `1..=`[`SOURCES_PAGE_MAX`]. A cursor of a kind the page does not list
-    /// (the caller changed `kind` between pages) resumes nothing: the caller
-    /// refuses it first.
+    /// `paper` then `agent` then `web` (or the one `kind`), as `query` asks.
     ///
-    /// At most one statement per kind, plus one for the page's paper authors.
+    /// At most one statement per kind, plus one for the page's paper authors
+    /// and one for the people behind its agents.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if a database query fails.
     pub async fn page(
         conn: &mut sqlx::PgConnection,
         viewer: &Viewer,
-        theme_id: Option<Uuid>,
-        kind: Option<SourceKind>,
-        after: Option<&SourceCursor>,
-        limit: i64,
+        query: &SourceQuery<'_>,
     ) -> Result<SourcePage, DbError> {
+        let SourceQuery {
+            scope,
+            kind,
+            after,
+            limit,
+            people,
+        } = *query;
         let limit = usize::try_from(limit.clamp(1, SOURCES_PAGE_MAX)).unwrap_or(1);
         let kinds: Vec<SourceKind> = match kind {
             Some(k) => vec![k],
@@ -262,12 +364,16 @@ impl SourceOverviewRepository {
             // One row past the room says whether this kind has more.
             let cap = i64::try_from(room).unwrap_or(SOURCES_PAGE_MAX) + 1;
             let mut rows = match k {
-                SourceKind::Paper => Self::papers(conn, viewer, theme_id, resume, cap).await?,
-                SourceKind::Agent => Self::agents(conn, viewer, theme_id, resume, cap).await?,
-                SourceKind::Web => Self::web(conn, viewer, theme_id, resume, cap).await?,
+                SourceKind::Paper => Self::papers(conn, viewer, scope, resume, cap).await?,
+                SourceKind::Agent => Self::agents(conn, viewer, scope, resume, cap).await?,
+                SourceKind::Web => Self::web(conn, viewer, scope, resume, cap).await?,
             };
             let more_of_kind = rows.len() > room;
             rows.truncate(room);
+            if people && k == SourceKind::Agent {
+                page.people_unavailable =
+                    !Self::name_people_in_time(conn, viewer, scope, &mut rows).await?;
+            }
             page.sources.append(&mut rows);
             let full = page.sources.len() >= limit;
             // More of this kind, or a full page with kinds still to list: the
@@ -302,10 +408,7 @@ impl SourceOverviewRepository {
     pub async fn page_bounded(
         conn: &mut sqlx::PgConnection,
         viewer: &Viewer,
-        theme_id: Option<Uuid>,
-        kind: Option<SourceKind>,
-        after: Option<&SourceCursor>,
-        limit: i64,
+        query: &SourceQuery<'_>,
         statement_timeout: Duration,
     ) -> Result<SourcePage, DbError> {
         let previous = crate::pool::read_statement_timeout(conn)
@@ -314,7 +417,7 @@ impl SourceOverviewRepository {
         crate::pool::apply_statement_timeout(conn, statement_timeout.max(Duration::from_millis(1)))
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
-        let page = Self::page(&mut *conn, viewer, theme_id, kind, after, limit).await;
+        let page = Self::page(&mut *conn, viewer, query).await;
         // Restored BEFORE the `?` on `page`, so a timeout leaves the
         // connection as it was found.
         let restored = crate::pool::restore_statement_timeout(conn, &previous).await;
@@ -327,7 +430,7 @@ impl SourceOverviewRepository {
     async fn papers(
         conn: &mut sqlx::PgConnection,
         viewer: &Viewer,
-        theme_id: Option<Uuid>,
+        scope: SourceScope<'_>,
         resume: Option<(i64, &str)>,
         cap: i64,
     ) -> Result<Vec<SourceEntry>, DbError> {
@@ -347,6 +450,7 @@ impl SourceOverviewRepository {
                             AND {in_force} AND {marked} \
                             AND COALESCE(c.is_current, true) \
                             AND ($1::uuid IS NULL OR c.theme_id = $1::uuid) \
+                            AND ($5::uuid[] IS NULL OR c.id = ANY($5::uuid[])) \
                             /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:c}} */ \
                           GROUP BY p.id, p.doi, p.title) s \
                   {PAGE_TAIL}",
@@ -354,14 +458,15 @@ impl SourceOverviewRepository {
                 in_force = crate::repos::edge::EDGE_IN_FORCE,
                 marked = crate::repos::ingest_written::ingest_written_edge_sql("e"),
             ),
-            5,
+            6,
         );
         type Row = (Uuid, String, String, Option<String>, i64, Vec<String>);
         let mut q = sqlx::query_as::<_, Row>(&sql)
-            .bind(theme_id)
+            .bind(scope.theme())
             .bind(resume.map(|(n, _)| n))
             .bind(resume.map(|(_, k)| k))
-            .bind(cap);
+            .bind(cap)
+            .bind(scope.claims());
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
@@ -426,7 +531,7 @@ impl SourceOverviewRepository {
     async fn agents(
         conn: &mut sqlx::PgConnection,
         viewer: &Viewer,
-        theme_id: Option<Uuid>,
+        scope: SourceScope<'_>,
         resume: Option<(i64, &str)>,
         cap: i64,
     ) -> Result<Vec<SourceEntry>, DbError> {
@@ -444,6 +549,7 @@ impl SourceOverviewRepository {
                            JOIN agents a ON a.id = c.agent_id \
                           WHERE COALESCE(c.is_current, true) \
                             AND ($1::uuid IS NULL OR c.theme_id = $1::uuid) \
+                            AND ($5::uuid[] IS NULL OR c.id = ANY($5::uuid[])) \
                             /* {{VISIBILITY:c}} */ \
                             AND NOT EXISTS ( \
                                 SELECT 1 FROM edges ae \
@@ -457,14 +563,15 @@ impl SourceOverviewRepository {
                   {PAGE_TAIL}",
                 marked = crate::repos::ingest_written::ingest_written_edge_sql("ae"),
             ),
-            5,
+            6,
         );
         type Row = (Uuid, String, Option<String>, i64);
         let mut q = sqlx::query_as::<_, Row>(&sql)
-            .bind(theme_id)
+            .bind(scope.theme())
             .bind(resume.map(|(n, _)| n))
             .bind(resume.map(|(_, k)| k))
-            .bind(cap);
+            .bind(cap)
+            .bind(scope.claims());
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
@@ -475,16 +582,153 @@ impl SourceOverviewRepository {
                 kind: SourceKind::Agent,
                 key: k,
                 claim_count: n,
-                detail: SourceDetail::Agent { id, display_name },
+                detail: SourceDetail::Agent {
+                    id,
+                    display_name,
+                    people: None,
+                },
             })
             .collect())
+    }
+
+    /// [`Self::name_people`] under [`SOURCE_PEOPLE_STATEMENT_TIMEOUT`], on a
+    /// nested transaction that is always rolled back: a look-up that is cut
+    /// off neither aborts the caller's transaction nor leaves its bound on the
+    /// connection. `false` when it was cut off, and `rows` are as they were.
+    async fn name_people_in_time(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        scope: SourceScope<'_>,
+        rows: &mut [SourceEntry],
+    ) -> Result<bool, DbError> {
+        if rows.is_empty() {
+            return Ok(true);
+        }
+        let mut sp = sqlx::Acquire::begin(&mut *conn).await?;
+        let named = Self::name_people(&mut sp, viewer, scope, rows).await;
+        let rolled_back = sp.rollback().await;
+        let in_time = match named {
+            Ok(()) => true,
+            Err(DbError::QueryFailed { source })
+                if source
+                    .as_database_error()
+                    .and_then(sqlx::error::DatabaseError::code)
+                    .as_deref()
+                    == Some("57014") =>
+            {
+                tracing::warn!(
+                    "sources overview: the look-up of people ran past its time bound; \
+                     serving the page without them"
+                );
+                false
+            }
+            Err(e) => return Err(e),
+        };
+        rolled_back?;
+        Ok(in_time)
+    }
+
+    /// Fill in the people behind each of `rows` (`agent` entries): see the
+    /// module docs. The claims looked at are the ones [`Self::agents`]
+    /// counted, by the same filter. Leaves its time bound on the transaction,
+    /// so it is called by [`Self::name_people_in_time`] only.
+    async fn name_people(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        scope: SourceScope<'_>,
+        rows: &mut [SourceEntry],
+    ) -> Result<(), DbError> {
+        let agents: Vec<Uuid> = rows
+            .iter()
+            .filter_map(|r| match r.detail {
+                SourceDetail::Agent { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        if agents.is_empty() {
+            return Ok(());
+        }
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(format!("{}ms", SOURCE_PEOPLE_STATEMENT_TIMEOUT.as_millis()))
+            .execute(&mut *conn)
+            .await?;
+        let sql = viewer.splice(
+            &format!(
+                // MATERIALIZED: merged into the outer query, the call would run
+                // once per use of `human`, not once per claim.
+                "WITH b AS MATERIALIZED ( \
+                     SELECT f.agent_id, \
+                            public.epigraph_operator_bound_at(f.agent_id, f.created_at) AS human \
+                       FROM (SELECT c.agent_id, c.created_at, \
+                                    row_number() OVER ( \
+                                        PARTITION BY c.agent_id \
+                                        ORDER BY c.created_at DESC, c.id DESC) AS nth \
+                               FROM claims c \
+                              WHERE c.agent_id = ANY($1) \
+                                AND COALESCE(c.is_current, true) \
+                                AND ($2::uuid IS NULL OR c.theme_id = $2::uuid) \
+                                AND ($3::uuid[] IS NULL OR c.id = ANY($3::uuid[])) \
+                                /* {{VISIBILITY:c}} */ \
+                                AND NOT EXISTS ( \
+                                    SELECT 1 FROM edges ae \
+                                     WHERE ae.target_id = c.id \
+                                       AND ae.target_type = 'claim' \
+                                       AND ae.source_type = 'paper' \
+                                       AND lower(ae.relationship) = 'asserts' \
+                                       AND (ae.valid_to IS NULL OR ae.valid_to > now()) \
+                                       AND {marked} \
+                                       /* {{EDGE_VISIBILITY:ae}} */)) f \
+                      WHERE f.nth <= $4) \
+                 SELECT s.agent_id, s.human, \
+                        left(CASE WHEN public.epigraph_human_named_to_viewer(s.human) \
+                                  THEN a.display_name \
+                                  ELSE public.epigraph_unnamed_agent_name(s.human) END, \
+                             {SOURCE_TEXT_MAX}) AS display_name \
+                   FROM (SELECT b.agent_id, b.human, COUNT(*) AS n \
+                           FROM b \
+                          WHERE b.human IS NOT NULL \
+                          GROUP BY b.agent_id, b.human) s \
+                   JOIN agents a ON a.id = s.human \
+                  ORDER BY s.agent_id, s.n DESC, s.human",
+                marked = crate::repos::ingest_written::ingest_written_edge_sql("ae"),
+            ),
+            5,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid, Option<String>)>(&sql)
+            .bind(&agents)
+            .bind(scope.theme())
+            .bind(scope.claims())
+            .bind(SOURCE_PEOPLE_CLAIMS_MAX);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let mut by_agent: HashMap<Uuid, Vec<SourcePerson>> = HashMap::new();
+        for (agent, human, display_name) in q.fetch_all(&mut *conn).await? {
+            by_agent.entry(agent).or_default().push(SourcePerson {
+                agent_id: human,
+                display_name,
+            });
+        }
+        for row in rows {
+            if let SourceDetail::Agent { id, people, .. } = &mut row.detail {
+                let mut found = by_agent.remove(id).unwrap_or_default();
+                let truncated =
+                    found.len() > SOURCE_PEOPLE_MAX || row.claim_count > SOURCE_PEOPLE_CLAIMS_MAX;
+                found.truncate(SOURCE_PEOPLE_MAX);
+                *people = Some(SourcePeople {
+                    people: found,
+                    truncated,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// The `web` kind: see the module docs.
     async fn web(
         conn: &mut sqlx::PgConnection,
         viewer: &Viewer,
-        theme_id: Option<Uuid>,
+        scope: SourceScope<'_>,
         resume: Option<(i64, &str)>,
         cap: i64,
     ) -> Result<Vec<SourceEntry>, DbError> {
@@ -504,19 +748,21 @@ impl SourceOverviewRepository {
                                   WHERE ev.source_url ~* '^https?://' \
                                     AND COALESCE(c.is_current, true) \
                                     AND ($1::uuid IS NULL OR c.theme_id = $1::uuid) \
+                                    AND ($5::uuid[] IS NULL OR c.id = ANY($5::uuid[])) \
                                     /* {{VISIBILITY:ev}} */ /* {{VISIBILITY:c}} */) d \
                           WHERE d.host IS NOT NULL AND length(d.host) BETWEEN 1 AND 253 \
                           GROUP BY d.host) s \
                   {PAGE_TAIL}"
             ),
-            5,
+            6,
         );
         type Row = (String, i64);
         let mut q = sqlx::query_as::<_, Row>(&sql)
-            .bind(theme_id)
+            .bind(scope.theme())
             .bind(resume.map(|(n, _)| n))
             .bind(resume.map(|(_, k)| k))
-            .bind(cap);
+            .bind(cap)
+            .bind(scope.claims());
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

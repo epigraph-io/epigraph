@@ -214,3 +214,132 @@ async fn a_cursor_that_cannot_mean_one_page_is_refused(pool: PgPool) {
     assert_eq!(ids(&body).len(), 1, "{body}");
     assert!(body["next_cursor"].is_null(), "a short page ends: {body}");
 }
+
+async fn supports(pool: &PgPool, source: Uuid, target: Uuid) -> Uuid {
+    viewer_fixture::seed_edge(pool, source, target).await
+}
+
+/// The ids of a body's `links`, in the order served.
+fn link_ids(body: &Value) -> Vec<Uuid> {
+    body["links"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no links array: {body}"))
+        .iter()
+        .map(|l| l["id"].as_str().expect("id").parse().expect("uuid"))
+        .collect()
+}
+
+/// Every page of `query`: its claims and its links.
+async fn pages(state: &AppState, caller: Uuid, query: &str) -> Vec<(Vec<Uuid>, Vec<Uuid>)> {
+    let mut out = Vec::new();
+    let mut after = String::new();
+    loop {
+        let (status, body) = get(state, caller, &format!("{query}&after={after}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(body["links_across_pages"], Value::Bool(true), "{body}");
+        out.push((ids(&body), link_ids(&body)));
+        assert!(out.len() < 10, "the walk does not end: {body}");
+        match body["next_cursor"].as_str() {
+            Some(c) => after = c.to_string(),
+            None => return out,
+        }
+    }
+}
+
+/// With `links_across_pages=true` a link between two pages arrives once, on
+/// the page that holds its later end, whichever way it points and whichever
+/// way the walk runs. A link to a claim the walk does not hold (another
+/// theme's, a superseded one, one before the walk's start, one the caller
+/// cannot read) never arrives.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_across_pages_arrives_once_with_its_later_end(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (author, _) = viewer_fixture::seed_agent_with_group(&pool, "author").await;
+    let (reader, _) = viewer_fixture::seed_agent_with_group(&pool, "reader").await;
+    let (owner, owner_group) = viewer_fixture::seed_agent_with_group(&pool, "owner").await;
+    let t = theme(&pool, "across").await;
+    let elsewhere = theme(&pool, "elsewhere").await;
+    let mut c = Vec::new();
+    for day in 1..=4 {
+        let id = viewer_fixture::seed_public_claim(&pool, author, &format!("claim {day}")).await;
+        place(&pool, id, t, &format!("2026-03-0{day}T00:00:00Z")).await;
+        c.push(id);
+    }
+    let other = viewer_fixture::seed_public_claim(&pool, author, "another theme").await;
+    place(&pool, other, elsewhere, "2026-03-01T00:00:00Z").await;
+    let retired = viewer_fixture::seed_public_claim(&pool, author, "retired").await;
+    place(&pool, retired, t, "2026-03-01T06:00:00Z").await;
+    let hidden = viewer_fixture::seed_group_claim(&pool, owner, owner_group, "hidden").await;
+    place(&pool, hidden, t, "2026-03-01T12:00:00Z").await;
+
+    let within = supports(&pool, c[0], c[1]).await;
+    let back = supports(&pool, c[2], c[1]).await;
+    let forth = supports(&pool, c[0], c[3]).await;
+    for absent in [other, retired, hidden] {
+        supports(&pool, c[2], absent).await;
+        supports(&pool, absent, c[3]).await;
+    }
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(retired)
+        .execute(&pool)
+        .await
+        .expect("retire");
+    // A retracted link between two served claims.
+    let retracted = supports(&pool, c[1], c[3]).await;
+    let ended = sqlx::query("UPDATE edges SET valid_to = now() - interval '1 day' WHERE id = $1")
+        .bind(retracted)
+        .execute(&pool)
+        .await
+        .expect("retract")
+        .rows_affected();
+    assert_eq!(ended, 1);
+
+    let base =
+        format!("theme_id={t}&is_current=true&include_links=true&links_across_pages=true&limit=2");
+    let asc = pages(&state, reader, &format!("{base}&sort_order=asc")).await;
+    assert_eq!(asc[0], (vec![c[0], c[1]], vec![within]));
+    assert_eq!(asc[1].0, vec![c[2], c[3]]);
+    let mut second = asc[1].1.clone();
+    second.sort_unstable();
+    let mut want = vec![back, forth];
+    want.sort_unstable();
+    assert_eq!(second, want, "both crossing links, and no other");
+
+    let desc = pages(&state, reader, &format!("{base}&sort_order=desc")).await;
+    assert_eq!(desc[0], (vec![c[3], c[2]], vec![]));
+    assert_eq!(desc[1].0, vec![c[1], c[0]]);
+    assert_eq!(
+        desc[1].1.first(),
+        Some(&within),
+        "the page's own link comes before the crossing ones"
+    );
+    assert_eq!(desc[1].1.len(), 3);
+
+    // The walk's start bounds the earlier ends too.
+    let late = pages(
+        &state,
+        reader,
+        &format!("{base}&sort_order=asc&created_after=2026-03-02T00:00:00Z"),
+    )
+    .await;
+    let all: Vec<Uuid> = late.iter().flat_map(|p| p.1.clone()).collect();
+    assert_eq!(all, vec![back], "claim 1 is before the start: {late:?}");
+
+    // Without the parameter the page keeps its own links only.
+    let (_, plain) = get(
+        &state,
+        reader,
+        &format!("theme_id={t}&include_links=true&is_current=true&sort_order=asc&limit=4"),
+    )
+    .await;
+    assert!(plain.get("links_across_pages").is_none(), "{plain}");
+
+    for bad in [
+        format!("theme_id={t}&links_across_pages=true"),
+        "include_links=true&links_across_pages=true".to_string(),
+        format!("theme_id={t}&include_links=true&links_across_pages=true&sort_by=truth_value"),
+    ] {
+        let (status, body) = get(&state, reader, &bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+}

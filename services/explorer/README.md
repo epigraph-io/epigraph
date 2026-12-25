@@ -83,7 +83,7 @@ generates includes the base path.
 | `GET /atlas` | The Atlas: a zoomable map of regions, themes and claims (Topics view). Deep links are `/atlas#c-<32 hex claim id>`, `#tc-<…>` (that claim in its theme's Timeline) and `#xc-<…>` (its source in the theme's Sources) |
 | `GET /bff/claim/{id}` · `/bff/search` · `/bff/graph/ego/{id}?max_degree=` · `/bff/themes` · `/bff/communities` · `/bff/neighborhood/{id}` | JSON for the canvas |
 | `GET /bff/atlas/layout` · `/bff/atlas/theme/{id}/claims` · `/bff/atlas/claim/{id}` · `/bff/atlas/links` · `/bff/atlas/search` · `/bff/atlas/resolve/{key}` | JSON for the Atlas, every response `private, no-store` |
-| `GET /bff/atlas/sources?theme_id=&kind=&after=&limit=` · `/bff/atlas/timeline?theme_id=&from=&to=&after=&limit=` | JSON for a theme's Sources and Timeline panels (P3b, P3c), over the kernel's `GET /sources/overview` and `GET /claims?theme_id=&include_links=true`; an API without those routes or filters is a 503 that says so |
+| `GET /bff/atlas/sources?map=&theme_id=&kind=&after=&limit=` · `/bff/atlas/timeline?map=&theme_id=&from=&to=&after=&limit=` | JSON for a theme's Sources and Timeline panels (P3b, P3c), over the kernel's `GET /sources/overview` and `GET /claims?theme_id=&include_links=true`, or with `map` (a key of the page's map list) over `GET /atlas/maps/{map}/themes/{id}/sources` and `/claims`; an API without those routes or filters is a 503 that says so |
 | `GET /bff/atlas/timeline/sources?ids=` | JSON: the source of each of up to 25 claims, for the Timeline's lanes per source; one `GET /claims/{id}` each, three at a time, so the page asks only when the viewer picks the lanes |
 | `GET /auth/login` · `GET /auth/callback` · `POST /auth/logout` · `POST /auth/redeem` | Sign-in (see Security model) |
 | `GET /health` | Liveness: `{"status":"ok","version":"…"}` |
@@ -97,9 +97,11 @@ sign-in prompt and OpenGraph tags, because a redirect would unfurl in chat
 apps as a login page. `/atlas` does the same, and its sign-in link keeps the
 `#c-…` fragment in `return_to`.
 
-On a page without a map list (`data-atlas-maps`), a theme's panel offers **Sources** (papers with their authors and DOI link,
-agents that filed claims directly, web domains, each with the claims the viewer
-can read) and **Timeline** (the theme's current claims by filing date, ticks by year, quarter, month, week or day, and arcs from the earlier
+A theme's panel offers **Sources** (papers with their authors and DOI link,
+agents that filed claims directly with the people they filed them for, web
+domains, each with the claims the viewer
+can read; when the people cannot be looked up in time, the list is shown
+without them and says so) and **Timeline** (the theme's current claims by filing date, ticks by year, quarter, month, week or day, and arcs from the earlier
 to the later of two linked claims, toned support or oppose by relationship).
 The Timeline zooms and pans with buttons, down to two days. Selecting a claim
 frames it with the claims it links to and writes a `#tc-…` link. Claims sit
@@ -108,13 +110,16 @@ the claim, else the person the filing agent is bound to, else the agent. With
 more than twelve sources, the eleven with the most claims get a lane each and
 the rest share one. Claims whose source is not known keep a lane of their own. A
 claim's panel opens the claim in either view.
-Both read the viewer's own claims in the theme, so with a map list they are not
-offered, and a `#tc-…` or `#xc-…` link opens the claim on the map: the picked map, not the viewer's layout, decides what a theme shows,
-and a map-scoped read for them does not exist yet. Their rules are pure
+With a map list (`data-atlas-maps`) both show what the picked map draws in the
+theme, as far as the viewer can read it: every read names the map, a `#tc-…` or
+`#xc-…` link takes the theme from the map's own claim lookup, and picking
+another map closes the view. Without a map list they show the viewer's own
+claims in the theme. Their rules are pure
 functions in `static/atlas_views.js`, tested with
 `node --test js-tests/atlas_views.test.cjs`; `js-tests/atlas_panel.test.cjs` runs
-the panel itself (`static/atlas.js`) over a stand-in DOM. Links are drawn within each page
-of up to 100 claims, not between pages.
+the panel itself (`static/atlas.js`) over a stand-in DOM. Links are drawn within
+and between the loaded pages of up to 100 claims; over an API that keeps links
+within a page, the panel says so.
 
 A claim's panel has a **Provenance** section, from the kernel's `authored_by`
 block on `GET /claims/{id}`, which `/bff/atlas/claim/{id}` reads once the
@@ -133,9 +138,8 @@ than the panel. The model and the prompt snapshot
 appear only when the kernel shows them to this viewer. An API without the
 block leaves the section unavailable, and the rest of the panel is unaffected.
 The rules are `provenanceRows` in `static/atlas_views.js`. Not built yet: the
-separate Sources and Timeline tabs of the design (a lane per theme, a zoomable
-Sources view), people behind agents in the Sources list, supersede chains, and
-tours.
+full-screen Sources and Timeline of the design (a lane per theme, a zoomable
+Sources view), supersede chains, and tours.
 
 The Atlas draws on a canvas with a few d3 modules (`d3-color`,
 `d3-interpolate`, `d3-ease`, `d3-hierarchy`, `d3-dispatch`, `d3-timer`,

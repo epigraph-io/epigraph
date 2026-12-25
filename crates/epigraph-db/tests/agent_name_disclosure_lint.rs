@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 /// Each must name one of [`DISCLOSURE_CALLS`] in its live SQL.
 const GATED: &[(&str, &str)] = &[
     ("epigraph-db/src/repos/sources.rs", "agents"),
+    ("epigraph-db/src/repos/sources.rs", "name_people"),
     ("epigraph-db/src/repos/paper.rs", "author_listing_columns"),
     ("epigraph-db/src/repos/agent.rs", "get_public_profile"),
     ("epigraph-db/src/repos/agent_lookup.rs", "author_nodes"),

@@ -3,7 +3,8 @@
 //!
 //! | Route | Upstream |
 //! |---|---|
-//! | `sources?theme_id=&kind=&after=&limit=` | `GET /sources/overview` (backlog da4a8bc1) |
+//! | `sources?theme_id=&kind=&after=&limit=` | `GET /sources/overview` (backlog da4a8bc1), with `include_people=true` for a theme |
+//! | the same with `map=` | `GET /atlas/maps/:map/themes/:theme_id/sources` |
 //!
 //! The rules of `bff::atlas` hold: [`SignedIn`] and the viewer's own bearer,
 //! `private, no-store` with no ETag, no belief figure, at most
@@ -13,6 +14,11 @@
 //!   build does not know is dropped, never guessed at.
 //! - Text is clipped to one line; a DOI is linked only when it parses as one
 //!   (`doi_href`); a web domain that is not a plain host name is dropped.
+//! - `map` is a key of the page's map list, as in `bff::atlas_timeline`: the
+//!   counts are then of the claims that map draws in the theme, which it needs.
+//! - An agent lists the people it filed the claims for, as the API names them;
+//!   without that look-up the entry has no `people`, and when it ran out of
+//!   time the body says `people_unavailable`.
 //! - Counts are the API's per-viewer counts, never summed: there is no total.
 //! - An API that predates the overview route is a 503 with
 //!   [`SOURCES_UNSUPPORTED`]; the API timing a corpus-wide page out is a 503
@@ -31,6 +37,7 @@ use crate::bff::atlas::{
     theme_directory, theme_ref, ThemeRef, ATLAS_ITEM_CAP, PAPER_DOI_CHARS, PAPER_TITLE_CHARS,
     STALE_LINK,
 };
+use crate::bff::atlas_timeline::{map_view_err, parse_map};
 use crate::bff::graph::one_line;
 use crate::error::AppError;
 use crate::links::Links;
@@ -45,6 +52,8 @@ use crate::upstream::UpstreamError;
 pub const SOURCES_DEFAULT: u32 = 50;
 /// Most authors listed per paper (the kernel lists at most 10).
 pub const SOURCE_AUTHORS_CAP: usize = 10;
+/// Most people listed per agent (the kernel lists at most 10).
+pub const SOURCE_PEOPLE_CAP: usize = 10;
 /// Longest web domain kept (a DNS name's limit).
 const DOMAIN_CHARS: usize = 253;
 
@@ -54,6 +63,8 @@ pub const SOURCES_UNSUPPORTED: &str = "This EpiGraph API cannot list sources yet
 /// Shown when the API timed a page out.
 pub const SOURCES_NARROW: &str =
     "Listing every source took too long. Pick a theme to list its sources.";
+/// Shown when the API timed a theme's page out.
+pub const SOURCES_SLOW: &str = "Listing this theme's sources took too long. Try again in a moment.";
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/bff/atlas/sources", get(sources))
@@ -61,6 +72,7 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Deserialize, Default)]
 struct SourcesParams {
+    map: Option<String>,
     theme_id: Option<String>,
     kind: Option<String>,
     after: Option<String>,
@@ -73,6 +85,13 @@ struct AuthorOut {
     name: Option<String>,
     /// An ingester's word awaiting the person's countersignature.
     pending_countersign: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct PersonOut {
+    id: Uuid,
+    name: Option<String>,
+    href: String,
 }
 
 /// One source, tagged by `kind`.
@@ -93,6 +112,13 @@ enum SourceOut {
         name: Option<String>,
         href: String,
         claim_count: i64,
+        /// The people the agent filed these claims for; absent when the API
+        /// did not look them up.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        people: Option<Vec<PersonOut>>,
+        /// There may be more people than are listed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        people_truncated: Option<bool>,
     },
     Web {
         domain: String,
@@ -102,12 +128,16 @@ enum SourceOut {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 struct SourcesBody {
-    /// The theme asked for, labelled from the viewer's own directory.
+    /// The theme asked for, labelled from the viewer's own directory (no
+    /// label with a map).
     theme: Option<ThemeRef>,
     kind: Option<&'static str>,
     sources: Vec<SourceOut>,
     /// Pass back as `after` for the next page; `null` on the last.
     next: Option<String>,
+    /// The API could not look the agents' people up in time; absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    people_unavailable: bool,
 }
 
 /// `kind`: one of [`SOURCE_KINDS`], lower-cased; blank is absent.
@@ -186,11 +216,26 @@ fn source_out(s: &SourceEntry, links: &Links) -> Option<SourceOut> {
             id,
             display_name,
             claim_count,
+            people,
+            people_truncated,
         } => SourceOut::Agent {
             id: *id,
             name: name_of(display_name.as_deref()),
             href: links.agent(*id),
             claim_count: (*claim_count).max(0),
+            people: people.as_ref().map(|all| {
+                all.iter()
+                    .take(SOURCE_PEOPLE_CAP)
+                    .map(|p| PersonOut {
+                        id: p.id,
+                        name: name_of(p.display_name.as_deref()),
+                        href: links.agent(p.id),
+                    })
+                    .collect()
+            }),
+            people_truncated: people
+                .as_ref()
+                .map(|all| *people_truncated || all.len() > SOURCE_PEOPLE_CAP),
         },
         SourceEntry::Web {
             domain,
@@ -208,7 +253,13 @@ async fn sources(
     user: SignedIn,
     Query(p): Query<SourcesParams>,
 ) -> Result<Response, AppError> {
+    let map = parse_map(p.map.as_deref())?;
     let theme_id = parse_uuid_param(p.theme_id.as_deref(), "theme_id")?;
+    let on_map = match (map, theme_id) {
+        (Some(m), Some(t)) => Some((m, t)),
+        (Some(_), None) => return Err(bad("theme_id")),
+        (None, _) => None,
+    };
     let kind = parse_kind(p.kind.as_deref())?;
     let after = opaque_cursor(p.after.as_deref(), "after")?;
     let limit = parse_limit(p.limit.as_deref(), SOURCES_DEFAULT, SOURCES_PAGE_RANGE.1)?;
@@ -220,13 +271,20 @@ async fn sources(
         after,
         limit,
     };
-    let (res, dir) = tokio::join!(api.sources_overview(&q), async {
-        match theme_id {
-            Some(_) => theme_directory(&state, &user).await.map(Some),
-            None => Ok(None),
-        }
-    });
+    let (res, dir) = match on_map {
+        Some((m, t)) => (api.atlas_map_theme_sources(m, t, &q).await, Ok(None)),
+        None => tokio::join!(api.sources_overview(&q), async {
+            match theme_id {
+                Some(_) => theme_directory(&state, &user).await.map(Some),
+                None => Ok(None),
+            }
+        }),
+    };
     let body = res.map_err(|e| match e {
+        UpstreamError::Server { status: 503, .. } if theme_id.is_some() => {
+            AppError::Degraded(SOURCES_SLOW.into())
+        }
+        e if on_map.is_some() => map_view_err(e, after.is_some()),
         UpstreamError::Rejected { status: 400, .. } if after.is_some() => {
             AppError::BadRequest(STALE_LINK.into())
         }
@@ -241,7 +299,10 @@ async fn sources(
     let dir = dir?;
 
     finish(&SourcesBody {
-        theme: dir.and_then(|d| theme_ref(&d, theme_id)),
+        theme: match on_map {
+            Some((_, id)) => Some(ThemeRef { id, label: None }),
+            None => dir.and_then(|d| theme_ref(&d, theme_id)),
+        },
         kind,
         sources: body
             .sources
@@ -252,6 +313,7 @@ async fn sources(
         next: body
             .next_cursor
             .filter(|c| opaque_cursor(Some(c), "after").ok().flatten().is_some()),
+        people_unavailable: body.people_unavailable,
     })
 }
 
