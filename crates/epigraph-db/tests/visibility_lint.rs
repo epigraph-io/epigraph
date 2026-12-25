@@ -4612,6 +4612,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE: the operator's one-off pass under `--apply` on the maintenance DSN, over every sealed \
          claim. It clears what `find_sealed_conn` reports and returns the same shape.",
     ),
+    (
+        "community.rs",
+        "lock_communities_of_perspective",
+        "The communities of one perspective with their member perspectives, locked for the \
+         caller's transaction. Reads and locks `community_members` (no RLS, no tenancy columns: \
+         ids only) and locks `groups` rows by id, which FORCE'd row security filters; nothing \
+         reaches a response. `submit_evidence` folds each community's belief from these ids, \
+         and reads the BBAs themselves through its viewer.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it
@@ -5699,17 +5708,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "`store_in_slot` on the evidence row's slot when one is named, the agent's unscoped key \
          otherwise (the DS evidence auto-wire, C-1). Runs no SQL of its own; same write-side \
          control.",
-    ),
-    (
-        "scoped_belief.rs",
-        "clear_community_folds_of_member",
-        "DELETE of one community's stored `ds_combined_beliefs` folds on the keys where a \
-         removed member perspective holds a live BBA, with a count of the matching rows the \
-         session can see. A cache cleanup the membership removal runs on the caller's stamped \
-         transaction; its control is the table's FORCE'd RLS (077 tenancy, 115 owner-scoped \
-         DELETE, 126 elevated refusal) against that transaction's GUCs, so it deletes only rows \
-         the caller may write and reports the rest as left. Pinned on the application role by \
-         `epigraph-api/tests/community_membership_scope_test.rs`.",
     ),
     (
         "scoped_belief.rs",

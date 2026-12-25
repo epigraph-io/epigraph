@@ -653,14 +653,14 @@ async fn store_scoped(
 /// rewrote a row that folded its BBAs: the scoped read kept serving the
 /// removed member's evidence as the community's belief.
 ///
-/// The removal now deletes, on its own stamped transaction, the community's
+/// The removal deletes, in its own statement (migration 488), the community's
 /// rows on every `(claim, frame)` where the removed perspective holds a live
 /// BBA, and nothing else:
 ///
-/// * the owner case: the caller may write the claim's group, so the row goes;
-/// * the non-owner case: the row is on a public claim of a group the caller
-///   cannot write, so row security filters it out of the DELETE; the removal
-///   still succeeds (the count is logged) and the row stays;
+/// * the owner case: the caller may write the claim's group;
+/// * the non-owner cases: the row is on a public claim of a group the caller
+///   cannot write, or on a private one it cannot read. Migration 488's trigger
+///   clears both: a row's owner does not decide whether it is stale;
 /// * a row on a key where only another member holds a BBA, the community's
 ///   mass override, and the removed perspective's OWN perspective row are
 ///   not the removed membership's folds and stay.
@@ -709,6 +709,11 @@ async fn removing_a_member_clears_the_community_folds_it_contributed_to(pool: sq
         viewer_fixture::seed_group_claim(&pool, leaver, leaver_group, "fold owned claim").await;
     // Non-owner case: a public claim of a group the leaver cannot write.
     let foreign = public_claim_of(&pool, other, other_group).await;
+    // Non-owner case: a private claim of a group the leaver cannot read.
+    let hidden =
+        viewer_fixture::seed_group_claim(&pool, other, other_group, "fold hidden claim").await;
+    // Another community's row on a key the leaver holds a BBA on.
+    let elsewhere = common::seed_community_with_member(&pool, other).await;
     // Only the remaining member holds a BBA here.
     let others_only =
         viewer_fixture::seed_group_claim(&pool, leaver, leaver_group, "fold others-only claim")
@@ -718,13 +723,22 @@ async fn removing_a_member_clears_the_community_folds_it_contributed_to(pool: sq
         viewer_fixture::seed_group_claim(&pool, leaver, leaver_group, "fold overridden claim")
             .await;
 
-    for claim in [owned, foreign, overridden] {
+    for claim in [owned, foreign, hidden, overridden] {
         store_bba(&pool, claim, frame, leaver, leaving).await;
     }
     for claim in [owned, others_only] {
         store_bba(&pool, claim, frame, other, staying).await;
     }
-    for claim in [owned, foreign, others_only] {
+    store_scoped(
+        &pool,
+        foreign,
+        frame,
+        "community",
+        elsewhere,
+        Some("Dempster"),
+    )
+    .await;
+    for claim in [owned, foreign, hidden, others_only] {
         store_scoped(
             &pool,
             claim,
@@ -762,8 +776,7 @@ async fn removing_a_member_clears_the_community_folds_it_contributed_to(pool: sq
     assert_eq!(
         status,
         axum::http::StatusCode::NO_CONTENT,
-        "the perspective's owner may leave, and a row it cannot clear must not fail the \
-         removal"
+        "the perspective's owner may leave"
     );
     let membership: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM community_members WHERE community_id = $1 AND perspective_id = $2",
@@ -783,9 +796,18 @@ async fn removing_a_member_clears_the_community_folds_it_contributed_to(pool: sq
     );
     assert_eq!(
         community_rows(&pool, foreign, frame, community).await,
+        0,
+        "a row on a claim of a group the caller cannot write counted the member too"
+    );
+    assert_eq!(
+        community_rows(&pool, hidden, frame, community).await,
+        0,
+        "and so did a row on a claim the caller cannot read"
+    );
+    assert_eq!(
+        community_rows(&pool, foreign, frame, elsewhere).await,
         1,
-        "a row on a claim of a group the caller cannot write is filtered out of the DELETE by \
-         row security (left, logged, no error)"
+        "another community's fold is not this membership's"
     );
     assert_eq!(
         community_rows(&pool, others_only, frame, community).await,
@@ -814,14 +836,12 @@ async fn removing_a_member_clears_the_community_folds_it_contributed_to(pool: sq
     );
 }
 
-/// The repo method's counts, on the application role: the caller sees both
-/// stale rows, deletes the one it may write, and is told about the other.
+/// Upkeep of a cache never keeps a membership: with every delete of a stored
+/// scoped belief failing, the removal still lands, and the row stays.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_community_fold_cleanup_reports_the_rows_it_could_not_delete(pool: sqlx::PgPool) {
+async fn a_failing_fold_cleanup_does_not_keep_the_membership(pool: sqlx::PgPool) {
     let (leaver, leaver_group) =
-        viewer_fixture::seed_agent_with_group(&pool, "fold-count-leaver").await;
-    let (other, other_group) =
-        viewer_fixture::seed_agent_with_group(&pool, "fold-count-other").await;
+        viewer_fixture::seed_agent_with_group(&pool, "fold-fail-leaver").await;
     let community = common::seed_community_with_member(&pool, leaver).await;
     let leaving: uuid::Uuid =
         sqlx::query_scalar("SELECT perspective_id FROM community_members WHERE community_id = $1")
@@ -831,7 +851,7 @@ async fn the_community_fold_cleanup_reports_the_rows_it_could_not_delete(pool: s
             .expect("the fixture's own membership");
     let frame = epigraph_db::FrameRepository::create(
         &pool,
-        &format!("fold-count-frame-{}", uuid::Uuid::new_v4()),
+        &format!("fold-fail-frame-{}", uuid::Uuid::new_v4()),
         None,
         &["h0".to_string(), "h1".to_string()],
     )
@@ -839,20 +859,18 @@ async fn the_community_fold_cleanup_reports_the_rows_it_could_not_delete(pool: s
     .expect("frame")
     .id;
     let owned =
-        viewer_fixture::seed_group_claim(&pool, leaver, leaver_group, "fold-count owned").await;
-    let foreign = public_claim_of(&pool, other, other_group).await;
-    for claim in [owned, foreign] {
-        store_bba(&pool, claim, frame, leaver, leaving).await;
-        store_scoped(
-            &pool,
-            claim,
-            frame,
-            "community",
-            community,
-            Some("Dempster"),
-        )
-        .await;
-    }
+        viewer_fixture::seed_group_claim(&pool, leaver, leaver_group, "fold-fail owned").await;
+    store_bba(&pool, owned, frame, leaver, leaving).await;
+    store_scoped(&pool, owned, frame, "community", community, None).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION fold_fail() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'injected'; END $$; \
+         CREATE TRIGGER fold_fail BEFORE DELETE ON ds_combined_beliefs \
+           FOR EACH ROW EXECUTE FUNCTION fold_fail();",
+    )
+    .execute(&pool)
+    .await
+    .expect("inject the failure");
 
     let state = app_role_state(&pool).await;
     let viewer = epigraph_db::Viewer::resolve(&pool, leaver)
@@ -860,22 +878,46 @@ async fn the_community_fold_cleanup_reports_the_rows_it_could_not_delete(pool: s
         .expect("viewer");
     let scoped = state.scoped.as_ref().expect("scoped pool");
     let mut tx = scoped.begin_as(&viewer).await.expect("stamped transaction");
-    let cleared = epigraph_db::ScopedBeliefRepository::clear_community_folds_of_member(
-        &mut *tx, community, leaving,
+    let outcome = epigraph_db::CommunityRepository::remove_member(
+        &mut *tx,
+        viewer.principal(),
+        community,
+        leaving,
     )
     .await
-    .expect("a filtered row is not an error");
+    .expect("the failed cleanup is not the removal's error");
     tx.commit().await.expect("commit");
 
+    assert_eq!(outcome, epigraph_db::MembershipOutcome::Applied);
+    let members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM community_members WHERE community_id = $1")
+            .bind(community)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(members, 0, "the membership is gone");
     assert_eq!(
-        cleared.matched, 2,
-        "both stale rows are visible to the caller"
+        community_rows(&pool, owned, frame, community).await,
+        1,
+        "CALIBRATION: the injected failure did stop the delete"
     );
-    assert_eq!(
-        cleared.deleted, 1,
-        "only the row of a group it writes is deleted"
-    );
-    assert_eq!(cleared.left(), 1, "and the other is reported as left");
-    assert_eq!(community_rows(&pool, owned, frame, community).await, 0);
-    assert_eq!(community_rows(&pool, foreign, frame, community).await, 1);
+}
+
+/// `docs/runbooks/488-undo.sql` takes the trigger and its function out, and a
+/// second run finds nothing to do.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_488_undo_removes_the_cleanup_and_can_be_repeated(pool: sqlx::PgPool) {
+    const LEFT: &str = "SELECT \
+         (SELECT count(*) FROM pg_trigger WHERE tgname = 'community_members_clear_folds') + \
+         (SELECT count(*) FROM pg_proc WHERE proname = 'epigraph_community_member_clear_folds')";
+    let before: i64 = sqlx::query_scalar(LEFT).fetch_one(&pool).await.unwrap();
+    assert_eq!(before, 2, "CALIBRATION: 488 installed both");
+    for run in ["first", "second"] {
+        sqlx::raw_sql(include_str!("../../../docs/runbooks/488-undo.sql"))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{run} run: {e}"));
+        let left: i64 = sqlx::query_scalar(LEFT).fetch_one(&pool).await.unwrap();
+        assert_eq!(left, 0, "after the {run} run");
+    }
 }

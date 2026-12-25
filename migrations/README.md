@@ -8176,6 +8176,20 @@ the commit that closes it. No block is open.
   `docs/runbooks/486-undo.sql`, in any order; it keeps the table. **Validated on throwaway databases
   only.**
 
+- **488**: `membership_removal_clears_community_folds` (backlog 8d720490, part 3). NEW trigger
+  `community_members_clear_folds` (AFTER DELETE, per row) and its body
+  `epigraph_community_member_clear_folds()`, owned by `epigraph_maintenance` and executable by nobody
+  else: when a community membership ends, the community's stored scoped beliefs
+  (`ds_combined_beliefs`) on every (claim, frame) where that perspective holds a live BBA go with
+  it, whichever group owns the claim. The community's mass override, keys only other members back,
+  and the perspective's own row stay. An error inside the cleanup is a WARNING and never keeps the
+  membership. No row is changed by the file: a row that went stale before it is not looked for.
+  Pinned by `epigraph-api/tests/community_membership_scope_test.rs` and
+  `epigraph-api/tests/scoped_beliefs_follow_their_inputs.rs`. **Deploy order:** before the binary of
+  the same change, which has no cleanup of its own; an older binary keeps working on the migrated
+  database. Undo: `docs/runbooks/488-undo.sql` (idempotent), after rolling that binary back.
+  **Validated on a throwaway database when written.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

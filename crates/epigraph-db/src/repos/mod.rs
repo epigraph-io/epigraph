@@ -348,7 +348,7 @@ pub use run::{
     CreatedRun, NewRun, RevisedRun, RunFields, RunRecording, RunRepository, RunRevision, RunRow,
     RUN_KINDS,
 };
-pub use scoped_belief::{CommunityFoldsCleared, ScopedBeliefRepository};
+pub use scoped_belief::ScopedBeliefRepository;
 pub use semantic_link::SemanticLinkRepository;
 pub use sheaf::{ClaimNeighborBetpRow, EpistemicEdgePairRow, SheafRepository};
 pub use sources::{
