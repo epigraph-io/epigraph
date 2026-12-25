@@ -815,6 +815,16 @@ async fn restore_126_tables(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("the 456 undo applies next");
+    // 482 re-states 413's edge tenancy and 455's publicize, so its undo runs
+    // before theirs (its runbook's ORDER note).
+    let undo_482 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/482-undo.sql"),
+    )
+    .expect("482-undo.sql");
+    sqlx::raw_sql(&undo_482)
+        .execute(pool)
+        .await
+        .expect("the 482 undo applies at head");
     // 455 re-states 430's share, 413's publicize and 396's narrow, so its undo
     // runs before theirs (its runbook's ORDER note).
     let undo_455 = std::fs::read_to_string(

@@ -1802,6 +1802,8 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// and names the columns 405's drops, so its runbook goes before all three.
 /// 476 re-states 406's paper step and asks 475's principal rule, so its
 /// runbook goes first of all.
+/// 482 re-states 413's edge tenancy and 455's publicize, so its runbook goes
+/// before both.
 ///
 /// Each runbook is named by its full literal path: the CI shard planner maps
 /// a literal path to the file it names, and a bare directory literal would
@@ -1809,6 +1811,7 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
         "../../docs/runbooks/484-undo.sql",
+        "../../docs/runbooks/482-undo.sql",
         "../../docs/runbooks/479-undo.sql",
         "../../docs/runbooks/476-undo.sql",
         "../../docs/runbooks/456-undo.sql",

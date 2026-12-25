@@ -655,17 +655,18 @@ async fn a_publicize_selection_stops_at_a_claim_the_caller_does_not_administer(p
 ///
 /// Carol administers team CT and owns two public claims, P and Q, with an
 /// edge P -> Q her personal group wrote and owns, and evidence on P. Eve
-/// administers only her team ET, where her private M supports P; Carol's
-/// personal group wrote that edge too, so once M is public the edge is
-/// owned by Carol's personal group.
+/// administers only her team ET, where her private M supports P and P
+/// contradicts M; Carol's personal group wrote those edges too. Once M is public
+/// each belongs to its source claim's group (migration 482): M -> P to ET, and
+/// P -> M to CT.
 ///
 /// Eve dry-runs `publicize_claims` on P by id, then by a selection rooted at
 /// P: both are no-ops (P and Q are already public) and the answer names
 /// neither CT nor Carol's group, and reports no effects. Eve then dry-runs a
 /// selection rooted at M: the plan walks M, P and Q, the effects cover only
-/// M (P's evidence and the P -> Q edge are not reported), and the M -> P
-/// edge is reported widened with its new owner withheld. The act then does
-/// exactly that.
+/// M (P's evidence and the P -> Q edge are not reported), and both edges
+/// between M and P are reported widened, P -> M with its new owner withheld.
+/// The act then does exactly that.
 ///
 /// Verified to fail on the code before the fix (the trial reported P's
 /// evidence and its group) and with only the group redaction removed (the
@@ -684,15 +685,16 @@ async fn a_dry_run_names_no_group_the_caller_is_not_in(pool: PgPool) {
     let m = claim(&pool, eve, et, "group", "eve's claim under carol's").await;
     let pq = edge(&pool, p, q, "decomposes_to").await;
     let mp = edge(&pool, m, p, "supports").await;
+    let pm = edge(&pool, p, m, "contradicts").await;
     fixture::seed_evidence(&pool, p, "observation").await;
-    // Carol's personal group wrote both edges (120's author record); the
-    // public P -> Q is hers.
+    // Carol's personal group wrote the edges (120's author record); the
+    // public P -> Q, written before 482, is hers.
     sqlx::query(
         "UPDATE edges SET writer_group_id = $2, \
                 owner_group_id = CASE WHEN id = $3 THEN $2 ELSE owner_group_id END \
           WHERE id = ANY($1)",
     )
-    .bind(vec![pq, mp])
+    .bind(vec![pq, mp, pm])
     .bind(carols)
     .bind(pq)
     .execute(&pool)
@@ -701,7 +703,7 @@ async fn a_dry_run_names_no_group_the_caller_is_not_in(pool: PgPool) {
     let stored: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
         "SELECT id, visibility::text, owner_group_id FROM edges WHERE id = ANY($1) ORDER BY id",
     )
-    .bind(vec![pq, mp])
+    .bind(vec![pq, mp, pm])
     .fetch_all(&pool)
     .await
     .expect("edges");
@@ -769,17 +771,26 @@ async fn a_dry_run_names_no_group_the_caller_is_not_in(pool: PgPool) {
     assert_eq!(ids(&body["plan"]["claims"]), set(&[m, p, q]), "{body}");
     names_none(&body);
     let effects = &body["plan"]["effects"];
-    assert_eq!(edge_ids(&effects["edges_widened"]), set(&[mp]), "{body}");
-    assert_eq!(effects["edges_kept"], serde_json::json!([]), "{body}");
-    let widened = &effects["edges_widened"][0];
     assert_eq!(
-        widened["before"]["owner_group_id"],
-        et.to_string(),
+        edge_ids(&effects["edges_widened"]),
+        set(&[mp, pm]),
         "{body}"
     );
-    assert_eq!(widened["after"]["visibility"], "public", "{body}");
-    assert_eq!(widened["after"]["owner_group_withheld"], true, "{body}");
-    assert!(widened["after"]["owner_group_id"].is_null(), "{body}");
+    assert_eq!(effects["edges_kept"], serde_json::json!([]), "{body}");
+    for widened in effects["edges_widened"].as_array().expect("array") {
+        assert_eq!(
+            widened["before"]["owner_group_id"],
+            et.to_string(),
+            "{body}"
+        );
+        assert_eq!(widened["after"]["visibility"], "public", "{body}");
+        if widened["edge_id"] == pm.to_string() {
+            assert_eq!(widened["after"]["owner_group_withheld"], true, "{body}");
+            assert!(widened["after"]["owner_group_id"].is_null(), "{body}");
+        } else {
+            assert_eq!(widened["after"]["owner_group_id"], et.to_string(), "{body}");
+        }
+    }
     assert_eq!(effects["evidence_moved"], 0, "{body}");
     assert_eq!(effects["evidence_kept"], serde_json::json!([]), "{body}");
     let prediction = predicted(effects);

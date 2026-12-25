@@ -2447,11 +2447,11 @@ pub async fn resolve_backlog_item(
         // direction. This direction is a precondition for a future fix, not the
         // fix itself.
         //
-        // TENANCY. 070's trigger owns the edge by its endpoints: world-owned
-        // when both are public (the resolution claim is public), otherwise the
-        // private basis's group. A private basis is readable here only if it is
-        // this agent's own (the viewer check above), so its edge lands in a group
-        // this stamp can write.
+        // TENANCY. The trigger owns the edge by its endpoints: when both are
+        // public, the group that owns the basis (the source end, migration
+        // 482), otherwise the private endpoint's group. So a public basis of a
+        // group this agent does not write for is refused (`LNK01`) and the
+        // whole resolution rolls back.
         // Attested at INSERT by this server's key (R-49/R-50); a dedup hit
         // returns the existing edge unchanged.
         let (row, _was_created) = epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
@@ -2471,6 +2471,11 @@ pub async fn resolve_backlog_item(
         )
         .await
         .map_err(|e| {
+            // The basis is a public claim of a group this agent does not write
+            // for (`LNK01`): a denial, with the database's coded words.
+            if e.is_source_claim_link_refusal() {
+                return crate::errors::db_caller_error(e);
+            }
             crate::errors::internal_error_logged(
                 format!(
                     "resolve_backlog_item: could not record basis {basis_uuid}. Nothing was \

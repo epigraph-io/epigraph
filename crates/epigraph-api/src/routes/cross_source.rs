@@ -658,6 +658,11 @@ pub async fn decide_candidate(
             // retirement cannot slip between the status flip and the edge
             // INSERT, and a matcher re-score of the verdict `relationship` was
             // resolved from refuses the promote instead of inverting it.
+            //
+            // The transaction is stamped with the caller: the edge belongs to
+            // the group that owns its source claim (migration 482), so the
+            // database refuses a decider who does not write for that group
+            // (`LNK01`, 403) and the candidate stays `pending`.
             let props = serde_json::json!({
                 "candidate_id": id,
                 "score": row.score,
@@ -677,6 +682,11 @@ pub async fn decide_candidate(
             )
             .await
             .map_err(|e| {
+                // Migration 482's coded refusal (`LNK01`, 403): the source claim's
+                // group owns the edge and the decider does not write for it.
+                if epigraph_db::refusal_codes::route_code(&e).is_some() {
+                    return ApiError::from(e);
+                }
                 // A pair with a group-private side, and a caller who reads both
                 // claims but does not write for the group that owns the edge:
                 // row security refuses the edge, and the flip goes with it.

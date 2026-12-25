@@ -1495,6 +1495,139 @@ async fn a_writable_parent_with_a_hidden_decomposition_is_not_decomposed_again(p
     drop_login(&pool, &app_role).await;
 }
 
+/// Migration 482: a link from a public claim is written by the group that owns
+/// it, so an `--as-agent` run leaves another group's public parent alone
+/// before any model call: selection counts it, a write run naming it skips it
+/// with its reason, an `--apply-plan` line for it is refused, nothing is
+/// POSTed and no edge is written. A world-owned parent is still selected.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_parent_another_group_owns_is_left_alone(pool: PgPool) {
+    let (app_role, app_url) = create_login(&pool, "epigraph_app").await;
+    let (acting, _) = viewer_fixture::seed_agent_with_group(&pool, "decomp-482-acting").await;
+    let (author, author_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "decomp-482-author").await;
+    let f_text = "Foreign parent F has a first part. Foreign parent F also has a second part.";
+    let f = seed_owned_public_claim(&pool, author, author_group, f_text).await;
+    let w = viewer_fixture::seed_public_claim(
+        &pool,
+        author,
+        "World parent W has a first part. World parent W also has a second part.",
+    )
+    .await;
+    let acting_s = acting.to_string();
+
+    let scan = run(
+        &app_url,
+        &[
+            "--as-agent",
+            acting_s.as_str(),
+            "--dry-run",
+            "--priority",
+            "oldest",
+            "--limit",
+            "10000",
+        ],
+        &[],
+    )
+    .ok();
+    assert!(!scan.listed().contains(&f), "{}", scan.stderr);
+    assert!(scan.listed().contains(&w), "{}", scan.stderr);
+    assert_eq!(
+        scan.selection_count("skipped_parent_not_written"),
+        1,
+        "{}",
+        scan.stderr
+    );
+
+    let api = MockServer::start().await;
+    mount_whoami(&api, acting).await;
+    let api_uri = api.uri();
+    let atoms = serde_json::json!([
+        "Foreign parent F has a first part.",
+        "Foreign parent F also has a second part."
+    ]);
+    let fixture = temp_path("fixture-482", "json");
+    std::fs::write(
+        &fixture,
+        serde_json::json!({ f_text: {"atoms": atoms, "generality": [0, 0]} }).to_string(),
+    )
+    .unwrap();
+    let ids = temp_path("ids-482", "txt");
+    std::fs::write(&ids, format!("{f}\n")).unwrap();
+    let plan = temp_path("plan-482", "jsonl");
+    std::fs::write(
+        &plan,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "kind": "decomposition",
+                "claim_id": f,
+                "agent_id": author,
+                "content": f_text,
+                "atoms": atoms,
+                "generality": [0, 0],
+                "model": "fixture",
+            })
+        ),
+    )
+    .unwrap();
+    let env = [
+        ("EPIGRAPH_API", api_uri.as_str()),
+        ("EPIGRAPH_TOKEN", "decomp-test-token"),
+        ("DECOMPOSE_FIXTURE_PATH", s(&fixture)),
+    ];
+    let named = run(
+        &app_url,
+        &[
+            "--as-agent",
+            acting_s.as_str(),
+            "--provider",
+            "fixture",
+            "--ids-file",
+            s(&ids),
+        ],
+        &env,
+    );
+    assert!(
+        named.stderr.contains(&format!(
+            "SKIP {f} (named in --ids-file): owned by a group this session does not write (LNK01)"
+        )),
+        "{}",
+        named.stderr
+    );
+    let applied = run(
+        &app_url,
+        &["--as-agent", acting_s.as_str(), "--apply-plan", s(&plan)],
+        &env,
+    );
+    assert_eq!(applied.code, Some(1), "{}", applied.stderr);
+    assert!(
+        applied
+            .stderr
+            .contains(&format!("REFUSED {f}: ParentNotWritten")),
+        "{}",
+        applied.stderr
+    );
+    let posted = api
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .count();
+    assert_eq!(posted, 0, "no atom of F is POSTed");
+    let edges: i64 = sqlx::query_scalar("SELECT count(*) FROM edges WHERE source_id = $1")
+        .bind(f)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(edges, 0);
+    for f in [&fixture, &ids, &plan] {
+        std::fs::remove_file(f).ok();
+    }
+    drop_login(&pool, &app_role).await;
+}
+
 /// DONE (2) of backlog 7200fafd, on the application login: P (public, the
 /// agent writes it) has a `decomposes_to` edge to the PUBLIC atom A1 that is
 /// private to another group, so row security hides the edge. A

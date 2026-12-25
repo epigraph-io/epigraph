@@ -50,7 +50,7 @@ pub use walk::{
     refuse_out_of_range_confidences, refuse_unresolved_relationship_paths, resolve_doi, spine_walk,
     stamp_privileged_ingest, unreadable_workflow, AuthorCandidate, FactorStep, IngestAuthorReport,
     IngestDocumentResponse, IngestDocumentSpineResponse, IngestHost, IngestLevels, IngestTenancy,
-    RefusedRootAttach, ReplacedAuthor, SourceDigestMismatch, DS_BATCH,
+    RefusedRootAttach, RefusedSourceLink, ReplacedAuthor, SourceDigestMismatch, DS_BATCH,
 };
 
 // ────────────────────────────────────────────────────────────────────────────

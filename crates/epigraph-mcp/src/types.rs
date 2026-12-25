@@ -2162,7 +2162,7 @@ pub use epigraph_service::ingest::{IngestDocumentInlineParams, IngestDocumentSpi
 // (backlog 15f37caf).
 pub use epigraph_service::ingest::{
     AuthorCandidate, IngestAuthorReport, IngestDocumentResponse, IngestDocumentSpineResponse,
-    RefusedRootAttach, ReplacedAuthor, SourceDigestMismatch,
+    RefusedRootAttach, RefusedSourceLink, ReplacedAuthor, SourceDigestMismatch,
 };
 
 // `structure_source`'s parameters: defined in the service crate with the core
@@ -2234,9 +2234,9 @@ pub struct LinkHierarchicalResponse {
     pub created: bool,
     /// Whether this server's writing session owns the returned edge (its owner
     /// or co-owner is in the session's writable set), and so may patch,
-    /// retract or delete it. `false` on a re-assertion of another writer's edge
-    /// (operator decision D8: an edge between two public claims is its
-    /// writer's).
+    /// retract or delete it. `false` on a re-assertion of another group's edge
+    /// (an edge between two public claims belongs to the group that owns its
+    /// source claim).
     pub owned_by_caller: bool,
 }
 

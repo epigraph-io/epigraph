@@ -322,11 +322,11 @@ pub(crate) async fn insert_attested_conn(
 }
 
 /// The audited admin act a caller admitted through the workflow gate's
-/// `claims:admin` arm passes to migration 414's plan membership definer: the
-/// token's client record and the token's id. The definer re-checks the client
-/// record's live grant (migration 111's predicate, as 237's admin definer
-/// does); the token's scope is checked by the request path, which the
-/// database cannot see.
+/// `claims:admin` arm passes to migration 414's plan membership definer and to
+/// 482's plan link definer: the token's client record and the token's id. Each
+/// re-checks the client record's live grant (migration 111's predicate, as
+/// 237's admin definer does); the token's scope is checked by the request
+/// path, which the database cannot see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanMemberAdminAct {
     pub client_id: Uuid,
@@ -457,6 +457,89 @@ pub(crate) async fn insert_plan_members_by_definer_conn(
     Err(DbError::InvalidData {
         reason: "a plan membership edge the database stores does not recompute to the digest \
                  signed over it; nothing was written"
+            .to_string(),
+    })
+}
+
+/// INSERT one link between two of plan `workflow_id`'s own claims (`link`: a
+/// `claim -> claim` attestation from [`new_attestation`]) through migration
+/// 482's SECURITY DEFINER `epigraph_add_plan_claim_link`, ATTESTED AT INSERT
+/// (ruling R-50) as [`insert_plan_members_by_definer_conn`] attests: the digest
+/// and the v1 edge signature over it by `key` are computed here and bound, the
+/// stored row is recomputed, and a row the database rewrote is rolled back to
+/// its savepoint and made once more over the stored values.
+///
+/// Returns the row and whether this call wrote it; `false` is the public link
+/// already there (in force, or in any state with `any_state`).
+///
+/// # Errors
+/// `DbError::QueryFailed` carrying the definer's refusal (`WFO01` / `WFO07` /
+/// `WFO09` / `LNK01` / `AGS01`, 42501; `WFO08`, 22023); `DbError::InvalidData`
+/// if a stored row twice failed to recompute to the signed digest.
+pub(crate) async fn insert_plan_claim_link_by_definer_conn(
+    conn: &mut sqlx::PgConnection,
+    key: Option<EdgeSigningKey<'_>>,
+    workflow_id: Uuid,
+    mut link: EdgeAttestation,
+    admin: Option<PlanMemberAdminAct>,
+    any_state: bool,
+) -> Result<(crate::repos::edge::EdgeRow, bool), DbError> {
+    use sqlx::Acquire;
+    for _attempt in 0..2 {
+        let digest = edge_attestation_digest(&link)?;
+        let mut sp = conn.begin().await?;
+        let row = sqlx::query(
+            "SELECT out_id, out_properties, out_valid_from, out_valid_to, out_created_at, \
+                    out_created \
+               FROM public.epigraph_add_plan_claim_link($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+                                                        $10, $11, $12, $13)",
+        )
+        .bind(workflow_id)
+        .bind(link.source_id)
+        .bind(link.target_id)
+        .bind(&link.relationship)
+        .bind(&link.properties)
+        .bind(link.id)
+        .bind(link.created_at)
+        .bind(key.map(|_| digest.to_vec()))
+        .bind(key.map(|k| k.signer.sign_entity(SignedEntity::Edge, &digest).to_vec()))
+        .bind(key.map(|k| k.signer_id))
+        .bind(admin.map(|x| x.client_id))
+        .bind(admin.map(|x| x.token_jti))
+        .bind(any_state)
+        .fetch_one(&mut *sp)
+        .await?;
+        let created: bool = row.get("out_created");
+        let stored = EdgeAttestation {
+            id: row.get("out_id"),
+            properties: row.get("out_properties"),
+            valid_from: row.get("out_valid_from"),
+            created_at: row.get("out_created_at"),
+            ..link
+        };
+        if !created || key.is_none() || edge_attestation_digest(&stored)? == digest {
+            sp.commit().await?;
+            return Ok((
+                crate::repos::edge::EdgeRow {
+                    id: stored.id,
+                    source_id: stored.source_id,
+                    source_type: stored.source_type,
+                    target_id: stored.target_id,
+                    target_type: stored.target_type,
+                    relationship: stored.relationship,
+                    properties: stored.properties,
+                    valid_from: stored.valid_from,
+                    valid_to: row.get("out_valid_to"),
+                },
+                created,
+            ));
+        }
+        sp.rollback().await?;
+        link = stored;
+    }
+    Err(DbError::InvalidData {
+        reason: "a plan link the database stores does not recompute to the digest signed over \
+                 it; nothing was written"
             .to_string(),
     })
 }

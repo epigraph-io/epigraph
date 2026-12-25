@@ -1,0 +1,277 @@
+//! The REST workflow edits under migration 482 (backlog 63018764):
+//! `POST /api/v1/workflows/steps` inserts a step between two others wherever
+//! the plan gate admits the caller, whichever group owns the link the insert
+//! replaces, and a link the rule refuses is a 403 carrying `LNK01`, never a
+//! 500.
+//!
+//! The router runs on an `epigraph_app` `ScopedPool`. The MCP twin, with the
+//! whole matrix, is `crates/epigraph-mcp/tests/workflow_plan_links_app_role.rs`.
+#![cfg(feature = "db")]
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_db::{ScopedPool, SessionGucMode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const NAME: &str = "m482-http-plan";
+
+struct Cast {
+    pool: PgPool,
+    router: axum::Router,
+    team: Uuid,
+    outsider: Uuid,
+    /// A team writer's token, and a live `claims:admin` one whose agent writes
+    /// no team.
+    writer: String,
+    admin: String,
+}
+
+fn token(state: &AppState, client: Uuid, agent: Uuid, scopes: &[&str]) -> String {
+    state
+        .jwt_config
+        .issue_access_token(
+            client,
+            scopes.iter().map(|s| (*s).to_string()).collect(),
+            "agent",
+            None,
+            Some(agent),
+            chrono::Duration::minutes(15),
+            epigraph_auth::AccessTokenBinding::NONE,
+        )
+        .expect("mint")
+        .0
+}
+
+fn extraction(steps: &[&str], generation: u32) -> Value {
+    let steps: Vec<Value> = steps
+        .iter()
+        .map(|s| {
+            json!({"compound": s, "rationale": "r", "operations": [], "generality": [],
+                   "confidence": 0.8})
+        })
+        .collect();
+    json!({
+        "source": {"canonical_name": NAME, "goal": "Edit a team's public plan over HTTP",
+                   "generation": generation, "metadata": {}},
+        "thesis_derivation": "TopDown",
+        "phases": [{"title": "Body", "summary": "The one phase", "steps": steps}],
+        "relationships": []
+    })
+}
+
+/// A team writer has published `First`, `Second` as `NAME`, public in the team.
+async fn cast(pool: PgPool) -> Cast {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(&pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(!bypassrls, "PREMISE: row security binds epigraph_app");
+    let scoped = ScopedPool::connect_downgraded_for_tests(
+        &fixture::database_url_for(&pool).await,
+        SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    state
+        .load_entity_type_cache()
+        .await
+        .expect("load the entity-type cache");
+    let (lead, _) = fixture::seed_human_operator(&pool, "m482-http-lead").await;
+    let (writer, _) = fixture::seed_human_operator(&pool, "m482-http-writer").await;
+    let (outsider, _) = fixture::seed_human_operator(&pool, "m482-http-outsider").await;
+    let (z, _) = fixture::seed_human_operator(&pool, "m482-http-admin").await;
+    let team = fixture::verb_team_group(&pool, "m482 http plan team", lead).await;
+    fixture::verb_team_group_add(&pool, team, writer, "writer").await;
+    let client = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, agent_id) \
+         VALUES ($1, 'm482-' || $1::text, 'm482 admin', 'human', ARRAY['claims:admin'], \
+                 ARRAY['claims:admin'], 'active', $2)",
+    )
+    .bind(client)
+    .bind(z)
+    .execute(&pool)
+    .await
+    .expect("the admin's client record");
+    let write = ["claims:read", "claims:write", "edges:write"];
+    let admin = ["claims:read", "claims:write", "edges:write", "claims:admin"];
+    let c = Cast {
+        router: epigraph_api::routes::create_router(state.clone()),
+        writer: token(&state, Uuid::new_v4(), writer, &write),
+        admin: token(&state, client, z, &admin),
+        pool,
+        team,
+        outsider,
+    };
+    let mut plan = extraction(&["First", "Second"], 0);
+    plan["tenancy"] = json!({"visibility": "public", "owner_group_id": team});
+    let (status, body) = c.post("/api/v1/workflows/ingest", &c.writer, &plan).await;
+    assert_eq!(status, StatusCode::OK, "PREMISE: the team's plan: {body}");
+    c
+}
+
+impl Cast {
+    async fn post(&self, uri: &str, token: &str, body: &Value) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        let resp = self.router.clone().oneshot(req).await.expect("router");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn step(&self, token: &str, text: &str, position: Option<u32>) -> (StatusCode, String) {
+        let mut body = json!({"canonical_name": NAME, "step_text": text});
+        if let Some(p) = position {
+            body["position"] = json!(p);
+        }
+        self.post("/api/v1/workflows/steps", token, &body).await
+    }
+
+    async fn stepped(&self, token: &str, text: &str, position: Option<u32>) {
+        let (status, body) = self.step(token, text, position).await;
+        assert_eq!(status, StatusCode::OK, "{text}: {body}");
+    }
+
+    /// Every `step_follows` link, `source > target`, sorted.
+    async fn chain(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT s.content || ' > ' || t.content FROM edges e \
+               JOIN claims s ON s.id = e.source_id JOIN claims t ON t.id = e.target_id \
+              WHERE e.relationship = 'step_follows' ORDER BY 1",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .expect("the chain")
+    }
+
+    /// `(arm, source content)` of each removal 482's definer recorded.
+    async fn removals(&self) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT ev.details->>'arm', s.content FROM security_events ev \
+               JOIN claims s ON s.id = (ev.details->>'source_claim_id')::uuid \
+              WHERE ev.event_type = 'workflows.plan_step_link_remove' ORDER BY ev.created_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .expect("removals")
+    }
+
+    async fn rows(&self) -> (i64, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM claims), (SELECT count(*) FROM edges), \
+                    (SELECT count(*) FROM workflows), \
+                    (SELECT count(*) FROM security_events WHERE event_type LIKE 'workflows.plan%')",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .expect("rows")
+    }
+}
+
+fn removal(arm: &str, after: &str) -> (String, String) {
+    (arm.to_string(), after.to_string())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_team_writer_inserts_after_a_step_another_group_owns(pool: PgPool) {
+    let c = cast(pool).await;
+    c.stepped(&c.admin, "X", None).await;
+    c.stepped(&c.writer, "Y", None).await;
+    c.stepped(&c.writer, "Between", Some(3)).await;
+    assert_eq!(
+        c.chain().await,
+        ["Between > Y", "First > Second", "Second > X", "X > Between"]
+    );
+    assert_eq!(c.removals().await, [removal("owner_group_writer", "X")]);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_admin_arm_inserts_after_a_team_step(pool: PgPool) {
+    let c = cast(pool).await;
+    c.stepped(&c.admin, "X", None).await;
+    c.stepped(&c.admin, "Between", Some(2)).await;
+    assert_eq!(
+        c.chain().await,
+        ["Between > X", "First > Second", "Second > Between"]
+    );
+    assert_eq!(c.removals().await, [removal("admin", "Second")]);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_admin_arm_inserts_in_its_own_new_generation(pool: PgPool) {
+    let c = cast(pool).await;
+    let (status, body) = c
+        .post(
+            "/api/v1/workflows/ingest",
+            &c.admin,
+            &extraction(&["First", "Second", "Third"], 1),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the admin's generation: {body}");
+    c.stepped(&c.admin, "Between", Some(2)).await;
+    assert_eq!(
+        c.chain().await,
+        ["Between > Third", "First > Second", "Second > Between"]
+    );
+    let removals = c.removals().await;
+    assert_eq!(removals.len(), 1, "{removals:?}");
+    assert_eq!(removals[0].1, "Second");
+}
+
+/// A step another workflow executes too is not the plan's own: a team writer's
+/// link from it, by `add_step` or by a new generation, is a 403 with `LNK01`,
+/// nothing written, and names no group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_the_rule_refuses_is_a_403_with_its_code(pool: PgPool) {
+    let c = cast(pool).await;
+    c.stepped(&c.admin, "X", None).await;
+    sqlx::query(
+        "WITH other AS ( \
+             INSERT INTO workflows (id, canonical_name, generation, goal, metadata, visibility, \
+                                    owner_group_id) \
+             SELECT gen_random_uuid(), 'm482-http-other', 0, 'other', '{}'::jsonb, 'public', g.id \
+               FROM groups g WHERE g.kind = 'personal' AND g.created_by_agent_id = $1 \
+             RETURNING id) \
+         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         SELECT other.id, 'workflow', c.id, 'claim', 'executes', '{\"level\": 2}'::jsonb \
+           FROM other, claims c WHERE c.content = 'X'",
+    )
+    .bind(c.outsider)
+    .execute(&c.pool)
+    .await
+    .expect("another workflow executes X");
+    let before = c.rows().await;
+    let appended = c.step(&c.writer, "Y", None).await;
+    let generation = c
+        .post(
+            "/api/v1/workflows/ingest",
+            &c.writer,
+            &extraction(&["First", "Second", "X", "Y"], 1),
+        )
+        .await;
+    for (what, (status, body)) in [("add_step", appended), ("ingest", generation)] {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+        assert!(body.contains("LNK01"), "{what}: {body}");
+        assert!(!body.contains(&c.team.to_string()), "{what}: {body}");
+        assert_eq!(c.rows().await, before, "{what}: nothing written");
+    }
+}

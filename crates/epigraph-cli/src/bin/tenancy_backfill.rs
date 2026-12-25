@@ -2356,6 +2356,16 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // exists for, and its audit row is attributed to the principal (admitted
     // either way). The owner is load-bearing.
     ("epigraph_add_plan_member", 414),
+    // 482, a workflow edit's link out of a plan claim another group owns.
+    // Fails CLOSED under a non-member owner as 414's does: its INSERT of an
+    // edge owned by the source claim's group is refused by `edges_tenancy`'s
+    // WITH CHECK for exactly the callers it exists for. The owner is
+    // load-bearing.
+    ("epigraph_add_plan_claim_link", 482),
+    // 482, its twin for the `step_follows` link a mid-chain `add_step` takes
+    // out. Under a non-member owner its DELETE matches nothing and it answers
+    // `WFO09`, so every such edit is refused. The owner is load-bearing.
+    ("epigraph_remove_plan_step_link", 482),
     // 268 (backlog bedd59b7 / 24a9f4fa), the content-free, paged prompt-history
     // read behind 161's gate, for the GET /api/v1/agents/:id/prompt-history
     // listing. It reads the FORCEd `agent_prompt_snapshots` and
@@ -2449,6 +2459,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // EXECUTE-grant reason as 120's scope: the tenancy trigger and the
     // publicize definer (maintenance-owned) call it.
     ("epigraph_edge_source_owned", 413),
+    // 482, a claim-to-claim edge owned by its source claim's group: an
+    // IMMUTABLE SQL function, registered for 413's reason (the same two
+    // maintenance-owned callers, and the privatization re-meet).
+    ("epigraph_edge_claim_source_owner", 482),
     // 122, operator binding. The four reads fail OPEN in the dangerous
     // direction under a non-member owner, which is why they are registered:
     // `operator_links` is FORCEd and admits only a definer frame, so an
@@ -4257,6 +4271,12 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_edge_source_owned(text, text)",
         false,
     ),
+    // 482: the source claim's owner of a claim-to-claim edge, read as 413's is.
+    (
+        "epigraph_edge_claim_source_owner",
+        "public.epigraph_edge_claim_source_owner(text, text, uuid)",
+        false,
+    ),
     (
         "epigraph_operator_actor",
         "public.epigraph_operator_actor(uuid)",
@@ -5113,6 +5133,20 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_add_plan_member",
         "public.epigraph_add_plan_member(uuid, uuid[], jsonb[], uuid[], \
          timestamp with time zone[], bytea[], bytea[], uuid, uuid, uuid, boolean)",
+        true,
+    ),
+    // 482: the same callers, for a link out of a plan claim they do not write
+    // for; without the grant every such workflow edit is 42501.
+    (
+        "epigraph_add_plan_claim_link",
+        "public.epigraph_add_plan_claim_link(uuid, uuid, uuid, text, jsonb, uuid, \
+         timestamp with time zone, bytea, bytea, uuid, uuid, uuid, boolean)",
+        true,
+    ),
+    // 482: and for the link such an edit takes out.
+    (
+        "epigraph_remove_plan_step_link",
+        "public.epigraph_remove_plan_step_link(uuid, uuid, uuid, uuid, uuid)",
         true,
     ),
     // 255: setting a paper's licence is a maintenance act; an app grant
@@ -6458,9 +6492,10 @@ mod definer_register_tests {
     /// reason: a later redefinition as `SECURITY DEFINER` fails it, and the
     /// function must then be registered with its stake.
     ///
-    /// (`epigraph_edge_writer_scope`, 120, and `epigraph_edge_source_owned`,
-    /// 413, are also invoker bodies but ARE registered, for the EXECUTE-grant
-    /// reason their register entries give.)
+    /// (`epigraph_edge_writer_scope`, 120, `epigraph_edge_source_owned`, 413,
+    /// and `epigraph_edge_claim_source_owner`, 482, are also invoker bodies but
+    /// ARE registered, for the EXECUTE-grant reason their register entries
+    /// give.)
     const INVOKER_EXEMPT: &[&str] = &[
         // 114: the privileged-session predicate, read as the caller (or the
         // maintenance owner of a calling definer), which is its purpose.
