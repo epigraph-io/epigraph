@@ -17,6 +17,7 @@
 //! * an end the importer cannot read answers like one that does not exist;
 //! * a link or document already stored without the identity is reported, never
 //!   doubled;
+//! * a changed link never leaves its old edge in force;
 //! * imports of one identity wait for each other, and two sources declaring
 //!   their identities on one claim at once both keep them.
 
@@ -659,7 +660,10 @@ async fn an_edge_import_writes_only_a_statement_link_in_the_named_group(pool: Pg
         to.edge(&id, (b, "CONTRADICTS", a), None)
             .await
             .expect("report"),
-        ExternalEdgeImport::Undeclared { edge_id: plain }
+        ExternalEdgeImport::Undeclared {
+            edge_id: plain,
+            retracted: None
+        }
     );
 
     for (what, link, properties) in [
@@ -1072,4 +1076,101 @@ async fn imports_of_one_identity_wait_for_each_other(pool: PgPool) {
         matches!(second, Ok(ExternalPaperImport::Unchanged { paper_id: p }) if p == paper_id),
         "{second:?}"
     );
+}
+
+async fn in_force(pool: &PgPool, edge: Uuid) -> bool {
+    sqlx::query_scalar("SELECT valid_to IS NULL FROM edges WHERE id = $1")
+        .bind(edge)
+        .fetch_one(pool)
+        .await
+        .expect("edge")
+}
+
+/// The link the source now states is already in force as another edge: the
+/// identity's old edge is retracted all the same, once, and named.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_changed_link_never_leaves_its_old_edge_in_force(pool: PgPool) {
+    let to = Importer::new(&pool, "k9stale").await;
+    let a = fixture::seed_group_claim(&pool, to.agent, to.group, "end a").await;
+    let b = fixture::seed_group_claim(&pool, to.agent, to.group, "end b").await;
+    let other = fixture::seed_edge(&pool, a, b).await;
+    let id = ext("nanopub", "RAstale", None);
+    let ExternalEdgeImport::Inserted { edge_id: refuting } =
+        to.edge(&id, (a, "refutes", b), None).await.expect("insert")
+    else {
+        panic!("a new identity inserts");
+    };
+    // The relationship changed to the one `other` states.
+    let link = (a, "supports", b);
+    assert_eq!(
+        to.edge(&id, link, None).await.expect("change"),
+        ExternalEdgeImport::Undeclared {
+            edge_id: other,
+            retracted: Some(refuting)
+        }
+    );
+    assert!(!in_force(&pool, refuting).await);
+    assert!(in_force(&pool, other).await);
+    let before = to.footprint().await;
+    assert_eq!(
+        to.edge(&id, link, None).await.expect("repeat"),
+        ExternalEdgeImport::Undeclared {
+            edge_id: other,
+            retracted: None
+        }
+    );
+    assert_eq!(to.footprint().await, before, "a re-import writes nothing");
+    // The other edge is withdrawn: the import states the link itself.
+    sqlx::query("UPDATE edges SET valid_to = now() WHERE id = $1")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .expect("withdraw");
+    assert!(matches!(
+        to.edge(&id, link, None).await.expect("insert"),
+        ExternalEdgeImport::Inserted { .. }
+    ));
+
+    // An end was superseded, and its successor already has the link.
+    let (one, link_id) = (ext("nanopub", "RAone", None), ext("nanopub", "RAof", None));
+    let ExternalImport::Inserted { claim_id: old, .. } =
+        to.claim(&one, "version one").await.expect("insert")
+    else {
+        panic!("a new identity inserts");
+    };
+    let ExternalEdgeImport::Inserted { edge_id: stale } = to
+        .edge(&link_id, (old, "supports", b), None)
+        .await
+        .expect("insert")
+    else {
+        panic!("a new identity inserts");
+    };
+    let ExternalImport::Superseded { new, .. } =
+        to.claim(&one, "version two").await.expect("change")
+    else {
+        panic!("changed content supersedes");
+    };
+    let present = fixture::seed_edge(&pool, new, b).await;
+    assert!(in_force(&pool, stale).await, "CALIBRATION");
+    assert_eq!(
+        to.edge(&link_id, (new, "supports", b), None)
+            .await
+            .expect("follow"),
+        ExternalEdgeImport::Undeclared {
+            edge_id: present,
+            retracted: Some(stale)
+        }
+    );
+    assert!(!in_force(&pool, stale).await);
+    let before = to.footprint().await;
+    assert_eq!(
+        to.edge(&link_id, (new, "supports", b), None)
+            .await
+            .expect("repeat"),
+        ExternalEdgeImport::Undeclared {
+            edge_id: present,
+            retracted: None
+        }
+    );
+    assert_eq!(to.footprint().await, before, "a re-import writes nothing");
 }

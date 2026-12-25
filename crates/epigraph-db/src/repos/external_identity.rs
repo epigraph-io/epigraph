@@ -234,6 +234,13 @@ pub struct EdgeImport<'a> {
 }
 
 /// What [`ExternalIdentityRepository::import_edge_conn`] did.
+///
+/// The import writes edges and nothing that follows them. The caller owes, in
+/// the same transaction: for a new edge (`Inserted`, `Superseded::new`) the
+/// compound-contradiction guard before the call, and the belief wiring and the
+/// event after it; for a retracted one (`Superseded::old`,
+/// `Undeclared::retracted`) the event and the provenance row that an edge
+/// deletion records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalEdgeImport {
     /// The identity's edge already states this: nothing written.
@@ -243,8 +250,15 @@ pub enum ExternalEdgeImport {
     /// The identity was new: `edge_id` carries it.
     Inserted { edge_id: Uuid },
     /// This link is already in force as `edge_id`, which does not declare the
-    /// identity. Nothing written: a second edge would state one fact twice.
-    Undeclared { edge_id: Uuid },
+    /// identity. No edge is written: a second one would state one fact twice.
+    /// When the identity's own edge stated something else, that edge is
+    /// `retracted`; the identity (with any other that edge declared) then has
+    /// no current record, and the next import writes nothing (`retracted` is
+    /// `None`) for as long as `edge_id` is in force.
+    Undeclared {
+        edge_id: Uuid,
+        retracted: Option<Uuid>,
+    },
 }
 
 /// One paper import: the identity and the bibliographic record as the source
@@ -564,12 +578,14 @@ impl ExternalIdentityRepository {
     /// * no current edge: the edge is created and declares the identity.
     ///
     /// When the link the source states is already in force as an edge that does
-    /// not hold the identity, nothing is written
-    /// ([`ExternalEdgeImport::Undeclared`]).
+    /// not hold the identity, no edge is written
+    /// ([`ExternalEdgeImport::Undeclared`]); an edge of the identity that
+    /// states something else is retracted all the same.
     ///
-    /// The caller owns what follows a new edge on the other link paths: the
-    /// compound-contradiction guard before, the belief wiring and the event
-    /// after. On an error it rolls its transaction back.
+    /// The caller owns what follows on the other link paths: for a new edge
+    /// the compound-contradiction guard before, the belief wiring and the
+    /// event after; for a retracted edge the event and the provenance row of
+    /// an edge deletion. On an error it rolls its transaction back.
     ///
     /// # Errors
     /// * [`DbError::NotFound`] for an end `viewer` may not read, exactly as for
@@ -659,24 +675,8 @@ impl ExternalIdentityRepository {
         let in_force: Option<Uuid> = sqlx::query_scalar(&format!(
             "-- VISIBILITY-EXEMPT: WRITE path, the dedup probe of the edge writers.\n\
              SELECT e.id FROM edges e \
-              WHERE ((e.source_id = $1 AND e.target_id = $2) \
-                     OR ($3 AND e.source_id = $2 AND e.target_id = $1)) \
-                AND e.source_type = 'claim' AND e.target_type = 'claim' \
-                AND e.relationship = ANY($4) AND {EDGE_IN_FORCE} \
-                AND e.id IS DISTINCT FROM $5 \
-              ORDER BY e.created_at, e.id LIMIT 1"
-        ))
-        .bind(source)
-        .bind(target)
-        .bind(symmetric)
-        .bind(relationship_spellings(relationship))
-        .bind(old)
-        .fetch_optional(&mut *conn)
-        .await?;
-        if let Some(edge_id) = in_force {
-            return Ok(ExternalEdgeImport::Undeclared { edge_id });
-        }
-
+        // Before the probe below can answer: whatever else is in force between
+        // these claims, the source no longer states this edge.
         if let Some(old) = old {
             if !EdgeRepository::retract_by_id(&mut *conn, old).await? {
                 return Err(DbError::NotFound {
@@ -692,6 +692,27 @@ impl ExternalIdentityRepository {
                 EDGE_RETRACT_DEFERRAL_REASON,
             )
             .await?;
+        }
+
+              WHERE ((e.source_id = $1 AND e.target_id = $2) \
+                     OR ($3 AND e.source_id = $2 AND e.target_id = $1)) \
+                AND e.source_type = 'claim' AND e.target_type = 'claim' \
+                AND e.relationship = ANY($4) AND {EDGE_IN_FORCE} \
+                AND e.id IS DISTINCT FROM $5 \
+              ORDER BY e.created_at, e.id LIMIT 1"
+        ))
+        .bind(source)
+        .bind(target)
+        .bind(symmetric)
+        .bind(relationship_spellings(relationship))
+        .bind(old)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(edge_id) = in_force {
+            return Ok(ExternalEdgeImport::Undeclared {
+                edge_id,
+                retracted: old,
+            });
         }
 
         // The identities go into the INSERT: the edge is attested over its
