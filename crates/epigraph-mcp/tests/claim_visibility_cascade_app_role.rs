@@ -4715,14 +4715,19 @@ enum LaterMove {
     Publicize,
     Share,
     PlanRevert,
+    PlanReassign,
 }
 
-/// Put `claim`, private to `group`, back to public as the revert of a
-/// privatization plan does: the plan's record, then the move.
-async fn revert_a_plan(tx: &mut sqlx::PgConnection, actor: Uuid, claim: Uuid, group: Uuid) {
-    use epigraph_db::repos::privatization::{
-        ItemAuditBatch, ItemAuditDirection, PrivatizationRepository,
-    };
+/// A privatization plan of `actor` that takes `claim` into the group `target`,
+/// with its one item in `item_state` and the tenancy it had `before`.
+async fn plan_of(
+    tx: &mut sqlx::PgConnection,
+    actor: Uuid,
+    claim: Uuid,
+    target: Uuid,
+    before: (&str, Uuid),
+    item_state: &str,
+) -> Uuid {
     // Who may plan what is not asked here: the plan is put in place as it is.
     sqlx::query("SET LOCAL session_replication_role = replica")
         .execute(&mut *tx)
@@ -4732,7 +4737,7 @@ async fn revert_a_plan(tx: &mut sqlx::PgConnection, actor: Uuid, claim: Uuid, gr
         "INSERT INTO privatization_plans (state, mode, target_group_id, selector, created_by) \
          VALUES ('applied', 'restrict', $1, '{}'::jsonb, $2) RETURNING id",
     )
-    .bind(group)
+    .bind(target)
     .bind(actor)
     .fetch_one(&mut *tx)
     .await
@@ -4740,11 +4745,13 @@ async fn revert_a_plan(tx: &mut sqlx::PgConnection, actor: Uuid, claim: Uuid, gr
     sqlx::query(
         "INSERT INTO privatization_plan_items (plan_id, kind, entity_id, depth, \
                 before_visibility, before_owner_group_id, before_had_embedding, state) \
-         VALUES ($1, 'claim', $2, 0, 'public', $3, false, 'applied')",
+         VALUES ($1, 'claim', $2, 0, $3, $4, false, $5)",
     )
     .bind(plan_id)
     .bind(claim)
-    .bind(group)
+    .bind(before.0)
+    .bind(before.1)
+    .bind(item_state)
     .execute(&mut *tx)
     .await
     .expect("its item");
@@ -4752,6 +4759,60 @@ async fn revert_a_plan(tx: &mut sqlx::PgConnection, actor: Uuid, claim: Uuid, gr
         .execute(&mut *tx)
         .await
         .expect("the guards again");
+    plan_id
+}
+
+/// Take `claim`, private to `group`, into the group `target` as a
+/// privatization plan with `on_conflict = 'reassign'` does: the move, then the
+/// plan's record.
+async fn reassign_by_a_plan(
+    tx: &mut sqlx::PgConnection,
+    actor: Uuid,
+    claim: Uuid,
+    group: Uuid,
+    target: Uuid,
+) {
+    use epigraph_db::repos::privatization::{
+        ConflictPolicy, ItemAuditBatch, ItemAuditDirection, PrivatizationRepository,
+    };
+    let plan_id = plan_of(&mut *tx, actor, claim, target, ("group", group), "pending").await;
+    let moves = PrivatizationRepository::restrict_plan_items_conn(
+        &mut *tx,
+        plan_id,
+        &[claim],
+        target,
+        ConflictPolicy::of("reassign", actor),
+    )
+    .await
+    .expect("the move");
+    let reassigned: Vec<Uuid> = moves.reassigned.iter().map(|c| c.claim_id).collect();
+    assert_eq!(reassigned, [claim], "PREMISE: {moves:?}");
+    PrivatizationRepository::record_item_audit_conn(
+        &mut *tx,
+        ItemAuditBatch {
+            plan_id,
+            actor_agent_id: actor,
+            action: "item.reassign",
+            entity_ids: &reassigned,
+            correlation_id: None,
+            direction: ItemAuditDirection::Apply,
+            target_group_id: target,
+        },
+    )
+    .await
+    .expect("the record");
+    PrivatizationRepository::recompute_boundary_meet_conn(&mut *tx, &[claim])
+        .await
+        .expect("the edges");
+}
+
+/// Put `claim`, private to `group`, back to public as the revert of a
+/// privatization plan does: the plan's record, then the move.
+async fn revert_a_plan(tx: &mut sqlx::PgConnection, actor: Uuid, claim: Uuid, group: Uuid) {
+    use epigraph_db::repos::privatization::{
+        ItemAuditBatch, ItemAuditDirection, PrivatizationRepository,
+    };
+    let plan_id = plan_of(&mut *tx, actor, claim, group, ("public", group), "applied").await;
     let recorded = PrivatizationRepository::record_item_audit_conn(
         &mut *tx,
         ItemAuditBatch {
@@ -4888,6 +4949,7 @@ async fn the_replay_judges_a_compound_a_later_act_moved(pool: PgPool) {
         (LaterMove::Publicize, false),
         (LaterMove::Share, false),
         (LaterMove::PlanRevert, false),
+        (LaterMove::PlanReassign, false),
     ] {
         let shape = format!("{by:?} past_limit={past_limit}");
         let (mut worlds, mut judged) = (Vec::new(), Vec::new());
@@ -4921,6 +4983,12 @@ async fn the_replay_judges_a_compound_a_later_act_moved(pool: PgPool) {
                     let home = tenancy(&pool, "claims", compound).await.1;
                     let mut tx = pool.begin().await.expect("begin");
                     revert_a_plan(&mut tx, eve, compound, home).await;
+                    tx.commit().await.expect("commit");
+                }
+                LaterMove::PlanReassign => {
+                    let home = tenancy(&pool, "claims", compound).await.1;
+                    let mut tx = pool.begin().await.expect("begin");
+                    reassign_by_a_plan(&mut tx, eve, compound, home, t).await;
                     tx.commit().await.expect("commit");
                 }
             }
