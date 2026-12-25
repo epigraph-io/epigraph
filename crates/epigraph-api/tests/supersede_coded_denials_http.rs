@@ -749,3 +749,33 @@ async fn a_sealed_claim_is_superseded_only_by_an_encrypted_successor(pool: PgPoo
     assert_eq!(status, 409, "{reason}");
     assert!(reason.contains("already been superseded"), "{reason}");
 }
+
+/// A claim that changed owner after its seal is still sealed for the group
+/// that now writes it: its ciphertext row stays with the sealing group, which
+/// row security hides from the new owner's writers, and the body the seal left
+/// refuses the supersession with the same 409 `SEAL01`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claim_that_changed_owner_is_still_refused(pool: PgPool) {
+    let (author, sealing) = seed_agent_with_group(&pool, "sealing-author").await;
+    let (writer, owning) = seed_agent_with_group(&pool, "owning-writer").await;
+    let claim = seed_group_claim(&pool, author, sealing, "a moved sealed finding").await;
+    seal(&pool, claim, sealing).await;
+    sqlx::query("UPDATE claims SET content = $2, owner_group_id = $3 WHERE id = $1")
+        .bind(claim)
+        .bind(epigraph_db::repos::privatization::seal_content_sentinel(
+            claim,
+        ))
+        .bind(owning)
+        .execute(&pool)
+        .await
+        .expect("the sealed body, moved to the owning group");
+    let state = app_role_state(&pool).await;
+
+    let refused = http_supersede(&pool, &state, writer, &["claims:write"], claim)
+        .await
+        .expect_err("a moved sealed claim is not superseded in plaintext");
+    let (status, reason) = rendered(refused).await;
+    assert_eq!(status, 409, "{reason}");
+    assert!(reason.starts_with("SEAL01: "), "{reason}");
+    assert_nothing_written(&pool, claim, "sealed, then moved").await;
+}

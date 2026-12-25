@@ -11,9 +11,9 @@
 use super::*;
 
 /// Refuse to supersede `claim` with a plaintext successor while it is current
-/// and sealed (it has a `claim_encryption` row): a sealed claim is superseded
-/// only by an encrypted successor, and neither act that calls this
-/// (`supersede_act_conn`, `evolve_step_conn`) stores one.
+/// and sealed: a sealed claim is superseded only by an encrypted successor, and
+/// neither act that calls this (`supersede_act_conn`, `evolve_step_conn`)
+/// stores one.
 ///
 /// Runs under the claim's row lock and as its own statement: a seal locks the
 /// claim before it writes its row
@@ -21,9 +21,11 @@ use super::*;
 /// is seen here and one that comes later waits for the act. A claim that is
 /// not current is left to the act, which says so.
 ///
-/// A session that may write the claim sees the row: row security shows it to
-/// the sealing group's members, and migration 232 keeps that group the claim's
-/// owner group.
+/// Sealed means a `claim_encryption` row, or the body a seal leaves
+/// (`privatization::seal_content_sentinel`). Row security shows the row only to
+/// the sealing group's members, and a claim that changed owner after its seal
+/// (a plan that reassigns another group's private claim) is written by a group
+/// that may not see it; the body says it is sealed to every writer.
 ///
 /// # Errors
 /// `DbError::Refused` of kind `State`, its message opening with `SEAL01`.
@@ -31,15 +33,17 @@ pub(super) async fn refuse_sealed_predecessor(
     conn: &mut sqlx::PgConnection,
     claim: Uuid,
 ) -> Result<(), DbError> {
-    let sealed: bool = sqlx::query_scalar(
+    let sealed: Option<bool> = sqlx::query_scalar(
         r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read guards the mutation it precedes, not a disclosure to a caller.
-        SELECT EXISTS (SELECT 1 FROM claims c JOIN claim_encryption e ON e.claim_id = c.id
-                        WHERE c.id = $1 AND c.is_current)"#,
+        SELECT c.content = $2
+               OR EXISTS (SELECT 1 FROM claim_encryption e WHERE e.claim_id = c.id)
+          FROM claims c WHERE c.id = $1 AND c.is_current"#,
     )
     .bind(claim)
-    .fetch_one(&mut *conn)
+    .bind(crate::repos::privatization::seal_content_sentinel(claim))
+    .fetch_optional(&mut *conn)
     .await?;
-    if sealed {
+    if sealed == Some(true) {
         return Err(DbError::Refused {
             kind: crate::RefusalKind::State,
             message: format!(
