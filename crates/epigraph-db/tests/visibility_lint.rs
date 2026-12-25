@@ -1521,10 +1521,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "claim.rs",
         "lock_pairs_in_key_order",
-        "WRITE path, discloses nothing. The one statement behind lock_content_hash_agents and \
-         lock_new_claims: the advisory locks in key order, and (for the latter) the id or \
-         content-hash probe of the create that follows, on the caller's transaction, which \
-         decides only which locks to take. Returns a lock count, never a row.",
+        "WRITE path, discloses nothing. The body of lock_content_hash_agents and \
+         lock_new_claims: the agent and pair advisory locks in key order, a transaction-local \
+         note of the agents locked whole, and (for the latter) the id or content-hash probe of \
+         the create that follows, on the caller's transaction, which decides only which locks to \
+         take. Returns a lock count, never a row.",
     ),
     (
         "claim.rs",

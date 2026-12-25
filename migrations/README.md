@@ -69,7 +69,9 @@ policy-challenge route. A find made under the lock therefore sees their rows,
 also while they run. Those writers still have no find of the pair themselves:
 one that writes a pair which already has a row leaves a second row. Two kinds of
 INSERT do not take the lock: the database functions of the bug-report intake,
-and raw-SQL fixtures.
+and raw-SQL fixtures. A bulk writer with more than 256 new pairs of one agent
+takes one lock on the agent instead of one per pair
+(`lock_content_hash_agent`, "Two levels").
 
 **Do not re-add the full constraint.** A bare `ADD CONSTRAINT` fails on the
 duplicates (most are supersession history, which a full UNIQUE would force us

@@ -2229,6 +2229,11 @@ pub(super) fn attested_claim_signature(
     v1_claim_signature_to_store(&public_key, digest, Some(signature), Some(signer_id))
 }
 
+/// The transaction-local setting that lists the agents whose dedup lock the
+/// transaction holds exclusively ([`ClaimRepository::lock_content_hash_agent`],
+/// "Two levels"). It decides only which locks are taken again.
+const CLAIM_DEDUP_AGENTS_HELD: &str = "epigraph.claim_dedup_agents_held";
+
 /// One `claims` row as every [`Claim`]-returning statement projects it:
 /// [`claim_row_columns!`]'s list, decoded through `query_as` + `FromRow`.
 ///
@@ -7340,10 +7345,11 @@ impl ClaimRepository {
     /// `policies.rs::create_challenge`'s `'epigraph.policy_challenge'`.
     ///
     /// A caller that creates many claims in one transaction holds one lock per
-    /// distinct pair until it commits. It takes them all FIRST, in key order,
-    /// with [`Self::lock_content_hash_agents`] (or, for the legacy creates,
-    /// [`Self::lock_new_claims`]), before its first create and
-    /// before any row lock: see "Deadlocks and lock-table use".
+    /// distinct pair until it commits, up to a limit ("Two levels"). It takes
+    /// them all FIRST, in key order, with [`Self::lock_content_hash_agents`]
+    /// (or, for the legacy creates, [`Self::lock_new_claims`]), before its
+    /// first create and before any row lock: see "Deadlocks and lock-table
+    /// use".
     ///
     /// # Who takes it
     ///
@@ -7389,7 +7395,7 @@ impl ClaimRepository {
     /// The ingest atoms reach it through [`Self::create_conn`] inside one
     /// document transaction. `create_conn` answers a hit on an
     /// already-committed atom with an unlocked find and takes the lock only
-    /// on a MISS, so an ingest holds one lock per NEWLY INSERTED atom until it
+    /// on a MISS, so only NEWLY INSERTED atoms are locked, until the ingest
     /// commits; atoms that already existed cost no lock and add no wait.
     ///
     /// Taken one create at a time, in document order, those locks added wait
@@ -7421,19 +7427,36 @@ impl ClaimRepository {
     /// reported workflow's rows) and an external import (after its identity's
     /// advisory lock).
     ///
+    /// # Two levels: the pair, or the whole agent
+    ///
     /// Every lock held until commit takes an entry in the shared lock table
     /// (`max_locks_per_transaction` x (`max_connections` +
-    /// `max_prepared_transactions`)), which the primary-key waits did not:
-    /// one entry per distinct pair, so an ingest holds one per new claim (its
-    /// atoms and its document nodes). The
-    /// pre-lock does not change that count. Measured on a fresh test database
-    /// (`claim_dedup_lock_order.rs::a_large_prelock_holds_one_lock_table_entry_per_new_pair`):
-    /// pre-locking 2,000 new pairs adds exactly 2,000 advisory rows to
-    /// `pg_locks` for that backend, against the default table of 64 x (100 +
-    /// 0) = 6,400 entries shared by every session. A document with thousands
-    /// of new atoms, or several concurrent large ones, can therefore exhaust
-    /// it ("out of shared memory", for every session) unless
-    /// `max_locks_per_transaction` is sized for the largest ingest.
+    /// `max_prepared_transactions`)), which all sessions use. One entry per new
+    /// claim would let a single large ingest fill it ("out of shared memory",
+    /// for every session). So a transaction holds at most
+    /// [`Self::MAX_PAIR_LOCKS_PER_AGENT`] pairs of one agent:
+    ///
+    /// - Every writer first takes the AGENT's lock in SHARE mode
+    ///   (`'epigraph.claim_dedup_agent'`), then its pairs. Writers of different
+    ///   pairs do not wait for each other.
+    /// - A bulk writer with more new pairs of one agent than the limit takes
+    ///   that agent's lock EXCLUSIVELY instead, and none of its pairs. It waits
+    ///   for the agent's open writers, and later ones wait for it, whatever
+    ///   their content. Other agents' writers are not affected.
+    ///
+    /// Two writers of one pair therefore always meet: on the pair, or on the
+    /// agent. The order is the agents' locks in key order, then the pairs in
+    /// key order; both come where "the pairs" are named above.
+    ///
+    /// The creates that follow an exclusive lock must not take their pairs
+    /// after all, so the transaction notes the agent in a transaction-local
+    /// setting ([`CLAIM_DEDUP_AGENTS_HELD`]). A rollback, to a savepoint too,
+    /// undoes the setting and the lock together.
+    ///
+    /// The bulk lock must be the transaction's first for its agent: a
+    /// transaction that already wrote a claim holds the agent's lock in SHARE
+    /// mode, and two such transactions that both ask for the exclusive one
+    /// deadlock. No shipped transaction does.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the lock statement fails.
@@ -7443,20 +7466,39 @@ impl ClaimRepository {
         agent_id: Uuid,
     ) -> Result<(), DbError> {
         sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtext('epigraph.claim_dedup'), \
-                    hashtext(encode($1, 'hex') || $2::text))",
+            // `CASE` evaluates its arms in order: the agent's lock, then the
+            // pair's. The first arm: this transaction holds the agent's lock
+            // exclusively, which covers the pair.
+            "SELECT CASE \
+                WHEN $2::text = ANY (string_to_array(current_setting($3, true), ',')) THEN NULL \
+                WHEN pg_advisory_xact_lock_shared(hashtext('epigraph.claim_dedup_agent'), \
+                                                  hashtext($2::text))::text IS NOT NULL \
+                THEN pg_advisory_xact_lock(hashtext('epigraph.claim_dedup'), \
+                                           hashtext(encode($1, 'hex') || $2::text))::text \
+             END",
         )
         .bind(content_hash)
         .bind(agent_id)
+        .bind(CLAIM_DEDUP_AGENTS_HELD)
         .execute(&mut *conn)
         .await?;
         Ok(())
     }
 
+    /// The most pair locks one bulk writer takes for one agent; past it, the
+    /// agent's own lock stands in for them all ("Two levels" on
+    /// [`Self::lock_content_hash_agent`]).
+    ///
+    /// The value is a trade: below it, an ingest leaves the agent's other
+    /// writes alone; at the server's default table (64 x 100 entries) some 25
+    /// transactions can hold the full number at once.
+    pub const MAX_PAIR_LOCKS_PER_AGENT: usize = 256;
+
     /// Take [`Self::lock_content_hash_agent`] for every `(content_hash,
-    /// agent_id)` in `pairs`, in ONE statement and in lock-key order, for the
-    /// rest of the caller's transaction. Returns how many distinct locks it
-    /// took.
+    /// agent_id)` in `pairs`, in lock-key order, for the rest of the caller's
+    /// transaction; for an agent with more than
+    /// [`Self::MAX_PAIR_LOCKS_PER_AGENT`] of them, the agent's exclusive lock
+    /// instead. Returns how many distinct pairs this call locked, either way.
     ///
     /// A writer that will take more than one pair in a transaction calls this
     /// first, before its first create and before any row lock, so that every
@@ -7504,30 +7546,83 @@ impl ClaimRepository {
         let ids: Vec<Option<Uuid>> = claims.iter().map(|(id, _, _)| *id).collect();
         let hashes: Vec<Vec<u8>> = claims.iter().map(|(_, h, _)| h.clone()).collect();
         let agents: Vec<Uuid> = claims.iter().map(|(_, _, a)| *a).collect();
-        // The key is `lock_content_hash_agent`'s, so a later single-pair lock
-        // of the same pair re-takes the same lock. `ORDER BY` sorts the keys
-        // before the lock calls run: a volatile target-list function is
-        // evaluated after the sort below it (PostgreSQL postpones it past the
-        // Sort node), which `claim_dedup_lock_order.rs` measures.
-        let locked: Vec<(i32,)> = sqlx::query_as(
+        // The keys are `lock_content_hash_agent`'s, so a later single-pair lock
+        // of the same pair re-takes the same lock. An agent this transaction
+        // already holds exclusively needs none.
+        let wanted: Vec<(Uuid, i32)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path. The probe is the unlocked hit of create_conn (by content) or create_with_id_if_absent (by id), which takes no lock; it decides only which locks to take and discloses nothing to a caller.
-            SELECT k.key,
-                   pg_advisory_xact_lock(hashtext('epigraph.claim_dedup'), k.key)::text
-              FROM (SELECT DISTINCT hashtext(encode(p.h, 'hex') || p.a::text) AS key
-                      FROM unnest($1::bytea[], $2::uuid[], $4::uuid[]) AS p(h, a, id)
-                     WHERE NOT ($3 AND CASE WHEN p.id IS NULL
-                                 THEN EXISTS (SELECT 1 FROM claims c WHERE c.content_hash = p.h)
-                                 ELSE EXISTS (SELECT 1 FROM claims c WHERE c.id = p.id)
-                                 END)) k
-             ORDER BY k.key"#,
+            SELECT DISTINCT p.a, hashtext(encode(p.h, 'hex') || p.a::text)
+              FROM unnest($1::bytea[], $2::uuid[], $4::uuid[]) AS p(h, a, id)
+             WHERE p.a::text <> ALL (COALESCE(string_to_array(current_setting($5, true), ','), '{}'))
+               AND NOT ($3 AND CASE WHEN p.id IS NULL
+                         THEN EXISTS (SELECT 1 FROM claims c WHERE c.content_hash = p.h)
+                         ELSE EXISTS (SELECT 1 FROM claims c WHERE c.id = p.id)
+                         END)"#,
         )
         .bind(&hashes)
         .bind(&agents)
         .bind(skip_existing)
         .bind(&ids)
+        .bind(CLAIM_DEDUP_AGENTS_HELD)
         .fetch_all(&mut *conn)
         .await?;
-        Ok(locked.len())
+        if wanted.is_empty() {
+            return Ok(0);
+        }
+        let mut per_agent: std::collections::BTreeMap<Uuid, usize> =
+            std::collections::BTreeMap::new();
+        for (agent, _) in &wanted {
+            *per_agent.entry(*agent).or_default() += 1;
+        }
+        let (whole, by_pair): (Vec<Uuid>, Vec<Uuid>) = per_agent
+            .keys()
+            .copied()
+            .partition(|agent| per_agent[agent] > Self::MAX_PAIR_LOCKS_PER_AGENT);
+
+        // `ORDER BY` sorts the keys before the lock calls run: a volatile
+        // target-list function is evaluated after the sort below it
+        // (PostgreSQL postpones it past the Sort node), which
+        // `claim_dedup_lock_order.rs` measures. Two agents that share a key
+        // take it once, in the stronger mode.
+        sqlx::query(
+            "SELECT CASE WHEN k.whole \
+                    THEN pg_advisory_xact_lock(hashtext('epigraph.claim_dedup_agent'), k.key)::text \
+                    ELSE pg_advisory_xact_lock_shared(hashtext('epigraph.claim_dedup_agent'), k.key)::text \
+                    END \
+               FROM (SELECT hashtext(a::text) AS key, bool_or(a = ANY($2::uuid[])) AS whole \
+                       FROM unnest($1::uuid[]) AS a GROUP BY 1) k \
+              ORDER BY k.key",
+        )
+        .bind([whole.as_slice(), by_pair.as_slice()].concat())
+        .bind(&whole)
+        .execute(&mut *conn)
+        .await?;
+        if !whole.is_empty() {
+            sqlx::query(
+                "SELECT set_config($1, concat_ws(',', NULLIF(current_setting($1, true), ''), \
+                                                 array_to_string($2::uuid[], ',')), true)",
+            )
+            .bind(CLAIM_DEDUP_AGENTS_HELD)
+            .bind(&whole)
+            .execute(&mut *conn)
+            .await?;
+        }
+        let pair_keys: Vec<i32> = wanted
+            .iter()
+            .filter(|(agent, _)| !whole.contains(agent))
+            .map(|(_, key)| *key)
+            .collect();
+        if !pair_keys.is_empty() {
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtext('epigraph.claim_dedup'), k.key)::text \
+                   FROM (SELECT DISTINCT key FROM unnest($1::int4[]) AS key) k \
+                  ORDER BY k.key",
+            )
+            .bind(&pair_keys)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Ok(wanted.len())
     }
 
     /// Insert a claim row unconditionally (no implicit dedup).
