@@ -1585,15 +1585,12 @@ async fn a_human_declares_its_operator_group_over_mcp_http(pool: PgPool) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Operation atoms are keyed by their text alone, across every workflow and
-/// document. When the atom a plan names already exists as a claim private to
-/// a group neither the caller nor the ingest system agent writes, the whole
-/// declared ingest is refused with a 403 (the reused-claim check; the stamp
-/// cannot even read the atom) and writes nothing, rather than failing on the
-/// `executes` edge's `WITH CHECK`. The refusal does not name that group.
-/// (Availability: a publisher cannot use that operation text until the atom is
-/// public or in a group it writes.)
+/// document. When a claim the caller cannot read, private to a group it is not
+/// in, holds the atom's id, the ingest writes an atom of its own under another
+/// id, reports it as created, and leaves the other claim as it was. No answer
+/// mentions that claim or its group, on a re-ingest either.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_atom_private_to_another_group_refuses_the_whole_ingest(pool: PgPool) {
+async fn an_atom_private_to_another_group_does_not_stop_the_ingest(pool: PgPool) {
     let w = world(&pool).await;
     let h = token(w.h, WRITE_SCOPES);
     let seeded = w
@@ -1618,34 +1615,54 @@ async fn an_atom_private_to_another_group_refuses_the_whole_ingest(pool: PgPool)
         .expect("restrict the atom to another human's group");
     drop(conn);
 
+    let of_atom = "SELECT jsonb_build_object( \
+           'row', (SELECT to_jsonb(c) FROM claims c WHERE c.id = $1), \
+           'edges', (SELECT count(*) FROM edges WHERE source_id = $1 OR target_id = $1))";
+    let before: Value = sqlx::query_scalar(of_atom)
+        .bind(atom)
+        .fetch_one(&pool)
+        .await
+        .expect("the hidden atom");
+
     let name = "acme-atom-contender";
-    let before = row_counts(&pool).await;
-    let (s, b) = w
-        .api
-        .ingest(
-            &h,
-            &declared(
-                extraction(name, 0, &[&["acme contested operation"]]),
-                w.og,
-                None,
-            ),
-        )
-        .await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "refused as a denial: {b}");
-    assert!(
-        b.to_string().contains(&atom.to_string())
-            && b.to_string()
-                .contains("private to a group the calling agent does not write"),
-        "refused by the reused-claim check: {b}"
+    let body = declared(
+        extraction(name, 0, &[&["acme contested operation"]]),
+        w.og,
+        None,
     );
-    assert!(
-        !b.to_string().contains(&w.og2.to_string()),
-        "the refusal never names the other group: {b}"
-    );
-    assert_eq!(workflows_named(&pool, name).await, 0, "no workflow row");
-    assert_eq!(claims_mentioning(&pool, name).await, 0, "no claim");
-    assert!(workflow_id_named(&pool, name, 0).await.is_none());
-    assert_eq!(row_counts(&pool).await, before, "nothing written");
+    let first = w.api.ingest_ok(&h, &body).await;
+    let wf = uuid_of(&first["workflow_id"]);
+    let own: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT c.id, c.visibility::text, c.owner_group_id \
+           FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE e.source_id = $1 AND e.relationship = 'executes' \
+            AND c.content = 'acme contested operation'",
+    )
+    .bind(wf)
+    .fetch_all(&pool)
+    .await
+    .expect("the ingest's own atom");
+    assert_eq!(own.len(), 1, "{first}");
+    assert_ne!(own[0].0, atom, "{first}");
+    assert_eq!((own[0].1.as_str(), own[0].2), ("group", w.og), "{first}");
+    assert_eq!(first["claims_skipped_dedup"], 0, "all new: {first}");
+    let again = w.api.ingest_ok(&h, &body).await;
+    assert_eq!(again["already_ingested"], true, "{again}");
+    for answer in [&first, &again] {
+        assert_eq!(reused(answer).len(), 0, "{answer}");
+        for hidden in [atom, w.og2] {
+            assert!(
+                !answer.to_string().contains(&hidden.to_string()),
+                "{answer}"
+            );
+        }
+    }
+    let after: Value = sqlx::query_scalar(of_atom)
+        .bind(atom)
+        .fetch_one(&pool)
+        .await
+        .expect("the hidden atom");
+    assert_eq!(after, before, "the other group's claim is as it was");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

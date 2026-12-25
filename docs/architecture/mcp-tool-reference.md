@@ -544,10 +544,12 @@ their `executes` edges take one tenancy.
   lineage is refused.
 - Claims the plan reuses keep their own tenancy and are listed in the
   response's `reused_items` (`{claim_id, visibility, owner_group_id}`), on a
-  re-ingest too; `reused_items` is present only when `tenancy` is given. A
-  plan that reuses an existing claim private to a group you do not yourself
-  write is refused and writes nothing; on a re-ingest (nothing is written)
-  such a claim is listed with a null tenancy.
+  re-ingest too, where they are the steps of the stored workflow;
+  `reused_items` is present only when `tenancy` is given. A plan that reuses a
+  claim you can read but that is private to a group you do not yourself write
+  is refused and writes nothing. A step has the id derived from its text
+  usually, not always: read step ids with `get_workflow_plan`, do not compute
+  them.
 
 **Embedding.** `embed=false` (default true) embeds nothing: no claim or goal
 text is sent to the embedding provider.
