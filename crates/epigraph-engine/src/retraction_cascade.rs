@@ -1667,7 +1667,10 @@ pub(crate) enum WideningWalk {
     /// is replaced, and the moved claims are refolded for their new audience.
     Act,
     /// Afterwards, on the maintenance connection ([`replay_widening`]).
-    Replay,
+    Replay {
+        /// When the act ran.
+        acted_at: chrono::DateTime<chrono::Utc>,
+    },
 }
 
 /// The claims one [`cascade_after_widening`] may touch, all locked.
@@ -1892,7 +1895,7 @@ pub(crate) async fn cascade_after_widening(
     let mut done = Widened::default();
     let acting: HashSet<Uuid> = match walk {
         WideningWalk::Act => moved.iter().copied().collect(),
-        WideningWalk::Replay => HashSet::new(),
+        WideningWalk::Replay { .. } => HashSet::new(),
     };
     let mut follow = reach.follow.clone();
     follow.extend(acting.iter().copied());
@@ -1911,7 +1914,7 @@ pub(crate) async fn cascade_after_widening(
     // 1. Every BBA of an old value goes, before anything is derived anew.
     let mut frontier = match walk {
         WideningWalk::Act => moved.to_vec(),
-        WideningWalk::Replay => reach.roots.clone(),
+        WideningWalk::Replay { .. } => reach.roots.clone(),
     };
     done.drained.extend(&frontier);
     while !frontier.is_empty() {
@@ -1974,7 +1977,7 @@ pub(crate) async fn cascade_after_widening(
                 return Err(downstream_failed("repair the claims downstream", e));
             }
         }
-        WideningWalk::Replay => {
+        WideningWalk::Replay { .. } => {
             if !done.report.errors.is_empty() {
                 return Err(done.report.errors.join("; "));
             }
@@ -2031,7 +2034,8 @@ pub(crate) async fn replay_widening(
     };
     let walked: HashSet<Uuid> = so_far.walked.iter().copied().collect();
     let reach = lock_replay_pass(&mut *conn, viewer, from, &walked, acted_at, limit).await?;
-    let done = cascade_after_widening(&mut *conn, viewer, &moved, &reach, WideningWalk::Replay)
+    let walk = WideningWalk::Replay { acted_at };
+    let done = cascade_after_widening(&mut *conn, viewer, &moved, &reach, walk)
         .await
         .map_err(failed)?;
     let mut now_other: BTreeSet<Uuid> = BTreeSet::new();
@@ -2364,6 +2368,8 @@ async fn settle(
 /// also judges a compound's cache then, as an act does for a compound that
 /// moved: evidence added since the act can have folded in a BBA that is
 /// replaced now. One that is no fold of what the compound holds is vacated.
+/// Only a cache that may have been written since is judged: an older one holds
+/// nothing the act replaces, and stays, as it does in the other cascades.
 async fn settle_rederived(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -2372,8 +2378,18 @@ async fn settle_rederived(
     walk: WideningWalk,
     done: &mut Widened,
 ) -> Result<(), String> {
+    use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
     settle(&mut *conn, viewer, frame_id, claim_id, done).await?;
-    if matches!(walk, WideningWalk::Replay) && is_compound_target(&mut *conn, claim_id).await? {
+    let WideningWalk::Replay { acted_at } = walk else {
+        return Ok(());
+    };
+    if is_compound_target(&mut *conn, claim_id).await?
+        && DerivationScopeRepository::cache_may_be_written_since(
+            &mut *conn, viewer, claim_id, acted_at,
+        )
+        .await
+        .map_err(|e| downstream_failed("read a compound's fold time", &e.to_string()))?
+    {
         crate::edge_factor::settle_unrefolded_cache(&mut *conn, viewer, claim_id)
             .await
             .map_err(|e| downstream_failed("settle a compound's cache", &e))?;

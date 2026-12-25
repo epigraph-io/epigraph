@@ -4500,3 +4500,173 @@ async fn the_share_lock_is_the_definers_and_an_operated_agents_is_its_operators(
         .expect("lock");
     assert_eq!(share_locks_held(&pool).await, [human_home]);
 }
+
+/// `agent` adds `times` certain observations for `claim`.
+async fn certain_evidence(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid, times: usize) {
+    for _ in 0..times {
+        update_with_evidence(
+            &s.server,
+            &viewer(pool, agent).await,
+            UpdateWithEvidenceParams {
+                claim_id: claim.to_string(),
+                canonical_name: None,
+                step_index: None,
+                evidence_data: format!("a certain observation {}", Uuid::new_v4()),
+                evidence_type: "empirical".to_string(),
+                supports: true,
+                strength: 1.0,
+                source_url: None,
+                labels: vec![],
+            },
+            Some(&token(agent)),
+        )
+        .await
+        .expect("evidence");
+    }
+}
+
+/// A public compound whose cache is older than the act keeps it, and so does
+/// the claim it supports: the act replaces an edge BBA that cache cannot hold.
+/// Whether the moved claim leaves an input behind or not, and whether the
+/// compound's value comes from evidence or from its submission.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_keeps_a_compounds_cache_written_before_the_act(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "clean-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "clean-owner").await;
+    for (hidden, evidence) in [(true, true), (false, true), (true, false), (false, false)] {
+        let shape = format!("hidden={hidden} evidence={evidence}");
+        let name = |n: &str| format!("{n} {shape}");
+        let from = write(&pool, &s, eve, &name("moved"), "private", None).await;
+        if hidden {
+            hide_input(&pool, &s, eve, from, 0.9).await;
+        }
+        let compound = write(&pool, &s, dora, &name("compound"), "public", None).await;
+        if evidence {
+            support_through_mcp(&pool, &s, dora, compound).await;
+        }
+        let part = write(&pool, &s, dora, &name("part"), "public", None).await;
+        decompose(&pool, compound, part).await;
+        let after = write(&pool, &s, dora, &name("after"), "public", None).await;
+        wire(&pool, compound, dora, after, "supports").await;
+        wire_refutation(&pool, from, dora, compound).await;
+        let before = [cache(&pool, compound).await, cache(&pool, after).await];
+        assert!(!before.iter().any(vacuous), "PREMISE: {before:?}");
+        publicize(&pool, &s, eve, &[from])
+            .await
+            .expect("publicized");
+        let report = replay(&pool).await;
+        assert_eq!(tally(&report), (1, 1, 0, 0), "{shape}: {report:?}");
+        assert_eq!(
+            [cache(&pool, compound).await, cache(&pool, after).await],
+            before,
+            "{shape}"
+        );
+    }
+}
+
+/// Where the fold time does not show whether a compound's cache was written
+/// since the act, the replay judges it: a fold time that is unknown, and a
+/// certain interval, which further input leaves as it is while the mass on the
+/// empty set changes. Two worlds that differ in the input left behind read
+/// alike afterwards.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_judges_a_compounds_cache_whose_age_does_not_show(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "age-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "age-owner").await;
+    for unknown in [true, false] {
+        let mut worlds = Vec::new();
+        let mut window = Vec::new();
+        for mass in [0.6, 0.3] {
+            let name = |n: &str| format!("{n} {mass} {unknown}");
+            let from = write(&pool, &s, eve, &name("moved"), "private", None).await;
+            hide_input(&pool, &s, eve, from, mass).await;
+            let compound = write(&pool, &s, dora, &name("compound"), "public", None).await;
+            if !unknown {
+                certain_evidence(&pool, &s, dora, compound, 40).await;
+            }
+            let part = write(&pool, &s, dora, &name("part"), "public", None).await;
+            decompose(&pool, compound, part).await;
+            wire_refutation(&pool, from, dora, compound).await;
+            publicize(&pool, &s, eve, &[from])
+                .await
+                .expect("publicized");
+            let folded_at = || async {
+                sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+                    "SELECT belief_folded_at FROM claims WHERE id = $1",
+                )
+                .bind(compound)
+                .fetch_one(&pool)
+                .await
+                .expect("the fold time")
+            };
+            let before = folded_at().await;
+            if unknown {
+                support_through_mcp(&pool, &s, dora, compound).await;
+                let mut conn = pool.acquire().await.expect("acquire");
+                for statement in [
+                    "ALTER TABLE claims DISABLE TRIGGER claims_stamp_belief_folded_at_upd",
+                    "UPDATE claims SET belief_folded_at = NULL WHERE belief IS NOT NULL",
+                    "ALTER TABLE claims ENABLE TRIGGER claims_stamp_belief_folded_at_upd",
+                ] {
+                    sqlx::query(statement)
+                        .execute(&mut *conn)
+                        .await
+                        .expect("forget the fold time");
+                }
+                assert_eq!(folded_at().await, None, "PREMISE");
+            } else {
+                certain_evidence(&pool, &s, dora, compound, 1).await;
+                assert_eq!(folded_at().await, before, "PREMISE: the time stays");
+            }
+            window.push(numbers(&pool, &s, eve, compound, false).await);
+            worlds.push(compound);
+        }
+        assert_ne!(window[0], window[1], "PREMISE: unknown={unknown}");
+        replay(&pool).await;
+        assert_eq!(
+            numbers(&pool, &s, eve, worlds[0], false).await,
+            numbers(&pool, &s, eve, worlds[1], false).await,
+            "unknown={unknown}"
+        );
+    }
+}
+
+/// Two acts that reach one compound, and evidence taken between them, which
+/// folds in the BBA the first act could not replace: whichever is followed up
+/// first, nothing of it is left once both are.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_between_two_acts_is_judged_by_the_first_ones_replay(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "between-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "between-owner").await;
+    for later_first in [true, false] {
+        let mut read = Vec::new();
+        for mass in [0.9, 0.1] {
+            let name = |n: &str| format!("{n} {mass} {later_first}");
+            let one = write(&pool, &s, eve, &name("one"), "private", None).await;
+            let two = write(&pool, &s, eve, &name("two"), "private", None).await;
+            for from in [one, two] {
+                hide_input(&pool, &s, eve, from, mass).await;
+            }
+            let compound = write(&pool, &s, dora, &name("compound"), "public", None).await;
+            let part = write(&pool, &s, dora, &name("part"), "public", None).await;
+            decompose(&pool, compound, part).await;
+            for from in [one, two] {
+                wire_refutation(&pool, from, dora, compound).await;
+            }
+            publicize(&pool, &s, eve, &[one]).await.expect("publicized");
+            support_through_mcp(&pool, &s, dora, compound).await;
+            publicize(&pool, &s, eve, &[two]).await.expect("publicized");
+            if later_first {
+                let act = publicized(&pool).await.pop().expect("the later act");
+                replay_in_passes(&pool, act, 1_000).await;
+            }
+            replay(&pool).await;
+            assert_eq!(replay(&pool).await.pending, 0);
+            read.push(numbers(&pool, &s, eve, compound, false).await);
+        }
+        assert_eq!(read[0], read[1], "later_first={later_first}");
+    }
+}

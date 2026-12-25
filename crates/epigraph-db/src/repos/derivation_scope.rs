@@ -397,6 +397,40 @@ impl DerivationScopeRepository {
         Ok(q.fetch_one(executor).await?)
     }
 
+    /// Whether the cached belief of `claim_id` MAY HAVE BEEN WRITTEN SINCE
+    /// `since`, as far as the row shows: its fold time
+    /// (`claims.belief_folded_at`, migration 415) is `since` or later, or it is
+    /// unknown (NULL), or the interval is certain (Bel 1 or Pl 0). The fold
+    /// time moves only with a changed value, and further input leaves a certain
+    /// interval as it is while the mass on the empty set changes.
+    ///
+    /// `true` for a claim the viewer cannot read.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn cache_may_be_written_since<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        claim_id: Uuid,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, DbError> {
+        // belief-profile: allow-literal (rounding tolerance for a certain interval)
+        let sql = viewer.splice(
+            "SELECT NOT EXISTS (SELECT 1 FROM claims c \
+                 WHERE c.id = $1 \
+                   AND c.belief_folded_at < $2 \
+                   AND COALESCE(c.belief, 0) < 1 - 1e-9 \
+                   AND COALESCE(c.plausibility, 1) > 1e-9 \
+                   /* {VISIBILITY:c} */)",
+            3,
+        );
+        let mut q = sqlx::query_scalar(&sql).bind(claim_id).bind(since);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
+
     /// The cached belief of `claim_id`, as `viewer` reads it, with what a
     /// widening act needs to judge it when it cannot refold it. `None` for a
     /// claim with no cache (none of `belief`, `plausibility`, `pignistic_prob`)
