@@ -4,7 +4,8 @@
 //! Every path that ends a session goes through [`end_session`]: sign-out, a
 //! sign-in that replaces it, in page mode or in an embed, a refused refresh, and
 //! a second upstream 401. Housekeeping ends sessions past the age limit and
-//! popup sessions nobody redeemed, and [`settle_sessions`] revokes their tokens.
+//! popup sessions whose cookie never came back, and [`settle_sessions`] revokes
+//! their tokens.
 
 use std::time::Duration;
 

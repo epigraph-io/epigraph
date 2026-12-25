@@ -22,7 +22,7 @@
 //!   `SameSite=None; Partitioned` cookie the iframe can hold, and ends the
 //!   session the iframe presented, if that was another one. The popup's
 //!   callback ends none: the cookie it sees may be in use in another tab.
-//!   A popup session nobody redeems ends with its code (housekeeping).
+//!   Housekeeping ends a popup session whose cookie no request presents.
 //! - `POST /auth/logout` (Origin-checked) ends the session, revokes its tokens
 //!   upstream (`end.rs`) and clears both cookies. It waits at most
 //!   [`SIGN_OUT_WAIT`] for the revocation, which goes on without it.
@@ -143,7 +143,7 @@ const NO_STORE: HeaderValue = HeaderValue::from_static("no-store");
 /// sign-in link.
 fn page_ctx(state: &AppState, headers: &HeaderMap, current_path: String) -> PageCtx {
     let signed_in = read_session_cookie(&state.config, headers)
-        .is_some_and(|id| state.sessions.get(&id).is_some());
+        .is_some_and(|id| state.sessions.present(&id).is_some());
     PageCtx::new(state.links.clone(), current_path, signed_in)
 }
 
@@ -310,8 +310,8 @@ async fn step_up(
         ));
     };
     let return_to = flow::safe_return_to(&state.links, q.return_to.as_deref());
-    let session_id =
-        read_session_cookie(&state.config, &headers).filter(|id| state.sessions.get(id).is_some());
+    let session_id = read_session_cookie(&state.config, &headers)
+        .filter(|id| state.sessions.present(id).is_some());
     let Some(session_id) = session_id else {
         return see_other(&state.links.login(Some(&return_to)), &[]);
     };
@@ -378,7 +378,7 @@ async fn finish_step_up(
     // The browser must still present the session that asked.
     let session = read_session_cookie(&state.config, headers)
         .filter(|id| id == asked)
-        .and_then(|id| state.sessions.get(&id));
+        .and_then(|id| state.sessions.present(&id));
     let refusal = match &session {
         None => Some((
             StatusCode::BAD_REQUEST,
@@ -532,7 +532,7 @@ async fn callback(
 
     if pending.popup {
         // No cookie names this session until the code is redeemed.
-        state.sessions.await_redeem(&session_id);
+        state.sessions.await_cookie(&session_id);
         let code = random_token(32);
         state.auth_flow.handoffs.insert(
             code.clone(),
@@ -621,7 +621,8 @@ async fn redeem(
     let handoff = code
         .filter(|c| flow::is_token_shaped(c))
         .and_then(|c| state.auth_flow.handoffs.take(&c))
-        .filter(|h| state.sessions.redeem(&h.session_id));
+        // The browser may refuse the cookie: the wait for it starts again.
+        .filter(|h| state.sessions.await_cookie(&h.session_id));
     let Some(handoff) = handoff else {
         return Err(AppError::BadRequest(
             "This sign-in code has expired or was already used. Sign in again.".into(),

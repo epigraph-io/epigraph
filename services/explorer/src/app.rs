@@ -52,9 +52,9 @@ pub const RESERVED_BASE_PATH_SEGMENTS: &[&str] = &[
 ];
 /// Sessions older than the upstream refresh-token lifetime are ended.
 pub const SESSION_MAX_AGE: chrono::Duration = chrono::Duration::days(30);
-/// A popup session older than its handoff code can be is no longer redeemable.
-const UNREDEEMED_MAX_AGE: chrono::Duration =
-    chrono::Duration::seconds(auth::flow::HANDOFF_TTL.as_secs() as i64);
+/// How long a popup sign-in's session waits for a request with its cookie, from
+/// the sign-in and again from the redeem. Longer than its handoff code is good.
+const COOKIE_MAX_WAIT: Duration = auth::flow::HANDOFF_TTL.saturating_add(Duration::from_secs(30));
 /// How long after the shutdown signal [`serve`] may still be revoking tokens.
 /// Below the service unit's `TimeoutStopSec`, after which the process is killed.
 const STOP_WITHIN: Duration = Duration::from_secs(12);
@@ -242,9 +242,10 @@ pub async fn serve(
 }
 
 /// Once a minute: end sessions past [`SESSION_MAX_AGE`] and popup sessions
-/// whose handoff code expired unredeemed, purge expired pending logins, handoff codes and cache entries, and settle the sessions that need
-/// an answer from upstream (`auth::settle_sessions`). The last runs beside
-/// the purges, which must not wait for a slow upstream.
+/// whose cookie no request presented within [`COOKIE_MAX_WAIT`], purge expired
+/// pending logins, handoff codes and cache entries, and settle the sessions
+/// that need an answer from upstream (`auth::settle_sessions`). The last runs
+/// beside the purges, which must not wait for a slow upstream.
 pub fn spawn_housekeeping(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         tokio::join!(purge_every_minute(&state), settle_every_minute(&state));
@@ -266,7 +267,7 @@ async fn purge_every_minute(state: &AppState) {
     loop {
         tick.tick().await;
         let sessions = state.sessions.end_older_than(SESSION_MAX_AGE)
-            + state.sessions.end_unredeemed(UNREDEEMED_MAX_AGE);
+            + state.sessions.end_awaiting_cookie(COOKIE_MAX_WAIT);
         let flow = state.auth_flow.purge_expired();
         let unconfirmed = state.claim_writes.purge_expired();
         let cached = state.cache.purge_expired();
@@ -322,10 +323,10 @@ mod tests {
         assert!(STOP_WITHIN + Duration::from_secs(2) <= stop, "{stop:?}");
     }
 
-    /// Housekeeping ends a popup session once its handoff code has expired
-    /// unredeemed, and no other session of that age.
+    /// Housekeeping ends a popup session whose cookie never came, some time
+    /// after its handoff code expired, and no other session of that age.
     #[tokio::test]
-    async fn housekeeping_ends_a_popup_session_nobody_redeemed() {
+    async fn housekeeping_ends_a_popup_session_whose_cookie_never_came() {
         let env = std::collections::HashMap::from([
             (ENV_PUBLIC_BASE_URL, "https://explorer.example.com"),
             (ENV_API_URL, "http://127.0.0.1:9"),
@@ -336,18 +337,20 @@ mod tests {
             let hour = chrono::Utc::now() + chrono::Duration::hours(1);
             let id = state.sessions.create("a".into(), "r".into(), hour);
             if popup {
-                state.sessions.await_redeem(&id);
+                assert!(state.sessions.await_cookie(&id));
+                state.sessions.backdate_await_cookie(&id, age);
             }
-            let age = chrono::Duration::from_std(age).unwrap();
-            state.sessions.backdate_created(&id, age);
             id
         };
         let ttl = auth::flow::HANDOFF_TTL;
-        let expired = session(true, ttl);
-        let redeemable = session(true, ttl - Duration::from_secs(20));
-        let redeemed = session(true, ttl);
-        assert!(state.sessions.redeem(&redeemed));
-        let page_mode = session(false, ttl);
+        let old = ttl + Duration::from_secs(30);
+        let expired = session(true, old);
+        let code_just_expired = session(true, ttl + Duration::from_secs(10));
+        let redeemed = session(true, old);
+        assert!(state.sessions.await_cookie(&redeemed));
+        let in_use = session(true, old);
+        assert!(state.sessions.present(&in_use).is_some());
+        let page_mode = session(false, old);
 
         // The first tick runs immediately.
         let task = spawn_housekeeping(state.clone());
@@ -355,8 +358,9 @@ mod tests {
         task.abort();
         assert!(state.sessions.get(&expired).is_none(), "ended");
         for (id, what) in [
-            (redeemable, "its code is still good"),
-            (redeemed, "redeemed"),
+            (code_just_expired, "a margin over its code's life"),
+            (redeemed, "redeemed just now"),
+            (in_use, "its cookie was presented"),
             (page_mode, "page mode"),
         ] {
             assert!(state.sessions.get(&id).is_some(), "{what}");

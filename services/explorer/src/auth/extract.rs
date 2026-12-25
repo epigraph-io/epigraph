@@ -171,7 +171,7 @@ impl PageCtx {
 /// dev bearer, then to anonymous.
 pub async fn resolve_auth(state: &AppState, headers: &HeaderMap) -> RequestAuth {
     if let Some(id) = read_session_cookie(&state.config, headers) {
-        if let Some(session) = state.sessions.get(&id) {
+        if let Some(session) = state.sessions.present(&id) {
             let now = Utc::now();
             if session.expires_at - now > PROACTIVE_REFRESH_WINDOW {
                 return RequestAuth::Session {

@@ -1865,13 +1865,18 @@ async fn a_redeemed_sign_in_ends_the_session_it_replaces() {
     assert_eq!(revoked(&app).await, expected, "nothing else is revoked");
 }
 
-/// A popup sign-in whose code is never redeemed leaves a session no browser
-/// can use: it ends with its tokens revoked, and its code is then worthless.
-/// A redeemed one is kept.
+/// A popup session ends, with its tokens revoked, unless a request presents its
+/// cookie: its code was never redeemed, or the browser did not keep the cookie.
+/// Any page keeps it, one that is not found included.
 #[tokio::test]
-async fn an_unredeemed_popup_session_ends_and_a_redeemed_one_stays() {
-    let past = Duration::seconds(-1);
-    for redeemed in [false, true] {
+async fn a_popup_session_ends_unless_a_request_presents_its_cookie() {
+    let cases = [
+        (false, None),
+        (true, None),
+        (true, Some("/explorer/bff/probe")),
+        (true, Some("/explorer/no-such-page")),
+    ];
+    for (redeemed, page) in cases {
         let app = app().await;
         mount_revoke(&app, ResponseTemplate::new(200)).await;
         any_token_call()
@@ -1887,21 +1892,28 @@ async fn an_unredeemed_popup_session_ends_and_a_redeemed_one_stays() {
             send_with(&app, Method::POST, "/explorer/auth/redeem", &h, &body).await
         };
         if redeemed {
-            assert_eq!(redeem().await.status, StatusCode::NO_CONTENT);
+            let res = redeem().await;
+            assert_eq!(res.status, StatusCode::NO_CONTENT);
+            let (sid, _) = set_cookie(&res, "epx_session").unwrap();
+            if let Some(page) = page {
+                app.get_as(page, &SessionId::parse(&sid).unwrap()).await;
+            }
         }
 
-        let ended = app.state.sessions.end_unredeemed(past);
+        let ended = app.state.sessions.end_awaiting_cookie(StdDuration::ZERO);
         settle_sessions(&app.state).await;
-        if redeemed {
-            assert_eq!((ended, app.state.sessions.len()), (0, 1));
-            assert_eq!(revoked(&app).await, pairs(&[]));
+        let case = format!("redeemed: {redeemed}, page: {page:?}");
+        if page.is_some() {
+            assert_eq!((ended, app.state.sessions.len()), (0, 1), "{case}");
+            assert_eq!(revoked(&app).await, pairs(&[]), "{case}");
         } else {
-            assert_eq!((ended, app.state.sessions.len()), (1, 0));
+            assert_eq!((ended, app.state.sessions.len()), (1, 0), "{case}");
             assert_eq!(
                 revoked(&app).await,
-                pairs(&[("r1", "refresh_token"), ("a1", "access_token")])
+                pairs(&[("r1", "refresh_token"), ("a1", "access_token")]),
+                "{case}"
             );
-            assert_eq!(redeem().await.status, StatusCode::BAD_REQUEST);
+            assert_eq!(redeem().await.status, StatusCode::BAD_REQUEST, "{case}");
         }
     }
 }

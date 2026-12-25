@@ -821,7 +821,7 @@ Then sign in through the browser and open a claim.
   not answer is repeated once a minute for up to 24 hours. The browser is
   answered after at most 2 s, and the revocation goes on without it. Every
   other way a session ends (a refused refresh, a second 401, the 30-day limit,
-  a sign-in that replaces it, an embed handoff code nobody redeemed) revokes
+  a sign-in that replaces it, an embed session no browser took up) revokes
   the same tokens. A stopping process tries those still waiting once more, for
   up to 12 s after the signal (the unit's `TimeoutStopSec` is 15), and forgets
   the rest.
@@ -863,8 +863,9 @@ Then sign in through the browser and open a claim.
      lives in the iframe's partitioned jar. A session the iframe already had
      is ended, like the one a page-mode sign-in replaces. The popup leaves its
      own browser session alone, because another tab may be using it.
-  4. A code nobody redeems expires, and housekeeping then ends the session it
-     stood for.
+  4. Housekeeping ends the session if no request presents its cookie within
+     90 s of the sign-in or of the redeem: the code was never redeemed, or the
+     browser did not keep the cookie.
 
   The embedding origins must be listed in `EPIGRAPH_EXPLORER_FRAME_ANCESTORS`,
   which defaults to Notion's.

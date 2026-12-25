@@ -202,9 +202,11 @@ struct Entry {
     /// Set by [`SessionStore::end`]. An ended session is invisible to every
     /// request; the entry stays only until its tokens are revoked.
     ended_at: Option<Instant>,
-    /// A popup sign-in's session whose handoff code has not been redeemed: no
-    /// browser holds its cookie yet ([`SessionStore::end_unredeemed`]).
-    awaiting_redeem: bool,
+    /// Set on a popup sign-in's session until a request presents its cookie:
+    /// until then no browser is known to hold it
+    /// ([`SessionStore::end_awaiting_cookie`]). A monotonic time, like the
+    /// handoff code's own expiry.
+    awaiting_cookie_since: Option<Instant>,
 }
 
 impl Entry {
@@ -251,7 +253,7 @@ impl SessionStore {
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             refresh_token: RefreshToken::Usable,
             ended_at: None,
-            awaiting_redeem: false,
+            awaiting_cookie_since: None,
         };
         self.write().insert(id.0.clone(), entry);
         id
@@ -264,20 +266,25 @@ impl SessionStore {
             .map(|e| e.session.clone())
     }
 
-    /// Mark a popup sign-in's session: it ends unless [`SessionStore::redeem`]
-    /// is called in time.
-    pub fn await_redeem(&self, id: &SessionId) {
-        if let Some(e) = self.write().get_mut(&id.0) {
-            e.awaiting_redeem = true;
+    /// The live session whose cookie a request presented. That settles
+    /// [`SessionStore::await_cookie`]: the browser kept the cookie.
+    pub fn present(&self, id: &SessionId) -> Option<Session> {
+        let awaiting = |e: &Entry| e.awaiting_cookie_since.is_some();
+        if self.read().get(&id.0).is_some_and(awaiting) {
+            if let Some(e) = self.write().get_mut(&id.0) {
+                e.awaiting_cookie_since = None;
+            }
         }
+        self.get(id)
     }
 
-    /// Hand a session to the browser that presented its handoff code: it no
-    /// longer ends for want of one. Returns false if it is not live.
-    pub fn redeem(&self, id: &SessionId) -> bool {
+    /// From now on wait for a request that presents this session's cookie; the
+    /// session ends without one. Called for a popup sign-in, and again when its
+    /// handoff code is redeemed. Returns false if the session is not live.
+    pub fn await_cookie(&self, id: &SessionId) -> bool {
         match self.write().get_mut(&id.0).filter(|e| e.is_live()) {
             Some(e) => {
-                e.awaiting_redeem = false;
+                e.awaiting_cookie_since = Some(Instant::now());
                 true
             }
             None => false,
@@ -356,10 +363,12 @@ impl SessionStore {
         *ended_at = ended_at.checked_sub(by).unwrap();
     }
 
-    /// Move a session's creation `by` into the past.
+    /// Move the start of the wait for a session's cookie `by` into the past.
     #[cfg(test)]
-    pub(crate) fn backdate_created(&self, id: &SessionId, by: chrono::Duration) {
-        self.write().get_mut(&id.0).unwrap().session.created_at -= by;
+    pub(crate) fn backdate_await_cookie(&self, id: &SessionId, by: std::time::Duration) {
+        let mut map = self.write();
+        let since = &mut map.get_mut(&id.0).unwrap().awaiting_cookie_since;
+        *since = Some(since.unwrap().checked_sub(by).unwrap());
     }
 
     /// Forget an ended session. Hold its refresh lock: a rotated pair stored
@@ -422,20 +431,24 @@ impl SessionStore {
     /// issues a new one), so they are kept for revocation like any other
     /// ended session's.
     pub fn end_older_than(&self, max_age: chrono::Duration) -> usize {
-        self.end_created_before(Utc::now() - max_age, |_| true)
+        let cutoff = Utc::now() - max_age;
+        self.end_where(|e| e.session.created_at <= cutoff)
     }
 
-    /// End the live sessions still awaiting their redeem more than `max_age`
-    /// after they were created, as [`SessionStore::end_older_than`] does.
-    pub fn end_unredeemed(&self, max_age: chrono::Duration) -> usize {
-        self.end_created_before(Utc::now() - max_age, |e| e.awaiting_redeem)
+    /// End the live sessions whose cookie no request has presented for
+    /// `max_wait`, as [`SessionStore::end_older_than`] does.
+    pub fn end_awaiting_cookie(&self, max_wait: std::time::Duration) -> usize {
+        self.end_where(|e| {
+            e.awaiting_cookie_since
+                .is_some_and(|since| since.elapsed() >= max_wait)
+        })
     }
 
     /// One critical section, so that a session redeemed meanwhile is not ended.
-    fn end_created_before(&self, cutoff: DateTime<Utc>, wanted: impl Fn(&Entry) -> bool) -> usize {
+    fn end_where(&self, wanted: impl Fn(&Entry) -> bool) -> usize {
         let mut ended = 0;
         for e in self.write().values_mut() {
-            if e.is_live() && e.session.created_at <= cutoff && wanted(e) {
+            if e.is_live() && wanted(e) {
                 e.ended_at = Some(Instant::now());
                 ended += 1;
             }
