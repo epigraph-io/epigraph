@@ -77,6 +77,9 @@
 //! into or out of such an atom (`atom_without_own_row`), and those behind it:
 //! so each belief it moves is the one a fresh ingest gives. Ingesting the
 //! document again, as the atom's author, stores the row and then those factors.
+//! Which claims are atoms is read from the level an ingest records on a claim.
+//! A claim without a row of its own whose level is missing or is none an ingest
+//! writes is left in the same way (`claim_level_unknown`).
 //!
 //! # The prediction is exact, or absent
 //!
@@ -171,6 +174,9 @@ pub enum Hold {
     /// One of its claims is an atom without a belief row of its own, which an
     /// ingest stores first and only an ingest can (module doc).
     AtomWithoutOwnRow,
+    /// One of its claims has no belief row of its own and records no level an
+    /// ingest writes, so nothing says whether it is such an atom.
+    ClaimLevelUnknown,
     /// Its exact effect cannot be computed without writing it (module doc).
     NotPredicted,
     /// Its source waits for an edge held for a reason a later decision could
@@ -196,6 +202,7 @@ impl Hold {
                 | Self::SourceNotReadable
                 | Self::TargetNotWritable
                 | Self::AtomWithoutOwnRow
+                | Self::ClaimLevelUnknown
                 | Self::NotPredicted
                 | Self::BehindHeld
         )
@@ -217,6 +224,7 @@ impl Hold {
             Self::SourceNotReadable => "source_not_readable",
             Self::TargetNotWritable => "target_not_writable",
             Self::AtomWithoutOwnRow => "atom_without_own_row",
+            Self::ClaimLevelUnknown => "claim_level_unknown",
             Self::NotPredicted => "not_predicted",
             Self::BehindHeld => "behind_held",
             Self::SourceWithoutBelief => "source_without_belief",
@@ -314,9 +322,11 @@ struct ClaimRow {
     public: bool,
     owner_group_id: Uuid,
     compound: bool,
-    /// An atom that holds no belief row of its own, as a re-ingest asks it: a
-    /// retracted row counts as one.
-    rowless_atom: bool,
+    /// The level an ingest recorded on it, as text.
+    level: Option<String>,
+    /// It holds a belief row of its own, as a re-ingest asks it: a retracted
+    /// row counts as one.
+    own_row: bool,
     belief: Option<f64>,
     plausibility: Option<f64>,
     pignistic_prob: Option<f64>,
@@ -325,6 +335,21 @@ struct ClaimRow {
 }
 
 impl ClaimRow {
+    /// Why its edges wait for a belief row of its own, if they do. An ingest
+    /// gives an atom (level 3) one, and a thesis, section or paragraph (0 to 2)
+    /// none. An atom that an ingest found already written by another tool
+    /// records no level.
+    fn awaits_own_row(&self) -> Option<Hold> {
+        if self.own_row {
+            return None;
+        }
+        match self.level.as_deref() {
+            Some("0" | "1" | "2") => None,
+            Some("3") => Some(Hold::AtomWithoutOwnRow),
+            _ => Some(Hold::ClaimLevelUnknown),
+        }
+    }
+
     const fn cache(&self) -> Cache {
         Cache {
             belief: self.belief,
@@ -1039,11 +1064,11 @@ async fn claim_rows(
                 c.candidate_state = 'committed' AS committed, \
                 c.visibility = 'public' AS public, c.owner_group_id, \
                 {compound} AS compound, \
-                COALESCE(c.properties->>'level' = '3', false) \
-                    AND NOT EXISTS (SELECT 1 FROM public.mass_functions mf \
-                                     WHERE mf.claim_id = c.id \
-                                       AND mf.perspective_id IS NULL \
-                                       AND mf.slot_kind IS NULL) AS rowless_atom, \
+                c.properties->>'level' AS level, \
+                EXISTS (SELECT 1 FROM public.mass_functions mf \
+                         WHERE mf.claim_id = c.id \
+                           AND mf.perspective_id IS NULL \
+                           AND mf.slot_kind IS NULL) AS own_row, \
                 c.belief, c.plausibility, c.pignistic_prob, c.open_world_mass, \
                 c.belief_frame_id \
            FROM public.claims c WHERE c.id = ANY($1)"
@@ -1222,10 +1247,8 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
                 Err(why) => Some(*why),
                 Ok((agent, _)) => groups[agent]
                     .refuse(source.public, source.owner_group_id, target.owner_group_id)
-                    .or_else(|| {
-                        (source.rowless_atom || target.rowless_atom)
-                            .then_some(Hold::AtomWithoutOwnRow)
-                    })
+                    .or_else(|| source.awaits_own_row())
+                    .or_else(|| target.awaits_own_row())
                     .or_else(|| {
                         unpredictable
                             .contains(&e.target_id)
@@ -1755,6 +1778,13 @@ pub fn describe(p: &Plan) -> Vec<String> {
         out.push(
             "  atom_without_own_row: repaired by ingesting the document again as the atom's \
              author, which stores the atom's row and then its factors"
+                .to_string(),
+        );
+    }
+    if p.held.iter().any(|h| h.why == Hold::ClaimLevelUnknown) {
+        out.push(
+            "  claim_level_unknown: a claim that has no belief row of its own and records no \
+             level; whether it is an atom that lacks one is a decision by hand"
                 .to_string(),
         );
     }

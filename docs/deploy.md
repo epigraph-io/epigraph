@@ -4061,8 +4061,9 @@ estimated; an edge whose effect cannot be computed without writing is left as
 | `ingest_unmarked` | the paper's `asserts` rows do not name the ingest, and no trace has the edge's exact time |
 | `source_not_readable`, `target_not_writable` | the ingesting agent (with its operator's teams) lacks that right today; this decides every edge across two groups |
 | `atom_without_own_row` | an atom at one of its ends has no row of its own yet. The document does not hold what that row needs, only the extraction does; ingesting the document again as the atom's author stores the row and then its factors |
+| `claim_level_unknown` | a claim at one of its ends has no row of its own, and its `level` property is missing or is none an ingest writes (0 to 3), so nothing says whether it is an atom that lacks its row. Atoms that another tool wrote before the ingest found them are such claims. The JSON lists the edges; decide by hand |
 | `not_predicted` | the target's evidence is filed on another frame, or it is assigned another hypothesis |
-| `behind_held` | its source waits for an edge held for one of the reasons in the previous eight rows |
+| `behind_held` | its source waits for an edge held for one of the reasons in the previous nine rows |
 | `source_without_belief`, `vacuous` | there is nothing to pass on |
 
 For the five `ingest_` reasons the JSON also gives `likely_agent` when every

@@ -1539,6 +1539,57 @@ async fn an_atom_without_its_own_row_is_left_to_the_next_ingest(pool: PgPool) {
     login.drop(&pool).await;
 }
 
+/// A claim that records no level an ingest writes may be an atom. Without a
+/// belief row of its own it is left, under its own reason, with the edges
+/// behind it; with one, or as a compound level, nothing is missing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_records_no_level_and_no_row_is_left(pool: PgPool) {
+    let author = author(&pool).await;
+    let document = [
+        ('A', '+', 'B'),
+        ('B', '+', 'C'),
+        ('C', '+', 'D'),
+        ('E', '+', 'F'),
+        ('E', '+', '1'),
+    ];
+    ingest(&author, "level", &document).await;
+    strip_factors(&pool).await;
+    let b = claim(&pool, "level", 'B').await;
+    unbelieve(&pool, b).await;
+    let no_level = "UPDATE claims SET properties = properties - 'level' WHERE id = $1";
+    // F has no level either, but it has its row.
+    change(&pool, no_level, claim(&pool, "level", 'F').await).await;
+    let mut wired = std::collections::BTreeSet::new();
+    for end in ['F', '1'] {
+        wired.insert(edge(&pool, "level", 'E', end).await);
+    }
+
+    let login = login(&pool).await;
+    for level in [
+        no_level,
+        "UPDATE claims SET properties = properties || '{\"level\": null}' WHERE id = $1",
+        "UPDATE claims SET properties = properties || '{\"level\": 4}' WHERE id = $1",
+    ] {
+        change(&pool, level, b).await;
+        let plan = login.plan();
+        assert_eq!(
+            left(&plan),
+            &json!({"claim_level_unknown": 2, "behind_held": 1}),
+            "{level}: {plan}"
+        );
+        assert_eq!(edges_of(&plan), wired, "{level}");
+    }
+    let plan = login.plan();
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert!(
+        run.stdout.contains("claim_level_unknown: "),
+        "{}",
+        run.show()
+    );
+    login.drop(&pool).await;
+}
+
 /// A row of its own that was retracted is one: no ingest stores it again, so
 /// the atom's edges are wired.
 #[sqlx::test(migrations = "../../migrations")]
