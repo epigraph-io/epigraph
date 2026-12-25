@@ -7,6 +7,7 @@
 //! second test in this binary that booted would race it.
 
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
@@ -150,6 +151,18 @@ async fn an_embedder_gets_the_servers_refusals_and_a_router_with_its_extension(p
         "{}",
         r.line()
     );
+
+    // A database URL that is not UTF-8 is refused without its text.
+    let r = refused_with(
+        "DATABASE_URL",
+        OsStr::from_bytes(b"postgres://u:MARKER-pw@db/\xff"),
+    )
+    .await;
+    assert!(matches!(r, BootRefusal::Startup(_)), "{r:?}");
+    for shown in [r.to_string(), r.line(), format!("{r:?}")] {
+        assert!(shown.contains("DATABASE_URL is not valid UTF-8"), "{shown}");
+        assert!(!shown.contains("MARKER"), "{shown}");
+    }
 
     // The database posture.
     sqlx::query("ALTER TABLE public.claims DISABLE TRIGGER claims_require_tenancy")

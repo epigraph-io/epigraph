@@ -696,9 +696,17 @@ fn log_passkeys(
 async fn connect_request_pool(
     request_pool: &RequestPoolSettings,
 ) -> Result<epigraph_db::ScopedPool, BootRefusal> {
-    let database_url = std::env::var("DATABASE_URL").map_err(failed(
-        "DATABASE_URL must be set when running with db feature",
-    ))?;
+    let database_url = std::env::var("DATABASE_URL").map_err(|e| {
+        BootRefusal::Startup(match e {
+            std::env::VarError::NotPresent => {
+                format!("DATABASE_URL must be set when running with db feature: {e:?}")
+            }
+            // Not `e`: its text is the value, which holds a password.
+            std::env::VarError::NotUnicode(_) => {
+                "DATABASE_URL is not valid UTF-8 (its value is not shown)".to_owned()
+            }
+        })
+    })?;
     tracing::info!("Connecting to PostgreSQL...");
 
     // Constructed through ScopedPool, not `PgPool::connect`, and that is
