@@ -529,7 +529,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::admin_patch_claim_conn",
             "ClaimRepository::patch_claim_atomic_conn",
-            "ProvenanceRepository::append_conn",
+            "WriteRecord::claim_patched",
         ],
     ),
     // gated (`write_target_of`, viewed) then write, on one transaction stamped
@@ -1705,8 +1705,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // stamped from this viewer, backlog f712db53), then that group's current key epoch,
     // read only after the membership check passed; the author's agent row.
     // write: everything else runs on the claim-write transaction stamped with
-    // this viewer; the AUTHORED / HAS_TRACE / DERIVED_FROM edges and the
-    // provenance row follow on transactions of their own with the same stamp. The
+    // this viewer, the provenance row included (`WriteRecord`, backlog
+    // 49efaec1); the AUTHORED / HAS_TRACE / DERIVED_FROM edges follow on
+    // transactions of their own with the same stamp. The
     // best-effort post-commit embedding now receives the viewer
     // (`AppState::store_claim_embedding_as`, backlog 1e2315a9), so one
     // `sqlx::query(UPDATE).execute` left this list.
@@ -1735,6 +1736,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::write_tenancy_report",
             "EdgeRepository::create_signed_conn",
             "Viewer::resolve",
+            "WriteRecord::claim_created",
             "db_pool.acquire",
             "sqlx::query(UPDATE).execute",
             "sqlx::query(UPDATE).execute",
@@ -1843,6 +1845,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "SubmitIdempotencyRepository::find",
             "SubmitIdempotencyRepository::lock",
             "SubmitIdempotencyRepository::record",
+            // The created claim's provenance row (backlog 49efaec1), on the same
+            // stamped claim-write transaction.
+            "WriteRecord::claim_created",
         ],
     ),
     // stamped: submit.rs::stored_submission reads the caller's own
