@@ -123,7 +123,8 @@ async fn stub_registration(api: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/api/v1/agents/author-naming"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true
+            "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
+            "stored": false
         })))
         .mount(api)
         .await;
@@ -566,4 +567,49 @@ async fn a_failed_refs_lookup_or_edge_fails_the_run() {
             assert!(r.stderr.contains(broken), "{broken}: {}", r.show());
         }
     }
+}
+
+/// A per-author run writes as every git author too: when the server would
+/// refuse one, the run names it and sends nothing but the check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_per_author_run_with_a_refused_author_writes_nothing() {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false
+        })))
+        .with_priority(1)
+        .mount(&api)
+        .await;
+    stub_registration(&api).await;
+    stub_submit_ok(&api).await;
+    stub_edges(&api, 201).await;
+    let repo = Repo::new();
+    repo.empty_commit("feat(x): one commit");
+    let key = repo.0.join("author.key");
+    std::fs::write(&key, "a5".repeat(32)).unwrap();
+    restrict(&key);
+
+    let r = repo.run(&[
+        "--agent-key",
+        "per-author",
+        "--author-key-file",
+        key.to_str().unwrap(),
+        "--endpoint",
+        &api.uri(),
+    ]);
+    assert_eq!(r.code, Some(1), "{}", r.show());
+    assert!(
+        r.stderr.contains("nothing was written")
+            && r.stderr.contains("git author T <t@example.com>"),
+        "{}",
+        r.show()
+    );
+    let sent = api.received_requests().await.unwrap();
+    assert!(
+        !sent.is_empty() && sent.iter().all(|q| q.method.as_str() == "GET"),
+        "{}",
+        r.show()
+    );
 }

@@ -326,6 +326,9 @@ Options:
   -r, --repo <PATH>      Path to git repository [default: .]
   -e, --endpoint <URL>    API endpoint [default: http://localhost:8080]
   -k, --agent-key <KEY>   Base64-encoded 32-byte agent key, 'generate', or 'per-author' [default: generate]
+                          A live per-author run asks the server about every
+                          git author first and writes nothing if it would
+                          refuse one
   -n, --dry-run           Parse and display without submitting
   -s, --since <DATE>      Only process commits after this date (YYYY-MM-DD)
   -l, --limit <N>         Maximum number of commits to process
@@ -1613,47 +1616,139 @@ fn extract_references(text: &str) -> References {
     r
 }
 
-/// Response from GET /api/v1/agents/author-naming
+/// The idempotency key of a commit's packet.
+fn commit_key(hash: &str) -> String {
+    format!("git:{hash}")
+}
+
+/// The idempotency key of a repository node's packet.
+fn repo_key(repo_slug: &str) -> String {
+    format!("repo:{repo_slug}")
+}
+
+/// The idempotency key of a PR node's packet.
+fn pr_key(meta: &PrMeta) -> String {
+    format!("pr:{}#{}", meta.repo_slug, meta.number)
+}
+
+/// The server's answer to "may this token write as that agent".
 #[derive(Debug, Deserialize)]
 struct AuthorNaming {
     agent_id: Option<Uuid>,
     verdict: String,
     caller_bound: bool,
+    /// Whether this token's agent has stored the packet asked about, whose
+    /// repeat is then answered from its record whatever the verdict.
+    stored: bool,
 }
 
-/// Ask the server whether this token may write as one agent, given as the
-/// query parameter that names it (`public_key` or `agent_id`). The server
-/// writes nothing, and answers for a key it has not registered too.
-async fn ask_author_naming(
-    client: &reqwest::Client,
-    endpoint: &str,
-    param: (&str, String),
-) -> Result<AuthorNaming, String> {
-    let resp = client
-        .get(format!("{endpoint}/api/v1/agents/author-naming"))
-        .query(&[param])
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("author check failed, nothing was written: {e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!(
-            "author check {status}, nothing was written (the server must have \
-             GET /api/v1/agents/author-naming): {}",
-            resp.text().await.unwrap_or_default()
-        ));
+/// One agent a run writes as.
+struct RunAgent {
+    /// How a refusal names it.
+    who: String,
+    /// The query parameter that names it to the server, `public_key` or
+    /// `agent_id`, and its value.
+    param: &'static str,
+    value: String,
+    /// The idempotency keys of the packets the run submits in its name.
+    packets: Vec<String>,
+}
+
+impl RunAgent {
+    fn keyed(who: String, signer: &AgentSigner, packets: Vec<String>) -> Self {
+        Self {
+            who,
+            param: "public_key",
+            value: hex::encode(signer.public_key()),
+            packets,
+        }
     }
-    resp.json()
-        .await
-        .map_err(|e| format!("decode author check, nothing was written: {e}"))
+
+    /// Ask the server whether this token may write as the agent, and whether
+    /// it has stored `packet`. The server writes nothing, and answers for a
+    /// key it has not registered too.
+    async fn ask(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &str,
+        packet: Option<&str>,
+    ) -> Result<AuthorNaming, String> {
+        let mut query = vec![(self.param, self.value.as_str())];
+        query.extend(packet.map(|key| ("idempotency_key", key)));
+        let resp = client
+            .get(format!("{endpoint}/api/v1/agents/author-naming"))
+            .query(&query)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| format!("author check failed, nothing was written: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "author check {status}, nothing was written (the server must have \
+                 GET /api/v1/agents/author-naming): {}",
+                resp.text().await.unwrap_or_default()
+            ));
+        }
+        resp.json()
+            .await
+            .map_err(|e| format!("decode author check, nothing was written: {e}"))
+    }
+
+    /// Whether every packet of the agent is stored already, so that the run
+    /// only repeats them.
+    async fn only_repeats(&self, client: &reqwest::Client, endpoint: &str) -> Result<bool, String> {
+        for packet in &self.packets {
+            if !self.ask(client, endpoint, Some(packet)).await?.stored {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
-/// Check every agent a PR run writes as (the repository's system agent, the
-/// orchestrator and each git author of the range) before the run's first
-/// write, and refuse the run naming all of those the server would refuse
-/// (backlog 95e46610). Without it the run stopped at the first such commit,
-/// with the nodes before it already written.
+/// The git authors of `commits`, each with the packets of its commits.
+fn commit_authors(keys: &GitAuthorKeys, commits: &[ParsedCommit]) -> Vec<RunAgent> {
+    let mut authors: Vec<RunAgent> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for c in commits {
+        let at = *seen
+            .entry(c.author_email.trim().to_ascii_lowercase())
+            .or_insert_with(|| {
+                authors.push(RunAgent::keyed(
+                    format!("git author {} <{}>", c.author_name, c.author_email),
+                    &keys.author(&c.author_email),
+                    Vec::new(),
+                ));
+                authors.len() - 1
+            });
+        authors[at].packets.push(commit_key(&c.hash));
+    }
+    authors
+}
+
+/// Why the server refuses an agent, for the operator who reads the refusal.
+fn refusal_reason(verdict: &str) -> &str {
+    match verdict {
+        "no_such_agent" => "no such agent",
+        "unbound" => "linked to no live human operator",
+        "retired" => "its operator link was retired, which is permanent",
+        "other_human" => "belongs to another human than this token's agent",
+        "author_revoked" => "its membership of its own group was revoked",
+        "not_writable" => {
+            "its claims would go to a group this token's agent does not write (its default, or \
+             its human's, is private or another team, or it is linked to no human)"
+        }
+        "no_role_holder" => "acts for a role that has no live holder",
+        other => other,
+    }
+}
+
+/// Check every agent a run writes as before the run's first write, and refuse
+/// the run naming all of those the server would refuse (backlog 95e46610).
+/// Without it a run stopped at the first such packet, with the nodes before it
+/// already written. A refused agent does not stop a run that only repeats
+/// packets already stored in its name.
 ///
 /// Registers nobody: an author the server does not know is listed with the
 /// public key to register. A check that gets no answer refuses the run too,
@@ -1661,38 +1756,13 @@ async fn ask_author_naming(
 async fn check_run_authors(
     client: &reqwest::Client,
     endpoint: &str,
-    keys: &GitAuthorKeys,
-    orchestrator_id: Uuid,
-    commits: &[ParsedCommit],
+    agents: &[RunAgent],
 ) -> Result<(), String> {
-    let key_of = |signer: AgentSigner| ("public_key", hex::encode(signer.public_key()));
-    let mut agents = vec![
-        (
-            "the repository's system agent".to_string(),
-            key_of(keys.repo_root()),
-        ),
-        (
-            "the PR's orchestrator".to_string(),
-            ("agent_id", orchestrator_id.to_string()),
-        ),
-    ];
-    let mut seen = std::collections::HashSet::new();
-    for c in commits {
-        if seen.insert(c.author_email.trim().to_ascii_lowercase()) {
-            agents.push((
-                format!("git author {} <{}>", c.author_name, c.author_email),
-                key_of(keys.author(&c.author_email)),
-            ));
-        }
-    }
-
     let mut refused = Vec::new();
-    for (who, (param, value)) in &agents {
-        let answer = ask_author_naming(client, endpoint, (param, value.clone())).await?;
-        // A git author or the system agent is registered by the run itself;
-        // the orchestrator never is, so an unknown one cannot author the PR.
-        let unknown_orchestrator = *param == "agent_id" && answer.agent_id.is_none();
-        if answer.verdict == "admitted" && !unknown_orchestrator {
+    let mut retired = false;
+    for agent in agents {
+        let answer = agent.ask(client, endpoint, None).await?;
+        if answer.verdict == "admitted" || agent.only_repeats(client, endpoint).await? {
             continue;
         }
         if answer.verdict == "unbound" && !answer.caller_bound {
@@ -1703,25 +1773,31 @@ async fn check_run_authors(
                     .to_string(),
             );
         }
-        let agent = match answer.agent_id {
+        retired |= answer.verdict == "retired";
+        let id = match answer.agent_id {
             Some(id) => format!("agent {id}"),
-            None => format!("not registered, {param} {value}"),
+            None => format!("not registered, {} {}", agent.param, agent.value),
         };
-        let why = match answer.verdict.as_str() {
-            "unbound" => "linked to no live human operator",
-            "other_human" => "belongs to another human than this token's agent",
-            "admitted" => "no such agent",
-            other => other,
-        };
-        refused.push(format!("  - {who}: {agent}: {why}"));
+        refused.push(format!(
+            "  - {}: {id}: {}",
+            agent.who,
+            refusal_reason(&answer.verdict)
+        ));
     }
     if refused.is_empty() {
         return Ok(());
     }
+    let retired = if retired {
+        "\nA retired link cannot be restored, and `epigraph-operator link` leaves it retired. \
+         Name another orchestrator if it is the orchestrator's. Otherwise only a new author key \
+         file helps: it gives the system agent and every git author a new agent to link."
+    } else {
+        ""
+    };
     Err(format!(
         "nothing was written: {} of the {} agents this run writes as would be refused:\n{}\n\
-         Link an agent only to the human who runs it, never an outside contributor's; the steps \
-         are in docs/intro/03-walkthroughs.md (\"Before the first live run\")",
+         What to do for each is in docs/intro/03-walkthroughs.md (\"Before the first live run\"). \
+         Link an agent only to the human who runs it, never an outside contributor's.{retired}",
         refused.len(),
         agents.len(),
         refused.join("\n")
@@ -1963,7 +2039,7 @@ fn build_packet(
         content: claim_content,
         initial_truth: Some(commit.commit_type.initial_truth(has_verification)),
         agent_id,
-        idempotency_key: Some(format!("git:{}", commit.hash)),
+        idempotency_key: Some(commit_key(&commit.hash)),
         properties: Some(properties),
         labels: Vec::new(), // set by submit_find_or_create at creation
     };
@@ -2019,7 +2095,7 @@ fn build_repo_packet(repo_slug: &str, agent_id: Uuid, signer: &AgentSigner) -> E
             content,
             initial_truth: Some(0.95),
             agent_id,
-            idempotency_key: Some(format!("repo:{repo_slug}")),
+            idempotency_key: Some(repo_key(repo_slug)),
             properties: Some(serde_json::json!({
                 "source": "git-history", "node": "repo", "repo": repo_slug
             })),
@@ -2083,7 +2159,7 @@ fn build_pr_packet(meta: &PrMeta, orchestrator_id: Uuid) -> EpistemicPacket {
             content,
             initial_truth: Some(0.8),
             agent_id: orchestrator_id,
-            idempotency_key: Some(format!("pr:{}#{}", meta.repo_slug, meta.number)),
+            idempotency_key: Some(pr_key(meta)),
             properties: Some(serde_json::json!({
                 "source": "git-history", "node": "pr",
                 "repo": meta.repo_slug, "pr_number": meta.number,
@@ -2915,14 +2991,21 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     }
 
     // Every agent the run writes as, checked before the first write.
-    check_run_authors(
-        &client,
-        &args.endpoint,
-        &author_keys,
-        orchestrator_id,
-        &commits,
-    )
-    .await?;
+    let mut run_agents = vec![
+        RunAgent::keyed(
+            "the repository's system agent".to_string(),
+            &author_keys.repo_root(),
+            vec![repo_key(&repo_slug)],
+        ),
+        RunAgent {
+            who: "the PR's orchestrator".to_string(),
+            param: "agent_id",
+            value: orchestrator_id.to_string(),
+            packets: vec![pr_key(&meta)],
+        },
+    ];
+    run_agents.extend(commit_authors(&author_keys, &commits));
+    check_run_authors(&client, &args.endpoint, &run_agents).await?;
 
     // 2) Repo root node, attributed to a fixed system agent (NOT the per-PR
     //    orchestrator). Keying on the orchestrator made the repo node's
@@ -3124,6 +3207,17 @@ async fn main() {
     } else {
         GitAuthorKeys::ephemeral()
     };
+
+    // Per-author mode writes as every git author, so all of them are checked
+    // before the run registers or submits anything, as in PR mode.
+    if primary_signer.is_none() && !args.dry_run {
+        let client = build_http_client(args.token.as_deref());
+        let authors = commit_authors(&author_keys, &commits);
+        if let Err(e) = check_run_authors(&client, &args.endpoint, &authors).await {
+            eprintln!("per-author ingest failed: {e}");
+            std::process::exit(1);
+        }
+    }
 
     // Agent management: single shared agent or per-author agents
     let mut registry = AgentRegistry::new(author_keys);
