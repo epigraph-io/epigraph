@@ -15,7 +15,8 @@
 //!   looked through);
 //! * `Repo::list`, `helper`, `.get`: the innermost call it is an argument of;
 //! * `.execute(UPDATE claims)`: for a statement, its writes, or `SELECT` and
-//!   what it reads from; the name of the SQL when another file defines it;
+//!   what it reads from; the name of the SQL when neither the function nor a
+//!   constant of its file gives it;
 //! * `State {}`, `param`, `expr`: a struct literal or pattern, a parameter of
 //!   the function, anything else.
 //!
@@ -194,7 +195,7 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
         Wiring, "a maintenance process, not a request: it opens the maintenance pool, checks its privilege, takes the drain lock on one connection and hands the pool to the job runner"),
     ("bin/epigraph-migrate.rs", "main", 5,
         ".acquire; .unwrap_or_else; epigraph_api::migrate::check_pgvector_version; epigraph_api::run_migrations; expr",
-        Wiring, "the migration command: applies the migrations on the migration login and checks the pgvector version"),
+        Wiring, "the migration command: applies the migrations on the migration login, checks the pgvector version and, for a test harness that asks, grants it the seed role"),
     ("bin/server.rs", "main", 12,
         ".close; .sample; .sample_reseal_required; epigraph_api::boot::check_db_posture; epigraph_api::edge_signer::boot; epigraph_api::edge_signer::spawn_admission_watch; epigraph_api::run_migrations; epigraph_api::state::hydrate_webhook_store; epigraph_db::operator_binding::spawn_posture_watch; let x2; start_webhook_dispatcher",
         Wiring, "boot: migrates when asked, runs the posture gates and starts the background watches; it serves no request on the pool itself"),
@@ -290,7 +291,7 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
         ReadOnly, WEBHOOK),
     ("routes/workflows.rs", "get_or_create_system_agent", 2,
         ".acquire; epigraph_ingest_executor::get_or_create_system_agent",
-        ReadsBeforeTheStamp, "resolves the registered system agent, whose viewer then stamps the write of `routes/policies.rs::create_challenge`"),
+        ReadsBeforeTheStamp, "resolves the registered system agent (on an unarmed database without one it creates the agent), whose viewer then stamps the write of `routes/policies.rs::create_challenge`"),
     ("state.rs", "assert_rls_posture_on", 1,
         "Self::probe_rls_posture_on",
         Wiring, POSTURE),
@@ -702,17 +703,21 @@ fn statement(b: &[char], src: &[char], span: &FnSpan, open: usize) -> String {
                 .iter()
                 .filter(|c| is_ident(**c) || matches!(c, ':' | '.'))
                 .collect();
-            named_sql(b, src, &name).unwrap_or(name)
+            named_sql(b, src, (span.body, open), &name).unwrap_or(name)
         }
     }
 }
 
-/// The statement a `let` or `const` of this file gives the name `name`.
-fn named_sql(b: &[char], src: &[char], name: &str) -> Option<String> {
+/// The statement `name` stands for at the end of `within` (a function's body up
+/// to the use): the last `let` of it there, else a constant of this file.
+fn named_sql(b: &[char], src: &[char], within: (usize, usize), name: &str) -> Option<String> {
     let words = idents(b);
-    let defined = words
-        .windows(2)
-        .find(|w| w[1].2 == name && ["let", "const", "static"].contains(&w[0].2.as_str()))?;
+    let mut named = words.windows(2).filter(|w| w[1].2 == name);
+    let local = named
+        .clone()
+        .rfind(|w| w[0].2 == "let" && within.0 <= w[0].0 && w[1].1 <= within.1);
+    let defined =
+        local.or_else(|| named.find(|w| ["const", "static"].contains(&w[0].2.as_str())))?;
     let from = defined[1].1;
     let stop = (from..b.len()).find(|k| b[*k] == ';')?;
     let quote = (from..stop).find(|k| b[*k] == '"')?;
@@ -1053,6 +1058,37 @@ fn a_planted_pool_is_reported() {
         accessor,
         ["NEW routes/planted.rs::log = \"Repo::update\" (1 sites)"],
         "the caller of an accessor; the accessor names the field and is the register's"
+    );
+}
+
+/// SQL bound to a name is read where the use sees it: each function's own
+/// `let`, the latest one, then a constant of the file; never another
+/// function's `let`.
+#[test]
+fn named_sql_is_the_functions_own() {
+    let file = r#"
+const Q: &str = "DELETE FROM c";
+fn first(s: &S) { let sql = "SELECT a FROM t"; sqlx::query(sql).execute(&s.db_pool) }
+fn second(s: &S) { let sql = "DELETE FROM u"; sqlx::query(sql).execute(&s.db_pool) }
+fn twice(s: &S) { let sql = "SELECT 1"; let sql = "UPDATE v SET a = 1"; sqlx::query(sql).execute(&s.db_pool) }
+fn passed(s: &S, sql: &str) { sqlx::query(sql).execute(&s.db_pool) }
+fn constant(s: &S) { sqlx::query(Q).execute(&s.db_pool) }
+"#;
+    let mut found = Uses::new();
+    collect("f.rs", file, state_pool_sites, &mut found);
+    let got: Vec<(&str, &str)> = found
+        .iter()
+        .map(|((_, f), u)| (f.as_str(), u.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("constant", ".execute(DELETE FROM c)"),
+            ("first", ".execute(SELECT t)"),
+            ("passed", ".execute(sql)"),
+            ("second", ".execute(DELETE FROM u)"),
+            ("twice", ".execute(UPDATE v)"),
+        ]
     );
 }
 
