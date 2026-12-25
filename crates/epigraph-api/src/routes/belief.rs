@@ -424,6 +424,14 @@ pub struct EvidenceSubmissionResponse {
     pub write_outcome: String,
     /// True exactly when `write_outcome` is `unchanged`.
     pub deduplicated: bool,
+    /// The BBA a `replaced` write overwrote, as it was stored before
+    /// (`epigraph_service::claim_bbas::replaced_bba`, as MCP
+    /// `submit_ds_evidence` answers; backlog 5d0f3d49). Omitted for any other
+    /// outcome, and when the caller may not read that BBA (no `claims:read`
+    /// scope, or a source of it is not readable).
+    #[cfg(feature = "db")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced_bba: Option<epigraph_service::claim_bbas::StoredBba>,
     /// What the caller should know about this submission's effect: a
     /// deprecated request field it sent (`combination_method`, `gamma`,
     /// `assume_independent`), that the claim's cache was not updated (it
@@ -1180,7 +1188,7 @@ pub async fn create_frame(
 #[cfg(feature = "db")]
 pub async fn submit_evidence(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
-    _scope: crate::middleware::bearer::RequireScopeWrite,
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Path(frame_id): Path<Uuid>,
@@ -1715,7 +1723,10 @@ pub async fn submit_evidence(
     //      the Beta track, for 13b to withdraw (backlog 862d8404), at the
     //      claim's index on the frame as it stood when that row was counted:
     //      read here, before step 6 can create the link.
-    let (write_outcome, withdrawn) = {
+    //
+    //      And the replaced row itself, if the caller may read it: taken here,
+    //      because 5b reuses its row (backlog 5d0f3d49).
+    let (write_outcome, withdrawn, replaced_bba) = {
         use epigraph_db::bba_write_outcome::{classify, prior_for, BbaWrite, BbaWriteOutcome};
         let rows = epigraph_db::MassFunctionRepository::get_for_claim_frame(
             &mut *tx,
@@ -1751,7 +1762,14 @@ pub async fn submit_evidence(
             }
             _ => None,
         };
-        (outcome, withdrawn)
+        let replaced = match (outcome, prior) {
+            (BbaWriteOutcome::Replaced, Some(row)) => {
+                epigraph_service::claim_bbas::replaced_bba(&mut tx, &viewer, Some(&auth), row)
+                    .await?
+            }
+            _ => None,
+        };
+        (outcome, withdrawn, replaced)
     };
 
     let mf_id = epigraph_db::MassFunctionRepository::store_with_perspective(
@@ -2624,6 +2642,7 @@ pub async fn submit_evidence(
             total_sources,
             write_outcome: write_outcome.as_str().to_string(),
             deduplicated: write_outcome.deduplicated(),
+            replaced_bba,
             warnings,
             deprecated_compound_target,
         }),
@@ -3663,6 +3682,8 @@ mod tests {
             total_sources: 3,
             write_outcome: "inserted".to_string(),
             deduplicated: false,
+            #[cfg(feature = "db")]
+            replaced_bba: None,
             warnings: vec![],
             deprecated_compound_target: None,
         };
@@ -3841,6 +3862,8 @@ mod tests {
             total_sources: 5,
             write_outcome: "inserted".to_string(),
             deduplicated: false,
+            #[cfg(feature = "db")]
+            replaced_bba: None,
             warnings: vec![],
             deprecated_compound_target: None,
         };
