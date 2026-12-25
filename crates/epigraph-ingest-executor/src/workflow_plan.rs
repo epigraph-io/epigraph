@@ -4,13 +4,19 @@
 //!
 //! This crate is the one that depends on both halves, so the two transports
 //! call this function and cannot answer differently.
+//!
+//! [`plan_gaps`] gives the readers that list a plan's steps without its
+//! `plan_index` values (`find_workflow`, `find_workflow_hierarchical` on both
+//! transports) three of that read's integrity counts, by the same rule.
+
+use std::collections::HashMap;
 
 use epigraph_db::errors::DbError;
 use epigraph_db::repos::FrozenPlanEdgeRow;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::WorkflowRepository;
 use epigraph_ingest::workflow::frozen_plan::{
-    assemble, ExecutesEdge, FrozenPlan, FrozenPlanInput, PlanClaim,
+    assemble, ExecutesEdge, FrozenPlan, FrozenPlanInput, PlanClaim, PlanGaps,
 };
 use epigraph_ingest::workflow::reconstructed_plan::{
     is_wholly_unindexed, StructureEdge, StructureKind,
@@ -108,6 +114,35 @@ pub async fn frozen_plan(
         chain_order: read.chain_order,
         structure,
     })))
+}
+
+/// The [`PlanGaps`] of each of `workflow_ids` as `viewer` reads it, on the
+/// request's viewer-stamped connection: for every id, the counts
+/// [`frozen_plan`] reports for the same viewer. An id with no visible
+/// `executes` edge is absent, where [`frozen_plan`] answers `None`.
+///
+/// # Errors
+/// [`DbError`] for a query fault.
+pub async fn plan_gaps(
+    conn: &mut sqlx::PgConnection,
+    viewer: &Viewer,
+    workflow_ids: &[Uuid],
+) -> Result<HashMap<Uuid, PlanGaps>, DbError> {
+    let mut by_workflow: HashMap<Uuid, Vec<_>> = HashMap::new();
+    for edge in WorkflowRepository::plan_gap_edges(conn, viewer, workflow_ids).await? {
+        by_workflow.entry(edge.workflow_id).or_default().push(edge);
+    }
+    Ok(by_workflow
+        .into_iter()
+        .map(|(id, edges)| {
+            let gaps = PlanGaps::count(
+                edges
+                    .iter()
+                    .map(|e| (&e.edge_properties, e.retracted, e.readable)),
+            );
+            (id, gaps)
+        })
+        .collect())
 }
 
 /// A row whose target is readable but lacks a NOT NULL claim column cannot

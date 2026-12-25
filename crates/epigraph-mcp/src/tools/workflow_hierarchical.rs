@@ -191,6 +191,16 @@ pub async fn find_workflow_hierarchical(
     )
     .await;
 
+    // What each `resolved_steps` list may lack, in `get_workflow_plan`'s
+    // counts. A failure fails the call, as the step resolution's does.
+    let mut plan_gaps = if resolve_to_latest {
+        epigraph_ingest_executor::workflow_plan::plan_gaps(&mut read, viewer, &row_ids)
+            .await
+            .map_err(internal_error)?
+    } else {
+        std::collections::HashMap::new()
+    };
+
     let mut workflows: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
     for r in rows {
         let lineage = heads
@@ -235,6 +245,9 @@ pub async fn find_workflow_hierarchical(
             .await
             .map_err(internal_error)?;
             entry["resolved_steps"] = serde_json::to_value(resolved).map_err(internal_error)?;
+            if let Some(gaps) = plan_gaps.remove(&r.id) {
+                entry["plan_gaps"] = serde_json::to_value(gaps).map_err(internal_error)?;
+            }
         }
 
         workflows.push(entry);

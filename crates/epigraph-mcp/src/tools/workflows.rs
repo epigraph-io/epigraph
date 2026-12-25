@@ -1161,6 +1161,7 @@ async fn find_workflow_post_embed(
         }
     }
 
+    attach_plan_gaps(&mut read, viewer, &hierarchical_results, &mut results).await?;
     attach_workflow_references(&mut read, viewer, &hierarchical_results, &mut results).await;
     if let Some(space) = space {
         for result in &mut results {
@@ -1246,6 +1247,30 @@ async fn attach_workflow_references(
         };
         result.references = Some(found.remove(&id).unwrap_or_default());
     }
+}
+
+/// Fill `plan_gaps` on the hierarchical entries of `results`. Unlike
+/// `references`, a failed read fails the call: `steps` without its counts
+/// would read as a whole plan.
+///
+/// # Errors
+/// `internal_error` when the read fails.
+async fn attach_plan_gaps(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    workflow_ids: &[uuid::Uuid],
+    results: &mut [FindWorkflowResult],
+) -> Result<(), McpError> {
+    let gaps = epigraph_ingest_executor::workflow_plan::plan_gaps(conn, viewer, workflow_ids)
+        .await
+        .map_err(internal_error)?;
+    for (id, gaps) in gaps {
+        let id = id.to_string();
+        for result in results.iter_mut().filter(|r| r.workflow_id == id) {
+            result.plan_gaps = Some(gaps);
+        }
+    }
+    Ok(())
 }
 
 /// Render a hierarchical `workflows` row into the same `FindWorkflowResult`
@@ -1400,6 +1425,8 @@ async fn hierarchical_workflow_result(
         latest_generation,
         // Filled for every hierarchical result by `attach_workflow_references`.
         references: None,
+        // Filled for every hierarchical result by `attach_plan_gaps`.
+        plan_gaps: None,
         portability: epigraph_db::PortabilityMarker::of_metadata(&row.metadata)
             .map(|m| m.as_stored()),
         space: None,
@@ -1505,6 +1532,7 @@ async fn enrich_workflow_result(
         // A flat workflow claim is no `workflows` row, so no workflow
         // reference names it, and it carries no portability marker.
         references: None,
+        plan_gaps: None,
         portability: None,
         space: None,
     })
