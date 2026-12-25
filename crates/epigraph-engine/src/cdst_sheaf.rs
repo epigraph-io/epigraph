@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::alternative_competition::{competing_rivals, NodeCompetition};
+use crate::cdst_bp::AltSetMembership;
 use crate::epistemic_interval::{
     restrict_epistemic_frame_evidence, restrict_epistemic_negative, restrict_epistemic_positive,
     EpistemicInterval,
@@ -377,6 +379,8 @@ pub struct NeighborRow {
     pub claim_id: Uuid,
     /// The claim's own interval (first-seen row per claim wins).
     pub local: EpistemicInterval,
+    /// The claim at the other end of the edge.
+    pub neighbor_id: Uuid,
     /// The interval at the other end of the edge.
     pub neighbor: EpistemicInterval,
     /// The edge relationship (case-insensitive).
@@ -417,9 +421,32 @@ pub fn build_cdst_sections(
     rows: &[NeighborRow],
     profile: &RestrictionProfile,
 ) -> Vec<CdstSheafSection> {
+    build_cdst_sections_with_alternatives(rows, profile, &AltSetMembership::new()).0
+}
+
+/// [`build_cdst_sections`], knowing the claims' alternative sets.
+///
+/// When a claim's shortfall against its supporters is competition inside its
+/// set (the rule is [`crate::alternative_competition`]'s), those supporters
+/// put no floor into its `consistency_radius` and `interval_inconsistency`,
+/// and the shortfall is returned beside the sections, largest first. The
+/// section's other fields still cover every neighbour.
+pub fn build_cdst_sections_with_alternatives(
+    rows: &[NeighborRow],
+    profile: &RestrictionProfile,
+    sets: &AltSetMembership,
+) -> (Vec<CdstSheafSection>, Vec<NodeCompetition>) {
+    type Neighbor = (Uuid, EpistemicInterval, RestrictionKind);
+    fn restrictions<'a>(
+        neighbors: impl Iterator<Item = &'a Neighbor>,
+    ) -> Vec<(EpistemicInterval, RestrictionKind)> {
+        neighbors
+            .map(|(_, interval, kind)| (*interval, *kind))
+            .collect()
+    }
+
     let mut order: Vec<Uuid> = Vec::new();
-    let mut groups: HashMap<Uuid, (EpistemicInterval, Vec<(EpistemicInterval, RestrictionKind)>)> =
-        HashMap::new();
+    let mut groups: HashMap<Uuid, (EpistemicInterval, Vec<Neighbor>)> = HashMap::new();
     for row in rows {
         let entry = groups.entry(row.claim_id).or_insert_with(|| {
             order.push(row.claim_id);
@@ -429,18 +456,55 @@ pub fn build_cdst_sections(
             continue;
         }
         entry.1.push((
+            row.neighbor_id,
             row.neighbor,
             restriction_kind_with_profile(&row.relationship, profile),
         ));
     }
-    order
-        .into_iter()
-        .filter_map(|id| {
-            groups
-                .remove(&id)
-                .map(|(local, neighbors)| compute_cdst_section(id, local, &neighbors))
-        })
-        .collect()
+
+    let mut sections = Vec::with_capacity(order.len());
+    let mut competition = Vec::new();
+    for id in order {
+        let Some((local, neighbors)) = groups.remove(&id) else {
+            continue;
+        };
+        let mut section = compute_cdst_section(id, local, &restrictions(neighbors.iter()));
+        let contradicters: Vec<(Uuid, EpistemicInterval, f64)> = neighbors
+            .iter()
+            .filter_map(|(other, interval, kind)| match kind {
+                RestrictionKind::Negative(factor) => Some((*other, *interval, *factor)),
+                _ => None,
+            })
+            .collect();
+        let rival_ids = competing_rivals(id, &local, &contradicters, sets);
+        if !rival_ids.is_empty() {
+            let (outside, scored): (Vec<&Neighbor>, Vec<&Neighbor>) =
+                neighbors.iter().partition(|(other, _, kind)| {
+                    matches!(kind, RestrictionKind::Positive(_))
+                        && !sets.get(&id).is_some_and(|set| set.contains(other))
+                });
+            // Supporters only, so this radius is their floor's shortfall.
+            let shortfall = compute_cdst_section(id, local, &restrictions(outside.into_iter()))
+                .consistency_radius;
+            if shortfall > 0.0 {
+                let rest = compute_cdst_section(id, local, &restrictions(scored.into_iter()));
+                section.consistency_radius = rest.consistency_radius;
+                section.interval_inconsistency = rest.interval_inconsistency;
+                competition.push(NodeCompetition {
+                    node_id: id,
+                    shortfall,
+                    rival_ids,
+                });
+            }
+        }
+        sections.push(section);
+    }
+    competition.sort_by(|a, b| {
+        b.shortfall
+            .total_cmp(&a.shortfall)
+            .then(a.node_id.cmp(&b.node_id))
+    });
+    (sections, competition)
 }
 
 /// Compute the interval inconsistency for a single directed edge and classify it.
@@ -1271,6 +1335,7 @@ mod tests {
             NeighborRow {
                 claim_id: src.0,
                 local: src.1,
+                neighbor_id: dst.0,
                 neighbor: dst.1,
                 relationship: rel.to_string(),
                 outgoing: true,
@@ -1278,6 +1343,7 @@ mod tests {
             NeighborRow {
                 claim_id: dst.0,
                 local: dst.1,
+                neighbor_id: src.0,
                 neighbor: src.1,
                 relationship: rel.to_string(),
                 outgoing: false,

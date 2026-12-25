@@ -2978,7 +2978,7 @@ impl EpiGraphMcpFull {
     // ── Sheaf (3 tools) ──
 
     #[tool(
-        description = "Check CDST sheaf consistency across all claims. Scans every claim's whole in-force epistemic neighbourhood (relationship names matched case-insensitively) and computes per-node consistency radii using restriction maps — identifies claims whose local belief diverges from what their epistemic neighbors would predict. Supporting neighbours (supports, elaborates, specializes, generalizes, corroborates) act as a one-sided floor: a claim is flagged only when its belief sits BELOW the strongest supporter's discounted belief, never for being over-supported. supports, elaborates, specializes and generalizes constrain only their target, not their source; corroborates constrains both ends. Refuting, contradicting and frame neighbours are scored symmetrically. `profile` selects the restriction factors. Returns sections sorted by inconsistency (worst first); `limit` caps the output, not the scan. Use this to find belief staleness, local contradictions, and open-world spread in the knowledge graph."
+        description = "Check CDST sheaf consistency across all claims. Scans every claim's whole in-force epistemic neighbourhood (relationship names matched case-insensitively) and computes per-node consistency radii using restriction maps — identifies claims whose local belief diverges from what their epistemic neighbors would predict. Supporting neighbours (supports, elaborates, specializes, generalizes, corroborates) act as a one-sided floor: a claim is flagged only when its belief sits BELOW the strongest supporter's discounted belief, never for being over-supported. supports, elaborates, specializes and generalizes constrain only their target, not their source; corroborates constrains both ends. Refuting, contradicting and frame neighbours are scored symmetrically. `profile` selects the restriction factors. Returns sections sorted by inconsistency (worst first); `limit` caps the output, not the scan. When only rivals linked by alternative_of contradict a claim, its shortfall against its supporters is competition, not an inconsistency: it is left out of the radius and listed in `alternative_competition` with the rivals. Use this to find belief staleness, local contradictions, and open-world spread in the knowledge graph."
     )]
     async fn check_sheaf_consistency(
         &self,
@@ -2991,7 +2991,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Compute CDST sheaf cohomology — the global inconsistency measure for the knowledge graph. Returns decomposed H¹ with three channels: conflict_h1 (genuine belief contradictions), ignorance_h1 (epistemic staleness), and open_world_h1 (frame incompleteness spread). Use this to assess overall knowledge-graph health and triage which type of inconsistency dominates."
+        description = "Compute CDST sheaf cohomology — the global inconsistency measure for the knowledge graph. Returns decomposed H¹ with three channels: conflict_h1 (genuine belief contradictions), ignorance_h1 (epistemic staleness), and open_world_h1 (frame incompleteness spread). A supporting edge into a claim that only its alternative_of rivals contradict is competition, not an obstruction: it is left out of H¹ and listed in `alternative_competition` with the rivals. Use this to assess overall knowledge-graph health and triage which type of inconsistency dominates."
     )]
     async fn sheaf_cohomology(
         &self,
