@@ -661,15 +661,20 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // transaction stamped with the caller's viewer (`state.write_as(&viewer,
     // ..)`, passed as `&mut *tx`): the evidence and edge triggers and WITH
     // CHECK decide the write. The truth update is on it too (backlog d7368e01),
-    // and only for a writer of the convention's owner group.
+    // and only for a writer of the convention's owner group. The new agent takes
+    // the kind of the OAuth client it stands for (backlog 9d4673a0):
+    // `get_by_id_conn` reads that client by the token's own `owner_id`, only for
+    // its `client_type`, and nothing of it is returned.
     (
         "conventions.rs",
         "forget_convention",
         &[
             "AgentRepository::create_conn",
+            "AgentRepository::create_signer_conn",
             "AgentRepository::get_by_public_key",
             "ClaimRepository::update_truth_value",
             "EvidenceRepository::create",
+            "OAuthClientRepository::get_by_id_conn",
             "sqlx::query_scalar(SELECT).fetch_optional",
         ],
     ),

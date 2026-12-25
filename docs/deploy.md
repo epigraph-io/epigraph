@@ -2516,6 +2516,39 @@ changed again since, its old owner is no longer active, or restoring it would
 leave an ownership cycle. Each line gives the client's status now: a client
 revoked since is restored too. The audit row names the run it reverses.
 
+**Retyping software agents stored as `human` (backlog 9d4673a0).** `human` is
+the default of `agents.agent_type`, and the API, the MCP server and the
+operator's own creator name the type of each software agent they create. For a
+row written before they did, `retype-agents` stores it:
+
+1. List the candidates, with what an operator can judge them by:
+
+   ```sql
+   SELECT a.id, a.display_name, a.key_kind, a.labels, a.created_at
+     FROM agents a
+    WHERE a.agent_type = 'human'
+      AND NOT EXISTS (SELECT 1 FROM human_operators h WHERE h.agent_id = a.id)
+      AND NOT EXISTS (SELECT 1 FROM oauth_clients c
+                       WHERE c.agent_id = a.id AND c.client_type = 'human')
+    ORDER BY a.created_at;
+   ```
+
+   People are among them: a named author of a paper is `human` too. Take only
+   the rows you know are software, one list per type.
+2. `epigraph-operator retype-agents --agents-file <file> --to llm|software_agent --reason <text>`
+   (dry run). It refuses an agent that any record says is a person, and one
+   typed anything but `human`; the run then writes nothing (exit 3). Read every
+   `AGENT` line. For one marked `LEGACY-PARENT`, record its legacy successions
+   first (`epigraph_record_legacy_succession`): that asks for the `human`
+   default.
+3. `umask 077`, then the same with
+   `--apply --confirm-count <N> --confirm-plan <digest> --manifest-out <new file>`,
+   both values from the dry run. One transaction, one `agent.types_changed`
+   audit row. Keep the manifest: it is the undo.
+
+To undo it: `retype-agents --reverse --manifest <file> --reason <text> [--apply]`.
+An agent retyped again since is `HELD` (exit 3), and the others are restored.
+
 `epigraph-operator list-dcr-clients [--older-than-hours 24]` lists every
 dynamically registered (RFC 7591) client with its authorization-code count.
 `sweep-dcr-clients [--older-than-hours 24] [--reason <text>] --apply` revokes
@@ -4221,9 +4254,12 @@ too: the rows the first one put back no longer match the manifest.
 `reown-oauth-clients` and `backfill-snapshot-groups` exit 3, dry run or not,
 when they refuse a listed line, and nothing is written then.
 `reown-oauth-clients --reverse` exits 3 when it held a client.
+`retype-agents` does the same for a listed agent, and its `--reverse` for one
+retyped again since.
 
 | Area | Verbs |
 |---|---|
+| Agent types | `retype-agents` (and its `--reverse`) |
 | Humans and links | `register-human-operator`, `revoke-human-operator`, `link`, `retire-link`, `link-retired`, `link-legacy-authors`, `arm-operator-binding`, `register-system-agent`, `allow-author-binding-client`, `revoke-author-binding-client` |
 | Ownership | `reown-linked`, `reown-claims`, `hide-evidence`, `restrict-claims`, `reown-reverse`, `set-workflow-submitter` (and its `--reverse`), `reown-workflow-edges` (reversed by `reverse-workflow-edges`), `list-split-plans` (read-only), `scope-authors` (reversed by `reverse-scope-authors`) |
 | Roles and custodians | `grant-role`, `end-role-assignment`, `list-role-assignments`, `custodial-supersede`, `role-attach`, `role-detach` |

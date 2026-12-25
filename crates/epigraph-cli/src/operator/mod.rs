@@ -376,6 +376,7 @@ pub mod repeated_edges;
 pub mod resolutions;
 pub mod restrict;
 pub mod retire_link;
+pub mod retype_agents;
 pub mod reverse;
 pub mod role_agent;
 pub mod role_restore;

@@ -19,7 +19,8 @@
 //!   `revoke-team-authority-reader`, `grant-client-scope`,
 //!   `revoke-client-scope`, `grant-authority-scope`,
 //!   `revoke-authority-scope`, `list-dcr-clients`, `sweep-dcr-clients`,
-//!   `reprovision-write-scopes`, `reown-oauth-clients` (and its `--reverse`);
+//!   `reprovision-write-scopes`, `reown-oauth-clients` and `retype-agents`
+//!   (each with its `--reverse`);
 //! * prompt history, set once with no reverse: `backfill-snapshot-groups`;
 //! * custody, ownership and restriction: `custodial-supersede`,
 //!   `reown-claims`, `reown-linked`, `restrict-claims`, `regroup-claims`,
@@ -103,7 +104,8 @@
 //! client or chain (changed since the run) or a client no longer exists.
 //! `reown-oauth-clients` and `backfill-snapshot-groups` exit 3 when they refused
 //! a listed line (nothing is written then, even under `--apply`), and
-//! `reown-oauth-clients --reverse` when it held a client.
+//! `reown-oauth-clients --reverse` when it held a client. `retype-agents` exits 3
+//! when it refused a listed agent (nothing is written) or its `--reverse` held one.
 //! `set-default-group` exits 1 when `--operator` is not a registered live
 //! human operator, or the definer refused an agent (REFUSED: not the
 //! operator's live-linked agent, or a team the agent may not write); nothing
@@ -264,6 +266,10 @@
 //!         --manifest-out owners-1.jsonl]
 //!     epigraph-operator reown-oauth-clients --reverse --manifest owners-1.jsonl --reason TEXT \
 //!         [--apply]
+//!     epigraph-operator retype-agents --agents-file agents.txt --to llm|software_agent \
+//!         --reason TEXT [--apply --confirm-count N --confirm-plan D \
+//!         --manifest-out types-1.jsonl]
+//!     epigraph-operator retype-agents --reverse --manifest types-1.jsonl --reason TEXT [--apply]
 //!     epigraph-operator backfill-snapshot-groups --list snapshots.tsv --reason TEXT \
 //!         [--allow-group-mismatch] [--allow-unreadable] \
 //!         [--apply --confirm-count N --confirm-plan D --manifest-out snapshots-1.jsonl]
@@ -332,7 +338,7 @@ use epigraph_cli::operator::{
     team_group, type_retirements, withdraw_claims, workflow_edges, workflow_submitter,
     write_scopes,
 };
-use epigraph_cli::operator::{backfill_snapshot_groups, reown_oauth_clients};
+use epigraph_cli::operator::{backfill_snapshot_groups, reown_oauth_clients, retype_agents};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -2129,6 +2135,47 @@ enum Command {
         #[arg(long, requires = "reverse")]
         manifest: Option<PathBuf>,
     },
+    /// Store the right type on listed software agents typed `human`.
+    /// `human` is the column's default, so software created without a type
+    /// carries it. An agent typed anything else is refused, and so is one that
+    /// anything on record says is a person: a human-operator registration, a
+    /// human OAuth client, an operator link naming it, an ORCID, a paper it
+    /// authored. No such record proves nothing: read each AGENT line. One
+    /// refused id stops the whole run (exit 3). Dry run (default) rolls back.
+    /// LEGACY-PARENT marks an agent no legacy succession can be recorded from
+    /// once it is retyped. `--reverse --manifest F` restores `human` (exit 3:
+    /// an agent was retyped again since and was held).
+    RetypeAgents {
+        /// Agent ids, one per line (`#` comments allowed).
+        #[arg(long, required_unless_present = "reverse", conflicts_with = "reverse")]
+        agents_file: Option<PathBuf>,
+        /// The type to store: `llm` or `software_agent`.
+        #[arg(long, value_parser = retype_agents::parse_type,
+              required_unless_present = "reverse", conflicts_with = "reverse")]
+        to: Option<epigraph_db::SignerAgentType>,
+        /// Recorded in the audit row and the manifest.
+        #[arg(long)]
+        reason: String,
+        /// Commit. A forward run needs `--confirm-count`, `--confirm-plan` and
+        /// `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under a forward `--apply`, the dry run's count, repeated back.
+        #[arg(long, conflicts_with = "reverse")]
+        confirm_count: Option<usize>,
+        /// Under a forward `--apply`, the dry run's digest, repeated back.
+        #[arg(long, conflicts_with = "reverse")]
+        confirm_plan: Option<String>,
+        /// Under a forward `--apply`, the undo manifest to write (must not exist).
+        #[arg(long, conflicts_with = "reverse")]
+        manifest_out: Option<PathBuf>,
+        /// Undo a run from its manifest instead (`--manifest`).
+        #[arg(long, requires = "manifest")]
+        reverse: bool,
+        /// The run's manifest, for `--reverse`.
+        #[arg(long, requires = "reverse")]
+        manifest: Option<PathBuf>,
+    },
     /// Record the group of listed prompt snapshots that name none. THIS CANNOT
     /// BE UNDONE: a recorded group can never be changed or cleared (migration
     /// 388), and no reverse verb exists. The agent's operator can read the
@@ -3527,6 +3574,31 @@ async fn main_inner() -> anyhow::Result<i32> {
             manifest_out: manifest_out.clone(),
         };
         reown_oauth_clients::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    let retype_agents_opts = if let Command::RetypeAgents {
+        agents_file: Some(file),
+        to: Some(to),
+        reason,
+        apply,
+        confirm_count,
+        confirm_plan,
+        manifest_out,
+        ..
+    } = &cli.command
+    {
+        let o = retype_agents::Options {
+            agents: operator::read_ids_file(file)?,
+            to: *to,
+            reason: reason.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            confirm_plan: confirm_plan.clone(),
+            manifest_out: manifest_out.clone(),
+        };
+        retype_agents::validate(&o)?;
         Some(o)
     } else {
         None
@@ -5875,6 +5947,30 @@ async fn main_inner() -> anyhow::Result<i32> {
             let who = client_scope::Operator::of_this_process(db.session_user.clone());
             let o = reown_oauth_clients::run(&mut conn, &opts, &who).await?;
             for line in reown_oauth_clients::describe(&o) {
+                println!("{line}");
+            }
+            Ok(o.exit_code())
+        }
+        Command::RetypeAgents {
+            reverse: true,
+            manifest,
+            reason,
+            apply,
+            ..
+        } => {
+            let manifest = manifest.expect("clap: --reverse requires --manifest");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let o = retype_agents::reverse(&mut conn, &manifest, &reason, apply, &who).await?;
+            for line in retype_agents::describe_reverse(&o) {
+                println!("{line}");
+            }
+            Ok(o.exit_code())
+        }
+        Command::RetypeAgents { .. } => {
+            let opts = retype_agents_opts.expect("built above");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let o = retype_agents::run(&mut conn, &opts, &who).await?;
+            for line in retype_agents::describe(&o) {
                 println!("{line}");
             }
             Ok(o.exit_code())
