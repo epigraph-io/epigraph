@@ -89,6 +89,8 @@ fn parent_not_found(id: Uuid) -> McpError {
 /// outside the vocabulary), maps as `db_caller_error` maps it.
 fn evolve_caller_error(e: epigraph_db::DbError) -> McpError {
     match e {
+        // Gave way to another change of the same step: worth sending again.
+        e if e.is_deadlock() => crate::errors::deadlock_retry(),
         epigraph_db::DbError::Conflict { reason } => invalid_params(reason),
         epigraph_db::DbError::NotFound { id, .. } => parent_not_found(id),
         // A parent the caller can READ but not write (backlog 50aa4027): the
@@ -317,12 +319,7 @@ async fn require_lineage_authority_locked(
     lock_plans(&mut *conn, &first).await?;
     epigraph_db::WorkflowRepository::lock_step_lineage_for_evolve(&mut *conn, parent)
         .await
-        .map_err(|e| {
-            crate::errors::internal_error_logged(
-                "evolve_step: could not lock the step's lineage",
-                e,
-            )
-        })?;
+        .map_err(|e| lock_error("evolve_step: could not lock the step's lineage", e))?;
     let grants =
         require_lineage_authority(server, &mut *conn, auth, caller, viewer, parent).await?;
     lock_plans(&mut *conn, &grants).await?;
@@ -337,9 +334,17 @@ async fn lock_plans(
     let plans: Vec<Uuid> = grants.iter().map(|(w, _)| *w).collect();
     epigraph_db::WorkflowRepository::lock_plans_for_evolve(conn, &plans)
         .await
-        .map_err(|e| {
-            crate::errors::internal_error_logged("evolve_step: could not lock the step's plans", e)
-        })
+        .map_err(|e| lock_error("evolve_step: could not lock the step's plans", e))
+}
+
+/// A lock the evolve did not get: [`crate::errors::deadlock_retry`] when it
+/// gave way to another change of the same plan or step, else internal (logged,
+/// opaque).
+fn lock_error(context: &'static str, e: epigraph_db::DbError) -> McpError {
+    if e.is_deadlock() {
+        return crate::errors::deadlock_retry();
+    }
+    crate::errors::internal_error_logged(context, e)
 }
 
 /// Lineage-wide authority: refuse the caller unless it has workflow authority

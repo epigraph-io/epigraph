@@ -2235,8 +2235,9 @@ pub struct EvolveStepResponse {
 /// `content` or an `edge_type` other than `supersedes` / `revises`; 404 for a
 /// parent that does not exist or that the caller cannot see; 409 for
 /// `supersedes` on a parent that is no longer current (`revises` may still
-/// branch from it); 403 for a `supersedes` whose retire of the parent changed
-/// no row.
+/// branch from it), and for a call that gave way to another change of the same
+/// steps (the text says to retry); 403 for a `supersedes` whose retire of the
+/// parent changed no row.
 #[cfg(feature = "db")]
 #[utoipa::path(
     post,
@@ -2321,22 +2322,16 @@ pub async fn evolve_step(
     let plans: Vec<Uuid> = first.iter().map(|(w, _)| *w).collect();
     epigraph_db::WorkflowRepository::lock_plans_for_evolve(&mut tx, &plans)
         .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("evolve_step: could not lock the step's plans: {e}"),
-        })?;
+        .map_err(|e| step_write_err("evolve_step: could not lock the step's plans", e))?;
     epigraph_db::WorkflowRepository::lock_step_lineage_for_evolve(&mut tx, parent_id)
         .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("evolve_step: could not lock the step's lineage: {e}"),
-        })?;
+        .map_err(|e| step_write_err("evolve_step: could not lock the step's lineage", e))?;
     let grants = require_api_lineage_authority(&mut tx, &auth, &viewer, agent, parent_id).await?;
     let executing: Vec<Uuid> = grants.iter().map(|(w, _)| *w).collect();
     // A plan that attached since the first pass is locked too.
     epigraph_db::WorkflowRepository::lock_plans_for_evolve(&mut tx, &executing)
         .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("evolve_step: could not lock the step's plans: {e}"),
-        })?;
+        .map_err(|e| step_write_err("evolve_step: could not lock the step's plans", e))?;
     // The embed opt-out (migration 382) of every workflow executing the
     // lineage, the set the locked pass above decided on: any one of them opted
     // out, or one this stamp cannot read, and the new step is not embedded.
@@ -2394,9 +2389,7 @@ pub async fn evolve_step(
             );
             crate::errors::write_refused("step")
         }
-        other => ApiError::InternalError {
-            message: other.to_string(),
-        },
+        other => step_write_err("evolve_step", other),
     })?;
     record_api_lineage_writes(
         &mut tx,
@@ -3748,9 +3741,28 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
     }
 }
 
+/// The answer for a step write the database did not complete. One that
+/// PostgreSQL ended because it and another transaction waited for each other
+/// wrote nothing and can be sent again: 409 with
+/// [`epigraph_db::DEADLOCK_RETRY`], as `routes/challenge.rs` answers it, naming
+/// neither the plan nor the claims. Anything else is a 500 that opens with
+/// `context`.
+#[cfg(feature = "db")]
+fn step_write_err(context: &str, e: epigraph_db::DbError) -> ApiError {
+    if e.is_deadlock() {
+        return ApiError::Conflict {
+            reason: epigraph_db::DEADLOCK_RETRY.to_string(),
+        };
+    }
+    ApiError::InternalError {
+        message: format!("{context}: {e}"),
+    }
+}
+
 /// Map executor's StepOpError to ApiError. WorkflowNotFound + StepNotFound
 /// are 404; Invalid is 400; migration 105's personal-group refusal is 403;
-/// Db/Executor are otherwise 500.
+/// Db/Repo/Executor are otherwise [`step_write_err`]'s: a retryable 409 for a
+/// deadlock, else 500.
 #[cfg(feature = "db")]
 fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> ApiError {
     use epigraph_ingest_executor::StepOpError as E;
@@ -3784,12 +3796,14 @@ fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> ApiError {
         E::Executor(epigraph_ingest_executor::IngestExecutorError::SystemAgentUnregistered {
             role,
         }) => system_agent_unregistered(role),
-        E::Db(e) => ApiError::InternalError {
-            message: format!("db: {e}"),
-        },
-        E::Repo(e) => ApiError::InternalError {
-            message: format!("repo: {e}"),
-        },
+        E::Db(e) => step_write_err("db", e.into()),
+        E::Repo(e) => step_write_err("repo", e),
+        E::Executor(epigraph_ingest_executor::IngestExecutorError::Database(e)) => {
+            step_write_err("executor: database error", e.into())
+        }
+        E::Executor(epigraph_ingest_executor::IngestExecutorError::Repository(e)) => {
+            step_write_err("executor: repository error", e)
+        }
         E::Executor(e) => ApiError::InternalError {
             message: format!("executor: {e}"),
         },

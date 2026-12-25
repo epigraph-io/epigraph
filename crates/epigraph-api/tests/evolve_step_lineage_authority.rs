@@ -1589,3 +1589,117 @@ async fn an_admins_evolve_and_an_edit_of_a_plan_it_cannot_read_wait_for_each_oth
     deleting.await.expect("the delete task");
     assert!(waited, "the delete did not wait on the plan");
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A call PostgreSQL ends because it and another waited for each other
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Make every later session of this test's database look for a deadlock only
+/// after 5 s of waiting. [`closes_a_cycle`]'s own session never looks, so the
+/// call under test is the one PostgreSQL ends.
+async fn slow_deadlock_checks(pool: &PgPool) {
+    let db: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(pool)
+        .await
+        .expect("current_database");
+    sqlx::query(&format!(
+        "ALTER DATABASE \"{db}\" SET deadlock_timeout = '5s'"
+    ))
+    .execute(pool)
+    .await
+    .expect("set deadlock_timeout");
+}
+
+/// Hold `table`'s row `held`, start `call`, and once it waits for that row
+/// (in `statement`) ask for the plan it already holds. PostgreSQL ends the
+/// call; its answer is returned.
+async fn closes_a_cycle(
+    pool: &PgPool,
+    (table, held): (&str, Uuid),
+    statement: &str,
+    plan: Uuid,
+    call: impl std::future::Future<Output = (StatusCode, Value)> + Send + 'static,
+) -> (StatusCode, Value) {
+    let mut other = pool.begin().await.expect("the other transaction");
+    sqlx::query("SET LOCAL deadlock_timeout = '120s'")
+        .execute(&mut *other)
+        .await
+        .expect("the other session never looks for a deadlock");
+    sqlx::query(&format!("SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE"))
+        .bind(held)
+        .execute(&mut *other)
+        .await
+        .expect("hold the row");
+    let task = tokio::spawn(call);
+    assert!(
+        waits_in(pool, statement, &task).await,
+        "the call never reached the held row"
+    );
+    sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+        .bind(plan)
+        .execute(&mut *other)
+        .await
+        .expect("the other transaction gets the plan when the call gives way");
+    other.rollback().await.expect("rollback");
+    task.await.expect("the call")
+}
+
+/// `evolve_step` and `delete_step` answer a deadlock with a 409 that says to
+/// retry, names no row and wrote nothing; the same call then succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_step_write_ended_by_a_deadlock_answers_a_retryable_409(pool: PgPool) {
+    slow_deadlock_checks(&pool).await;
+    let (curator, g) = fixture::seed_agent_with_group(&pool, "evolve-deadlock").await;
+    let api = Api::prod_shaped(&pool).await;
+    let name = "acme-evolve-deadlock";
+    let wf = api
+        .ingest(&token(curator), &public_in(extraction(name, 2), g))
+        .await;
+    let (step, executes) = first_step(&pool, wf).await;
+    let lineage: Uuid = sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE id = $1")
+        .bind(step)
+        .fetch_one(&pool)
+        .await
+        .expect("the step's lineage");
+    let retryable = |(status, body): (StatusCode, Value)| {
+        let text = body.to_string();
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains(epigraph_db::DEADLOCK_RETRY), "{text}");
+        assert!(!text.contains(&wf.to_string()), "names the plan: {text}");
+    };
+
+    let content = "the first step, revised after a retry";
+    let evolve = || {
+        let (api, token) = (api.clone(), token(curator));
+        async move { api.evolve(&token, step, content, "revises").await }
+    };
+    retryable(closes_a_cycle(&pool, ("claims", step), PARENT_LOCK, wf, evolve()).await);
+    assert_eq!(claims_with_content(&pool, content).await, 0, "no claim");
+    let (status, body) = evolve().await;
+    assert_eq!(status, StatusCode::OK, "the retry: {body}");
+
+    let delete = || {
+        let (api, token) = (api.clone(), token(curator));
+        async move {
+            api.call(
+                Method::POST,
+                "/api/v1/workflows/steps/delete",
+                &token,
+                Some(&json!({"canonical_name": name, "step_lineage_id": lineage})),
+            )
+            .await
+        }
+    };
+    retryable(
+        closes_a_cycle(
+            &pool,
+            ("edges", executes),
+            "epigraph_retire_plan_members",
+            wf,
+            delete(),
+        )
+        .await,
+    );
+    let (status, body) = delete().await;
+    assert_eq!(status, StatusCode::OK, "the retry: {body}");
+}
