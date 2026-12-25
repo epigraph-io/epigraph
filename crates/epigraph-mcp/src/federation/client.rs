@@ -194,6 +194,7 @@ impl TokenExchange {
             let error = body
                 .get("error")
                 .and_then(serde_json::Value::as_str)
+                .and_then(epigraph_embeddings::refusal::identifier)
                 .unwrap_or("unknown");
             return Err(FederationError::Exchange(format!(
                 "token exchange refused ({status}, {error})"
@@ -204,9 +205,9 @@ impl TokenExchange {
             .and_then(serde_json::Value::as_str)
         {
             if issued != epigraph_auth::ACCESS_TOKEN_TYPE {
-                return Err(FederationError::Exchange(format!(
-                    "token endpoint issued `{issued}`, not an access token"
-                )));
+                return Err(FederationError::Exchange(
+                    "token endpoint issued another token type, not an access token".to_string(),
+                ));
             }
         }
         match body.get("access_token").and_then(serde_json::Value::as_str) {
