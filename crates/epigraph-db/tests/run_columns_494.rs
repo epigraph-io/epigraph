@@ -695,7 +695,7 @@ async fn wait_for_a_lock(pool: &PgPool) {
 /// revisions of one revision make one.
 ///
 /// Mutation: `FOR UPDATE` dropped from `revise_conn` makes the second reviser
-/// fail in the guard (RUN06) instead of answering `Stale`.
+/// fail (23505 on its record) instead of answering `Stale`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn concurrent_writers_make_one_run_and_one_revision(pool: PgPool) {
     let w = world(&pool).await;
@@ -924,6 +924,10 @@ async fn undo(pool: &PgPool) -> Result<(), sqlx::Error> {
 /// 494 and keeps the ledger's rows, a second run changes nothing, and it
 /// refuses (55000) while a run has no hypothesis and over a function a later
 /// migration re-stated.
+///
+/// Mutation: the undo without its count of runs that have no hypothesis fails
+/// the first refusal; without the DROP of `epigraph_run_guard` the catalogs
+/// differ.
 #[sqlx::test(migrations = false)]
 async fn the_494_undo_returns_the_catalog_below_494(pool: PgPool) {
     migrate(&pool, &migrator_through(493)).await;
