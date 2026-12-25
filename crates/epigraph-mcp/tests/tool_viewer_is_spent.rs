@@ -1911,13 +1911,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // below). Moved from `memory.rs`, where it was `server.scoped` (6c79d2df).
     // opener: `optional_read`, the savepoint on the page's own stamped read that
     // one degradable read runs in (backlog d6d73a05). It returns no row; the
-    // read inside it is handed the viewer. Five: belief, lens, dispute,
-    // diversity and the open-challenge count (backlog 9bc507f2).
+    // read inside it is handed the viewer. Six: belief, lens, dispute,
+    // diversity, the open-challenge count (backlog 9bc507f2) and the
+    // `candidate_state` marks (backlog d24e7189).
     (
         "epigraph-service/src/recall.rs",
         "recall_post_embed",
         &[
             "host.audit_scoped",
+            "optional_read",
             "optional_read",
             "optional_read",
             "optional_read",

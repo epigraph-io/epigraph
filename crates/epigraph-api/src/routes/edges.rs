@@ -677,6 +677,10 @@ pub struct EdgeResponse {
     pub properties: serde_json::Value,
     pub valid_from: Option<chrono::DateTime<chrono::Utc>>,
     pub valid_to: Option<chrono::DateTime<chrono::Utc>>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent on a
+    /// committed row and on the response to a write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// Response body for `POST /api/v1/edges`: the stored edge plus whether the
@@ -1325,6 +1329,7 @@ async fn create_edge_core(
         properties: edge_row.properties,
         valid_from: edge_row.valid_from,
         valid_to: edge_row.valid_to,
+        candidate_state: None,
     };
     // A candidate is wired when it is committed.
     if staged {
@@ -1845,6 +1850,7 @@ pub async fn patch_edge(
         properties: updated.properties,
         valid_from: updated.valid_from,
         valid_to: updated.valid_to,
+        candidate_state: None,
     };
 
     Ok(Json(response))
@@ -2225,6 +2231,14 @@ pub async fn list_edges(
     // PR-13 made an edge's own tenancy the MEET of its two endpoints, so an
     // edge touching a claim this viewer cannot read is already absent from
     // `rows` — enforced by the database rather than re-derived per row here.
+    let edge_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut read,
+        &viewer,
+        &[],
+        &edge_ids,
+    )
+    .await?;
     let edges: Vec<EdgeResponse> = rows
         .into_iter()
         .map(|row| EdgeResponse {
@@ -2237,6 +2251,7 @@ pub async fn list_edges(
             properties: row.properties,
             valid_from: row.valid_from,
             valid_to: row.valid_to,
+            candidate_state: uncommitted.state_of(row.id),
         })
         .collect();
 
@@ -2344,6 +2359,14 @@ pub async fn claim_neighborhood(
     // Every `incident_page` above was spliced with `&viewer`, so an edge onto
     // an unreadable claim never entered `unique`
     // and there is no second population to subtract.
+    let edge_ids: Vec<Uuid> = unique.iter().map(|row| row.id).collect();
+    let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut read,
+        &viewer,
+        &[],
+        &edge_ids,
+    )
+    .await?;
     let unique_edges: Vec<EdgeResponse> = unique
         .into_iter()
         .map(|row| EdgeResponse {
@@ -2356,6 +2379,7 @@ pub async fn claim_neighborhood(
             properties: row.properties,
             valid_from: row.valid_from,
             valid_to: row.valid_to,
+            candidate_state: uncommitted.state_of(row.id),
         })
         .collect();
 
@@ -3583,6 +3607,7 @@ mod tests {
             properties: serde_json::json!({"strength": 0.8}),
             valid_from: None,
             valid_to: None,
+            candidate_state: None,
         };
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["source_type"], "claim");

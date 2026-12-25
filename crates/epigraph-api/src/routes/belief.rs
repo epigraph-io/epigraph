@@ -1544,7 +1544,25 @@ pub async fn submit_evidence(
                 .await
                 .unwrap_or_default();
 
-        let all_edges: Vec<_> = source_edges.iter().chain(target_edges.iter()).collect();
+        let mut all_edges: Vec<_> = source_edges.iter().chain(target_edges.iter()).collect();
+        // A link that is not committed, or whose other end is not, supports
+        // and contradicts nothing (migration 417).
+        let edge_ids: Vec<Uuid> = all_edges.iter().map(|e| e.id).collect();
+        let end_ids: Vec<Uuid> = all_edges
+            .iter()
+            .flat_map(|e| [e.source_id, e.target_id])
+            .collect();
+        let mut read = state.read_as(&viewer).await?;
+        let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+            &mut read, &viewer, &end_ids, &edge_ids,
+        )
+        .await?;
+        drop(read);
+        all_edges.retain(|e| {
+            ![e.id, e.source_id, e.target_id]
+                .into_iter()
+                .any(|id| uncommitted.contains(id))
+        });
 
         if !all_edges.is_empty() {
             // Collect neighbor claim IDs

@@ -75,10 +75,13 @@ fc AS ( \
 ), \
 conflict AS ( \
     SELECT e.source_id, e.target_id FROM edges e \
+    JOIN claims s ON s.id = e.source_id AND s.candidate_state = 'committed' \
+    JOIN claims t ON t.id = e.target_id AND t.candidate_state = 'committed' \
     WHERE e.relationship IN ('contradicts', 'CONTRADICTS', 'refutes', 'REFUTES') \
       AND e.source_type = 'claim' AND e.target_type = 'claim' \
       AND e.source_id <> e.target_id \
       AND (e.valid_to IS NULL OR e.valid_to > now()) \
+      AND e.candidate_state = 'committed' \
 ), \
 pairs AS ( \
     SELECT fc.frame_id, LEAST(c.source_id, c.target_id) AS a, \
@@ -169,6 +172,7 @@ impl ConflictDensityRepository {
              FROM mass_functions mf \
              JOIN claims c ON c.id = mf.claim_id \
              WHERE mf.conflict_k >= $1 AND mf.retracted_at IS NULL \
+               AND c.candidate_state = 'committed' \
                /* {VISIBILITY:mf} */ /* {VISIBILITY:c} */ \
              GROUP BY mf.claim_id, mf.frame_id, c.content \
              ORDER BY max_k DESC \

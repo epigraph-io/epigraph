@@ -15,6 +15,8 @@
 //! Committing wires the row the way the normal write would have; that is the
 //! engine's `candidate_review`, which calls the decisions here and then wires.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -82,6 +84,33 @@ impl CandidateKind {
         [Self::Claim, Self::Edge]
             .into_iter()
             .find(|k| k.as_str() == raw)
+    }
+}
+
+/// The rows [`CandidateStateRepository::uncommitted_among`] found, by id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UncommittedRows(BTreeMap<Uuid, (CandidateKind, String)>);
+
+impl UncommittedRows {
+    /// `candidate` or `rejected` for a row that is not committed, else `None`:
+    /// the `candidate_state` field of a reader's row.
+    #[must_use]
+    pub fn state_of(&self, id: Uuid) -> Option<String> {
+        self.0.get(&id).map(|(_, state)| state.clone())
+    }
+
+    /// Whether the row was found, so is not committed.
+    #[must_use]
+    pub fn contains(&self, id: Uuid) -> bool {
+        self.0.contains_key(&id)
+    }
+
+    /// The rows still waiting for review, in id order.
+    pub fn waiting(&self) -> impl Iterator<Item = (CandidateKind, Uuid)> + '_ {
+        self.0
+            .iter()
+            .filter(|(_, (_, state))| state == "candidate")
+            .map(|(id, (kind, _))| (*kind, *id))
     }
 }
 
@@ -186,39 +215,47 @@ impl CandidateStateRepository {
         Ok(q.fetch_one(&mut *conn).await?)
     }
 
-    /// Which of the claims `claim_ids` and edges `edge_ids` are candidates
-    /// waiting for review, among the rows this session can see: what an ingest
-    /// that converged on existing rows reports instead of a refusal.
+    /// The rows among `claim_ids` and `edge_ids` that are not committed, of
+    /// those this session can see: what a reader marks its rows by, and what an
+    /// ingest that converged on existing rows reports.
     ///
     /// # Errors
-    /// `DbError::QueryFailed` if the query fails.
-    pub async fn waiting_among(
+    /// `DbError::QueryFailed` if a query fails.
+    pub async fn uncommitted_among(
         conn: &mut PgConnection,
         viewer: &Viewer,
         claim_ids: &[Uuid],
         edge_ids: &[Uuid],
-    ) -> Result<Vec<(CandidateKind, Uuid)>, DbError> {
-        let sql = viewer.splice(
-            "SELECT 'claim'::text, c.id FROM claims c \
-              WHERE c.id = ANY($1) AND c.candidate_state = 'candidate' /* {VISIBILITY:c} */ \
-             UNION ALL \
-             SELECT 'edge', e.id FROM edges e \
-              WHERE e.id = ANY($2) AND e.candidate_state = 'candidate' \
-                /* {EDGE_VISIBILITY:e} */ \
-              ORDER BY 1, 2",
-            3,
-        );
-        let mut q = sqlx::query_as::<_, (String, Uuid)>(&sql)
-            .bind(claim_ids)
-            .bind(edge_ids);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
+    ) -> Result<UncommittedRows, DbError> {
+        let mut found = UncommittedRows::default();
+        for (kind, ids, sql) in [
+            (
+                CandidateKind::Claim,
+                claim_ids,
+                "SELECT c.id, c.candidate_state::text FROM claims c \
+                  WHERE c.id = ANY($1) AND c.candidate_state <> 'committed' /* {VISIBILITY:c} */",
+            ),
+            (
+                CandidateKind::Edge,
+                edge_ids,
+                "SELECT e.id, e.candidate_state::text FROM edges e \
+                  WHERE e.id = ANY($1) AND e.candidate_state <> 'committed' \
+                    /* {EDGE_VISIBILITY:e} */",
+            ),
+        ] {
+            if ids.is_empty() {
+                continue;
+            }
+            let sql = viewer.splice(sql, 2);
+            let mut q = sqlx::query_as::<_, (Uuid, String)>(&sql).bind(ids);
+            if let Some(g) = viewer.group_bind() {
+                q = q.bind(g);
+            }
+            for (id, state) in q.fetch_all(&mut *conn).await? {
+                found.0.insert(id, (kind, state));
+            }
         }
-        Ok(q.fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .filter_map(|(kind, id)| Some((CandidateKind::parse(&kind)?, id)))
-            .collect())
+        Ok(found)
     }
 
     /// Commit or reject the candidate edges among `ids` the viewer may write;

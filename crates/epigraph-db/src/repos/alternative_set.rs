@@ -137,6 +137,10 @@ impl AlternativeSetRepository {
               AND s1.source_id < s2.source_id
               AND ($1::uuid IS NULL OR s1.target_id = $1)
               AND existing.id IS NULL
+              AND s1.candidate_state = 'committed' AND s2.candidate_state = 'committed'
+              AND contr.candidate_state = 'committed'
+              AND ca.candidate_state = 'committed' AND cb.candidate_state = 'committed'
+              AND ct.candidate_state = 'committed'
               /* {VISIBILITY:ca} */ /* {VISIBILITY:cb} */ /* {VISIBILITY:ct} */
               /* {EDGE_VISIBILITY:s1} */ /* {EDGE_VISIBILITY:s2} */ /* {EDGE_VISIBILITY:contr} */
         )

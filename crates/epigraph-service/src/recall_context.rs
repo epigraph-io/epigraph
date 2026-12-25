@@ -2252,6 +2252,7 @@ pub async fn fetch_batched_context(
                 FROM edges e
                 WHERE e.source_id = ANY($1) AND e.relationship IN ('CORROBORATES', 'corroborates')
                   AND (e.valid_to IS NULL OR e.valid_to > now())
+                  AND e.candidate_state = 'committed'
                   AND ($3::bool OR e.visibility = 'public'
                        OR (e.owner_group_id = ANY($4::uuid[])
                            AND (e.co_owner_group_id IS NULL
@@ -2262,6 +2263,7 @@ pub async fn fetch_batched_context(
                 FROM edges e
                 WHERE e.target_id = ANY($1) AND e.relationship IN ('CORROBORATES', 'corroborates')
                   AND (e.valid_to IS NULL OR e.valid_to > now())
+                  AND e.candidate_state = 'committed'
                   AND ($3::bool OR e.visibility = 'public'
                        OR (e.owner_group_id = ANY($4::uuid[])
                            AND (e.co_owner_group_id IS NULL
@@ -2275,7 +2277,7 @@ pub async fn fetch_batched_context(
                 FROM neighbors n
                 JOIN claims c
                   ON c.id = n.neighbor_id
-                 AND c.is_current
+                 AND c.is_current AND c.candidate_state = 'committed'
                  AND ($3::bool OR c.visibility = 'public'
                       OR c.owner_group_id = ANY($4::uuid[]))
                 LEFT JOIN LATERAL (
@@ -2362,6 +2364,9 @@ pub async fn fetch_batched_context(
     //     `valid_to`) is not live argument;
     //   * neighbour `is_current`, as `dispute_batch` joins `src.is_current`: a
     //     superseded claim is not live argument either.
+    //
+    // Nor is an edge or a neighbour that waits for review or was rejected
+    // (migration 417); legs 7 and 9 leave those out as well.
     {
         let relationships: Vec<String> = EPISTEMIC_EDGE_RELATIONSHIPS
             .iter()
@@ -2375,6 +2380,7 @@ pub async fn fetch_batched_context(
                 FROM edges e
                 WHERE e.source_id = ANY($1) AND e.relationship = ANY($3)
                   AND (e.valid_to IS NULL OR e.valid_to > now())
+                  AND e.candidate_state = 'committed'
                   AND ($4::bool OR e.visibility = 'public'
                        OR (e.owner_group_id = ANY($5::uuid[])
                            AND (e.co_owner_group_id IS NULL
@@ -2385,6 +2391,7 @@ pub async fn fetch_batched_context(
                 FROM edges e
                 WHERE e.target_id = ANY($1) AND e.relationship = ANY($3)
                   AND (e.valid_to IS NULL OR e.valid_to > now())
+                  AND e.candidate_state = 'committed'
                   AND ($4::bool OR e.visibility = 'public'
                        OR (e.owner_group_id = ANY($5::uuid[])
                            AND (e.co_owner_group_id IS NULL
@@ -2395,7 +2402,7 @@ pub async fn fetch_batched_context(
                        c.content, c.truth_value
                 FROM neighbors n
                 JOIN claims c ON c.id = n.neighbor_id
-                  AND c.is_current
+                  AND c.is_current AND c.candidate_state = 'committed'
                   AND ($4::bool OR c.visibility = 'public'
                        OR c.owner_group_id = ANY($5::uuid[]))
             ),
@@ -2508,6 +2515,7 @@ pub async fn fetch_batched_context(
                     JOIN claims cb ON cb.id = e.target_id
                     WHERE e.source_id = ANY($1)
                       AND e.relationship != 'decomposes_to'
+                      AND e.candidate_state = 'committed' AND cb.candidate_state = 'committed'
                       AND (ca.properties->>'level')::int = 3
                       AND (cb.properties->>'level')::int = 3
                       AND cb.is_current
@@ -2525,6 +2533,7 @@ pub async fn fetch_batched_context(
                     JOIN claims cb ON cb.id = e.source_id
                     WHERE e.target_id = ANY($1)
                       AND e.relationship != 'decomposes_to'
+                      AND e.candidate_state = 'committed' AND cb.candidate_state = 'committed'
                       AND (ca.properties->>'level')::int = 3
                       AND (cb.properties->>'level')::int = 3
                       AND cb.is_current

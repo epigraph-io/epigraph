@@ -2872,7 +2872,7 @@ impl ClaimRepository {
     /// [`Self::create_signed_reporting_conn`] for the document walk: a claim
     /// that is waiting for review is returned as an existing row (`false`),
     /// still a candidate, so one atom never fails a document. The caller
-    /// reports it (`CandidateStateRepository::waiting_among`) and stores no
+    /// reports it (`CandidateStateRepository::uncommitted_among`) and stores no
     /// belief for it.
     ///
     /// # Errors
@@ -4206,6 +4206,7 @@ impl ClaimRepository {
                   AND e.relationship IN ('CORROBORATES', 'corroborates', 'supports',
                                          'refines', 'continues_argument',
                                          'contradicts')
+                  AND e.candidate_state = 'committed' AND c.candidate_state = 'committed'
                   /* {{VISIBILITY:c}} */ /* {{EDGE_VISIBILITY:e}} */
                 ORDER BY c.{embedding_col} <=> $1::vector
                 LIMIT 50
@@ -10021,6 +10022,7 @@ impl ClaimRepository {
             WHERE target_id = ANY($1)
               AND source_type = 'claim' AND target_type = 'claim'
               AND relationship = ANY($2)
+              AND candidate_state = 'committed'
               AND ($3::bool OR visibility = 'public'
                    OR (owner_group_id = ANY($4::uuid[])
                        AND (co_owner_group_id IS NULL
@@ -10046,7 +10048,8 @@ impl ClaimRepository {
     /// `contradicts`/`refutes` constitute dispute, and only from a contester
     /// that is still `is_current`. A superseded challenger is not live
     /// counter-evidence — without that filter a retracted contester would mark
-    /// its target contested permanently.
+    /// its target contested permanently. Nor is a link or a contester that
+    /// waits for review or was rejected (migration 417).
     ///
     /// Claims with no live dispute are ABSENT from the returned map rather
     /// than present with a zero (same contract as
@@ -10084,6 +10087,7 @@ impl ClaimRepository {
             WHERE e.target_id = ANY($1)
               AND e.source_type = 'claim' AND e.target_type = 'claim'
               AND e.relationship IN ('contradicts', 'refutes')
+              AND e.candidate_state = 'committed' AND src.candidate_state = 'committed'
               AND ($2::bool OR e.visibility = 'public'
                    OR (e.owner_group_id = ANY($3::uuid[])
                        AND (e.co_owner_group_id IS NULL

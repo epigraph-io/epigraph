@@ -2355,10 +2355,10 @@ async fn waiting_candidates_of(
         return Ok(Vec::new());
     }
     Ok(
-        epigraph_db::CandidateStateRepository::waiting_among(conn, viewer, claim_ids, edge_ids)
+        epigraph_db::CandidateStateRepository::uncommitted_among(conn, viewer, claim_ids, edge_ids)
             .await
             .map_err(internal_error)?
-            .into_iter()
+            .waiting()
             .map(|(kind, id)| WaitingCandidate {
                 kind: kind.as_str(),
                 id: id.to_string(),

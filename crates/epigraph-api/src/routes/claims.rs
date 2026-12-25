@@ -250,6 +250,10 @@ pub struct ClaimResponse {
     /// typed records existed may have none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retirement: Option<RetirementView>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent on a
+    /// committed row and on the response to a write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
     /// On a create: where the claim landed, `team`, `private` or `public`
     /// (docs/tenancy/claim-visibility-controls.md). Omitted elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -581,6 +585,7 @@ impl From<Claim> for ClaimResponse {
             was_created: false,
             authored_by: None,
             retirement: None,
+            candidate_state: None,
             visibility: None,
             owner_group_id: None,
             visibility_note: None,
@@ -1595,6 +1600,7 @@ pub async fn create_claim(
         was_created: false,
         authored_by: None,
         retirement: None,
+        candidate_state: None,
         visibility: None,
         owner_group_id: None,
         visibility_note: None,
@@ -1759,9 +1765,15 @@ pub async fn get_claim(
         None => true,
     };
 
+    let candidate_state =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &[id], &[])
+            .await?
+            .state_of(id);
+
     drop(read);
 
     let mut response = claim_response_for_read(claim, labels, encryption, trace_readable);
+    response.candidate_state = candidate_state;
     // GET only: `POST /api/v1/claims/batch-get` shares the body above and
     // carries neither field (both are omitted there).
     response.authored_by = Some(authored_by.into());
@@ -1836,6 +1848,7 @@ pub async fn get_claim(
         was_created: false,
         authored_by: None,
         retirement: None,
+        candidate_state: None,
         visibility: None,
         owner_group_id: None,
         visibility_note: None,
@@ -1931,8 +1944,16 @@ pub async fn list_claims(
             .map_err(|e| ApiError::DatabaseError {
                 message: format!("Failed to query labels: {e}"),
             })?;
+        let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+            &mut read,
+            &viewer,
+            &claim_ids,
+            &[],
+        )
+        .await?;
         for item in &mut items {
             item.labels = labels_map.remove(&item.id).unwrap_or_default();
+            item.candidate_state = uncommitted.state_of(item.id);
         }
     }
 
@@ -3199,6 +3220,10 @@ pub struct ClaimByLabelsResponse {
     pub labels: Vec<String>,
     pub is_current: bool,
     pub supersedes: Option<Uuid>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// GET /api/v1/claims/by-labels?labels=backlog[&exclude_labels=resolved][&current_only=true]
@@ -3309,6 +3334,11 @@ pub async fn list_by_labels(
         message: e.to_string(),
     })?;
 
+    let ids: Vec<Uuid> = rows.iter().map(|(c, _)| c.id.as_uuid()).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &ids, &[])
+            .await?;
+
     let mut headers = axum::http::HeaderMap::new();
     if let Some(next) = LabelCursor::next_page(&rows, limit) {
         let value = axum::http::HeaderValue::from_str(&next.encode()).map_err(|e| {
@@ -3330,6 +3360,7 @@ pub async fn list_by_labels(
                 labels: claim_labels,
                 is_current: c.is_current,
                 supersedes: c.supersedes.map(|s| s.as_uuid()),
+                candidate_state: uncommitted.state_of(c.id.as_uuid()),
             })
             .collect(),
     );

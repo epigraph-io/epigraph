@@ -3043,6 +3043,8 @@ impl EdgeRepository {
     /// row, a stamp forced past migration 070's trigger) would otherwise carry
     /// a hidden claim's id into the analysis (backlog 2e44a404).
     ///
+    /// Committed links between committed claims only (migration 417).
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer, among))]
@@ -3064,6 +3066,8 @@ impl EdgeRepository {
                    JOIN claims ct ON ct.id = e.target_id \
                   WHERE e.source_type = 'claim' \
                     AND e.target_type = 'claim' \
+                    AND e.candidate_state = 'committed' \
+                    AND cs.candidate_state = 'committed' AND ct.candidate_state = 'committed' \
                     AND e.source_id = ANY($1) \
                     AND e.target_id = ANY($1) \
                     /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cs} */ /* {VISIBILITY:ct} */ \
@@ -3077,6 +3081,8 @@ impl EdgeRepository {
                    JOIN claims ct ON ct.id = e.target_id \
                   WHERE e.source_type = 'claim' \
                     AND e.target_type = 'claim' \
+                    AND e.candidate_state = 'committed' \
+                    AND cs.candidate_state = 'committed' AND ct.candidate_state = 'committed' \
                     /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cs} */ /* {VISIBILITY:ct} */ \
                   LIMIT $1",
                 2,

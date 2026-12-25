@@ -1509,6 +1509,8 @@ struct SheafEdge {
 /// part in the sheaf, so an edge left on one (supersession keeps it) is not
 /// a sheaf edge on either side of the comparison (backlog 829de1e2).
 ///
+/// The edge and both endpoints must be committed (migration 417), as there.
+///
 /// A positive edge into a `workflow_step` claim (and a `corroborates` edge
 /// with a step on either end) is left out, as in
 /// `SheafRepository::get_epistemic_edge_pairs` (backlog cfebefb5): the tool
@@ -1530,6 +1532,8 @@ async fn sheaf_edges(
                 AND e.relationship IN ({SHEAF_RELATIONSHIPS}) \
                 AND (e.valid_to IS NULL OR e.valid_to > now()) \
                 AND src.is_current AND tgt.is_current \
+                AND e.candidate_state = 'committed' \
+                AND src.candidate_state = 'committed' AND tgt.candidate_state = 'committed' \
                 AND {moves_belief} \
                 AND NOT COALESCE((lower(e.relationship) = ANY (ARRAY['supports', 'elaborates', 'specializes', 'generalizes']) \
                                   AND 'workflow_step' = ANY(tgt.labels)) \

@@ -191,6 +191,11 @@ pub struct ClaimSummary {
     /// Whether this claim is the current (latest) version
     pub is_current: bool,
 
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
+
     /// When this claim was created
     pub created_at: DateTime<Utc>,
 
@@ -568,6 +573,16 @@ pub async fn list_claims_query(
         None
     };
 
+    let page_ids: Vec<uuid::Uuid> = rows.iter().map(|c| c.id.as_uuid()).collect();
+    let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut read,
+        &viewer,
+        &page_ids,
+        &[],
+    )
+    .await
+    .map_err(|e| scoped_read_failure(&e, "Candidate state query failed"))?;
+
     crate::routes::finish_scoped_read(read, "list_claims_query").await?;
 
     let paginated: Vec<ClaimSummary> = rows
@@ -579,6 +594,7 @@ pub async fn list_claims_query(
             truth_value: c.truth_value.value(),
             agent_id: c.agent_id.as_uuid(),
             is_current: c.is_current,
+            candidate_state: uncommitted.state_of(c.id.as_uuid()),
             created_at: c.created_at,
             updated_at: c.updated_at,
         })
@@ -933,6 +949,7 @@ pub async fn list_claims_query(
             truth_value: c.truth_value.value(),
             agent_id: c.agent_id.as_uuid(),
             is_current: c.is_current,
+            candidate_state: None,
             created_at: c.created_at,
             updated_at: c.updated_at,
         })

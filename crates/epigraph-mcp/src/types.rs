@@ -2965,6 +2965,10 @@ pub struct NeighborhoodEdge {
     /// database clock at read time (backlog c7b9d39f). Only
     /// `include_retired: true` returns such an edge.
     pub retired: bool,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3005,6 +3009,10 @@ pub struct TraverseNode {
     /// one `recall` reports as `belief_score` for the same claim and caller.
     pub belief_score: Option<f64>,
     pub depth: i32,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3012,6 +3020,10 @@ pub struct TraverseEdge {
     pub source_id: String,
     pub target_id: String,
     pub relationship: String,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

@@ -1021,6 +1021,10 @@ pub async fn query_claims(
     let labels_map = ClaimRepository::labels_by_ids(&mut *read, viewer, &ids)
         .await
         .map_err(internal_error)?;
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, viewer, &ids, &[])
+            .await
+            .map_err(internal_error)?;
     read.commit().await.map_err(internal_error)?;
 
     let results: Vec<ClaimResponse> = claims
@@ -1042,6 +1046,7 @@ pub async fn query_claims(
                 supersedes: c.supersedes.map(|s| s.as_uuid().to_string()),
                 // What min_truth / max_truth were compared against.
                 belief_score: Some(score),
+                candidate_state: uncommitted.state_of(id),
             }
         })
         .collect();
@@ -1109,6 +1114,13 @@ pub async fn get_claim(
     let retirement = ClaimRepository::retirement_record(&mut *read, viewer, id)
         .await
         .map_err(internal_error)?;
+
+    // A claim stored for review, or rejected by one, says so.
+    let candidate_state =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, viewer, &[id], &[])
+            .await
+            .map_err(internal_error)?
+            .state_of(id);
 
     // The resolution claims that settle something about this claim, and its own
     // record when it is one (migration 471; backlog 915dc064). Absent when
@@ -1246,6 +1258,7 @@ pub async fn get_claim(
             is_current: claim.is_current,
             supersedes: claim.supersedes.map(|s| s.as_uuid().to_string()),
             belief_score: None,
+            candidate_state,
         },
         classification,
         open_challenge_count,

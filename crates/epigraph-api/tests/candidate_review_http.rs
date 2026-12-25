@@ -646,3 +646,70 @@ async fn a_live_write_over_a_waiting_candidate_is_refused_with_its_id(pool: PgPo
     }
     assert_eq!(heard, [200, 200]);
 }
+
+/// Every row a reader returns that is not committed says so, and a committed
+/// row does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn readers_mark_what_is_not_committed(pool: PgPool) {
+    /// `candidate_state` of the row with this id.
+    fn mark(rows: &Value, wanted: Uuid) -> Value {
+        rows.as_array()
+            .expect("rows")
+            .iter()
+            .find(|r| id(r) == wanted)
+            .unwrap_or_else(|| panic!("no {wanted} in {rows}"))
+            .get("candidate_state")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+    let w = world(&pool).await;
+    let target = w.claim("the bell rang at six", false).await;
+    let source = w.claim("the bell rope was pulled at six", false).await;
+    let waiting = w.claim("the bell was tolled by hand", true).await;
+    let rejected = w.claim("the bell has no clapper", true).await;
+    w.decide("claims", w.colleague, "reject", &[rejected]).await;
+    let staged = w.link(source, target, true).await;
+    let live = w.link(waiting, target, false).await;
+    for claim in [target, waiting, rejected] {
+        sqlx::query("UPDATE claims SET labels = ARRAY['bell'] WHERE id = $1")
+            .bind(claim)
+            .execute(&pool)
+            .await
+            .expect("label");
+    }
+
+    let read = |path: String| {
+        let w = &w;
+        async move {
+            let (status, out) = w
+                .call(Method::GET, &path, w.reader, &["claims:read"], None)
+                .await;
+            assert_eq!(status, 200, "{path}: {out}");
+            out
+        }
+    };
+    let listed = read("/api/v1/claims?limit=50".into()).await["claims"].clone();
+    let labelled = read("/api/v1/claims/by-labels?labels=bell".into()).await;
+    let ids = [target, waiting, rejected];
+    let (status, batch) = w
+        .post("/api/v1/claims/batch-get", w.reader, json!({"ids": ids}))
+        .await;
+    assert_eq!(status, 200, "{batch}");
+    for (claim, state) in [
+        (target, Value::Null),
+        (waiting, json!("candidate")),
+        (rejected, json!("rejected")),
+    ] {
+        let one = read(format!("/api/v1/claims/{claim}")).await;
+        assert_eq!(mark(&json!([one]), claim), state);
+        assert_eq!(mark(&listed, claim), state);
+        assert_eq!(mark(&labelled, claim), state);
+        assert_eq!(mark(&batch["claims"], claim), state);
+    }
+    let edges = read(format!("/api/v1/edges?target_id={target}")).await;
+    let near = read(format!("/api/v1/claims/{target}/neighborhood")).await;
+    for rows in [&edges, &near["edges"]] {
+        assert_eq!(mark(rows, staged), json!("candidate"));
+        assert_eq!(mark(rows, live), Value::Null);
+    }
+}

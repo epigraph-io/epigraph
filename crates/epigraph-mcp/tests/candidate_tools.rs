@@ -459,3 +459,97 @@ async fn a_link_held_once_per_pair_is_not_staged(pool: PgPool) {
     }
     assert_eq!(w.rows().await, before);
 }
+
+/// Every row a reader returns that is not committed says so, a committed row
+/// does not, and a waiting `contradicts` link contests nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn readers_mark_what_is_not_committed(pool: PgPool) {
+    fn p<T: serde::de::DeserializeOwned>(value: Value) -> T {
+        serde_json::from_value(value).expect("params")
+    }
+    /// `candidate_state` of the row whose `key` is `id`.
+    fn mark(rows: &Value, key: &str, id: Uuid) -> Value {
+        rows.as_array()
+            .expect("rows")
+            .iter()
+            .find(|r| r[key] == json!(id))
+            .unwrap_or_else(|| panic!("no {id} in {rows}"))
+            .get("candidate_state")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+    let w = world(pool).await;
+    let target = w.claim("the quorbulator hummed all night", false).await;
+    let source = w.claim("the quorbulator was silent all night", false).await;
+    let waiting = w.claim("the quorbulator was unplugged", true).await;
+    let rejected = w.claim("the quorbulator was never built", true).await;
+    w.decide(false, w.colleague, "reject", &[rejected]).await;
+    let viewer = w.viewer(w.reader).await;
+    let belief = |claim: Uuid| {
+        let params = p(json!({"claim_id": claim}));
+        tools::ds::get_belief(&w.server, &viewer, params)
+    };
+    let before = json_of(&belief(target).await.expect("belief"));
+
+    let params = LinkEpistemicParams {
+        source_claim_id: source.to_string(),
+        target_claim_id: target.to_string(),
+        relationship: "contradicts".into(),
+        properties: None,
+    };
+    let (author, auth) = (w.viewer(w.author).await, token(w.author));
+    let staged = candidates::stage_candidate_edge(&w.server, &author, params, Some(&auth)).await;
+    let edge = uuid(&json_of(&staged.expect("stage"))["edge_id"]);
+    let from_waiting = uuid(&w.link(waiting, target, false).await.expect("link")["edge_id"]);
+
+    let after = json_of(&belief(target).await.expect("belief"));
+    assert_eq!(after, before, "the link moves no belief");
+
+    let expected = [
+        (target, Value::Null),
+        (waiting, json!("candidate")),
+        (rejected, json!("rejected")),
+    ];
+    for (claim, state) in &expected {
+        let params = p(json!({"claim_id": claim}));
+        let got = tools::claims::get_claim(&w.server, &viewer, params).await;
+        assert_eq!(json_of(&got.expect("get_claim"))["candidate_state"], *state);
+    }
+    let listed = tools::claims::query_claims(&w.server, &viewer, p(json!({"limit": 50}))).await;
+    let listed = json_of(&listed.expect("query_claims"));
+    let recalled = tools::memory::recall(
+        &w.server,
+        &viewer,
+        p(json!({"query": "quorbulator", "min_truth": 0.0, "limit": 10})),
+    )
+    .await;
+    let recalled = json_of(&recalled.expect("recall"))["results"].clone();
+    for (claim, state) in &expected {
+        assert_eq!(mark(&listed, "id", *claim), *state);
+        assert_eq!(mark(&recalled, "claim_id", *claim), *state);
+    }
+    let hit = recalled.as_array().expect("hits").iter();
+    let hit = hit.clone().find(|h| h["claim_id"] == json!(target));
+    assert_eq!(hit.expect("the target").get("is_contested"), None);
+
+    let params = p(json!({"node_id": target, "relationship": "contradicts"}));
+    let near = tools::graph::get_neighborhood(&w.server, &viewer, params).await;
+    let near = json_of(&near.expect("get_neighborhood"));
+    assert_eq!(mark(&near["edges"], "edge_id", edge), json!("candidate"));
+    let params = p(json!({"node_id": target, "relationship": "supports"}));
+    let near = tools::graph::get_neighborhood(&w.server, &viewer, params).await;
+    let near = json_of(&near.expect("get_neighborhood"));
+    assert_eq!(mark(&near["edges"], "edge_id", from_waiting), Value::Null);
+
+    for (start, state, link_state) in [
+        (source, Value::Null, json!("candidate")),
+        (waiting, json!("candidate"), Value::Null),
+    ] {
+        let params = p(json!({"start_id": start, "max_depth": 1}));
+        let walk = tools::graph::traverse(&w.server, &viewer, params).await;
+        let walk = json_of(&walk.expect("traverse"));
+        assert_eq!(mark(&walk["nodes"], "id", start), state);
+        assert_eq!(mark(&walk["nodes"], "id", target), Value::Null);
+        assert_eq!(mark(&walk["edges"], "target_id", target), link_state);
+    }
+}

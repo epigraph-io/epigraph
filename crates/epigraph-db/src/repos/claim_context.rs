@@ -542,6 +542,7 @@ impl ClaimContextRepository {
                 AND e.target_id <> $1
                 AND lower(e.relationship) = ANY($2::text[])
                 AND (e.valid_to IS NULL OR e.valid_to > now())
+                AND e.candidate_state = 'committed' AND c.candidate_state = 'committed'
                 /* {EDGE_VISIBILITY:e} */
               UNION ALL
               SELECT lower(e.relationship) AS relationship, 'incoming'::text AS direction
@@ -551,6 +552,7 @@ impl ClaimContextRepository {
                 AND e.source_id <> $1
                 AND lower(e.relationship) = ANY($2::text[])
                 AND (e.valid_to IS NULL OR e.valid_to > now())
+                AND e.candidate_state = 'committed' AND c.candidate_state = 'committed'
                 /* {EDGE_VISIBILITY:e} */
             )
             SELECT relationship, direction, COUNT(*) AS count
@@ -575,8 +577,9 @@ impl ClaimContextRepository {
     /// descending (newest first), after `after`.
     ///
     /// An edge is listed only when it is in force, the viewer may read it
-    /// AND its far claim, the far claim is current, and the relationship is
-    /// one of [`CONTEXT_EPISTEMIC_RELATIONSHIPS`] in either case.
+    /// AND its far claim, the far claim is current, both are committed
+    /// (migration 417), and the relationship is one of
+    /// [`CONTEXT_EPISTEMIC_RELATIONSHIPS`] in either case.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the query fails.
@@ -602,6 +605,7 @@ impl ClaimContextRepository {
                 AND e.target_id <> $1
                 AND lower(e.relationship) = ANY($2::text[])
                 AND (e.valid_to IS NULL OR e.valid_to > now())
+                AND e.candidate_state = 'committed' AND c.candidate_state = 'committed'
                 /* {EDGE_VISIBILITY:e} */
               UNION ALL
               SELECT e.id AS edge_id, lower(e.relationship) AS relationship,
@@ -615,6 +619,7 @@ impl ClaimContextRepository {
                 AND e.source_id <> $1
                 AND lower(e.relationship) = ANY($2::text[])
                 AND (e.valid_to IS NULL OR e.valid_to > now())
+                AND e.candidate_state = 'committed' AND c.candidate_state = 'committed'
                 /* {EDGE_VISIBILITY:e} */
             )
             SELECT edge_id, relationship, direction, strength, edge_created_at, neighbor_id,
