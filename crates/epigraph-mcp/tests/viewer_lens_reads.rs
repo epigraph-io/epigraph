@@ -1,11 +1,12 @@
-//! The opt-in viewer lens on `get_claim` and `get_belief` (backlog c08ba5fa):
+//! The opt-in viewer lens on `get_claim`, `get_belief`, `recall` and
+//! `recall_with_context` (backlog c08ba5fa):
 //! `viewer_lens: true` adds `lensed_belief` with `kind = "viewer"`, the
 //! claim's belief folded on read from every input the CALLER may read.
 //!
 //! The fixture is a public claim whose only input is an edge co-owned by two
 //! groups, so the shared belief never folds it. A caller inside both groups
-//! is served the fold of that input; a caller inside one is served the
-//! vacuous value; without the flag the key is absent; the flag and a
+//! is served the fold of that input; a caller inside one is served no
+//! lens, as on a claim with no input; without the flag the key is absent; the flag and a
 //! perspective lens (or a `frame_id`) together are refused.
 //!
 //! The fold reads group-private rows (the co-owned edge, its membership
@@ -26,6 +27,8 @@ use epigraph_engine::edge_factor::{
 };
 use epigraph_mcp::tools::claims::get_claim;
 use epigraph_mcp::tools::ds::get_belief;
+use epigraph_mcp::tools::memory::__test_only::recall_with_pgvec;
+use epigraph_mcp::tools::recall::__test_only::recall_with_context_with_pgvec;
 use epigraph_mcp::types::{GetBeliefParams, GetClaimParams};
 use epigraph_mcp::{embed::McpEmbedder, EpiGraphMcpFull};
 use rmcp::model::{CallToolResult, ErrorCode};
@@ -159,7 +162,7 @@ async fn both_tools(
 }
 
 /// A caller inside both groups is served a non-vacuous fold; a caller
-/// inside one is served the vacuous value.
+/// inside one is served no lens.
 async fn assert_served_lenses(server: &EpiGraphMcpFull, f: &Fixture) {
     for lens in both_tools(server, &f.both, f.target, Some(true)).await {
         assert_eq!(lens["kind"], "viewer", "{lens}");
@@ -172,11 +175,9 @@ async fn assert_served_lenses(server: &EpiGraphMcpFull, f: &Fixture) {
     }
 
     for lens in both_tools(server, &f.co_owner_only, f.target, Some(true)).await {
-        assert_eq!(lens["kind"], "viewer", "{lens}");
-        assert_eq!(
-            (lens["belief"].as_f64(), lens["plausibility"].as_f64()),
-            (Some(0.0), Some(1.0)),
-            "a caller inside one group is served the vacuous value: {lens}"
+        assert!(
+            lens.is_null(),
+            "a caller inside one group may read no input, so has no lens: {lens}"
         );
     }
 }
@@ -252,4 +253,203 @@ async fn the_viewer_lens_excludes_a_perspective_and_a_frame(pool: PgPool) {
         "{}",
         err.message
     );
+}
+
+// ── the recall page ─────────────────────────────────────────────────────────
+
+/// The query vector every embedded claim of the page shares.
+fn unit_pgvec() -> String {
+    let mut v = vec!["0.0"; 1536];
+    v[0] = "1.0";
+    format!("[{}]", v.join(","))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Tool {
+    Recall,
+    RecallWithContext,
+}
+
+const BOTH_RECALLS: [Tool; 2] = [Tool::Recall, Tool::RecallWithContext];
+
+/// `args` over the tool's defaults, for a query every fixture claim matches.
+async fn recall_page(
+    tool: Tool,
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    args: Value,
+) -> Result<Value, rmcp::ErrorData> {
+    let mut params = serde_json::json!({"query": "lens", "min_truth": 0.0, "limit": 20});
+    params
+        .as_object_mut()
+        .expect("object")
+        .extend(args.as_object().expect("object").clone());
+    let out = match tool {
+        Tool::Recall => {
+            let params = serde_json::from_value(params).expect("RecallParams");
+            recall_with_pgvec(server, viewer, params, Some(unit_pgvec())).await
+        }
+        Tool::RecallWithContext => {
+            let params = serde_json::from_value(params).expect("RecallWithContextParams");
+            recall_with_context_with_pgvec(server, viewer, params, 1536, &unit_pgvec()).await
+        }
+    };
+    out.map(|r| parse_json(&r))
+}
+
+/// `(claim id, hit)` in rank order.
+fn hits(page: &Value) -> Vec<(String, Value)> {
+    page["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("results: {page}"))
+        .iter()
+        .map(|h| {
+            let id = h.get("claim_id").or_else(|| h.get("paragraph_id"));
+            let id = id.and_then(Value::as_str).expect("hit id");
+            (id.to_string(), h.clone())
+        })
+        .collect()
+}
+
+/// Embed every claim of the fixture graph, and add a decomposed claim and
+/// one with no input: neither has a frame to fold on. Returns those two.
+async fn recallable(pool: &PgPool) -> [Uuid; 2] {
+    let (author, _) = fixture::seed_agent_with_group(pool, "mcp-lens-page").await;
+    let compound = fixture::seed_public_claim(pool, author, "mcp lens compound").await;
+    let bare = fixture::seed_public_claim(pool, author, "mcp lens bare").await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'decomposes_to')",
+    )
+    .bind(compound)
+    .bind(bare)
+    .execute(pool)
+    .await
+    .expect("decompose");
+    sqlx::query("UPDATE claims SET embedding = $1::vector")
+        .bind(unit_pgvec())
+        .execute(pool)
+        .await
+        .expect("embed");
+    [compound, bare]
+}
+
+/// Every stored belief: all `claims` and `ds_combined_beliefs` rows (the
+/// second holds the scoped beliefs too), as text.
+async fn stored_beliefs(pool: &PgPool) -> String {
+    sqlx::query_scalar(
+        "SELECT (SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.id), '[]') FROM claims c)::text \
+             || (SELECT COALESCE(jsonb_agg(to_jsonb(d) ORDER BY d.id), '[]') \
+                   FROM ds_combined_beliefs d)::text",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("stored beliefs")
+}
+
+/// On `epigraph_app`: each hit of a page carries the caller's own fold, the
+/// page itself (ids, order, scores) is the one served without the flag, and
+/// no stored belief changes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_recall_page_carries_each_callers_own_lens_on_the_app_role(pool: PgPool) {
+    let f = co_owned_input(&pool).await;
+    let unfoldable = recallable(&pool).await;
+    let server = app_role_server(&pool).await;
+    let before = stored_beliefs(&pool).await;
+
+    for tool in BOTH_RECALLS {
+        for (who, viewer) in [("both", &f.both), ("co-owner only", &f.co_owner_only)] {
+            let at = format!("{tool:?}, {who}");
+            let plain = hits(
+                &recall_page(tool, &server, viewer, serde_json::json!({}))
+                    .await
+                    .expect("plain page"),
+            );
+            for (id, hit) in &plain {
+                assert!(
+                    hit.get("lensed_belief").is_none(),
+                    "{at}: no flag, no key on {id}: {hit}"
+                );
+            }
+
+            let page = recall_page(
+                tool,
+                &server,
+                viewer,
+                serde_json::json!({"viewer_lens": true}),
+            )
+            .await
+            .expect("lensed page");
+            assert!(page.get("degraded").is_none(), "{at}: {page}");
+            let mut lensed = hits(&page);
+            let lens_of = |id: Uuid| {
+                let (_, hit) = lensed
+                    .iter()
+                    .find(|(h, _)| *h == id.to_string())
+                    .unwrap_or_else(|| panic!("{at}: PREMISE: {id} is recalled: {page}"));
+                hit.get("lensed_belief").cloned()
+            };
+            if who == "both" {
+                let lens =
+                    lens_of(f.target).unwrap_or_else(|| panic!("{at}: a lens on the target"));
+                assert_eq!(lens["kind"], "viewer", "{at}: {lens}");
+                assert!(lens.get("perspective_id").is_none(), "{at}: {lens}");
+                assert!(
+                    lens["belief"].as_f64().expect("belief") > 0.0,
+                    "{at}: a caller inside both groups folds the co-owned input: {lens}"
+                );
+                // The page serves what the single read serves.
+                let [single, _] = both_tools(&server, viewer, f.target, Some(true)).await;
+                assert_eq!(lens, single, "{at}: the page and get_claim agree");
+            } else {
+                assert_eq!(
+                    lens_of(f.target),
+                    None,
+                    "{at}: a caller who may read no input is answered as on a claim with none"
+                );
+            }
+            for id in unfoldable {
+                assert_eq!(lens_of(id), None, "{at}: nothing to fold on {id}");
+            }
+
+            for (_, hit) in &mut lensed {
+                hit.as_object_mut().expect("hit").remove("lensed_belief");
+            }
+            assert_eq!(lensed, plain, "{at}: the lens annotates and nothing else");
+        }
+    }
+    assert_eq!(
+        stored_beliefs(&pool).await,
+        before,
+        "a lensed page stores no belief"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_recall_page_refuses_the_viewer_lens_beside_a_frame_or_a_perspective(pool: PgPool) {
+    let f = co_owned_input(&pool).await;
+    let server = build_test_server(pool.clone());
+    let id = Uuid::new_v4().to_string();
+    for tool in BOTH_RECALLS {
+        for (beside, args) in [
+            (
+                "frame_id",
+                serde_json::json!({"viewer_lens": true, "frame_id": id}),
+            ),
+            (
+                "perspective_id",
+                serde_json::json!({"viewer_lens": true, "frame_id": id, "perspective_id": id}),
+            ),
+        ] {
+            let err = recall_page(tool, &server, &f.both, args)
+                .await
+                .expect_err("refused");
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{tool:?}, {beside}");
+            assert!(
+                err.message.contains("viewer_lens") && err.message.contains(beside),
+                "{tool:?}, {beside}: {}",
+                err.message
+            );
+        }
+    }
 }

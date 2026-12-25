@@ -79,6 +79,7 @@ async fn recall_falls_back_to_scope_honoring_lexical_when_embedder_down(pool: Pg
         agent_id: None,
         frame_id: None,
         perspective_id: None,
+        viewer_lens: None,
         include_workflows: false,
         exclude_contested: false,
         since: None,

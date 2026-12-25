@@ -184,6 +184,7 @@ fn base_params(depth: Option<u32>, limit: u32) -> RecallWithContextParams {
         groundedness_gate: None,
         frame_id: None,
         perspective_id: None,
+        viewer_lens: None,
         graph_expansion_depth: depth,
         exclude_contested: false,
         since: None,

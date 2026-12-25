@@ -165,6 +165,14 @@
         "null"
       ],
       "default": null
+    },
+    "viewer_lens": {
+      "description": "Optional. true adds to each hit you can fold lensed_belief with kind \"viewer\": the claim's belief folded on read from every input YOU may read, including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. Absent on a compound or a claim with no input you may read. Never stored; ranking and min_truth stay on the shared belief. Cannot be combined with frame_id or perspective_id.",
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "default": null
     }
   },
   "required": [

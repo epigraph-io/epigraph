@@ -16,6 +16,8 @@
 //! The codebase has no dedicated not-found `ErrorCode`; per convention
 //! (`ds.rs::get_belief`, `claims.rs::get_claim`) not-found is `INVALID_PARAMS`.
 
+use std::collections::HashMap;
+
 use epigraph_db::{FrameRepository, PerspectiveRepository};
 use serde::Serialize;
 use uuid::Uuid;
@@ -94,6 +96,96 @@ pub fn resolve_lens_get_belief(
     }
 }
 
+/// Whether the caller asked for its viewer lens (`viewer_lens: true`; backlog
+/// c08ba5fa). A response carries one `lensed_belief`, so the viewer lens and
+/// a perspective lens are exclusive. The viewer lens folds on the frame the
+/// shared cache folds, not on a caller's `frame_id`, so the two are
+/// exclusive too: `get_belief` would otherwise frame its main value on
+/// `frame_id` and the lens on another frame, and a caller comparing them
+/// would compare two frames.
+///
+/// # Errors
+/// `INVALID_PARAMS` when `viewer_lens` is true and `frame_id` or
+/// `perspective_id` is given.
+pub fn wants_viewer_lens(
+    viewer_lens: Option<bool>,
+    frame_id: Option<&str>,
+    perspective_id: Option<&str>,
+) -> Result<bool, ServiceError> {
+    match (viewer_lens.unwrap_or(false), frame_id, perspective_id) {
+        (true, _, Some(_)) => Err(invalid_params(
+            "viewer_lens and perspective_id each select the lensed_belief; pass one",
+        )),
+        (true, Some(_), None) => Err(invalid_params(
+            "viewer_lens folds on the frame the shared belief folds (echoed as \
+             lensed_belief.frame_id); drop frame_id",
+        )),
+        (wanted, _, _) => Ok(wanted),
+    }
+}
+
+/// The caller's viewer lens of every claim on a recall page
+/// ([`epigraph_engine::belief_query::viewer_lensed_belief_batch_conn`]), and
+/// whether any part of it failed. A claim with no input the
+/// caller may read, or a compound, is absent from the map and is not a
+/// failure.
+///
+/// Degrade-not-fail, as the perspective post-pass: a claim that cannot be
+/// folded, or a failed batch, is logged and left out. `conn` is the page's
+/// stamped read; the batch runs in a savepoint that is always rolled back, so
+/// a failed statement cannot abort the reads after it and nothing it did
+/// could be kept.
+///
+/// # Errors
+/// A fault when the savepoint cannot be opened or rolled back.
+pub(crate) async fn viewer_lensed_page(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_ids: &[Uuid],
+) -> Result<(HashMap<Uuid, LensedBelief>, bool), ServiceError> {
+    let mut sp = crate::recall::optional_read(conn).await?;
+    let got = epigraph_engine::belief_query::viewer_lensed_belief_batch_conn(
+        &mut sp,
+        viewer,
+        claim_ids,
+        epigraph_engine::atom_items::modes(),
+    )
+    .await;
+    sp.rollback()
+        .await
+        .map_err(|e| ServiceError::Fault(Fault::Sqlx(e)))?;
+
+    let mut failed = false;
+    let mut by_claim = HashMap::new();
+    match got {
+        Ok(page) => {
+            for c in page {
+                match c.interval {
+                    Ok(interval) => {
+                        by_claim.insert(c.claim_id, LensedBelief::viewer(c.frame_id, &interval));
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            claim_id = %c.claim_id,
+                            error = %e,
+                            "viewer lens compute failed; serving no lens for this claim"
+                        );
+                        failed = true;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "viewer lens batch failed; serving no lens for this page"
+            );
+            failed = true;
+        }
+    }
+    Ok((by_claim, failed))
+}
+
 /// Verify both the frame and perspective exist BEFORE any belief compute, so a
 /// typo'd UUID fails fast (and the page loop is never entered with a bad lens).
 ///
@@ -133,8 +225,9 @@ pub async fn validate_lens_exists(
 /// Additive per-claim belief computed under a read lens.
 ///
 /// Attached as an `Option<LensedBelief>` on the four context-delivery read
-/// tools (`recall`, `recall_with_context`, `get_claim`, `get_belief`) ONLY when
-/// a valid lens is supplied. Serialize-only with
+/// tools (`recall`, `recall_with_context`, `get_claim`, `get_belief`), and on
+/// `GET /api/v1/claims/:id/belief`, ONLY when a valid lens is supplied.
+/// Serialize-only with
 /// `#[serde(skip_serializing_if = "Option::is_none")]` on the field so a
 /// lens-free call is byte-identical to today (the key is omitted, never `null`).
 ///
@@ -142,10 +235,10 @@ pub async fn validate_lens_exists(
 /// * `"perspective"`: `epigraph_engine::belief_query::get_perspective_belief`
 ///   recomputes the claim's belief on-read, re-discounting every stored BBA
 ///   by the perspective's reliability maps;
-/// * `"viewer"` (`get_claim` and `get_belief` with `viewer_lens`; backlog
-///   c08ba5fa): `epigraph_engine::belief_query::viewer_lensed_belief_conn`
-///   folds on read every input the CALLER may read, on the frame the shared
-///   cache folds, including an input narrower than the claim (a co-owned
+/// * `"viewer"` (`viewer_lens: true`; backlog c08ba5fa):
+///   `epigraph_engine::belief_query::viewer_lensed_belief_conn`, or its batch
+///   form on a recall page, folds on read every input the CALLER may read, on
+///   the frame the shared cache folds, including an input narrower than the claim (a co-owned
 ///   edge) that the shared belief never folds. Never stored; no
 ///   `perspective_id`.
 ///
