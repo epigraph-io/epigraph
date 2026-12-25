@@ -2950,62 +2950,23 @@ pub fn resolve_doi(extraction: &DocumentExtraction) -> String {
     if let Some(uri) = &extraction.source.uri {
         if !is_placeholder_document_key(uri) {
             let key = canonical_document_key(uri);
-            // An arXiv DOI goes on to the scan, which drops what a link may
-            // carry after the id (`/`, `?...`).
-            let is_doi = epigraph_db::repos::paper::is_bare_doi(&key);
-            let arxiv_prefix = epigraph_db::repos::paper::ARXIV_DOI_PREFIX;
-            let is_arxiv_doi = key
-                .get(..arxiv_prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(arxiv_prefix));
-            if is_doi && !is_arxiv_doi {
+            if epigraph_db::repos::paper::is_bare_doi(&key) {
                 return key;
             }
-            // Hand-rolled arXiv pattern: \d{4}\.\d{4,5}. It matches any digit
-            // run, so against an external_id it counts only when the uri
-            // names arXiv (host or `arXiv:` scheme); a date-shaped path
-            // segment must not fabricate a shared arXiv key. Without an
-            // external_id the legacy behaviour is kept so existing keys hold.
-            let names_arxiv = !has_external_id || uri.to_ascii_lowercase().contains("arxiv");
-            if let Some(arxiv) = find_arxiv_id(uri).filter(|_| names_arxiv) {
-                return format!("10.48550/arXiv.{arxiv}");
+            // Another site's page for an arXiv paper. Only a uri that names
+            // arXiv is searched: elsewhere a digit run of that shape is a
+            // date, or part of a publisher's own number.
+            if uri.to_ascii_lowercase().contains("arxiv") {
+                if let Some(id) = epigraph_db::repos::paper::arxiv_id_within(uri) {
+                    return format!("{}{id}", epigraph_db::repos::paper::ARXIV_DOI_PREFIX);
+                }
             }
-            if is_doi || !has_external_id {
+            if !has_external_id {
                 return key;
             }
         }
     }
     synthetic_document_key(&extraction.source)
-}
-
-fn find_arxiv_id(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    'outer: for start in 0..bytes.len() {
-        if start + 9 > bytes.len() {
-            return None;
-        }
-        // Need 4 digits, '.', then 4 or 5 digits.
-        for i in 0..4 {
-            if !bytes[start + i].is_ascii_digit() {
-                continue 'outer;
-            }
-        }
-        if bytes[start + 4] != b'.' {
-            continue;
-        }
-        let mut tail = 0;
-        while tail < 5 && start + 5 + tail < bytes.len() && bytes[start + 5 + tail].is_ascii_digit()
-        {
-            tail += 1;
-        }
-        if tail >= 4 {
-            return Some(
-                std::str::from_utf8(&bytes[start..start + 5 + tail])
-                    .ok()?
-                    .to_string(),
-            );
-        }
-    }
-    None
 }
 
 /// Whether `planned` is written by id (`create_with_id_if_absent`) rather than
@@ -3994,10 +3955,32 @@ mod tests {
                 format!("https://dx.doi.org/{doi}"),
                 format!("doi:{doi}"),
                 doi.to_string(),
+                format!("https://dl.acm.org/doi/{doi}"),
+                format!("https://dl.acm.org/doi/pdf/{doi}"),
+                format!("https://doi.org/{doi}/"),
+                format!("https://doi.org/{doi}?download=1"),
+                format!("https://doi.org/{doi}#sec1"),
             ] {
                 assert_eq!(key_for_uri(&uri), doi, "source.uri = {uri:?}");
             }
         }
+    }
+
+    /// A digit run shaped like an arXiv id keys nothing unless the uri names
+    /// arXiv, and then only when its month exists.
+    #[test]
+    fn an_arxiv_shaped_run_counts_only_in_a_uri_that_names_arxiv() {
+        for uri in [
+            "https://lab.example/eln/2606.04990/notebook",
+            "https://lab.example/arxiv/2613.04990",
+            "https://lab.example/arxiv/3292500.3330701",
+        ] {
+            assert_eq!(key_for_uri(uri), uri);
+        }
+        assert_eq!(
+            key_for_uri("https://lab.example/arXiv:2606.04990"),
+            "10.48550/arXiv.2606.04990"
+        );
     }
 
     /// Every spelling of an arXiv link still keys the arXiv DOI.
@@ -4023,10 +4006,9 @@ mod tests {
                 "source.uri = {uri:?}"
             );
         }
-        // An old-style id is no digit run: its DOI is the key as given, also
-        // beside an external_id.
+        // An old-style id too, also beside an external_id.
         let mut old_style = src("A preprint");
-        old_style.uri = Some("https://doi.org/10.48550/arXiv.hep-th/9901001".to_string());
+        old_style.uri = Some("https://doi.org/10.48550/arXiv.hep-th/9901001v2".to_string());
         old_style.external_id = Some("eln-7".to_string());
         assert_eq!(
             resolve_doi(&extraction_of(old_style)),
