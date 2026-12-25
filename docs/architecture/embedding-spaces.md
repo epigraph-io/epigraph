@@ -137,8 +137,8 @@ evidence has no retired state of its own, so readers exclude a retired claim's e
 route or tool uses the table yet.
 
 A seal nulls `evidence.embedding` and deletes these rows. An unseal for good queues one
-`evidence_embedding_generation` job per evidence row, which fills `evidence.embedding` again; the
-rows of this table are not rebuilt.
+`evidence_embedding_generation` job per figure, which fills `evidence.embedding` from the caption
+again; the rows of this table are not rebuilt.
 
 The rows carry the claim's tenancy the same way every tier-A table does (a declared row, or the
 inherited arm from the claim); the migration that adds the table declares it in the tenancy

@@ -2902,10 +2902,10 @@ pub async fn unseal_manifest(
 /// predicates carry the whole weight.
 ///
 /// **The evidence rows have a job of their own.** The seal nulled
-/// `evidence.embedding` too, and no backfill fills that column, so each evidence
-/// row of a restored claim is queued as an `EvidenceEmbeddingGeneration`. The
-/// rows are the ones this commit's full cover names, so the frozen item set
-/// stays claims only.
+/// `evidence.embedding` too, and no backfill fills that column, so each figure of
+/// a restored claim, the one kind of evidence a submission embeds, is queued as an
+/// `EvidenceEmbeddingGeneration`. The rows are the ones this commit's full cover
+/// names, so the frozen item set stays claims only.
 ///
 /// # Errors
 ///
@@ -3118,13 +3118,24 @@ pub async fn unseal_commit(
             .map_err(plan_write_error)?;
 
     // A re-seal seals these claims again next, so their text is not queued for the
-    // embedding provider.
+    // embedding provider. Of the evidence, only the kind a submission embeds is.
     let to_embed: &[Uuid] = if body.reseal { &[] } else { &restored };
-    let evidence_to_embed = items
+    let restored_evidence: Vec<Uuid> = items
         .iter()
         .filter(|i| to_embed.contains(&i.claim_id))
         .flat_map(|i| &i.evidence)
-        .map(|e| epigraph_jobs::EpiGraphJob::EvidenceEmbeddingGeneration { evidence_id: e.id });
+        .map(|e| e.id)
+        .collect();
+    let evidence_to_embed =
+        PrivatizationRepository::embedded_evidence_conn(&mut tx, &restored_evidence)
+            .await
+            .map_err(plan_write_error)?
+            .into_iter()
+            .map(
+                |evidence_id| epigraph_jobs::EpiGraphJob::EvidenceEmbeddingGeneration {
+                    evidence_id,
+                },
+            );
     let jobs = to_embed
         .iter()
         .map(|claim_id| epigraph_jobs::EpiGraphJob::EmbeddingGeneration {

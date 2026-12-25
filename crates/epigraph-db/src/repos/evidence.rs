@@ -35,11 +35,24 @@ impl EmbeddingSpace {
     };
 }
 
-/// The text an evidence row (`e`) is embedded from. A figure's is its caption, as
-/// when it was submitted: its `raw_content` is the image itself.
-const EVIDENCE_EMBEDDING_TEXT: &str = "CASE \
-     WHEN e.evidence_type = 'figure' OR e.properties->>'mime_type' LIKE 'image/%' \
-     THEN e.properties->>'caption' ELSE e.raw_content END";
+/// The one kind of evidence (`evidence.evidence_type`) that gets a text vector.
+pub const EMBEDDED_EVIDENCE_TYPE: &str = "figure";
+
+/// The text an evidence row is embedded from, or `None` when its kind is not
+/// embedded.
+///
+/// The one rule for what evidence text goes to the embedding provider: packet
+/// submission asks it for a new row, and the job an unseal queues asks it for a
+/// restored one. Only a figure has such a text, its caption, or a constant when
+/// it has none. The kind is the stored `evidence_type`, never the mime type: a
+/// document that holds an image is a document.
+#[must_use]
+pub fn evidence_embedding_text<'a>(
+    evidence_type: &str,
+    caption: Option<&'a str>,
+) -> Option<&'a str> {
+    (evidence_type == EMBEDDED_EVIDENCE_TYPE).then(|| caption.unwrap_or("scientific figure"))
+}
 
 /// An evidence row as it was when its text was read for the embedding provider.
 /// [`EvidenceRepository::store_restored_embedding`] writes only while the row
@@ -50,14 +63,24 @@ pub struct EvidenceToEmbed {
     pub id: Uuid,
     /// The claim it is evidence for.
     pub claim_id: Uuid,
-    /// The text to embed; `None` when the row has none.
-    pub text: Option<String>,
+    /// Its kind.
+    pub evidence_type: String,
+    /// Its caption, if it has one.
+    pub caption: Option<String>,
     /// Whether `evidence.embedding` already holds a vector.
     pub has_embedding: bool,
     /// The row's visibility.
     pub visibility: String,
     /// The row's owning group.
     pub owner_group_id: Option<Uuid>,
+}
+
+impl EvidenceToEmbed {
+    /// The text to embed ([`evidence_embedding_text`]).
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        evidence_embedding_text(&self.evidence_type, self.caption.as_deref())
+    }
 }
 
 /// Repository for Evidence operations
@@ -1826,8 +1849,8 @@ impl EvidenceRepository {
     /// The evidence row `id` as the `evidence_embedding_generation` job embeds
     /// it, or `None` when its text is not for the embedding provider.
     ///
-    /// The rule is the claim job's, asked of the row's claim: the claim is
-    /// current, not telemetry, not sealed
+    /// The row's kind is embedded ([`evidence_embedding_text`]), and the claim
+    /// job's rule holds for the row's claim: it is current, not telemetry, not sealed
     /// ([`EMBEDDABLE_POPULATION`](super::claim::EMBEDDABLE_POPULATION)) and not
     /// part of a workflow plan that opted out of embedding
     /// ([`NOT_EMBED_OPTED_OUT_PLAN_CLAIM`]). The row itself must carry no
@@ -1847,11 +1870,13 @@ impl EvidenceRepository {
         debug_assert!(viewer.is_bypass(), "reads every workflow's opt-out");
         let sql = viewer.splice(
             &format!(
-                "SELECT e.id, e.claim_id, {EVIDENCE_EMBEDDING_TEXT} AS text, \
+                "SELECT e.id, e.claim_id, e.evidence_type, \
+                        e.properties->>'caption' AS caption, \
                         e.embedding IS NOT NULL AS has_embedding, \
                         e.visibility::text AS visibility, e.owner_group_id \
                    FROM evidence e \
                   WHERE e.id = $1 \
+                    AND e.evidence_type = '{EMBEDDED_EVIDENCE_TYPE}' \
                     AND NOT EXISTS ( \
                         SELECT 1 FROM evidence_encryption ee WHERE ee.evidence_id = e.id \
                     ) \
@@ -1877,8 +1902,8 @@ impl EvidenceRepository {
     /// that could have changed is therefore asked again here, under the claim's
     /// and the row's locks: the row and its claim are unsealed, the claim is
     /// still one whose text may be embedded
-    /// ([`Self::evidence_for_embedding`]'s rule), the text is the same, and the
-    /// row has the same claim, owner and visibility.
+    /// ([`Self::evidence_for_embedding`]'s rule), the kind and the caption are
+    /// the same, and the row has the same claim, owner and visibility.
     ///
     /// The claim is locked first and the row second, the order a seal takes
     /// them in. Each lock is a statement of its own, so the `UPDATE`'s snapshot
@@ -1915,9 +1940,10 @@ impl EvidenceRepository {
                   WHERE e.id = $1 \
                     AND e.embedding IS NULL \
                     AND e.claim_id = $3 \
-                    AND ({EVIDENCE_EMBEDDING_TEXT}) IS NOT DISTINCT FROM $4 \
-                    AND e.visibility::text = $5 \
-                    AND e.owner_group_id IS NOT DISTINCT FROM $6 \
+                    AND e.evidence_type = $4 \
+                    AND e.properties->>'caption' IS NOT DISTINCT FROM $5 \
+                    AND e.visibility::text = $6 \
+                    AND e.owner_group_id IS NOT DISTINCT FROM $7 \
                     AND NOT EXISTS ( \
                         SELECT 1 FROM evidence_encryption ee WHERE ee.evidence_id = e.id \
                     ) \
@@ -1927,16 +1953,17 @@ impl EvidenceRepository {
                     ) \
                     /* {{WRITABLE:e}} */"
             ),
-            7,
+            8,
         );
         let mut q = sqlx::query(&sql)
             .bind(read.id)
             .bind(embedding_pgvector)
             .bind(read.claim_id)
-            .bind(read.text.as_deref())
+            .bind(&read.evidence_type)
+            .bind(read.caption.as_deref())
             .bind(&read.visibility)
             .bind(read.owner_group_id);
-        // Conditional: a `Bypass` viewer renders no `$7` to fill.
+        // Conditional: a `Bypass` viewer renders no `$8` to fill.
         if let Some(w) = viewer.writable_bind() {
             q = q.bind(w);
         }

@@ -430,8 +430,10 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
 /// share one vector space). The per-space `evidence_embeddings` rows a seal also
 /// deletes hold image vectors of another space and are not rebuilt here.
 ///
-/// What may be sent to the provider is the claim job's rule, asked of the
-/// evidence row's claim, and it is asked twice, in the statement each time: by
+/// What may be sent to the provider is the text a submission embeds, a figure's
+/// caption ([`epigraph_db::evidence_embedding_text`]), and no other kind of
+/// evidence. The claim job's rule is asked of the row's claim as well, twice, in
+/// the statement each time: by
 /// [`EvidenceRepository::evidence_for_embedding`], which supplies the text, and
 /// by [`EvidenceRepository::store_restored_embedding`], which writes only while
 /// the row is still what was read.
@@ -478,12 +480,15 @@ impl EvidenceEmbeddingRestoreService {
         )
         .await
         .map_err(|e| job_db_error("evidence read failed", &e))?;
-        Ok(match row {
-            None => Err("not_in_embedded_population"),
-            Some(row) if row.has_embedding => Err("already_embedded"),
-            Some(row) if row.text.as_deref().is_none_or(|t| t.trim().is_empty()) => Err("no_text"),
-            Some(row) => Ok(row),
-        })
+        let row = match row {
+            None => return Ok(Err("not_in_embedded_population")),
+            Some(row) if row.has_embedding => return Ok(Err("already_embedded")),
+            Some(row) if row.text().is_none_or(|t| t.trim().is_empty()) => {
+                return Ok(Err("no_text"))
+            }
+            Some(row) => row,
+        };
+        Ok(Ok(row))
     }
 }
 
@@ -510,7 +515,7 @@ impl epigraph_jobs::EvidenceEmbeddingJobService for EvidenceEmbeddingRestoreServ
         // No connection is held across the provider call.
         let vector = self
             .embedder
-            .generate(row.text.as_deref().unwrap_or_default())
+            .generate(row.text().unwrap_or_default())
             .await
             .map_err(provider_job_error)?;
 

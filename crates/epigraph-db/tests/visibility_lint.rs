@@ -2059,6 +2059,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "embedded_evidence_conn",
+        "READ projecting back ids the caller passed in: the evidence rows of a commit it is \
+         authorised for under §6.6, narrowed to the kind that is embedded. A row the caller \
+         cannot read is restored by the commit all the same and is owed its vector.",
+    ),
+    (
+        "privatization.rs",
         "reseal_check_due_conn",
         "READ of `groups.reseal_required_at` with `stale_epoch_seal_count_conn` and \
          `left_open_by_reseal_conn`, returning a BOOLEAN: whether to queue the re-seal check, \

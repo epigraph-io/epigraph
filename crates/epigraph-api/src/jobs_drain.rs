@@ -110,7 +110,7 @@ pub const PROVIDER_FAILURES_BEFORE_PAUSE: u32 = 3;
 /// `embedding_3072`).
 ///
 /// `evidence_embedding_generation`, which `unseal-commit` queues once per
-/// restored evidence row, is registered under the same condition and for the
+/// restored figure, is registered under the same condition and for the
 /// same reason: `evidence.embedding` holds the same provider's vectors. An
 /// instance that passes `--cancel-pending embedding_generation` needs
 /// `--cancel-pending evidence_embedding_generation` too if it unseals claims.
@@ -156,7 +156,7 @@ pub fn build_job_runner(
         tracing::info!(
             provider = provider.as_str(),
             "embedding_generation and evidence_embedding_generation handlers registered; \
-             unsealed claims and their evidence regain their vectors"
+             unsealed claims and their figures regain their vectors"
         );
     } else {
         tracing::warn!(

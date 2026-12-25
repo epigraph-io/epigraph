@@ -6233,6 +6233,33 @@ impl PrivatizationRepository {
         .map_err(|source| DbError::QueryFailed { source })
     }
 
+    /// Those of `evidence_ids` whose kind is embedded
+    /// ([`crate::evidence_embedding_text`]), in the order given: the rows an
+    /// unseal queues a vector for.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn embedded_evidence_conn(
+        conn: &mut PgConnection,
+        evidence_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        sqlx::query_scalar::<_, Uuid>(
+            r"
+            SELECT e.id
+              FROM unnest($1::uuid[]) WITH ORDINALITY AS t(id, n)
+              JOIN public.evidence e ON e.id = t.id
+             WHERE e.evidence_type = $2
+             ORDER BY t.n
+            ",
+        )
+        .bind(evidence_ids)
+        .bind(crate::EMBEDDED_EVIDENCE_TYPE)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
     /// Is `group_id` flagged for a re-seal that nothing holds up any more?
     ///
     /// The re-seal check is queued by a seal or an unseal. A claim left open can

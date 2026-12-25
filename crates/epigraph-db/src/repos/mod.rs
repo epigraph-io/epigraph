@@ -276,6 +276,7 @@ pub use embedding_space::{
 pub use entity::{EntityRepository, EntityRow};
 pub use entity_type::{EntityTypeEntry, EntityTypeRepository, TenancyPrecondition};
 pub use event::{EventCursor, EventQuery, EventRepository, EventRow};
+pub use evidence::{evidence_embedding_text, EMBEDDED_EVIDENCE_TYPE};
 pub use evidence::{
     DatasetEvidence, DerivationEvidence, EmbeddingSpace, EvidenceAtTimeRow, EvidenceClaimLink,
     EvidenceDetailRow, EvidenceDirection, EvidenceEdge, EvidenceEdgeRow, EvidenceListFilter,

@@ -2658,51 +2658,93 @@ async fn give_evidence_vectors(pool: &PgPool, claim: Uuid) {
     .expect("give the evidence vectors");
 }
 
-/// A claim sealed and unsealed for good gets a vector back on itself and on each
-/// of its evidence rows once the queue is drained. A figure is embedded from its
-/// caption, as when it was submitted, and never from its image.
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_unsealed_claims_evidence_regains_its_vectors_when_the_queue_is_drained(pool: PgPool) {
-    let world = fx::World::seed(&pool).await;
-    make_keyed(&pool, world.target_group).await;
-    let claim = seed_subject(&pool, &world, "the measured text").await;
+/// Give `claim` a figure whose paper lets it be kept.
+async fn seed_figure(pool: &PgPool, claim: Uuid, caption: Option<&str>) -> Uuid {
     sqlx::query(
         "INSERT INTO papers (doi, title, licence, visibility, owner_group_id) \
-         VALUES ('10.0000/open', 'Open', 'CC-BY-4.0', 'public', \
-                 '00000000-0000-0000-0000-000000000000')",
+         SELECT '10.0000/open', 'Open', 'CC-BY-4.0', 'public', \
+                '00000000-0000-0000-0000-000000000000' \
+          WHERE NOT EXISTS (SELECT 1 FROM papers WHERE doi = '10.0000/open')",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .expect("seed a paper whose figures may be kept");
-    sqlx::query(
+    sqlx::query_scalar(
         "INSERT INTO evidence (content_hash, evidence_type, raw_content, claim_id, properties) \
-         VALUES ($1, 'figure', 'aW1hZ2UgYnl0ZXM=', $2, $3)",
+         VALUES ($1, 'figure', 'aW1hZ2UgYnl0ZXM=', $2, $3) RETURNING id",
     )
-    .bind(blake3::hash(b"aW1hZ2UgYnl0ZXM=").as_bytes().as_slice())
+    .bind(
+        blake3::hash(format!("{claim}:{caption:?}").as_bytes())
+            .as_bytes()
+            .as_slice(),
+    )
     .bind(claim)
     .bind(serde_json::json!({
-        "type": "figure", "doi": "10.0000/open", "mime_type": "image/png",
-        "caption": "the caption of the figure"
+        "type": "figure", "doi": "10.0000/open", "mime_type": "image/png", "caption": caption
     }))
-    .execute(&pool)
+    .fetch_one(pool)
     .await
-    .expect("seed a figure");
-    fx::give_embedding(&pool, claim).await;
-    give_evidence_vectors(&pool, claim).await;
+    .expect("seed a figure")
+}
 
-    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
-    seal_through_routes(&pool, &world, plan, 1).await;
-    unseal_through_routes(&pool, &world, plan, 1).await;
-    let bare = evidence_vectors(&pool, claim).await;
-    assert_eq!(bare.len(), 2, "PREMISE");
-    assert!(bare.iter().all(|(_, has)| !has), "CALIBRATION: {bare:?}");
-    assert_eq!(vectors(&pool, claim).await.0, None, "CALIBRATION");
+/// The kinds of evidence a submission does not embed: `(name, evidence_type,
+/// mime type)`. A document that holds an image is one of them.
+const NOT_EMBEDDED: [(&str, &str, Option<&str>); 6] = [
+    ("a testimony", "testimony", None),
+    ("an observation", "observation", None),
+    ("a literature reference", "reference", None),
+    ("a PDF document", "document", Some("application/pdf")),
+    ("an image document", "document", Some("image/png")),
+    (
+        "an upper-case image document",
+        "document",
+        Some("IMAGE/PNG"),
+    ),
+];
 
-    let scoped = fx::scoped(&pool).await;
+/// Give `claim` an evidence row of a kind in [`NOT_EMBEDDED`], with its name as
+/// its text and a caption beside it.
+async fn seed_not_embedded(
+    pool: &PgPool,
+    claim: Uuid,
+    (name, evidence_type, mime_type): (&str, &str, Option<&str>),
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO evidence (content_hash, evidence_type, raw_content, claim_id, properties) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(
+        blake3::hash(format!("{claim}:{name}").as_bytes())
+            .as_bytes()
+            .as_slice(),
+    )
+    .bind(evidence_type)
+    .bind(name)
+    .bind(claim)
+    .bind(serde_json::json!({ "mime_type": mime_type, "caption": "not a figure's" }))
+    .fetch_one(pool)
+    .await
+    .expect("seed evidence")
+}
+
+/// The evidence rows a vector is queued for, in id order.
+async fn queued_evidence(pool: &PgPool) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT (payload #>> '{EvidenceEmbeddingGeneration,evidence_id}')::uuid AS id \
+           FROM jobs WHERE job_type = 'evidence_embedding_generation' AND state = 'pending' \
+          ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the queued evidence jobs")
+}
+
+/// Drain the queue through the drain's own runner, with `embedder` as the owning
+/// provider.
+async fn drain_with(pool: &PgPool, embedder: &std::sync::Arc<WatchedEmbedder>) {
     let queue = epigraph_jobs::PostgresJobQueue::new(pool.clone());
-    let embedder = WatchedEmbedder::new(100);
     let runner = epigraph_api::jobs_drain::build_job_runner(
-        std::sync::Arc::clone(&scoped),
+        fx::scoped(pool).await,
         std::sync::Arc::new(queue.clone()),
         embedder.clone(),
         epigraph_api::embedding_restore::EmbeddingProviderKind::OpenAi,
@@ -2712,18 +2754,52 @@ async fn an_unsealed_claims_evidence_regains_its_vectors_when_the_queue_is_drain
             .await
             .expect("drain");
     assert_eq!(report.exit_code(), 0, "{report:?}");
+}
+
+/// A claim sealed and unsealed for good gets a vector back on itself and on its
+/// figures once the queue is drained: what a submission embeds, from the same
+/// text, a caption or the constant for a figure that has none. No other kind of
+/// evidence is queued, sent or given a vector.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unsealed_claims_evidence_regains_its_vectors_when_the_queue_is_drained(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "the measured text").await;
+    let mut figures = vec![
+        seed_figure(&pool, claim, Some("the caption of the figure")).await,
+        seed_figure(&pool, claim, None).await,
+    ];
+    figures.sort_unstable();
+    for kind in NOT_EMBEDDED {
+        seed_not_embedded(&pool, claim, kind).await;
+    }
+    fx::give_embedding(&pool, claim).await;
+    give_evidence_vectors(&pool, claim).await;
+
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    seal_through_routes(&pool, &world, plan, 1).await;
+    unseal_through_routes(&pool, &world, plan, 1).await;
+    let bare = evidence_vectors(&pool, claim).await;
+    assert_eq!(bare.len(), 3 + NOT_EMBEDDED.len(), "PREMISE");
+    assert!(bare.iter().all(|(_, has)| !has), "CALIBRATION: {bare:?}");
+    assert_eq!(vectors(&pool, claim).await.0, None, "CALIBRATION");
+    assert_eq!(queued_evidence(&pool).await, figures);
+
+    let embedder = WatchedEmbedder::new(100);
+    drain_with(&pool, &embedder).await;
 
     assert!(vectors(&pool, claim).await.0.is_some(), "the claim");
-    let restored = evidence_vectors(&pool, claim).await;
-    assert!(restored.iter().all(|(_, has)| *has), "{restored:?}");
+    let mut restored = evidence_vectors(&pool, claim).await;
+    restored.retain(|(_, has)| *has);
+    let restored: Vec<Uuid> = restored.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(restored, figures);
     let mut seen = embedder.seen();
     seen.sort();
-    // The claim and its document evidence hold the same text.
     assert_eq!(
         seen,
         [
+            "scientific figure",
             "the caption of the figure",
-            "the measured text",
             "the measured text"
         ]
     );
@@ -2748,12 +2824,14 @@ async fn an_evidence_vector_is_stored_only_on_the_row_it_was_computed_from(pool:
         ("sealed again", Some("not_in_embedded_population")),
         ("claim retired", Some("not_in_embedded_population")),
         ("claim opted out", Some("not_in_embedded_population")),
+        ("another kind", Some("not_in_embedded_population")),
         ("vector landed", Some("already_embedded")),
         ("narrowed", None),
         ("edited", None),
     ] {
         let claim = seed_subject(&pool, &world, &format!("text before: {change}")).await;
-        let (evidence, _) = evidence_vectors(&pool, claim).await[0];
+        let caption = format!("caption before: {change}");
+        let evidence = seed_figure(&pool, claim, Some(&caption)).await;
         let plan = applied_seal_plan(&pool, &world, &[claim]).await;
         seal_through_routes(&pool, &world, plan, 1).await;
         unseal_through_routes(&pool, &world, plan, 1).await;
@@ -2774,6 +2852,13 @@ async fn an_evidence_vector_is_stored_only_on_the_row_it_was_computed_from(pool:
                         .expect("retire");
                 }
                 "claim opted out" => opt_out_of_embedding(&pool, claim).await,
+                "another kind" => {
+                    sqlx::query("UPDATE evidence SET evidence_type = 'testimony' WHERE id = $1")
+                        .bind(evidence)
+                        .execute(&pool)
+                        .await
+                        .expect("change the kind");
+                }
                 "vector landed" => give_evidence_vectors(&pool, claim).await,
                 "narrowed" => {
                     re_own(
@@ -2784,11 +2869,15 @@ async fn an_evidence_vector_is_stored_only_on_the_row_it_was_computed_from(pool:
                     .await;
                 }
                 "edited" => {
-                    sqlx::query("UPDATE evidence SET raw_content = 'text after' WHERE id = $1")
-                        .bind(evidence)
-                        .execute(&pool)
-                        .await
-                        .expect("edit");
+                    sqlx::query(
+                        "UPDATE evidence SET properties = \
+                             jsonb_set(properties, '{caption}', '\"caption after\"') \
+                          WHERE id = $1",
+                    )
+                    .bind(evidence)
+                    .execute(&pool)
+                    .await
+                    .expect("edit");
                 }
                 _ => {}
             }
@@ -2825,7 +2914,7 @@ async fn an_evidence_vector_is_stored_only_on_the_row_it_was_computed_from(pool:
         let again = restore_evidence(&service, evidence).await;
         assert_eq!(again, Ok(Outcome::Stored { dimension: 1536 }), "{change}");
         if change == "edited" {
-            assert_eq!(embedder.seen(), ["text before: edited", "text after"]);
+            assert_eq!(embedder.seen(), ["caption before: edited", "caption after"]);
         }
     }
 }
@@ -2855,7 +2944,8 @@ async fn opt_out_of_embedding(pool: &PgPool, claim: Uuid) {
 }
 
 /// Text the claim job would not send to the provider is not sent for the claim's
-/// evidence either: the job ends without a provider call.
+/// evidence either, and nor is evidence of a kind a submission does not embed, even
+/// for a job queued by hand: the job ends without a provider call.
 #[sqlx::test(migrations = "../../migrations")]
 async fn evidence_that_is_not_for_the_provider_is_never_sent_to_it(pool: PgPool) {
     use epigraph_api::embedding_restore::EvidenceEmbeddingRestoreService;
@@ -2881,13 +2971,10 @@ async fn evidence_that_is_not_for_the_provider_is_never_sent_to_it(pool: PgPool)
         ("opted out", OUTSIDE),
         ("deleted", OUTSIDE),
         ("embedded", "already_embedded"),
-        ("blank", "no_text"),
-        ("no body", "no_text"),
-        ("figure without a caption", "no_text"),
-        ("image document", "no_text"),
+        ("blank caption", "no_text"),
     ] {
         let claim = seed_subject(&pool, &world, &format!("not for the provider: {case}")).await;
-        let (evidence, _) = evidence_vectors(&pool, claim).await[0];
+        let evidence = seed_figure(&pool, claim, Some("a caption")).await;
         match case {
             "sealed" => {
                 let plan = applied_seal_plan(&pool, &world, &[claim]).await;
@@ -2911,30 +2998,10 @@ async fn evidence_that_is_not_for_the_provider_is_never_sent_to_it(pool: PgPool)
             "opted out" => opt_out_of_embedding(&pool, claim).await,
             "deleted" => sql("DELETE FROM evidence WHERE id = $1", evidence).await,
             "embedded" => give_evidence_vectors(&pool, claim).await,
-            "blank" => {
-                sql(
-                    "UPDATE evidence SET raw_content = '  ' WHERE id = $1",
-                    evidence,
-                )
-                .await
-            }
-            "no body" => {
-                sql(
-                    "UPDATE evidence SET raw_content = NULL WHERE id = $1",
-                    evidence,
-                )
-                .await
-            }
-            "figure without a caption" => {
-                sql(
-                    "UPDATE evidence SET evidence_type = 'figure' WHERE id = $1",
-                    evidence,
-                )
-                .await;
-            }
             _ => {
                 sql(
-                    "UPDATE evidence SET properties = '{\"mime_type\":\"image/png\"}' WHERE id = $1",
+                    "UPDATE evidence SET properties = jsonb_set(properties, '{caption}', '\"  \"') \
+                      WHERE id = $1",
                     evidence,
                 )
                 .await;
@@ -2944,6 +3011,15 @@ async fn evidence_that_is_not_for_the_provider_is_never_sent_to_it(pool: PgPool)
             restore_evidence(&service, evidence).await,
             Ok(Outcome::Skipped(why)),
             "{case}"
+        );
+    }
+    let claim = seed_subject(&pool, &world, "evidence of other kinds").await;
+    for kind in NOT_EMBEDDED {
+        let evidence = seed_not_embedded(&pool, claim, kind).await;
+        assert_eq!(
+            restore_evidence(&service, evidence).await,
+            Ok(Outcome::Skipped(OUTSIDE)),
+            "{kind:?}"
         );
     }
     assert_eq!(embedder.seen(), Vec::<String>::new());
@@ -2959,7 +3035,7 @@ async fn an_evidence_vector_waits_for_a_change_of_its_claim(pool: PgPool) {
 
     let world = fx::World::seed(&pool).await;
     let claim = seed_subject(&pool, &world, "retired in flight").await;
-    let (evidence, _) = evidence_vectors(&pool, claim).await[0];
+    let evidence = seed_figure(&pool, claim, Some("its caption")).await;
     let mut change = pool.begin().await.expect("begin");
     sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
         .bind(claim)
@@ -2977,7 +3053,8 @@ async fn an_evidence_vector_waits_for_a_change_of_its_claim(pool: PgPool) {
         run.await,
         Ok(Outcome::Skipped("not_in_embedded_population"))
     );
-    assert!(!evidence_vectors(&pool, claim).await[0].1);
+    let after = evidence_vectors(&pool, claim).await;
+    assert!(after.iter().all(|(_, has)| !has), "{after:?}");
 }
 
 /// The runner actually registers the handler — asserted against the source of
@@ -5169,12 +5246,13 @@ async fn a_seal_that_lands_while_an_unseal_waits_is_seen(pool: PgPool) {
 }
 
 /// A claim opened to be sealed again is not queued for the embedding provider, nor
-/// is its evidence; the same claim opened for good is, with its evidence.
+/// is its figure; the same claim opened for good is, with its figure.
 #[sqlx::test(migrations = "../../migrations")]
 async fn only_an_unseal_for_good_queues_an_embedding(pool: PgPool) {
     let world = fx::World::seed(&pool).await;
     make_keyed(&pool, world.target_group).await;
     let claim = seed_subject(&pool, &world, "not for the provider yet").await;
+    seed_figure(&pool, claim, Some("nor is its caption")).await;
     let plan = applied_seal_plan(&pool, &world, &[claim]).await;
     for (reseal, want) in [(true, 0), (false, 1)] {
         seal_through_routes(&pool, &world, plan, 1).await;

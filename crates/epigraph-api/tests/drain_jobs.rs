@@ -157,13 +157,24 @@ async fn the_drain_runs_every_job_type_on_the_maintenance_login(pool: PgPool) {
         },
     )
     .await;
-    // `evidence_embedding_generation`: an evidence row with text and no vector.
-    let evidence = viewer_fixture::seed_evidence(&pool, unembedded, "document").await;
-    sqlx::query("UPDATE evidence SET raw_content = 'drain embed me too' WHERE id = $1")
-        .bind(evidence)
-        .execute(&pool)
-        .await
-        .expect("give the evidence text");
+    // `evidence_embedding_generation`: a figure with no vector.
+    sqlx::query(
+        "INSERT INTO papers (doi, title, licence, visibility, owner_group_id) \
+         VALUES ('10.0000/open', 'Open', 'CC-BY-4.0', 'public', \
+                 '00000000-0000-0000-0000-000000000000')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed a paper whose figures may be kept");
+    let evidence: Uuid = sqlx::query_scalar(
+        "INSERT INTO evidence (content_hash, evidence_type, claim_id, properties) \
+         VALUES (decode(repeat('ab', 32), 'hex'), 'figure', $1, \
+                 '{\"doi\": \"10.0000/open\", \"caption\": \"drain embed me too\"}') RETURNING id",
+    )
+    .bind(unembedded)
+    .fetch_one(&pool)
+    .await
+    .expect("seed a figure");
     let embed_evidence = enqueue(
         &pool,
         EpiGraphJob::EvidenceEmbeddingGeneration {

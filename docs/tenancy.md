@@ -2769,7 +2769,7 @@ a future change to any of these tables can be checked against it.
 | `claims.properties` | → `'{}'::jsonb`; ciphertext to `claim_encryption.encrypted_properties` | yes |
 | `claim_versions.content` | → sentinel; ciphertext to `claim_version_encryption` | yes |
 | `evidence.raw_content` | → `'[sealed]'`; ciphertext to `evidence_encryption` | yes |
-| `evidence.embedding` | → `NULL` | via an enqueued `evidence_embedding_generation` job per row, under the same condition as `claims.embedding` |
+| `evidence.embedding` | → `NULL` | for a figure, via an enqueued `evidence_embedding_generation` job per row, under the same condition as `claims.embedding`; a submission embeds no other kind |
 | `evidence.embedding_3072` | → `NULL` | **not restored** — see the gap below |
 | `evidence_embeddings` (per-space vectors, migration 449) | rows **DELETED** | **no** |
 | `evidence.properties` | → `'{}'`; ciphertext to `evidence_encryption.encrypted_properties` | yes |
@@ -2905,11 +2905,17 @@ and seal it again.
 #### Known gaps in what unseal restores, stated rather than left to be found
 
 A plain unseal enqueues one `embedding_generation` job per restored claim and one
-`evidence_embedding_generation` job per restored evidence row. The evidence job sends
-a row's `raw_content` to the provider (a figure's caption instead) under the claim job's
-rule, asked of the row's claim: current, not telemetry, not sealed, not in a workflow
-plan that opted out. It stores the vector only while the row's text, claim, owner and
-visibility are what it read. What the two do not amount to:
+`evidence_embedding_generation` job per restored figure. The evidence job embeds what a
+packet submission embeds, by the same rule (`epigraph_db::evidence_embedding_text`): a
+figure's caption, or a constant for a figure without one, and no other kind of evidence.
+The claim job's rule holds for the figure's claim too: current, not telemetry, not
+sealed, not in a workflow plan that opted out. The job stores the vector
+only while the row's kind, caption, claim, owner and visibility are what it read. What
+the two do not amount to:
+
+- **Other kinds of evidence are not embedded.** A testimony, an observation or a
+  document that had a vector from an operator's re-embedding run
+  (`epigraph-cli reembed`) gets it back from the next such run.
 
 - **The handlers are registered CONDITIONALLY.**
   `crates/epigraph-api/src/jobs_drain.rs::build_job_runner` does register a
@@ -2933,9 +2939,23 @@ visibility are what it read. What the two do not amount to:
   reports `paused_provider_unavailable`), or that its `drain_jobs` timer is not
   running, which is a deployment signal rather than a
   missing-code one.
-- **No backfill fills `evidence.embedding`.** Evidence unsealed before this job
-  existed, or whose job was cancelled, keeps a NULL vector until an
-  `EvidenceEmbeddingGeneration` job is queued for it (`enqueue_job`).
+- **No backfill fills `evidence.embedding`.** A figure unsealed before this job
+  existed, or whose job was cancelled, skipped or gave up, keeps a NULL vector until a
+  job is queued for it. The `drain_jobs` run in which a job gives up exits 1 and lists
+  it in `failures` with `terminal: true`; the row stays `failed`. To list the figures
+  concerned, on the maintenance login:
+
+  ```sql
+  SELECT DISTINCT e.id
+    FROM jobs j
+    JOIN evidence e
+      ON e.id::text = j.payload #>> '{EvidenceEmbeddingGeneration,evidence_id}'
+   WHERE j.job_type = 'evidence_embedding_generation'
+     AND j.state IN ('failed', 'cancelled') AND e.embedding IS NULL;
+  ```
+
+  Then queue each again, without `--unique`, which would stop at the first:
+  `enqueue_job --job '{"EvidenceEmbeddingGeneration":{"evidence_id":"<id>"}}'`.
 - **They do not restore `embedding_3072` on either table.** That column is
   written by `epigraph-cli reembed`, which is a separate operation from the jobs.
 
@@ -3032,9 +3052,9 @@ content leaves the deployment (backlog 51280ea2).
   when it is configured.
 - The MCP server's embedder (`crates/epigraph-service/src/embed.rs`) is OpenAI only, with no mock
   fallback. It embeds the claims its write tools create, in every group.
-- An unseal for good queues the restored evidence too: the job drain sends each row's text (a
-  figure's caption, never its image) under the claim's rule
-  (`EvidenceRepository::evidence_for_embedding`).
+- An unseal for good queues the restored figures too: the job drain sends each one's caption, never
+  its image, under the claim's rule (`EvidenceRepository::evidence_for_embedding`). No other kind of
+  evidence is sent, by the drain or by a packet submission.
 - Once sealed, a claim's text is no longer sent: its `content` is a stub, and the embedding job
   refuses to hand a sealed claim's text to the provider
   (`ClaimRepository::claim_text_for_embedding`). Text embedded before the seal was sent then.
