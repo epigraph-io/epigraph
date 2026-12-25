@@ -26,13 +26,15 @@
 //!   structural claim (`properties.level` 0, 1 or 2), whatever the label
 //!   gate says (backlog 642a3c93);
 //! * the default sweep neither takes nor stamps a claim with no `embedding`,
-//!   and takes it once it is embedded.
+//!   and takes it once it is embedded;
+//! * the never-scanned count `system_stats` reports is the number of claims
+//!   the default sweep would take from a corpus it has not scanned.
 
 #![cfg(feature = "db")]
 
 use async_trait::async_trait;
 use epigraph_cli::cross_source_recent::{
-    select_due_seeds, select_recent_seeds, sweep_seeds, SweepInputs,
+    due_seeds_sql, select_due_seeds, select_recent_seeds, sweep_seeds, SweepInputs,
 };
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
 use epigraph_engine::matching::verifier::{Verdict, VerifierClient, VerifyReport};
@@ -474,6 +476,69 @@ async fn seed_selection_skips_structural_claims(pool: PgPool) {
         "the default sweep keeps the unlevelled claim and the atom, newest first, and \
          drops structural {structural:?}"
     );
+}
+
+/// `CorpusStatsRepository::cross_source_sweep_status_conn` counts with the
+/// default sweep's own rule. Where nothing was ever stamped the two agree, and
+/// the sweep's query holds no condition besides that rule and the due time: one
+/// added there would leave the count behind, whatever claims this corpus holds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_never_scanned_count_is_what_the_default_sweep_would_take(pool: PgPool) {
+    async fn status(pool: &PgPool) -> epigraph_db::repos::corpus_stats::CrossSourceSweepStatus {
+        let viewer = viewer_fixture::public_viewer(pool).await;
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::CorpusStatsRepository::cross_source_sweep_status_conn(&mut conn, &viewer)
+            .await
+            .expect("sweep status")
+    }
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        words(&due_seeds_sql()),
+        words(&format!(
+            "SELECT id FROM claims \
+              WHERE (last_match_scan_at IS NULL \
+                     OR last_match_scan_at < now() - INTERVAL '7 days') \
+                AND {} \
+              ORDER BY created_at DESC LIMIT $2",
+            epigraph_db::repos::corpus_stats::CROSS_SOURCE_SEED_RULE
+        )),
+        "a condition on the seeds belongs in CROSS_SOURCE_SEED_RULE, so that the count has it too"
+    );
+
+    let a = insert_agent(&pool).await;
+    // No (superseded, embedded) row: migration 052's CHECK refuses one.
+    for level in [None, Some(0), Some(1), Some(2), Some(3)] {
+        for (is_current, embedding) in [(true, Some(0.5)), (true, None), (false, None)] {
+            insert_claim(
+                &pool,
+                Claim {
+                    level,
+                    is_current,
+                    embedding,
+                    ..Claim::fresh(a)
+                },
+            )
+            .await;
+        }
+    }
+    let due = select_due_seeds(&pool, 200).await.expect("select due");
+    assert_eq!(
+        due.len(),
+        2,
+        "calibration: the unlevelled claim and the atom"
+    );
+    let before = status(&pool).await;
+    assert_eq!(before.never_scanned, 2);
+    assert_eq!(before.last_scan_at, None);
+
+    sqlx::query("UPDATE claims SET last_match_scan_at = now() WHERE id = $1")
+        .bind(due[0])
+        .execute(&pool)
+        .await
+        .expect("stamp");
+    let after = status(&pool).await;
+    assert_eq!(after.never_scanned, 1);
+    assert!(after.last_scan_at.is_some());
 }
 
 /// A claim whose embedding has not arrived is not due. Selected, it would be

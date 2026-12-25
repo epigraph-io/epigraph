@@ -43,6 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epigraph_core::labels::STATUS_CLAIM_LABELS;
+use epigraph_db::repos::corpus_stats::CROSS_SOURCE_SEED_RULE;
 use epigraph_db::repos::match_candidate::STRUCTURAL_LEVELS;
 use epigraph_embeddings::EmbeddingService;
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
@@ -162,20 +163,25 @@ pub async fn select_recent_seeds(
 /// # Errors
 /// The query failing.
 pub async fn select_due_seeds(pool: &PgPool, limit: i64) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(&due_seeds_sql())
+        .bind(&STRUCTURAL_LEVELS[..])
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+/// [`select_due_seeds`]'s query. A condition on which claims are seeds goes in
+/// [`CROSS_SOURCE_SEED_RULE`], which `system_stats` counts with too.
+#[must_use]
+pub fn due_seeds_sql() -> String {
+    format!(
         "SELECT id FROM claims
-         WHERE COALESCE(is_current, true) = true
-           AND (last_match_scan_at IS NULL
+         WHERE (last_match_scan_at IS NULL
                 OR last_match_scan_at < now() - INTERVAL '7 days')
-           AND embedding IS NOT NULL
-           AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($2::text[]))
+           AND {CROSS_SOURCE_SEED_RULE}
          ORDER BY created_at DESC
-         LIMIT $1",
+         LIMIT $2"
     )
-    .bind(limit)
-    .bind(&STRUCTURAL_LEVELS[..])
-    .fetch_all(pool)
-    .await
 }
 
 /// What one sweep pass runs the matcher with. Both the default sweep and
