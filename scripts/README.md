@@ -198,31 +198,21 @@ in 5–6 h. Read-only against the database.
 
 ## backfill_source_strength.py
 
-One-shot backfill for `mass_functions.source_strength` rows that
-predate the evidence-type-weighted writer. The discount path treats
-NULL as 1.0 (no discount); under undiscounted Dempster combination
-even mid-confidence supporters can drive a target's BetP toward 1.0.
-
-For each NULL row:
-- If the claim has ≥1 evidence row: take the **highest** evidence-type
-  weight from the calibration file (with the DB-vocab aliases applied —
-  and a hardcoded fallback if the alias section is absent). Best-evidence
-  wins. The file is `--calibration` if given, else `$CALIBRATION_PATH`
-  when set (the file the engine serves), else the repo-root
-  `calibration.toml`; the run prints which one it used.
-- Otherwise: fall back to the agent-only / `conversational` tier (0.3).
+A read-only report of the `mass_functions` rows whose `source_strength` is
+NULL. It used to fill them; it writes nothing now, because no NULL row can be
+shown to need a value. Retracted, `class_weight_baked` and typed rows are
+counted. The rest are `undecidable`: `submit_ds_evidence` stores NULL on
+purpose, and the evidence auto-wire's rows from before the column was filled
+already carry the evidence weight in their masses, so a strength written now
+would apply it twice.
 
 ```bash
-# Preview the resolved weight distribution:
+# Counts per class and per label, and the first undecidable rows:
 python3 scripts/backfill_source_strength.py
 
-# Commit:
-python3 scripts/backfill_source_strength.py --execute
+# All undecidable rows (id, claim, label) to a file:
+python3 scripts/backfill_source_strength.py --undecidable-out rows.tsv
 ```
-
-After --execute, run `reconcile_sheaf` (or wait for the next nightly
-graph-integrity task) so beliefs re-aggregate against the new
-discount weights. Idempotent — re-runs only touch rows still NULL.
 
 ## recall_route_ab.py
 
