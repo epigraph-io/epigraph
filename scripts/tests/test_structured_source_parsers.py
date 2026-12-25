@@ -548,11 +548,49 @@ class TestRenderMath(unittest.TestCase):
             (f"<mroot>{x}{two}</mroot>", r"\sqrt[2]{x}"),
             (f"<mtext>a</mtext><mspace/>{x}", "a x"),
             (f"<mn>$5.00</mn><mo>+</mo>{x}", r"\$5.00+x"),
+            (f"<mtable><mtr><mtd>{x}<mo>=</mo>{y}</mtd></mtr></mtable>", r"\begin{matrix} x=y \end{matrix}"),
+            (f"<munder><mo>\u2211 \u200b</mo>{x}</munder>", "\u2211_{x}"),
             (f"<mtable><mtr><mtd>{x}</mtd><mtd>{y}</mtd></mtr><mtr><mtd>{two}</mtd></mtr></mtable>",
              r"\begin{matrix} x & y \\ 2 \end{matrix}"),
         ):
             with self.subTest(xml=xml):
                 self.assertEqual(self._render(f"<math>{xml}</math>"), f"${tex}$")
+
+    def test_a_fraction_keeps_its_grouping(self):
+        # (a)/(b) reads as a division, so it needs parentheses wherever the bar
+        # grouped it more tightly than the text around it does.
+        half = "<mfrac><mi>a</mi><mi>b</mi></mfrac>"
+        x, two = "<mi>x</mi>", "<mn>2</mn>"
+        for xml, tex in (
+            (f"<mi>ln</mi>{half}", "ln((a)/(b))"),
+            (f"<mrow><mi>arccos</mi><mo>\u2061</mo></mrow><mstyle>{half}</mstyle>", "arccos\u2061((a)/(b))"),
+            (f"<msup><mi>sin</mi>{two}</msup><mspace/>{half}", "sin^{2} ((a)/(b))"),
+            (f"<msub><mi>log</mi>{two}</msub><mo>-</mo>{half}", "log_{2}-((a)/(b))"),
+            (f"<mn>3</mn><mtext>cos</mtext>{two}{x}{half}", "3cos2x((a)/(b))"),
+            (f"{x}<mo>/</mo>{half}", "x/((a)/(b))"),
+            (f"{half}<mo>!</mo>", "((a)/(b))!"),
+            (f"<msup>{half}{two}</msup>", "((a)/(b))^{2}"),
+            (f"<msup><mrow>{half}</mrow>{two}</msup>", "((a)/(b))^{2}"),
+            (f"<mtable><mtr><mtd><mi>ln</mi>{half}</mtd></mtr></mtable>",
+             r"\begin{matrix} ln((a)/(b)) \end{matrix}"),
+            # Unchanged: the text already groups like the bar.
+            (f"<mo>-</mo>{half}", "-(a)/(b)"),
+            (f"<mi>ln</mi>{x}<mo>+</mo>{half}", "lnx+(a)/(b)"),
+            (f"<mi>ln</mi><mo>(</mo>{x}<mo>)</mo>{half}", "ln(x)(a)/(b)"),
+            (f"<mi>ln</mi><mfenced>{x}</mfenced>{half}", "ln(x)(a)/(b)"),
+            (f"<mi>ln</mi><mo>(</mo>{half}<mo>)</mo>", "ln((a)/(b))"),
+            (f"<mi>begin</mi>{half}", "begin(a)/(b)"),
+            (f"{two}{half}{x}", "2(a)/(b)x"),
+        ):
+            with self.subTest(xml=xml):
+                self.assertEqual(self._render(f"<math>{xml}</math>"), f"${tex}$")
+
+    def test_a_fraction_without_a_bar_is_a_binomial(self):
+        for thickness, tex in (("0", r"\binom{n}{x}"), ("0pt", r"\binom{n}{x}"), ("0.0em", r"\binom{n}{x}"),
+                               ("1", "(n)/(x)"), ("0.5pt", "(n)/(x)"), ("thin", "(n)/(x)")):
+            with self.subTest(linethickness=thickness):
+                self.assertEqual(self._render(
+                    f'<math><mfrac linethickness="{thickness}"><mi>n</mi><mi>x</mi></mfrac></math>'), f"${tex}$")
 
     def test_unlinearisable_trees_fall_back_to_the_placeholder(self):
         for xml in (
