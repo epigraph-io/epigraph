@@ -2349,8 +2349,11 @@ read route for `claim`, `agent`, `evidence`, `edge`, `paper`, `run` (an
 experiment) and `analysis`. A `trace` address is an identifier only: no route
 reads one by id, so it is 404. `?v=<content_hash>` pins a claim's address to
 one content: it keeps resolving after the claim is superseded, and its answer
-then names the successor in a `Link` header (`rel="successor-version"`); a pin
-that does not match is 404, like an unknown id. A request for `text/html` goes
+then names the successor in a `Link` header (`rel="successor-version"`) to a
+caller who may read it. The successor is read from the claim's typed retirement
+record, so a claim superseded without one is answered with no `Link`. Sealing a
+claim replaces its content hash, so a pin taken before is 404 while the claim
+is sealed. A pin that does not match is 404, like an unknown id. A request for `text/html` goes
 to the record's Explorer page where the server is configured with one
 (`EPIGRAPH_EXPLORER_BASE_URL`); one that accepts neither JSON nor that page,
 JSON-LD included, is 406.
