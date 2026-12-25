@@ -1316,6 +1316,12 @@ impl GraphViewRepository {
     /// viewer cannot read is a cardinality oracle (`F-atom-count-cardinality`'s
     /// shape).
     ///
+    /// The compound endpoints are NOT claims-filtered here, and the predicates
+    /// on the member arm of `nbhd_compounds` are not observable through the
+    /// handler: it keeps only edges whose endpoints survived the node
+    /// projection. They are kept so this classification matches that
+    /// projection's without leaning on that filter.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer))]
