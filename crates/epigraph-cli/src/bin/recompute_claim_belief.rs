@@ -188,7 +188,7 @@ struct Cli {
     disk_path: Option<PathBuf>,
     /// Free space (GB) that must remain on `--disk-path`'s volume after each
     /// batch's projected writes.
-    #[arg(long, default_value_t = 20.0)]
+    #[arg(long, default_value_t = 20.0, value_parser = epigraph_cli::float_args::free_space_gb)]
     min_free_gb: f64,
     /// Projected write volume per claim, in bytes: WAL and archive, plus the
     /// wave file's records when it is on the measured volume.
@@ -401,7 +401,7 @@ fn disk_gate(cli: &Cli) -> Result<DiskGate, Box<dyn std::error::Error>> {
             .disk_path
             .clone()
             .ok_or("a writing run needs --disk-path")?,
-        min_free_bytes: (cli.min_free_gb.max(0.0) * 1e9) as u64,
+        min_free_bytes: (cli.min_free_gb * 1e9) as u64,
         projected_bytes_per_claim: cli.projected_bytes_per_claim,
         check_cmd: cli.disk_check_cmd.clone(),
     };

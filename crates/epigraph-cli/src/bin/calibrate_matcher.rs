@@ -639,6 +639,30 @@ fn text_hash(text: &str) -> String {
     format!("{:016x}", h.finish())
 }
 
+/// Replace the cache at `path` in one step: the new one is written beside it,
+/// synced and renamed over it, so a run that stops half way leaves the old one.
+fn write_cache(path: &Path, cache: &EmbeddingCache) -> anyhow::Result<()> {
+    // A rename would replace a link, not the file it names.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut tmp = target.clone().into_os_string();
+    tmp.push(format!(".{}.partial", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = (|| -> anyhow::Result<()> {
+        let mut out = BufWriter::new(File::create(&tmp)?);
+        serde_json::to_writer(&mut out, cache)?;
+        out.into_inner()?.sync_all()?;
+        std::fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::anyhow!(
+            "could not write the embedding cache {}: {e}",
+            path.display()
+        )
+    })
+}
+
 /// The cache at `path`, or an empty one when there is no file. A file that does
 /// not parse is an error: the cache is rewritten after a fetch, so reading it as
 /// empty would replace embeddings that were paid for.
@@ -733,8 +757,7 @@ async fn openai_embeddings(
         }
 
         // Flush cache to disk so re-runs don't re-pay.
-        let out = BufWriter::new(File::create(cache_path)?);
-        serde_json::to_writer(out, &cache)?;
+        write_cache(cache_path, &cache)?;
         eprintln!("Updated cache: {}", cache_path.display());
     }
 
@@ -1144,5 +1167,54 @@ mod tests {
         assert!(run().await.expect("a good cache").is_empty());
         std::fs::remove_file(&path).expect("remove");
         assert!(run().await.expect("no cache yet").is_empty());
+    }
+
+    /// A reader that opened the old cache keeps the whole of it, so the file is
+    /// replaced and never truncated.
+    #[test]
+    fn the_cache_is_replaced_in_one_step() {
+        use std::io::Read as _;
+        let dir = Scratch::new();
+        let path = dir.path().join("cache.json");
+        let old = r#"{"by_text_hash":{"00":[0.5]}}"#;
+        std::fs::write(&path, old).expect("write");
+        let mut open = File::open(&path).expect("open the old cache");
+
+        let mut cache = load_cache(&path).expect("load");
+        cache.by_text_hash.insert("01".to_string(), vec![0.25]);
+        write_cache(&path, &cache).expect("replace");
+
+        let mut seen = String::new();
+        open.read_to_string(&mut seen).expect("read the old handle");
+        assert_eq!(seen, old);
+        let now = load_cache(&path).expect("load the new cache");
+        assert_eq!(now.by_text_hash, cache.by_text_hash);
+        let names = || std::fs::read_dir(dir.path()).expect("list").count();
+        assert_eq!(names(), 1, "no temporary file is left");
+
+        // A write that cannot finish leaves no temporary file either.
+        let taken = dir.path().join("taken");
+        std::fs::create_dir(&taken).expect("a directory in the way");
+        let err = write_cache(&taken, &cache).expect_err("a directory is not replaced");
+        assert!(err.to_string().contains("taken"), "{err}");
+        assert_eq!(names(), 2, "the cache and the directory");
+    }
+
+    /// The file a link names is replaced, and the link stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_cache_stays_a_link() {
+        let dir = Scratch::new();
+        let (real, link) = (dir.path().join("real.json"), dir.path().join("link.json"));
+        std::fs::write(&real, r#"{"by_text_hash":{}}"#).expect("write");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let mut cache = load_cache(&link).expect("load");
+        cache.by_text_hash.insert("01".to_string(), vec![0.25]);
+        write_cache(&link, &cache).expect("replace");
+        assert!(std::fs::symlink_metadata(&link).expect("stat").is_symlink());
+        assert_eq!(
+            load_cache(&real).expect("load").by_text_hash,
+            cache.by_text_hash
+        );
     }
 }

@@ -98,7 +98,7 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         scope: Vec<String>,
         /// Expected value for effect size calculation
-        #[arg(long)]
+        #[arg(long, value_parser = epigraph_cli::float_args::finite)]
         expected_value: Option<f64>,
     },
 }
