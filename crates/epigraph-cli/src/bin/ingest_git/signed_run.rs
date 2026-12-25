@@ -29,6 +29,7 @@ const SECOND_AUTHOR: &str = "second@example.com";
 
 struct Fx {
     repo: ScratchRepo,
+    human: Uuid,
     /// The service client the API token is for, and its agent, which authors
     /// nothing in the run.
     client: Uuid,
@@ -64,7 +65,20 @@ async fn linked_signer(pool: &PgPool, signer: &AgentSigner, name: &str, human: U
     id
 }
 
+async fn arm(pool: &PgPool) {
+    sqlx::query("SELECT * FROM epigraph_arm_operator_binding()")
+        .execute(pool)
+        .await
+        .expect("arm the operator binding");
+}
+
 async fn seed(pool: &PgPool) -> Fx {
+    let fx = seed_unarmed(pool).await;
+    arm(pool).await;
+    fx
+}
+
+async fn seed_unarmed(pool: &PgPool) -> Fx {
     let (human, _) = fixture::seed_human_operator(pool, "human").await;
     let team = fixture::verb_team_group(pool, "history", human).await;
     let (caller, _) = fixture::seed_agent_with_group(pool, "ingester").await;
@@ -92,10 +106,6 @@ async fn seed(pool: &PgPool) -> Fx {
     let first_author = linked_signer(pool, &keys.author(FIRST_AUTHOR), "first", human).await;
     let second_author = linked_signer(pool, &keys.author(SECOND_AUTHOR), "second", human).await;
     let resolved = fixture::seed_group_claim(pool, human, team, "an open backlog item").await;
-    sqlx::query("SELECT * FROM epigraph_arm_operator_binding()")
-        .execute(pool)
-        .await
-        .expect("arm the operator binding");
 
     // A third commit by another author, with every protocol section, so the
     // range covers a packet with evidence and one without.
@@ -114,6 +124,7 @@ async fn seed(pool: &PgPool) -> Fx {
 
     Fx {
         repo,
+        human,
         client,
         caller,
         team,
@@ -134,6 +145,20 @@ impl Fx {
             pr_body: Some(format!("Resolves claim {}.", self.resolved)),
             ..pr_ingest_args(&self.repo, endpoint, self.orchestrator)
         }
+    }
+
+    /// Add a commit by `email` on top of the seeded three.
+    fn commit_by(&self, email: &str) {
+        std::fs::write(self.repo.0.join(email), "x").unwrap();
+        self.repo.git(&["add", email]);
+        self.repo.git(&[
+            "commit",
+            "-q",
+            "--author",
+            &format!("Another Author <{email}>"),
+            "-m",
+            &format!("feat(cli): change by {email}"),
+        ]);
     }
 
     fn sha(&self, rev: &str) -> String {
@@ -386,4 +411,126 @@ async fn a_refs_line_cites_only_claims_the_caller_may_read(pool: PgPool) {
             "{run}"
         );
     }
+}
+
+/// Assert that `args` is refused before anything is written, and return why.
+async fn refused_unwritten(pool: &PgPool, args: &Args) -> String {
+    let before = graph(pool).await;
+    let err = run_pr_ingest(args).await.expect_err("the run is refused");
+    assert!(err.contains("nothing was written"), "{err}");
+    assert!(graph(pool).await == before, "the refused run wrote: {err}");
+    err
+}
+
+const UNLINKED_AUTHOR: &str = "unlinked@example.com";
+const UNKNOWN_AUTHOR: &str = "unknown@example.com";
+
+/// The recorded criterion of 95e46610: a range whose first commits are by
+/// linked authors and whose last two are not is refused before its first
+/// write (no agent is registered either), naming exactly those two; once they
+/// are linked the same run completes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_names_every_unlinked_author_before_its_first_write(pool: PgPool) {
+    let fx = seed(&pool).await;
+    fx.commit_by(UNLINKED_AUTHOR);
+    fx.commit_by(UNKNOWN_AUTHOR);
+    let keys = test_keys();
+    let unlinked: Uuid = AgentRepository::create(
+        &pool,
+        &epigraph_core::Agent::new(keys.author(UNLINKED_AUTHOR).public_key(), None),
+    )
+    .await
+    .expect("register the agent")
+    .id
+    .into();
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = Args {
+        rev_range: Some("HEAD~4..HEAD".into()),
+        ..fx.args(endpoint, token)
+    };
+
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(err.contains("2 of the 6 agents"), "{err}");
+    let listed: Vec<&str> = err.lines().filter(|l| l.starts_with("  - ")).collect();
+    assert_eq!(listed.len(), 2, "{err}");
+    assert!(
+        listed[0].contains(UNLINKED_AUTHOR) && listed[0].contains(&unlinked.to_string()),
+        "a registered author by its agent id: {err}"
+    );
+    assert!(
+        listed[1].contains(UNKNOWN_AUTHOR)
+            && listed[1].contains(&hex::encode(keys.author(UNKNOWN_AUTHOR).public_key())),
+        "an unregistered author by the key to register: {err}"
+    );
+
+    link(&pool, unlinked, fx.human).await;
+    linked_signer(&pool, &keys.author(UNKNOWN_AUTHOR), "unknown", fx.human).await;
+    run_pr_ingest(&args)
+        .await
+        .expect("the run completes once its authors are linked");
+    assert_eq!(nodes(&pool, "commit").await.len(), 4);
+}
+
+/// The two agents that are not git authors are checked too: the PR node comes
+/// after the repository node, so an unlinked orchestrator also stopped a run
+/// part-way.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unlinked_system_agent_or_orchestrator_is_named_before_any_write(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+
+    let args = Args {
+        orchestrator_id: Some(stranger),
+        orchestrator_key_file: None,
+        ..fx.args(endpoint.clone(), token.clone())
+    };
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(err.contains("1 of the 4 agents"), "{err}");
+    assert!(
+        err.contains(&format!("the PR's orchestrator: agent {stranger}")),
+        "{err}"
+    );
+
+    // Another author key file: every agent it derives is a new one.
+    let args = Args {
+        author_key_file: Some(fx.repo.key_file("other.key", &"b6".repeat(32))),
+        ..fx.args(endpoint, token)
+    };
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(err.contains("3 of the 4 agents"), "{err}");
+    assert!(err.contains("the repository's system agent"), "{err}");
+}
+
+/// A token whose own agent is bound to no human can name no author. The
+/// refusal says that, and does not list linked authors as unlinked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_token_bound_to_no_human_is_what_the_refusal_names(pool: PgPool) {
+    let mut fx = seed(&pool).await;
+    (fx.caller, _) = fixture::seed_agent_with_group(&pool, "unbound caller").await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let err = refused_unwritten(&pool, &fx.args(endpoint, token)).await;
+    assert!(err.contains("the agent this token acts as"), "{err}");
+    assert!(!err.contains(FIRST_AUTHOR), "{err}");
+}
+
+/// Where the binding is not armed the check stops only an orchestrator that
+/// does not exist, before the repository node; the ordinary run completes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unarmed_server_refuses_only_an_unknown_orchestrator(pool: PgPool) {
+    let fx = seed_unarmed(&pool).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+
+    let args = Args {
+        orchestrator_id: Some(Uuid::new_v4()),
+        orchestrator_key_file: None,
+        ..fx.args(endpoint.clone(), token.clone())
+    };
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(err.contains("no such agent"), "{err}");
+
+    run_pr_ingest(&fx.args(endpoint, token))
+        .await
+        .expect("the run completes on an unarmed server");
+    assert_eq!(nodes(&pool, "commit").await.len(), 2);
 }

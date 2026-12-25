@@ -295,6 +295,20 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // comes from the viewer, never from the request, so there is no other
     // agent's name to disclose.
     ("agents.rs", "get_me", &["AgentRepository::get_by_id"]),
+    // stamped: `GET /agents/author-naming` (backlog 95e46610) resolves the
+    // named agent to its id on `read_as(viewer)` and returns the id alone; the
+    // verdict is the one the packet submit gives the same principal.
+    (
+        "agents.rs",
+        "author_naming",
+        &[
+            "AgentRepository::author_binding",
+            "AgentRepository::author_naming",
+            "AgentRepository::get_by_id",
+            "AgentRepository::get_by_public_key",
+            "AgentRepository::require_bound_author",
+        ],
+    ),
     // `create_agent` takes a viewer only for a find-hit's NAME: the stamped
     // disclosure (as `get_agent`) on `read_as(viewer)`. The create itself and
     // the optional login client run on one `AppState::write_as` transaction
