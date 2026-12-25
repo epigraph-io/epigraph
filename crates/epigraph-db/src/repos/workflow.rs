@@ -3214,6 +3214,9 @@ impl WorkflowRepository {
     /// similar to the query, nearest first, at most `limit`: what the
     /// store-time goal match considers (backlog b8dfc935).
     ///
+    /// `goal` is cut to its first `max_goal_chars` characters, so the page
+    /// stays small whatever is stored.
+    ///
     /// Exact at any table size. The distance of every readable row is computed
     /// in a MATERIALIZED CTE that neither orders nor limits, so the IVFFlat
     /// index on `goal_embedding` cannot serve it, whatever the planner's
@@ -3235,6 +3238,7 @@ impl WorkflowRepository {
         min_truth: f64,
         min_similarity: f64,
         limit: i64,
+        max_goal_chars: usize,
     ) -> Result<Vec<GoalMatchCandidate>, DbError> {
         // `distance < 'NaN'`: a zero vector has no direction, and NaN sorts
         // above every number.
@@ -3247,18 +3251,19 @@ impl WorkflowRepository {
                 AND w.truth_value >= $2 \
                 AND w.retired_at IS NULL \
                 /* {VISIBILITY:w} */ ) \
-             SELECT canonical_name, goal, (1 - distance)::float8 AS similarity \
+             SELECT canonical_name, left(goal, $5) AS goal, (1 - distance)::float8 AS similarity \
                FROM scored \
               WHERE distance < 'NaN'::float8 AND 1 - distance >= $3 \
               ORDER BY distance, id \
               LIMIT $4",
-            5,
+            6,
         );
         let mut q = sqlx::query_as::<_, GoalMatchCandidate>(&sql)
             .bind(query_embedding_pgvector)
             .bind(min_truth)
             .bind(min_similarity)
-            .bind(limit);
+            .bind(limit)
+            .bind(i32::try_from(max_goal_chars).unwrap_or(i32::MAX));
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

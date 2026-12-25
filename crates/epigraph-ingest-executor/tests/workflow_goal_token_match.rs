@@ -11,7 +11,7 @@
 use epigraph_core::TenancyDecl;
 use epigraph_db::visibility::Viewer;
 use epigraph_ingest_executor::{
-    matching_workflow_conn, WorkflowGoalMatch, WorkflowGoalQuery, MAX_CANDIDATES,
+    matching_workflow_conn, WorkflowGoalMatch, WorkflowGoalQuery, MAX_CANDIDATES, MAX_GOAL_BYTES,
     STORE_WORKFLOW_MATCH_THRESHOLD,
 };
 use sqlx::PgPool;
@@ -416,4 +416,39 @@ async fn the_match_never_reads_the_approximate_index(pool: PgPool) {
         .expect("timeout");
     assert_eq!(timeout_after, timeout_before, "the read left a setting");
     tx.rollback().await.expect("rollback");
+}
+
+/// `goal` made `bytes` long without another word.
+fn padded(goal: &str, bytes: usize) -> String {
+    format!("{goal:<bytes$}")
+}
+
+/// A goal at the length bound is matched, one byte more is not, whether it is
+/// the submitted goal or a stored one; a stored one hides no other candidate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_goal_over_the_length_bound_matches_nothing(pool: PgPool) {
+    let who = caller(&pool).await;
+    let goal = "Give 12 plants water";
+    let at = padded("Water 12 plants", MAX_GOAL_BYTES);
+    let over = padded("Water 12 plants", MAX_GOAL_BYTES + 1);
+
+    // The similar goal of one lineage is over the bound, the head of the other.
+    let short = "Water 12 plants";
+    let gen0 = stored(&pool, &who, "over-hit", 0, None, &over, 0.99).await;
+    stored(&pool, &who, "over-hit", 1, Some(gen0), short, 0.5).await;
+    let gen0 = stored(&pool, &who, "over-head", 0, None, short, 0.98).await;
+    stored(&pool, &who, "over-head", 1, Some(gen0), &over, 0.5).await;
+    let found = matched(&pool, &who, goal).await;
+    assert!(found.is_none(), "a stored goal over the bound: {found:?}");
+
+    let valid = stored(&pool, &who, "at", 0, None, &at, 0.92).await;
+    for submitted in [goal.to_string(), padded(goal, MAX_GOAL_BYTES)] {
+        let found = matched(&pool, &who, &submitted).await;
+        assert_eq!(found.map(|m| m.id), Some(valid), "{}", submitted.len());
+    }
+    let found = matched(&pool, &who, &padded(goal, MAX_GOAL_BYTES + 1)).await;
+    assert!(
+        found.is_none(),
+        "a submitted goal over the bound: {found:?}"
+    );
 }

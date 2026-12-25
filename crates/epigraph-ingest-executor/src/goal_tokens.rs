@@ -148,6 +148,14 @@ const UNIT_SYMBOLS: &[&str] = &[
     "eur", "gbp",
 ];
 
+/// The longest goal, in bytes, that is compared. A goal is a sentence or two;
+/// a longer text matches nothing, so the work per goal is bounded.
+pub const MAX_GOAL_BYTES: usize = 4096;
+
+/// The most units joined to one number ("5 GB/s" has two). Any further ones go
+/// into tokens of their own, so they still count.
+const MAX_UNITS: usize = 4;
+
 /// The distinguishing tokens of one goal. Two goals agree when these are
 /// equal.
 ///
@@ -189,7 +197,13 @@ impl GoalTokens {
     /// * the units that follow a number, joined to it (`30-day` and `30
     ///   days`, `5 GB/s`), or a time or scale word on its own;
     /// * a word of eight or more hex letters (an id prefix with no digit).
-    pub(crate) fn of(goal: &str) -> Self {
+    ///
+    /// `None` for a goal longer than [`MAX_GOAL_BYTES`]: it is not compared,
+    /// and so agrees with no other.
+    pub(crate) fn of(goal: &str) -> Option<Self> {
+        if goal.len() > MAX_GOAL_BYTES {
+            return None;
+        }
         let words = words(goal);
         let mut tokens = Vec::new();
         let mut i = 0;
@@ -203,15 +217,22 @@ impl GoalTokens {
             i += 1;
             let Some(mut token) = token else { continue };
             if is_number(&token) {
+                let mut joined = 0;
                 while let Some(unit) = words.get(i).and_then(|w| unit(w)) {
-                    token = format!("{token} {unit}");
+                    if joined == MAX_UNITS {
+                        tokens.push(std::mem::take(&mut token));
+                        joined = 0;
+                    }
+                    token.push(' ');
+                    token.push_str(&unit);
+                    joined += 1;
                     i += 1;
                 }
             }
             tokens.push(token);
         }
         tokens.sort_unstable();
-        Self(tokens)
+        Some(Self(tokens))
     }
 }
 
@@ -437,7 +458,11 @@ fn word_token(word: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::GoalTokens;
+    use super::{MAX_GOAL_BYTES, MAX_UNITS};
+
+    fn tokens(goal: &str) -> Vec<String> {
+        super::GoalTokens::of(goal).expect("within the bound").0
+    }
 
     /// Each pair is one plan worded twice.
     #[test]
@@ -476,10 +501,10 @@ mod tests {
             ("Close item 3FA9C1D2", "Close item 3fa9c1d2"),
         ] {
             assert!(
-                GoalTokens::of(a) == GoalTokens::of(b),
+                tokens(a) == tokens(b),
                 "{a:?} {:?} / {b:?} {:?}",
-                GoalTokens::of(a),
-                GoalTokens::of(b)
+                tokens(a),
+                tokens(b)
             );
         }
     }
@@ -563,10 +588,10 @@ mod tests {
             ("Report for 29 October", "Report for 29 October 2026"),
         ] {
             assert!(
-                GoalTokens::of(a) != GoalTokens::of(b),
+                tokens(a) != tokens(b),
                 "{a:?} {:?} / {b:?} {:?}",
-                GoalTokens::of(a),
-                GoalTokens::of(b)
+                tokens(a),
+                tokens(b)
             );
         }
     }
@@ -582,7 +607,7 @@ mod tests {
             ("Keep over >5 copies", "Keep under <5 copies"),
             ("Run track A", "Run track B"),
         ] {
-            assert_eq!(GoalTokens::of(a), GoalTokens::of(b), "{a:?} / {b:?}");
+            assert_eq!(tokens(a), tokens(b), "{a:?} / {b:?}");
         }
     }
 
@@ -597,7 +622,28 @@ mod tests {
             "",
             " - , . / ",
         ] {
-            assert_eq!(GoalTokens::of(goal), GoalTokens(vec![]), "{goal:?}");
+            assert!(tokens(goal).is_empty(), "{goal:?} {:?}", tokens(goal));
         }
+    }
+
+    /// A long run of units is cut into short tokens, and none of it is lost.
+    #[test]
+    fn a_long_run_of_units_stays_in_short_tokens() {
+        let units = (MAX_GOAL_BYTES - 1) / 2;
+        let found = tokens(&format!("5{}", " C".repeat(units)));
+        assert_eq!(found.len(), units.div_ceil(MAX_UNITS));
+        let joined = |t: &String| t.matches('C').count();
+        assert!(found.iter().all(|t| joined(t) <= MAX_UNITS));
+        assert_eq!(found.iter().map(joined).sum::<usize>(), units);
+
+        let run = format!("Wait 5{}", " C".repeat(MAX_UNITS));
+        assert_ne!(tokens(&format!("{run} GB")), tokens(&format!("{run} TB")));
+    }
+
+    #[test]
+    fn a_goal_over_the_length_bound_has_no_tokens_to_compare() {
+        let at = "x".repeat(MAX_GOAL_BYTES);
+        assert!(super::GoalTokens::of(&at).is_some());
+        assert!(super::GoalTokens::of(&format!("{at}x")).is_none());
     }
 }

@@ -22,7 +22,7 @@ use epigraph_db::visibility::Viewer;
 use epigraph_db::{DbError, WorkflowRepository};
 use uuid::Uuid;
 
-use crate::goal_tokens::GoalTokens;
+use crate::goal_tokens::{GoalTokens, MAX_GOAL_BYTES};
 
 /// Cosine similarity at or above which a store treats a new goal as a
 /// rewording of an existing hierarchical workflow's goal (backlog 5e54282f).
@@ -145,6 +145,9 @@ pub async fn lineage_name_taken_conn(
 /// held to it: the hit's, whose vector is the similar one, and the lineage
 /// head's, the plan the caller would be sent to.
 ///
+/// A goal longer than [`MAX_GOAL_BYTES`] is not compared: submitted, it
+/// matches nothing; stored, it is passed over. Either is logged.
+///
 /// # A ruled-out candidate hides nothing
 ///
 /// A series of dated plans can fill a short page of nearest rows, so up to
@@ -179,6 +182,14 @@ pub async fn matching_workflow_conn(
     declared: Option<TenancyDecl>,
     query: WorkflowGoalQuery<'_>,
 ) -> Result<Option<WorkflowGoalMatch>, DbError> {
+    let Some(tokens) = GoalTokens::of(query.goal) else {
+        tracing::warn!(
+            goal_bytes = query.goal.len(),
+            max = MAX_GOAL_BYTES,
+            "store_workflow: goal too long to compare; not matching"
+        );
+        return Ok(None);
+    };
     let target = match declared {
         Some(d) => d,
         None => match crate::owner::resolve_caller_owner(&mut *conn, caller, None).await {
@@ -208,16 +219,28 @@ pub async fn matching_workflow_conn(
         0.3,
         STORE_WORKFLOW_MATCH_THRESHOLD,
         MAX_CANDIDATES,
+        // One more than is compared, so a longer goal still shows as longer.
+        MAX_GOAL_BYTES + 1,
     )
     .await?;
     let candidates = hits.len();
 
-    let tokens = GoalTokens::of(query.goal);
+    let too_long = hits
+        .iter()
+        .filter(|hit| hit.goal.len() > MAX_GOAL_BYTES)
+        .count();
+    if too_long > 0 {
+        tracing::warn!(
+            too_long,
+            max = MAX_GOAL_BYTES,
+            "store_workflow: stored goals too long to compare were passed over"
+        );
+    }
     let mut lineages_seen: HashSet<String> = HashSet::new();
     for hit in hits {
         // Rules out this row only: another generation of the lineage may
         // carry the tokens.
-        if GoalTokens::of(&hit.goal) != tokens {
+        if GoalTokens::of(&hit.goal).as_ref() != Some(&tokens) {
             continue;
         }
         if !lineages_seen.insert(hit.canonical_name.clone()) {
@@ -241,7 +264,14 @@ pub async fn matching_workflow_conn(
         if head.retired_at.is_some() || head.truth_value < 0.3 {
             continue;
         }
-        if GoalTokens::of(&head.goal) != tokens {
+        if GoalTokens::of(&head.goal).as_ref() != Some(&tokens) {
+            if head.goal.len() > MAX_GOAL_BYTES {
+                tracing::warn!(
+                    workflow_id = %head.id,
+                    max = MAX_GOAL_BYTES,
+                    "store_workflow: the lineage head's goal is too long to compare"
+                );
+            }
             continue;
         }
         let Some((visibility, owner_group_id)) =
