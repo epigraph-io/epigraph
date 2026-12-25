@@ -86,9 +86,9 @@ struct Args {
     /// Start no further batch once the run has made this many verifier model
     /// calls (up to 10 pairs each; a call repeated after a rate limit counts
     /// and can take the run one over). Pairs are taken seed by seed. The run
-    /// then ends normally: it says so on stderr and in the report
-    /// (`model_call_cap_reached`, `unasked`), and the seeds it did not finish
-    /// stay due for the next one.
+    /// then ends normally. The report says whether the calls reached the cap
+    /// (`model_call_cap_reached`) and how many pairs were left (`unasked`, also
+    /// on stderr); the seeds of those stay due for the next run.
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_MODEL_CALLS)]
     max_model_calls: NonZeroUsize,
 
@@ -303,12 +303,12 @@ async fn main() -> anyhow::Result<()> {
             // unstamped, so the next sweep asks again.
             "unanswered": report.unanswered_pairs.len(),
             "given_up":   report.given_up_pairs.len(),
-            // Verifier model calls, the cap on them, whether the run stopped
-            // there, and the pairs it did not get to. Those are in no counter
+            // Verifier model calls, the cap on them, whether they reached it,
+            // and the pairs the run did not get to. Those are in no counter
             // above, and their seeds are left unstamped.
             "model_calls":            report.model_calls,
             "max_model_calls":        args.max_model_calls,
-            "model_call_cap_reached": !report.unasked_pairs.is_empty(),
+            "model_call_cap_reached": report.model_call_cap_reached,
             "unasked":                report.unasked_pairs.len(),
             "apply":         auto_promote,
             "count_only":    args.count_only,

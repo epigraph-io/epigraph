@@ -107,6 +107,9 @@ pub struct RunReport {
     pub unasked_pairs: Vec<(Uuid, Uuid)>,
     /// Model calls the verifier made.
     pub model_calls: usize,
+    /// Whether `model_calls` reached [`RunInputs::max_model_calls`]. A run can
+    /// reach it on its last pair: whether pairs were left is `unasked_pairs`.
+    pub model_call_cap_reached: bool,
     /// Whether the stance-probe stage ran (an embedder was supplied).
     pub stance_probe_enabled: bool,
     /// Seeds, probe texts and skipped seeds of the stance-probe stage.
@@ -436,6 +439,7 @@ pub async fn run_pipeline(
         given_up_pairs,
         unasked_pairs,
         model_calls,
+        model_call_cap_reached: model_calls >= inputs.max_model_calls,
         stance_probe_enabled,
         stance_probe,
         probe_retrieved_pairs: block_stats.probe_retrieved,

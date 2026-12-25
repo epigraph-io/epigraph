@@ -1137,12 +1137,18 @@ async fn a_run_stops_at_its_cap_on_model_calls(pool: PgPool) {
     );
     assert_eq!(report.skipped_no_verdict, 0, "{report:?}");
     assert!(report.unanswered_pairs.is_empty(), "{report:?}");
+    assert!(report.model_call_cap_reached, "{report:?}");
 
     // The run that finishes on its last allowed call left nothing.
     let (outcome, _) = run_scripted(&pool, &pairs, &[], 3).await;
     let report = outcome.expect("pipeline");
     assert_eq!(report.model_calls, 3, "{report:?}");
+    assert!(report.model_call_cap_reached, "{report:?}");
     assert!(report.unasked_pairs.is_empty(), "{report:?}");
+
+    let (outcome, _) = run_scripted(&pool, &pairs, &[], 4).await;
+    let report = outcome.expect("pipeline");
+    assert!(!report.model_call_cap_reached, "{report:?}");
 }
 
 /// Whether the model answered at all is a question about the run, not about a
