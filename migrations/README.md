@@ -7893,6 +7893,29 @@ the commit that closes it. No block is open.
   (section 0 has the definitions; it then takes no lock on those tables), or run it at a quiet moment.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
+- **443**: `revoke_claim_signature` (backlog 02962931).
+  `POST /api/v1/claims/:id/revoke-signature` cleared the signature on an unstamped application
+  transaction, which `claims_tenancy` refuses, so on the application role it revoked nothing. Adds
+  `epigraph_revoke_claim_signature(client, jti, claim, reason, superseded_by, expected_prefix)`,
+  111's template (SECURITY DEFINER, OWNER `epigraph_maintenance`, `pg_catalog, pg_temp`, EXECUTE to
+  `epigraph_app`, none to PUBLIC). The revoker is the session principal (`SGR01`, 42501, when absent
+  or elevated); the `claims:revoke-signature` grant is re-checked on the token's client record
+  (`SGR02`, 42501); a claim, or a `superseded_by`, the session does not read is answered as a missing
+  id. It locks the claim (`FOR NO KEY UPDATE`, so two revocations that name each other's claim do not
+  deadlock), writes the `claim_signature_revocations` row, nulls `signature` and
+  `signer_id`, and appends a `claims.revoke_signature` security event, all or nothing. The act stays
+  a scope act: it does not ask for write authority over the claim's owning group. **Residual:** the
+  principal is a session setting, as for every rule keyed on it. No table, policy or existing
+  function changes. Pinned by `epigraph-api/tests/revoke_signature_app_role.rs`,
+  `epigraph-db/tests/revoke_claim_signature_443.rs`, `revoke_claim_signature_elevated.rs` and
+  `schema_contract.rs::migration_443_revoke_signature_definer_is_owned_and_granted`. Undo:
+  `docs/runbooks/443-undo.sql` (roll the binary back FIRST). **Deploy order:** migrate, then the
+  binary; the binary on a database below 443 fails each revocation (42883), nothing written.
+  **The scope must be granted explicitly.** 443 grants it to no one: a caller revokes only when its
+  client record's `granted_scopes` hold `claims:revoke-signature`. 014 was a one-time backfill of the
+  human clients of its day, and it may not have taken effect on a given database, so do not rely on
+  it. **Predeploy check:** list the active `oauth_clients` that hold the scope.
+  **Validated on a throwaway database when written.**
 
 ## `-- no-transaction` migrations
 

@@ -410,6 +410,7 @@ function | epigraph_retired_claim_has_no_embeddings() | owner=epigraph_maintenan
 function | epigraph_retract_mass_function(p_id uuid, p_reason text, p_admin_client uuid, p_admin_jti uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=1359e985b5e0735458bcb16155f320bd | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_revert_paper_merge(p_merge uuid, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=6d1de5a17c92eb45ef0946bf76313388 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_revoke_author_binding_client(p_client uuid, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=609d6292631f9c273c31346dab33400f | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_revoke_claim_signature(p_client_id uuid, p_token_jti uuid, p_claim_id uuid, p_reason text, p_superseded_by uuid, p_expected_prefix bytea) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=5e80aab38462ed60a01f830b2e280a7e | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_revoke_human_operator(p_agent uuid, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=44e2e805328a6ffd0bbcbf237a05e2c0 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_revoke_passkey(p_id uuid, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=7e437ddf303dddbaddc230932700d7b7 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_revoke_passkey_compromised(p_id uuid, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=84600a74b4b2f80264ba917682b58841 | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -1583,6 +1584,8 @@ grant | function | epigraph_retract_mass_function(p_id uuid, p_reason text, p_ad
 grant | function | epigraph_retract_mass_function(p_id uuid, p_reason text, p_admin_client uuid, p_admin_jti uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_revert_paper_merge(p_merge uuid, p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_revoke_author_binding_client(p_client uuid, p_reason text) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_revoke_claim_signature(p_client_id uuid, p_token_jti uuid, p_claim_id uuid, p_reason text, p_superseded_by uuid, p_expected_prefix bytea) | epigraph_app | EXECUTE
+grant | function | epigraph_revoke_claim_signature(p_client_id uuid, p_token_jti uuid, p_claim_id uuid, p_reason text, p_superseded_by uuid, p_expected_prefix bytea) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_revoke_human_operator(p_agent uuid, p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_revoke_passkey(p_id uuid, p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_revoke_passkey_compromised(p_id uuid, p_reason text) | epigraph_maintenance | EXECUTE

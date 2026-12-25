@@ -118,6 +118,12 @@ pub const ABR01: &str = "ABR01";
 /// operator has not registered the MCP server's agent, or the borrow is not
 /// on the server's stamp).
 pub const ABR02: &str = "ABR02";
+
+/// `SGR02: ` as `42501` (migration 443): the token carries
+/// `claims:revoke-signature`, but its client record holds no live grant of it
+/// for the session's principal.
+pub const REVOKE_SIGNATURE_GRANT_REFUSED: &str = "SGR02";
+
 /// `AK02: ` as `42501` (migrations 161, 162, 163, 239): a `signing` (or
 /// `identity-legacy`) agent key is attested state, changed only by the host's
 /// identity registration or a maintenance session.
@@ -395,6 +401,9 @@ pub const REGISTRY: &[RefusalCode] = &[
         answer: Answer::Route,
     },
     in_42501(ABR02, Answer::Route),
+    // Migration 443: the claim-signature revocation's grant check, answered
+    // by its one route.
+    in_42501(REVOKE_SIGNATURE_GRANT_REFUSED, Answer::Route),
     // Migrations 161, 268 and 276: the prompt history's reader.
     sqlstate(PROMPT_HISTORY_REFUSED, Answer::Route),
     // Migration 120's cascade-deferral definer, answered by the supersede
@@ -788,6 +797,10 @@ mod tests {
         assert_eq!(route_code(&q("42501", "AK02: x")), Some(AK02));
         assert_eq!(route_code(&q("42501", "AK03: x")), Some(AK03));
         assert_eq!(route_code(&q("42501", "ADM02: x")), Some(ADM02));
+        assert_eq!(
+            route_code(&q("42501", "SGR02: x")),
+            Some(REVOKE_SIGNATURE_GRANT_REFUSED)
+        );
         assert_eq!(route_code(&q("42501", "CX03: x")), Some("CX03"));
         assert_eq!(
             route_code(&q("AID06", "AID06: x")),
