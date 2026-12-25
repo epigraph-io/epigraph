@@ -2410,7 +2410,8 @@ such transaction had ended and changed nothing. Until then the act waits: it is
 counted in `waiting` (and still in `unwalked`), the run's report names the
 server processes it waits for, and it takes no slot of the run. Only
 transactions that can have written a belief count, and only those open when the
-value changed. After an hour the CLI exits 2 with the act and the process ids,
+value changed. A transaction that holds a claim, an edge or a BBA the replay has
+to lock is waited for in the same way. After an hour the CLI exits 2 with the act and the process ids,
 until that transaction ends; nothing has to be retired.
 
 **Maintenance work lives in timers and operator CLIs (D9).** Besides the

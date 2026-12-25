@@ -4250,6 +4250,53 @@ async fn a_share_takes_its_group_lock_before_any_claim_lock(
     }
 }
 
+/// A lock wait that runs out makes the act wait, whichever row is held: an
+/// edge or a BBA held by a transaction that touches no claim, as well as a
+/// claim. The run names the holder's server process, and the repair is done
+/// once it has ended.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_held_edge_or_bba_makes_the_act_wait_and_not_fail(
+    options: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    let pool = options
+        .max_connections(12)
+        .connect_with(connect)
+        .await
+        .expect("pool");
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "held-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "held-owner").await;
+    let known = publicize_onto(&pool, &s, (eve, dora), 0.5, 1, &[(0, 1)]).await;
+    replay(&pool).await;
+    for hold in [
+        "SELECT pg_backend_pid() FROM edges WHERE target_id = $1 FOR UPDATE",
+        "SELECT pg_backend_pid() FROM mass_functions WHERE claim_id = $1 FOR UPDATE",
+    ] {
+        let ids = publicize_onto(&pool, &s, (eve, dora), 0.9, 1, &[(0, 1)]).await;
+        let mut held = pool.begin().await.expect("begin");
+        let pid: i32 = sqlx::query_scalar(hold)
+            .bind(ids[1])
+            .fetch_one(&mut *held)
+            .await
+            .expect("hold a row");
+        let report = replay(&pool).await;
+        assert_eq!(
+            (tally(&report), report.failed),
+            ((1, 0, 1, 1), 0),
+            "{hold}: {report:?}"
+        );
+        assert_eq!(report.waiting[0].pids, [pid], "{hold}");
+        held.rollback().await.expect("let go");
+        let report = replay(&pool).await;
+        assert_eq!(tally(&report), (1, 1, 0, 0), "{hold}: {report:?}");
+        assert!(
+            differing(&pool, &s, dora, &ids, &known).await.is_empty(),
+            "{hold}"
+        );
+    }
+}
+
 /// A compound whose cache was vacated and which takes evidence again keeps the
 /// label of the vacated cache beside the new numbers. A later act that reaches
 /// it judges the numbers, and the value stays.

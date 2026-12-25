@@ -508,10 +508,11 @@ pub async fn widening_progress<'e, E: sqlx::PgExecutor<'e>>(
 }
 
 /// `opn AS (...)`: the open client transactions that can have written a claim or
-/// a BBA, by id and server process. Such a transaction has an id of its own and
-/// holds a lock on `claims` that a plain read does not take: a writer's row
-/// locks and the foreign keys to `claims` both do. So one that only reads, one
-/// that has done nothing yet and one of a role that may not write are none.
+/// a BBA, or hold a row a repair locks, by id and server process. Such a
+/// transaction has an id of its own and holds a lock on `claims`, `edges` or
+/// `mass_functions` that a plain read does not take: a writer's row locks and
+/// the foreign keys to `claims` both do. So one that only reads, one that has
+/// done nothing yet and one of a role that may not write are none.
 /// Read from `pg_locks`, which every role sees in full.
 const OPEN_WRITERS_CTE: &str = "\
     lk AS MATERIALIZED (SELECT * FROM pg_locks WHERE granted), \
@@ -523,13 +524,15 @@ const OPEN_WRITERS_CTE: &str = "\
            AND EXISTS (SELECT 1 FROM lk r \
                         WHERE r.virtualtransaction = x.virtualtransaction \
                           AND r.locktype = 'relation' \
-                          AND r.relation = 'public.claims'::regclass \
+                          AND r.relation IN ('public.claims'::regclass, \
+                                             'public.edges'::regclass, \
+                                             'public.mass_functions'::regclass) \
                           AND r.database = (SELECT d.oid FROM pg_database d \
                                              WHERE d.datname = current_database()) \
                           AND r.mode NOT IN ('AccessShareLock', 'ShareUpdateExclusiveLock')))";
 
-/// The open client transactions that can have written a claim or a BBA
-/// (`OPEN_WRITERS_CTE`), this session's own left out. A transaction's
+/// The open client transactions that can have written a claim or a BBA, or
+/// hold a row a repair locks (`OPEN_WRITERS_CTE`), this session's own left out. A transaction's
 /// savepoints are listed with it.
 ///
 /// # Errors

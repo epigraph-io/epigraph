@@ -1234,6 +1234,9 @@ const MAX_WIDENING_ROUNDS: i64 = 20;
 /// How long a pass of the widening repair waits for one lock, in milliseconds.
 const REPLAY_LOCK_WAIT_MS: u32 = 15_000;
 
+/// What PostgreSQL's message says of a statement `lock_timeout` ended.
+pub(crate) const LOCK_WAIT_RAN_OUT: &str = "due to lock timeout";
+
 /// How one step of [`apply_after_widening`] ended.
 enum WalkEnd {
     /// Nothing is left to do.
@@ -1297,7 +1300,7 @@ async fn walk_once(
         Ok(pass) => pass,
         Err(e) => {
             tx.rollback().await?;
-            let holders = if e.to_string().contains("due to lock timeout") {
+            let holders = if e.to_string().contains(LOCK_WAIT_RAN_OUT) {
                 audit::open_writers(&mut *admin).await?
             } else {
                 Vec::new()

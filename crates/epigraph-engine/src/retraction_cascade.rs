@@ -2116,11 +2116,14 @@ fn left_to_walk(
 
 /// The text of a failure downstream of a widening act. The act's caller may
 /// not know the claim it happened on, so it names none; a deadlock keeps the
-/// words the act turns into a retry.
+/// words the act turns into a retry, and a lock wait that ran out those the
+/// replay turns into a wait for the row's holder.
 fn downstream_failed(step: &str, detail: &str) -> String {
     tracing::warn!("widening cascade: {step}: {detail}");
     let why = if is_deadlock(detail) {
         "deadlock detected"
+    } else if detail.contains(crate::admin_cascade::LOCK_WAIT_RAN_OUT) {
+        crate::admin_cascade::LOCK_WAIT_RAN_OUT
     } else {
         "the detail is in the server log"
     };
@@ -2506,4 +2509,28 @@ pub async fn mark_duplicate_with_cascade(
     )
     .await?;
     Ok(cascade_after_dedup(&mut *conn, viewer, canonical_id, &repair).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two failures that the caller answers by trying again keep their
+    /// words; every other detail stays in the log.
+    #[test]
+    fn a_failure_downstream_keeps_the_words_its_caller_acts_on() {
+        for (detail, kept) in [
+            ("Query failed: deadlock detected", "deadlock detected"),
+            (
+                "claim 1: canceling statement due to lock timeout",
+                "due to lock timeout",
+            ),
+            ("claim 1: a value", "the detail is in the server log"),
+        ] {
+            assert_eq!(
+                downstream_failed("refold", detail),
+                format!("refold: {kept}")
+            );
+        }
+    }
 }
