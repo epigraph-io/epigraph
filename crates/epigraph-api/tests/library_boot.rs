@@ -1,0 +1,197 @@
+#![cfg(feature = "db")]
+//! `epigraph_api::boot::boot` as an embedding program calls it: every refusal
+//! comes back as a value, in the server's order, and a successful boot returns
+//! a router that serves the program's own extension beside the kernel's routes.
+//!
+//! One database test on purpose: `boot` reads the process environment, and a
+//! second test in this binary that booted would race it.
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use axum::routing::get;
+use axum::Router;
+use epigraph_api::boot::{boot, BootHandles, BootRefusal};
+use epigraph_api::RouterExtension;
+use epigraph_auth::AccessTokenBinding;
+use sqlx::PgPool;
+use tower::ServiceExt as _;
+use uuid::Uuid;
+
+/// The URL of the per-test database `pool` is on.
+async fn url_of(pool: &PgPool) -> String {
+    let name: String = sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(pool)
+        .await
+        .expect("database name");
+    let base = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let (head, _) = base.rsplit_once('/').expect("a database in the URL");
+    format!("{head}/{name}")
+}
+
+fn extensions() -> Vec<RouterExtension> {
+    vec![RouterExtension::new(
+        "embedder",
+        Router::new().route("/ping", get(|| async { "pong" })),
+    )
+    .expect("a valid extension name")]
+}
+
+/// Boot with `var` set for this call only, and return the refusal.
+async fn refused_with(var: &str, value: &str) -> BootRefusal {
+    let before = std::env::var(var).ok();
+    std::env::set_var(var, value);
+    let outcome = boot(extensions()).await;
+    match before {
+        Some(v) => std::env::set_var(var, v),
+        None => std::env::remove_var(var),
+    }
+    match outcome {
+        Ok(_) => panic!("{var}={value:?} must refuse the boot"),
+        Err(refusal) => refusal,
+    }
+}
+
+async fn get_ping(router: &Router, bearer: Option<&str>) -> (StatusCode, String) {
+    let mut req = Request::builder().uri("/api/v1/ext/embedder/ping");
+    if let Some(token) = bearer {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let resp = router
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_embedder_gets_the_servers_refusals_and_a_router_with_its_extension(pool: PgPool) {
+    let providers = std::env::temp_dir().join(format!(
+        "library-boot-providers-{}.toml",
+        std::process::id()
+    ));
+    std::fs::write(&providers, "# no external identity providers\n").expect("providers file");
+    for unset in [
+        "MAINTENANCE_DATABASE_URL",
+        "EPIGRAPH_JWT_SECRET",
+        "EPIGRAPH_JWT_SIGNING_KEY",
+        "EPIGRAPH_MIGRATE_ON_BOOT",
+        "EPIGRAPH_WEBHOOK_SECRET_KEY",
+        "EPIGRAPH_WEBHOOK_SECRET_KEY_ID",
+    ] {
+        std::env::remove_var(unset);
+    }
+    let url = url_of(&pool).await;
+    std::env::set_var("DATABASE_URL", &url);
+    std::env::set_var("EPIGRAPH_ENV", "test");
+    std::env::set_var("EPIGRAPH_ALLOW_INSECURE_SECRET", "1");
+    std::env::set_var("EPIGRAPH_METRICS_ADDR", "127.0.0.1:0");
+    std::env::set_var("EPIGRAPH_PROVIDERS_CONFIG", &providers);
+
+    // The environment gates, before any connection.
+    let r = refused_with("MAINTENANCE_DATABASE_URL", "postgres://m@db/x").await;
+    assert!(matches!(r, BootRefusal::MaintenanceDsn(_)), "{r:?}");
+    let r = refused_with("EPIGRAPH_ALLOW_INSECURE_SECRET", "0").await;
+    assert!(matches!(r, BootRefusal::JwtKeys(_)), "{r:?}");
+    let r = refused_with("EPIGRAPH_WEBHOOK_SECRET_KEY_ID", "k1").await;
+    assert!(matches!(r, BootRefusal::WebhookSecretKey(_)), "{r:?}");
+    assert!(
+        r.line()
+            .starts_with("ERROR: the webhook secret key (EPIGRAPH_WEBHOOK_SECRET_KEY / "),
+        "{}",
+        r.line()
+    );
+
+    // The database posture.
+    sqlx::query("ALTER TABLE public.claims DISABLE TRIGGER claims_require_tenancy")
+        .execute(&pool)
+        .await
+        .expect("disable the trigger");
+    let r = refused_with("EPIGRAPH_ENV", "test").await;
+    assert!(matches!(r, BootRefusal::TenancyTriggers(_)), "{r:?}");
+    sqlx::query("ALTER TABLE public.claims ENABLE TRIGGER claims_require_tenancy")
+        .execute(&pool)
+        .await
+        .expect("enable the trigger");
+
+    // What follows the posture gates.
+    let r = refused_with("EPIGRAPH_API_SIGNER_AGENT_ID", "not-a-uuid").await;
+    assert!(matches!(r, BootRefusal::EdgeSigner(_)), "{r:?}");
+    assert!(
+        r.line().starts_with("ERROR: refusing to start: "),
+        "{}",
+        r.line()
+    );
+    let r = refused_with("EPIGRAPH_API_SIGNING_KEY_FILE", "/nonexistent/key").await;
+    assert!(matches!(r, BootRefusal::EdgeSigner(_)), "{r:?}");
+    let r = refused_with("EPIGRAPH_ASSERTION_V1", "maybe").await;
+    assert!(matches!(r, BootRefusal::Startup(_)), "{r:?}");
+    let r = refused_with("EPIGRAPH_PROVIDERS_CONFIG", "/nonexistent/providers.toml").await;
+    assert!(
+        r.to_string()
+            .starts_with("failed to build providers registry: "),
+        "{r}"
+    );
+
+    // And a boot that passes them all.
+    let (router, handles): (Router, BootHandles) = match boot(extensions()).await {
+        Ok(booted) => booted,
+        Err(refusal) => panic!("the boot must succeed: {refusal}"),
+    };
+    assert_eq!(handles.serve.bind_ip.to_string(), "0.0.0.0");
+    assert!(handles.metrics_listener.is_some(), "metrics are served");
+    assert!(!handles.tenancy_sampler.is_finished());
+
+    let health = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    assert_eq!(get_ping(&router, None).await.0, StatusCode::UNAUTHORIZED);
+    // `handles.state` is the state the router serves with: its key admits.
+    let (token, _) = handles
+        .state
+        .jwt_config
+        .issue_access_token(
+            Uuid::new_v4(),
+            vec!["claims:read".to_string()],
+            "agent",
+            None,
+            Some(Uuid::new_v4()),
+            chrono::Duration::minutes(5),
+            AccessTokenBinding::NONE,
+        )
+        .expect("mint");
+    assert_eq!(
+        get_ping(&router, Some(&token)).await,
+        (StatusCode::OK, "pong".to_string())
+    );
+}
+
+/// The server starts through the library, so the two cannot drift apart: its
+/// `main` calls `boot` once and builds no state, pool or gate of its own.
+#[test]
+fn the_server_binary_starts_through_the_library_boot() {
+    let src = include_str!("../src/bin/server.rs");
+    let code: String = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        code.matches("epigraph_api::boot::boot(Vec::new())").count(),
+        1
+    );
+    for own in ["check_env_gates", "AppState", "ScopedPool", "create_router"] {
+        assert!(!code.contains(own), "bin/server.rs uses `{own}` itself");
+    }
+}

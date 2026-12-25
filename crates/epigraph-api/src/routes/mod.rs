@@ -502,8 +502,10 @@ pub fn create_router(state: AppState) -> Router {
 /// # Startup gates are the caller's
 ///
 /// This builds routes; it checks nothing about the process or the database.
-/// An embedder must run the gates `bin/server.rs::main` runs, in its order,
-/// before it serves the returned router:
+/// An embedder starts through [`crate::boot::boot`], which runs every gate the
+/// server runs, builds the state and calls this. One that builds its own
+/// state must run the gates itself, in this order, before it serves the
+/// returned router:
 ///
 /// 1. **[`crate::boot::check_env_gates`], before any connection:** no
 ///    maintenance DSN in a request-serving process, the JWT key gate, and the

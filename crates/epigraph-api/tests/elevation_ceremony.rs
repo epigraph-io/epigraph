@@ -2663,21 +2663,21 @@ async fn an_elevated_viewer_is_refused_outside_the_recorder(pool: PgPool) {
 /// The server binary builds its pool with the one constructor that declares
 /// the recorder (`epigraph-db`'s `only_the_recording_constructor_declares_the_recorder`
 /// pins what that constructor does), and the router installs the recorder
-/// layer on the authenticated routes. Source lock: `bin/server.rs` is a
-/// binary `main` no test can construct.
+/// layer on the authenticated routes. Source lock on `boot/start.rs`, which
+/// builds the server's pool.
 ///
-/// Verified to fail with `bin/server.rs` reverted to `ScopedPool::connect`.
+/// Verified to fail with that call reverted to `ScopedPool::connect`.
 #[test]
 fn the_server_binary_records_and_declares() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let server = std::fs::read_to_string(root.join("src/bin/server.rs")).unwrap();
+    let server = std::fs::read_to_string(root.join("src/boot/start.rs")).unwrap();
     assert!(
         server.contains("ScopedPool::connect_recording_elevated_access("),
-        "bin/server.rs must build the recording pool"
+        "boot/start.rs must build the recording pool"
     );
     assert!(
         !server.contains("ScopedPool::connect(&database_url"),
-        "bin/server.rs must not build a non-declaring request pool"
+        "boot/start.rs must not build a non-declaring request pool"
     );
     let routes = std::fs::read_to_string(root.join("src/routes/mod.rs")).unwrap();
     assert!(

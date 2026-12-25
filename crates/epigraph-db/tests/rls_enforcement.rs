@@ -2679,11 +2679,21 @@ fn guard_subquery_sites_are_enumerated() {
         drain.contains("source != epigraph_db::MaintenanceDsnSource::Configured"),
         "drain_jobs must refuse the fallback to the application DSN"
     );
-    let server = include_str!("../../epigraph-api/src/bin/server.rs");
-    assert!(
-        !server.contains("PostgresJobQueue::new("),
-        "bin/server.rs builds a job queue again; under D9 the queue is the drain timer's"
-    );
+    for (file, src) in [
+        (
+            "bin/server.rs",
+            include_str!("../../epigraph-api/src/bin/server.rs"),
+        ),
+        (
+            "boot/start.rs",
+            include_str!("../../epigraph-api/src/boot/start.rs"),
+        ),
+    ] {
+        assert!(
+            !src.contains("PostgresJobQueue::new("),
+            "{file} builds a job queue again; under D9 the queue is the drain timer's"
+        );
+    }
 }
 
 // ===========================================================================
