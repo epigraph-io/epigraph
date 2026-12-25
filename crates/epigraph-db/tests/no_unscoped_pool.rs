@@ -436,11 +436,11 @@ const SCAN_ROOT: &str = "crates/epigraph-api/src";
 /// endpoint's purpose), boot/observability (no request exists), detached
 /// long-lived tasks (the request that spawned them is gone), and the bootstrap
 /// of an author's stamp (`mcp_write_host.rs`: the pool resolves the viewer the
-/// write is then stamped from). One entry — `bin/server.rs` — is deliberately
+/// write is then stamped from). One entry — `boot/start.rs` — is deliberately
 /// a MIXED argument and says so.
 const EXEMPT: &[(&str, usize, &str)] = &[
     (
-        "bin/server.rs",
+        "boot/start.rs",
         3,
         "Boot and spawned long-lived tasks — in TWO different senses, and the second is a \
          STANDING exemption as of PR-24, no longer exempt-until-a-follow-up. (a) The \
@@ -667,7 +667,7 @@ const EXEMPT: &[(&str, usize, &str)] = &[
          assert_tenancy_triggers_armed_on is the marker probe of the migration-gated tiers, \
          added with TENANCY_TRIGGERS_089 and since shared by TENANCY_TRIGGERS_173: it reads pg_proc, which carries no tenancy columns and no rows a \
          Viewer could filter. VERIFIED BY CALL GRAPH, not \
-         by grep: every caller outside state.rs is bin/server.rs or boot.rs at boot, tenancy_gauge.rs (itself \
+         by grep: every caller outside state.rs is boot.rs or boot/start.rs at boot, tenancy_gauge.rs (itself \
          exempt), or a #[cfg(all(test, feature = \"db\"))] module in routes/admin.rs and \
          routes/edges.rs. Scoping the probe to a Viewer would make it prove a property of that \
          viewer instead of the pool. The count is pinned so a tenth site cannot inherit this \
