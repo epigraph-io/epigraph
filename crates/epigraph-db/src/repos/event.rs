@@ -93,7 +93,7 @@ impl EventCursor {
 }
 
 /// A position in the event log in the order [`EventRepository::list_after`]
-/// pages: `(written_xact, graph_version, id)` (migration 448, backlog
+/// pages: `(written_xact, graph_version, id)` (migration 499, backlog
 /// 5dbfa597). Unlike [`EventCursor`] it is commit-safe: a consumer that passes
 /// back each page's cursor is served every event it may read exactly once,
 /// whatever order the writing transactions commit in.
@@ -1084,7 +1084,7 @@ impl EventRepository {
     ///
     /// `clock_timestamp()` would narrow the window without closing it (it is
     /// still pre-commit). The commit-safe order is `written_xact` (migration
-    /// 448), which this INSERT leaves to its column default: a consumer that
+    /// 499), which this INSERT leaves to its column default: a consumer that
     /// must not miss events pages with [`Self::list_after`]. One that stays on
     /// `since` re-reads an overlap window behind its cursor
     /// ([`EventCursor::SINCE_OVERLAP_SECS`]) and dedupes by event id.

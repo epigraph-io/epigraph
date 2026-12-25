@@ -12,7 +12,7 @@
 //!   share one `created_at` and pages smaller than the total;
 //! * an event committed AFTER a later-started one is behind a `since` cursor
 //!   that moved past it (the documented overlap re-read recovers it), and the
-//!   `after` cursor (migration 448) serves it once with no re-read;
+//!   `after` cursor (migration 499) serves it once with no re-read;
 //! * `after` serves every committed event exactly once while writers of mixed
 //!   length, some of which roll back, run beside the poller;
 //! * an `after` page that ends on events the caller may not read moves past

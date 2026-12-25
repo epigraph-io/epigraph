@@ -7916,12 +7916,12 @@ the commit that closes it. No block is open.
   human clients of its day, and it may not have taken effect on a given database, so do not rely on
   it. **Predeploy check:** list the active `oauth_clients` that hold the scope.
   **Validated on a throwaway database when written.**
-- **448**: `events_written_xact` (backlog 5dbfa597). `events.written_xact xid8 NOT NULL DEFAULT
+- **499**: `events_written_xact` (backlog 5dbfa597). `events.written_xact xid8 NOT NULL DEFAULT
   pg_current_xact_id()`, the top-level transaction that wrote the event, and
   `idx_events_written_xact (written_xact, graph_version, id)`. `EventRepository::list_after` (the
   `after` cursor of `GET /api/v1/events` and MCP `list_events`) pages in that order below
   `pg_snapshot_xmin(pg_current_snapshot())`, so an event that commits late is never behind a cursor.
-  Existing rows take 448's own transaction id from the catalog, with no table rewrite, and page in
+  Existing rows take 499's own transaction id from the catalog, with no table rewrite, and page in
   `graph_version` order. No grant, policy, function or trigger. **Lock:** ACCESS EXCLUSIVE on
   `events` for one index build (`lock_timeout` 3s to acquire it). **Predeploy check:** `SELECT
   count(*), pg_size_pretty(pg_total_relation_size('events')) FROM events` sizes that build.
@@ -7929,7 +7929,7 @@ the commit that closes it. No block is open.
   event; no code does. A restore that loses commits voids every `after` cursor (consumers restart
   from `after=start`), and a logical restore into another cluster needs the steps in the header.
   Pinned by `epigraph-db/tests/event_log_after_cursor.rs`, `epigraph-mcp/tests/list_events_cursor.rs`
-  and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/448-undo.sql` (roll the
+  and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/499-undo.sql` (roll the
   binary back first). **Deploy order:** before the binary that serves `after`; without it only
   `after` requests fail. **Validated on a throwaway database when written.**
 
