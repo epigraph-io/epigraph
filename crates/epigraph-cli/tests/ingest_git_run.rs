@@ -117,8 +117,17 @@ fn restrict(path: &Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-/// The routes both modes write to, except the ones a test mounts itself.
+/// The author check, agent registration and activity routes; a test mounts
+/// the others itself.
 async fn stub_registration(api: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
+            "stored": false
+        })))
+        .mount(api)
+        .await;
     Mock::given(method("POST"))
         .and(path("/agents"))
         .respond_with(
@@ -398,4 +407,49 @@ async fn an_unknown_claim_id_is_dropped() {
     );
     assert_eq!(r.code, Some(0), "{}", r.show());
     assert!(r.stdout.contains("resolved_links=0"), "{}", r.show());
+}
+
+/// A per-author run writes as every git author too: when the server would
+/// refuse one, the run names it and sends nothing but the check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_per_author_run_with_a_refused_author_writes_nothing() {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false
+        })))
+        .with_priority(1)
+        .mount(&api)
+        .await;
+    stub_registration(&api).await;
+    stub_submit_ok(&api).await;
+    stub_edges(&api, 201).await;
+    let repo = Repo::new();
+    repo.empty_commit("feat(x): one commit");
+    let key = repo.0.join("author.key");
+    std::fs::write(&key, "a5".repeat(32)).unwrap();
+    restrict(&key);
+
+    let r = repo.run(&[
+        "--agent-key",
+        "per-author",
+        "--author-key-file",
+        key.to_str().unwrap(),
+        "--endpoint",
+        &api.uri(),
+    ]);
+    assert_eq!(r.code, Some(1), "{}", r.show());
+    assert!(
+        r.stderr.contains("nothing was written")
+            && r.stderr.contains("git author T <t@example.com>"),
+        "{}",
+        r.show()
+    );
+    let sent = api.received_requests().await.unwrap();
+    assert!(
+        !sent.is_empty() && sent.iter().all(|q| q.method.as_str() == "GET"),
+        "{}",
+        r.show()
+    );
 }

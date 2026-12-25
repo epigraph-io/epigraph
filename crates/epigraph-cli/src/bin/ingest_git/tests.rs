@@ -3405,6 +3405,15 @@ async fn stub_api(lookup: wiremock::ResponseTemplate) -> wiremock::MockServer {
         .respond_with(lookup)
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
+            "stored": false
+        })))
+        .with_priority(10)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/agents"))
         .respond_with(
@@ -3523,6 +3532,46 @@ async fn a_misconfigured_key_file_stops_the_run_before_any_write() {
             .filter(|r| r.method.as_str() == "POST")
             .count();
         assert_eq!(writes, 0, "{what}: nothing is written");
+    }
+}
+
+/// The author check is what lets a run start, so a run whose check gets no
+/// usable answer writes nothing (backlog 95e46610): an error of the server, a
+/// server without the route, a refused token and a body that does not parse.
+#[tokio::test]
+async fn a_run_whose_author_check_gets_no_answer_writes_nothing() {
+    use wiremock::matchers::{method, path};
+    let orchestrator_id = Uuid::new_v4();
+    for (status, body) in [
+        (503u16, "down"),
+        (404, "no such route"),
+        (403, "no scope"),
+        (200, "{}"),
+    ] {
+        let server = stub_api(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"items": [{"id": orchestrator_id}]})),
+        )
+        .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/api/v1/agents/author-naming"))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_string(body))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let repo = ScratchRepo::new();
+        let err = run_pr_ingest(&pr_ingest_args(&repo, server.uri(), orchestrator_id))
+            .await
+            .expect_err("the run is refused");
+        assert!(err.contains("author check"), "{status}: {err}");
+        let writes = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .count();
+        assert_eq!(writes, 0, "{status}: nothing is written");
     }
 }
 

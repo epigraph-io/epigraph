@@ -120,6 +120,7 @@ use workflow_schema_stubs::{
         ingest_workflow_doc,
         create_hierarchical_edge_doc,
         search_agents_doc,
+        author_naming_doc,
         countersign_authorship_doc,
         list_own_recall_events_doc,
     ),
@@ -552,6 +553,37 @@ async fn get_claim_doc() {}
     security(("ed25519_signature" = []))
 )]
 async fn search_agents_doc() {}
+
+/// May the caller name this agent as a packet's author (doc stub)
+///
+/// The author and owner-group checks of `POST /api/v1/submit/packet` for a
+/// packet that names no visibility, without a packet and without writing:
+/// `{agent_id, verdict, caller_bound, stored}`. `verdict` is `admitted`, or the
+/// refusal: `no_such_agent`, `unbound`, `retired`, `other_human`,
+/// `author_revoked`, `not_writable` or `no_role_holder`. A public key no agent
+/// holds has a null `agent_id` and is answered as the new agent it would be.
+/// `stored` says whether the caller has already stored a packet under
+/// `idempotency_key`; a repeat of it is answered from its record. The packet's
+/// own checks (its signature where one is required, its content) are not part
+/// of the answer. Scope `claims:write`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/agents/author-naming",
+    tag = "agents",
+    params(
+        ("agent_id" = Option<uuid::Uuid>, Query, description = "The author's agent id; give this or public_key"),
+        ("public_key" = Option<String>, Query, description = "The author's Ed25519 public key (64 hex characters), registered or not"),
+        ("idempotency_key" = Option<String>, Query, description = "A packet's claim.idempotency_key, answered by `stored`"),
+    ),
+    responses(
+        (status = 200, description = "The verdict"),
+        (status = 400),
+        (status = 401),
+        (status = 403),
+    ),
+    security(("ed25519_signature" = []))
+)]
+async fn author_naming_doc() {}
 
 /// Partial update of a claim (doc stub)
 #[utoipa::path(
