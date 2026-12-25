@@ -373,9 +373,31 @@ async fn a_public_decomposition_counts_for_the_owner_but_not_for_an_outsider(poo
         edge_owner
     }
 
-    // 1) The OUTSIDER decomposes the public claim into a PUBLIC child.
-    let outsider_edge_owner =
-        write_decomposition(&pool, &url, outsider, parent, outsider_child).await;
+    // 1) The OUTSIDER tries to decompose the team's public claim into a PUBLIC
+    //    child. Since migration 482 a link from a public claim belongs to the
+    //    source claim's group, so the write itself is refused (LNK01), nothing
+    //    is written, and the claim stays atomic.
+    {
+        let viewer = Viewer::resolve(&pool, outsider)
+            .await
+            .expect("resolve outsider");
+        let scoped =
+            ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+                .await
+                .expect("outsider ScopedPool");
+        let mut tx = scoped.begin_as(&viewer).await.expect("outsider tx");
+        let refused = sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                relationship, valid_from) \
+             VALUES ($1, 'claim', $2, 'claim', 'decomposes_to', now() - interval '1 day')",
+        )
+        .bind(parent)
+        .bind(outsider_child)
+        .execute(&mut *tx)
+        .await
+        .expect_err("482 refuses the outsider's link from the team's public claim");
+        assert!(refused.to_string().contains("LNK01"), "{refused}");
+    }
     let mut su = pool.acquire().await.expect("acquire");
     let is_compound_after_outsider: bool =
         sqlx::query_scalar("SELECT public.epigraph_claim_is_compound($1)")
@@ -383,13 +405,9 @@ async fn a_public_decomposition_counts_for_the_owner_but_not_for_an_outsider(poo
             .fetch_one(&mut *su)
             .await
             .expect("definer after outsider");
-    assert_ne!(
-        outsider_edge_owner, t,
-        "the outsider's public decomposition is owned by the outsider's group, not the claim's"
-    );
     assert!(
         !is_compound_after_outsider,
-        "an outsider's public->public decomposition does not make the claim a compound"
+        "an outsider cannot make the team's public claim a compound"
     );
 
     // 2) The OWNER decomposes the same public claim into its own public child.
