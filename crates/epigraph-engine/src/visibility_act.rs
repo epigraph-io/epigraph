@@ -1370,6 +1370,9 @@ pub struct PlanEffects {
     /// The workflows the act names or touches ([`ActReport::workflows`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<WorkflowRowOutcome>,
+    /// [`ActReport::unreadable_parts_left_out`], had the act run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_parts_left_out: Option<bool>,
     /// How the act could be taken back: every claim it would move, whoever
     /// wrote it.
     pub undo: Undo,
@@ -1430,6 +1433,13 @@ pub struct ActReport {
 }
 
 impl ActReport {
+    /// When a workflow's rows moved: whether some of its parts (a generation,
+    /// a plan claim) were left out because the caller may not read them.
+    #[must_use]
+    pub fn unreadable_parts_left_out(&self) -> Option<bool> {
+        epigraph_db::unreadable_parts_left_out(&self.workflows)
+    }
+
     /// Whether the act ran.
     #[must_use]
     pub fn changed(&self) -> bool {
@@ -1982,6 +1992,7 @@ async fn trial(
     let mut out = PlanEffects {
         revisions_left_behind,
         undo: undo_of(act, movers, &workflows),
+        unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&workflows),
         workflows,
         truncated: edges_before.len() > MAX_EFFECT_ROWS || evidence_before.len() > MAX_EFFECT_ROWS,
         ..PlanEffects::default()

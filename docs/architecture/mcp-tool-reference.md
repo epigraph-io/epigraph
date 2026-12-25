@@ -873,6 +873,8 @@ it can. Refused once somebody outside the home group has built on it, or the
 workflow has a run record or an outcome report the share did not list
 (`records_since`, `records_since_ids`). The response's `workflows` lists each
 one, `returned` or left and why.
+`unreadable_parts_left_out`, in this answer and in the share's, says whether a
+generation or a plan claim stayed because the caller may not read it.
 
 **Response.** `{results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |

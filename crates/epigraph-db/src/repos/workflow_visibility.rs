@@ -53,6 +53,21 @@ pub struct WorkflowRowOutcome {
     /// Those of them the caller reads, at most 100 of each workflow.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub records_since_ids: Vec<Uuid>,
+    /// Whether the call moved a workflow and left out a generation or a plan
+    /// claim because the caller cannot read it. One answer for the whole call,
+    /// the same on every row: [`unreadable_parts_left_out`] reports it once.
+    #[serde(skip)]
+    pub parts_unread: bool,
+}
+
+/// Whether an act that moved workflows left parts of them out because the
+/// caller may not read them: yes or no, never how many or which. `None` when
+/// no row moved.
+#[must_use]
+pub fn unreadable_parts_left_out(rows: &[WorkflowRowOutcome]) -> Option<bool> {
+    rows.iter()
+        .any(WorkflowRowOutcome::moved)
+        .then(|| rows.iter().any(|r| r.parts_unread))
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
@@ -84,6 +99,7 @@ type Row = (
     i64,
     i64,
     Vec<Uuid>,
+    bool,
 );
 
 fn outcomes(rows: Vec<Row>) -> Vec<WorkflowRowOutcome> {
@@ -98,6 +114,7 @@ fn outcomes(rows: Vec<Row>) -> Vec<WorkflowRowOutcome> {
                 records_moved,
                 records_since,
                 records_since_ids,
+                parts_unread,
             )| {
                 WorkflowRowOutcome {
                     workflow_id,
@@ -111,6 +128,7 @@ fn outcomes(rows: Vec<Row>) -> Vec<WorkflowRowOutcome> {
                     records_moved,
                     records_since,
                     records_since_ids,
+                    parts_unread,
                 }
             },
         )
@@ -362,7 +380,7 @@ impl WorkflowRepository {
     ) -> Result<Vec<WorkflowRowOutcome>, DbError> {
         let rows = sqlx::query_as::<_, Row>(
             "SELECT workflow_id, canonical_name, generation, outcome, claims_behind, \
-                    records_moved, 0::bigint, ARRAY[]::uuid[] \
+                    records_moved, 0::bigint, ARRAY[]::uuid[], parts_unread \
                FROM public.epigraph_share_workflow_rows($1, $2, $3)",
         )
         .bind(workflow_ids)
@@ -387,7 +405,7 @@ impl WorkflowRepository {
     ) -> Result<Vec<WorkflowRowOutcome>, DbError> {
         let rows = sqlx::query_as::<_, Row>(
             "SELECT workflow_id, canonical_name, generation, outcome, claims_behind, \
-                    records_moved, records_since, records_since_ids \
+                    records_moved, records_since, records_since_ids, parts_unread \
                FROM public.epigraph_return_workflow_rows($1, $2)",
         )
         .bind(workflow_ids)

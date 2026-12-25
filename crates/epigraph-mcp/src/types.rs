@@ -3613,6 +3613,10 @@ pub struct NarrowClaimsResponse {
     /// the team and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
+    /// When a workflow's rows moved: whether some of its parts were left out
+    /// because the caller may not read them. Never how many, or which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_parts_left_out: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3707,6 +3711,10 @@ pub struct VisibilityActResponse {
     /// still in your home group and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
+    /// When a workflow's rows moved: whether some of its parts were left out
+    /// because the caller may not read them. Never how many, or which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_parts_left_out: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]

@@ -93,6 +93,7 @@ fn target_of(
 fn respond(report: ActReport, dry_run: bool) -> Result<CallToolResult, McpError> {
     let changed = report.changed();
     let next_step = report.next_step(dry_run);
+    let unreadable_parts_left_out = report.unreadable_parts_left_out();
     let plan = report
         .plan
         .map(|p| serde_json::to_value(p).map_err(internal_error))
@@ -113,6 +114,7 @@ fn respond(report: ActReport, dry_run: bool) -> Result<CallToolResult, McpError>
         next_step,
         undo: report.undo,
         revisions_left_behind: report.revisions_left_behind,
+        unreadable_parts_left_out,
         workflows: report.workflows,
     })
 }
@@ -287,6 +289,7 @@ pub async fn narrow_claims(
     tx.commit().await.map_err(internal_error)?;
     success_json(&NarrowClaimsResponse {
         revisions_left_behind: report.revisions_left_behind,
+        unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&report.workflows),
         workflows: report.workflows,
         results: report
             .results

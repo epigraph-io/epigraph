@@ -1061,6 +1061,7 @@ async fn share_a_workflow_over_http_and_take_it_back(pool: PgPool) {
     let (status, body) = send(addr, reqwest::Method::POST, path, alice, req(false)).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["workflows"][0]["outcome"], "shared", "{body}");
+    assert_eq!(body["unreadable_parts_left_out"], false, "{body}");
     assert_eq!(owner().await, t);
     assert_eq!(tenancy(&pool, step).await, ("group".to_string(), t));
 
@@ -1075,6 +1076,7 @@ async fn share_a_workflow_over_http_and_take_it_back(pool: PgPool) {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["workflows"][0]["outcome"], "returned", "{body}");
+    assert_eq!(body["unreadable_parts_left_out"], false, "{body}");
     assert_eq!(owner().await, home);
     assert_eq!(tenancy(&pool, step).await, ("group".to_string(), home));
 }

@@ -636,6 +636,10 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
 * **`workflows`** in the answer has one entry per generation: `{workflow_id, canonical_name,
   generation, outcome, detail?, claims_behind?, records_moved}`. `shared` moved; `refused_*` stayed,
   `detail` says why, and `claims_behind` names the plan claims the team cannot read yet.
+* **`unreadable_parts_left_out`**, once a row moved (or would, on a dry run), says `true` or `false`:
+  whether a generation or a plan claim stayed because the caller may not read it. It never says how
+  many or which. A `true` explains why the team cannot add a generation: its members must read the
+  whole lineage. `narrow_claims` answers it too.
 * **Who may** is the rule for claims (§4.3), decided by `epigraph_share_workflow_rows`: a registered
   person, a live writer of the home group the rows are in, a team they write by their own
   membership, no reader of the home group left out, no sealed edge.

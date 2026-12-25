@@ -400,7 +400,8 @@ pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};
 pub use workflow_portability::{PortabilityFilter, PortabilityMarker, StoredPortability};
 pub use workflow_run::{WorkflowRunRepository, WorkflowRunRow};
 pub use workflow_visibility::{
-    workflow_refusal, workflow_undo_needs_own_sign_in, WorkflowPlanToShare, WorkflowRowOutcome,
+    unreadable_parts_left_out, workflow_refusal, workflow_undo_needs_own_sign_in,
+    WorkflowPlanToShare, WorkflowRowOutcome,
 };
 
 /// Compare what a write could SEE with what it CHANGED, and refuse loudly when

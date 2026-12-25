@@ -24,7 +24,9 @@
 --      out, nothing sealed. On top of it: the rows move only when every plan
 --      claim the caller reads is already readable by the team (owned by it, or
 --      public). So the act shows the team no plan whose claims it was not
---      given, and never leaves a half-moved one.
+--      given, and never leaves a half-moved one. A generation or plan claim
+--      the caller cannot read stays; the answer says whether there was one
+--      (`parts_unread`), not how many nor which. Same in (3).
 --   3. `epigraph_return_workflow_rows(uuid[], text)`: the inverse, for the
 --      person whose own share moved the rows, under `share_settings`' undo
 --      window or when nobody loses them; refused once somebody outside the
@@ -164,7 +166,7 @@ COMMENT ON FUNCTION public.epigraph_workflow_plan_claims(uuid[]) IS
 CREATE FUNCTION public.epigraph_share_workflow_rows(
     p_workflow_ids uuid[], p_group_id uuid, p_reason text)
 RETURNS TABLE (workflow_id uuid, canonical_name text, generation integer, outcome text,
-               claims_behind uuid[], records_moved bigint)
+               claims_behind uuid[], records_moved bigint, parts_unread boolean)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 #variable_conflict use_column
@@ -187,6 +189,7 @@ DECLARE
     v_go uuid[];
     v_runs uuid[] := ARRAY[]::uuid[];
     v_reports uuid[] := ARRAY[]::uuid[];
+    v_unread boolean := false;
 BEGIN
     IF v_principal IS NULL THEN
         RAISE EXCEPTION 'VIS01: sharing with a team needs an authenticated principal; '
@@ -327,6 +330,18 @@ BEGIN
             RAISE EXCEPTION 'VIS04: a workflow changed while it was being shared; nothing was '
                             'changed, retry' USING ERRCODE = '40001';
         END IF;
+        v_unread := EXISTS (
+                SELECT 1 FROM public.workflows w
+                 WHERE NOT w.id = ANY(v_rows)
+                   AND w.canonical_name IN (SELECT m.canonical_name FROM public.workflows m
+                                             WHERE m.id = ANY(v_go)))
+            OR EXISTS (
+                SELECT 1 FROM public.epigraph_workflow_plan_claims(v_go) p
+                  JOIN public.claims c ON c.id = p.claim_id
+                 WHERE NOT p.is_operation AND c.visibility::text = 'group'
+                   AND c.owner_group_id IS DISTINCT FROM p_group_id
+                   AND c.owner_group_id IS DISTINCT FROM v_home
+                   AND NOT c.owner_group_id = ANY(v_readable));
         -- Which records moved: the undo refuses once there is another.
         SELECT COALESCE(array_agg(b.id ORDER BY b.id), ARRAY[]::uuid[]) INTO v_runs
           FROM public.behavioral_executions b
@@ -361,11 +376,13 @@ BEGIN
                       WHERE b.workflow_id = w.id AND NOT b.reporter_owned)
                   + (SELECT count(*) FROM public.workflow_outcome_reports r
                       WHERE r.workflow_id = w.id AND NOT r.reporter_owned)
-                    ELSE 0 END
+                    ELSE 0 END,
+               v_unread
           FROM unnest(v_out_ids, v_out) AS u(id, o)
           JOIN public.workflows w ON w.id = u.id
         UNION ALL
-        SELECT i.id, NULL::text, NULL::integer, 'not_found', ARRAY[]::uuid[], 0::bigint
+        SELECT i.id, NULL::text, NULL::integer, 'not_found', ARRAY[]::uuid[], 0::bigint,
+               false
           FROM unnest(v_ids) AS i(id) WHERE NOT i.id = ANY(v_rows)
          ORDER BY 2, 3, 1;
 END $$;
@@ -383,7 +400,7 @@ COMMENT ON FUNCTION public.epigraph_share_workflow_rows(uuid[], uuid, text) IS
 CREATE FUNCTION public.epigraph_return_workflow_rows(p_workflow_ids uuid[], p_reason text)
 RETURNS TABLE (workflow_id uuid, canonical_name text, generation integer, outcome text,
                claims_behind uuid[], records_moved bigint, records_since bigint,
-               records_since_ids uuid[])
+               records_since_ids uuid[], parts_unread boolean)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 #variable_conflict use_column
@@ -404,6 +421,7 @@ DECLARE
     v_go uuid[];
     v_out_since bigint[];
     v_out_named jsonb[];
+    v_unread boolean := false;
 BEGIN
     IF v_principal IS NULL THEN
         RAISE EXCEPTION 'VIS01: taking a workflow back needs an authenticated principal; '
@@ -601,6 +619,17 @@ BEGIN
             RAISE EXCEPTION 'VIS04: a workflow changed while it was being taken back; nothing '
                             'was changed, retry' USING ERRCODE = '40001';
         END IF;
+        v_unread := EXISTS (
+                SELECT 1 FROM public.workflows w
+                 WHERE NOT w.id = ANY(v_rows)
+                   AND w.canonical_name IN (SELECT m.canonical_name FROM public.workflows m
+                                             WHERE m.id = ANY(v_go)))
+            OR EXISTS (
+                SELECT 1 FROM public.epigraph_workflow_plan_claims(v_go) p
+                  JOIN public.claims c ON c.id = p.claim_id
+                 WHERE NOT p.is_operation AND c.visibility::text = 'group'
+                   AND c.owner_group_id IS DISTINCT FROM v_home
+                   AND NOT c.owner_group_id = ANY(v_readable));
         INSERT INTO public.security_events (event_type, agent_id, success, details)
         VALUES ('workflow.returned_from_team', v_principal, true,
                 jsonb_build_object('workflow_ids', to_jsonb(v_go), 'to_group_id', v_home,
@@ -628,12 +657,13 @@ BEGIN
                CASE WHEN u.o = 'refused_records_since' THEN u.n ELSE 0 END,
                CASE WHEN u.o = 'refused_records_since' THEN ARRAY(
                     SELECT x::uuid FROM jsonb_array_elements_text(u.named) x ORDER BY 1)
-                    ELSE ARRAY[]::uuid[] END
+                    ELSE ARRAY[]::uuid[] END,
+               v_unread
           FROM unnest(v_out_ids, v_out, v_out_since, v_out_named) AS u(id, o, n, named)
           JOIN public.workflows w ON w.id = u.id
         UNION ALL
         SELECT i.id, NULL::text, NULL::integer, 'not_found', ARRAY[]::uuid[], 0::bigint,
-               0::bigint, ARRAY[]::uuid[]
+               0::bigint, ARRAY[]::uuid[], false
           FROM unnest(v_ids) AS i(id) WHERE NOT i.id = ANY(v_rows)
          ORDER BY 2, 3, 1;
 END $$;

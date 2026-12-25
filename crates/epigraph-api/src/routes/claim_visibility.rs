@@ -152,6 +152,10 @@ pub struct NarrowClaimsResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<Object>)]
     pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
+    /// When a workflow's rows moved: whether some of its parts were left out
+    /// because the caller may not read them. Never how many, or which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_parts_left_out: Option<bool>,
 }
 
 /// A root claim and the closure to walk from it
@@ -247,6 +251,10 @@ pub struct VisibilityActResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<Object>)]
     pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
+    /// When a workflow's rows moved: whether some of its parts were left out
+    /// because the caller may not read them. Never how many, or which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_parts_left_out: Option<bool>,
 }
 
 /// The response of both default-group routes.
@@ -341,6 +349,7 @@ fn target_of(
 fn respond(report: ActReport, dry_run: bool) -> Result<Json<VisibilityActResponse>, ApiError> {
     let changed = report.changed();
     let next_step = report.next_step(dry_run);
+    let unreadable_parts_left_out = report.unreadable_parts_left_out();
     let plan = report
         .plan
         .map(serde_json::to_value)
@@ -364,6 +373,7 @@ fn respond(report: ActReport, dry_run: bool) -> Result<Json<VisibilityActRespons
         next_step,
         undo: report.undo,
         revisions_left_behind: report.revisions_left_behind,
+        unreadable_parts_left_out,
         workflows: report.workflows,
     }))
 }
@@ -465,6 +475,7 @@ pub async fn narrow_claims(
     })?;
     Ok(Json(NarrowClaimsResponse {
         revisions_left_behind: report.revisions_left_behind,
+        unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&report.workflows),
         workflows: report.workflows,
         results: report
             .results
