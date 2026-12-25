@@ -544,6 +544,12 @@ claim's queue rows are taken `FOR UPDATE SKIP LOCKED`). `embed_backfill`,
 overlapping runs of them, and do not let theme maintenance and a theme rebuild
 overlap each other (both write `claim_themes`).
 
+A scheduled `cross_source_sweep` run (`epigraph-cli`) should name
+`--max-model-calls` itself, in its `ExecStart=` or crontab line, rather than
+rely on the binary's default, so that the schedule states how much one run may
+do. A run that reaches the cap exits 0, reports `model_call_cap_reached` and
+`unasked`, and leaves the seeds it did not finish due for the next run.
+
 ### Step 11 — Bind writers and arm, when you are ready
 
 A fresh database starts **unarmed**: claims by agents that are not bound to a
