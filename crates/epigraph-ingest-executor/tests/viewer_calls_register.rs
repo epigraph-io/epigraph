@@ -106,7 +106,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // * write: `create_seed_derived_conn`, `create_with_id_if_absent_conn`,
     //   the three edge inserts, `insert_root`, `revive_deprecation_retired`,
     //   the `UPDATE claims` of the step properties;
-    // * authority: `name_has_hidden_rows_conn`, `caller_writes_group_now`
+    // * authority: `refuse_lineage_outside_view`, `caller_writes_group_now`
     //   (twice), `resolve_caller_owner`, `default_decl_for_author`,
     //   `tenancy_on_session_conn`;
     // * stamped: `find_root_by_canonical` (twice), `resolve_ingest_parent`,
@@ -140,7 +140,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "WorkflowRepository::find_root_by_canonical",
             "WorkflowRepository::find_root_by_canonical",
             "WorkflowRepository::insert_root",
-            "WorkflowRepository::name_has_hidden_rows_conn",
             "WorkflowRepository::resolve_ingest_parent",
             "WorkflowRepository::tenancy_of",
             "get_or_create_system_agent",
@@ -148,6 +147,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "owner::caller_writes_group_now",
             "owner::caller_writes_group_now",
             "owner::resolve_caller_owner",
+            "refuse_lineage_outside_view",
             "revive_deprecation_retired",
             "sqlx::query(UPDATE).execute",
         ],

@@ -26,7 +26,8 @@
 //! * operation atoms stay, and a teammate's generation that repeats one needs it
 //!   shared too;
 //! * the share locks the row before any claim, as a plan edit does;
-//! * a step added while the share runs ends in the group the plan ends in.
+//! * a step added while the share runs ends in the group the plan ends in, and
+//!   so does a generation ingested while it runs, or just before it.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -1158,4 +1159,149 @@ async fn a_share_waits_for_the_row_before_it_holds_a_claim(pool: PgPool) {
         let done = sharing.await.expect("then it goes on");
         assert_eq!(outcome_of(&done["plan"]["effects"], wf), "shared", "{done}");
     }
+}
+
+/// `ingest_workflow` of [`extraction`] that declares no tenancy.
+async fn extend(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    canonical: &str,
+    generation: u32,
+) -> Result<Uuid, McpError> {
+    tools::workflow_ingest::ingest_workflow(
+        &s.server,
+        &viewer(pool, agent).await,
+        IngestWorkflowParams {
+            extraction: extraction(canonical, generation),
+            tenancy: None,
+            embed: Some(false),
+            force_new: None,
+        },
+        Some(&token(agent)),
+    )
+    .await
+    .map(|out| parse_uuid_field(&first_text(&out), "workflow_id"))
+}
+
+/// The group of every generation of `canonical`, in order.
+async fn generation_owners(pool: &PgPool, canonical: &str) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT owner_group_id FROM workflows WHERE canonical_name = $1 ORDER BY generation",
+    )
+    .bind(canonical)
+    .fetch_all(pool)
+    .await
+    .expect("generations")
+}
+
+/// A generation ingested while the share runs waits for it, then joins the
+/// lineage in the team, plan claims included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_generation_ingested_during_the_share_lands_with_the_team(pool: PgPool) {
+    let c = cast(&pool, "wfn").await;
+    let gen0 = ingest(&pool, &c.s, c.alice, c.home, "wfn-share-first", 0).await;
+    let v = viewer(&pool, c.alice).await;
+    let mut tx = c.s.scoped.begin_as(&v).await.expect("tx");
+    let done = epigraph_engine::visibility_act::act(
+        &mut tx,
+        &v,
+        epigraph_engine::visibility_act::WideningAct::ShareWithTeam {
+            group_id: c.team,
+            hull: true,
+        },
+        &epigraph_engine::visibility_act::ActTarget::Workflow(gen0),
+        "the team runs this plan",
+        false,
+    )
+    .await
+    .expect("share");
+    assert!(done.changed(), "PRECONDITION");
+    let next = extend(&pool, &c.s, c.alice, "wfn-share-first", 1);
+    tokio::pin!(next);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut next).await;
+    assert!(early.is_err(), "the ingest waits for the share: {early:?}");
+    tx.commit().await.expect("commit");
+    let gen1 = next.await.expect("the ingest after the share");
+    assert_eq!(
+        generation_owners(&pool, "wfn-share-first").await,
+        vec![c.team; 2]
+    );
+    let rows = [gen0, gen1];
+    let plan = plan_claims(&pool, &rows, false).await;
+    assert_eq!(pairs(&pool, &rows, &plan).await, only(c.team));
+}
+
+/// The other order: a share that starts while a generation is being ingested
+/// waits for it, then takes it along.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_started_during_an_ingest_takes_the_new_generation_along(pool: PgPool) {
+    let c = cast(&pool, "wfm").await;
+    let gen0 = ingest(&pool, &c.s, c.alice, c.home, "wfm-ingest-first", 0).await;
+    let v = viewer(&pool, c.alice).await;
+    let next = extraction("wfm-ingest-first", 1);
+    let mut tx = c.s.scoped.begin_as(&v).await.expect("tx");
+    let gen1 = epigraph_ingest_executor::execute_workflow_ingest_plan_in_group(
+        &mut tx,
+        None,
+        &epigraph_ingest::workflow::builder::build_ingest_plan(&next),
+        &next,
+        &v,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("the walk")
+    .workflow_id;
+    let sharing = share_workflow(&pool, &c.s, c.alice, gen0, c.team, false);
+    tokio::pin!(sharing);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut sharing).await;
+    assert!(early.is_err(), "the share waits for the ingest: {early:?}");
+    tx.commit().await.expect("commit");
+    let done = sharing.await.expect("share");
+    let rows = [gen0, gen1];
+    for row in rows {
+        assert_eq!(outcome_of(&done, row), "shared", "{done}");
+    }
+    let plan = plan_claims(&pool, &rows, false).await;
+    assert_eq!(pairs(&pool, &rows, &plan).await, only(c.team));
+}
+
+/// A teammate's generation ingested while the workflow is taken back waits,
+/// then is refused in words: the lineage is no longer one they read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_teammates_generation_during_the_take_back_is_refused_in_words(pool: PgPool) {
+    let c = cast(&pool, "wfk").await;
+    let gen0 = ingest(&pool, &c.s, c.alice, c.home, "wfk-take-back", 0).await;
+    let done = share_workflow(&pool, &c.s, c.alice, gen0, c.team, false)
+        .await
+        .expect("share");
+    let v = viewer(&pool, c.alice).await;
+    let mut tx = c.s.scoped.begin_as(&v).await.expect("tx");
+    epigraph_engine::visibility_act::narrow_claims(
+        &mut tx,
+        &v,
+        &uuids(&done["undo"]["claim_ids"])
+            .into_iter()
+            .collect::<Vec<_>>(),
+        epigraph_db::NarrowTo::Private,
+        "shared by mistake",
+        true,
+        &[gen0],
+    )
+    .await
+    .expect("take back");
+    let next = extend(&pool, &c.s, c.bob, "wfk-take-back", 1);
+    tokio::pin!(next);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut next).await;
+    assert!(early.is_err(), "the ingest waits: {early:?}");
+    tx.commit().await.expect("commit");
+    let err = next.await.expect_err("bob no longer reads the lineage");
+    assert!(err.message.contains("cannot read"), "{err:?}");
+    assert_eq!(
+        generation_owners(&pool, "wfk-take-back").await,
+        vec![c.home],
+        "nothing was written"
+    );
 }

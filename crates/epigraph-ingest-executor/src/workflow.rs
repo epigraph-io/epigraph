@@ -690,7 +690,8 @@ pub async fn execute_workflow_ingest_plan_in_group(
 /// a brand-new lineage. When the walk was `admitted` over an existing row that
 /// carries no plan, that row is the one anchor: the claims written under it
 /// take its tenancy, not the caller's default, which would split the plan.
-/// Read on the plan walk's own (stamped) transaction.
+/// Read on the plan walk's own (stamped) transaction, under the lineage's row
+/// locks: see [`inherited_generation_tenancy`].
 #[derive(Debug, Default)]
 struct InheritedTenancy {
     /// The group of the first GROUP-visibility anchor (ruling R-98 Q6(a)):
@@ -701,11 +702,34 @@ struct InheritedTenancy {
     public_owner: Option<Uuid>,
 }
 
-async fn inherited_generation_tenancy(
+/// A caller writes only to a lineage it can read IN FULL (migration 202): on
+/// its own stamp a generation private to a group it is not in looks absent, so
+/// without this a non-member could mint the next generation of a hidden
+/// lineage, or link a hidden parent as none. Asked of the name and of the
+/// parent it names.
+async fn refuse_lineage_outside_view(
+    conn: &mut sqlx::PgConnection,
+    extraction: &WorkflowExtraction,
+) -> Result<(), IngestExecutorError> {
+    for name in std::iter::once(extraction.source.canonical_name.as_str())
+        .chain(extraction.source.parent_canonical_name.as_deref())
+    {
+        if WorkflowRepository::name_has_hidden_rows_conn(&mut *conn, name).await? {
+            return Err(IngestExecutorError::LineageOutsideView {
+                canonical_name: name.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The rows a new generation takes its tenancy from, in order; none when the
+/// walk extends nothing ([`InheritedTenancy`]).
+async fn tenancy_sources(
     conn: &mut sqlx::PgConnection,
     extraction: &WorkflowExtraction,
     admitted: Option<Uuid>,
-) -> Result<InheritedTenancy, IngestExecutorError> {
+) -> Result<Vec<Uuid>, IngestExecutorError> {
     let anchors = WorkflowRepository::ingest_anchors(
         &mut *conn,
         &extraction.source.canonical_name,
@@ -713,13 +737,41 @@ async fn inherited_generation_tenancy(
         extraction.source.parent_canonical_name.as_deref(),
     )
     .await?;
-    let mut inherited = InheritedTenancy::default();
     let sources = match anchors.existing {
         None => [anchors.lineage_head, anchors.linked_parent],
         Some(row) if admitted == Some(row) => [Some(row), None],
-        Some(_) => return Ok(inherited),
+        Some(_) => [None, None],
     };
-    for anchor in sources.into_iter().flatten() {
+    Ok(sources.into_iter().flatten().collect())
+}
+
+/// [`InheritedTenancy`] of this ingest, read under the row locks of the
+/// lineages it extends.
+///
+/// The locks are the ones a share of a workflow, its undo and every plan edit
+/// take first (`WorkflowRepository::lock_lineages_for_deprecation`; the name's
+/// lineage and the parent's in one call, so in one id order). They are held to
+/// the end of the transaction: a generation lands in the group its lineage is
+/// in when the ingest commits. After the wait the view check
+/// (`check_view`: the walk has a caller) and the anchors are asked again,
+/// because the lineage may have moved, or grown, meanwhile. A walk that
+/// extends nothing takes no lock.
+async fn inherited_generation_tenancy(
+    conn: &mut sqlx::PgConnection,
+    extraction: &WorkflowExtraction,
+    admitted: Option<Uuid>,
+    check_view: bool,
+) -> Result<InheritedTenancy, IngestExecutorError> {
+    let mut inherited = InheritedTenancy::default();
+    let extended = tenancy_sources(&mut *conn, extraction, admitted).await?;
+    if extended.is_empty() {
+        return Ok(inherited);
+    }
+    WorkflowRepository::lock_lineages_for_deprecation(&mut *conn, &extended).await?;
+    if check_view {
+        refuse_lineage_outside_view(&mut *conn, extraction).await?;
+    }
+    for anchor in tenancy_sources(&mut *conn, extraction, admitted).await? {
         if let Some((visibility, group)) =
             WorkflowRepository::tenancy_of(&mut *conn, anchor).await?
         {
@@ -973,23 +1025,13 @@ async fn execute_plan(
         ),
         None => None,
     };
-    // A caller writes only to a lineage it can read IN FULL (migration 202):
-    // on its own stamp a generation private to a group it is not in looks
-    // absent, so without this a non-member could mint the next generation of
-    // a hidden lineage, or link a hidden parent as none. Checked before any
-    // anchor is read, for the name and for the parent it names.
+    // Checked before any anchor is read, and again under the lineage's locks.
     if caller_agent.is_some() {
-        for name in std::iter::once(extraction.source.canonical_name.as_str())
-            .chain(extraction.source.parent_canonical_name.as_deref())
-        {
-            if WorkflowRepository::name_has_hidden_rows_conn(&mut *conn, name).await? {
-                return Err(IngestExecutorError::LineageOutsideView {
-                    canonical_name: name.to_string(),
-                });
-            }
-        }
+        refuse_lineage_outside_view(&mut *conn, extraction).await?;
     }
-    let inherited = inherited_generation_tenancy(&mut *conn, extraction, admitted).await?;
+    let inherited =
+        inherited_generation_tenancy(&mut *conn, extraction, admitted, caller_agent.is_some())
+            .await?;
     // Declaring PUBLIC on a new generation of a group-private lineage would
     // publish the lineage: refused, before anything is written. (Declaring
     // another GROUP the caller writes moves the generation, privately.)
