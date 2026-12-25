@@ -87,6 +87,19 @@ async fn only_in_force_links_between_current_readable_claims_make_a_set(pool: Pg
         .expect("publish the link");
     }
 
+    // Nor does a link the viewer cannot read, between two public claims.
+    let unseen: [Uuid; 2] = public_claims(&pool, agent, "unseen").await;
+    let link = chain(&pool, &unseen).await[0];
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $2, co_owner_group_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(link)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("hide the link");
+
     let ids = [
         whole[0],
         withdrawn[0],
@@ -96,6 +109,8 @@ async fn only_in_force_links_between_current_readable_claims_make_a_set(pool: Pg
         retired[2],
         left,
         right,
+        unseen[0],
+        unseen[1],
     ];
     let viewer = fixture::public_viewer(&pool).await;
     let mut conn = pool.acquire().await.expect("connection");

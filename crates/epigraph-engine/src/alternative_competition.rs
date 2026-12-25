@@ -389,6 +389,31 @@ mod tests {
         assert_eq!(c.obstructions[0].relationship, "frame_validates");
     }
 
+    /// `corroborates` floors both ends of the edge for the node scan, while
+    /// the edge scan scores the stored target only.
+    #[test]
+    fn a_corroborating_edge_competes_at_the_end_each_scan_scores() {
+        let set = sets(&[ROUTE, RIVAL]);
+        let into = [(EVIDENCE, ROUTE, "corroborates"), RIVALRY[1]];
+        assert_eq!(scan(&into, &beliefs(), &set).1.len(), 1);
+        let (radius, node) = node_scan(&into, &beliefs(), &set);
+        assert!(radius.abs() < 1e-12 && node.is_some(), "radius {radius}");
+
+        let out_of = [(ROUTE, EVIDENCE, "corroborates"), RIVALRY[1]];
+        let (c, competition) = scan(&out_of, &beliefs(), &set);
+        assert!(c.obstructions.is_empty() && competition.is_empty());
+        let (radius, node) = node_scan(&out_of, &beliefs(), &set);
+        assert!(radius.abs() < 1e-12 && node.is_some(), "radius {radius}");
+
+        // The contested end being the source excuses nothing at the target.
+        let mut b = beliefs();
+        b.insert(ROUTE, iv(0.5, 0.6));
+        b.insert(EVIDENCE, iv(0.1, 0.9));
+        let (c, competition) = scan(&out_of, &b, &set);
+        assert!(competition.is_empty());
+        assert!(c.obstructions.iter().any(|o| o.target_id == EVIDENCE));
+    }
+
     /// Two believed rivals that contradict each other are a finding.
     #[test]
     fn a_contradiction_between_believed_rivals_is_still_an_obstruction() {
