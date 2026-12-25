@@ -143,6 +143,45 @@ fn the_table_lists_each_tool_once_and_gives_its_reasons() {
     }
 }
 
+/// The tools that ask for a second scope inside the call are the three whose
+/// behaviour `link_workflow_routed_scope.rs` and
+/// `update_with_evidence_claim_row_scope.rs` pin, and each says so to its
+/// callers.
+#[test]
+fn a_second_scope_is_in_the_table_and_in_the_description() {
+    let also: Vec<(&str, &str)> = TWINS
+        .iter()
+        .filter_map(|t| t.also.map(|(scope, _)| (t.tool, scope)))
+        .collect();
+    assert_eq!(
+        also,
+        [
+            ("link_alternative", "claims:write"),
+            ("link_hierarchical", "claims:write"),
+            ("update_with_evidence", "claims:write"),
+        ]
+    );
+    let tools = EpiGraphMcpFull::all_tools_json();
+    for (tool, scope) in also {
+        assert_ne!(
+            required_scope(tool),
+            Some(scope),
+            "{tool}: not a second one"
+        );
+        let description = tools
+            .as_array()
+            .expect("an array")
+            .iter()
+            .find(|t| t["name"] == tool)
+            .and_then(|t| t["description"].as_str())
+            .unwrap_or_default();
+        assert!(
+            description.contains(&format!("{scope} as well")),
+            "{tool} must say when it asks for {scope}: {description}"
+        );
+    }
+}
+
 /// Putting any moved tool back to `claims:write` is a violation, and so is
 /// removing any tool's row, or adding a tool the table does not know.
 #[test]
@@ -175,6 +214,17 @@ fn a_reverted_a_missing_or_an_unlisted_row_is_a_violation() {
         assert!(
             wrong.contains(&format!("{tool} has a row but no scope in the map")),
             "{tool} without a scope must be a violation: {wrong:?}"
+        );
+    }
+    // A tool whose route asks for no scope stays at claims:read exactly.
+    for twin in TWINS.iter().filter(|t| t.http == Http::SignedIn) {
+        let wrong = violations(&damaged(twin.tool, Some("agents:read")));
+        assert!(
+            wrong
+                .iter()
+                .any(|w| w.starts_with(&format!("{} asks for agents:read", twin.tool))),
+            "{} at agents:read must be a violation: {wrong:?}",
+            twin.tool
         );
     }
     let mut map = SCOPE_MAP.to_vec();
@@ -216,17 +266,6 @@ fn agent(scopes: &[&str]) -> epigraph_auth::AuthContext {
 /// tools, which that set never covered.
 #[test]
 fn a_provisioned_agent_reaches_every_tool_it_reached_before() {
-    // A tool whose route asks for no scope stays at claims:read exactly.
-    for twin in TWINS.iter().filter(|t| t.http == Http::SignedIn) {
-        let wrong = violations(&damaged(twin.tool, Some("agents:read")));
-        assert!(
-            wrong
-                .iter()
-                .any(|w| w.starts_with(&format!("{} asks for agents:read", twin.tool))),
-            "{} at agents:read must be a violation: {wrong:?}",
-            twin.tool
-        );
-    }
     let provisioned = agent(epigraph_core::canonical_scopes::AGENT_PROVISION_SCOPES);
     let mut refused = BTreeSet::new();
     for (tool, scope) in SCOPE_MAP {

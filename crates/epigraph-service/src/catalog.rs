@@ -258,7 +258,9 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("revert_label_dedup", "claims:write"),
     // ─── edges:write ───────────────────────────────────────────────────
     // The edge writers ask for the scope the HTTP edge routes ask for (backlog
-    // c2dbcf27), for one edge or a batch of them.
+    // c2dbcf27), for one edge or a batch of them. link_alternative and
+    // link_hierarchical ask for `claims:write` as well when an end is a
+    // workflow (`epigraph-mcp` `workflow_authority::require_workflow_edge_scope`).
     ("batch_link_epistemic", "edges:write"),
     ("link_alternative", "edges:write"),
     ("link_epistemic", "edges:write"),

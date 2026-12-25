@@ -43,6 +43,9 @@ pub struct Twin {
     pub route: &'static str,
     pub http: Http,
     pub rule: Tool,
+    /// A second scope the tool asks for inside the call, and for which calls:
+    /// the ones that write what the route does not. `None` for most tools.
+    pub also: Option<(&'static str, &'static str)>,
 }
 
 const READ: Http = Http::AnyOf(&["claims:read"]);
@@ -63,6 +66,15 @@ const fn same(tool: &'static str, route: &'static str, http: Http) -> Twin {
         route,
         http,
         rule: Tool::AsRoute,
+        also: None,
+    }
+}
+
+/// `twin`, whose tool asks for `scope` as well in the calls `when` names.
+const fn also(twin: Twin, scope: &'static str, when: &'static str) -> Twin {
+    Twin {
+        also: Some((scope, when)),
+        ..twin
     }
 }
 
@@ -78,6 +90,7 @@ const fn set(
         route,
         http,
         rule: Tool::Set(scope, why),
+        also: None,
     }
 }
 
@@ -161,16 +174,27 @@ pub const TWINS: &[Twin] = &[
     same("unmark_duplicate", "POST /api/v1/claims/:id/undedup", WRITE),
     same("update_labels", "PATCH /api/v1/claims/:id/labels", WRITE),
     same("withdraw_challenge", "POST /api/v1/challenges/:id/withdraw", WRITE),
-    same("link_alternative", "POST /api/v1/edges", EDGES),
+    also(
+        same("link_alternative", "POST /api/v1/edges", EDGES),
+        "claims:write",
+        "a pair of workflows: changing a workflow asks for claims:write, as add_step does",
+    ),
     same("link_epistemic", "POST /api/v1/edges", EDGES),
-    same("link_hierarchical", "POST /api/v1/edges/hierarchical", EDGES),
+    // `asserts` (agent -> claim) is not a relationship of the hierarchical
+    // route; `POST /api/v1/edges` writes it, for `edges:write` too.
+    also(
+        same("link_hierarchical", "POST /api/v1/edges/hierarchical", EDGES),
+        "claims:write",
+        "a workflow at either end (executes, invokes, depends_on, related_to): changing a workflow asks for claims:write, as add_step does",
+    ),
     same("patch_edge", "PATCH /api/v1/edges/:id", EDGES),
     // The route stores the evidence and its edges and never writes the claim
-    // row. The tool also recombines the cached belief, and it writes the
-    // claim row (labels, truth_value) only with claims:write as well, the
-    // scope of PATCH /api/v1/claims/:id and .../labels
-    // (`epigraph-mcp/tests/update_with_evidence_claim_row_scope.rs`).
-    same("update_with_evidence", "POST /api/v1/evidence", EVIDENCE),
+    // row. The tool also recombines the cached belief.
+    also(
+        same("update_with_evidence", "POST /api/v1/evidence", EVIDENCE),
+        "claims:write",
+        "the claim row (labels, truth_value), the scope of PATCH /api/v1/claims/:id and .../labels",
+    ),
     same("accept_group_invitation", "POST /api/v1/group-invitations/:id/accept", GROUPS),
     same("create_team_group", "POST /api/v1/groups/team", GROUPS),
     same("decline_group_invitation", "POST /api/v1/group-invitations/:id/decline", GROUPS),
