@@ -405,6 +405,12 @@ pub async fn memorize(
         None
     };
 
+    if was_created {
+        let recorded = crate::write_identity::write_actor(Some(agent_id), auth);
+        epigraph_db::WriteRecord::claim_created(&mut tx, &recorded, claim_uuid, &content_hash)
+            .await;
+    }
+
     // COMMIT. Everything below this line is post-commit and best-effort.
     tx.commit().await.map_err(internal_error)?;
 

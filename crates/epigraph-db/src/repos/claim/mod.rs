@@ -2201,6 +2201,19 @@ pub struct PatchClaimDiff {
     pub after_trace: Option<Uuid>,
 }
 
+impl From<AdminClaimWrite> for PatchClaimDiff {
+    fn from(w: AdminClaimWrite) -> Self {
+        Self {
+            before_labels: w.before_labels,
+            after_labels: w.labels,
+            before_props: w.before_properties,
+            after_props: w.properties,
+            before_trace: w.before_trace_id,
+            after_trace: w.trace_id,
+        }
+    }
+}
+
 /// The `(signature, signer_id)` a NEW claim row stores: both, or neither (the
 /// `claims_signature_requires_signer` CHECK).
 ///

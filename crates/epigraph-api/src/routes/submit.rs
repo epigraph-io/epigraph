@@ -1210,6 +1210,7 @@ fn author_tenancy_error(e: epigraph_db::DbError) -> ApiError {
 async fn persist_packet(
     state: &AppState,
     viewer: &epigraph_db::visibility::Viewer,
+    auth: &crate::middleware::bearer::AuthContext,
     packet: &EpistemicPacket,
     claim_id: ClaimId,
     trace_id: TraceId,
@@ -1797,6 +1798,13 @@ async fn persist_packet(
         }
     }
 
+    // 6b. The chain-of-custody row, as `POST /api/v1/claims` leaves it: only for
+    // a claim this submit created, on its transaction, best-effort.
+    if was_created {
+        let actor = crate::middleware::provenance::write_actor(auth);
+        epigraph_db::WriteRecord::claim_created(&mut tx, &actor, claim_uuid, &content_hash).await;
+    }
+
     // 7. Commit transaction
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("submit/packet: Failed to commit transaction: {}", e),
@@ -1823,7 +1831,8 @@ async fn persist_packet(
 /// - 201 Created: Success
 pub async fn submit_packet(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
-    _scope: crate::middleware::bearer::RequireScopeWrite,
+    #[cfg_attr(not(feature = "db"), allow(unused_variables))]
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     payload: Result<Json<EpistemicPacket>, JsonRejection>,
@@ -1842,6 +1851,9 @@ pub async fn submit_packet(
             .into_response();
         }
     };
+
+    #[cfg(feature = "db")]
+    crate::middleware::provenance::record_write_call(&state, &viewer, &auth, "submit_packet").await;
 
     // 1. Validate the packet
     if let Err(e) = validate_packet(&packet, &state).await {
@@ -1918,6 +1930,7 @@ pub async fn submit_packet(
         match persist_packet(
             &state,
             &viewer,
+            &auth,
             &packet,
             domain_claim_id,
             domain_trace_id,

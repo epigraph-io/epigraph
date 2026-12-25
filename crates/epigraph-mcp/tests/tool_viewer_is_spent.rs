@@ -1026,12 +1026,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `ClaimRepository::patch_claim_atomic_conn`, `admin_write::admin_patch`; opener:
     // `claim_helper::begin_author_stamped_tx`; authority:
-    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
+    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP); audit:
+    // `WriteRecord::claim_patched`.
     (
         "claims.rs",
         "patch_claim",
         &[
             "ClaimRepository::patch_claim_atomic_conn",
+            "WriteRecord::claim_patched",
             "admin_write::admin_patch",
             "claim_helper::begin_author_stamped_tx",
             "must_own",
@@ -1058,7 +1060,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `EdgeRepository::create_if_not_exists_signed_conn`, `admin_write::admin_patch`; opener:
     // `claim_helper::begin_author_stamped_tx`, `claim_helper::begin_author_stamped_tx_for`;
     // authority: `ClaimRepository::default_decl_for_author`,
-    // `ClaimRepository::tenancy_on_session_conn`, `require_owner_or_admin`.
+    // `ClaimRepository::tenancy_on_session_conn`, `require_owner_or_admin`; audit:
+    // `WriteRecord::claim_created`.
     (
         "claims.rs",
         "resolve_backlog_item",
@@ -1067,6 +1070,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::tenancy_on_session_conn",
             "ClaimRepository::update_labels_conn",
             "EdgeRepository::create_if_not_exists_signed_conn",
+            "WriteRecord::claim_created",
             "admin_write::admin_patch",
             "claim_helper::begin_author_stamped_tx",
             "claim_helper::begin_author_stamped_tx_for",
@@ -1074,11 +1078,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "require_owner_or_admin",
         ],
     ),
-    // opener: `claim_helper::begin_author_stamped_tx_for`.
+    // opener: `claim_helper::begin_author_stamped_tx_for`; audit:
+    // `WriteRecord::claim_created`.
     (
         "claims.rs",
         "submit_claim_response",
-        &["claim_helper::begin_author_stamped_tx_for"],
+        &[
+            "WriteRecord::claim_created",
+            "claim_helper::begin_author_stamped_tx_for",
+        ],
     ),
     // opener: `claim_helper::begin_author_stamped_tx`.
     (
@@ -1837,6 +1845,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::update_trace_id_conn",
             "EvidenceRepository::create",
             "ReasoningTraceRepository::create",
+            "WriteRecord::claim_created",
             "claim_helper::begin_author_stamped_tx_for",
             "claim_helper::claim_tenancy_report",
             "claim_helper::embed_claim_author_stamped",
