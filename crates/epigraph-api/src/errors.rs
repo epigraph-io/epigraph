@@ -539,8 +539,30 @@ impl ApiError {
     }
 }
 
+/// On a fault's response, the note that its redacted cause was a lost lock
+/// conflict (`epigraph_db::names_lock_conflict`). A response extension: it
+/// never reaches the caller. `middleware::attach_conflict` reads it.
+#[cfg(feature = "db")]
+#[derive(Debug, Clone, Copy)]
+pub struct LockConflict;
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        #[cfg(feature = "db")]
+        if let ApiError::InternalError { message } | ApiError::DatabaseError { message } = &self {
+            if epigraph_db::names_lock_conflict(message) {
+                let mut response = self.fault_response();
+                response.extensions_mut().insert(LockConflict);
+                return response;
+            }
+        }
+        self.fault_response()
+    }
+}
+
+impl ApiError {
+    /// The response of every variant, before [`LockConflict`] is noted on it.
+    fn fault_response(self) -> Response {
         // The MOVED contract (operator decision D9) has its own body, keyed for
         // machines: `error`, `runs_on`, `retryable`, `decision`.
         if let ApiError::MaintenanceSurfaceNotServed {
@@ -1115,6 +1137,15 @@ impl From<DbError> for ApiError {
                 tracing::error!(error = %source, "Database connection failed");
                 ApiError::DatabaseError {
                     message: "Database connection error".to_string(),
+                }
+            }
+            // The driver's text names a lock conflict and nothing else, and
+            // the body is redacted either way: kept so that `into_response`
+            // can note it ([`LockConflict`]).
+            e @ DbError::QueryFailed { .. } if e.is_lock_conflict() => {
+                tracing::warn!(error = %e, "a write lost a lock conflict");
+                ApiError::DatabaseError {
+                    message: epigraph_db::LOCK_CONFLICT_DETAIL.to_string(),
                 }
             }
             DbError::QueryFailed { source } => {

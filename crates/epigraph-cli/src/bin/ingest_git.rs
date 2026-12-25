@@ -3166,8 +3166,21 @@ enum Submission {
     Failed(String),
 }
 
-/// Submit one packet. A 429 or a 5xx is tried again after 1, 2 and 4 seconds;
-/// a packet still refused then is a failed one.
+/// Whether an answer to `POST /api/v1/submit/packet` is worth sending the
+/// packet again: a 429, a 5xx, or the 409 that says the database stopped the
+/// submission over a lock and kept nothing of it
+/// (`epigraph_db::LOCK_CONFLICT_RETRY`, whose last words are matched because
+/// this binary is also built without the database crate). No other 409.
+fn packet_answer_is_retryable(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+        || (status == reqwest::StatusCode::CONFLICT
+            && body.contains("nothing was changed: retry the call"))
+}
+
+/// Submit one packet. An answer worth another try
+/// ([`packet_answer_is_retryable`]) gets one after 1, 2 and 4 seconds; a
+/// packet still refused then is a failed one.
 async fn submit_with_retry(
     client: &reqwest::Client,
     url: &str,
@@ -3198,8 +3211,7 @@ async fn submit_with_retry(
             return Submission::Invalid(body);
         }
         let error = format!("HTTP {status}: {body}");
-        let retryable =
-            status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+        let retryable = packet_answer_is_retryable(status, &body);
         match delays.next().filter(|_| retryable) {
             Some(delay) => {
                 eprintln!("{progress} {error}; trying again in {delay} s");

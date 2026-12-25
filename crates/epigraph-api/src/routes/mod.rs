@@ -1447,7 +1447,13 @@ pub fn create_router_with_extensions(
     // bearer layer, so it charges each request to its verified principal
     // rather than to an address many principals may share; outside the
     // recorder, so a refused request is never served and never recorded.
+    //
+    // Innermost: an attach that lost a lock conflict is answered as the retry
+    // it is, so the recorder and every layer outside see that answer.
     let protected = extensions::mount_all(protected, extensions, &state)
+        .route_layer(middleware::from_fn(
+            crate::middleware::attach_conflict::answer_lock_conflict_as_retry,
+        ))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::elevated_access::record_elevated_access,
