@@ -1321,3 +1321,44 @@ async fn the_order_within_a_seed_changes_from_run_to_run(pool: PgPool) {
     }
     assert_eq!(first.len(), 3, "each pair came first at least once");
 }
+
+/// Sends the first of its pairs only, as the production verifier does when an
+/// edge already joins the others.
+struct SendsTheFirst;
+
+#[async_trait]
+impl VerifierClient for SendsTheFirst {
+    async fn verify(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Option<Verdict>>> {
+        assert_eq!(pairs.len(), 1, "a pair in no batch is not asked about");
+        AlwaysSameVerifier.verify(pairs).await
+    }
+
+    async fn batches(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Vec<usize>>> {
+        assert_eq!(pairs.len(), 3);
+        Ok(vec![vec![0]])
+    }
+}
+
+/// A pair the verifier puts in no batch is counted in `skipped_no_verdict`, and
+/// is neither unanswered nor unasked: asking again soon would not help.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_in_no_batch_is_skipped_and_leaves_nothing_due(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 3).await;
+    let inputs = RunInputs {
+        seeds: pairs.iter().map(|p| p.0).collect(),
+        cfg: mid_band_config(),
+        verifier: Box::new(SendsTheFirst),
+        auto_promote: true,
+        probe_embedder: None,
+        max_model_calls: usize::MAX,
+    };
+    let report = run_bypass(&pool, inputs).await.expect("pipeline");
+    assert_eq!(
+        (report.mid_band, report.promoted, report.skipped_no_verdict),
+        (3, 1, 2),
+        "{report:?}"
+    );
+    assert!(report.unanswered_pairs.is_empty(), "{report:?}");
+    assert!(report.unasked_pairs.is_empty(), "{report:?}");
+    assert_eq!(stored(&pool, &pairs).await, vec![0]);
+}
