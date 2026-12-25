@@ -3164,7 +3164,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Commit or reject candidate edges, up to 500 in one call, all in one transaction. 'commit' puts each edge in force as link_epistemic would have: its evidence is stored from the source claim's belief and each target is refolded once. An edge out of a claim that is itself still a candidate is committed but moves nothing until that claim is committed too (decide_candidate_claims). 'reject' keeps the edge with your reason and it never moves belief. A decision is final. You can decide only edges owned by a group you write for; an id that is not a candidate edge you can decide is left as it is and listed in not_decided, without saying why. Refused, with nothing decided, when ids is empty or over 500, when decision is neither word, or when a rejection has no reason. Requires edges:write. Honours read-only mode."
+        description = "Commit or reject candidate edges, up to 500 in one call, all in one transaction. 'commit' puts each edge in force as link_epistemic would have: its evidence is stored from the source claim's belief and each target is refolded once. An edge out of a claim that is itself still a candidate is committed but moves nothing until that claim is committed too (decide_candidate_claims). 'reject' keeps the edge with your reason and it never moves belief. A decision is final. You can decide only edges owned by a group you write for; an id that is not a candidate edge you can decide is left as it is and listed in not_decided, without saying why. Refused, with nothing decided, when ids is empty or over 500, when decision is neither word, or when a rejection has no reason. Requires scope edges:write. Honours read-only mode."
     )]
     async fn decide_candidate_edges(
         &self,
@@ -3190,7 +3190,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Store a link between two claims for review instead of putting it in force: the edge is a candidate and moves no belief until a writer of its owning group commits it with decide_candidate_edges. Takes link_epistemic's inputs and relationships, and refuses what it refuses: a claim you cannot read, a self-loop, an unknown relationship. Also refused, with nothing written, when the link already exists in any state, a rejected one included. Returns edge_id and owned_by_caller. Use link_epistemic when no review is wanted. Requires edges:write. Honours read-only mode."
+        description = "Store a link between two claims for review instead of putting it in force: the edge is a candidate and moves no belief until a writer of its owning group commits it with decide_candidate_edges. Takes link_epistemic's inputs and relationships, and refuses what it refuses: a claim you cannot read, a self-loop, an unknown relationship. Also refused, with nothing written, when the link already exists in any state, a rejected one included. Returns edge_id and owned_by_caller. Use link_epistemic when no review is wanted. Requires scope edges:write. Honours read-only mode."
     )]
     async fn stage_candidate_edge(
         &self,
