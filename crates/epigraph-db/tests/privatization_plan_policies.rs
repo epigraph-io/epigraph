@@ -277,15 +277,24 @@ async fn a_list_position_does_not_widen_what_the_caller_reads(pool: PgPool) {
         "the position is exclusive: the row it names is not served again"
     );
 
-    let mut conn = stamped_admin_conn(&pool, outsider).await;
-    for position in [before, named] {
-        assert!(
-            PrivatizationRepository::list_plans_conn(&mut conn, None, None, Some(position), 50)
-                .await
-                .expect("list_plans")
-                .is_empty(),
-            "no position reaches a plan the caller does not administer"
-        );
+    // Once under the policy, and once on the test pool's superuser, where the
+    // policy admits every row and the statement's own predicate is alone.
+    let mut without_policy = pool.acquire().await.expect("acquire the test pool");
+    sqlx::query("SELECT set_config('epigraph.principal_id', $1::text, false)")
+        .bind(outsider)
+        .execute(&mut *without_policy)
+        .await
+        .expect("stamp the outsider");
+    for mut conn in [stamped_admin_conn(&pool, outsider).await, without_policy] {
+        for position in [before, named] {
+            assert!(
+                PrivatizationRepository::list_plans_conn(&mut conn, None, None, Some(position), 50)
+                    .await
+                    .expect("list_plans")
+                    .is_empty(),
+                "no position reaches a plan the caller does not administer"
+            );
+        }
     }
 }
 
