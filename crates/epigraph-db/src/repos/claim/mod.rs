@@ -1794,11 +1794,13 @@ pub(crate) const STEP_LINEAGE_FROZEN_RELATIONSHIPS: &[&str] =
 ///
 /// `activity` and `span` are the PROV activity and the traced agent span that
 /// generated or used the claim; `experiment_result` is a measured result. The
-/// set is closed: `task`, `event`, `experiment` and `analysis` nodes are
-/// plans, announcements or interpretations, not records of one execution, and
-/// keep moving with the head until a decision names them. An execution record
-/// stored as a CLAIM (an actual, an observation) is told by its label, and
-/// only on a workflow step: see [`EXECUTION_RECORD_CLAIM_LABELS`].
+/// set is closed: `task`, `event` and `analysis` nodes are plans,
+/// announcements or interpretations, not records of one execution, and keep
+/// moving with the head until a decision names them. An `experiment` stays on
+/// a workflow step only: see [`STEP_EXECUTION_RECORD_ENDPOINT_TYPES`]. An
+/// execution record stored as a CLAIM (an actual, an observation) is told by
+/// its label, and only on a workflow step too: see
+/// [`EXECUTION_RECORD_CLAIM_LABELS`].
 pub(crate) const EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] =
     &["activity", "span", "experiment_result"];
 
@@ -1820,6 +1822,17 @@ pub(crate) const EXECUTION_RECORD_CLAIM_LABELS: &[&str] = &["actual", "observati
 /// endpoint; the same step test as [`EXECUTION_RECORD_CLAIM_LABELS`].
 pub(crate) const STEP_EXECUTION_RECORD_RELATIONSHIPS: &[&str] = &["deviates_from"];
 
+/// Entity types whose edges to or from a workflow STEP record an execution of
+/// it, in addition to [`EXECUTION_RECORD_ENDPOINT_TYPES`]: an `experiment` is a
+/// run, and it ran the step version it is linked to (backlog 4cca5b35). Left on
+/// a retired step in either direction, whatever the relationship; the same step
+/// test as [`EXECUTION_RECORD_CLAIM_LABELS`].
+///
+/// Not in [`EXECUTION_RECORD_ENDPOINT_TYPES`], which covers every claim: an
+/// experiment also tests an ordinary hypothesis (`tests_hypothesis`), and that
+/// link follows the hypothesis's restatement.
+pub(crate) const STEP_EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] = &["experiment"];
+
 /// Whether claim `c` is a workflow step by its own row and edges: it has a
 /// `step_lineage_id`, or a workflow `executes` it.
 const OWN_STEP_SQL: &str = "(c.step_lineage_id IS NOT NULL \
@@ -1828,12 +1841,29 @@ const OWN_STEP_SQL: &str = "(c.step_lineage_id IS NOT NULL \
                     AND x.relationship = 'executes' AND x.target_id = c.id))";
 
 /// Which of the `retired` claims are workflow STEPS, for
-/// [`EXECUTION_RECORD_CLAIM_LABELS`] and
-/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`]: a claim that is one by itself
-/// ([`OWN_STEP_SQL`]), or one an earlier run of the same replacement found to
-/// be one ([`record_moved_steps`]). A replacement that is a step says nothing
-/// about the claim it replaces: a dedup's canonical, or a merged claim holding
-/// another source's `executes`, can be one while the retired claim is not.
+/// [`EXECUTION_RECORD_CLAIM_LABELS`],
+/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`] and
+/// [`STEP_EXECUTION_RECORD_ENDPOINT_TYPES`]: a claim that is one by itself
+/// ([`OWN_STEP_SQL`]), one an earlier run of the same replacement found to be
+/// one ([`record_moved_steps`]), or a later version of either. A replacement
+/// that is a step says nothing about the claim it replaces: a dedup's
+/// canonical, or a merged claim holding another source's `executes`, can be one
+/// while the retired claim is not.
+///
+/// A later version of a step is a step although nothing on its row says so: a
+/// plain supersede writes no `step_lineage_id`, and the `executes` edge can
+/// stay on the version it names. So the versions before a retired claim are
+/// read too, back over the typed retirement record (`retired_into` with
+/// `retired_kind` `revision`). `supersedes` is not used: on a duplicate or a
+/// merged source it names the survivor, not an earlier version. An earlier
+/// version whose `executes` has moved on, as when its deferred cascade is
+/// replayed first, is known by its [`record_moved_steps`] row. An `identity` or
+/// `merge` retirement is not followed: what it joins are different claims.
+///
+/// The walk ends on any data: `UNION` drops a (claim, version) pair already
+/// seen, so a cycle adds no row. Each version costs one lookup in
+/// `claims_retired_into_idx`, and the walk carries the columns the step test
+/// reads, so nothing joins back to `claims`; the moved-step rows are read once.
 ///
 /// Call it before the re-points it classifies for, which can move the
 /// `executes` edge, and [`record_moved_steps`] after them.
@@ -1845,25 +1875,36 @@ pub(crate) async fn retired_steps(
     let text = |ids: &[Uuid]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
     Ok(sqlx::query_scalar(&format!(
         "-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read classifies the retired claims for the edge migration that follows.\n\
-         SELECT c.id FROM claims c \
-          WHERE c.id = ANY($1) \
-            AND ({OWN_STEP_SQL} \
-                 OR c.id::text IN (SELECT r.details->>'subject_id' FROM security_events r \
-                                    WHERE r.event_type = $2 AND r.agent_id IS NULL \
-                                      AND r.details->>'subject_id' = ANY($3) \
-                                      AND r.details->>'replacement_id' = ANY($4)))"
+         WITH RECURSIVE versions(retired, id, step_lineage_id, retired_into) AS ( \
+              SELECT k.id, k.id, k.step_lineage_id, k.retired_into \
+                FROM claims k WHERE k.id = ANY($1) \
+              UNION \
+              SELECT v.retired, p.id, p.step_lineage_id, p.retired_into FROM versions v \
+                JOIN claims p ON p.retired_into = v.id AND p.retired_kind = $5) \
+         SELECT DISTINCT c.retired FROM versions c \
+          WHERE {OWN_STEP_SQL} \
+             OR c.id::text IN (SELECT r.details->>'subject_id' FROM security_events r \
+                                WHERE r.event_type = $2 AND r.agent_id IS NULL \
+                                  AND r.details->>'subject_id' = ANY($3) \
+                                  AND r.details->>'replacement_id' = ANY($4)) \
+             OR (c.id::text, c.retired_into::text) IN ( \
+                    SELECT r.details->>'subject_id', r.details->>'replacement_id' \
+                      FROM security_events r \
+                     WHERE r.event_type = $2 AND r.agent_id IS NULL)"
     ))
     .bind(retired)
     .bind(crate::repos::admin_cascade::EVENT_MOVED_STEP)
     .bind(text(retired))
     .bind(text(replacements))
+    .bind(RETIRED_KIND_REVISION)
     .fetch_all(&mut *conn)
     .await?)
 }
 
 /// Record, for a later replay's [`retired_steps`], each of `steps` that the
 /// re-points just run left without its own mark of being one: its `executes`
-/// edge moved onto `replacement`, and nothing on the edge says whose it was.
+/// edge moved onto `replacement`, and nothing on the edge says whose it was, or
+/// it was a step only as a later version of one.
 /// Written in the re-points' transaction, so it exists exactly when they
 /// happened; a step that keeps a mark of its own needs none.
 ///
@@ -1897,11 +1938,12 @@ pub(crate) async fn record_moved_steps(
     Ok(())
 }
 
-/// The labels and relationships that keep an execution record on a retired
-/// claim ([`EXECUTION_RECORD_CLAIM_LABELS`],
-/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`]), as bind values when that claim is a
-/// step, else two empty sets, which match no edge.
-pub(crate) fn step_record_sets(is_step: bool) -> (Vec<String>, Vec<String>) {
+/// The labels, relationships and endpoint types that keep an execution record
+/// on a retired step ([`EXECUTION_RECORD_CLAIM_LABELS`],
+/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`],
+/// [`STEP_EXECUTION_RECORD_ENDPOINT_TYPES`]), as bind values when the retired
+/// claim is a step, else three empty sets, which match no edge.
+pub(crate) fn step_record_sets(is_step: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
     let when_step = |set: &[&str]| -> Vec<String> {
         set.iter()
             .filter(|_| is_step)
@@ -1911,6 +1953,7 @@ pub(crate) fn step_record_sets(is_step: bool) -> (Vec<String>, Vec<String>) {
     (
         when_step(EXECUTION_RECORD_CLAIM_LABELS),
         when_step(STEP_EXECUTION_RECORD_RELATIONSHIPS),
+        when_step(STEP_EXECUTION_RECORD_ENDPOINT_TYPES),
     )
 }
 
@@ -11090,12 +11133,16 @@ async fn migrate_consolidated_edges(
     //
     // Nor is an execution record: an edge to a run, span or measured result
     // (`EXECUTION_RECORD_ENDPOINT_TYPES`), and, on a source that is a workflow
-    // step, an edge to an `actual` / `observation` claim or a `deviates_from`.
-    // The execution ran against that source, not the merged claim. The label is
-    // read at the end OPPOSITE the step, so a record claim that is itself a
-    // source still carries its edges onto the merged claim.
+    // step, an edge to an `experiment` or to an `actual` / `observation` claim,
+    // or a `deviates_from`. The execution ran against that source, not the
+    // merged claim. The label and the type are read at the end OPPOSITE the
+    // step, so a record claim that is itself a source still carries its edges
+    // onto the merged claim.
     let steps = retired_steps(&mut *tx, source_ids, &[merged_id]).await?;
-    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
+    // `step_record_types` is tested per source, inside the step clauses: an
+    // ordinary source of the same merge hands its experiments on.
+    let (record_labels, record_relationships, step_record_types) =
+        step_record_sets(!steps.is_empty());
     let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
         .iter()
         .map(|s| (*s).to_string())
@@ -11134,11 +11181,13 @@ async fn migrate_consolidated_edges(
           AND NOT (e.source_type = ANY($8) OR e.target_type = ANY($8))
           AND NOT (e.source_id = ANY($9) AND e.source_type = 'claim'
                    AND (e.relationship = ANY($11)
+                        OR e.target_type = ANY($12)
                         OR (e.target_type = 'claim'
                             AND EXISTS (SELECT 1 FROM claims r
                                          WHERE r.id = e.target_id AND r.labels && $10))))
           AND NOT (e.target_id = ANY($9) AND e.target_type = 'claim'
                    AND (e.relationship = ANY($11)
+                        OR e.source_type = ANY($12)
                         OR (e.source_type = 'claim'
                             AND EXISTS (SELECT 1 FROM claims r
                                          WHERE r.id = e.source_id AND r.labels && $10))))
@@ -11155,6 +11204,7 @@ async fn migrate_consolidated_edges(
     .bind(&steps)
     .bind(&record_labels)
     .bind(&record_relationships)
+    .bind(&step_record_types)
     .fetch_all(&mut *tx)
     .await?;
 
