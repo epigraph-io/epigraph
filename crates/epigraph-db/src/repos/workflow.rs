@@ -4223,6 +4223,7 @@ impl WorkflowRepository {
     /// goes in or comes out.
     ///
     /// This read ESTABLISHES an order for a plan with no stored one, so:
+    /// * only committed edges count, not a candidate or a rejected one;
     /// * a `decomposes_to` edge counts only in force;
     /// * a chain edge out of force is returned with `retracted` set. It is a
     ///   withdrawn statement and must not order anything, but members are
@@ -4299,6 +4300,7 @@ impl WorkflowRepository {
                     COALESCE(e.valid_to <= now(), false) AS retracted \
              FROM edges e \
              WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
+               AND e.candidate_state = 'committed' \
                AND ((e.relationship = 'decomposes_to' \
                      AND (e.valid_to IS NULL OR e.valid_to > now()) \
                      AND e.source_id = ANY($1) AND e.target_id = ANY($1)) \

@@ -2005,8 +2005,8 @@ version; they are read as the frozen step's when the caller can read every
 version up to that one, and the item keeps the frozen text with
 `heads_diverged` set. `delete_step` retires a step but not its operations'
 `executes` edges: an operation whose only steps are retired is left out of the
-reading (it still counts in `unindexed_edges`).
-A plan with even one indexed edge has no such field.
+reading (it still counts in `unindexed_edges`). Candidate and rejected edges
+are not read. A plan with even one indexed edge has no such field.
 
 A retracted `phase_follows` or `step_follows` pair never orders anything, but
 one that says the opposite of the derived order makes the plan unresolved
