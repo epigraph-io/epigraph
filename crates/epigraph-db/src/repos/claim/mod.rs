@@ -7456,10 +7456,20 @@ impl ClaimRepository {
     /// the pairs, then a workflow's plan lock, then claim rows in id order. Both
     /// ingest walks create their authors before they lock the pairs. The
     /// step writers therefore lock the pair before
-    /// `WorkflowRepository::lock_for_plan_edit`. Two writers take their pair
-    /// after another lock: the outcome report's companion claim (after the
-    /// reported workflow's rows) and an external import (after its identity's
-    /// advisory lock).
+    /// `WorkflowRepository::lock_for_plan_edit`, and an outcome report locks its
+    /// companion's before the reported workflow's rows.
+    ///
+    /// Three writers take their pair after another lock:
+    ///
+    /// - `create_challenge` (`PolicyRepository::insert_challenge`), after
+    ///   `'epigraph.policy_challenge'`, which no other writer takes.
+    /// - An external import (`import_claim_conn`), after its identity's advisory
+    ///   lock. It has no production caller yet; one that imports several
+    ///   identities in a transaction must take all their pairs first.
+    /// - The resolution of a challenge, after the rows
+    ///   `epigraph_resolution_begin` locks. Its text is its own, so it can wait
+    ///   only on the agent's lock: a bulk writer of the same agent that holds
+    ///   it and updates one of those rows can still deadlock with it.
     ///
     /// # Two levels: the pair, or the whole agent
     ///
