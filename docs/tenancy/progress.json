@@ -3120,7 +3120,7 @@
       "id": "F-ROLE-MERGE-A1",
       "where": "migrations/067_session_functions.sql",
       "what": "The operator's 2026-09-18 plan to merge the application admin role (epigraph_admin) with epigraph_maintenance.",
-      "status": "CLOSED 2026-12-25. Withdrawn by operator decision, claim 3849889a-0d12-4e7b-9395-021993a492d6: the two roles stay separate, and no migration may grant epigraph_maintenance to the application or admin role. No code change was needed, because no migration makes that grant.",
+      "status": "CLOSED 2026-12-25. Withdrawn by operator decision, claim 3a5c632e-5012-4450-9a0d-8d4c648059a3: the two roles stay separate. No code change was needed, because no migration grants epigraph_maintenance to epigraph_admin.",
       "disposition": "CLOSED",
       "disposition_date": "2026-12-25",
       "prior_disposition": "OPERATOR-DECISION",
