@@ -2805,6 +2805,30 @@ follow-up plan is previewed. If the rescan **cannot complete**, the plan is stil
 `applied`, but `drift_unknown` is `true` on `GET /plans/:id` and a
 `plan.drift_unknown` audit row says so: run the selection again by hand.
 
+**The restatement log.** Since migration 486 a `decomposes_to` or `derived_from`
+link written between two claims of which exactly one is public also leaves a row
+in `public_restatement_log`: ids, owners, which end is the group's, and who wrote
+it. It refuses nothing, and no route or tool reads it. It exists to measure which
+writers make such links. Read it on the maintenance DSN:
+
+```sql
+SELECT l.relationship, l.private_end, l.operation, l.db_role, l.writer_agent,
+       count(*) AS links,
+       count(*) FILTER (WHERE s.visibility = 'public' AND t.visibility = 'group'
+                           OR s.visibility = 'group' AND t.visibility = 'public')
+           AS still_so
+  FROM public_restatement_log l
+  LEFT JOIN claims s ON s.id = l.source_claim
+  LEFT JOIN claims t ON t.id = l.target_claim
+ WHERE l.recorded_at > now() - interval '30 days'
+ GROUP BY 1, 2, 3, 4, 5
+ ORDER BY links DESC;
+```
+
+A `derived_from` whose `private_end` is `source` is a group's claim that cites a
+public one as its origin. Nothing prunes the table: a maintenance login may read
+and add rows, and only the table's owner may delete them.
+
 A `seal` plan that costs an author access to their own claims needs
 `acknowledge_author_loss: true` in the apply request. It is recorded on the plan
 with the dispatch.

@@ -3361,6 +3361,14 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // provenance row with a payload is refused 42501 (loud). 421's follow,
     // re-stated by 457, reads the table under the same owner.
     ("epigraph_provenance_log_record_written_tenancy", 457),
+    // 486 (backlog 8c1cd095), the restatement log's recorder on `edges`. It
+    // reads both ends in the FORCEd `claims` through
+    // `epigraph_definer_bypass()` (the owner) and INSERTs into
+    // `public_restatement_log`, whose only grants are `epigraph_maintenance`'s.
+    // Under any other owner a link is written as before and has no row, with
+    // at most a server-log line (quiet, by design: it refuses nothing). Only
+    // this entry reports it.
+    ("epigraph_edges_record_public_restatement", 486),
     // 423 (backlog 16f30831), the external-identity crosswalk's sync trigger
     // on `claims`, `edges` and `papers`. It DELETEs and INSERTs rows of the
     // FORCEd `external_identifiers`, whose only write policy admits
@@ -7763,6 +7771,8 @@ mod definer_register_tests {
         "epigraph_provenance_log_follow",
         // 457: the pair a payload row was written under.
         "epigraph_provenance_log_record_written_tenancy",
+        // 486: the restatement log's recorder.
+        "epigraph_edges_record_public_restatement",
         // 423: the external-identity crosswalk's sync trigger.
         "epigraph_sync_external_identifiers",
         // 426: the experiment and result tenancy stamps and their follows.

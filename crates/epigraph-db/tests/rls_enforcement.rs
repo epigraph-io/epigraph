@@ -2479,6 +2479,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          the epigraph-operator follow check only",
     ),
     (
+        "public_restatement_log",
+        "migration 486 (backlog 8c1cd095): the restatement links written between a public claim \
+         and a group's claim, by id; REVOKE ALL from epigraph_app, written by the edges AFTER \
+         triggers' definer and read on the maintenance DSN only",
+    ),
+    (
         "team_authority_readers",
         "migration 431 (backlog 2e2c3ec3): which service clients' agents may read a team's \
          authority answer; REVOKE ALL from epigraph_app, so it cannot register itself, \

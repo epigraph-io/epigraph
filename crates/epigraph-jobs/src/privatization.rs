@@ -1400,7 +1400,8 @@ async fn record_reassignment_conn(
 /// `D-PR18-drift-write-guard` in `docs/tenancy/progress.json` for its location
 /// and owner. Because the read half ships, the condition is REPORTED rather than
 /// silent: it lands in `drift_ids`, in `plan.drift` audit rows and in a
-/// follow-up plan an operator must review.
+/// follow-up plan an operator must review. Migration 486 records such links as
+/// they are written, in `public_restatement_log`, and refuses none.
 ///
 /// A non-empty result writes `drift_ids`, one `privatization_audit(action=
 /// 'plan.drift')` row per id, and auto-creates a follow-up plan in `previewed`
