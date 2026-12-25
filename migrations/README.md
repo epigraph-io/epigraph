@@ -7894,6 +7894,18 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
+- **496**: `restore_edge_checks`. An `edges` table created before migration 001 was written can lack
+  two CHECKs that 001 defines, while the ledger records 001 as applied: `edges_no_self_loop` and
+  `edges_relationship_not_empty`. 496 adds each one that is missing, with 001's name and rule,
+  `NOT VALID`: every later INSERT and UPDATE is checked, the rows already there are neither read nor
+  changed. A row that breaks a rule can still be deleted, but not updated (23514), so retire it first
+  if it is to be retired. Where both stand (every database built from 001) it does nothing and takes
+  no lock on `edges`; otherwise ACCESS EXCLUSIVE for a catalog change, waiting at most 3 s. Count the
+  rows and validate by hand as `docs/deploy.md`, row 496, says. Pinned by
+  `epigraph-db/tests/edge_checks_restored_496.rs`. **Deploy order:** none; no binary depends on it.
+  Undo: `docs/runbooks/496-undo.sql` drops only what 496 added (it marks them with a comment).
+  **Validated on a throwaway database when written.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
