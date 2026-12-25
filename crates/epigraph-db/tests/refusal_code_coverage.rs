@@ -371,7 +371,8 @@ const REDACTED: &[(&[&str], &str)] = &[
             "AGM10",
         ],
         "migration 476's named author merge and merge revert definers, reached only by a \
-         maintenance SESSION over SQL (`merge-authors` prints the message as it is); no Rust arm",
+         maintenance SESSION over SQL (`merge-authors` prints the message as it is); no Rust \
+         arm. 503 re-states AGM02",
     ),
     (
         &["AGM11"],

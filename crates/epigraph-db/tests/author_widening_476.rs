@@ -415,7 +415,7 @@ async fn live_merge(pool: &PgPool, merged: Uuid) -> Uuid {
 }
 
 async fn revert(pool: &PgPool, merge: Uuid) -> Result<Value, String> {
-    sqlx::query_scalar("SELECT public.epigraph_revert_agent_merge($1, 'not the same person')")
+    sqlx::query_scalar("SELECT public.epigraph_revert_agent_merge($1, 'different_people')")
         .bind(merge)
         .fetch_one(pool)
         .await
@@ -423,7 +423,7 @@ async fn revert(pool: &PgPool, merge: Uuid) -> Result<Value, String> {
 }
 
 async fn merge_named(pool: &PgPool, canonical: Uuid, duplicate: Uuid) -> Result<Uuid, String> {
-    sqlx::query_scalar("SELECT public.epigraph_merge_authors($1, $2, 'one author')")
+    sqlx::query_scalar("SELECT public.epigraph_merge_authors($1, $2, 'author_confirmed')")
         .bind(canonical)
         .bind(duplicate)
         .fetch_one(pool)
@@ -3739,4 +3739,378 @@ async fn the_406_undo_refuses_while_476_is_applied(pool: PgPool) {
         .await
         .expect("rollback");
     assert_eq!(catalog(&pool).await, before);
+}
+
+// ===========================================================================
+// 9. Migration 503: the reasons are codes, and a merge closes authorships only
+// ===========================================================================
+
+const MIGRATION_503: &str = "migrations/503_author_merge_reason_codes.sql";
+const UNDO_503: &str = "docs/runbooks/503-undo.sql";
+
+/// 476's state with 503 on it and nothing between.
+async fn at_503(pool: &PgPool) {
+    sqlx::raw_sql(&format!("BEGIN; {} COMMIT;", repo_file(MIGRATION_503)))
+        .execute(pool)
+        .await
+        .expect("503 applies on 476");
+}
+
+async fn reasons(pool: &PgPool, verb: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT unnest(public.epigraph_author_merge_reasons($1))")
+        .bind(verb)
+        .fetch_all(pool)
+        .await
+        .expect("codes")
+}
+
+/// Merge records and marks, whole.
+async fn merge_rows(pool: &PgPool) -> Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_array( \
+                (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.seq) FROM agent_merges m), \
+                (SELECT jsonb_agg(to_jsonb(k) ORDER BY k.id) FROM agent_kept_distinct k))",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("merge records")
+}
+
+/// `verb` ("merge" or "undo") with `reason` on the pair or the merge.
+async fn with_reason(
+    pool: &PgPool,
+    verb: &str,
+    ids: (Uuid, Uuid),
+    reason: Option<&str>,
+) -> Result<(), String> {
+    let sql = if verb == "merge" {
+        "SELECT public.epigraph_merge_authors($1, $2, $3)::text"
+    } else {
+        "SELECT public.epigraph_revert_agent_merge($1, $3)::text WHERE $2::uuid IS NOT NULL"
+    };
+    sqlx::query(sql)
+        .bind(ids.0)
+        .bind(ids.1)
+        .bind(reason)
+        .execute(pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            let db = e.as_database_error().expect("a database refusal");
+            assert_eq!(db.code().as_deref(), Some("22023"), "{db}");
+            db.message().to_string()
+        })
+}
+
+/// A merge and its undo take a code of their own list and refuse anything
+/// else, naming the codes, repeating nothing of what was given and changing
+/// nothing. Each code is taken, and it is what the merge record, the mark and
+/// both events hold. Mutation: either check removed, or its list exchanged for
+/// the other verb's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_and_its_undo_take_a_code(pool: PgPool) {
+    let (_a, ga) = fixture::seed_human_operator(&pool, "aw-code").await;
+    let s = public_author(&pool, "aw-code-pub", None, "Ada Invented").await;
+    let n = node(&pool, Some(ga), "A. Invented", "aw-code-1").await;
+    let (merges, undos) = (reasons(&pool, "merge").await, reasons(&pool, "undo").await);
+    assert!(!merges.is_empty() && !undos.is_empty());
+    assert!(merges.iter().all(|c| !undos.contains(c)));
+    let refused = |verb: &'static str, ids: (Uuid, Uuid), codes: Vec<String>, other: String| {
+        let pool = pool.clone();
+        async move {
+            let before = merge_rows(&pool).await;
+            let padded = format!(" {}", codes[0]);
+            for given in [
+                None,
+                Some(""),
+                Some("  "),
+                Some("as Bo Farrant told us"),
+                Some(&other),
+                Some(&padded),
+            ] {
+                let e = with_reason(&pool, verb, ids, given)
+                    .await
+                    .expect_err("not a code");
+                assert!(
+                    e.starts_with("AGM02: ") && e.contains(&codes.join(", ")),
+                    "{e}"
+                );
+                assert!(!e.contains("Farrant") && !e.contains(&other), "{e}");
+            }
+            assert_eq!(merge_rows(&pool).await, before, "nothing was changed");
+        }
+    };
+    for (i, code) in merges.iter().enumerate() {
+        refused("merge", (s, n), merges.clone(), undos[0].clone()).await;
+        with_reason(&pool, "merge", (s, n), Some(code))
+            .await
+            .expect("a merge code");
+        let m = live_merge(&pool, n).await;
+        refused("undo", (m, m), undos.clone(), merges[0].clone()).await;
+        let undo = &undos[i % undos.len()];
+        with_reason(&pool, "undo", (m, m), Some(undo))
+            .await
+            .expect("an undo code");
+        let held: (String, String, String) = sqlx::query_as(
+            "SELECT m.reason, m.revert_reason, k.reason FROM agent_merges m \
+               JOIN agent_kept_distinct k ON k.from_merge = m.id WHERE m.id = $1",
+        )
+        .bind(m)
+        .fetch_one(&pool)
+        .await
+        .expect("record");
+        assert_eq!(held, (code.clone(), undo.clone(), undo.clone()));
+        let merged = events(&pool, "author.merged").await;
+        let reverted = events(&pool, "author.merge_reverted").await;
+        assert_eq!(merged.last().expect("event")["reason"], json!(code));
+        assert_eq!(reverted.last().expect("event")["reason"], json!(undo));
+    }
+    // The undo codes the loop above did not reach.
+    for undo in undos.iter().skip(merges.len()) {
+        merge_named(&pool, s, n).await.expect("merge");
+        let m = live_merge(&pool, n).await;
+        with_reason(&pool, "undo", (m, m), Some(undo))
+            .await
+            .expect("an undo code");
+    }
+}
+
+/// The merge a publicize makes is recorded as `same_orcid`. The act's own
+/// reason is accepted whatever it says and stays in the act's event. Mutation:
+/// store the act's reason in the merge record.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_records_its_merge_by_code(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-actcode").await;
+    let s = public_author(&pool, "aw-actcode-pub", Some(ORCID), "Ada Invented").await;
+    let d = doc(&pool, a, ga, "aw-actcode-1", Some(ORCID), "Ada Invented").await;
+    let r = publicize(&pool, a, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node), ("merged".into(), None, Some(s)));
+    let reason: String = sqlx::query_scalar("SELECT reason FROM agent_merges")
+        .fetch_one(&pool)
+        .await
+        .expect("one merge");
+    assert_eq!(reason, "same_orcid");
+    assert!(reasons(&pool, "merge").await.contains(&reason));
+    let widened = events(&pool, "author.widened").await;
+    assert_eq!(widened.last().expect("event")["reason"], "open it up");
+}
+
+/// The relations of `n` that `s` holds as well, with the dates of each:
+/// (affiliation, a relation to a private claim, an authorship said of an
+/// organization).
+async fn dated_relations(
+    pool: &PgPool,
+    who: Uuid,
+    org: Uuid,
+    claim: Uuid,
+    from: &str,
+) -> Vec<Uuid> {
+    let mut ids = Vec::new();
+    for (to, kind, rel) in [
+        (org, "agent", "AFFILIATED_WITH"),
+        (claim, "claim", "related_to"),
+        (org, "agent", "authored"),
+    ] {
+        let dates = json!({"prov": "affiliation", "from": from});
+        ids.push(edge(pool, (who, "agent"), (to, kind), rel, dates).await);
+    }
+    ids
+}
+
+async fn in_force(pool: &PgPool, ids: &[Uuid]) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM edges WHERE id = ANY($1) AND valid_to IS NULL")
+        .bind(ids)
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+/// Two records of one author each name the same organization and the same
+/// claim, for different years. A person's merge keeps both of each in force on
+/// the survivor and closes the one repeated authorship; the undo puts every
+/// edge back as it was. Mutation: 476's `par` (any relation), or either half
+/// of 503's authorship test removed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_named_merge_closes_repeated_authorships_only(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-only").await;
+    let s = doc(&pool, a, ga, "aw-only-1", None, "Ada Invented").await;
+    let d = doc(&pool, a, ga, "aw-only-2", None, "A. Invented").await;
+    let org = organization(&pool, Some(ga), "wexcombe_institute").await;
+    authored(&pool, s.node, d.paper, a, None, "Ada Invented").await;
+    let mut kept = dated_relations(&pool, s.node, org, s.claim, "2001").await;
+    kept.extend(dated_relations(&pool, d.node, org, s.claim, "2014").await);
+    let before = edges_at(&pool, &[s.node, d.node]).await;
+
+    merge_named(&pool, s.node, d.node).await.expect("merge");
+    let merge = live_merge(&pool, d.node).await;
+    assert_eq!(in_force(&pool, &kept).await, 6, "both of each are in force");
+    let on_survivor: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM edges WHERE id = ANY($1) AND source_id = $2")
+            .bind(&kept)
+            .bind(s.node)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(on_survivor, 6);
+    let closed: Vec<String> = sqlx::query_scalar(
+        "SELECT e.relationship || ' ' || e.target_type FROM agent_merges m, \
+                jsonb_object_keys(m.closed_edges) k JOIN edges e ON e.id = k::uuid \
+          WHERE m.id = $1",
+    )
+    .bind(merge)
+    .fetch_all(&pool)
+    .await
+    .expect("closed");
+    assert_eq!(closed, ["authored paper"]);
+
+    let out = revert(&pool, merge).await.expect("revert");
+    assert_eq!(out["edges_reopened"], 1, "{out}");
+    assert_eq!(out["edges_left"], json!([]), "{out}");
+    assert_eq!(edges_at(&pool, &[s.node, d.node]).await, before);
+}
+
+/// The same for the merge a publicize makes: a relation that both records have
+/// to a claim that stays private is kept twice. Mutation: 476's `par`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_closes_repeated_authorships_only(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-onlyact").await;
+    let s = public_author(&pool, "aw-onlyact-pub", Some(ORCID), "Ada Invented").await;
+    let d = doc(&pool, a, ga, "aw-onlyact-1", Some(ORCID), "Ada Invented").await;
+    let private = fixture::seed_group_claim(&pool, a, ga, "stays private").await;
+    let mut kept = Vec::new();
+    for (who, year) in [(s, "2001"), (d.node, "2014")] {
+        let dates = json!({ "from": year });
+        let ends = ((who, "agent"), (private, "claim"));
+        kept.push(edge(&pool, ends.0, ends.1, "related_to", dates).await);
+    }
+    let r = publicize(&pool, a, &[d.claim]).await;
+    assert_eq!(outcome(&r, d.node), ("merged".into(), None, Some(s)));
+    assert_eq!(in_force(&pool, &kept).await, 2);
+}
+
+/// A merge recorded before 503 keeps its text and every row it closed when 503
+/// is applied, and is undone with a code: what it closed then is restored,
+/// other relations included. Mutation: a CHECK of the codes on `agent_merges`,
+/// NOT VALID as well.
+#[sqlx::test(migrations = false)]
+async fn a_merge_from_before_503_keeps_its_text_and_reverts(pool: PgPool) {
+    migrate(&pool, &up_to(476)).await;
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-old").await;
+    let s = doc(&pool, a, ga, "aw-old-1", None, "Ada Invented").await;
+    let d = doc(&pool, a, ga, "aw-old-2", None, "A. Invented").await;
+    let org = organization(&pool, Some(ga), "wexcombe_institute").await;
+    let mut both = dated_relations(&pool, s.node, org, s.claim, "2001").await;
+    both.extend(dated_relations(&pool, d.node, org, s.claim, "2014").await);
+    let before = edges_at(&pool, &[s.node, d.node]).await;
+    with_reason(&pool, "merge", (s.node, d.node), Some("as they told us"))
+        .await
+        .expect("476 takes a text");
+    assert_eq!(
+        in_force(&pool, &both).await,
+        3,
+        "CALIBRATION: 476 closes one of each"
+    );
+    let rows = merge_rows(&pool).await;
+
+    migrate(&pool, &up_to(i64::MAX)).await;
+    assert_eq!(merge_rows(&pool).await, rows);
+    let m = live_merge(&pool, d.node).await;
+    revert(&pool, m).await.expect("revert");
+    assert_eq!(edges_at(&pool, &[s.node, d.node]).await, before);
+    let reasons: (String, String) =
+        sqlx::query_as("SELECT reason, revert_reason FROM agent_merges WHERE id = $1")
+            .bind(m)
+            .fetch_one(&pool)
+            .await
+            .expect("record");
+    assert_eq!(
+        reasons,
+        ("as they told us".into(), "different_people".into())
+    );
+    // A person joins them again, which updates the mark.
+    merge_named(&pool, s.node, d.node).await.expect("again");
+}
+
+/// Run `sql` on its own connection; it must refuse with 55000 and `why`, and
+/// leave the catalog as it was.
+async fn refuses(pool: &PgPool, sql: &str, why: &str) {
+    let before = catalog(pool).await;
+    let mut conn = pool.acquire().await.expect("conn").detach();
+    let e = sqlx::raw_sql(sql)
+        .execute(&mut conn)
+        .await
+        .expect_err("a refusal");
+    let db = e.as_database_error().expect("a database refusal");
+    assert_eq!(db.code().as_deref(), Some("55000"), "{db}");
+    assert!(db.message().contains(why), "{why}: {db}");
+    drop(conn);
+    assert_eq!(catalog(pool).await, before);
+}
+
+/// 503's undo returns the catalog to what it was below 503, a second run
+/// changes nothing, and 476's undo refuses until it has run. Without 476's
+/// functions 503's undo refuses and creates none. Mutation: a character of a
+/// restored body edited, the DROP or the check in either undo removed.
+#[sqlx::test(migrations = false)]
+async fn the_503_undo_returns_the_catalog_below_503(pool: PgPool) {
+    migrate(&pool, &up_to(476)).await;
+    let before = catalog(&pool).await;
+    at_503(&pool).await;
+    assert_eq!(
+        catalog(&pool).await.difference(&before).count(),
+        5,
+        "CALIBRATION: four functions re-stated and one new"
+    );
+    let undo_476 = repo_file("docs/runbooks/476-undo.sql");
+    refuses(
+        &pool,
+        &undo_476,
+        "Run 503-undo.sql first; nothing was changed",
+    )
+    .await;
+    let undo = repo_file(UNDO_503);
+    for run in ["first", "second"] {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
+        assert_eq!(
+            catalog(&pool)
+                .await
+                .symmetric_difference(&before)
+                .collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "after the {run} run the catalog is exactly the one below 503"
+        );
+    }
+    at_503(&pool).await;
+    sqlx::raw_sql(&undo).execute(&pool).await.expect("again");
+    sqlx::raw_sql(&undo_476)
+        .execute(&pool)
+        .await
+        .expect("then 476's undo applies");
+    refuses(&pool, &undo, "Nothing was changed").await;
+}
+
+/// 503 and its undo change nothing over a body they do not know.
+#[sqlx::test(migrations = false)]
+async fn migration_503_and_its_undo_refuse_a_later_body(pool: PgPool) {
+    migrate(&pool, &up_to(476)).await;
+    let other = "CREATE OR REPLACE FUNCTION public.epigraph_merge_authors( \
+                     p_canonical uuid, p_duplicate uuid, p_reason text) RETURNS uuid \
+                 LANGUAGE sql AS 'SELECT p_canonical'";
+    let migration = format!("BEGIN; {}", repo_file(MIGRATION_503));
+    sqlx::raw_sql(other).execute(&pool).await.expect("another");
+    refuses(
+        &pool,
+        &migration,
+        "epigraph_merge_authors(uuid, uuid, text)",
+    )
+    .await;
+    refuses(
+        &pool,
+        &repo_file(UNDO_503),
+        "epigraph_merge_authors(uuid, uuid, text)",
+    )
+    .await;
 }

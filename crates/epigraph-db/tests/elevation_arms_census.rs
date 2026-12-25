@@ -779,7 +779,16 @@ async fn disarm(conn: &mut sqlx::PgConnection) {
 /// 370 re-states two of 354's bodies, so its undo runs first; the later
 /// re-statements' undos run before that, newest first.
 async fn restore_126_tables(pool: &PgPool) {
-    // 476 re-states 406's paper step, so its undo runs first of all.
+    // 503 re-states 476's merge functions, so its undo runs first of all.
+    let undo_503 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/503-undo.sql"),
+    )
+    .expect("503-undo.sql");
+    sqlx::raw_sql(&undo_503)
+        .execute(pool)
+        .await
+        .expect("the 503 undo applies at head");
+    // 476 re-states 406's paper step, so its undo runs next.
     let undo_476 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/476-undo.sql"),
     )

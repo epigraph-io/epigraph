@@ -279,7 +279,7 @@ async fn card(
 
 async fn revert_merge_of(pool: &PgPool, node: Uuid) {
     let _: Value = sqlx::query_scalar(
-        "SELECT public.epigraph_revert_agent_merge(id, 'two people') FROM agent_merges \
+        "SELECT public.epigraph_revert_agent_merge(id, 'different_people') FROM agent_merges \
           WHERE merged_agent_id = $1 AND reverted_at IS NULL",
     )
     .bind(node)

@@ -285,7 +285,15 @@ the authors, in one transaction. The authors considered are the source groups' n
   a fresh node. `find_agent` leaves the merged row out; `get_agent` and `GET /api/v1/agents/:id`
   answer its id with the node it was merged into, for a caller who may read both, and as an
   unknown id for anyone else who cannot read the merged row.
-* `epigraph_revert_agent_merge(merge id, reason)`, maintenance only, puts every recorded row back.
+* An authorship of a claim or a document that both nodes had is closed on the merged side, unless
+  the two differ in what they say (`replaces_author`, a pending countersignature). Every other
+  relation, such as an affiliation, is kept beside the one it resembles, since the two may differ
+  in their dates (migration 503). An edge between the two nodes is retired. The merge's record
+  lists what it closed, and the revert restores exactly that.
+* The reason of a merge and of a revert is a code (`epigraph_author_merge_reasons`, migration
+  503), so the merge's record and the security log hold no free text about a person. A merge made
+  by an act is `same_orcid`. Merges of papers (406) and the acts themselves still take a text.
+* `epigraph_revert_agent_merge(merge id, code)`, maintenance only, puts every recorded row back.
   Edges written to the surviving node after the merge stay with it. If the group has ingested the
   same author again since, the newer node keeps the identity and the reverted one returns without
   it (`identity_not_restored`). An ingest record that changed since the merge gets back only what
@@ -297,7 +305,7 @@ the authors, in one transaction. The authors considered are the source groups' n
   the revert stays merged and is listed (`newer_still_merged`). A re-ingest of a document that
   already lists an author with that ORCID keeps that author.
 * A person merges two nodes by naming both, also a kept-distinct pair:
-  `epigraph-operator merge-authors --canonical <id> --duplicate <id> --reason <text>`, a dry run
+  `epigraph-operator merge-authors --canonical <id> --duplicate <id> --reason <code>`, a dry run
   unless `--apply` is given. It is refused if an edge would become readable to someone new.
   Reverting it marks the pair again.
 

@@ -199,3 +199,19 @@ async fn merge_authors_previews_applies_and_refuses(pool: PgPool) {
         .await
         .expect("drop role");
 }
+
+/// The verb's reasons, and those of the undo it prints, are the definers'.
+/// Mutation: a code added, removed or moved in either list.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reasons_are_the_definers(pool: PgPool) {
+    use epigraph_cli::operator::merge_authors::{REASONS, UNDO_REASONS};
+    for (verb, here) in [("merge", &REASONS[..]), ("undo", &UNDO_REASONS[..])] {
+        let sql: Vec<String> =
+            sqlx::query_scalar("SELECT unnest(public.epigraph_author_merge_reasons($1))")
+                .bind(verb)
+                .fetch_all(&pool)
+                .await
+                .expect("reasons");
+        assert_eq!(sql, here, "{verb}");
+    }
+}

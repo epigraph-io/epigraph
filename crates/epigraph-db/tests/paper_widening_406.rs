@@ -1118,8 +1118,9 @@ async fn the_406_undo_returns_the_catalog_below_406(pool: PgPool) {
 async fn the_406_undo_refuses_while_a_merge_is_live(pool: PgPool) {
     let m = seed_private_copy_of_a_public_document(&pool).await;
     publicize(&pool, m.a, &[m.x]).await;
-    // 475 re-states 406's follower, so its undo runs first, and 476's before it.
-    for undo in ["476", "475"] {
+    // 475 re-states 406's follower, so its undo runs first, 476's before it, and
+    // 503's before that.
+    for undo in ["503", "476", "475"] {
         sqlx::raw_sql(&repo_file(&format!("docs/runbooks/{undo}-undo.sql")))
             .execute(&pool)
             .await
