@@ -327,3 +327,63 @@ async fn a_pr_ingest_without_the_orchestrator_key_stops_at_the_unsigned_pr_node(
     assert_eq!(nodes(&pool, "pr").await, vec![]);
     assert_eq!(nodes(&pool, "commit").await, vec![]);
 }
+
+/// Backlog 010b9007: a commit cites the claims its `Refs:` line names, and only
+/// those the caller may read. An id of another group's private claim, whole or
+/// short, is left out as an id of nothing is; the run completes, and a second
+/// one adds nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refs_line_cites_only_claims_the_caller_may_read(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (stranger, strangers) = fixture::seed_human_operator(&pool, "stranger").await;
+    let hidden = fixture::seed_group_claim(&pool, stranger, strangers, "theirs").await;
+    let hidden_too = fixture::seed_group_claim(&pool, stranger, strangers, "theirs too").await;
+    let public = fixture::seed_public_claim(&pool, stranger, "a public ruling").await;
+    let short = |id: Uuid| id.to_string()[..8].to_string();
+    std::fs::write(fx.repo.0.join("d.txt"), "d").unwrap();
+    fx.repo.git(&["add", "d.txt"]);
+    fx.repo.git(&[
+        "commit",
+        "-q",
+        "--author",
+        &format!("Second Author <{SECOND_AUTHOR}>"),
+        "-m",
+        &format!(
+            "fix(cli): fourth change\n\nRefs: backlog {}, {public}, {hidden}, {}, {}, #12\n\n\
+             Co-Authored-By: Someone <someone@example.com>",
+            short(fx.resolved),
+            short(hidden_too),
+            Uuid::new_v4(),
+        ),
+    ]);
+
+    let cites = |pool: PgPool| async move {
+        sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT source_id, target_id FROM edges WHERE relationship = 'cites'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read the cites edges")
+    };
+    let (endpoint, token) = serve(&pool, &fx).await;
+    for run in ["first", "second"] {
+        let args = Args {
+            rev_range: Some("HEAD~1..HEAD".into()),
+            pr_body: None,
+            ..fx.args(endpoint.clone(), token.clone())
+        };
+        run_pr_ingest(&args)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} run completes: {e}"));
+        let commits = nodes(&pool, "commit").await;
+        assert_eq!(commits.len(), 1, "{run}: {commits:?}");
+        let commit = commits[0].0;
+        let edges = cites(pool.clone()).await;
+        assert_eq!(edges.len(), 2, "{run}: no edge twice: {edges:?}");
+        assert_eq!(
+            edges.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([(commit, fx.resolved), (commit, public)]),
+            "{run}"
+        );
+    }
+}
