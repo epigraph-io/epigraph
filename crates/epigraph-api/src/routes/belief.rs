@@ -274,8 +274,8 @@ pub(crate) async fn create_edge_under_savepoint(
     })
 }
 
-/// A scoped belief `submit_evidence` derives after its commit (step 17) and
-/// writes on a stamped transaction (step 20).
+/// A scoped belief `submit_evidence` derives and writes after its commit
+/// (step 17, [`write_scoped_beliefs`]).
 #[cfg(feature = "db")]
 struct ScopedBeliefWrite {
     scope_type: &'static str,
@@ -295,8 +295,7 @@ struct ScopedBeliefWrite {
 /// (ruling R-22: those whose every source is at least as widely readable as
 /// the claim), folded by
 /// the engine's owner-aware rule (ruling R-36: sibling agents of one human
-/// are reduced cautiously, never multiplied). `None` when no row is left or
-/// the fold fails (best-effort, as before).
+/// are reduced cautiously, never multiplied). `None` when no row is left.
 ///
 /// Stored-row semantics (changed with R-22 / R-36): `mass_on_empty` and
 /// `conflict_k` are both the conflict the WHOLE fold saw (every step,
@@ -319,7 +318,7 @@ async fn scoped_belief_write(
     conflict_threshold: f64,
     scope_type: &'static str,
     scope_id: Uuid,
-) -> Option<ScopedBeliefWrite> {
+) -> Result<Option<ScopedBeliefWrite>, String> {
     let fold = epigraph_engine::scoped_belief::fold_scope_rows(
         conn,
         viewer,
@@ -328,10 +327,8 @@ async fn scoped_belief_write(
         rows,
         conflict_threshold,
     )
-    .await
-    .map_err(|e| tracing::warn!("submit_evidence: {scope_type} scope: {e}"))
-    .ok()??;
-    Some(ScopedBeliefWrite {
+    .await?;
+    Ok(fold.map(|fold| ScopedBeliefWrite {
         scope_type,
         scope_id,
         belief: fold.belief,
@@ -341,7 +338,225 @@ async fn scoped_belief_write(
         conflict_k: fold.conflict_k,
         strategy: fold.strategy,
         pignistic_prob: fold.pignistic_prob,
-    })
+    }))
+}
+
+/// What a community's stored belief on `(claim_id, frame_id)` is: its mass
+/// override for the frame when it has a usable one, else the fold of its
+/// `members`' BBAs.
+#[cfg(feature = "db")]
+#[allow(clippy::too_many_arguments)]
+async fn community_belief_write(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    ds_frame: &epigraph_ds::FrameOfDiscernment,
+    h_idx: Option<i32>,
+    claim_id: Uuid,
+    frame_id: Uuid,
+    community_id: Uuid,
+    members: &[Uuid],
+    conflict_threshold: f64,
+) -> Result<Option<ScopedBeliefWrite>, String> {
+    let community = epigraph_db::CommunityRepository::get_by_id(&mut *conn, viewer, community_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let overriding = community
+        .and_then(|c| c.mass_override)
+        .and_then(|o| o.get(frame_id.to_string()).cloned())
+        .and_then(|masses| {
+            epigraph_ds::MassFunction::from_json_masses(ds_frame.clone(), &masses).ok()
+        });
+    if let Some(mass) = overriding {
+        let (belief, plausibility, pignistic_prob, mass_on_missing) =
+            compute_hypothesis_belief(&mass, ds_frame, h_idx);
+        return Ok(Some(ScopedBeliefWrite {
+            scope_type: "community",
+            scope_id: community_id,
+            belief,
+            plausibility,
+            mass_on_empty: mass.mass_of_empty(),
+            mass_on_missing,
+            conflict_k: None,
+            strategy: Some("override".to_string()),
+            pignistic_prob,
+        }));
+    }
+    let rows = epigraph_db::MassFunctionRepository::get_for_claim_frame_perspectives(
+        &mut *conn, viewer, claim_id, frame_id, members,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    scoped_belief_write(
+        conn,
+        viewer,
+        ds_frame,
+        h_idx,
+        rows,
+        conflict_threshold,
+        "community",
+        community_id,
+    )
+    .await
+}
+
+/// `submit_evidence` step 17: fold and store the claim's belief in the scope
+/// of `perspective_id` and of each community it belongs to, on one stamped
+/// transaction that first LOCKS what the folds read: the claim (a submission
+/// through this route and the `retract_bba` / `unretract_bba` routes and tools
+/// take that lock before they write a BBA; a writer that does not is not held
+/// off) and the communities' memberships. So a row stored here never folds a
+/// BBA those acts had retracted, or a member that was removed, before the row
+/// was committed; and such an act that comes after waits, then clears the row
+/// it finds.
+///
+/// A scope with nothing left to fold loses its stored row, unless that row is
+/// a community's mass override.
+///
+/// Best-effort, after the submission's commit: a refusal is logged, each scope
+/// has its own SAVEPOINT, and nothing here fails the request. Never on the raw
+/// pool, where FORCE'd row security refuses the writes without an error.
+#[cfg(feature = "db")]
+#[allow(clippy::too_many_arguments)]
+async fn write_scoped_beliefs(
+    state: &AppState,
+    viewer: &epigraph_db::visibility::Viewer,
+    ds_frame: &epigraph_ds::FrameOfDiscernment,
+    h_idx: Option<i32>,
+    claim_id: Uuid,
+    frame_id: Uuid,
+    perspective_id: Uuid,
+    conflict_threshold: f64,
+) {
+    use sqlx::Acquire as _;
+    let mut tx = match state
+        .write_as(viewer, "submit_evidence.scoped_beliefs")
+        .await
+    {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::warn!("submit_evidence: no stamped transaction for the scoped beliefs: {e:?}");
+            return;
+        }
+    };
+    match epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, claim_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                "submit_evidence: the claim is no longer readable; no scoped belief written"
+            );
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("submit_evidence: no claim lock for the scoped beliefs: {e}");
+            return;
+        }
+    }
+    let communities = match epigraph_db::CommunityRepository::lock_communities_of_perspective(
+        &mut tx,
+        perspective_id,
+    )
+    .await
+    {
+        Ok(communities) => communities,
+        Err(e) => {
+            tracing::warn!("submit_evidence: no membership lock for the scoped beliefs: {e}");
+            return;
+        }
+    };
+
+    // `None` is the submitting perspective's own scope.
+    let scopes = std::iter::once(None).chain(communities.iter().map(Some));
+    for community in scopes {
+        let mut sp = match tx.begin().await {
+            Ok(sp) => sp,
+            Err(e) => {
+                tracing::warn!("submit_evidence: no savepoint for a scoped belief: {e}");
+                break;
+            }
+        };
+        let stored: Result<(), String> = async {
+            let write = match community {
+                None => {
+                    // Only the BBAs of this perspective.
+                    let rows =
+                        epigraph_db::MassFunctionRepository::get_for_claim_frame_perspective(
+                            &mut *sp,
+                            viewer,
+                            claim_id,
+                            frame_id,
+                            perspective_id,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    scoped_belief_write(
+                        &mut sp,
+                        viewer,
+                        ds_frame,
+                        h_idx,
+                        rows,
+                        conflict_threshold,
+                        "perspective",
+                        perspective_id,
+                    )
+                    .await?
+                }
+                Some((community_id, members)) => {
+                    community_belief_write(
+                        &mut sp,
+                        viewer,
+                        ds_frame,
+                        h_idx,
+                        claim_id,
+                        frame_id,
+                        *community_id,
+                        members,
+                        conflict_threshold,
+                    )
+                    .await?
+                }
+            };
+            let Some(w) = write else {
+                // Nothing left to fold: a row stored before folds BBAs that no
+                // longer count.
+                let (scope_type, scope_id) = match community {
+                    None => ("perspective", perspective_id),
+                    Some((community_id, _)) => ("community", *community_id),
+                };
+                return epigraph_db::ScopedBeliefRepository::delete_fold(
+                    &mut *sp, frame_id, claim_id, scope_type, scope_id,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            };
+            epigraph_db::ScopedBeliefRepository::upsert(
+                &mut *sp,
+                frame_id,
+                claim_id,
+                w.scope_type,
+                Some(w.scope_id),
+                w.belief,
+                w.plausibility,
+                w.mass_on_empty,
+                w.mass_on_missing,
+                w.conflict_k,
+                w.strategy.as_deref(),
+                Some(w.pignistic_prob),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        }
+        .await;
+        if finish_savepoint(sp, stored, "scoped belief").await.is_err() {
+            break;
+        }
+    }
+    if let Err(e) = tx.commit().await {
+        tracing::warn!("submit_evidence: scoped beliefs not committed: {e}");
+    }
 }
 
 /// Close a best-effort write's SAVEPOINT: release it when the write landed,
@@ -353,7 +568,7 @@ async fn scoped_belief_write(
 #[cfg(feature = "db")]
 async fn finish_savepoint<T>(
     sp: sqlx::Transaction<'_, sqlx::Postgres>,
-    result: Result<T, epigraph_db::DbError>,
+    result: Result<T, impl std::fmt::Display>,
     what: &str,
 ) -> Result<(), sqlx::Error> {
     let closed = match result {
@@ -1648,11 +1863,11 @@ pub async fn submit_evidence(
     //    caller's writer group.
     //
     //    The derived rows computed after the commit (the perspective and
-    //    community scoped beliefs, the divergence record) are written on a
-    //    SECOND stamped transaction in step 20, never on the raw pool, and only
-    //    AFTER this one commits: once the recompute has updated the `claims`
-    //    row on `tx`, a write that touches that row on another connection
-    //    would wait on this transaction forever.
+    //    community scoped beliefs in step 17, the divergence record in step
+    //    20) are written on stamped transactions of their own, never on the
+    //    raw pool, and only AFTER this one commits: once the recompute has
+    //    updated the `claims` row on `tx`, a write that touches that row on
+    //    another connection would wait on this transaction forever.
     let mut tx = state.write_as(&viewer, "submit_evidence").await?;
 
     // 5a''. One writer of this claim's belief at a time, from before the reads
@@ -2216,134 +2431,21 @@ pub async fn submit_evidence(
         }
     }
 
-    // 17. Compute perspective-scoped and community-scoped beliefs.
-    //     The BBAs are read as the caller (an unstamped read sees no group
-    //     row), and the scoped beliefs are collected here and written in step
-    //     20 on a stamped transaction, never on the raw pool: there, FORCE'd
-    //     row security refused them without an error.
-    let mut scoped_beliefs: Vec<ScopedBeliefWrite> = Vec::new();
-    let mut scoped_read = match request.perspective_id {
-        Some(_) => match state.read_as(&viewer).await {
-            Ok(read) => Some(read),
-            Err(e) => {
-                tracing::warn!("submit_evidence: no stamped read for the scoped beliefs: {e}");
-                None
-            }
-        },
-        None => None,
-    };
-    if let (Some(perspective_id), Some(read)) = (request.perspective_id, scoped_read.as_mut()) {
-        // Perspective scope: combine only BBAs from this perspective
-        let perspective_rows =
-            epigraph_db::MassFunctionRepository::get_for_claim_frame_perspective(
-                &mut **read,
-                &viewer,
-                request.claim_id,
-                frame_id,
-                perspective_id,
-            )
-            .await
-            .unwrap_or_default();
-        if let Some(write) = scoped_belief_write(
-            read,
+    // 17. Compute and store the perspective-scoped and community-scoped
+    //     beliefs, read and written under one set of locks.
+    if let Some(perspective_id) = request.perspective_id {
+        write_scoped_beliefs(
+            &state,
             &viewer,
             &ds_frame,
             h_idx,
-            perspective_rows,
-            request.conflict_threshold,
-            "perspective",
+            request.claim_id,
+            frame_id,
             perspective_id,
+            request.conflict_threshold,
         )
-        .await
-        {
-            scoped_beliefs.push(write);
-        }
-
-        // Community scope: for each community this perspective belongs to
-        if let Ok(community_ids) =
-            epigraph_db::CommunityRepository::communities_for_perspective(pool, perspective_id)
-                .await
-        {
-            for community_id in community_ids {
-                // Check for community mass_override before combining member BBAs
-                let use_override = if let Ok(Some(comm)) =
-                    epigraph_db::CommunityRepository::get_by_id(&mut **read, &viewer, community_id)
-                        .await
-                {
-                    if let Some(ref overrides) = comm.mass_override {
-                        // Look up override for this specific frame
-                        let frame_key = frame_id.to_string();
-                        if let Some(frame_masses) = overrides.get(&frame_key) {
-                            if let Ok(override_mf) =
-                                MassFunction::from_json_masses(ds_frame.clone(), frame_masses)
-                            {
-                                let (o_bel, o_pl, o_betp, o_m_missing) =
-                                    compute_hypothesis_belief(&override_mf, &ds_frame, h_idx);
-                                let o_m_empty = override_mf.mass_of_empty();
-
-                                scoped_beliefs.push(ScopedBeliefWrite {
-                                    scope_type: "community",
-                                    scope_id: community_id,
-                                    belief: o_bel,
-                                    plausibility: o_pl,
-                                    mass_on_empty: o_m_empty,
-                                    mass_on_missing: o_m_missing,
-                                    conflict_k: None,
-                                    strategy: Some("override".to_string()),
-                                    pignistic_prob: o_betp,
-                                });
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                if use_override {
-                    continue;
-                }
-
-                if let Ok(member_ids) =
-                    epigraph_db::CommunityRepository::member_perspective_ids(pool, community_id)
-                        .await
-                {
-                    let community_rows =
-                        epigraph_db::MassFunctionRepository::get_for_claim_frame_perspectives(
-                            &mut **read,
-                            &viewer,
-                            request.claim_id,
-                            frame_id,
-                            &member_ids,
-                        )
-                        .await
-                        .unwrap_or_default();
-                    if let Some(write) = scoped_belief_write(
-                        read,
-                        &viewer,
-                        &ds_frame,
-                        h_idx,
-                        community_rows,
-                        request.conflict_threshold,
-                        "community",
-                        community_id,
-                    )
-                    .await
-                    {
-                        scoped_beliefs.push(write);
-                    }
-                }
-            }
-        }
+        .await;
     }
-
-    drop(scoped_read);
 
     // 17b. Emit evidence.submitted event
     record_event(
@@ -2515,14 +2617,12 @@ pub async fn submit_evidence(
 
     let bayesian_posterior = beta_update.posterior;
 
-    // 20. Compute and store DS vs Bayesian divergence (using live Beta posterior)
-    //     and step 17's scoped beliefs: derived rows, best-effort, on ONE
-    //     stamped transaction after the main COMMIT, each under a SAVEPOINT so
-    //     one refusal does not discard the others. On the raw pool, FORCE'd row
-    //     security refused every one of them without an error. Nothing here may
-    //     fail the request: the submission is already committed.
+    // 20. Compute and store DS vs Bayesian divergence (using live Beta
+    //     posterior): a derived row, best-effort, on a stamped transaction
+    //     after the main COMMIT. On the raw pool, FORCE'd row security refused
+    //     it without an error. Nothing here may fail the request: the
+    //     submission is already committed.
     {
-        use sqlx::Acquire as _;
         let kl =
             epigraph_engine::ds_divergence::kl_divergence_bernoulli(final_betp, bayesian_posterior);
 
@@ -2531,35 +2631,6 @@ pub async fn submit_evidence(
             .await
         {
             Ok(mut side) => {
-                for w in &scoped_beliefs {
-                    let mut sp = match side.begin().await {
-                        Ok(sp) => sp,
-                        Err(e) => {
-                            tracing::warn!(
-                                "submit_evidence: no savepoint for a scoped belief: {e}"
-                            );
-                            break;
-                        }
-                    };
-                    let stored = epigraph_db::ScopedBeliefRepository::upsert(
-                        &mut *sp,
-                        frame_id,
-                        request.claim_id,
-                        w.scope_type,
-                        Some(w.scope_id),
-                        w.belief,
-                        w.plausibility,
-                        w.mass_on_empty,
-                        w.mass_on_missing,
-                        w.conflict_k,
-                        w.strategy.as_deref(),
-                        Some(w.pignistic_prob),
-                    )
-                    .await;
-                    if finish_savepoint(sp, stored, "scoped belief").await.is_err() {
-                        break;
-                    }
-                }
                 // Best-effort: a refusal is logged and rolled back to its own
                 // savepoint, and nothing here fails the request.
                 let _ = epigraph_engine::ds_divergence::record_divergence(

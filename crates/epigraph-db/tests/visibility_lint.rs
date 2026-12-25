@@ -4350,6 +4350,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          404's queued recompute and the read-back that refuses a write which queued nothing \
          share ONE transaction. No viewer filter to splice.",
     ),
+    (
+        "community.rs",
+        "lock_communities_of_perspective",
+        "The communities of one perspective with their member perspectives, locked for the \
+         caller's transaction. Reads and locks `community_members` (no RLS, no tenancy columns: \
+         ids only) and locks `groups` rows by id, which FORCE'd row security filters; nothing \
+         reaches a response. `submit_evidence` folds each community's belief from these ids, \
+         and reads the BBAs themselves through its viewer.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it
@@ -5378,23 +5387,19 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "scoped_belief.rs",
-        "clear_community_folds_of_member",
-        "DELETE of one community's stored `ds_combined_beliefs` folds on the keys where a \
-         removed member perspective holds a live BBA, with a count of the matching rows the \
-         session can see. A cache cleanup the membership removal runs on the caller's stamped \
-         transaction; its control is the table's FORCE'd RLS (077 tenancy, 115 owner-scoped \
-         DELETE, 126 elevated refusal) against that transaction's GUCs, so it deletes only rows \
-         the caller may write and reports the rest as left. Pinned on the application role by \
-         `epigraph-api/tests/community_membership_scope_test.rs`.",
-    ),
-    (
-        "scoped_belief.rs",
         "delete_folds_of_claim",
         "DELETE of one claim's stored `ds_combined_beliefs` folds, returning a count. Its control \
          is the table's FORCE'd RLS (077 tenancy, 115 owner-scoped DELETE, 126 elevated refusal) \
          against the connection's GUCs. The one caller is the replay of a widening act, on the \
          maintenance connection. Pinned by `epigraph-mcp/tests/\
          claim_visibility_cascade_app_role.rs`.",
+    ),
+    (
+        "scoped_belief.rs",
+        "delete_fold",
+        "DELETE of one `(frame, claim, scope)` fold in `ds_combined_beliefs`, never an override. \
+         Its control is the table's FORCE'd RLS, as for `delete_folds_of_claim`. The one caller \
+         is `submit_evidence`'s step 17, on its stamped transaction under the claim's lock.",
     ),
     (
         "divergence.rs",

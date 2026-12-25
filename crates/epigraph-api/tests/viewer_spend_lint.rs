@@ -419,8 +419,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // gated (the claim is read through the viewer on the write transaction
     // first); the reads are the gated claim's own columns, its agent's
     // properties (agents), neighbour truth values for ids that came from
-    // viewer-filtered edges, and best-effort derived rows (community scope,
-    // silence alarm) that reach no response field. narrows: the source count
+    // viewer-filtered edges, and best-effort derived rows (the silence
+    // alarm) that reach no response field. narrows: the source count
     // keeps only the cache-admissible rows of `get_for_claim_frame`, read
     // through the viewer just before it. write (backlog 8fcc36a0): the
     // submission's events INSERT into `events` (no tenancy columns, no row
@@ -431,12 +431,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "belief.rs",
         "submit_evidence",
         &[
-            "CommunityRepository::communities_for_perspective",
-            "CommunityRepository::member_perspective_ids",
             "ConflictDensityRepository::for_frames",
             "EventRepository::publish_or_log_conn",
             "MassFunctionRepository::store_with_perspective",
-            "ScopedBeliefRepository::upsert",
             "ScopedBeliefRepository::upsert",
             "create_edge_under_savepoint",
             "create_edge_under_savepoint",
@@ -459,6 +456,20 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "sqlx::query_as(SELECT).fetch_optional",
             "sqlx::query_as(SELECT).fetch_optional",
             "sqlx::query_scalar(SELECT).fetch_optional",
+        ],
+    ),
+    // gated: the claim is locked through the viewer first, and every BBA and
+    // community the folds read takes the viewer. The membership lock reads
+    // `community_members` (no row security: ids only, none returned); the
+    // write is each scope's fold, or the delete of one that has nothing left to
+    // fold, on the stamped transaction.
+    (
+        "belief.rs",
+        "write_scoped_beliefs",
+        &[
+            "CommunityRepository::lock_communities_of_perspective",
+            "ScopedBeliefRepository::delete_fold",
+            "ScopedBeliefRepository::upsert",
         ],
     ),
     // gated (`ChallengeRepository::admission_of`) then write.
@@ -597,17 +608,10 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_signed_conn",
         ],
     ),
-    // ... and, when the removal applied, the delete of the community's stale
-    // stored scoped beliefs on the SAME stamped transaction
-    // (`clear_stale_community_folds`, backlog 8d720490): FORCE'd row security
-    // against that transaction's GUCs limits it to rows the caller may write.
     (
         "community.rs",
         "remove_member",
-        &[
-            "CommunityRepository::remove_member",
-            "clear_stale_community_folds",
-        ],
+        &["CommunityRepository::remove_member"],
     ),
     // narrows: an `apply` run keeps the cache-admissible rows of the BBAs it
     // read through the viewer (`get_for_claims`); a read-only run filters them
