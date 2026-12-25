@@ -609,10 +609,13 @@ async fn the_overview_gives_up_at_its_time_bound_and_restores_the_connection(poo
         epigraph_db::SourceOverviewRepository::page_bounded(
             &mut read,
             &viewer,
-            Some(t),
-            None,
-            None,
-            50,
+            &epigraph_db::SourceQuery {
+                scope: epigraph_db::SourceScope::Theme(t),
+                kind: None,
+                after: None,
+                limit: 50,
+                people: true,
+            },
             std::time::Duration::from_millis(300),
         ),
     )
@@ -644,10 +647,13 @@ async fn the_overview_gives_up_at_its_time_bound_and_restores_the_connection(poo
     let page = epigraph_db::SourceOverviewRepository::page_bounded(
         &mut read,
         &viewer,
-        Some(t),
-        None,
-        None,
-        50,
+        &epigraph_db::SourceQuery {
+            scope: epigraph_db::SourceScope::Theme(t),
+            kind: None,
+            after: None,
+            limit: 50,
+            people: true,
+        },
         epigraph_db::SOURCES_OVERVIEW_STATEMENT_TIMEOUT,
     )
     .await
@@ -712,5 +718,83 @@ async fn the_viewer_scoped_reads_are_not_cacheable_across_callers(pool: PgPool) 
             Some("Authorization"),
             "{uri}"
         );
+    }
+}
+
+/// `include_people=true` names, on each agent entry of a theme, the human the
+/// agent was bound to when it filed: the same person the claim's own
+/// `authored_by.human` names. An agent bound to nobody when it filed, and a
+/// registered human's own entry, list nobody. The parameter needs a theme, and
+/// without it the entry has no `people` key.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_people_behind_an_agent_are_the_claims_own_humans(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (reader, _) = agent(&pool, "reader-fixture").await;
+    let (operator, operator_group) = agent(&pool, "Operator Fixture").await;
+    viewer_fixture::make_human_operator(&pool, operator).await;
+    let (bot, _) = agent(&pool, "bot-fixture").await;
+    let (early, _) = agent(&pool, "early-fixture").await;
+    for a in [bot, early] {
+        sqlx::query(
+            "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(a)
+        .bind(operator)
+        .bind(operator_group)
+        .execute(&pool)
+        .await
+        .expect("bind the agent");
+    }
+    let t = theme(&pool, "people-theme").await;
+    let b1 = viewer_fixture::seed_public_claim(&pool, bot, "bot claim one").await;
+    let b2 = viewer_fixture::seed_public_claim(&pool, bot, "bot claim two").await;
+    let e1 = viewer_fixture::seed_public_claim(&pool, early, "filed before the binding").await;
+    let o1 = viewer_fixture::seed_public_claim(&pool, operator, "the person's own claim").await;
+    for c in [b1, b2, e1, o1] {
+        set_theme(&pool, c, t).await;
+    }
+    sqlx::query("UPDATE claims SET created_at = now() - interval '30 days' WHERE id = $1")
+        .bind(e1)
+        .execute(&pool)
+        .await
+        .expect("backdate");
+
+    let token = common::mint_token_with_agent(&["claims:read"], reader);
+    let resp = create_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/claims/{b1}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let claim: Value = serde_json::from_slice(&bytes).expect("json");
+    let human = claim["authored_by"]["human"].clone();
+    assert_eq!(human["id"], json!(operator), "CALIBRATION: {claim}");
+
+    let list = sources(&state, reader, &format!("theme_id={t}&include_people=true")).await;
+    let of = |id: Uuid| entry(&list, "agent", "id", &json!(id)).expect("listed");
+    assert_eq!(of(bot)["claim_count"], json!(2));
+    assert_eq!(of(bot)["people"], json!([human]), "{list:?}");
+    assert_eq!(of(bot)["people_truncated"], json!(false));
+    assert_eq!(of(early)["people"], json!([]), "bound after it filed");
+    assert_eq!(
+        of(operator)["people"],
+        json!([]),
+        "a person is not behind themself"
+    );
+
+    let plain = sources(&state, reader, &format!("theme_id={t}")).await;
+    assert!(plain.iter().all(|s| s.get("people").is_none()), "{plain:?}");
+    for bad in [
+        "include_people=true".to_string(),
+        format!("theme_id={t}&include_people=1"),
+    ] {
+        let (status, body) = get(&state, reader, &bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
     }
 }
