@@ -7671,29 +7671,110 @@ mod definer_register_tests {
         );
     }
 
-    /// Every registered signature resolves to a migration that creates a
-    /// function of its name, so an absent one can be held against the ledger;
-    /// no entry of the override table is stale.
+    /// The argument types of a function, from the text between the parentheses of
+    /// its `CREATE FUNCTION` or of a registered signature: names, modes and
+    /// defaults dropped, `OUT` arguments left out, and one spelling per type.
+    fn argument_types(args: &str) -> Vec<String> {
+        let mut parts = vec![String::new()];
+        let (mut depth, mut quoted) = (0, false);
+        for c in args.chars() {
+            match c {
+                '\'' => quoted = !quoted,
+                '(' | '[' if !quoted => depth += 1,
+                ')' | ']' if !quoted => depth -= 1,
+                ',' if !quoted && depth == 0 => {
+                    parts.push(String::new());
+                    continue;
+                }
+                _ => {}
+            }
+            parts.last_mut().expect("never empty").push(c);
+        }
+        let mut types = Vec::new();
+        for part in &parts {
+            let mut arg = part.trim();
+            for default in [" default ", ":=", "="] {
+                arg = arg.split(default).next().expect("a first piece").trim();
+            }
+            if arg.is_empty() || arg.starts_with("out ") {
+                continue;
+            }
+            for mode in ["in ", "variadic "] {
+                arg = arg.strip_prefix(mode).unwrap_or(arg);
+            }
+            let two_word_type = ["timestamp with", "double precision"]
+                .iter()
+                .any(|t| arg.starts_with(t));
+            if !two_word_type {
+                arg = arg.split_once(' ').map_or(arg, |(_name, ty)| ty);
+            }
+            let (base, array) = arg.strip_suffix("[]").map_or((arg, ""), |b| (b, "[]"));
+            let base = match base {
+                "timestamptz" => "timestamp with time zone",
+                "int" | "int4" => "integer",
+                "int8" => "bigint",
+                "bool" => "boolean",
+                "float8" => "double precision",
+                other => other,
+            };
+            types.push(format!("{base}{array}"));
+        }
+        types
+    }
+
+    /// The first migration that creates each function, by name and argument types.
+    fn first_creators(migs: &[Migration]) -> BTreeMap<(String, Vec<String>), i64> {
+        let mut out = BTreeMap::new();
+        for m in migs {
+            for (i, name) in function_refs(&m.sql) {
+                let before = m.sql[..i].trim_end();
+                if !before.ends_with("create or replace function")
+                    && !before.ends_with("create function")
+                {
+                    continue;
+                }
+                let tail = &m.sql[i..];
+                let open = tail.find('(').expect("an argument list");
+                let mut depth = 0;
+                let close = tail[open..]
+                    .find(|c| {
+                        match c {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0
+                    })
+                    .expect("a closed argument list");
+                let types = argument_types(&tail[open + 1..open + close]);
+                out.entry((name, types)).or_insert(m.version);
+            }
+        }
+        out
+    }
+
+    /// Each registered signature, argument types included, resolves to the FIRST
+    /// migration that creates it: an earlier number would fail a database that
+    /// is only behind, a later one would pass over a lost function. No entry of
+    /// the overload table is stale.
     #[test]
     fn every_registered_signature_names_the_migration_that_installs_it() {
-        let migs = migrations();
+        let creators = first_creators(&migrations());
         let mut bad = Vec::new();
         for (_, signature, _) in OPERATOR_FUNCTION_GRANTS {
-            let Some(version) = super::grant_signature_version(signature) else {
-                bad.push(format!("{signature}: no version"));
-                continue;
-            };
-            let name = signature
-                .trim_start_matches("public.")
-                .split('(')
-                .next()
-                .expect("a name");
-            let creates = migs
-                .iter()
-                .filter(|m| m.version == version)
-                .any(|m| latest_create_header(std::slice::from_ref(m), name).is_some());
-            if !creates {
-                bad.push(format!("{signature}: {version} does not create it"));
+            let registered = super::grant_signature_version(signature);
+            let (name, args) = signature
+                .strip_prefix("public.")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.split_once('('))
+                .expect("a register signature is public.<name>(<types>)");
+            let created = creators
+                .get(&(name.to_string(), argument_types(args)))
+                .copied();
+            if created.is_none() || registered != created {
+                bad.push(format!(
+                    "{signature}: registered at {registered:?}, first created by {created:?}"
+                ));
             }
         }
         for (signature, _) in super::GRANT_SIGNATURE_VERSIONS {
