@@ -355,11 +355,14 @@ async fn lock_plans(
 }
 
 /// A lock the evolve did not get: [`crate::errors::deadlock_retry`] when it
-/// gave way to another change of the same plan or step, else internal (logged,
-/// opaque).
+/// gave way to another change of the same plan or step, the retryable refusal
+/// when it waited too long, else internal (logged, opaque).
 fn lock_error(context: &'static str, e: epigraph_db::DbError) -> McpError {
     if e.is_deadlock() {
         return crate::errors::deadlock_retry();
+    }
+    if e.is_lock_conflict_refusal() {
+        return crate::errors::internal_error(e);
     }
     crate::errors::internal_error_logged(context, e)
 }

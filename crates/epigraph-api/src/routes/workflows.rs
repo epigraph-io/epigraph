@@ -3762,14 +3762,17 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
 /// PostgreSQL ended because it and another transaction waited for each other
 /// wrote nothing and can be sent again: 409 with
 /// [`epigraph_db::DEADLOCK_RETRY`], as `routes/challenge.rs` answers it, naming
-/// neither the plan nor the claims. Anything else is a 500 that opens with
-/// `context`.
+/// neither the plan nor the claims. So is one that waited too long for a lock.
+/// Anything else is a 500 that opens with `context`.
 #[cfg(feature = "db")]
 fn step_write_err(context: &str, e: epigraph_db::DbError) -> ApiError {
     if e.is_deadlock() {
         return ApiError::Conflict {
             reason: epigraph_db::DEADLOCK_RETRY.to_string(),
         };
+    }
+    if e.is_lock_conflict_refusal() {
+        return ApiError::from(e);
     }
     ApiError::InternalError {
         message: format!("{context}: {e}"),

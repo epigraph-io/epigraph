@@ -15,7 +15,9 @@
 //!   other, interleaved the way that deadlocked, complete;
 //! * the lock-table use of a pre-lock, measured on both sides of
 //!   `MAX_PAIR_LOCKS_PER_AGENT`: past it one lock on the agent stands in for
-//!   its pairs, and writers on the two sides still wait for each other.
+//!   its pairs, and writers on the two sides still wait for each other;
+//! * how long a writer waits for its agent's lock: a single one gives up after
+//!   `AGENT_LOCK_WAIT` and can retry, an ingest waits until it is free.
 //!
 //! Runs on the superuser harness: the lock is a pure advisory lock, and the
 //! creates' tenancy is not what is under test.
@@ -28,7 +30,7 @@ use std::time::Duration;
 use epigraph_core::{AgentId, Claim, TruthValue};
 use epigraph_crypto::ContentHasher;
 use epigraph_db::ClaimRepository;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{postgres::PgPoolOptions, PgConnection, PgPool};
 use uuid::Uuid;
 
 async fn insert_test_agent(pool: &PgPool, agent_id: Uuid) {
@@ -708,4 +710,177 @@ async fn bulk_writers_on_both_sides_of_the_limit_do_not_deadlock(pool: PgPool) {
         i64::try_from(contents.len()).expect("count"),
         "one row per text"
     );
+}
+
+/// Whether `result` is the refusal a caller can retry.
+fn gave_up<T>(result: Result<T, epigraph_db::DbError>) -> bool {
+    result.is_err_and(|e| e.is_lock_conflict_refusal())
+}
+
+/// Writers that wait behind a large ingest of their agent give up in time: nine
+/// of them on a pool of ten, whose last connection the ingest has, do not make
+/// an unrelated query fail to get a connection (a server's pool waits 5 s). They
+/// are refused with the answer a caller can retry, and wrote nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn nine_waiting_writers_do_not_starve_an_unrelated_query(pool: PgPool) {
+    let agent = Uuid::new_v4();
+    insert_test_agent(&pool, agent).await;
+    let server = PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .expect("a server's pool");
+    let contents = contents("a large ingest", LIMIT + 1);
+    let mut bulk = server.begin().await.expect("begin");
+    ClaimRepository::lock_new_claims(&mut bulk, &new_claims(&pairs_of(&contents, agent)))
+        .await
+        .expect("pre-lock");
+
+    let mut writers = Vec::new();
+    for i in 0..9 {
+        let mut conn = server.acquire().await.expect("conn");
+        let pid = backend_pid(&mut conn).await;
+        writers.push(tokio::spawn(async move {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            let content = format!("writer {i} of nine");
+            // The three ways a writer takes the lock.
+            match i % 3 {
+                0 => gave_up(
+                    ClaimRepository::create_strict(
+                        &mut tx,
+                        &make_claim(&content, agent),
+                        epigraph_core::TenancyDecl::Inherited,
+                    )
+                    .await,
+                ),
+                1 => gave_up(
+                    ClaimRepository::create_with_id_if_absent_conn(
+                        &mut tx,
+                        Uuid::new_v4(),
+                        &content,
+                        &ContentHasher::hash(content.as_bytes()),
+                        agent,
+                        TruthValue::new(0.5).unwrap(),
+                        &[],
+                        epigraph_core::TenancyDecl::Inherited,
+                    )
+                    .await,
+                ),
+                _ => gave_up(
+                    ClaimRepository::lock_content_hash_agents(
+                        &mut tx,
+                        &[pair(&content, agent), pair("a second pair", agent)],
+                    )
+                    .await,
+                ),
+            }
+        }));
+        wait_until_waiting_on_the_agent(&pool, pid).await;
+    }
+
+    let asked = std::time::Instant::now();
+    let one: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&server)
+        .await
+        .expect("an unrelated query gets a connection");
+    let waited = asked.elapsed();
+    assert_eq!(one, 1);
+    assert!(
+        waited < ClaimRepository::AGENT_LOCK_WAIT + Duration::from_secs(1),
+        "it waited no longer than the writers do: {waited:?}"
+    );
+    for writer in writers {
+        assert!(writer.await.expect("join"), "refused, to be retried");
+    }
+    bulk.commit().await.expect("commit");
+    assert_eq!(rows_of_agent(&pool, agent).await, 0, "nothing was written");
+}
+
+/// The short wait leaves the transaction's `lock_timeout` as it was, and a
+/// shorter one of the session's own stands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writer_that_waited_keeps_its_own_lock_timeout(pool: PgPool) {
+    let agent = Uuid::new_v4();
+    let contents = contents("a large ingest", LIMIT + 1);
+    for own in ["0", "1min"] {
+        let mut bulk = pool.begin().await.expect("begin");
+        ClaimRepository::lock_new_claims(&mut bulk, &new_claims(&pairs_of(&contents, agent)))
+            .await
+            .expect("pre-lock");
+        let mut conn = pool.acquire().await.expect("conn");
+        let pid = backend_pid(&mut conn).await;
+        let task = tokio::spawn(async move {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+                .bind(own)
+                .execute(&mut *tx)
+                .await
+                .expect("the writer's own setting");
+            ClaimRepository::lock_content_hash_agent(&mut tx, &pair("one", agent).0, agent)
+                .await
+                .expect("granted in time");
+            sqlx::query_scalar::<_, String>("SHOW lock_timeout")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("show")
+        });
+        wait_until_waiting_on_the_agent(&pool, pid).await;
+        bulk.commit().await.expect("commit");
+        assert_eq!(task.await.expect("join"), own);
+    }
+
+    let mut bulk = pool.begin().await.expect("begin");
+    ClaimRepository::lock_new_claims(&mut bulk, &new_claims(&pairs_of(&contents, agent)))
+        .await
+        .expect("pre-lock");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL lock_timeout = '200ms'")
+        .execute(&mut *tx)
+        .await
+        .expect("the writer's own setting");
+    let asked = std::time::Instant::now();
+    assert!(gave_up(
+        ClaimRepository::lock_content_hash_agent(&mut tx, &pair("one", agent).0, agent).await
+    ));
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "the session's shorter limit stands: {:?}",
+        asked.elapsed()
+    );
+}
+
+/// An ingest, on either side of the limit, waits for its agent's lock however
+/// long it takes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_waits_longer_than_a_single_writer(pool: PgPool) {
+    let agent = Uuid::new_v4();
+    insert_test_agent(&pool, agent).await;
+    let mut holder = pool.begin().await.expect("begin");
+    ClaimRepository::lock_new_claims(
+        &mut holder,
+        &new_claims(&pairs_of(&contents("holder", LIMIT + 1), agent)),
+    )
+    .await
+    .expect("pre-lock");
+    let mut tasks = Vec::new();
+    for n in [2, LIMIT + 1] {
+        let mut conn = pool.acquire().await.expect("conn");
+        let pid = backend_pid(&mut conn).await;
+        let pairs = new_claims(&pairs_of(&contents("waits", n), agent));
+        tasks.push(tokio::spawn(async move {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            ClaimRepository::lock_new_claims(&mut tx, &pairs).await
+        }));
+        wait_until_waiting_on_the_agent(&pool, pid).await;
+    }
+    tokio::time::sleep(ClaimRepository::AGENT_LOCK_WAIT + Duration::from_secs(1)).await;
+    assert!(
+        tasks.iter().all(|t| !t.is_finished()),
+        "both ingests still wait"
+    );
+    holder.commit().await.expect("commit");
+    for task in tasks {
+        task.await.expect("join").expect("granted");
+    }
 }

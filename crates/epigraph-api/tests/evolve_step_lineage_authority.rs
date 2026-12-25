@@ -1741,3 +1741,84 @@ async fn a_step_write_ended_by_a_deadlock_answers_a_retryable_409(pool: PgPool) 
     let (status, body) = delete().await;
     assert_eq!(status, StatusCode::OK, "the retry: {body}");
 }
+
+/// While a large ingest of the caller's agent runs, each route that writes one
+/// claim answers a 409 with the code and `retryable`, and writes nothing; after
+/// the ingest the same call succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_write_behind_a_large_ingest_answers_a_retryable_409(pool: PgPool) {
+    let (curator, g) = fixture::seed_agent_with_group(&pool, "evolve-behind-ingest").await;
+    let api = Api::prod_shaped(&pool).await;
+    let bearer = token(curator);
+    let name = "acme-evolve-behind-ingest";
+    let wf = api
+        .ingest(&bearer, &public_in(extraction(name, 2), g))
+        .await;
+    let (step, _) = first_step(&pool, wf).await;
+    let evidence = "evidence behind an ingest";
+    let evidence_hash = epigraph_crypto::ContentHasher::to_hex(
+        &epigraph_crypto::ContentHasher::hash(evidence.as_bytes()),
+    );
+    let calls = [
+        (
+            "/api/v1/claims".to_string(),
+            "a claim behind an ingest",
+            json!({"content": "a claim behind an ingest", "agent_id": curator}),
+        ),
+        (
+            "/api/v1/submit/packet".to_string(),
+            "a packet behind an ingest",
+            json!({
+                "claim": {"content": "a packet behind an ingest", "initial_truth": 0.7,
+                          "agent_id": curator},
+                "evidence": [{
+                    "content_hash": evidence_hash,
+                    "evidence_type": {"type": "observation", "observed_at": chrono::Utc::now(),
+                                      "method": "probe", "location": null},
+                    "raw_content": evidence, "signature": null
+                }],
+                "reasoning_trace": {
+                    "methodology": "deductive", "inputs": [{"type": "evidence", "index": 0}],
+                    "confidence": 0.7, "explanation": "probe", "signature": null
+                },
+                "signature": "0".repeat(128)
+            }),
+        ),
+        (
+            "/api/v1/workflows/steps".to_string(),
+            "a step behind an ingest",
+            json!({"canonical_name": name, "step_text": "a step behind an ingest"}),
+        ),
+        (
+            format!("/api/v1/workflows/steps/{step}/evolve"),
+            "a revision behind an ingest",
+            json!({"parent_id": step, "content": "a revision behind an ingest",
+                   "edge_type": "revises"}),
+        ),
+    ];
+
+    let mut ingest = pool.begin().await.expect("the ingest's transaction");
+    let claims: Vec<_> = (0..=epigraph_db::ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT)
+        .map(|i| (None, i.to_be_bytes().to_vec(), curator))
+        .collect();
+    epigraph_db::ClaimRepository::lock_new_claims(&mut ingest, &claims)
+        .await
+        .expect("the ingest's lock");
+    for (uri, content, body) in &calls {
+        let (status, answer) = api.call(Method::POST, uri, &bearer, Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {answer}");
+        assert_eq!(
+            answer["details"],
+            json!({"code": "lock_conflict", "retryable": true,
+                   "reason": epigraph_db::LOCK_CONFLICT_RETRY}),
+            "{uri}: {answer}"
+        );
+        assert_eq!(claims_with_content(&pool, content).await, 0, "{uri}");
+    }
+    ingest.commit().await.expect("the ingest commits");
+    for (uri, content, body) in &calls {
+        let (status, answer) = api.call(Method::POST, uri, &bearer, Some(body)).await;
+        assert!(status.is_success(), "{uri}, retried: {status} {answer}");
+        assert_eq!(claims_with_content(&pool, content).await, 1, "{uri}");
+    }
+}

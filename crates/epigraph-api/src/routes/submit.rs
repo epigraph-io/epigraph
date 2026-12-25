@@ -1438,6 +1438,9 @@ async fn persist_packet(
         if e.is_write_authority_refusal() {
             return author_tenancy_error(e);
         }
+        if e.is_lock_conflict_refusal() {
+            return ApiError::from(e);
+        }
         ApiError::DatabaseError {
             message: format!("submit/packet: Failed to insert claim: {}", e),
         }

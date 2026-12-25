@@ -928,3 +928,85 @@ async fn an_evolve_takes_the_dedup_lock_before_the_plan_and_the_step(pool: PgPoo
         "the evolve held the plan or the step while it waited on the pair"
     );
 }
+
+/// While a large ingest of the caller's agent runs, a tool that writes one
+/// claim answers a refusal with the code and `retryable`, not a redacted fault,
+/// and a batch says it of the entry; after the ingest the evolve succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_write_behind_a_large_ingest_can_be_retried(pool: PgPool) {
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let (a, a_token, a_viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let (_, step) = ingest_as(
+        &server,
+        &pool,
+        "acme-mcp-evolve-behind-ingest",
+        &a_viewer,
+        &a_token,
+    )
+    .await;
+    let mut ingest = pool.begin().await.expect("the ingest's transaction");
+    let claims: Vec<_> = (0..=epigraph_db::ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT)
+        .map(|i| (None, i.to_be_bytes().to_vec(), a))
+        .collect();
+    epigraph_db::ClaimRepository::lock_new_claims(&mut ingest, &claims)
+        .await
+        .expect("the ingest's lock");
+
+    let submit = serde_json::json!({
+        "content": "a claim behind an ingest", "methodology": "deductive_logic",
+        "evidence_data": "probe", "evidence_type": "logical", "confidence": 0.8
+    });
+    let evolve = || {
+        tools::evolve_step::evolve_step(
+            &server,
+            &a_viewer,
+            by_id(step, "a revision behind an ingest", "supersedes"),
+            Some(&a_token),
+        )
+    };
+    let refused = [
+        ("evolve_step", evolve().await.expect_err("refused")),
+        (
+            "submit_claim",
+            tools::claims::submit_claim(
+                &server,
+                &a_viewer,
+                serde_json::from_value(submit.clone()).expect("params"),
+                Some(&a_token),
+            )
+            .await
+            .expect_err("refused"),
+        ),
+    ];
+    for (tool, e) in refused {
+        assert_eq!(e.message, epigraph_db::LOCK_CONFLICT_RETRY, "{tool}");
+        assert_eq!(e.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{tool}");
+        assert_eq!(
+            e.data,
+            Some(serde_json::json!({
+                "kind": "conflict", "code": "lock_conflict", "retryable": true
+            })),
+            "{tool}"
+        );
+    }
+    let batch = tools::batch::batch_submit_claims(
+        &server,
+        &a_viewer,
+        serde_json::from_value(serde_json::json!({ "claims": [submit] })).expect("params"),
+        Some(&a_token),
+    )
+    .await
+    .expect("the batch answers per entry");
+    let entry = &common::first_text(&batch)["error_details"][0];
+    assert_eq!(
+        (&entry["code"], &entry["retryable"]),
+        (
+            &serde_json::json!("lock_conflict"),
+            &serde_json::json!(true)
+        ),
+        "{entry}"
+    );
+
+    ingest.commit().await.expect("the ingest commits");
+    evolve().await.expect("the retry");
+}

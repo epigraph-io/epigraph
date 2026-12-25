@@ -7,7 +7,9 @@ use rmcp::model::*;
 pub type McpError = ErrorData;
 
 /// What kind of failure a tool error reports (backlog 63e7fa8d), carried in
-/// its `data` as `{"kind": "<kind>", "code": <refusal code or null>}`.
+/// its `data` as `{"kind": "<kind>", "code": <refusal code or null>}`. A lost
+/// lock conflict has the code `lock_conflict` and `"retryable": true` beside it
+/// ([`error_data`]).
 ///
 /// The JSON-RPC code alone cannot say it: this crate answers a denial of
 /// authority and a routing failure both as `INVALID_REQUEST`, and a missing
@@ -124,10 +126,17 @@ pub fn refusal_code(message: &str) -> Option<&str> {
 }
 
 /// The `data` an error of `kind` with `message` carries:
-/// `{"kind": "<kind>", "code": <refusal code or null>}`.
+/// `{"kind": "<kind>", "code": <refusal code or null>}`. For a write that lost
+/// a lock conflict and changed nothing, the code is `lock_conflict` and
+/// `"retryable": true` is beside it, as in the REST answer's `details`
+/// ([`epigraph_core::lock_conflict::mark`]).
 #[must_use]
 pub fn error_data(kind: McpErrorKind, message: &str) -> serde_json::Value {
-    serde_json::json!({ "kind": kind.as_str(), "code": refusal_code(message) })
+    let mut data = serde_json::Map::new();
+    data.insert("kind".into(), kind.as_str().into());
+    data.insert("code".into(), refusal_code(message).into());
+    epigraph_core::lock_conflict::mark(message, &mut data);
+    data.into()
 }
 
 /// An error with JSON-RPC `code`, caller-facing `message`, and `data` naming
@@ -350,6 +359,11 @@ use epigraph_service::errors::{
 pub fn internal_error<E: std::fmt::Display + 'static>(e: E) -> McpError {
     if let Some(text) = designed_refusal(&e) {
         log_designed_refusal(&e, &text);
+        // Not a fault, whichever helper the tool answers its errors with: the
+        // same call can be sent again.
+        if epigraph_core::lock_conflict::is_answer(&text) {
+            return refused(epigraph_db::errors::RefusalKind::State, text);
+        }
         return mcp_error(ErrorCode::INTERNAL_ERROR, designed_refusal_kind(&e), text);
     }
     tracing::error!(target: "mcp.internal_error", detail = %e, "internal error");
@@ -902,6 +916,30 @@ pub fn http_class(e: &McpError) -> HttpClass {
 mod tests {
     use super::*;
     use epigraph_service::errors::OPERATOR_SCOPE_REFUSED_TEXT;
+
+    /// The refusal of a lost lock conflict carries a code and `retryable`; any
+    /// other conflict carries neither.
+    #[test]
+    fn only_a_lost_lock_conflict_carries_the_retry_code() {
+        let state = |message: &str| {
+            with_kind(refused(epigraph_db::errors::RefusalKind::State, message)).data
+        };
+        for message in [
+            epigraph_db::LOCK_CONFLICT_RETRY,
+            epigraph_db::DEADLOCK_RETRY,
+        ] {
+            assert_eq!(
+                state(message),
+                Some(serde_json::json!({
+                    "kind": "conflict", "code": "lock_conflict", "retryable": true
+                }))
+            );
+        }
+        assert_eq!(
+            state("the claim is not current"),
+            Some(serde_json::json!({ "kind": "conflict", "code": null }))
+        );
+    }
 
     /// `epigraph_service::errors::caller_text`, what the operator CLI prints
     /// for a failed ingest, is the message [`from_service`] answers, for every

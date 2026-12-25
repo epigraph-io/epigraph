@@ -499,9 +499,52 @@ impl From<sqlx::Error> for DbError {
     }
 }
 
-/// What a caller is told of [`DbError::is_deadlock`].
-pub const DEADLOCK_RETRY: &str = "another change to the same claims was in progress and this one \
-                                  gave way; nothing was written; retry";
+// What a caller is told of [`DbError::is_deadlock`] and by
+// [`lock_conflict_refusal`]. Defined with the code both answers carry, in the
+// crate that also builds without a database.
+pub use epigraph_core::lock_conflict::{DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
+
+/// The refusal that says [`LOCK_CONFLICT_RETRY`]: the state refusal the
+/// publish and share acts answer a lost lock conflict with.
+#[must_use]
+pub fn lock_conflict_refusal() -> DbError {
+    DbError::Refused {
+        kind: RefusalKind::State,
+        message: LOCK_CONFLICT_RETRY.to_string(),
+    }
+}
+
+/// A detail that [`names_lock_conflict`] recognises, for a front end that
+/// classified a typed error and keeps only text of it.
+pub const LOCK_CONFLICT_DETAIL: &str = "error returned from database: deadlock detected";
+
+/// How sqlx words the error of a statement that lost a lock conflict: a
+/// deadlock (`40P01`), a wait that passed `lock_timeout` and a `NOWAIT` lock
+/// that was taken (both `55P03`).
+const LOCK_CONFLICT_TEXTS: [&str; 3] = [
+    LOCK_CONFLICT_DETAIL,
+    "error returned from database: canceling statement due to lock timeout",
+    "error returned from database: could not obtain lock on",
+];
+
+/// Whether `text`, an error rendered with its cause, reports a lost lock
+/// conflict. For an error that reaches its front end as text only
+/// (`"<step>: <cause>"`); one still typed is asked by its SQLSTATE
+/// ([`DbError::is_lock_conflict`]).
+#[must_use]
+pub fn names_lock_conflict(text: &str) -> bool {
+    LOCK_CONFLICT_TEXTS.iter().any(|t| text.contains(t))
+}
+
+/// Whether PostgreSQL stopped the statement over a lock: `40P01`
+/// (deadlock_detected) or `55P03` (lock_not_available, which a session with a
+/// `lock_timeout` gets).
+#[must_use]
+pub fn is_lock_conflict(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|c| matches!(c.as_ref(), "40P01" | "55P03"))
+}
 
 impl DbError {
     /// The answer to an error from a definer of `family`, whose coded
@@ -558,6 +601,23 @@ impl DbError {
             .and_then(sqlx::error::DatabaseError::code)
             .as_deref()
             == Some("40P01")
+    }
+
+    /// `true` when the statement lost a lock conflict ([`is_lock_conflict`]).
+    #[must_use]
+    pub fn is_lock_conflict(&self) -> bool {
+        matches!(self, Self::QueryFailed { source } if is_lock_conflict(source))
+    }
+
+    /// `true` for the refusal of a write that waited too long for a lock
+    /// ([`lock_conflict_refusal`]). A front end that adds its own words to an
+    /// error, or answers it as a fault, sends this one as it is: a client
+    /// knows it by its whole text
+    /// ([`epigraph_core::lock_conflict::is_answer`]).
+    #[must_use]
+    pub fn is_lock_conflict_refusal(&self) -> bool {
+        matches!(self, Self::Refused { message, .. }
+            if epigraph_core::lock_conflict::is_answer(message))
     }
 
     /// `true` for migration 105's two refusals of a personal-group provisioning
