@@ -101,6 +101,68 @@ async fn labels_without_claims_write_are_refused_before_any_write(pool: PgPool) 
     assert_eq!(stored(&pool, claim).await, before, "nothing written");
 }
 
+/// Evidence the claim already holds is refused by name, with the scope or
+/// without, and changes nothing; new evidence sent with `claims:write` brings
+/// `truth_value` level with the belief cache.
+#[sqlx::test(migrations = "../../migrations")]
+async fn repeated_evidence_is_refused_by_name_and_new_evidence_writes_truth(pool: PgPool) {
+    let (owner, group) = fixture::seed_agent_with_group(&pool, "routed-evidence-owner").await;
+    let claim = public_claim(&pool, owner, group).await;
+    let url = listener(&pool).await;
+    let evidence_only = token(owner, &["claims:read", "evidence:write"]);
+    let both = token(owner, &["claims:read", "claims:write", "evidence:write"]);
+
+    let first = reply(
+        &call(
+            &url,
+            &evidence_only,
+            "update_with_evidence",
+            args(claim, "sent twice", &[]),
+        )
+        .await,
+    );
+    assert!(
+        first["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("Sending this evidence again is refused as a repeat")),
+        "{first}"
+    );
+    let held = stored(&pool, claim).await;
+    for bearer in [&evidence_only, &both] {
+        let again = call(
+            &url,
+            bearer,
+            "update_with_evidence",
+            args(claim, "sent twice", &[]),
+        )
+        .await;
+        assert_eq!(again["error"]["code"], -32602, "{again}");
+        assert_eq!(
+            again["error"]["data"]["error"], "duplicate_evidence",
+            "{again}"
+        );
+        let message = again["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("already holds this evidence; nothing was written"),
+            "{again}"
+        );
+        assert_eq!(stored(&pool, claim).await, held, "{again}");
+    }
+
+    let served = reply(
+        &call(
+            &url,
+            &both,
+            "update_with_evidence",
+            args(claim, "sent once", &[]),
+        )
+        .await,
+    );
+    let after = stored(&pool, claim).await;
+    assert_eq!(served["truth_written"], true, "{served}");
+    assert_eq!(Some(after.truth_value), after.pignistic_prob, "{served}");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn evidence_write_alone_stores_the_evidence_and_leaves_the_claim_row(pool: PgPool) {
     let (owner, group) = fixture::seed_agent_with_group(&pool, "routed-evidence-owner").await;
