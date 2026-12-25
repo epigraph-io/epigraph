@@ -1665,3 +1665,46 @@ async fn the_act_waits_for_another_sessions_owner_change_and_sees_it(pool: PgPoo
         }
     }
 }
+
+/// The same for a visibility: another session has made one claim of a public
+/// pair a group claim and not committed. The page still reads the pair as
+/// public, the act waits, and after the commit it leaves the pair as it is.
+/// Once for the duplicate and once for the survivor.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_act_waits_for_another_sessions_visibility_change_and_sees_it(pool: PgPool) {
+    let operator = acting_agent(&pool).await;
+    let (_, g1) = fixture::seed_agent_with_group(&pool, "sweep-narrow").await;
+    for (axis, survivor_narrows) in [(0, false), (10, true)] {
+        let (survivor, dup) = seed_pair(&pool, axis, ("public", g1), ("public", g1)).await;
+        let mut other = pool.begin().await.expect("the other session");
+        sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+            .bind(if survivor_narrows { survivor } else { dup })
+            .execute(&mut *other)
+            .await
+            .expect("narrow the claim");
+
+        let (report, ()) = tokio::join!(sweep_apply(&pool, operator), async {
+            wait_for_lock_waiter(&pool).await;
+            other.commit().await.expect("commit the narrowing");
+        });
+        let case = format!("survivor_narrows={survivor_narrows}: {report:?}");
+        assert_eq!(
+            report.clusters.len(),
+            1,
+            "calibration: the page read the pair as one visibility's: {case}"
+        );
+        assert_eq!(report.pairs_marked, 0, "{case}");
+        assert_eq!(report.failures.len(), 1, "{case}");
+        assert!(
+            report.failures[0].contains("different owner groups or visibilities"),
+            "{case}"
+        );
+        for id in [survivor, dup] {
+            assert_eq!(
+                state_of(&pool, id).await,
+                (Some(true), None, true),
+                "{case}"
+            );
+        }
+    }
+}

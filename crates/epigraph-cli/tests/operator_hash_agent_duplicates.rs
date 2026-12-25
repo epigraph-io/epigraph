@@ -295,11 +295,27 @@ async fn the_pair_guard_skips_a_changed_pair_and_writes_nothing(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("move one to the other group");
+    // Alike in everything but the visibility.
+    let visibility_only = [
+        claim(&pool, fx.agent, "visibility only", 5).await,
+        claim(&pool, fx.agent, "visibility only", 4).await,
+    ];
+    for (id, visibility) in visibility_only.into_iter().zip(["public", "group"]) {
+        sqlx::query("UPDATE claims SET owner_group_id = $2, visibility = $3 WHERE id = $1")
+            .bind(id)
+            .bind(other_group)
+            .bind(visibility)
+            .execute(&pool)
+            .await
+            .expect("one owner group, two visibilities");
+    }
     let mut conn = pool.acquire().await.expect("conn");
     let guard = Some(PairGuard { same_agent: true });
     let cases = [
         (fx.cross[0], fx.cross[1], "different owner groups"),
         (owner_only[1], owner_only[0], "different owner groups"),
+        (visibility_only[0], visibility_only[1], "or visibilities"),
+        (visibility_only[1], visibility_only[0], "or visibilities"),
         (foreign, fx.plain[0], "same agent"),
         (fx.two_successors[1], fx.two_successors[0], "supersedes"),
     ];
@@ -412,4 +428,99 @@ async fn the_pair_guard_holds_a_changed_hash_and_an_unmarked_pair(pool: PgPool) 
         state(&pool, b).await.0,
         "an un-marked pair was collapsed again"
     );
+}
+
+/// Two pairs of claims, `[survivor, duplicate]`, all public and in `group`.
+/// When one pair's duplicate is retired, the other pair's claim at
+/// `narrowed` (0: survivor, 1: duplicate) becomes a group claim, whichever
+/// pair is taken first: a change between the census and the second act.
+async fn seed_narrowed_pairs(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    narrowed: usize,
+) -> [[Uuid; 2]; 2] {
+    let mut pairs = [[Uuid::nil(); 2]; 2];
+    for (i, pair) in pairs.iter_mut().enumerate() {
+        for (j, id) in pair.iter_mut().enumerate() {
+            let text = format!("narrowed {narrowed} pair {i}");
+            *id = claim(pool, agent, &text, 9 - j as i32).await;
+            sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+                .bind(*id)
+                .bind(group)
+                .execute(pool)
+                .await
+                .expect("one owner group");
+        }
+    }
+    sqlx::raw_sql(&format!(
+        "CREATE OR REPLACE FUNCTION public.test_narrow() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+         BEGIN \
+           UPDATE public.claims SET visibility = 'group' \
+            WHERE id = CASE NEW.id WHEN '{d0}' THEN '{n1}'::uuid WHEN '{d1}' THEN '{n0}'::uuid END; \
+           RETURN NULL; \
+         END $f$; \
+         CREATE OR REPLACE TRIGGER test_narrow AFTER UPDATE OF is_current ON public.claims \
+         FOR EACH ROW WHEN (OLD.is_current AND NOT NEW.is_current) \
+         EXECUTE FUNCTION public.test_narrow();",
+        d0 = pairs[0][1],
+        d1 = pairs[1][1],
+        n0 = pairs[0][narrowed],
+        n1 = pairs[1][narrowed],
+    ))
+    .execute(pool)
+    .await
+    .expect("install the narrowing trigger");
+    pairs
+}
+
+/// The verb's own act refuses a pair of one owner group whose visibilities
+/// came to differ after the census listed it: once for the duplicate and once
+/// for the survivor. The pair is counted as changed and left as it is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_narrowed_after_the_census_is_not_collapsed(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "narrowed-pairs").await;
+    let agent_arg = agent.to_string();
+    for narrowed in [1, 0] {
+        let pairs = seed_narrowed_pairs(&pool, agent, group, narrowed).await;
+        let manifest = scratch(&format!("narrowed-{narrowed}.jsonl"));
+        let r = run_op(
+            &pool,
+            &[
+                "reconcile-hash-agent-duplicates",
+                "--acting-agent",
+                &agent_arg,
+                "--apply",
+                "--confirm-count",
+                "2",
+                "--manifest-out",
+                p(&manifest),
+                "--reason",
+                "test narrowed",
+            ],
+        )
+        .await;
+        // `--confirm-count 2` was accepted, so the census listed both pairs.
+        assert!(
+            r.stdout.contains("APPLIED: collapsed 1 pair(s)")
+                && r.stdout
+                    .contains("1 changed since the census, 0 failure(s)"),
+            "narrowed={narrowed}: {}",
+            r.show()
+        );
+        let manifest = std::fs::read_to_string(&manifest).expect("manifest");
+        assert!(
+            manifest.contains("different owner groups or visibilities"),
+            "narrowed={narrowed}: {manifest}"
+        );
+        let mut left = 0;
+        for [survivor, dup] in pairs {
+            assert_eq!(state(&pool, survivor).await, (true, None), "{survivor}");
+            match state(&pool, dup).await {
+                (true, None) => left += 1,
+                collapsed => assert_eq!(collapsed, (false, Some(survivor)), "{dup}"),
+            }
+        }
+        assert_eq!(left, 1, "narrowed={narrowed}: {}", r.show());
+    }
 }
