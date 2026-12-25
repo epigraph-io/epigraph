@@ -2967,11 +2967,12 @@ pub struct NeighborhoodEdge {
 
 #[derive(Debug, Serialize)]
 pub struct NeighborhoodResponse {
-    /// The node the edges are read for: the id asked for, or the paper that id
-    /// was merged into (then `resolved_from` holds the id asked for).
+    /// The node the edges are read for: the id asked for, or the paper or author
+    /// record that id was merged into (then `resolved_from` holds the id asked
+    /// for).
     pub node_id: String,
-    /// The id asked for, when it names a paper since merged into `node_id`.
-    /// Absent otherwise.
+    /// The id asked for, when it names a paper or an author record since merged
+    /// into `node_id`. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_from: Option<String>,
     /// The node's entity type(s) as recorded on the edges this caller can see
@@ -3014,11 +3015,12 @@ pub struct TraverseEdge {
 
 #[derive(Debug, Serialize)]
 pub struct TraverseResponse {
-    /// The node the walk starts at: the id asked for, or the paper that id was
-    /// merged into (then `resolved_from` holds the id asked for).
+    /// The node the walk starts at: the id asked for, or the paper or author
+    /// record that id was merged into (then `resolved_from` holds the id asked
+    /// for).
     pub start_id: String,
-    /// The id asked for, when it names a paper since merged into `start_id`.
-    /// Absent otherwise.
+    /// The id asked for, when it names a paper or an author record since merged
+    /// into `start_id`. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_from: Option<String>,
     pub nodes: Vec<TraverseNode>,

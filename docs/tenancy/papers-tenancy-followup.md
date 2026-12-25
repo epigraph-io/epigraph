@@ -284,7 +284,8 @@ the authors, in one transaction. The authors considered are the source groups' n
 * The merged row stays in its group under a retired key, so the group's next private ingest makes
   a fresh node. `find_agent` leaves the merged row out; `get_agent` and `GET /api/v1/agents/:id`
   answer its id with the node it was merged into, for a caller who may read both, and as an
-  unknown id for anyone else who cannot read the merged row.
+  unknown id for anyone else who cannot read the merged row. `get_neighborhood` and `traverse`
+  start at that node in the same case (`resolved_from` is the id asked for).
 * An authorship of a claim or a document that both nodes had is closed on the merged side, unless
   the two differ in what they say (`replaces_author`, a pending countersignature). Every other
   relation, such as an affiliation, is kept beside the one it resembles, since the two may differ
