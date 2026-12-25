@@ -3153,6 +3153,13 @@ pub async fn ingest_workflow(
         field: "relationships".to_string(),
         reason,
     })?;
+    // A relation the registry enforces between other types cannot join two
+    // claims (backlog 0bd0d926).
+    epigraph_ingest::common::schema::refuse_wrong_typed_relationships(&extraction.relationships)
+        .map_err(|reason| ApiError::ValidationError {
+            field: "relationships".to_string(),
+            reason,
+        })?;
     // A relationship path that names no phase, step or operation would be
     // skipped by the plan builder without a word (backlog cb063a98).
     epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(

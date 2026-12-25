@@ -323,3 +323,69 @@ async fn an_http_workflow_ingest_relationship_of_corroborated_is_refused_on_the_
         .expect("load the entity-type cache");
     assert_http_workflow_ingest_refuses_corroborated(&pool, &state).await;
 }
+
+/// A relation the registry enforces between other types than two claims
+/// (backlog 0bd0d926) is refused by `POST /api/v1/workflows/ingest` with a 400
+/// naming the entry, before any write. CONTROL: `generated`, typed but
+/// report-only, ingests and writes its edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_http_workflow_ingest_relation_of_other_types_is_refused(pool: PgPool) {
+    system_agent_registered(&pool).await;
+    let (caller, _) = seed_agent_with_group(&pool, "rel-rest-wf-caller").await;
+    let state = app_role_state(&pool).await;
+
+    for (i, name) in [
+        "used",
+        "based_on",
+        "tests_hypothesis",
+        "associated_with",
+        "OPERATED_BY",
+        "MANUFACTURED_BY",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let canonical = format!("rel-rest-wf-{i}");
+        let e = ingest(&pool, &state, caller, &canonical, name)
+            .await
+            .expect_err("a relation of other types is refused");
+        let (status, text) = rendered(e).await;
+        assert_eq!(status, 400, "{name}: {text}");
+        assert!(
+            text.contains("relationships[0].relationship")
+                && text.contains(name)
+                && text.contains("of type"),
+            "{name}: the refusal names the entry and the types: {text}"
+        );
+        for (sql, bind) in [
+            (
+                "SELECT count(*) FROM workflows WHERE canonical_name = $1",
+                canonical.clone(),
+            ),
+            (
+                "SELECT count(*) FROM claims WHERE content LIKE $1",
+                format!("k12a rest workflow {canonical}:%"),
+            ),
+            (
+                "SELECT count(*) FROM edges WHERE relationship = $1",
+                (*name).to_string(),
+            ),
+        ] {
+            assert_eq!(count(&pool, sql, &bind).await, 0, "{name}: {sql}");
+        }
+    }
+
+    ingest(&pool, &state, caller, "rel-rest-wf-control", "generated")
+        .await
+        .unwrap_or_else(|e| panic!("CONTROL: a report-only relation ingests: {e:?}"));
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM edges WHERE relationship = $1",
+            "generated"
+        )
+        .await,
+        1,
+        "CONTROL: the relationship edge was written"
+    );
+}
