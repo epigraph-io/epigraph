@@ -2559,6 +2559,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_visibility.rs",
+        "lock_for_share_conn",
+        "LOCK through 479's definer `epigraph_lock_claims_for_share` on a STAMPED transaction: \
+         the claims `share_with_team_conn` locks, for the calls it could admit, and of the ids \
+         the caller passes those the session's own groups read. It answers nothing.",
+    ),
+    (
+        "claim_visibility.rs",
         "narrow_conn",
         "WRITE through 396's definer `epigraph_narrow_claims` on a STAMPED transaction: the \
          definer classifies every id against the session's own readable groups (an unreadable \

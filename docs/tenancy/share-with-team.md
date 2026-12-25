@@ -380,6 +380,7 @@ everything in terms of that set.
     Since 479 the act first locks, in one id-ordered statement, everything the walk will reach
     and the claims at the other end of the edges it recomputes, and the public claims that the
     authors 476 takes along are credited on, as a narrowing or a publicize locks its own claims.
+    The claims downstream of the share (section 4.6) are locked in that same statement.
   * No truncation: the call is refused (`VIS03`) past 500 rows in all. The undo works from the
     audit row's `claim_ids`, which names every moved revision, and never re-walks the hull.
 

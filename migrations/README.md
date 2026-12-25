@@ -7935,7 +7935,11 @@ the commit that closes it. No block is open.
   assignment. The share first locks what it moves and the claims at the other end of the edges it
   recomputes, and the public claims that the authors 476 takes along are credited on (NEW
   `epigraph_share_lock_set`, not callable by the application; it calls 476's functions, and 479
-  refuses (55000) without them). Publicize and narrow are untouched, and so is what a share admits,
+  refuses (55000) without them). It does so through NEW `epigraph_lock_claims_for_share`, which the
+  binary calls itself before a share with the claims downstream of it (`retraction_cascade::
+  lock_downstream`), so that both sets are locked by one id-ordered statement; a claim that joins
+  them later is locked without waiting, or the share is retried (`VIS04`). Publicize and narrow are
+  untouched, and so is what a share admits,
   moves and answers. No row is changed. Pinned by
   `epigraph-db/tests/claim_lock_order_479.rs`. **Deploy order:** with, or after, the binaries of
   #1495, in which re-assessment locks the claim first. Undo:

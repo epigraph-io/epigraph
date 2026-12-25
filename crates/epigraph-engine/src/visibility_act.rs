@@ -66,6 +66,8 @@
 //! as it was for the maintenance replay to finish, normally within two
 //! minutes; the act's answer does not mention it. All claims the walk may
 //! touch are locked in id order, then their edges, before the act updates any.
+//! A share's definer also locks the claims next to the moved ones (migration
+//! 479), so for a share the two sets are locked together, in one statement.
 //!
 //! # Scoped beliefs
 //!
@@ -282,7 +284,7 @@ use epigraph_db::{
 pub use epigraph_db::{NarrowOutcome, NarrowTo};
 use uuid::Uuid;
 
-use crate::retraction_cascade::{self, Downstream, WideningWalk};
+use crate::retraction_cascade::{self, Downstream, ShareToLock, WideningWalk};
 use crate::scoped_belief::{self, ScopeKey};
 
 /// Why [`publicize_claims`] or [`share_claims_with_team`] did not complete.
@@ -331,7 +333,7 @@ pub async fn publicize_claims(
     reason: &str,
 ) -> Result<Vec<VisibilityActOutcome>, VisibilityActError> {
     let scoped = scoped_keys(&mut *conn, viewer, claim_ids).await?;
-    let reach = reach_of(&mut *conn, viewer, claim_ids).await?;
+    let reach = reach_of(&mut *conn, viewer, claim_ids, None).await?;
     let outcomes = ClaimRepository::publicize_conn(&mut *conn, claim_ids, reason).await?;
     refold_moved(
         &mut *conn,
@@ -373,7 +375,12 @@ pub async fn share_claims_with_team(
         claim_ids.to_vec()
     };
     let scoped = scoped_keys(&mut *conn, viewer, &taken).await?;
-    let reach = reach_of(&mut *conn, viewer, &taken).await?;
+    let share = ShareToLock {
+        claim_ids,
+        group_id,
+        hull,
+    };
+    let reach = reach_of(&mut *conn, viewer, &taken, Some(share)).await?;
     let outcomes =
         ClaimRepository::share_with_team_conn(&mut *conn, claim_ids, group_id, reason, hull)
             .await?;
@@ -467,19 +474,27 @@ async fn scoped_keys(
 }
 
 /// Lock the claims the act may write, and their edges, before its definer
-/// updates any ([`retraction_cascade::lock_downstream`]). An act over
+/// updates any ([`retraction_cascade::lock_downstream`]); for a `share`, in one
+/// statement with the claims its definer locks. An act over
 /// [`MAX_ACT_CLAIMS`] is refused by the definer, so nothing is locked for it.
 async fn reach_of(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     claim_ids: &[Uuid],
+    share: Option<ShareToLock<'_>>,
 ) -> Result<Downstream, VisibilityActError> {
     if claim_ids.len() > MAX_ACT_CLAIMS {
         return Ok(Downstream::default());
     }
     Ok(
-        retraction_cascade::lock_downstream(&mut *conn, viewer, claim_ids, WideningWalk::Act)
-            .await?,
+        retraction_cascade::lock_downstream(
+            &mut *conn,
+            viewer,
+            claim_ids,
+            WideningWalk::Act,
+            share,
+        )
+        .await?,
     )
 }
 

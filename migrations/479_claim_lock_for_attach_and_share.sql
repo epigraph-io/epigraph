@@ -47,13 +47,25 @@
 -- group's papers that assert them (406 moves those along). An end that is
 -- evidence counts as its claim. The act's last step (476) decides by the public
 -- claims that the authors of what moves are credited on and locks those too, so
--- they are in the same statement: the authors by 476's
--- `epigraph_author_widening_candidates`, the credits by its
--- `epigraph_author_credit_names`. NEW `epigraph_share_lock_set` names them all;
--- it is callable by its owner only.
+-- the ones that are public when the set is read are in the same statement: the
+-- authors by 476's `epigraph_author_widening_candidates`, the credits by its
+-- `epigraph_author_credit_names`. One published while the share runs is locked
+-- by 476's step, after the others; a conflict there ends in a retry. NEW
+-- `epigraph_share_lock_set` names the set; it is callable by its owner only.
 --
--- The set is read again after the wait. What is new in it is locked with SKIP
--- LOCKED, and VIS04 (40001, retry) is raised if another transaction holds one.
+-- NEW `epigraph_lock_claims_for_share(ids, group, hull, also)` takes the locks;
+-- the share calls it first. The binary refolds the claims downstream of a share
+-- and locks those before the share updates any (#1495), so it calls the same
+-- function itself beforehand and passes them in `also`: both sets are then
+-- locked by the one id-ordered statement, and what either step locks afterwards
+-- is already held. It takes locks for a caller whom the share would let move
+-- claims out of that home group into that team, and of `also` only what the
+-- session reads, which is what it can lock by itself. It answers nothing.
+--
+-- The set is read again after the wait. What is new in it, or in a later call
+-- of the same transaction (`epigraph.share_claims_locked`), is locked with SKIP
+-- LOCKED, and VIS04 (40001, retry) is raised if another transaction holds one:
+-- no claim is waited for out of order.
 --
 -- Unchanged: what a share admits, refuses, moves, answers and audits; the
 -- three-argument form; and publicize and narrow, which already take the lock.
@@ -72,7 +84,10 @@
 -- ===================================================================
 --
 -- ORDER: deploy it with, or after, the binaries of #1495, in which
--- re-assessment locks the claim first. The precondition refuses (55000) over
+-- re-assessment locks the claim first. An older binary locks the claims
+-- downstream of a share before the share locks its own; a deadlock from that
+-- ends in a retry. A newer one looks the function up, and runs without this
+-- file as the older one does. The precondition refuses (55000) over
 -- any body but 469's attach and 456's share, and without 476's two functions
 -- that the share now calls. An attach that ran into a claim lock another
 -- transaction holds now waits for it.
@@ -315,8 +330,88 @@ BEGIN
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_share_lock_set(uuid[], uuid, boolean) FROM PUBLIC;
 
--- 456's body; delta = the id-ordered lock before the walk, which replaces the
--- walk's own lock of the named claims. CREATE OR REPLACE keeps owner and ACL.
+-- Lock what a share of `p_claim_ids` into `p_group_id` locks, and the claims of
+-- `p_also` the session reads, in ONE id-ordered statement (header section 2).
+-- Nothing is locked for a call the share would refuse as a whole: its own checks
+-- say why. The home group and the three conditions are the share's, below.
+CREATE FUNCTION public.epigraph_lock_claims_for_share(
+    p_claim_ids uuid[], p_group_id uuid, p_hull boolean, p_also uuid[])
+RETURNS void
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_principal uuid := public.epigraph_principal_id();
+    v_readable uuid[] := COALESCE(public.epigraph_session_groups(), ARRAY[]::uuid[]);
+    v_home uuid;
+    v_ids uuid[];
+    v_held uuid[] := ARRAY[]::uuid[];
+    v_need uuid[];
+    v_locked bigint;
+BEGIN
+    SELECT array_agg(DISTINCT x) INTO v_ids FROM unnest(p_claim_ids) x WHERE x IS NOT NULL;
+    IF v_principal IS NULL OR p_group_id IS NULL OR p_hull IS NULL
+       OR v_ids IS NULL OR cardinality(v_ids) > 500 THEN
+        RETURN;
+    END IF;
+    SELECT a.operator_group_id INTO v_home FROM public.epigraph_operator_actor(v_principal) a;
+    IF v_home IS NULL THEN
+        SELECT g.id INTO v_home FROM public.groups g
+         WHERE g.did_key = 'did:epigraph:personal:' || v_principal::text
+           AND g.kind = 'personal';
+    END IF;
+    IF v_home IS NULL OR p_group_id = v_home OR NOT v_home = ANY(v_readable)
+       OR NOT public.epigraph_is_human_operator(v_principal)
+       OR NOT EXISTS (SELECT 1 FROM public.epigraph_live_memberships(v_principal) m
+                       WHERE m.group_id = v_home AND m.role IN ('writer', 'admin'))
+       OR NOT EXISTS (SELECT 1 FROM public.epigraph_writable_teams(v_principal) t
+                       WHERE t.group_id = p_group_id AND t.via = 'own') THEN
+        RETURN;
+    END IF;
+
+    IF p_hull THEN
+        -- 456: one walk at a time per home group: two that start from
+        -- different revisions of one chain would each hold what the other
+        -- locks next.
+        PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+            'epigraph.share_hull:' || v_home::text, 0));
+    END IF;
+    -- As a narrowing or a publicize locks its own, before anything is read from
+    -- them. What became reachable while that waited, or since an earlier call of
+    -- this transaction, is locked without waiting, or the call is retried.
+    LOOP
+        SELECT array_agg(s.id ORDER BY s.id) INTO v_need FROM (
+            SELECT unnest(public.epigraph_share_lock_set(v_ids, v_home, p_hull)) AS id
+            UNION
+            SELECT c.id FROM public.claims c
+             WHERE c.id = ANY(p_also)
+               AND (c.visibility::text = 'public' OR c.owner_group_id = ANY(v_readable))
+        ) s
+         WHERE NOT s.id = ANY(v_held);
+        EXIT WHEN v_need IS NULL;
+        IF pg_catalog.current_setting('epigraph.share_claims_locked', true)
+           IS DISTINCT FROM 'on' THEN
+            PERFORM 1 FROM public.claims c
+              WHERE c.id = ANY(v_need) ORDER BY c.id FOR NO KEY UPDATE;
+            PERFORM pg_catalog.set_config('epigraph.share_claims_locked', 'on', true);
+        ELSE
+            SELECT count(*) INTO v_locked FROM (
+                SELECT 1 FROM public.claims c
+                 WHERE c.id = ANY(v_need) ORDER BY c.id FOR NO KEY UPDATE SKIP LOCKED) l;
+            IF v_locked <> cardinality(v_need) THEN
+                RAISE EXCEPTION 'VIS04: a claim next to these changed while '
+                                'share_claims_with_team ran; nothing was changed, retry'
+                    USING ERRCODE = '40001';
+            END IF;
+        END IF;
+        v_held := v_held || v_need;
+    END LOOP;
+END $$;
+REVOKE EXECUTE ON FUNCTION
+    public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[]) FROM PUBLIC;
+
+-- 456's body; delta = the call that locks before the walk, which replaces the
+-- walk's own advisory lock and its lock of the named claims. CREATE OR REPLACE
+-- keeps owner and ACL.
 CREATE OR REPLACE FUNCTION public.epigraph_share_claims_with_team(
     p_claim_ids uuid[], p_group_id uuid, p_reason text, p_hull boolean)
 RETURNS TABLE (claim_id uuid, outcome text, reached_from uuid)
@@ -349,8 +444,6 @@ DECLARE
     v_line uuid[] := ARRAY[]::uuid[];
     v_line_from uuid[] := ARRAY[]::uuid[];
     v_locked bigint;
-    v_held uuid[] := ARRAY[]::uuid[];
-    v_need uuid[];
 BEGIN
     IF v_principal IS NULL THEN
         RAISE EXCEPTION 'VIS01: sharing with a team needs an authenticated principal; '
@@ -400,41 +493,9 @@ BEGIN
     END IF;
 
     v_named := v_ids;
-    IF v_person AND v_home_writer AND v_team_ok
-       AND v_home = ANY(COALESCE(v_readable, ARRAY[]::uuid[])) THEN
-        IF p_hull THEN
-            -- 456: one walk at a time per home group: two that start from
-            -- different revisions of one chain would each hold what the other
-            -- locks next.
-            PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
-                'epigraph.share_hull:' || v_home::text, 0));
-        END IF;
-        -- 479 section 2: the claims to move and the claims their edges join
-        -- them to, locked in ONE id-ordered statement, as a narrowing or a
-        -- publicize locks its own, before anything is read from them. What
-        -- became reachable while that waited is locked without waiting, or the
-        -- call is retried: no lock is waited for out of order.
-        LOOP
-            SELECT array_agg(s.id ORDER BY s.id) INTO v_need
-              FROM unnest(public.epigraph_share_lock_set(v_ids, v_home, p_hull)) AS s(id)
-             WHERE NOT s.id = ANY(v_held);
-            EXIT WHEN v_need IS NULL;
-            IF cardinality(v_held) = 0 THEN
-                PERFORM 1 FROM public.claims c
-                  WHERE c.id = ANY(v_need) ORDER BY c.id FOR NO KEY UPDATE;
-            ELSE
-                SELECT count(*) INTO v_locked FROM (
-                    SELECT 1 FROM public.claims c
-                     WHERE c.id = ANY(v_need) ORDER BY c.id FOR NO KEY UPDATE SKIP LOCKED) l;
-                IF v_locked <> cardinality(v_need) THEN
-                    RAISE EXCEPTION 'VIS04: a claim next to these changed while '
-                                    'share_claims_with_team ran; nothing was changed, retry'
-                        USING ERRCODE = '40001';
-                END IF;
-            END IF;
-            v_held := v_held || v_need;
-        END LOOP;
-    END IF;
+    -- 479 section 2: the claims to move and the claims next to them, locked
+    -- before anything is read from them.
+    PERFORM public.epigraph_lock_claims_for_share(v_ids, p_group_id, p_hull, NULL);
 
     -- 456 section 1: the named claims' saved revisions, private to the same
     -- home group. Each round LOCKS the frontier and only then reads what it
@@ -686,6 +747,8 @@ DO $$ BEGIN
                 'OWNER TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_share_lock_set(uuid[], uuid, boolean) '
                 'OWNER TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_lock_claims_for_share('
+                'uuid[], uuid, boolean, uuid[]) OWNER TO epigraph_maintenance';
     ELSE
         RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 479 bodies stay '
                      'owned by the migrating role. Run `epigraph-tenancy-backfill verify` '
@@ -694,5 +757,7 @@ DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_app') THEN
         EXECUTE 'GRANT EXECUTE ON FUNCTION '
                 'public.epigraph_lock_writable_claim_for_attach(uuid) TO epigraph_app';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_lock_claims_for_share('
+                'uuid[], uuid, boolean, uuid[]) TO epigraph_app';
     END IF;
 END $$;

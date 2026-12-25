@@ -459,11 +459,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // keyed: locks an edge whose BBA the fn just read through its viewer. The
-    // answer (in force or not) is not used.
+    // answer (in force or not) is not used. The share's lock (migration 479)
+    // decides by the session's own rights and answers nothing.
     (
         "retraction_cascade.rs",
         "lock_downstream",
-        &["EdgeRepository::lock_in_force"],
+        &[
+            "ClaimRepository::lock_for_share_conn",
+            "EdgeRepository::lock_in_force",
+        ],
     ),
     (
         "retraction_cascade.rs",
