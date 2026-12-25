@@ -138,11 +138,13 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     // `ClaimEmbeddingJobService`, the `embedding_generation` handler: only
     // `jobs_drain::build_job_runner` (the drain timer) registers it. One per
     // trait method that touches the database: `already_embedded`,
-    // `embedding_declined`, `get_claim_text`, `generate_and_store`.
+    // `embedding_declined`, `get_claim_text`, `generate_and_store`. And two of
+    // the evidence job's service there, registered beside it: one for its read,
+    // one for its store, so none is held across the provider call.
     (
         "crates/epigraph-api/src/embedding_restore.rs",
         "unscoped_for_maintenance(",
-        4,
+        6,
     ),
 ];
 
