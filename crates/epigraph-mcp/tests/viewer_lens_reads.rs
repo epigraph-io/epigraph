@@ -20,7 +20,7 @@
 mod fixture;
 
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{PgPool, ScopedPool, SessionGucMode};
+use epigraph_db::{MassFunctionRepository, PgPool, ScopedPool, SessionGucMode};
 use epigraph_engine::edge_factor::{
     auto_wire_ds_for_edge, ensure_binary_frame, recompute_atom_cache, CacheWriteCause,
     EdgeFactorOutcome, LegacyFold,
@@ -423,6 +423,90 @@ async fn a_recall_page_carries_each_callers_own_lens_on_the_app_role(pool: PgPoo
         before,
         "a lensed page stores no belief"
     );
+}
+
+/// `recall` serves the page and names `lens` in `degraded` when a hit's lens
+/// could not be computed: once for a claim whose stored BBA cannot be folded,
+/// once for a page whose frame cannot be read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_recall_page_reports_a_lens_it_could_not_compute(pool: PgPool) {
+    let f = co_owned_input(&pool).await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "mcp-lens-refused").await;
+    let refused = fixture::seed_public_claim(&pool, author, "mcp lens refused").await;
+    recallable(&pool).await;
+    let server = app_role_server(&pool).await;
+    let page_of = |lens: bool| {
+        recall_page(
+            Tool::Recall,
+            &server,
+            &f.both,
+            serde_json::json!({ "viewer_lens": lens }),
+        )
+    };
+    let page = page_of(true).await.expect("page");
+    assert!(page.get("degraded").is_none(), "PREMISE: {page}");
+
+    let binary: Uuid = sqlx::query_scalar("SELECT id FROM frames WHERE name = 'binary_truth'")
+        .fetch_one(&pool)
+        .await
+        .expect("binary_truth");
+    MassFunctionRepository::store_with_perspective(
+        &pool,
+        refused,
+        binary,
+        Some(author),
+        None,
+        &serde_json::json!({"0": "not a number", "0,1": 0.5}),
+        None,
+        None,
+        Some(1.0),
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("store a BBA no fold accepts");
+
+    for what in ["one claim", "the frame"] {
+        if what == "the frame" {
+            // The first cause goes, so the second is measured alone.
+            sqlx::query("DELETE FROM mass_functions WHERE claim_id = $1")
+                .bind(refused)
+                .execute(&pool)
+                .await
+                .expect("drop the BBA");
+            sqlx::query("UPDATE frames SET hypotheses = ARRAY['x', NULL] WHERE id = $1")
+                .bind(binary)
+                .execute(&pool)
+                .await
+                .expect("a frame no reader decodes");
+        }
+        let plain = page_of(false).await.expect("plain page");
+        assert!(plain.get("degraded").is_none(), "{what}: {plain}");
+        let page = page_of(true).await.expect("the page is served");
+        assert_eq!(
+            page["degraded"],
+            serde_json::json!(["lens"]),
+            "{what}: {page}"
+        );
+
+        let mut lensed = hits(&page);
+        for (id, hit) in &mut lensed {
+            let lens = hit.as_object_mut().expect("hit").remove("lensed_belief");
+            if *id == refused.to_string() {
+                assert_eq!(lens, None, "{what}: no lens on the refused claim");
+            }
+            if what == "one claim" && *id == f.target.to_string() {
+                assert!(lens.is_some(), "{what}: the other claims keep theirs");
+            }
+        }
+        assert_eq!(lensed, hits(&plain), "{what}: the page is the plain one");
+        let recalled = |id: Uuid| lensed.iter().any(|(h, _)| *h == id.to_string());
+        assert!(
+            recalled(refused) && recalled(f.target),
+            "PREMISE: both are recalled: {page}"
+        );
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]

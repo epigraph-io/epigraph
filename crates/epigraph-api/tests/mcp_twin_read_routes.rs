@@ -1634,16 +1634,22 @@ async fn co_owned_input(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
     (target, both, co_only)
 }
 
-/// Backlog c08ba5fa: `viewer_lens` on `POST /api/v1/recall` and
-/// `GET /api/v1/claims/:id/belief` serves the caller's own fold, the one MCP
-/// `get_belief` serves it, and nothing without the flag. (`/recall/context`
-/// is the same `epigraph_service` call as its tool, whose lens is measured in
-/// `epigraph-mcp/tests/viewer_lens_reads.rs`; its search is dense only and
-/// this router has no embedder.)
+/// Backlog c08ba5fa: `viewer_lens` on `POST /api/v1/recall`,
+/// `POST /api/v1/recall/context` and `GET /api/v1/claims/:id/belief` serves
+/// the caller's own fold, the one MCP `get_belief` serves it, and nothing
+/// without the flag. The router embeds every query to axis 0, since
+/// `/recall/context` ranks by embedding only.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_viewer_lens_twins_serve_the_callers_own_fold(pool: PgPool) {
-    let (router, server) = surfaces(&pool).await;
+    let (router, server) = surfaces_with(
+        &pool,
+        Some(std::sync::Arc::new(AxisZeroEmbedder)),
+        Some(EmbeddingProviderKind::OpenAi),
+    )
+    .await;
     let (target, both, co_only) = co_owned_input(&pool).await;
+    let near = epigraph_db::pgvector_literal(&tilted(1, 0.1));
+    fixture::set_claim_embedding(&pool, target, &near).await;
     let id = target.to_string();
 
     for (who, agent) in [("both", both), ("co-owner only", co_only)] {
@@ -1673,20 +1679,26 @@ async fn the_viewer_lens_twins_serve_the_callers_own_fold(pool: PgPool) {
 
             let params = json!({ "query": "quorvalium lens target", "min_truth": 0.0,
                                  "limit": 10, "viewer_lens": flag });
-            let (status, body) = call(
-                &router,
-                Method::POST,
-                "/api/v1/recall",
-                Some(&token),
-                Some(params),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{who}: {body}");
-            let hit = body["results"]
-                .as_array()
-                .and_then(|r| r.iter().find(|h| h["claim_id"] == json!(id)))
-                .unwrap_or_else(|| panic!("{who}: PREMISE: the target is recalled: {body}"));
-            assert_eq!(hit.get("lensed_belief"), want, "{who}, {flag}: {hit}");
+            for (path, key) in [
+                ("/api/v1/recall", "claim_id"),
+                ("/api/v1/recall/context", "paragraph_id"),
+            ] {
+                let (status, body) = call(
+                    &router,
+                    Method::POST,
+                    path,
+                    Some(&token),
+                    Some(params.clone()),
+                )
+                .await;
+                let at = format!("{path}, {who}, {flag}");
+                assert_eq!(status, StatusCode::OK, "{at}: {body}");
+                let hit = body["results"]
+                    .as_array()
+                    .and_then(|r| r.iter().find(|h| h[key] == json!(id)))
+                    .unwrap_or_else(|| panic!("{at}: PREMISE: the target is recalled: {body}"));
+                assert_eq!(hit.get("lensed_belief"), want, "{at}: {hit}");
+            }
         }
         let (_, plain) = call(
             &router,

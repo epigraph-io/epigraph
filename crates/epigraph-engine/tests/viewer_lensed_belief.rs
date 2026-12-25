@@ -513,6 +513,80 @@ async fn the_batch_serves_each_claim_its_single_lens(pool: PgPool) {
     );
 }
 
+/// On a page, a claim folds only its rows on its own lens frame, at the
+/// hypothesis its assignment on THAT frame names, and only when the viewer
+/// may read that assignment.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_batch_folds_each_claim_on_its_own_frame_and_a_readable_assignment(pool: PgPool) {
+    let f = co_owned_input(&pool).await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "frame-author").await;
+    let binary = binary_truth(&pool).await;
+    let names = ["A".to_string(), "B".to_string()];
+    let other = FrameRepository::create(&pool, "lens_second", None, &names)
+        .await
+        .expect("frame")
+        .id;
+    let claim = |what: &'static str| fixture::seed_public_claim(&pool, author, what);
+    let two_frames = claim("rows on two frames").await;
+    let assigned_elsewhere = claim("assigned on the other frame").await;
+    let narrowed = claim("assignment narrowed to a group").await;
+    let ids = [two_frames, assigned_elsewhere, narrowed];
+
+    let masses = serde_json::json!({"0": 0.3, "1": 0.2, "0,1": 0.5});
+    for id in ids {
+        store(&pool, id, binary, None, None, masses.clone()).await;
+    }
+    let elsewhere = serde_json::json!({"0": 0.6, "0,1": 0.4});
+    store(&pool, two_frames, other, None, None, elsewhere).await;
+    for (id, frame) in [(assigned_elsewhere, other), (narrowed, binary)] {
+        FrameRepository::assign_claim(&pool, id, frame, Some(1))
+            .await
+            .expect("assign");
+    }
+    let n = sqlx::query(
+        "UPDATE claim_frames SET visibility = 'group', owner_group_id = $2 WHERE claim_id = $1",
+    )
+    .bind(narrowed)
+    .bind(f.owner_group)
+    .execute(&pool)
+    .await
+    .expect("narrow the assignment")
+    .rows_affected();
+    assert_eq!(n, 1, "PREMISE: the assignment is narrowed");
+
+    for fold in ["legacy", "aef", "aef_standalone"] {
+        let m = modes(fold);
+        for (who, viewer) in [("both", &f.both), ("public", &f.public)] {
+            let got = batch(&pool, viewer, &ids, &m).await;
+            for id in ids {
+                let mut conn = pool.acquire().await.expect("acquire");
+                let single = viewer_lensed_belief_conn(&mut conn, viewer, id, &m)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .transpose();
+                assert_eq!(got.get(&id), single.as_ref(), "{fold}, {who}, {id}");
+            }
+            if fold != "legacy" {
+                continue;
+            }
+            // The equality above is not two copies of one mistake.
+            let narrowed_belief = if who == "both" { 0.2 } else { 0.3 };
+            for (id, want) in [
+                (two_frames, 0.3),
+                (assigned_elsewhere, 0.3),
+                (narrowed, narrowed_belief),
+            ] {
+                let (frame, seen) = got[&id].as_ref().expect("folds");
+                assert_eq!(*frame, binary, "{who}, {id}");
+                assert!(
+                    (seen.belief - want).abs() < 1e-9,
+                    "{who}, {id}: want {want}, got {seen:?}"
+                );
+            }
+        }
+    }
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_batch_never_writes_and_its_statements_do_not_grow_with_the_page(pool: PgPool) {
     let f = co_owned_input(&pool).await;
