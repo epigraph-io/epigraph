@@ -66,6 +66,8 @@
 //!   `verify_claim` with their types (and `ClaimResponse`, the claim row every
 //!   MCP claim read answers with), and [`key_binding`], the claim-signature
 //!   binder `verify_claim` reports (backlog 36c354e5).
+//! * [`claim_bbas`]: the core of `list_claim_bbas` with its types (backlog
+//!   5d0f3d49).
 //! * [`alternative_sets`]: the core of `suggest_alternative_sets` with its
 //!   types (backlog 36c354e5). With [`ingest`] and [`claims_read`], every core
 //!   the MCP read twins run is here, so `routes::mcp_twins` names no MCP item.
@@ -114,6 +116,7 @@
 pub mod alternative_sets;
 pub mod background;
 pub mod catalog;
+pub mod claim_bbas;
 pub mod claims;
 pub mod claims_read;
 pub mod ctx;

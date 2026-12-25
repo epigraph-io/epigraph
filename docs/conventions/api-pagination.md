@@ -88,6 +88,11 @@ Following the convention (`after`, `next_cursor`):
 - `routes/recall_events.rs::list_own_recall_events` (`GET /api/v1/recall-events`).
   This is the first endpoint on `Page<T>`. Its `limit` defaults to 20 and is
   clamped to `[1, 200]`.
+- `routes/mcp_twins.rs::list_claim_bbas` (`GET /api/v1/claims/:id/bbas`), the
+  twin of MCP `list_claim_bbas`, which takes the same `after` and `limit`. It
+  reads in ASCENDING `(created_at, id)` order, the order the belief fold lists
+  its rows in, and its `limit` defaults to its maximum, 100: a caller looking
+  for a free key needs every row.
 - `routes/claims_query.rs::list_claims_query` (`GET /api/v1/claims`).
 - `routes/graph.rs::themes_overview`, `routes/guest.rs::themes_overview`.
 - `routes/sources.rs::sources_overview`.

@@ -96,6 +96,8 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("get_workflow_executions", "claims:read"),
     ("get_workflow_plan", "claims:read"),
     ("list_challenges", "claims:read"),
+    // One claim's stored BBAs (backlog 5d0f3d49): viewer-stamped SELECTs only.
+    ("list_claim_bbas", "claims:read"),
     ("list_events", "claims:read"),
     ("list_frames", "claims:read"),
     ("list_match_candidates", "claims:read"),

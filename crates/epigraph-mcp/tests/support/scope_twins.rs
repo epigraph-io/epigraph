@@ -119,6 +119,7 @@ pub const TWINS: &[Twin] = &[
     same("get_theme", "GET /api/v1/graph/themes/:theme_id/expand", Http::SignedIn),
     same("get_workflow_plan", "GET /api/v1/workflows/:id/plan", READ),
     same("list_challenges", "GET /api/v1/claims/:id/challenges", Http::SignedIn),
+    same("list_claim_bbas", "GET /api/v1/claims/:id/bbas", READ),
     same("list_events", "GET /api/v1/events", Http::SignedIn),
     same("list_frames", "GET /api/v1/frames", Http::SignedIn),
     same("list_match_candidates", "GET /api/v1/match_candidates", READ),

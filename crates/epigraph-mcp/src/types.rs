@@ -1680,6 +1680,9 @@ pub struct CompareMethodsParams {
     pub perspective_id: Option<String>,
 }
 
+/// `list_claim_bbas`' parameters, which its REST twin fills too.
+pub use epigraph_service::claim_bbas::ListClaimBbasParams;
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScopedBeliefParams {
     #[schemars(description = "UUID of the claim")]

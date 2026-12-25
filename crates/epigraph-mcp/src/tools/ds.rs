@@ -2,7 +2,7 @@
 
 use rmcp::model::*;
 
-use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
+use crate::errors::{from_service, internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::*;
 
@@ -1329,6 +1329,24 @@ fn compare_rules_error(e: epigraph_engine::rule_comparison::CompareRulesError) -
         }
         CompareRulesError::Internal(inner) => internal_error(inner),
     }
+}
+
+/// MCP `list_claim_bbas`: the claim's stored BBAs on one frame, from
+/// [`epigraph_service::claim_bbas::list_claim_bbas_on`] (its REST twin,
+/// `GET /api/v1/claims/:id/bbas`, calls the same function).
+pub async fn list_claim_bbas(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: ListClaimBbasParams,
+) -> Result<CallToolResult, McpError> {
+    let mut read = server.read_as(viewer, "list_claim_bbas").await?;
+    let page = epigraph_service::claim_bbas::list_claim_bbas_on(&mut read, viewer, &params)
+        .await
+        .map_err(from_service)?;
+    read.commit().await.map_err(internal_error)?;
+    let page =
+        page.ok_or_else(|| invalid_params(format!("claim {} not found", params.claim_id)))?;
+    success_json(&page)
 }
 
 pub async fn scoped_belief(

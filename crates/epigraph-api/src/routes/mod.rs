@@ -1402,6 +1402,7 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/compare-methods",
             get(mcp_twins::compare_methods),
         )
+        .route("/api/v1/claims/:id/bbas", get(mcp_twins::list_claim_bbas))
         .route(
             "/api/v1/alternative-sets/suggestions",
             get(mcp_twins::suggest_alternative_sets),
