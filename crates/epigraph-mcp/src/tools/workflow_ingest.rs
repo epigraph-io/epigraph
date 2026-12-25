@@ -736,6 +736,10 @@ async fn wire_ds_after_ingest(
 /// reader ordering a workflow's steps by `created_at` passed every test built on
 /// this fixture while it returned steps in UUID order on the server. A fixture
 /// that differs from production on the very property under test cannot see it.
+///
+/// Test builds only: the crate's own tests, and its integration tests through
+/// the `test-support` feature.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn do_ingest_workflow_via_pool(
     pool: &sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1195,8 +1199,8 @@ async fn lineage_max_generation(
     Ok(max)
 }
 
-/// Inner helper: same as [`improve_workflow_hierarchy_via_pool`] but also
-/// returns the executor's `inserted` vec so MCP entry points can embed.
+/// Inner helper: resolves the variant's identity and ingests it, and returns
+/// the executor's `inserted` vec so MCP entry points can embed.
 /// Called by `improve_workflow_hierarchy` (this module) — kept private since
 /// no other module needs the inserted vec for this path.
 async fn improve_workflow_hierarchy_with_inserted(
@@ -1254,7 +1258,8 @@ async fn improve_workflow_hierarchy_with_inserted(
 /// it is a fixture entry point for `#[sqlx::test]`, which connects as a
 /// `BYPASSRLS` superuser. The production path is
 /// [`improve_workflow_hierarchy`], which holds a server and can reach the
-/// `ScopedPool`.
+/// `ScopedPool`. Test builds only, as that one is.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn improve_workflow_hierarchy_via_pool(
     pool: &sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,

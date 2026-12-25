@@ -1733,6 +1733,7 @@ dependencies = [
  "epigraph-ingest",
  "epigraph-ingest-executor",
  "epigraph-interfaces",
+ "epigraph-mcp",
  "epigraph-service",
  "futures",
  "hex",

@@ -234,6 +234,61 @@ async fn evidence_write_alone_stores_the_evidence_and_leaves_the_claim_row(pool:
     assert!(names_the_scope(&served), "{served}");
 }
 
+/// The same on a compound claim, one with `decomposes_to` parts: the evidence
+/// and its BBA are stored on the compound, and neither its own row nor a
+/// part's is written. With `claims:write` the compound's row is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_write_alone_leaves_a_compound_claims_row(pool: PgPool) {
+    let (owner, group) = fixture::seed_agent_with_group(&pool, "routed-evidence-owner").await;
+    let compound = public_claim(&pool, owner, group).await;
+    let mut parts = Vec::new();
+    for _ in 0..2 {
+        let part = public_claim(&pool, owner, group).await;
+        insert_claim_edge(&pool, compound, part, "decomposes_to").await;
+        parts.push((part, stored(&pool, part).await));
+    }
+    let before = stored(&pool, compound).await;
+    let url = listener(&pool).await;
+
+    let served = reply(
+        &call(
+            &url,
+            &token(owner, &["claims:read", "evidence:write"]),
+            "update_with_evidence",
+            args(compound, "about the whole compound", &[]),
+        )
+        .await,
+    );
+    let after = stored(&pool, compound).await;
+    assert_eq!(after.evidence, before.evidence + 1, "{served}");
+    assert!(after.bbas > before.bbas, "{served}");
+    assert_eq!(after.truth_value, before.truth_value, "{served}");
+    assert_eq!(after.labels, before.labels, "{served}");
+    assert_eq!(served["truth_written"], false, "{served}");
+    assert_eq!(served["truth_after"], served["truth_before"], "{served}");
+    assert!(names_the_scope(&served), "{served}");
+
+    let both = reply(
+        &call(
+            &url,
+            &token(owner, &["claims:read", "claims:write", "evidence:write"]),
+            "update_with_evidence",
+            args(compound, "more about the whole compound", &[]),
+        )
+        .await,
+    );
+    let written = stored(&pool, compound).await;
+    assert_eq!(both["truth_written"], true, "CALIBRATION: {both}");
+    assert!(
+        written.truth_value > before.truth_value,
+        "CALIBRATION: with claims:write the same compound's row is written: {both}"
+    );
+    assert!(!names_the_scope(&both), "{both}");
+    for (part, was) in parts {
+        assert_eq!(stored(&pool, part).await, was, "a part is not written");
+    }
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn both_scopes_write_the_claim_row_too(pool: PgPool) {
     let (owner, group) = fixture::seed_agent_with_group(&pool, "routed-evidence-owner").await;
