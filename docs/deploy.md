@@ -4038,8 +4038,8 @@ estimated; an edge whose effect cannot be computed without writing is left as
 |---|---|
 | `ended_edge`, `candidate`, `belief_neutral`, `retired_end` | the edge or one of its claims no longer takes part |
 | `ingest_agent_unproven` | no single ingesting agent is proven for the edge from the paper's `asserts`, `processed_by` and ingest records, so nobody can sign; an edge added by a second ingest at the same pipeline version is one |
-| `ingest_writer_differs` | the edge was written while one agent's ingest was open, but its recorded writer is someone else |
-| `ingest_writer_unrecorded` | the same, and the edge records no writer, or is older than the last `epigraph_reown_legacy_edges_to_signer` run, which rewrites that record |
+| `ingest_writer_differs` | the edge was written while one agent's ingest was open, or at its exact time, but its recorded writer is someone else |
+| `ingest_writer_unrecorded` | the edge was written while one agent's ingest was open, and it records no writer or is older than the last `epigraph_reown_legacy_edges_to_signer` run, which rewrites that record |
 | `ingest_unmarked` | the paper's `asserts` rows do not name the ingest, and no trace has the edge's exact time |
 | `source_not_readable`, `target_not_writable` | the ingesting agent (with its operator's teams) lacks that right today; this decides every edge across two groups |
 | `not_predicted` | the target's evidence is filed on another frame, or it is assigned another hypothesis |

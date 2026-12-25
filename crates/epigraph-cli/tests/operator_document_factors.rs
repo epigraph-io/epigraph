@@ -1133,6 +1133,55 @@ async fn a_document_whose_rows_share_one_unmarked_instant_is_wired(pool: PgPool)
     login.drop(&pool).await;
 }
 
+/// On edges older than the last legacy re-own, the instant still names the
+/// agent where the recorded writer is the agent's or absent; a writer that is
+/// recorded as another's still leaves the edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_of_the_ingests_instant_with_another_writer_is_left_after_a_reown(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(
+        &author,
+        "reowned",
+        &[('A', '+', 'B'), ('C', '+', 'D'), ('E', '+', 'F')],
+    )
+    .await;
+    strip_factors(&pool).await;
+    let (own, foreign, nobody) = (
+        edge(&pool, "reowned", 'A', 'B').await,
+        edge(&pool, "reowned", 'C', 'D').await,
+        edge(&pool, "reowned", 'E', 'F').await,
+    );
+    let group = team(&pool).await;
+    for sql in [
+        "UPDATE edges SET created_at = (SELECT min(created_at) FROM edges), signature = NULL, \
+                signer_id = NULL, content_hash = NULL, \
+                properties = properties - 'ingest_written'"
+            .to_string(),
+        "DELETE FROM paper_ingest_records".to_string(),
+        format!("UPDATE edges SET writer_group_id = '{group}' WHERE id = '{foreign}'"),
+        format!("UPDATE edges SET writer_group_id = NULL WHERE id = '{nobody}'"),
+        "INSERT INTO security_events (event_type, agent_id, success, details) \
+         VALUES ('edges.legacy_signer_reown', NULL, true, '{}')"
+            .to_string(),
+    ] {
+        sqlx::query(&sql).execute(&pool).await.expect(&sql);
+    }
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(left(&plan), &json!({"ingest_writer_differs": 1}), "{plan}");
+    assert_eq!(id(&entry(&plan, foreign)["likely_agent"]), author.agent);
+    assert_eq!(
+        edges_of(&plan),
+        std::collections::BTreeSet::from([own, nobody])
+    );
+    assert_eq!(
+        plan["counts"]["by_recorded_writer"],
+        json!({"own_group": 1, "unrecorded": 1}),
+        "{plan}"
+    );
+    login.drop(&pool).await;
+}
+
 /// A second ingest at a pipeline version already stamped leaves no stamp of
 /// its own, so its edges are left for a decision, with the agent it was likely.
 #[sqlx::test(migrations = "../../migrations")]

@@ -48,8 +48,9 @@
 //!   database sets from the writing session) must also be a home group of the
 //!   agent: its own personal group, or its operator's. The maintenance step
 //!   `epigraph_reown_legacy_edges_to_signer` rewrites that column from the
-//!   edge's signing key, so on edges older than its last run the column counts
-//!   as no record. The plan counts its factors by which record they rest on.
+//!   edge's signing key, so on an edge older than its last run the column
+//!   cannot be that second proof. It can still speak against an agent the
+//!   edge's instant names. The plan counts its factors by what it says.
 //!
 //! An edge whose recorded writer is not the agent's is never the agent's,
 //! whatever its time. An edge neither rule gives an agent, or that two agents
@@ -140,7 +141,8 @@ pub enum Hold {
     /// Written while one agent's ingest was open, by a writer that is recorded
     /// as another.
     IngestWriterDiffers,
-    /// Written while one agent's ingest was open; the edge records no writer.
+    /// Written while one agent's ingest was open; the edge records no writer,
+    /// or one a later maintenance step may have written.
     IngestWriterUnrecorded,
     /// Written before one agent's stamp, after `asserts` rows that name no
     /// ingest.
@@ -265,9 +267,11 @@ pub struct DocEdge {
     pub target_id: Uuid,
     pub relationship: String,
     pub created_at: DateTime<Utc>,
-    /// The group of the session that wrote it, where that is recorded and no
-    /// later maintenance step may have rewritten it.
+    /// The group of the session that wrote it, where one is recorded.
     writer_group_id: Option<Uuid>,
+    /// Older than the last maintenance step that writes `writer_group_id`, so
+    /// that a match with an agent does not show the agent wrote it.
+    writer_may_be_rewritten: bool,
     ended: bool,
     committed: bool,
     neutral: bool,
@@ -569,11 +573,11 @@ async fn document_edges(
     Ok(sqlx::query_as(
         "SELECT e.id, e.source_id, e.target_id, e.relationship::text AS relationship, \
                 e.created_at, \
-                CASE WHEN e.created_at > COALESCE( \
-                          (SELECT max(r.created_at) FROM public.security_events r \
-                            WHERE r.event_type = 'edges.legacy_signer_reown'), \
-                          '-infinity'::timestamptz) \
-                     THEN e.writer_group_id END AS writer_group_id, \
+                e.writer_group_id, \
+                e.created_at <= COALESCE( \
+                    (SELECT max(r.created_at) FROM public.security_events r \
+                      WHERE r.event_type = 'edges.legacy_signer_reown'), \
+                    '-infinity'::timestamptz) AS writer_may_be_rewritten, \
                 COALESCE(e.valid_to <= now(), false) AS ended, \
                 e.candidate_state = 'committed' AS committed, \
                 COALESCE(e.properties->>'moves_belief' = 'false', false) AS neutral, \
@@ -688,27 +692,26 @@ impl Traces {
                 self.ends_asserted(paper, edge, |by| by.is_none() || by == Some(agent))
                     .and_then(|from| stamps.iter().find(|(at, _)| *at >= from))
             };
+            let own = self.writer(edge, agent).is_some();
             let fit = if let Some(&proof) = instant.and_then(|agents| agents.get(&agent)) {
-                Ok(proof)
+                own.then_some(proof).ok_or(Hold::IngestWriterDiffers)
             } else if open_at_the_edge(marked()) {
-                if edge.writer_group_id.is_some() {
-                    Ok(Proof::Marker)
-                } else {
+                if edge.writer_group_id.is_none() || edge.writer_may_be_rewritten {
                     Err(Hold::IngestWriterUnrecorded)
+                } else {
+                    own.then_some(Proof::Marker)
+                        .ok_or(Hold::IngestWriterDiffers)
                 }
             } else if open_at_the_edge(unmarked()) {
-                Err(Hold::IngestUnmarked)
+                Err(if own || edge.writer_may_be_rewritten {
+                    Hold::IngestUnmarked
+                } else {
+                    Hold::IngestWriterDiffers
+                })
             } else {
                 continue;
             };
-            found.insert(
-                agent,
-                if self.writer(edge, agent).is_some() {
-                    fit
-                } else {
-                    Err(Hold::IngestWriterDiffers)
-                },
-            );
+            found.insert(agent, fit);
         }
         found
     }
@@ -1663,6 +1666,7 @@ mod tests {
             relationship: "supports".to_string(),
             created_at: DateTime::UNIX_EPOCH,
             writer_group_id: None,
+            writer_may_be_rewritten: false,
             ended: false,
             committed: true,
             neutral: false,
@@ -1811,6 +1815,33 @@ mod tests {
             Err(Hold::IngestWriterDiffers),
             "an agent without a home group wrote no recorded edge"
         );
+    }
+
+    #[test]
+    fn a_writer_that_may_be_rewritten_speaks_against_an_agent_but_never_for_one() {
+        let (x, y) = (7, 8);
+        let ours = Uuid::from_u128(x);
+        let open = traces(&[(5, 1, Some(x)), (6, 2, Some(x))], &[(12, x)]);
+        let mut instant = traces(&[], &[(10, x)]);
+        instant.at(Uuid::from_u128(100), 10, ours, Proof::ProcessedBy);
+        // The agent's group, another's, none; in the open ingest, at the instant.
+        let signed = Ok((ours, Proof::ProcessedBy));
+        for (writer, at_the_instant) in [
+            (Some(x), signed),
+            (Some(y), Err(Hold::IngestWriterDiffers)),
+            (None, signed),
+        ] {
+            let mut e = edge(1, 2, false);
+            e.created_at = minute(10);
+            e.writer_group_id = writer.map(|w| Uuid::from_u128(w + 1000));
+            e.writer_may_be_rewritten = true;
+            assert_eq!(
+                attribute(&e, &open).1,
+                Err(Hold::IngestWriterUnrecorded),
+                "{writer:?} in the open ingest"
+            );
+            assert_eq!(attribute(&e, &instant).1, at_the_instant, "{writer:?}");
+        }
     }
 
     #[test]
