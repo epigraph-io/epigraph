@@ -1639,7 +1639,8 @@ mod integration {
 
     /// `GET /api/v1/lineage/:claim_id` walks the stored edges: from the middle
     /// of a chain, `ancestors` serves what is above it, `descendants` what is
-    /// below, and neither an unconnected claim.
+    /// below, and neither an unconnected claim nor another group's claim on the
+    /// chain.
     #[sqlx::test(migrations = "../../migrations")]
     async fn the_route_walks_the_stored_chain_in_the_asked_direction(pool: sqlx::PgPool) {
         let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "lineage-route").await;
@@ -1650,6 +1651,13 @@ mod integration {
         for pair in claims[..4].windows(2) {
             viewer_fixture::seed_edge(&pool, pair[0], pair[1]).await;
         }
+        // Another group's claim next to the middle, once above and once below.
+        let (stranger, theirs) =
+            viewer_fixture::seed_agent_with_group(&pool, "lineage-route-stranger").await;
+        let above = viewer_fixture::seed_group_claim(&pool, stranger, theirs, "above").await;
+        let below = viewer_fixture::seed_group_claim(&pool, stranger, theirs, "below").await;
+        viewer_fixture::seed_edge(&pool, above, claims[2]).await;
+        viewer_fixture::seed_edge(&pool, claims[2], below).await;
 
         let scoped = viewer_fixture::scoped_pool(&pool).await;
         let router = create_router(AppState::with_scoped_pool(scoped, ApiConfig::default()));
@@ -1685,6 +1693,9 @@ mod integration {
             let mut want = want.to_vec();
             want.sort_unstable();
             assert_eq!(got, want, "{direction}: {answer}");
+            for hidden in [above, below] {
+                assert!(!text.contains(&hidden.to_string()), "{direction}: {answer}");
+            }
         }
     }
 }
