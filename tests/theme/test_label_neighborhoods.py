@@ -243,3 +243,41 @@ def test_a_compound_is_no_sample(db, script_db, seed_agent):
             )
         db.commit()
         _cleanup(db, [run], ids, None, theme)
+
+
+@pytest.mark.parametrize("change", ["label", "sample"])
+def test_a_name_is_not_stored_over_what_changed_during_the_model_call(
+    db, seed_agent, monkeypatch, change
+):
+    """The label is the one read, and every sampled claim may still be quoted,
+    when the name is stored; otherwise the row is left alone."""
+    with db.cursor() as cur:
+        group = _group(cur, seed_agent)
+        theme = _theme(cur)
+        pub = _claim(cur, seed_agent, PUBLIC_TEXT)
+        run = _run(cur, 0)
+        nbr = _nbr(cur, run, theme, "neighborhood-1", [pub])
+    db.commit()
+
+    def meanwhile(prompt, result_path, cwd, timeout=120):
+        with db.cursor() as cur:
+            if change == "label":
+                cur.execute("UPDATE graph_neighborhoods SET label = 'neighborhood-0' "
+                            "WHERE id = %s", (nbr,))
+            else:
+                cur.execute("UPDATE claims SET visibility = 'group', owner_group_id = %s "
+                            "WHERE id = %s", (group, pub))
+        db.commit()
+        return {"label": "Name from the text read", "description": "ignored"}
+
+    monkeypatch.setattr(L, "call_claude_cli", meanwhile)
+    monkeypatch.delenv("MAINTENANCE_DATABASE_URL", raising=False)
+    monkeypatch.setattr(
+        sys, "argv", ["label_themes_llm.py", "--database-url", script_dsn(), "--neighborhoods"]
+    )
+    try:
+        assert L.main() == 0
+        db.rollback()
+        assert _label(db, nbr) == ("neighborhood-0" if change == "label" else "neighborhood-1")
+    finally:
+        _cleanup(db, [run], [pub], group, theme)
