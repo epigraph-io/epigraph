@@ -2247,6 +2247,10 @@ enum Command {
         /// Store the factors. Without it, the dry run.
         #[arg(long)]
         apply: bool,
+        /// Under `--apply`, the SHA-256 of the calibration.toml the API server
+        /// runs with (`sha256sum`). It must be this process's too.
+        #[arg(long)]
+        confirm_calibration: Option<String>,
         /// Under `--apply`, the dry run's `factors to store`, repeated back.
         #[arg(long)]
         confirm_edges: Option<u64>,
@@ -2287,6 +2291,10 @@ enum Command {
         /// Why; recorded on each retracted row. Required under `--apply`.
         #[arg(long, default_value = "")]
         reason: String,
+        /// Under `--apply`, the SHA-256 of the calibration.toml the API server
+        /// runs with (`sha256sum`). It must be this process's too.
+        #[arg(long)]
+        confirm_calibration: Option<String>,
         /// `lock_timeout` for each row.
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
@@ -3375,6 +3383,7 @@ async fn document_factors_validate(
         Command::WireDocumentFactors {
             out,
             apply,
+            confirm_calibration,
             confirm_edges,
             confirm_claims,
             manifest_out,
@@ -3385,6 +3394,8 @@ async fn document_factors_validate(
             allow_mode_skew,
         } => {
             let o = document_factors::Options {
+                calibration: document_factors::Calibration::read()?,
+                confirm_calibration: confirm_calibration.clone(),
                 modes: document_factors::Modes::read(BIN).await,
                 apply: *apply,
                 confirm_edges: *confirm_edges,
@@ -3401,9 +3412,16 @@ async fn document_factors_validate(
         }
         Command::ReverseDocumentFactors {
             apply,
+            confirm_calibration,
             allow_mode_skew,
             ..
-        } => (None, *apply, *allow_mode_skew),
+        } => {
+            let calibration = document_factors::Calibration::read()?;
+            if *apply {
+                calibration.confirm(confirm_calibration.as_deref())?;
+            }
+            (None, *apply, *allow_mode_skew)
+        }
         _ => return Ok(None),
     };
     let intent = if writes {

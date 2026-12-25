@@ -109,6 +109,7 @@ use epigraph_db::visibility::Viewer;
 use epigraph_db::{ClaimRepository, FrameRepository, MassFunctionRow};
 use epigraph_engine::belief_modes::{self, BeliefModes};
 use epigraph_engine::belief_profile::BeliefProfile;
+use epigraph_engine::calibration::{CalibrationConfig, CalibrationSource};
 use epigraph_engine::edge_factor::{
     build_edge_bba, edge_intra_locality_factor, edge_source_is_intra, find_binary_frame,
     preview_claim_belief_with_prospective, EdgeBbaBuild,
@@ -117,6 +118,7 @@ use epigraph_engine::sheaf::{restriction_kind_with_profile, RestrictionKind, Res
 use epigraph_service::ingest::factor_order;
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
@@ -465,7 +467,16 @@ impl Modes {
             std::env::var("EPIGRAPH_API").ok(),
             std::env::var("EPIGRAPH_API_URL").ok(),
         );
-        let not_as_the_api = match fetch_server_modes(&reqwest::Client::new(), &api).await {
+        // The server itself, not what a proxy variable or a redirect names.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build();
+        let theirs = match http {
+            Ok(http) => fetch_server_modes(&http, &api).await,
+            Err(e) => Err(e.to_string()),
+        };
+        let not_as_the_api = match theirs {
             Err(why) => Some(format!("the API's could not be read: {why}")),
             Ok(theirs) => {
                 let skew: Vec<String> = ours.skew(&theirs).iter().map(|s| s.to_string()).collect();
@@ -483,10 +494,69 @@ impl Modes {
     }
 }
 
+/// The calibration this process weighs and folds with. An API server does not
+/// report its own, so nothing here says that they are the same: a run that
+/// writes needs the digest of the server's, stated by the operator.
+#[derive(Debug, Clone, Serialize)]
+pub struct Calibration {
+    /// The file `CALIBRATION_PATH` names, or the copy compiled in.
+    pub source: String,
+    /// SHA-256 of the TOML text, as `sha256sum` gives it for the file.
+    pub sha256: String,
+}
+
+impl Calibration {
+    /// The process's calibration.
+    ///
+    /// # Errors
+    /// `CALIBRATION_PATH` names a file that cannot be loaded: the copy compiled
+    /// in would then be used in its place.
+    pub fn read() -> anyhow::Result<Self> {
+        let source = CalibrationConfig::cached_source();
+        if let CalibrationSource::Embedded {
+            failed_override: Some((path, why)),
+        } = source
+        {
+            bail!(
+                "CALIBRATION_PATH={} cannot be loaded ({why}); nothing was done",
+                path.display()
+            );
+        }
+        Ok(Self {
+            source: source.to_string(),
+            sha256: hex::encode(Sha256::digest(CalibrationConfig::cached_text())),
+        })
+    }
+
+    /// Refuse a writing run unless `server`, the operator's word for what the
+    /// API server runs with, is this calibration's digest.
+    ///
+    /// # Errors
+    /// It is missing or another.
+    pub fn confirm(&self, server: Option<&str>) -> anyhow::Result<()> {
+        match server {
+            None => bail!(
+                "--apply needs --confirm-calibration <SHA-256 of the calibration.toml the API \
+                 server runs with>: the server does not report it, so it is not checked"
+            ),
+            Some(server) if server.trim().eq_ignore_ascii_case(&self.sha256) => Ok(()),
+            Some(server) => bail!(
+                "refusing: --confirm-calibration {server} is not this process's calibration, {} \
+                 ({}); nothing was done",
+                self.sha256,
+                self.source
+            ),
+        }
+    }
+}
+
 /// The run's options.
 #[derive(Debug, Clone)]
 pub struct Options {
     pub modes: Modes,
+    pub calibration: Calibration,
+    /// Under `--apply`, the digest of the API server's calibration.
+    pub confirm_calibration: Option<String>,
     pub apply: bool,
     /// Under `--apply`, the dry run's count of factors to store.
     pub confirm_edges: Option<u64>,
@@ -525,17 +595,19 @@ pub fn validate(o: &Options) -> anyhow::Result<()> {
         if o.max_batches == Some(0) {
             bail!("--max-batches must be at least 1");
         }
+        o.calibration.confirm(o.confirm_calibration.as_deref())?;
     } else {
         if o.out.is_none() {
             bail!("a dry run needs --out <a new file> for its machine-readable plan");
         }
-        if o.confirm_edges.is_some()
+        if o.confirm_calibration.is_some()
+            || o.confirm_edges.is_some()
             || o.confirm_claims.is_some()
             || o.manifest_out.is_some()
             || o.max_batches.is_some()
         {
             bail!(
-                "--confirm-edges, --confirm-claims, --manifest-out and --max-batches go with \
+                "--confirm-calibration, --confirm-edges, --confirm-claims, --manifest-out and --max-batches go with \
                  --apply; nothing was done"
             );
         }
@@ -1510,14 +1582,15 @@ pub fn counts(p: &Plan) -> Value {
 
 /// The machine-readable report.
 #[must_use]
-pub fn report(p: &Plan, modes: &Modes, session_user: &str, read_only: bool) -> Value {
+pub fn report(p: &Plan, o: &Options, session_user: &str, read_only: bool) -> Value {
     json!({
         "operation": OPERATION,
         "version": VERSION,
         "created_at": Utc::now().to_rfc3339(),
         "session_user": session_user,
         "session_default_read_only": read_only,
-        "belief_modes": modes,
+        "belief_modes": o.modes,
+        "calibration": o.calibration,
         "counts": counts(p),
         "factors": p.wires.iter().enumerate().map(|(n, w)| json!({
             "order": n,
@@ -1684,7 +1757,7 @@ pub async fn dry_run(
         writeln!(out, "{line}")?;
     }
     match &o.modes.not_as_the_api {
-        None => writeln!(out, "belief modes: the API server's")?,
+        None => writeln!(out, "belief modes: the same as the API server's")?,
         Some(why) => writeln!(
             out,
             "belief modes: NOT KNOWN to be the API server's, so the beliefs above hold only for \
@@ -1692,10 +1765,16 @@ pub async fn dry_run(
             o.modes.this_process.summary()
         )?,
     }
+    writeln!(
+        out,
+        "calibration: {}, sha256 {}; NOT CHECKED against the API server's, which does not report \
+         it: the beliefs above are the server's only if its calibration has this digest",
+        o.calibration.source, o.calibration.sha256
+    )?;
     if let Some(path) = &o.out {
         let mut file =
             super::create_private(path).with_context(|| format!("creating {}", path.display()))?;
-        serde_json::to_writer_pretty(&mut file, &report(&p, &o.modes, session_user, read_only))?;
+        serde_json::to_writer_pretty(&mut file, &report(&p, o, session_user, read_only))?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         writeln!(out, "plan: {}", path.display())?;
@@ -1704,7 +1783,8 @@ pub async fn dry_run(
         writeln!(
             out,
             "DRY RUN: nothing was written (session read-only by default: {}). After approval: \
-             --apply --confirm-edges {} --confirm-claims {} --manifest-out <new file> \
+             --apply --confirm-calibration <sha256 of the server's calibration.toml> \
+             --confirm-edges {} --confirm-claims {} --manifest-out <new file> \
              --reason <text>",
             if read_only { "yes" } else { "no" },
             p.wires.len(),

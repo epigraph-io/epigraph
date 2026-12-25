@@ -28,6 +28,13 @@ const BIN: &str = env!("CARGO_BIN_EXE_epigraph-operator");
 const DSN_ENV: &str = "EPIGRAPH_OPERATOR_MAINTENANCE_DSN";
 const READ_ONLY: &str = "-c default_transaction_read_only=on";
 
+/// `sha256sum` of the calibration.toml the binary was built with.
+static CALIBRATION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use sha2::{Digest, Sha256};
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../calibration.toml");
+    hex::encode(Sha256::digest(std::fs::read(file).expect(file)))
+});
+
 // ── the command ────────────────────────────────────────────────────────────
 
 struct Run {
@@ -72,6 +79,10 @@ async fn login(pool: &PgPool) -> Login {
 
 impl Login {
     fn run(&self, pgoptions: Option<&str>, args: &[&str]) -> Run {
+        self.run_with(pgoptions, None, args)
+    }
+
+    fn run_with(&self, pgoptions: Option<&str>, calibration: Option<&Path>, args: &[&str]) -> Run {
         let mut command = Command::new(BIN);
         command
             .args(args)
@@ -79,10 +90,14 @@ impl Login {
             .env_remove("DATABASE_URL")
             .env_remove("MAINTENANCE_DATABASE_URL")
             .env_remove("PGOPTIONS")
+            .env_remove("CALIBRATION_PATH")
             .env("EPIGRAPH_API", "http://127.0.0.1:9")
             .env(DSN_ENV, &self.url);
         if let Some(options) = pgoptions {
             command.env("PGOPTIONS", options);
+        }
+        if let Some(path) = calibration {
+            command.env("CALIBRATION_PATH", path);
         }
         let out = command.output().expect("spawn epigraph-operator");
         Run {
@@ -116,6 +131,8 @@ impl Login {
         let mut args = vec![
             "wire-document-factors",
             "--apply",
+            "--confirm-calibration",
+            &CALIBRATION,
             "--confirm-edges",
             &edges,
             "--confirm-claims",
@@ -489,6 +506,8 @@ async fn an_applied_plan_is_what_a_fresh_ingest_stores_and_what_the_dry_run_said
         &[
             "wire-document-factors",
             "--apply",
+            "--confirm-calibration",
+            &CALIBRATION,
             "--confirm-edges",
             &edges,
             "--confirm-claims",
@@ -574,6 +593,88 @@ async fn counts_that_differ_from_the_plan_are_refused(pool: PgPool) {
     assert_eq!(whole_database(&pool).await, before);
     let (run, _) = login.apply(&plan, &[]);
     assert_eq!(run.code, 0, "{}", run.show());
+    login.drop(&pool).await;
+}
+
+/// The plan names the calibration it was computed with and does not call it the
+/// server's; a file that cannot be loaded is refused, and so is a run that
+/// writes, either way, without the digest of the calibration in force.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_names_its_calibration_and_a_writing_run_needs_its_digest(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(&author, "calibration", &[('A', '+', 'B')]).await;
+    strip_factors(&pool).await;
+    let login = login(&pool).await;
+    let file = scratch("calibration.toml");
+    let shipped = concat!(env!("CARGO_MANIFEST_DIR"), "/../../calibration.toml");
+    let shipped = std::fs::read_to_string(shipped).expect("the workspace calibration");
+    std::fs::write(&file, format!("{shipped}\n# another file\n")).expect("write");
+    assert_eq!(login.plan()["calibration"]["sha256"], CALIBRATION.as_str());
+    let out = scratch("plan.json");
+    let named = login.run_with(
+        Some(READ_ONLY),
+        Some(&file),
+        &["wire-document-factors", "--out", p(&out)],
+    );
+    assert_eq!(named.code, 0, "{}", named.show());
+    let plan: Value = serde_json::from_slice(&std::fs::read(&out).expect("plan")).expect("JSON");
+    let sha256 = plan["calibration"]["sha256"].as_str().expect("a digest");
+    assert_ne!(sha256, CALIBRATION.as_str());
+    let source = plan["calibration"]["source"].as_str().expect("a source");
+    assert!(source.contains(p(&file)), "{source}");
+    assert!(
+        named
+            .stdout
+            .contains(&format!("sha256 {sha256}; NOT CHECKED")),
+        "{}",
+        named.show()
+    );
+
+    let absent = scratch("absent.toml");
+    let (plan_out, manifest) = (scratch("p.json"), scratch("m.jsonl"));
+    let apply = [
+        "wire-document-factors",
+        "--apply",
+        "--confirm-edges",
+        "1",
+        "--confirm-claims",
+        "1",
+        "--manifest-out",
+        p(&manifest),
+        "--reason",
+        "test",
+        "--allow-mode-skew",
+    ];
+    let reverse = [
+        "reverse-document-factors",
+        "--manifest",
+        p(&manifest),
+        "--apply",
+        "--reason",
+        "test",
+        "--allow-mode-skew",
+    ];
+    let (missing, another) = (
+        "--apply needs --confirm-calibration",
+        "is not this process's calibration",
+    );
+    let stated = ["--confirm-calibration", sha256];
+    for (calibration, args, why) in [
+        (
+            Some(absent.as_path()),
+            vec!["wire-document-factors", "--out", p(&plan_out)],
+            "cannot be loaded",
+        ),
+        (None, apply.to_vec(), missing),
+        (None, reverse.to_vec(), missing),
+        (None, [&apply[..], &stated[..]].concat(), another),
+        (None, [&reverse[..], &stated[..]].concat(), another),
+    ] {
+        let refused = login.run_with(Some(READ_ONLY), calibration, &args);
+        assert_eq!(refused.code, 1, "{args:?} {}", refused.show());
+        assert!(refused.stderr.contains(why), "{args:?} {}", refused.show());
+    }
+    assert!(!plan_out.exists() && !manifest.exists());
     login.drop(&pool).await;
 }
 
@@ -970,7 +1071,14 @@ async fn a_cross_group_factor_belongs_to_the_target_and_a_run_is_reversed(pool: 
     );
     assert_eq!(whole_database(&pool).await, before, "a dry reversal");
     let mut args = reverse.to_vec();
-    args.extend(["--apply", "--reason", "undo", "--allow-mode-skew"]);
+    args.extend([
+        "--apply",
+        "--reason",
+        "undo",
+        "--allow-mode-skew",
+        "--confirm-calibration",
+        &CALIBRATION,
+    ]);
     let undone = login.run(None, &args);
     assert_eq!(undone.code, 0, "{}", undone.show());
     assert!(
