@@ -69,9 +69,10 @@ pub struct MatchCandidateRow {
     /// [`DECLINED_BASIS_KEY`].
     #[sqlx(try_from = "StoredFeatures")]
     pub features: serde_json::Value,
-    /// The verifier was last asked about this pair and gave no verdict. Without
-    /// an earlier verdict nothing says how the two claims relate, and
-    /// [`MatchCandidateRepo::promote_if_pending`] refuses the candidate.
+    /// The verifier was last asked about this pair and gave no verdict. A
+    /// verdict on the row is from before that, about texts or by a verifier that
+    /// may have changed, and [`MatchCandidateRepo::promote_if_pending`] refuses the
+    /// candidate until it has a new one.
     #[sqlx(rename = "features", try_from = "DeclinedNote")]
     #[serde(default)]
     pub verifier_declined: bool,
@@ -109,7 +110,7 @@ pub const STRUCTURAL_LEVELS: [&str; 3] = ["0", "1", "2"];
 pub const STRUCTURAL_ENDPOINT: &str = "STRUCTURAL_ENDPOINT";
 
 /// The named code of the refusal to promote a candidate that the verifier
-/// declined and that has no verdict ([`DecideOutcome::VerifierDeclined`]),
+/// declined when it was last asked ([`DecideOutcome::VerifierDeclined`]),
 /// carried like [`STRUCTURAL_ENDPOINT`].
 pub const VERIFIER_DECLINED: &str = "VERIFIER_DECLINED";
 
@@ -160,11 +161,11 @@ pub enum DecideOutcome {
     /// the remedy is to reject it. `claim_ids` are the structural endpoints,
     /// sorted.
     StructuralEndpoint { claim_ids: Vec<Uuid> },
-    /// Promote only: the verifier was asked about the pair and gave no verdict
-    /// ([`MatchCandidateRow::verifier_declined`]), and the row has none from
-    /// before, so no polarity is known for the edge. Nothing was written and the
+    /// Promote only: the verifier was last asked about the pair and gave no verdict
+    /// ([`MatchCandidateRow::verifier_declined`]), so no polarity is known for the
+    /// edge; a verdict from before says nothing about the claims as they are. Nothing was written and the
     /// row stays `pending`: it can be rejected, or promoted once it has a
-    /// verdict.
+    /// new verdict.
     VerifierDeclined,
 }
 
@@ -644,7 +645,7 @@ impl MatchCandidateRepo {
     ///   [`DecideOutcome::VerdictChanged`] instead of recording a polarity the
     ///   row no longer supports.
     ///
-    /// A candidate the verifier declined and that has no verdict is refused with
+    /// A candidate the verifier declined when it was last asked is refused with
     /// [`DecideOutcome::VerifierDeclined`], in the flip itself, so a note written
     /// after the caller's read counts too.
     ///
@@ -731,8 +732,7 @@ impl MatchCandidateRepo {
              SET status = 'promoted', decided_at = now(), decided_by = $2
              WHERE id = $1 AND status = 'pending'
                AND verifier_verdict IS NOT DISTINCT FROM $3
-               AND (verifier_verdict IS NOT NULL
-                    OR features ->> $4 IS NULL)
+               AND features ->> $4 IS NULL
              RETURNING claim_a, claim_b",
         )
         .bind(id)
@@ -745,7 +745,7 @@ impl MatchCandidateRepo {
             drop(tx);
             let (status, verdict, declined) = current_decision(&mut *conn, id).await?;
             if status == "pending" {
-                if declined && verdict.is_none() {
+                if declined {
                     return Ok(DecideOutcome::VerifierDeclined);
                 }
                 return Ok(DecideOutcome::VerdictChanged { verdict });

@@ -3105,7 +3105,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Decide a match candidate: 'promote' marks the row promoted and writes the edge its verifier_verdict calls for — corroborates for same/paraphrase/overlapping, contradicts for contradicts, and refused for distinct (no truthful edge exists; reject it instead). 'promote' is also refused, with data.code STRUCTURAL_ENDPOINT, when either claim is a structural node (a thesis, section or paragraph, properties.level 0-2), which is never a cross-source match, and with data.code VERIFIER_DECLINED when the verifier declined the pair (verifier_declined: true) and the row has no verifier_verdict. 'reject' marks it rejected. To undo a promotion use retire_match_candidate (claims:admin). Honours read-only mode."
+        description = "Decide a match candidate: 'promote' marks the row promoted and writes the edge its verifier_verdict calls for — corroborates for same/paraphrase/overlapping, contradicts for contradicts, and refused for distinct (no truthful edge exists; reject it instead). 'promote' is also refused, with data.code STRUCTURAL_ENDPOINT, when either claim is a structural node (a thesis, section or paragraph, properties.level 0-2), which is never a cross-source match, and with data.code VERIFIER_DECLINED when the verifier declined the pair when it was last asked (verifier_declined: true). 'reject' marks it rejected. To undo a promotion use retire_match_candidate (claims:admin). Honours read-only mode."
     )]
     async fn decide_match_candidate(
         &self,

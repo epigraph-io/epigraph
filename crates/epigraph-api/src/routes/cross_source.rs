@@ -352,7 +352,7 @@ pub struct DecideCandidateRequest {
 /// match) is a 422 `StructuralEndpoint` whose `details` are `{"code":
 /// "STRUCTURAL_ENDPOINT", "claim_ids": [...]}`, the code MCP
 /// `decide_match_candidate` answers in its `data.code`. A promote of a
-/// candidate that the verifier declined and that has no verdict is a 422
+/// candidate that the verifier declined when it was last asked is a 422
 /// `VerifierDeclined`, `details` `{"code": "VERIFIER_DECLINED"}`.
 #[cfg(feature = "db")]
 fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<(), ApiError> {
@@ -393,9 +393,9 @@ fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<
             crate::errors::RefusalStatus::UnprocessableEntity,
             "VerifierDeclined",
             format!(
-                "cannot promote candidate {id}: the verifier was asked about this pair and gave no \
+                "cannot promote candidate {id}: the verifier was last asked about this pair and gave no \
                  verdict, so how the claims relate is not known; nothing was written. Reject it, \
-                 or promote it once it has a verdict."
+                 or promote it once it has a new verdict."
             ),
             serde_json::json!({
                 "code": epigraph_db::repos::match_candidate::VERIFIER_DECLINED,

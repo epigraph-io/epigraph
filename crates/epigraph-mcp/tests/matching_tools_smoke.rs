@@ -579,9 +579,9 @@ async fn set_level(pool: &PgPool, claim: Uuid, level: serde_json::Value) {
     .expect("set level");
 }
 
-/// A candidate the verifier declined, without a verdict, is listed as such and
-/// not promoted, also when the note lands on a row that was there before. With a
-/// verdict it is promoted with that verdict's edge.
+/// A candidate the verifier declined is listed as such and not promoted, also
+/// when the note lands on a row that was there before, with a verdict of its own
+/// or not. With a later verdict it is promoted with that verdict's edge.
 #[sqlx::test(migrations = "../../migrations")]
 async fn decide_match_candidate_refuses_to_promote_a_declined_pair(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
@@ -595,14 +595,20 @@ async fn decide_match_candidate_refuses_to_promote_a_declined_pair(pool: PgPool)
         };
         tools::matching::decide_match_candidate(&server, &viewer, params, None)
     };
-    for existing in [false, true] {
+    for (existing, earlier) in [(false, None), (true, None), (true, Some("same"))] {
         let (x, y) = (
             insert_claim(&pool, agent).await,
             insert_claim(&pool, agent).await,
         );
         let (a, b) = (x.min(y), x.max(y));
         if existing {
-            insert_candidate(&pool, a, b, 0.9, "pending").await;
+            let cand = insert_candidate(&pool, a, b, 0.9, "pending").await;
+            sqlx::query("UPDATE match_candidates SET verifier_verdict = $2 WHERE id = $1")
+                .bind(cand)
+                .bind(earlier)
+                .execute(&pool)
+                .await
+                .expect("earlier verdict");
         }
         let features = serde_json::json!({ "embed_cosine": 0.9 });
         repo.note_declined((a, b), 0.9, features.clone(), Uuid::new_v4(), "digest")
@@ -617,7 +623,7 @@ async fn decide_match_candidate_refuses_to_promote_a_declined_pair(pool: PgPool)
         .await
         .expect("candidate");
 
-        let err = decide(cand, "promote").await.expect_err("no verdict");
+        let err = decide(cand, "promote").await.expect_err("declined");
         assert_eq!(
             err.data.as_ref().map(|d| &d["code"]),
             Some(&serde_json::json!("VERIFIER_DECLINED")),
@@ -629,6 +635,7 @@ async fn decide_match_candidate_refuses_to_promote_a_declined_pair(pool: PgPool)
             (row.status.as_str(), row.verifier_declined),
             ("pending", true)
         );
+        assert_eq!(row.verifier_verdict.as_deref(), earlier, "it is kept");
 
         if existing {
             let out = decide(cand, "reject")

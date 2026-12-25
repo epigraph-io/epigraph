@@ -666,9 +666,9 @@ What a sweep does when the model gives no usable verdict on a pair:
   if no call failed and the control question was answered.
 
 A noted pair is `pending`, never rejected. It shows in the review queue with
-`verifier_declined: true`, and cannot be promoted without a verdict (422,
-`VERIFIER_DECLINED`); it can be rejected. It is asked about again when either
-claim's text, the model or the prompt changes.
+`verifier_declined: true`, and cannot be promoted until it has a new verdict (422,
+`VERIFIER_DECLINED`): one from before the note does not count. It can be rejected.
+It is asked about again when either claim's text, the model or the prompt changes.
 
 After three declined pairs of a claim that has no verdict in the run, the model is
 asked about that claim beside a fixed text, a second time if the reply cannot be
