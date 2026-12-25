@@ -457,6 +457,95 @@ async fn each_cause_of_a_group_is_reported_apart(pool: PgPool) {
     assert_eq!((of_a_human.agents, of_a_human.assessments), (1, 1));
 }
 
+/// The claim's cache may not fold a BBA that cites evidence its readers cannot
+/// see, so the census must leave it out as the engine does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bba_that_may_not_enter_the_cache_is_left_out(pool: PgPool) {
+    let s = seeder(&pool).await;
+    let opus = agent(&pool, "opus", Some("claude-opus-4-6")).await;
+    let sonnet = agent(&pool, "sonnet", Some("claude-sonnet-4-6")).await;
+    let (member, group) = viewer_fixture::seed_agent_with_group(&pool, "c308b118 member").await;
+    let claim = s.assessed("scoped", &[opus, sonnet]).await;
+    let evidence = viewer_fixture::seed_evidence(&pool, claim, "document").await;
+    sqlx::query(
+        "INSERT INTO evidence_visibility_pins (evidence_id, pinned_by, reason) \
+         VALUES ($1, $2, 'c308b118 fixture')",
+    )
+    .bind(evidence)
+    .bind(member)
+    .execute(&pool)
+    .await
+    .expect("pin the evidence");
+    sqlx::query("UPDATE evidence SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(evidence)
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("narrow the evidence to a group");
+    let hidden = s.assess(claim, member).await;
+    sqlx::query("UPDATE mass_functions SET evidence_id = $2 WHERE id = $1")
+        .bind(hidden)
+        .bind(evidence)
+        .execute(&pool)
+        .await
+        .expect("cite the evidence");
+
+    let (report, lines) = census(&pool, &Options::default()).await;
+    let d = &report.dry_run;
+    assert_eq!((d.folded, d.baseline_mismatches), (1, 0));
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["bbas"], 2, "the third BBA is out of scope");
+    near(lines[0]["served"]["bel"].as_f64().unwrap(), TWO, "served");
+}
+
+/// One claim by two agents of one human, in a database where that human is
+/// found by the census's own reads and no longer by the engine's: the counts
+/// ask for the two agents' humans, then the census's fold does, then the
+/// engine's. So the two served folds differ.
+async fn seed_a_baseline_mismatch(pool: &PgPool) -> Uuid {
+    let s = seeder(pool).await;
+    let pair = siblings(pool, "mismatch", ["claude-opus-4-6"; 2]).await;
+    let claim = s.assessed("mismatch", &pair).await;
+    sqlx::raw_sql(
+        "ALTER FUNCTION public.epigraph_human_of(uuid, boolean) RENAME TO real_human_of; \
+         CREATE FUNCTION public.epigraph_human_of(a uuid, live boolean) RETURNS uuid \
+         LANGUAGE plpgsql VOLATILE AS $$ \
+         DECLARE n int := coalesce(nullif(current_setting('c308b118.calls', true), ''), '0')::int; \
+         BEGIN \
+             PERFORM set_config('c308b118.calls', (n + 1)::text, true); \
+             RETURN CASE WHEN n < 4 THEN public.real_human_of(a, live) END; \
+         END $$;",
+    )
+    .execute(pool)
+    .await
+    .expect("make the human lookup forget");
+    claim
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_the_engine_folds_differently_is_a_mismatch(pool: PgPool) {
+    let claim = seed_a_baseline_mismatch(&pool).await;
+    let (report, lines) = census(&pool, &Options::default()).await;
+    let d = &report.dry_run;
+    assert_eq!((d.folded, d.baseline_mismatches), (1, 1));
+    assert_eq!(bels(&lines, claim), None, "its deltas are void");
+    assert!(d.variants.iter().all(|v| v.effect.claims_grouped == 0));
+
+    let url = viewer_fixture::database_url_for(&pool).await;
+    let dir = std::env::temp_dir().join(format!("model_dependence_census_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let ran = run_bin(&dir, &url, Some(&url), &dir.join("findings.jsonl"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(ran.status.code(), Some(1), "a mismatch voids the run");
+    let report: serde_json::Value = serde_json::from_slice(&ran.stdout).expect("summary JSON");
+    assert_eq!(report["dry_run"]["baseline_mismatches"], 1);
+    let log = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        log.contains(&claim.to_string()),
+        "the claim is named: {log}"
+    );
+}
+
 fn run_bin(dir: &Path, url: &str, maintenance: Option<&str>, out: &Path) -> std::process::Output {
     let mut cmd = Command::new(BIN);
     cmd.env_clear()
