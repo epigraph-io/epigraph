@@ -263,6 +263,11 @@ pub enum ExternalPaperImport {
     Undeclared { paper_id: Uuid },
 }
 
+/// A record of an identity, seen by an edge import: `(kind, id, is_current,
+/// states what the source states now, properties.external)`; the last two are
+/// absent for a record that is no edge the session reads.
+type IdentityRecord = (String, Uuid, bool, Option<bool>, Option<serde_json::Value>);
+
 /// A paper's compared fields: `(id, doi, title, journal, declares)`.
 type StoredPaperFields = (Uuid, String, Option<String>, Option<String>, bool);
 
@@ -586,7 +591,7 @@ impl ExternalIdentityRepository {
 
         // Every record of the identity in the owner group, the current one
         // first, and whether it states what the source states now.
-        let rows: Vec<(String, Uuid, bool, Option<bool>, Option<serde_json::Value>)> =
+        let rows: Vec<IdentityRecord> =
             sqlx::query_as(
                 r#"-- VISIBILITY-EXEMPT: WRITE path. The caller's stamped transaction; 423's row policy and edges' row security hide what the caller cannot read, and this read only decides the import it guards.
                  SELECT x.record_kind, x.record_id, x.is_current,
