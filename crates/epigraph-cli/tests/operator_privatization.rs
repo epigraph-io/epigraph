@@ -64,10 +64,15 @@ fn operator(args: &[&str], dsn: &str) -> Run {
 
 /// A fresh NOSUPERUSER login in `epigraph_maintenance`: its DSN.
 async fn maintenance_login(pool: &PgPool) -> String {
+    login_in(pool, "epigraph_maintenance").await
+}
+
+/// A fresh login that is a member of `group_role` and nothing more.
+async fn login_in(pool: &PgPool, group_role: &str) -> String {
     let url = viewer_fixture::database_url_for(pool).await;
     let role = format!("priv_maint_{}", Uuid::new_v4().simple());
     sqlx::query(&format!(
-        "CREATE ROLE {role} LOGIN PASSWORD 'probe-only' NOSUPERUSER IN ROLE epigraph_maintenance"
+        "CREATE ROLE {role} LOGIN PASSWORD 'probe-only' NOSUPERUSER IN ROLE {group_role}"
     ))
     .execute(pool)
     .await
@@ -632,6 +637,14 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
     let owner = viewer_fixture::database_url_for(&pool).await;
     let blank = operator(&verb("  ", true), &owner);
     assert_eq!(blank.code, 1, "{}", blank.show());
+    // A login that row security filters is refused, not answered in part.
+    let app = operator(&verb(REASON, false), &login_in(&pool, "epigraph_app").await);
+    assert_eq!(app.code, 1, "{}", app.show());
+    assert!(
+        app.show().contains("does not pass row security"),
+        "{}",
+        app.show()
+    );
     assert_eq!(state().await, before, "nothing was written so far");
 
     let cleared = operator(&verb(REASON, true), &owner);
