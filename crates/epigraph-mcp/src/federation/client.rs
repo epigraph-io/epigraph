@@ -464,7 +464,16 @@ fn described_handshake(e: &rmcp::service::ClientInitializeError) -> String {
         E::ExpectedInitResponse(_) | E::ExpectedInitResult(_) => {
             "the extension's answer to initialize was not an initialize result".to_string()
         }
-        other => other.to_string(),
+        E::ConflictInitResponseId(..) | E::UncorrelatedErrorResponse { .. } => {
+            "the extension answered initialize under another request id".to_string()
+        }
+        E::ConnectionClosed(_) => "the connection closed during initialize".to_string(),
+        E::NoCompatibleProtocolVersion { .. } => {
+            "the extension speaks no protocol version this gateway does".to_string()
+        }
+        E::Cancelled => "initialize was cancelled".to_string(),
+        // Fixed: a kind not named here may carry the extension's own text.
+        _ => "initialize failed for another reason (detail not shown)".to_string(),
     }
 }
 
