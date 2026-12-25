@@ -148,6 +148,11 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     // `epigraph_service::{ingest, claims_read, alternative_sets}`.)
     // (ingest_document.rs: 5 -> 3 -> 0, entry deleted. Backlog ac09c8d7 gave
     // it its own walk host over `epigraph_service::{Ctx, embed}`.)
+    // A `#[cfg(test)]` module of the `ingest_git` binary: it runs a whole
+    // signed `--pr-ingest` against the real API router (state, edge signer,
+    // router). It calls the binary's private items, so it cannot live under
+    // `tests/`, where test-only composition is not counted.
+    ("crates/epigraph-cli/src/bin/ingest_git/signed_run.rs", 3),
     ("crates/epigraph-cli/src/bin/ingest_git/tests.rs", 1),
     ("crates/epigraph-cli/src/bin/ingest_literature.rs", 1),
     ("crates/epigraph-cli/src/bin/privatize.rs", 1),
