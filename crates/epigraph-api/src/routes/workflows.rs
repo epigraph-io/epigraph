@@ -654,6 +654,29 @@ pub async fn store_workflow(
     .await?;
     refuse_unreadable_reingest(&mut tx, &viewer, &extraction, &result).await?;
     let embed_opt_out = record_api_embed_opt_out(&mut tx, &result, false).await?;
+    // Emit event, best-effort in a savepoint of the workflow's transaction.
+    // `events` has no row security: every reader of the event stream sees a
+    // row's payload. So the event announces only a workflow this call CREATED
+    // as PUBLIC; a group-private plan's goal and id stay with its group.
+    let created_public = result.row_created
+        && result
+            .decl
+            .is_some_and(|d| d.visibility_bind() == Some("public"));
+    if created_public {
+        let _ = epigraph_db::EventRepository::publish_or_log_conn(
+            &mut tx,
+            "workflow.created",
+            None,
+            &serde_json::json!({
+                "workflow_id": result.workflow_id,
+                "canonical_name": result.canonical_name,
+                "goal": request.goal,
+                "step_count": request.steps.len(),
+                "already_ingested": result.already_ingested,
+            }),
+        )
+        .await;
+    }
     tx.commit().await.map_err(|e| ApiError::InternalError {
         message: format!("workflow ingest: could not commit: {e}"),
     })?;
@@ -705,14 +728,6 @@ pub async fn store_workflow(
         }
     }
 
-    // Emit event
-    let event = serde_json::json!({
-        "workflow_id": result.workflow_id,
-        "canonical_name": result.canonical_name,
-        "goal": request.goal,
-        "step_count": request.steps.len(),
-        "already_ingested": result.already_ingested,
-    });
     let mut body = serde_json::json!({
         "workflow_id": result.workflow_id,
         "canonical_name": result.canonical_name,
@@ -724,18 +739,6 @@ pub async fn store_workflow(
         "matched_existing": false,
     });
     report_workflow_tenancy(&mut body, &result);
-    // `events` has no row security: every reader of the event stream sees a
-    // row's payload. So the event announces only a workflow this call CREATED
-    // as PUBLIC; a group-private plan's goal and id stay with its group.
-    let created_public = result.row_created
-        && result
-            .decl
-            .is_some_and(|d| d.visibility_bind() == Some("public"));
-    if created_public {
-        let _ =
-            epigraph_db::EventRepository::insert(&state.db_pool, "workflow.created", None, &event)
-                .await;
-    }
 
     Ok(Json(body))
 }
@@ -2751,16 +2754,12 @@ pub async fn deprecate_workflow(
         }
     }
 
-    tx.commit().await.map_err(|e| ApiError::DatabaseError {
-        message: format!("Failed to commit the deprecation: {e}"),
-    })?;
-
     // As for `workflow.created`, the event announces only a PUBLIC workflow, and
     // counts only the public ones a cascade retired; a group's own retirement,
     // its id and its reason stay with the group.
     if public_ids.contains(&workflow_id) {
-        let _ = epigraph_db::EventRepository::insert(
-            &state.db_pool,
+        let _ = epigraph_db::EventRepository::publish_or_log_conn(
+            &mut tx,
             "workflow.deprecated",
             None,
             &serde_json::json!({
@@ -2772,6 +2771,9 @@ pub async fn deprecate_workflow(
         )
         .await;
     }
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the deprecation: {e}"),
+    })?;
 
     Ok(Json(serde_json::json!({
         "deprecated_ids": ids_to_deprecate,
