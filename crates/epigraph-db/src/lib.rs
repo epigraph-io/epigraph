@@ -65,6 +65,7 @@ pub mod label_validation;
 pub mod operator_binding;
 pub mod pool;
 pub mod refusal_codes;
+pub(crate) mod relation_types;
 pub mod repos;
 pub mod signer_admission;
 pub mod vector_literal;

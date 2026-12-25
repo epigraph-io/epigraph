@@ -241,6 +241,7 @@ pub(crate) async fn insert_attested_conn(
     on_conflict_do_nothing: bool,
 ) -> Result<Option<crate::repos::edge::EdgeRow>, DbError> {
     use sqlx::Acquire;
+    crate::relation_types::check(&a.relationship, &a.source_type, &a.target_type)?;
     let guard_sql = match guard {
         SymmetricGuard::None => String::new(),
         SymmetricGuard::InForce => format!(
