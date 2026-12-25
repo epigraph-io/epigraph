@@ -1716,6 +1716,15 @@ receives nothing.
   rule: `--public` counts public neighbours, `--group <uuid>` also counts that
   group's. `publicize_claims` and `share_claims_with_team` give the hypothesis
   other readers, so they remove the stored score in the same transaction.
+- **The `hypothesis` and `experiment` commands run as a named agent.** Each
+  command needs `--agent-id <uuid>` (or `EPIGRAPH_AGENT_ID`) and exits 2
+  without it. It connects with `DATABASE_URL`, which should be the application
+  login, and states that agent on the connection, as the server does for a
+  request: a hypothesis or experiment the agent may not read is reported as not
+  found, and one it may read but not write is refused with nothing written.
+  They no longer use the maintenance DSN, except `experiment design --llm` and
+  `experiment search-methods`: after the same check, those two run
+  `protocol_gen` and `method_search`, which do.
 - **A measurement's `source` is a claim the hypothesis's readers may read.**
   `POST /api/v1/experiments/:eid/results/:rid/analyze` stores the measurements
   in evidence on the hypothesis. A `source` that is a claim id (bare or as
