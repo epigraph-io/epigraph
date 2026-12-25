@@ -552,6 +552,43 @@ async fn a_prelock_past_the_limit_holds_one_lock_on_the_agent(pool: PgPool) {
     assert_eq!(advisory_locks_of(&pool, pid).await, 0, "released at commit");
 }
 
+/// A bulk writer that already wrote a claim of its agent is told so at once,
+/// not left to deadlock with another one like it. It holds the agent's lock in
+/// share mode and the other holds it too, so without the check it would wait.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bulk_lock_after_a_claim_write_is_refused_at_once(pool: PgPool) {
+    let agent = Uuid::new_v4();
+    let single = pair(&format!("a single claim {}", Uuid::new_v4()), agent);
+    let mut other = pool.begin().await.expect("begin");
+    ClaimRepository::lock_content_hash_agent(
+        &mut other,
+        &pair(&format!("another {}", Uuid::new_v4()), agent).0,
+        agent,
+    )
+    .await
+    .expect("another writer");
+    let mut tx = pool.begin().await.expect("begin");
+    ClaimRepository::lock_content_hash_agent(&mut tx, &single.0, agent)
+        .await
+        .expect("one pair");
+    let small = new_claims(&pairs_of(&contents("small", 2), agent));
+    ClaimRepository::lock_new_claims(&mut tx, &small)
+        .await
+        .expect("a run that takes pairs may follow a claim write");
+    let bulk = new_claims(&pairs_of(&contents("bulk after", LIMIT + 1), agent));
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        ClaimRepository::lock_new_claims(&mut tx, &bulk),
+    )
+    .await
+    .expect("it does not wait")
+    .expect_err("refused");
+    assert!(
+        refused.to_string().contains("lock_new_claims before"),
+        "the error names the fix: {refused}"
+    );
+}
+
 /// The limit counts the transaction, not each of its agents: three agents that
 /// are each below it take at most the limit together, and the agent with the
 /// most new pairs is the one locked as a whole.

@@ -7509,7 +7509,8 @@ impl ClaimRepository {
     /// The bulk lock must be the transaction's first for its agent: a
     /// transaction that already wrote a claim holds the agent's lock in SHARE
     /// mode, and two such transactions that both ask for the exclusive one
-    /// deadlock. No shipped transaction does.
+    /// deadlock. No shipped transaction does, and one that did is refused with
+    /// an error that says so, before it waits.
     ///
     /// # Errors
     /// [`crate::errors::lock_conflict_refusal`] when another transaction kept
@@ -7662,7 +7663,9 @@ impl ClaimRepository {
     /// claims. It waits as long as it takes.
     ///
     /// # Errors
-    /// Returns `DbError::QueryFailed` if the lock statement fails.
+    /// Returns `DbError::QueryFailed` if the lock statement fails, or if the
+    /// transaction already wrote a claim of an agent it must now lock as a
+    /// whole.
     pub async fn lock_new_claims(
         conn: &mut sqlx::PgConnection,
         claims: &[(Option<Uuid>, Vec<u8>, Uuid)],
@@ -7721,6 +7724,35 @@ impl ClaimRepository {
         Ok(agents_to_lock_whole(per_agent, share.saturating_sub(held)).0)
     }
 
+    /// Refuse a transaction that holds the lock of one of `agents` in SHARE mode
+    /// and is about to ask for it exclusively: a fault of the caller's order
+    /// ("Two levels" on [`Self::lock_content_hash_agent`]), which would show
+    /// only as a deadlock now and then.
+    async fn refuse_agent_lock_upgrade(
+        conn: &mut sqlx::PgConnection,
+        agents: &[Uuid],
+    ) -> Result<(), DbError> {
+        let shared: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+              WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid = 2 \
+                AND mode = 'ShareLock' \
+                AND classid::int8 = (hashtext('epigraph.claim_dedup_agent')::int8 & 4294967295) \
+                AND objid::int8 IN (SELECT hashtext(a::text)::int8 & 4294967295 \
+                                      FROM unnest($1::uuid[]) AS a))",
+        )
+        .bind(agents)
+        .fetch_one(&mut *conn)
+        .await?;
+        if shared {
+            return Err(DbError::from(sqlx::Error::Protocol(
+                "this transaction already wrote a claim of an agent whose claims it now locks in \
+                 bulk; call lock_new_claims before the transaction's first claim write"
+                    .to_string(),
+            )));
+        }
+        Ok(())
+    }
+
     async fn lock_pairs_in_key_order(
         conn: &mut sqlx::PgConnection,
         claims: &[(Option<Uuid>, Vec<u8>, Uuid)],
@@ -7767,6 +7799,10 @@ impl ClaimRepository {
             .copied()
             .filter(|agent| !whole.contains(agent))
             .collect();
+
+        if !whole.is_empty() {
+            Self::refuse_agent_lock_upgrade(&mut *conn, &whole).await?;
+        }
 
         // `ORDER BY` sorts the keys before the lock calls run: a volatile
         // target-list function is evaluated after the sort below it
