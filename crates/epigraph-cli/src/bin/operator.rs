@@ -46,7 +46,7 @@
 //!   (a conversion is reversed by `unmark_duplicate`),
 //!   `reconcile-hash-agent-duplicates`;
 //! * report-only screens: `hallucination-screen orphans|snowballs`,
-//!   `list-split-plans`;
+//!   `list-split-plans`, `retirement-drift`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|handover|seed|reverse`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -327,10 +327,10 @@ use epigraph_cli::operator::{
     evidence_strip, factor_audit, frame_belief_profile, group_role, hallucination_screen,
     hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_papers,
     paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
-    reown_seed, reown_workflows, repeated_edges, restrict, retire_link, reverse, role_agent,
-    role_restore, scope_authors, split_paper, split_plans, system_agent, team_authority_reader,
-    team_group, type_retirements, withdraw_claims, workflow_edges, workflow_submitter,
-    write_scopes,
+    reown_seed, reown_workflows, repeated_edges, restrict, retire_link, retirement_drift, reverse,
+    role_agent, role_restore, scope_authors, split_paper, split_plans, system_agent,
+    team_authority_reader, team_group, type_retirements, withdraw_claims, workflow_edges,
+    workflow_submitter, write_scopes,
 };
 use epigraph_cli::operator::{backfill_snapshot_groups, reown_oauth_clients};
 use std::path::PathBuf;
@@ -1925,6 +1925,18 @@ enum Command {
         /// `lock_timeout` for each batch (a PostgreSQL interval).
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
+    },
+    /// Compare each retired claim's typed record with the pointers and edges its
+    /// act wrote (backlog de65d02f): one line per claim that differs, then the
+    /// counts. Exit 3 when any does, 0 when none does. A claim retired with no
+    /// record is counted, not listed. A record that says no provenance (written
+    /// before migration 489) and has no edge is a NO-EDGE line and its own
+    /// count, and does not set the exit code: a `type-retirements` of that time
+    /// typed claims from their pointers alone. Read-only; it repairs nothing.
+    RetirementDrift {
+        /// The most claims to list, of each kind of line. The counts always cover all.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
     },
     /// Reverse a `type-retirements` run from its manifest: clear exactly the
     /// records it wrote (restoring each row's prior time and actor), each only
@@ -5642,6 +5654,17 @@ async fn main_inner() -> anyhow::Result<i32> {
             };
             workflow_edges::run(&mut conn, &opts, &who, &mut stdout).await?;
             Ok(0)
+        }
+        Command::RetirementDrift { limit } => {
+            let report = retirement_drift::check(&mut conn).await?;
+            for row in report.rows.iter().take(limit) {
+                println!("{row}");
+            }
+            for row in report.no_edge.iter().take(limit) {
+                println!("{}", row.no_edge_line());
+            }
+            println!("{report}");
+            Ok(if report.rows.is_empty() { 0 } else { 3 })
         }
         Command::ListSplitPlans { include_retired } => {
             let rows = split_plans::list(&mut conn, include_retired).await?;

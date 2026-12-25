@@ -26,6 +26,8 @@ pub async fn supersede_claim(
     // The replacement's truth value, refused (not clamped) before the act, as
     // its HTTP twin refuses it (backlog 41cd11dd).
     let truth_value = crate::errors::unit_interval("truth_value", params.truth_value)?;
+    let cause = epigraph_db::SupersedeCause::from_request(params.cause.as_deref())
+        .map_err(invalid_params)?;
     let old_claim_id = ClaimId::from_uuid(old);
 
     // The gate read, the authority decision and the stamped transaction the
@@ -82,7 +84,8 @@ pub async fn supersede_claim(
         &params.content,
         truth,
         &params.reason,
-        epigraph_db::SupersedeActor::new(caller, epigraph_db::SupersedeTool::SupersedeClaim),
+        epigraph_db::SupersedeActor::new(caller, epigraph_db::SupersedeTool::SupersedeClaim)
+            .with_cause(cause),
     )
     .await
     .map_err(|e| match borrowed {

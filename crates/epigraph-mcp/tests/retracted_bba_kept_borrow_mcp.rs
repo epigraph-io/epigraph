@@ -165,6 +165,7 @@ fn params(claim: Uuid) -> SupersedeClaimParams {
         content: format!("an admin correction of {claim}"),
         truth_value: 0.6,
         reason: "h10 borrow".to_string(),
+        cause: None,
     }
 }
 

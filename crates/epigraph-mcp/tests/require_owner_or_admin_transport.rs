@@ -155,6 +155,7 @@ async fn a_generated_signer_is_refused_every_claim_act_outside_its_groups(pool: 
             content: "must not be written".to_string(),
             truth_value: 0.7,
             reason: "should be refused".to_string(),
+            cause: None,
         },
         None,
     )
@@ -235,6 +236,7 @@ async fn a_stdio_supersede_is_credited_to_the_servers_write_identity(pool: PgPoo
             content: "a replacement written over stdio".to_string(),
             truth_value: 0.7,
             reason: "stdio actor record".to_string(),
+            cause: None,
         },
         None,
     )
@@ -356,6 +358,7 @@ async fn declared_signer_still_denies_cross_agent_supersede_without_auth(pool: P
             content: "must not be written".to_string(),
             truth_value: 0.7,
             reason: "should be refused".to_string(),
+            cause: None,
         },
         None,
     )
@@ -385,6 +388,7 @@ async fn generated_signer_does_not_relax_the_authenticated_path(pool: PgPool) {
             content: "must not be written".to_string(),
             truth_value: 0.7,
             reason: "should be refused".to_string(),
+            cause: None,
         },
         Some(&auth),
     )

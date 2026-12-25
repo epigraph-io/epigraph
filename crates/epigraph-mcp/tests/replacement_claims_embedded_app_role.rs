@@ -109,6 +109,7 @@ fn supersede_params(old: Uuid, content: &str) -> SupersedeClaimParams {
         content: content.to_string(),
         truth_value: 0.7,
         reason: "embed test".to_string(),
+        cause: None,
     }
 }
 
