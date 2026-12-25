@@ -428,7 +428,8 @@ async fn a_run_without_a_hypothesis_is_started_and_measured_but_not_analyzed(poo
 
 /// A write takes `claims:write`, whatever the run, and names real people.
 ///
-/// Mutation: `check_scopes` out of `authenticated` answers 404 and 400;
+/// Mutation: the handlers taking the token without `RequireScopeWrite` answer
+/// 400 and 404;
 /// `check_agents` skipped answers 201 for an operator that is no agent.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_write_takes_the_scope_and_names_agents_that_exist(pool: PgPool) {

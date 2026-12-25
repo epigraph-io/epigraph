@@ -19,7 +19,7 @@
 //! protocol.
 
 use crate::errors::ApiError;
-use crate::middleware::bearer::{AuthContext, ViewerExtractor};
+use crate::middleware::bearer::{AuthContext, RequireScopeWrite, ViewerExtractor};
 use crate::routes::experiment_loop::{
     caller_author, commit_failed, require_hypothesis, row_security_refused, stamped_write_failed,
     HypothesisAccess,
@@ -27,7 +27,7 @@ use crate::routes::experiment_loop::{
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::{Extension, Json};
+use axum::Json;
 use epigraph_db::{
     CreatedRun, DbError, EdgeRepository, NewRun, RevisedRun, RunFields, RunRecording,
     RunRepository, RunRevision, RunRow, RUN_KINDS,
@@ -226,19 +226,6 @@ async fn check_agents(
     Ok(())
 }
 
-/// The caller, holding the scope every experiment write takes; checked before
-/// anything is read, so the refusal says nothing about what the request names.
-fn authenticated(
-    auth_ctx: Option<Extension<AuthContext>>,
-    route: &str,
-) -> Result<AuthContext, ApiError> {
-    let Extension(auth) = auth_ctx.ok_or_else(|| ApiError::Unauthorized {
-        reason: format!("{route} requires authentication"),
-    })?;
-    crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
-    Ok(auth)
-}
-
 /// Who records the revision. Its ledger row names the token that wrote it, so
 /// without one nothing can be recorded.
 fn recording<'a>(
@@ -356,12 +343,11 @@ fn own_pair(req: &CreateRunRequest, parent: Option<&RunRow>) -> Result<(Uuid, St
 /// `tests_hypothesis` edge are ONE transaction stamped with the caller's
 /// viewer. `201` for a new run, `200` for the run the same request made before.
 pub async fn create_run(
+    RequireScopeWrite(auth): RequireScopeWrite,
     ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<Extension<AuthContext>>,
     Json(req): Json<CreateRunRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let auth = authenticated(auth_ctx, "POST /api/v1/runs")?;
     let author = caller_author(&viewer, req.agent_id, "a run")?;
     let by = recording(&state, &auth, author, None)?;
 
@@ -522,13 +508,12 @@ pub async fn list_runs(
 /// A member that is absent keeps its value and one that is `null` clears it.
 /// The new values and their signed record land together.
 pub async fn revise_run(
+    RequireScopeWrite(auth): RequireScopeWrite,
     ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<Extension<AuthContext>>,
     Path(id): Path<Uuid>,
     Json(req): Json<ReviseRunRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let auth = authenticated(auth_ctx, "POST /api/v1/runs/:id/revisions")?;
     let author = caller_author(&viewer, req.agent_id, "a run")?;
     check_text("reason", &req.reason, MAX_REASON)?;
     let by = recording(&state, &auth, author, Some(&req.reason))?;
@@ -631,6 +616,8 @@ mod tests {
     use super::{check_conditions, ReviseRunRequest};
     use serde_json::json;
 
+    /// Mutation: `check_conditions` without its arm for a number admits
+    /// `{"value": 300}`.
     #[test]
     fn a_condition_is_a_value_and_a_number_has_a_unit() {
         for good in [
@@ -656,6 +643,7 @@ mod tests {
         }
     }
 
+    /// Mutation: `outcome` without `present` reads `null` as absent.
     #[test]
     fn an_absent_member_keeps_and_a_null_one_clears() {
         let r: ReviseRunRequest = serde_json::from_value(json!({
