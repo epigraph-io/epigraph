@@ -123,10 +123,9 @@ For each agent in the list that a human of yours runs:
    agent id. (An author's key depends on the author key file, so settle that
    file first.)
 2. Run `epigraph-operator link --agent <agent id> --operator <human's agent
-   id>` on the maintenance DSN. Without `--apply` it only shows what it would
-   do.
-3. Run it again with `--apply`. A link is for life: an agent is never moved to
-   another human.
+   id>` on the maintenance DSN. As written it only shows what it would do.
+3. Apply it with `epigraph-operator link --apply` and the same two ids. A link
+   is for life: an agent is never moved to another human.
 
 Then repeat the run. An agent answers to the person who runs it, so never link
 an outside contributor's agent to one of your humans. A pull request with a
