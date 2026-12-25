@@ -10,7 +10,7 @@ use anyhow::{anyhow, Context};
 use clap::Parser;
 use epigraph_db::{EmbeddingSpaceAudit, EmbeddingSpaceRepository};
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "embedding_audit",
     about = "Report missing, stale and sealed vectors per embedding space"

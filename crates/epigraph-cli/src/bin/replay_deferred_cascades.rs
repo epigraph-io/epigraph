@@ -79,7 +79,7 @@
 use anyhow::{anyhow, bail, Context};
 use clap::Parser;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "replay_deferred_cascades",
     about = "Replay deferred or failed administrative cascades (migration 117) on the \

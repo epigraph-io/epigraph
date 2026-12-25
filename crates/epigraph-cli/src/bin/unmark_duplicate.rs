@@ -75,7 +75,7 @@ use epigraph_engine::admin_cascade::{self, CascadeCause, CascadeTrigger};
 use epigraph_engine::label_dedup::{revert_marks, AppliedMark};
 use uuid::Uuid;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "unmark_duplicate",
     about = "Un-mark a duplicate (or every mark of a label-dedup apply), audited, on the \

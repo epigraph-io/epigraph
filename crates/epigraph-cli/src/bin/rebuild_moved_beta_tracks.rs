@@ -30,7 +30,7 @@
 use anyhow::{anyhow, bail, Context};
 use clap::Parser;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "rebuild_moved_beta_tracks",
     about = "Rebuild beta_alpha/beta_beta of claims a share or publicize moved before the act \
