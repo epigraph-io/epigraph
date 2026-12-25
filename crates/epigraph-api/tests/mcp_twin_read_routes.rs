@@ -1064,6 +1064,40 @@ async fn claim_bbas_twin_refuses_as_the_tool_and_hides_an_unreadable_claim(pool:
     }
 }
 
+/// A page holds 1 to 100 BBAs whatever `limit` says, and 100 when it says
+/// nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn claim_bbas_twin_clamps_the_page_size(pool: PgPool) {
+    let on = surfaces(&pool).await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "bbas-many").await;
+    let claim = fixture::seed_public_claim(&pool, author, "a claim with many BBAs").await;
+    let frame = fixture::seed_frame(&pool, &format!("bbas-{}", Uuid::new_v4())).await;
+    sqlx::query(
+        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, slot_kind, slot_id, \
+                                     masses, combination_method) \
+         SELECT $1, $2, $3, 'analysis', gen_random_uuid(), '{\"0\": 1.0}', 'error_derived' \
+           FROM generate_series(1, 101)",
+    )
+    .bind(claim)
+    .bind(frame)
+    .bind(author)
+    .execute(&pool)
+    .await
+    .expect("seed 101 BBAs");
+    for (limit, served) in [
+        (None, 100),
+        (Some(101), 100),
+        (Some(i64::MAX), 100),
+        (Some(2), 2),
+        (Some(0), 1),
+        (Some(-7), 1),
+    ] {
+        let page = both_bba_pages(&on, author, claim, frame, limit, None).await;
+        assert_eq!(bba_ids(&page).len(), served, "limit {limit:?}");
+        assert!(page["next_cursor"].is_string(), "limit {limit:?}");
+    }
+}
+
 /// A slotted BBA says what keys it. Its `slot_id` is the edge or the evidence
 /// it was derived from; an analysis BBA has the kind only.
 #[sqlx::test(migrations = "../../migrations")]
@@ -1227,6 +1261,86 @@ async fn claim_bbas_twin_lists_a_deduplicated_claims_bbas_alike_for_every_reader
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "the key is taken: {body}");
+}
+
+/// Simultaneous replacements of one BBA, over both surfaces, each return the
+/// BBA they overwrote: the answers form one chain from the first stored BBA to
+/// the last.
+#[sqlx::test(migrations = "../../migrations")]
+async fn simultaneous_replacements_each_return_the_bba_they_overwrote(pool: PgPool) {
+    let (router, server) = &surfaces(&pool).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "bbas-chain").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "replaced at once").await;
+    let frame = fixture::seed_frame(&pool, &format!("bbas-{}", Uuid::new_v4())).await;
+    let token = bearer(agent, &["claims:read", "claims:write"]);
+    let path = format!("/api/v1/frames/{frame}/evidence");
+    let auth = epigraph_auth::AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: None,
+        client_type: epigraph_auth::ClientType::Agent,
+        scopes: vec!["claims:read".to_string(), "evidence:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    };
+    let viewer = mcp_viewer(server, agent).await;
+    let masses = |percent: u32| {
+        let m = f64::from(percent) / 100.0;
+        json!({ "0": m, "0,1": 1.0 - m })
+    };
+    let rest = |percent: u32| {
+        let body = json!({ "claim_id": claim, "reliability": 1.0, "masses": masses(percent) });
+        let (path, token) = (&path, &token);
+        async move {
+            let (status, body) = call(router, Method::POST, path, Some(token), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body
+        }
+    };
+    let mcp = |percent: u32| {
+        let args = json!({
+            "claim_id": claim, "frame_id": frame, "hypothesis_index": 0,
+            "masses": masses(percent),
+        });
+        let (viewer, auth) = (&viewer, &auth);
+        async move {
+            let params = serde_json::from_value(args).unwrap();
+            let out = tools::ds::submit_ds_evidence(server, viewer, params, Some(auth)).await;
+            tool_json(&out.expect("submit_ds_evidence"))
+        }
+    };
+    let percent = |bba: &Value| (bba["masses"]["0"].as_f64().expect("m0") * 100.0).round() as u32;
+
+    rest(10).await;
+    let mut stored = 10;
+    for round in 0..4 {
+        let (x, y, z) = (20 + round * 3, 21 + round * 3, 22 + round * 3);
+        let (a, b, c) = tokio::join!(rest(x), mcp(y), rest(z));
+        let mut left = Vec::new();
+        for (wrote, answer) in [(x, a), (y, b), (z, c)] {
+            assert_eq!(answer["write_outcome"], "replaced", "{answer}");
+            left.push((wrote, percent(&answer["replaced_bba"])));
+        }
+        while !left.is_empty() {
+            let next = left
+                .iter()
+                .position(|(_, prior)| *prior == stored)
+                .unwrap_or_else(|| panic!("no answer returned {stored}: {left:?}"));
+            stored = left.remove(next).0;
+        }
+        let row: Value = sqlx::query_scalar(
+            "SELECT jsonb_build_object('masses', masses) FROM mass_functions WHERE claim_id = $1",
+        )
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the one stored BBA");
+        assert_eq!(percent(&row), stored, "the last writer's BBA is stored");
+    }
 }
 
 // ── check_already_ingested ─────────────────────────────────────────────────
