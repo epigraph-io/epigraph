@@ -535,8 +535,11 @@ async fn a_deadlock_is_answered_as_retry(pool: PgPool) {
         assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "{what}: {e:?}");
         assert!(e.message.contains("retry"), "{what}: {e:?}");
         assert_eq!(
-            e.data.as_ref().map(|d| d["retryable"].clone()),
-            Some(serde_json::json!(true)),
+            e.data,
+            Some(serde_json::json!({
+                "error": "deadlock", "kind": "conflict", "code": "lock_conflict",
+                "retryable": true, "challenge_id": id
+            })),
             "{what}: {e:?}"
         );
     }
