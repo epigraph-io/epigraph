@@ -819,8 +819,11 @@ async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
 }
 
 /// A changed re-import supersedes the identity's holder with plaintext, so on
-/// a sealed holder it is refused (`SEAL01`) and writes nothing, on the
-/// application role. Once unsealed, the same import supersedes it.
+/// a holder sealed by this file's own [`seal`] it is refused (`SEAL01`) and
+/// writes nothing, on the application role. That seal adds the ciphertext row
+/// only and leaves the claim's body and properties as they were, so this holds
+/// for that state and says nothing of any other. Once unsealed, the same
+/// import supersedes it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_changed_import_does_not_supersede_a_sealed_holder(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "k9sealed").await;
