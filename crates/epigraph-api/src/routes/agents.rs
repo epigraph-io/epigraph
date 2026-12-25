@@ -858,14 +858,17 @@ pub async fn get_me(
     }))
 }
 
-/// Query parameters of `GET /api/v1/agents/author-naming`: exactly one of the
-/// two names the author.
+/// Query parameters of `GET /api/v1/agents/author-naming`: exactly one of
+/// `agent_id` and `public_key` names the author.
 #[cfg(feature = "db")]
 #[derive(Deserialize, Debug)]
 pub struct AuthorNamingParams {
     pub agent_id: Option<Uuid>,
     /// Ed25519 public key (64 hex characters). It need not be registered.
     pub public_key: Option<String>,
+    /// A packet's `claim.idempotency_key`, to learn whether the caller has
+    /// already stored that packet.
+    pub idempotency_key: Option<String>,
 }
 
 /// `GET /api/v1/agents/author-naming`: whether the caller may name the author.
@@ -874,11 +877,24 @@ pub struct AuthorNamingParams {
 pub struct AuthorNamingResponse {
     /// The registered agent, `null` when none the caller may see matches.
     pub agent_id: Option<Uuid>,
-    /// `admitted`, `unbound` (the submit's `OPL01`) or `other_human` (`OPL02`).
+    /// `admitted`, or why a submit in this author's name is refused:
+    /// - `no_such_agent`: no agent has the given `agent_id`;
+    /// - `unbound`: the caller or the author has no live human (`OPL01`);
+    /// - `retired`: the author's link to the caller's own human was retired,
+    ///   which is permanent;
+    /// - `other_human`: the author belongs to another human (`OPL02`);
+    /// - `author_revoked`: the author's membership of its own group is revoked;
+    /// - `not_writable`: the claim would go to a group the caller does not
+    ///   write;
+    /// - `no_role_holder`: a role involved has no live holder (`ROL01`).
     pub verdict: &'static str,
     /// Whether the caller itself is bound to a human operator. When it is not,
     /// `unbound` is about the caller, whatever the author.
     pub caller_bound: bool,
+    /// Whether the caller has stored a packet under the given
+    /// `idempotency_key`. A repeat of that packet is answered from its record,
+    /// whatever the verdict.
+    pub stored: bool,
 }
 
 /// May the caller name this agent as a packet's author
@@ -886,13 +902,19 @@ pub struct AuthorNamingResponse {
 /// GET /api/v1/agents/author-naming?public_key=<64 hex>
 /// GET /api/v1/agents/author-naming?agent_id=<uuid>
 ///
-/// The author check of `POST /api/v1/submit/packet`, asked without a packet
-/// and without writing, so a client that writes as several agents
-/// (`ingest_git --pr-ingest`) can check all of them before its first write
-/// (backlog 95e46610). A public key no agent holds is answered as an agent it
-/// would be registered as: bound to no human, so `unbound` where the binding
-/// is enforced and `admitted` where it is not. Nothing is registered. An
-/// admitted author can still be refused for the group a packet lands in.
+/// The author and owner-group checks of `POST /api/v1/submit/packet` for a
+/// packet that names no visibility, asked without a packet, so a client that
+/// writes as several agents (`ingest_git`) can check all of them before its
+/// first write (backlog 95e46610). A public key no agent holds is answered as
+/// the agent it would be registered as: bound to no human, and writing to a
+/// group of its own.
+///
+/// Nothing is written. The owner group is resolved by the submit's own code,
+/// which can provision the author's personal group, so all of it runs on one
+/// transaction that is always rolled back.
+///
+/// It answers for the author alone. A submit also checks the packet itself:
+/// its signature, where the server requires one, and its content.
 ///
 /// Same scope as the submit it stands for (`claims:write`).
 #[cfg(feature = "db")]
@@ -905,14 +927,15 @@ pub async fn author_naming(
     let caller = viewer.principal().ok_or_else(|| ApiError::Unauthorized {
         reason: "GET /api/v1/agents/author-naming needs a token that acts as an agent".into(),
     })?;
-    // One stamped connection of the pool the submit's transaction comes from,
-    // so the operator-binding valve is the one that write would meet.
-    let mut read = scoped_read(&state, &viewer, "author_naming").await?;
+    // Stamped as the submit's own transaction is, so the operator-binding
+    // valve and the writable groups are the ones that write would meet. Never
+    // committed: dropping it rolls back.
+    let mut tx = state.begin_claim_write(&viewer, "author_naming").await?;
     let found = match (params.agent_id, params.public_key.as_deref()) {
-        (Some(id), None) => AgentRepository::get_by_id(&mut *read, AgentId::from_uuid(id)).await?,
+        (Some(id), None) => AgentRepository::get_by_id(&mut *tx, AgentId::from_uuid(id)).await?,
         (None, Some(key)) => {
             let key = parse_public_key(key.trim())?;
-            AgentRepository::get_by_public_key(&mut *read, &key).await?
+            AgentRepository::get_by_public_key(&mut *tx, &key).await?
         }
         _ => {
             return Err(ApiError::ValidationError {
@@ -922,29 +945,113 @@ pub async fn author_naming(
         }
     };
     let agent_id = found.map(|a| Uuid::from(a.id));
-    // The nil id is no agent's, so it has no binding, as a new agent has none.
-    let author = agent_id.unwrap_or_else(Uuid::nil);
-    let caller_bound = AgentRepository::author_binding(&mut read, caller)
+    let caller_bound = AgentRepository::author_binding(&mut tx, caller)
         .await?
         .is_some();
-    let verdict = match AgentRepository::author_naming(&mut read, Some(caller), author).await? {
-        epigraph_db::AuthorNaming::Unbound => "unbound",
-        epigraph_db::AuthorNaming::OtherHuman => "other_human",
-        // The claims trigger also asks the author's own binding, which the
-        // naming verdict skips for a caller that names itself.
-        epigraph_db::AuthorNaming::Admitted => {
-            match AgentRepository::require_bound_author(&mut read, author).await {
-                Ok(()) => "admitted",
-                Err(epigraph_db::DbError::OperatorLinkRequired { .. }) => "unbound",
-                Err(e) => return Err(e.into()),
-            }
-        }
+    let stored = match params.idempotency_key.as_deref() {
+        Some(key) => epigraph_db::repos::submit_idempotency::SubmitIdempotencyRepository::find(
+            &mut tx, caller, key,
+        )
+        .await?
+        .is_some(),
+        None => false,
     };
+    let verdict = if agent_id.is_none() && params.agent_id.is_some() {
+        "no_such_agent"
+    } else {
+        author_verdict(&mut tx, &viewer, caller, agent_id).await?
+    };
+    drop(tx);
     Ok(Json(AuthorNamingResponse {
         agent_id,
         verdict,
         caller_bound,
+        stored,
     }))
+}
+
+/// The verdict of [`author_naming`] for a registered author, or (`None`) for
+/// one that would be registered first. The checks run in the submit's order.
+/// `conn` must be a transaction the caller rolls back; a refusal may leave it
+/// aborted.
+#[cfg(feature = "db")]
+async fn author_verdict(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::Viewer,
+    caller: Uuid,
+    author: Option<Uuid>,
+) -> Result<&'static str, ApiError> {
+    // The nil id is no agent's, so it has no binding, as a new agent has none.
+    let id = author.unwrap_or_else(Uuid::nil);
+    // Only a link to the caller's OWN human is reported as retired.
+    let retired = AgentRepository::human_of(conn, id, true).await?.is_none()
+        && match AgentRepository::human_of(conn, id, false).await? {
+            Some(human) => AgentRepository::human_of(conn, caller, true).await? == Some(human),
+            None => false,
+        };
+    let verdict = match AgentRepository::author_naming(conn, Some(caller), id).await? {
+        epigraph_db::AuthorNaming::Unbound => "unbound",
+        epigraph_db::AuthorNaming::OtherHuman => "other_human",
+        epigraph_db::AuthorNaming::Admitted => match author {
+            Some(author) => match default_write(conn, viewer, caller, author).await {
+                Ok(true) => "admitted",
+                Ok(false) => "not_writable",
+                Err(epigraph_db::DbError::OperatorLinkRequired { .. }) => "unbound",
+                Err(epigraph_db::DbError::OperatorScopeRefused { .. }) => "not_writable",
+                Err(epigraph_db::DbError::RoleHolderRequired { .. }) => "no_role_holder",
+                Err(e) if e.is_agent_scope_refusal() => "not_writable",
+                Err(e) if e.is_personal_group_refusal() => "author_revoked",
+                Err(e) => return Err(e.into()),
+            },
+            // A newly registered agent writes no team, so its claim goes to a
+            // personal group that only it writes.
+            None if epigraph_db::ClaimRepository::session_may_own_in(conn, None).await? => {
+                "admitted"
+            }
+            None => "not_writable",
+        },
+    };
+    Ok(match verdict {
+        "unbound" | "not_writable" if retired => "retired",
+        other => other,
+    })
+}
+
+/// Whether `caller` writes the group that a claim by `author` naming no
+/// visibility goes to: the submit's resolution, its stamp, then the claims
+/// trigger's checks of the writer.
+#[cfg(feature = "db")]
+async fn default_write(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::Viewer,
+    caller: Uuid,
+    author: Uuid,
+) -> Result<bool, epigraph_db::DbError> {
+    let resolved = epigraph_db::ClaimRepository::resolve_write_decl(
+        conn,
+        author,
+        epigraph_core::VisibilityChoice::Default,
+    )
+    .await?;
+    let group = resolved
+        .decl
+        .owner_group_bind()
+        .unwrap_or(resolved.home_group);
+    // An author writing as itself is also stamped with its own home group and
+    // with the team it writes through its human. For a team the submit asks the
+    // viewer, for a personal group row security decides.
+    let writes = if resolved.resolved == "team" {
+        (caller == author && resolved.operator_grant.is_some())
+            || viewer.writable_groups().contains(&group)
+    } else {
+        caller == author
+            || epigraph_db::ClaimRepository::session_may_own_in(conn, Some(group)).await?
+    };
+    if !writes {
+        return Ok(false);
+    }
+    AgentRepository::require_writer_authority(conn, author, Some(caller), group).await?;
+    Ok(true)
 }
 
 /// Get an agent's reputation score
