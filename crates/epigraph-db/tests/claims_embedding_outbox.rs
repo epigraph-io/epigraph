@@ -54,6 +54,7 @@ use uuid::Uuid;
 /// The claim source this file holds the trigger against.
 const CLAIM_RS: &str = include_str!("../src/repos/claim/mod.rs");
 
+const MIGRATION_480: &str = include_str!("../../../migrations/480_embedding_outbox_on_return.sql");
 const UNDO_480: &str = include_str!("../../../docs/runbooks/480-undo.sql");
 
 /// A well-formed 1536-d pgvector literal, the dimension of `claims.embedding`.
@@ -1389,6 +1390,106 @@ async fn the_return_trigger_reads_the_embeddable_population_of_both_rows(pool: P
         );
     }
     assert_body_rechecks_the_population(&pool, "epigraph_enqueue_claim_embedding_on_return").await;
+}
+
+/// The statement of 480 that starts with `start`, up to and with `end`.
+fn statement_480(start: &str, end: &str) -> String {
+    let (_, rest) = MIGRATION_480.split_once(start).expect(start);
+    let (body, _) = rest.split_once(end).expect(end);
+    format!("{start}{body}{end}")
+}
+
+/// 480 over an index of its name that is already there: one built by hand from
+/// the file's own statements, as the deploy notes say, is kept as it is; the
+/// same one INVALID, and valid ones with another definition, are refused with
+/// what to do, and nothing is changed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_index_built_beforehand_is_kept_only_when_it_is_valid_and_the_same(pool: PgPool) {
+    const INDEX: &str = "jobs_pending_claim_embedding_idx";
+    const OID: &str = "SELECT 'public.jobs_pending_claim_embedding_idx'::regclass::oid::int8";
+    const APPLIED: &str = "SELECT to_regprocedure( \
+           'public.epigraph_enqueue_claim_embedding_on_return()') IS NOT NULL";
+    let accessor = statement_480(
+        "CREATE OR REPLACE FUNCTION public.epigraph_embedding_job_claim_id",
+        "$$;",
+    );
+    let create = statement_480("CREATE INDEX jobs_pending_claim_embedding_idx\n", ";");
+    let by_hand = create.replace("CREATE INDEX", "CREATE INDEX CONCURRENTLY");
+    let invalid = format!(
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'public.{INDEX}'::regclass"
+    );
+    let unique = create.replace("CREATE INDEX", "CREATE UNIQUE INDEX");
+    let other_state = create.replace("'pending'", "'running'");
+    let other_key = format!("CREATE INDEX {INDEX} ON public.jobs (id)");
+    let other_table = format!("CREATE INDEX {INDEX} ON public.claims (id)");
+    let not_an_index = format!("CREATE VIEW public.{INDEX} AS SELECT 1 AS one");
+    let cases: [(&str, Vec<&str>, bool); 7] = [
+        ("built by hand", vec![&by_hand], true),
+        ("INVALID", vec![&by_hand, &invalid], false),
+        ("unique", vec![&unique], false),
+        ("another predicate", vec![&other_state], false),
+        ("another key", vec![&other_key], false),
+        ("another table", vec![&other_table], false),
+        ("not an index", vec![&not_an_index], false),
+    ];
+    for (name, setup, accepted) in cases {
+        sqlx::raw_sql(UNDO_480).execute(&pool).await.expect("undo");
+        for sql in std::iter::once(accessor.as_str()).chain(setup) {
+            // One statement a call: CONCURRENTLY refuses a transaction block.
+            sqlx::raw_sql(sql).execute(&pool).await.expect(name);
+        }
+        let before: i64 = sqlx::query_scalar(OID).fetch_one(&pool).await.expect(name);
+        let mut tx = pool.begin().await.expect("begin");
+        let run = sqlx::raw_sql(MIGRATION_480).execute(&mut *tx).await;
+        if accepted {
+            run.unwrap_or_else(|e| panic!("{name}: {e}"));
+            tx.commit().await.expect("commit");
+        } else {
+            let e = run.expect_err(name);
+            let e = e.as_database_error().expect("a database error");
+            assert_eq!(e.code().as_deref(), Some("55000"), "{name}: {e}");
+            assert!(e.message().contains("INVALID"), "{name}: {e}");
+            let hint = e
+                .downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                .hint()
+                .unwrap_or_default();
+            assert!(
+                hint.contains("DROP INDEX CONCURRENTLY public.jobs_pending_claim_embedding_idx"),
+                "{name}: {hint}"
+            );
+            tx.rollback().await.expect("rollback");
+        }
+        let after: i64 = sqlx::query_scalar(OID).fetch_one(&pool).await.expect(name);
+        assert_eq!(after, before, "{name}: the relation found is left alone");
+        let applied: bool = sqlx::query_scalar(APPLIED)
+            .fetch_one(&pool)
+            .await
+            .expect(name);
+        assert_eq!(applied, accepted, "{name}");
+        if name == "not an index" {
+            sqlx::raw_sql(&format!("DROP VIEW public.{INDEX}"))
+                .execute(&pool)
+                .await
+                .expect(name);
+        }
+    }
+
+    // And with none there, 480 builds its own, which is that same index.
+    sqlx::raw_sql(UNDO_480).execute(&pool).await.expect("undo");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::raw_sql(MIGRATION_480)
+        .execute(&mut *tx)
+        .await
+        .expect("480 on its own");
+    tx.commit().await.expect("commit");
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index \
+          WHERE indexrelid = 'public.jobs_pending_claim_embedding_idx'::regclass",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("480's index");
+    assert!(valid);
 }
 
 /// The undo takes 480 out and only 480, and can be run again.

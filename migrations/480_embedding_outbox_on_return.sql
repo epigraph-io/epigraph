@@ -30,6 +30,9 @@
 -- does not count and a new one is written; if the first one does store a
 -- vector, the second completes as an `already_embedded` skip.
 --
+-- Under REPEATABLE READ or SERIALIZABLE the COMMIT can fail with 40001 when the
+-- drain took the pending job after the transaction's snapshot: retry it whole.
+--
 -- `jobs_pending_claim_embedding_idx`, a partial index over pending embedding
 -- jobs by claim id, serves that look-up, so its cost does not grow with the
 -- number pending. `jobs` is under FORCE RLS, its policies bind the function's
@@ -80,8 +83,9 @@
 -- EXCLUSIVE on `claims` for the catalog update. `lock_timeout` makes a busy
 -- table fail this migration fast; re-run it. On a large `jobs`, build the index
 -- first by hand, as a superuser: `epigraph_embedding_job_claim_id` as written
--- below, then the index with CREATE INDEX CONCURRENTLY. Check that it is valid:
--- this file keeps an index of that name as it finds it.
+-- below, then the index with CREATE INDEX CONCURRENTLY. This file then keeps it
+-- and takes no lock on `jobs`. It refuses an index of that name that is INVALID
+-- or is not this one (55000, nothing changed): drop that index and re-run.
 --
 -- PRECONDITION (LKP03, 42501, nothing changed): only a superuser may declare a
 -- function LEAKPROOF, as for 335 and 351.
@@ -100,6 +104,29 @@ BEGIN
     END IF;
 END $$;
 
+-- An index built beforehand must be valid and this one. `pg_get_indexdef` names
+-- the accessor with or without its schema, by the session's search_path.
+DO $$
+BEGIN
+    IF pg_catalog.to_regclass('public.jobs_pending_claim_embedding_idx') IS NOT NULL
+       AND NOT EXISTS (
+           SELECT 1 FROM pg_catalog.pg_index i
+            WHERE i.indexrelid = pg_catalog.to_regclass('public.jobs_pending_claim_embedding_idx')
+              AND i.indisvalid
+              AND pg_catalog.replace(pg_catalog.pg_get_indexdef(i.indexrelid), 'public.', '') =
+                  'CREATE INDEX jobs_pending_claim_embedding_idx ON jobs USING btree '
+                  '(epigraph_embedding_job_claim_id(payload)) '
+                  'WHERE (((job_type)::text = ''embedding_generation''::text) '
+                  'AND ((state)::text = ''pending''::text))')
+    THEN
+        RAISE EXCEPTION '480: jobs_pending_claim_embedding_idx exists but is INVALID (a failed '
+                        'CREATE INDEX CONCURRENTLY) or is another index; nothing was changed'
+            USING ERRCODE = '55000',
+                  HINT = 'DROP INDEX CONCURRENTLY public.jobs_pending_claim_embedding_idx, '
+                         'then re-run.';
+    END IF;
+END $$;
+
 CREATE OR REPLACE FUNCTION public.epigraph_embedding_job_claim_id(p_payload jsonb)
 RETURNS text
 LANGUAGE sql IMMUTABLE LEAKPROOF PARALLEL SAFE SECURITY INVOKER
@@ -107,9 +134,16 @@ SET search_path = pg_catalog, pg_temp AS $$
     SELECT p_payload #>> '{EmbeddingGeneration,claim_id}'
 $$;
 
-CREATE INDEX IF NOT EXISTS jobs_pending_claim_embedding_idx
-    ON public.jobs (public.epigraph_embedding_job_claim_id(payload))
-    WHERE job_type = 'embedding_generation' AND state = 'pending';
+-- Created only where absent: CREATE INDEX takes its table lock before it looks at
+-- IF NOT EXISTS, so an index built beforehand must not reach the statement.
+DO $$
+BEGIN
+    IF pg_catalog.to_regclass('public.jobs_pending_claim_embedding_idx') IS NULL THEN
+        CREATE INDEX jobs_pending_claim_embedding_idx
+            ON public.jobs (public.epigraph_embedding_job_claim_id(payload))
+            WHERE job_type = 'embedding_generation' AND state = 'pending';
+    END IF;
+END $$;
 
 CREATE FUNCTION public.epigraph_enqueue_claim_embedding_on_return()
 RETURNS trigger

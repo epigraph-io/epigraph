@@ -7912,7 +7912,8 @@ the commit that closes it. No block is open.
   changes; the gap is deliberate.** **Deploy order:** after 375, none against the binaries; the drain
   must own `claims.embedding`, as for 375. The index build blocks writes to `jobs`, so claim inserts
   too, for one scan of it: on a large `jobs` create that function first, then the index with
-  `CREATE INDEX CONCURRENTLY`. Claims
+  `CREATE INDEX CONCURRENTLY`; an index of that name that is INVALID or has another definition is
+  refused (55000). Claims
   that came back earlier get no job: `embed_backfill` fills them. Undo: `docs/runbooks/480-undo.sql`.
   **Validated on throwaway databases only.**
 
