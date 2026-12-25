@@ -62,6 +62,8 @@ use uuid::Uuid;
 const UNDO_368: &str = include_str!("../../../docs/runbooks/368-undo.sql");
 /// 475 re-states 368's function, so its undo runs first.
 const UNDO_475: &str = include_str!("../../../docs/runbooks/475-undo.sql");
+/// 476's acts ask 475's principal rule, so its undo runs before that.
+const UNDO_476: &str = include_str!("../../../docs/runbooks/476-undo.sql");
 /// The stale-edge measure the README sends an operator to, verbatim.
 const MEASURE_368: &str = include_str!("../../../docs/runbooks/368-measure.sql");
 
@@ -662,6 +664,10 @@ async fn the_368_undo_takes_the_trigger_and_its_function_out(pool: PgPool) {
         "the definer is maintenance-owned"
     );
 
+    sqlx::raw_sql(UNDO_476)
+        .execute(&pool)
+        .await
+        .expect("476's undo first of all");
     sqlx::raw_sql(UNDO_475)
         .execute(&pool)
         .await

@@ -46,7 +46,8 @@
 -- 3. DEPLOY AND UNDO
 -- ===================================================================
 --
--- No binary depends on it; either order is safe. The precondition refuses
+-- ORDER: after 479, whose order against the binaries (with, or after, those of
+-- #1495) is this file's too; none of its own. The precondition refuses
 -- (55000) over any body but 479's. An operated agent's attach that runs into a
 -- claim lock another transaction holds now waits for it.
 -- Undo: `docs/runbooks/484-undo.sql`, BEFORE `479-undo.sql`.

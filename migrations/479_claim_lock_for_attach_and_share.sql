@@ -67,9 +67,10 @@
 -- 4. DEPLOY AND UNDO
 -- ===================================================================
 --
--- No binary depends on it; either order is safe. The precondition refuses
--- (55000) over any body but 469's attach and 456's share. An attach that ran
--- into a claim lock another transaction holds now waits for it.
+-- ORDER: deploy it with, or after, the binaries of #1495, in which
+-- re-assessment locks the claim first. The precondition refuses (55000) over
+-- any body but 469's attach and 456's share. An attach that ran into a claim
+-- lock another transaction holds now waits for it.
 -- Undo: `docs/runbooks/479-undo.sql`, BEFORE `469-undo.sql` and
 -- `456-undo.sql`. **Applied to throwaway databases only.**
 SET LOCAL lock_timeout = '3s';

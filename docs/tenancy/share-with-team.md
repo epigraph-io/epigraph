@@ -683,6 +683,7 @@ The roles:
 | `harvester_sources` | **moved by the act's body (new)** when all its fragments now agree, using 173's derivation rule; otherwise held (`source-mixed`) and reported | same | otherwise a harvested source stays private while all its claims are public |
 | cached belief on the moved claim (`claims.belief` / `plausibility` / `pignistic_prob`, `ds_combined_beliefs`, `ds_bayesian_divergence`) | **recomputed by the act (new)** | **recomputed by the act (new)** | see "The DS cache" below |
 | `papers`, structural `authored` / `processed_by` edges | widened with the claims (406): in place, or merged into the public row of its key, once nothing the paper references stays private; otherwise untouched | likewise, into the team (or merged into the team's row of its key) | 2.5; migration 406 |
+| group author nodes (`agents.scope_group_id`) of the moved claims and documents | widened, or merged into the public node with the same recorded ORCID; a name match is kept and reported (476) | likewise into the team, and only when everything the node touches is readable by the team | [papers-tenancy-followup.md](papers-tenancy-followup.md), section 8 |
 | `experiments`, `experiment_results` | follow the hypothesis claim (426) | follow | 2.4; the database does it, the act adds nothing |
 | `counterfactual_scenarios`, `learning_events`, `match_candidates` | untouched | untouched | exempt (2.4) |
 

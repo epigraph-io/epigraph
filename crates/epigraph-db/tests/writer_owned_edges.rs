@@ -1958,6 +1958,11 @@ async fn the_trigger_and_the_reown_carry_the_writer_rule_and_the_one_scope(pool:
     assert_eq!(
         referencing,
         vec![
+            // Migration 476's author widening and merge re-meet the edges on
+            // an author record with publicize's rule: one helper recomputes
+            // an edge's meet, the other reads whether it sat on it.
+            "epigraph_author_edges_settle".to_string(),
+            "epigraph_author_edges_was".to_string(),
             "epigraph_edges_tenancy".to_string(),
             // Migration 396's narrowing act re-meets the edges on the narrowed
             // evidence with the same rule as publicize, so it reads the scope.

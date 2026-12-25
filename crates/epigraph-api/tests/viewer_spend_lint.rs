@@ -269,6 +269,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // `epigraph_agent_identity_links_of` on the same `read_as(viewer)`
     // connection, which withholds a link whose human the stamp may not see
     // named.
+    // `merged_into` (migration 476) runs on the same stamped connection: the
+    // definer answers an id only when that session may read both records.
     (
         "agents.rs",
         "get_agent",
@@ -276,6 +278,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "AgentDisclosureRepository::disclosure",
             "AgentLookupRepository::linked_identities",
             "AgentRepository::get_by_id",
+            "AgentRepository::merged_into",
         ],
     ),
     // stamped: the admin identity-unlink verb (migration 371) runs on the

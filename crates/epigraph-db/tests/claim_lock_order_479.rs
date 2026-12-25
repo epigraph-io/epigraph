@@ -7,7 +7,12 @@
 //!   tenancy, whichever of the two starts first;
 //! * an edge between a claim being shared and a claim being narrowed ends on
 //!   the meet of the two claims as they then are, whichever starts first, for
-//!   an edge of the claim, of its evidence and of its group document;
+//!   an edge of the claim, of its evidence, of its group document and of a
+//!   saved revision of it;
+//! * a claim that is joined to the shared one while the share waits, and is
+//!   itself being narrowed, makes the share answer VIS04 (retry);
+//! * an attach that waited while its claim went to another group, still
+//!   public, ends as one started afterwards;
 //! * attaches, shares, narrowings and publicizes of the same claims, run at
 //!   once and repeatedly, end without a deadlock and with every row on its
 //!   claim's tenancy;
@@ -231,6 +236,27 @@ struct Raced {
     waited: bool,
 }
 
+/// Waits until `task`, on the backend `waiter`, is blocked by `holder`, or is
+/// done; true if it was seen blocked.
+async fn blocked<T>(
+    pool: &PgPool,
+    task: &tokio::task::JoinHandle<T>,
+    waiter: i32,
+    holder: i32,
+) -> bool {
+    let mut waited = false;
+    while !task.is_finished() && !waited {
+        waited = sqlx::query_scalar("SELECT $1 = ANY (pg_blocking_pids($2))")
+            .bind(holder)
+            .bind(waiter)
+            .fetch_one(pool)
+            .await
+            .expect("blocking pids");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    waited
+}
+
 /// `first` runs in an open transaction; `second` starts in another session and
 /// is given until it is blocked by the first, or done; then the first commits.
 async fn race(pool: &PgPool, first: (Uuid, Act), second: (Uuid, Act)) -> Raced {
@@ -248,16 +274,7 @@ async fn race(pool: &PgPool, first: (Uuid, Act), second: (Uuid, Act)) -> Raced {
             .expect("end the second");
         out
     });
-    let mut waited = false;
-    while !task.is_finished() && !waited {
-        waited = sqlx::query_scalar("SELECT $1 = ANY (pg_blocking_pids($2))")
-            .bind(pid_a)
-            .bind(pid_b)
-            .fetch_one(pool)
-            .await
-            .expect("blocking pids");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let waited = blocked(pool, &task, pid_b, pid_a).await;
     a.execute("COMMIT").await.expect("commit the first");
     Raced {
         first: done_first,
@@ -434,6 +451,47 @@ async fn an_attach_and_a_narrowing_to_private_in_either_order(pool: PgPool) {
     assert_eq!(wrong, Vec::<String>::new());
 }
 
+/// A team's public claim goes to another team, still public, while a writer of
+/// the first attaches evidence to it. The evidence is stamped as it is when
+/// the attach starts afterwards: the writer's own row on another's claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_attach_that_waited_for_a_re_owned_public_claim_is_the_writers(pool: PgPool) {
+    let p = person(&pool, "479-reown").await;
+    let q = person(&pool, "479-reown-to").await;
+    let (writer, writer_home) = fixture::seed_agent_with_group(&pool, "479-reown-writer").await;
+    member(&pool, p.team, writer, "writer").await;
+    let claim = fixture::seed_group_claim(&pool, p.agent, p.team, "re-owned").await;
+    alone(&pool, p.agent, Act::Publicize(vec![claim])).await;
+
+    let mut a = pool.acquire().await.expect("acquire").detach();
+    let mut b = session(&pool, writer).await;
+    let (pid_a, pid_b) = (backend(&mut a).await, backend(&mut b).await);
+    a.execute("BEGIN").await.expect("begin");
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(q.team)
+        .execute(&mut a)
+        .await
+        .expect("re-own");
+    let task = tokio::spawn(async move { run(&mut b, &Act::Evidence(claim)).await });
+    let waited = blocked(&pool, &task, pid_b, pid_a).await;
+    a.execute("COMMIT").await.expect("commit");
+    assert!(waited, "the attach waits for the re-owning");
+    task.await.expect("the session").expect("the attach");
+    assert_eq!(tenancy(&pool, claim).await, ("public".into(), q.team));
+
+    alone(&pool, writer, Act::Evidence(claim)).await;
+    let rows: Vec<(String, Uuid, bool)> = sqlx::query_as(
+        "SELECT visibility::text, owner_group_id, writer_owned FROM evidence WHERE claim_id = $1",
+    )
+    .bind(claim)
+    .fetch_all(&pool)
+    .await
+    .expect("rows");
+    let own = ("public".to_string(), writer_home, true);
+    assert_eq!(rows, [own.clone(), own]);
+}
+
 // ===========================================================================
 // 2. A share
 // ===========================================================================
@@ -463,6 +521,8 @@ enum Joined {
     OnEvidence,
     ToEvidence,
     ByDocument,
+    /// By an edge of the draft's saved revision, which the share moves along.
+    OnRevision,
 }
 
 /// A draft is shared with a team while a public claim it is joined to is
@@ -477,6 +537,7 @@ async fn a_share_and_a_narrowing_of_a_joined_claim_in_either_order(pool: PgPool)
         Joined::OnEvidence,
         Joined::ToEvidence,
         Joined::ByDocument,
+        Joined::OnRevision,
     ] {
         for foreign in [false, true] {
             for narrowing_first in [true, false] {
@@ -518,6 +579,23 @@ async fn a_share_and_a_narrowing_of_a_joined_claim_in_either_order(pool: PgPool)
                         edge(&pool, (paper, "paper"), (draft, "claim"), "asserts").await;
                         edge(&pool, (paper, "paper"), (joined_claim, "claim"), "asserts").await
                     }
+                    Joined::OnRevision => {
+                        let old =
+                            fixture::seed_group_claim(&pool, p.agent, p.home, "revision").await;
+                        exec(
+                            &pool,
+                            "UPDATE claims SET is_current = false WHERE id = $1",
+                            &[old],
+                        )
+                        .await;
+                        exec(
+                            &pool,
+                            "UPDATE claims SET supersedes = $2 WHERE id = $1",
+                            &[draft, old],
+                        )
+                        .await;
+                        edge(&pool, (old, "claim"), (joined_claim, "claim"), "supports").await
+                    }
                 };
                 let share = (p.agent, Act::Share(vec![draft], p.team, true));
                 let narrow = (owner.agent, Act::Narrow(vec![joined_claim], "group"));
@@ -534,7 +612,17 @@ async fn a_share_and_a_narrowing_of_a_joined_claim_in_either_order(pool: PgPool)
                 };
                 assert_eq!(
                     (shared, narrowed),
-                    (vec!["shared".into()], vec!["narrowed".into()]),
+                    (
+                        vec![
+                            "shared".into();
+                            if matches!(joined, Joined::OnRevision) {
+                                2
+                            } else {
+                                1
+                            }
+                        ],
+                        vec!["narrowed".into()]
+                    ),
                     "{what}"
                 );
                 let (is, meet) = edge_and_meet(&pool, e).await;
@@ -551,6 +639,87 @@ async fn a_share_and_a_narrowing_of_a_joined_claim_in_either_order(pool: PgPool)
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// While a share waits for a claim its draft is joined to, the draft is joined
+/// to one more claim, and that one is being narrowed when the share looks
+/// again. The share answers VIS04 without waiting for it; the retry shares,
+/// and both edges end on their meets.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_joined_while_the_share_waits_and_held_makes_it_retry(pool: PgPool) {
+    for foreign in [false, true] {
+        let p = person(&pool, "479-late").await;
+        let q = person(&pool, "479-late-other").await;
+        let newcomer = member_of(&pool, p.team, "reader", "479-late-newcomer").await;
+        let owner = if foreign { &q } else { &p };
+        // The share locks in id order. A draft that sorts after the claim it
+        // waits for is not locked yet, and an edge on it waits for nobody.
+        let (joined, draft) = loop {
+            let n = Uuid::new_v4();
+            let joined =
+                fixture::seed_group_claim(&pool, q.agent, q.home, &format!("joined {n}")).await;
+            let draft =
+                fixture::seed_group_claim(&pool, p.agent, p.home, &format!("draft {n}")).await;
+            if joined < draft {
+                break (joined, draft);
+            }
+        };
+        let late = fixture::seed_group_claim(&pool, owner.agent, owner.home, "late").await;
+        alone(&pool, q.agent, Act::Publicize(vec![joined])).await;
+        alone(&pool, owner.agent, Act::Publicize(vec![late])).await;
+        let near = edge(&pool, (draft, "claim"), (joined, "claim"), "supports").await;
+
+        let mut a = session(&pool, q.agent).await;
+        let mut b = session(&pool, owner.agent).await;
+        let mut c = session(&pool, p.agent).await;
+        let (pid_a, pid_b) = (backend(&mut a).await, backend(&mut b).await);
+        let pid_c = backend(&mut c).await;
+        a.execute("BEGIN").await.expect("begin");
+        run(&mut a, &Act::Evidence(joined))
+            .await
+            .expect("an attach holds the joined claim");
+        let share = Act::Share(vec![draft], p.team, true);
+        let act = share.clone();
+        let task = tokio::spawn(async move { run(&mut c, &act).await });
+        assert!(
+            blocked(&pool, &task, pid_c, pid_a).await,
+            "PREMISE: the share waits for the joined claim"
+        );
+        let e = tokio::time::timeout(
+            Duration::from_secs(60),
+            edge(&pool, (draft, "claim"), (late, "claim"), "supports"),
+        )
+        .await
+        .expect("PREMISE: the late edge waits for nobody");
+        b.execute("SET lock_timeout = '60s'").await.expect("set");
+        b.execute("BEGIN").await.expect("begin");
+        let said = run(&mut b, &Act::Narrow(vec![late], "group")).await;
+        assert_eq!(said.expect("narrow the late claim"), ["narrowed"]);
+        a.execute("COMMIT").await.expect("commit");
+        let waited = blocked(&pool, &task, pid_c, pid_b).await;
+        b.execute("COMMIT").await.expect("commit");
+        let said = task.await.expect("the share");
+        let (is, meet) = edge_and_meet(&pool, e).await;
+        println!(
+            "479 late, foreign {foreign}: waited for it {waited}, said {said:?}, on its meet {}, \
+             newcomer reads {}",
+            is == meet,
+            reads(&pool, newcomer, "edges", "id", e).await
+        );
+        let refusal = said.expect_err("the share asks for a retry");
+        let db = refusal.as_database_error().expect("a database error");
+        assert_eq!(db.code().as_deref(), Some("40001"), "{db}");
+        assert!(db.message().starts_with("VIS04: a claim next to"), "{db}");
+        assert!(!waited, "a late claim is not waited for");
+        assert_eq!(tenancy(&pool, draft).await, ("group".into(), p.home));
+
+        assert_eq!(alone(&pool, p.agent, share).await, ["shared"]);
+        for e in [near, e] {
+            let (is, meet) = edge_and_meet(&pool, e).await;
+            assert_eq!(is, meet);
+        }
+        assert_eq!(reads(&pool, newcomer, "edges", "id", e).await, 0);
+    }
 }
 
 // ===========================================================================

@@ -85,9 +85,9 @@ Added to:
     is itself confidential;
   * the `doi:<doi>` label a non-public ingest adds to a converged public claim it may write.
 
-  Publicizing or sharing the claims does not yet widen or merge the paper row: a publicized
-  claim's `asserts` edge from a group paper stays the group's. The design and what remains are
-  in [papers-tenancy-followup.md](papers-tenancy-followup.md).
+  Publicizing or sharing the claims takes the paper row along once none of its claims stays behind
+  (migration 406), and the author records of what moved (migration 476). The rules and what
+  remains are in [papers-tenancy-followup.md](papers-tenancy-followup.md).
 
   **A non-public ingest's claim ids are scope-derived** (backlog 8f56a641; the scheme is the
   module doc of `crates/epigraph-ingest/src/common/ids.rs`, "Scope-derived ids"). A `public`

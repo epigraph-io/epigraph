@@ -5,7 +5,7 @@
 --
 -- ORDER: AFTER docs/runbooks/484-undo.sql (484 re-states this attach body), and
 -- BEFORE docs/runbooks/469-undo.sql and docs/runbooks/456-undo.sql, whose
--- preconditions refuse 479's bodies. No binary depends on 479.
+-- preconditions refuse 479's bodies. The binaries can stay as they are.
 --
 -- WHAT IT LEAVES: every row, and 479's `_sqlx_migrations` row (re-introducing
 -- the rule is a NEW migration).

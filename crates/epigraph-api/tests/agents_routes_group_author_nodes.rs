@@ -133,3 +133,44 @@ async fn the_agents_routes_show_a_group_author_node_to_its_group_only(pool: PgPo
         "a stranger is answered as for an unknown id"
     );
 }
+
+/// Migration 476: the id of a merged author record answers the record it was
+/// merged into, to a caller who may read both, and to nobody else.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merged_authors_id_answers_the_record_it_became(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (member, g) = viewer_fixture::seed_agent_with_group(&pool, "routes476-member").await;
+    let (stranger, _) = viewer_fixture::seed_agent_with_group(&pool, "routes476-stranger").await;
+    let merged = group_author_node(&pool, g, "Briallen Osterwick").await;
+    let canonical: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, key_kind) \
+         VALUES ($1, 'B. Osterwick', 'seed-derived') RETURNING id",
+    )
+    .bind(
+        epigraph_crypto::AgentSigner::generate()
+            .public_key()
+            .as_slice(),
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("public author node");
+    let uri = format!("/api/v1/agents/{merged}");
+    let (_, before) = get(&state, member, &uri).await;
+    assert_eq!(before["id"], merged.to_string(), "{before}");
+
+    sqlx::query("SELECT public.epigraph_merge_authors($1, $2, 'one person')")
+        .bind(canonical)
+        .bind(merged)
+        .execute(&pool)
+        .await
+        .expect("a person merges the two records");
+
+    let (status, body) = get(&state, member, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], canonical.to_string(), "{body}");
+    let (status, body) = get(&state, stranger, &uri).await;
+    let unknown = format!("/api/v1/agents/{}", Uuid::new_v4());
+    let (unknown, _) = get(&state, stranger, &unknown).await;
+    assert_eq!(status, unknown, "{body}");
+    assert!(!body.to_string().contains(&canonical.to_string()), "{body}");
+}

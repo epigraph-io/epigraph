@@ -2447,6 +2447,17 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          epigraph_app, written by the widening definer, read through the 406 redirect definer",
     ),
     (
+        "agent_merges",
+        "migration 476 (backlog 34864fb5): each merge of one author record into another \
+         (audit, revert record, redirect); REVOKE ALL from epigraph_app, written by the author \
+         widening definer and the maintenance merge verb, read through the 476 redirect definer",
+    ),
+    (
+        "agent_kept_distinct",
+        "migration 476 (backlog 34864fb5): the pairs of author records that are two people, so \
+         no act merges them again; REVOKE ALL from epigraph_app, written by the merge revert",
+    ),
+    (
         "paper_key_unresolved",
         "migration 376 (backlog 8173292a): the papers whose key an operator marked \
          unresolved; REVOKE ALL from epigraph_app, written and cleared by the 376 \
