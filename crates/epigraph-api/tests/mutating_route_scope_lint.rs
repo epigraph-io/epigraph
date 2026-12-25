@@ -236,7 +236,6 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("groups::rotate_key", Scope("groups:admin")),
     ("hypothesis::create_hypothesis", Scope("claims:write")),
     ("hypothesis::promote_hypothesis", Scope("claims:write")),
-    ("ingest::ingest_paper", Scope("claims:admin")),
     // MCP `recall`'s HTTP twin (backlog 371a91aa), with that tool's scope: a
     // read shaped as POST whose one write is the best-effort recall-audit row
     // the tool also writes, stamped with the caller's own principal.

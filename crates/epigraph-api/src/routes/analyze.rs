@@ -18,9 +18,7 @@
 //! writes. The handler took `State` and `Json` and nothing else, so any valid
 //! bearer, a read-only or a public OAuth client's included, could drive paid
 //! provider calls. Both definitions (the `genai` handler and the stub) now take
-//! [`RequireScopeAdmin`](crate::middleware::bearer::RequireScopeAdmin), the
-//! gate `POST /api/v1/ingest/paper` uses for the same reason (it runs LLM
-//! extraction on the host). The `analysis:*` scopes were not used: they are
+//! [`RequireScopeAdmin`](crate::middleware::bearer::RequireScopeAdmin). The `analysis:*` scopes were not used: they are
 //! READ scopes, held by every read-only role and by every public client.
 
 use axum::{extract::State, http::StatusCode, Json};
