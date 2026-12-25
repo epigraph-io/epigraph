@@ -45,14 +45,15 @@
 //! `raw_pool_register/uses.rs` records the USE of each of these sites, so a
 //! read traded for a write fails at an unchanged count, and registers in the
 //! same exact form every pool that is not `AppState`'s: a `PgPool` parameter
-//! or struct field, a call that returns a pool, one opened on the spot, and
-//! `src/bin/`.
+//! or struct field, a call that returns a pool or a connection taken from one,
+//! one opened on the spot, and `src/bin/`.
 //!
 //! # What it does not see
 //!
 //! What a function of ANOTHER crate does with the pool it is passed (a repo
 //! built over a clone, the MCP service context `McpWriteHost` builds, whose
-//! register is that crate's).
+//! register is that crate's), or where a connection another crate's function
+//! returns came from.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
