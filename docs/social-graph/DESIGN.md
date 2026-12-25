@@ -49,6 +49,8 @@ repository, the extension's repository, their tests or their fixtures names a re
 
 ## 1. Today (measured on `main` at 3bf12eaa1, 2026-12-22)
 
+A row that says "Closed since" was updated on 2026-12-25, after migrations 450, 470 and 474.
+
 | Fact | Where |
 |---|---|
 | People exist only as `agents` rows. A third party becomes one only as a side effect of a document ingest (`ingest_author`, a name-derived `seed-derived` key, migration 230), or as an organisation agent the provenance route creates for an affiliation (`AFFILIATED_WITH`, `routes/provenance.rs`). | 001, 230 |
@@ -56,10 +58,10 @@ repository, the extension's repository, their tests or their fixtures names a re
 | `agents` is tier B (069's `tenancy_exempt`). Migration 405 added `agents.scope_group_id` and `scoped_name_key`: a team or private ingest writes its name-only authors as its own group's node, readable only through that group. The CHECK `agents_scoped_row_is_an_author_node` admits a scoped row only when its `key_kind` is `seed-derived` and it is owned by a real group. The CHECK keys on the key kind, not on what kind of agent the row is: 230 also gives some principals a `seed-derived` key (the legacy workflow-ingest system agent, the unkeyed LLM identities), and the CHECK alone would admit them scoped. What keeps every principal (OAuth-derived, registered human, system agent, operated agent) unscoped and world-readable is that no principal writer sets `scope_group_id`, and 118-style column grants. | 230, 405 |
 | Still open under 34864fb5 (`docs/tenancy/papers-tenancy-followup.md` section 7, "Still open"): a group author node is not widened or merged when its claims are publicized or shared; the narrowing rule for a public author node; two other writers (the workflow ingest executor and `POST /api/v1/claims/:id/provenance`) still write public author rows; author nodes from earlier non-public ingests stay public. Papers are widened, merged and narrowed by 406. | 405, 406 |
 | An edge between two agents is a row in `edges` with `source_type = target_type = 'agent'`. `epigraph_edges_tenancy` (last restated in 413) answers an unscoped agent as a public endpoint, so a tie between two unscoped agents lands `('public', world)`: public, and owned by the memberless world group, so no application session can retract it. 120's writer-owner arm covers a claim, evidence or synthesis source with a claim or evidence target only, and 413's source-owned arm workflow edges only. A tie is narrower only when its writer binds `('group', H)` at insert. Such rows already exist: `POST /api/v1/claims/:id/provenance` writes `ATTRIBUTED_TO`, `AUTHORED`, `AFFILIATED_WITH` (author to an organisation agent it creates) and `WAS_ASSOCIATED_WITH`, each with an agent endpoint and so world-owned (its module doc says neither the claim's owner nor the writer could take one back). | 120, 413, `routes/provenance.rs` |
-| A declared group is kept and recorded (`declared_owner_group_id`, 260) only when BOTH endpoints are public. With one endpoint scoped to G, `epigraph_edges_tenancy` stamps the row `('group', G)` whatever was declared, and records no declaration. 284 and 413 let a re-meet only narrow a DECLARED edge; an undeclared one follows its endpoints. So an edge declared private to G on a node scoped to G goes public when that node is widened. A fix for this is under way as a separate change. | 260, 284, 413 |
-| `edges.visibility` is not frozen the way its owner columns are: a writer of the owning group can set it to public with a plain UPDATE (319's header). | 120, 319 |
+| A declared group is kept and recorded (`declared_owner_group_id`, 260) only when BOTH endpoints are public. With one endpoint scoped to G, `epigraph_edges_tenancy` stamps the row `('group', G)` whatever was declared, and records no declaration. 284 and 413 let a re-meet only narrow a DECLARED edge; an undeclared one follows its endpoints. So an edge declared private to G on a node scoped to G went public when that node was widened. Closed since: 450 records the declaration an INSERT makes whatever its endpoints are, and 470 holds a declared edge whose endpoints leave no room for its groups. | 260, 284, 413, 450, 470 |
+| `edges.visibility` is not frozen the way its owner columns are: a writer of the owning group can set it to public with a plain UPDATE (319's header). Since 450 that is refused for an edge with a recorded declaration (`TEN08`). | 120, 319, 450 |
 | `POST /api/v1/edges` accepts these agent-to-agent names (`VALID_RELATIONSHIPS`): `AFFILIATED_WITH`, `EMPLOYED_BY`, `MEMBER_OF`, `OPERATED_BY`, `MANUFACTURED_BY`. `canonical_relationship` folds case for claim relations only, so `EMPLOYED_BY` and `employed_by` are two relations to a writer, while some readers compare `lower(relationship)` and see one. `OPERATED_BY` records which human runs an agent, and 319 guards the role-projection edges: neither is a social tie. | `routes/edges.rs`, `core/edge.rs`, 319 |
-| The HTTP edge routes publish `edge.added`, `edge.updated` and `edge.deleted` events that carry the source id, target id and relationship. The event list hides an event only when it names a CLAIM the viewer cannot read, so an event about a private agent-to-agent edge is listed to every reader. The repository-layer inserts (`EdgeRepository::create*`) publish none. A fix for this is under way as a separate change. | `routes/edges.rs`, `EventRepository::list_query` |
+| The HTTP edge routes publish `edge.added`, `edge.updated` and `edge.deleted` events that carry the source id, target id and relationship. The event list hides an event only when it names a CLAIM the viewer cannot read, so an event about a private agent-to-agent edge was listed to every reader. Closed since: an `edge.*` event is listed only to a reader of the edge it names (450's `epigraph_edge_tenancy_by_ids`, applied by `list_query`). The repository-layer inserts (`EdgeRepository::create*`) publish none. | `routes/edges.rs`, `EventRepository::list_query` |
 | No unique index covers an edge's (source, target, relationship) any more; `create_symmetric_if_absent*` checks with `NOT EXISTS`, without a lock. `edges_no_self_loop` refuses a self-tie. A factor is minted only for an edge between two claims, so an agent-to-agent edge has none. An edge signature covers `properties`, not `valid_to`. | 001, 017, 018, `edge.rs`, `edge_signature.rs` |
 | An edge whose endpoints sit in two different groups is co-owned (072): readable only by a viewer in both groups. Two owners is the most the edge row can express. | 072 |
 | `edges.valid_from` / `valid_to` mean record validity: `valid_to` set means the edge is retired (`patch_edge`; 423 reads an edge as current while `valid_to IS NULL`). | 001, 423 |
@@ -69,7 +71,7 @@ repository, the extension's repository, their tests or their fixtures names a re
 | `match_candidates` (036) and its tools (`find_cross_source_matches`, `decide_match_candidate`) hold CLAIM pairs for a human to decide: `claim_a` / `claim_b` are foreign keys to `claims`, so the table cannot hold an agent pair. It has no row security and no tenancy columns (069 lists it as PENDING: the pair alone is a near-duplicate oracle over the private corpus); `repos/match_candidate.rs` hides a pair only by joining both claims' visibility. 118 revokes DELETE from the application role ("no statement in this repository deletes a candidate"). 417 adds a candidate state (`candidate`, `committed`, `rejected`) to claims and edges. | 036, 069, 118, 417 |
 | Nothing erases an agent and its edges as a unit. `provenance_log` (001, 421) and `agent_identity_links` (371) refuse DELETE; `agent_state_history` is append-only for the application role (118); security events are append-only. Besides `display_name`, `properties`, `orcid` and `ror_id`, an `agents` row carries `labels`, `metadata` and `state_reason` (001). | 001, 118, 371, 421 |
 | Creating an agent through the shared insert path (`repos/agent.rs`, `registered`) publishes an `agent.registered` event whose payload carries `display_name`. The `events` table has no row security and is listed to every reader, and it is append-only for the application role (189; only the maintenance role may delete). The one writer that skips the event is `create_group_author_conn` (405), for exactly that reason. | 189, 405, `repos/agent.rs` |
-| 396's `epigraph_narrowing_readers_losing`, which `epigraph_narrow_claims` calls, estimates the audience a narrowing removes from `count(*)` over `public.agents`, read under its definer, so the estimate a caller sees depends on every row in `agents`, scoped or not (listed under "Still open" in `docs/tenancy/papers-tenancy-followup.md`). | 396 |
+| 396's `epigraph_narrowing_readers_losing`, which `epigraph_narrow_claims` calls, estimates the audience a narrowing removes from `count(*)` over `public.agents`, read under its definer, so the estimate a caller saw depended on every row in `agents`, scoped or not. Closed since: 474 counts only agents with `scope_group_id IS NULL`. | 396, 474 |
 | `traverse` and `get_neighborhood` read a node of any type, an agent included, and return node and edge ids with no agent name; `traverse` follows outgoing edges only, and neither knows a relation's symmetry or inverse. The PROV-O export follows claim-to-claim edges only, so no agent-to-agent edge reaches it. The one hand-built network map in a deployment was stored as claim-to-claim edges with the tie in free-form properties, because no agent-to-agent writer existed. | `mcp/tools/graph.rs`, `export/prov.rs`, db724e4e |
 | The human identity visibility design (`docs/superpowers/specs/2026-11-24-human-identity-visibility-design.md`) decides when a registered human's NAME is shown to a viewer; an unnamed human reads exactly as a nameless service principal (its section 5, the indistinguishability contract): `display_name` is a placeholder, `kind` is `unknown`, and the id is not withheld. | 309-339 |
 | EpiScience is the reference extension: its own repository, migration ledger and version range in the same database; a versioned contract naming the kernel objects it may use, asserted by its migrations; no DDL, DML or grant on kernel tables from its migrations; kernel rows written only through the kernel's Rust repository functions; its own HTTP server, and an MCP server mounted through `EPIGRAPH_MCP_EXTENSIONS` with its own `scope=` and `prefix=`. | `epigraph-mcp/src/federation/`, the federation gateway spec |
@@ -113,17 +115,18 @@ of K1 are the exception: they are the feature's, and are in the kernel's registr
 | | Kernel change | Reason without this feature | Stands alone? |
 |---|---|---|---|
 | K1 | `relation_registry` and `REGISTRY` gain the neutral columns of 5.1, and rows for the relationship types | symmetry is a second hand-kept list today; readers cannot ask a relation's inverse | mostly: symmetry, inverse and `reserved` do; the social rows and the last three flags serve this feature first |
-| K2 | a declared group on an edge is always recorded, and never widened by a re-meet or a plain UPDATE; a registered relation can require a declaration | 260's promise that a declared edge is not widened fails when an endpoint is scoped (section 1) | yes. A fix for the recorded declaration is under way as a separate change; the requirement flag is not part of it: it is a column of K1 and waits with K1 |
+| K2 | a declared group on an edge is always recorded, and never widened by a re-meet or a plain UPDATE; a registered relation can require a declaration | 260's promise that a declared edge is not widened fails when an endpoint is scoped (section 1) | yes. **Built** (450, 470), except the requirement flag, which is a column of K1 and waits with K1 |
 | K3 | `edge_evidence`, and a read rule: an edge must not reveal evidence the viewer cannot read (6.2). With it go two kernel functions, because the rule hides these rows from the extension's own session: an owning-group admin lists and withdraws the group's hidden edges by id, and a repeated write replaces a hidden row (4.5) | an edge can cite its evidence only in free-form `properties` today, and nothing bounds it by that evidence | as a neutral guard for any edge that cites evidence; ties would be its first user |
 | K4 | `agents.subject_kind`, with 405's CHECK restated (3.2) | the provenance route already creates organisations that no reader can tell from people | partly: see below |
 | K5 | `external_identifiers` gains the kind `agent`; `find_agent` takes an external id (7.1) | `agents.orcid` and `ror_id` are not in the crosswalk, so authors are matched by name | yes: 34864fb5 needs a strong identifier |
 | K6-merge | agent merge and revert over kernel rows (7.2) | duplicate author nodes exist now | yes: 34864fb5 needs it |
 | K6-erase | agent erase over kernel rows (section 8), driven by a neutral registry flag, with an administrator's route and tool of its own (10.1) | nothing erases an agent, and a document's author can ask for it too | yes for an ingest author; most of its rows serve this feature |
-| K7 | 396's audience estimate leaves out scoped agents (6.3) | it already counts other groups' scoped author nodes | yes |
-| K8 | an agent-to-agent edge event is listed only to a viewer who may read the edge | the event list already leaks private agent edges (section 1) | yes. A fix is under way as a separate change |
+| K7 | 396's audience estimate leaves out scoped agents (6.3) | it counted other groups' scoped author nodes | yes. **Built** (474) |
+| K8 | an agent-to-agent edge event is listed only to a viewer who may read the edge | the event list showed events about private agent edges (section 1) | yes. **Built** (450 and `EventRepository::list_query`) |
 
 Which items may be built while the social graph is on hold is ruled (S1): K2, K7, K8, and the parts
 of K5 and K6-merge that 34864fb5 needs. K1, K3, K4 and K6-erase wait (10.2).
+K2 (without its requirement flag), K7 and K8 are built.
 
 K1's feature flags, K3, K4 and K6-erase belong in the kernel, each stated as a neutral rule (S4).
 What each would lose in the extension is the reason:
@@ -459,8 +462,7 @@ writer's care: it catches the honest case and not a careless one.
   never does.
 - **Ties.** Every tie declares its group, and the database refuses one that does not (4.2). The
   declaration is always recorded, and neither a re-meet nor a plain UPDATE widens a declared edge
-  (K2). So widening a person node never publishes the ties on it, which on `main` today it would
-  (section 1).
+  (K2, built by 450 and 470). So widening a person node never publishes the ties on it (section 1).
 - **No public ties in the first version.** 1c02326b allows a tie to be publicized; this design does
   not build the verb. If it is added, it is a separate, audited act, admitted only when both endpoints
   and every evidence claim are public, and whether a tie to a principal may be published at all is
@@ -520,10 +522,10 @@ existed (the same status, code and body), as `find_agent` and `get_agent` alread
 author node. An endpoint that IS readable but is an unnamed human is not a stub: it is the ordinary
 nameless form of 3.4, identical to a nameless service principal.
 
-No count over `agents` may include scoped rows either. 396's audience estimate counts every `agents`
-row under its definer (section 1), so a group's private person nodes would move the estimate another
-group sees. K7 restates it to the agents every reader can read (`scope_group_id IS NULL`), which
-also closes the same leak for 405's scoped author nodes and depends on no other K item.
+No count over `agents` may include scoped rows either. 396's audience estimate counted every `agents`
+row under its definer (section 1), so a group's private person nodes would have moved the estimate
+another group sees. Migration 474 (K7, built) restates it to the agents every reader can read
+(`scope_group_id IS NULL`), which covers 405's scoped author nodes too.
 
 ### 6.4 Ingest-created author nodes
 
@@ -812,8 +814,8 @@ feature, so a kernel change with its own reason should not wait for this one. Bu
 what 3999198e, 8bd5bca8 and 1c02326b ask for. Holding them all was not possible either: 34864fb5's
 widening itself needs an identifier crosswalk and a merge. S1 settles it:
 
-- **Go ahead now**: K2, K7, K8, and the parts of K5 and K6-merge that 34864fb5 needs. The fixes
-  under way for K2 and K8 are separate changes, approved on their own.
+- **Go ahead now**: K2, K7, K8, and the parts of K5 and K6-merge that 34864fb5 needs. K2
+  (without the requirement flag, a column of K1), K7 and K8 are built: migrations 450, 470 and 474.
 - **Wait for all of 34864fb5**: K1, K3, K4, K6-erase, the rest of K5 and K6-merge, and the
   extension.
 
@@ -822,14 +824,14 @@ yet. K4 therefore brings with it the checks that 6.1 and 7.2 make on `subject_ki
 
 Once 34864fb5 is done, the hold is lifted and the kernel items each step names have landed:
 
-1. **The relationship types**: K1's social rows (3999198e), after K1's columns, K2, K3 and the reader
+1. **The relationship types**: K1's social rows (3999198e), after K1's columns, K2 (built), K3 and the reader
    audits of 6.2 and 9.3, so no tie can be stored before its guards exist. K3 lands only with its
    before-and-after measurement (2.2).
 2. **The extension's skeleton**: repository, ledger, contract assertion naming the kernel objects it
    uses, server, gateway mount.
-3. **Person and organisation nodes** (4e093f21, c83605cc). Needs K4, K5, K7, and the choice of
+3. **Person and organisation nodes** (4e093f21, c83605cc). Needs K4, K5, K7 (built), and the choice of
    a named personal group (6.1).
-4. **Ties** (6607e20a) with the privacy rules (1c02326b). Needs K1 to K3, K8, and the
+4. **Ties** (6607e20a) with the privacy rules (1c02326b). Needs K1 to K3 and K8 (K2 and K8 are built), and the
    report of what is held with its lookup (section 8), which ships before the first tie. 1c02326b's
    DONE test (two application-role sessions; a private node, its ties and their paths invisible to the
    second) lands here for reads that exist, and is extended in step 7.

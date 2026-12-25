@@ -1066,10 +1066,11 @@ impl Default for WebhookDeliveryConfig {
     }
 }
 
-/// Deliveries sent at once, over all subscribers.
+/// Attempts sent at once, over all subscribers. A delivery holds a slot for
+/// one attempt at a time and gives it back before it waits to retry.
 #[cfg(feature = "db")]
 const MAX_CONCURRENT_SENDS: usize = 32;
-/// Deliveries sent at once for one principal, so one with slow endpoints
+/// Attempts sent at once for one principal, so one with slow endpoints
 /// cannot hold every slot of [`MAX_CONCURRENT_SENDS`].
 #[cfg(feature = "db")]
 const MAX_CONCURRENT_SENDS_PER_AGENT: usize = 4;
@@ -1692,19 +1693,27 @@ async fn send_owed(
                 )),
             });
         };
-        // The principal's slot first: waiting for it must not hold a shared one.
-        let _agent_slot = slots.sends.acquire().await.ok()?;
-        let _slot = limits.sends.acquire().await.ok()?;
-
         // Opened only now: after the tenancy filter (a suppressed subscription
         // never decrypts) and only for as long as one signature takes.
         let signature = match open_signing_secret(config.secret_key.as_deref(), sub) {
             Ok(secret) => sign_webhook_payload(&secret, &owed.bytes),
             Err(refused) => return Some(refused),
         };
-        deliver_while_owed(egress, sub, &owed.bytes, &signature, config, || {
-            still_owed(limits, pool, webhook_store, sub, &owed.payload)
-        })
+        let slots = &slots;
+        // The principal's slot first: waiting for it must not hold a shared one.
+        let send_slot = || async move {
+            let agent_slot = slots.sends.acquire().await.ok()?;
+            Some((agent_slot, limits.sends.acquire().await.ok()?))
+        };
+        deliver_while_owed(
+            egress,
+            sub,
+            &owed.bytes,
+            &signature,
+            config,
+            send_slot,
+            || still_owed(limits, pool, webhook_store, sub, &owed.payload),
+        )
         .await
     });
     futures::future::join_all(sends)
@@ -1810,21 +1819,30 @@ pub struct WebhookDeliveryResult {
 /// refusal (internal address, bad URL) is terminal with `attempts: 0` — no
 /// connection was opened.
 ///
+/// # One slot per attempt
+///
+/// `send_slot` is awaited before each attempt, and what it yields is dropped
+/// as soon as the attempt is over, so a delivery waiting to retry holds no
+/// slot. `None` (no slot will ever come) ends the delivery without a result.
+///
 /// # Asked again before every send
 ///
 /// `still_owed` runs after the target is vetted and immediately before each
 /// POST. When it answers `false` nothing more is sent: `None` if nothing had
 /// been sent (the delivery was not owed, so there is no result), otherwise a
 /// failure naming the attempts already made.
-async fn deliver_while_owed<F, Fut>(
+async fn deliver_while_owed<S, SlotFut, Slot, F, Fut>(
     egress: &epigraph_jobs::egress::EgressGuard,
     subscription: &crate::state::WebhookSubscription,
     payload: &[u8],
     signature: &str,
     config: &WebhookDeliveryConfig,
+    send_slot: S,
     still_owed: F,
 ) -> Option<WebhookDeliveryResult>
 where
+    S: Fn() -> SlotFut,
+    SlotFut: std::future::Future<Output = Option<Slot>>,
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
@@ -1849,6 +1867,7 @@ where
     let mut dialled = 0u32;
 
     for attempt in 0..=config.max_retries {
+        let slot = send_slot().await?;
         if pinned.is_none() {
             match egress.vet(&subscription.url).await {
                 Ok(target) => match pinned_client(&target, config.timeout) {
@@ -1939,6 +1958,9 @@ where
                 }
             }
         }
+
+        // Not held through the wait below: another delivery can use it.
+        drop(slot);
 
         // Exponential backoff before retry (skip on last attempt)
         if attempt < config.max_retries {
@@ -2560,9 +2582,15 @@ mod tests {
         signature: &str,
         config: &WebhookDeliveryConfig,
     ) -> WebhookDeliveryResult {
-        deliver_while_owed(egress, subscription, payload, signature, config, || async {
-            true
-        })
+        deliver_while_owed(
+            egress,
+            subscription,
+            payload,
+            signature,
+            config,
+            || async { Some(()) },
+            || async { true },
+        )
         .await
         .expect("a delivery that stays owed yields a result")
     }

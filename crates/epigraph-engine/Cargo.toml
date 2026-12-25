@@ -27,7 +27,7 @@ regex = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 async-trait = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["default", "json"] }
 epigraph-interfaces = { workspace = true }
 sqlx = { workspace = true }
 # Creation-time (`since`) windows on the diverse-retrieval candidate pool.

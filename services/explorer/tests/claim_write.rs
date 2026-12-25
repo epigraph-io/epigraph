@@ -626,7 +626,7 @@ async fn signing_out_during_the_confirmation_sends_nothing() {
             .and(path(format!("/api/v1/claims/{CLAIM}")))
             .respond_with(move |_: &wiremock::Request| {
                 match gone {
-                    "session" => drop(sessions.remove(&who)),
+                    "session" => assert!(sessions.end(&who)),
                     "grant" => drop(sessions.take_write_grant(&who)),
                     _ => {
                         let other =

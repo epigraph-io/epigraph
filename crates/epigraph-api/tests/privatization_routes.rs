@@ -35,6 +35,7 @@
 //! `crates/epigraph-db/tests/privatization_plan_policies.rs`. Neither file is
 //! sufficient alone.
 
+mod split_state;
 mod viewer_fixture;
 
 use axum::extract::{Path, Query, State};
@@ -50,6 +51,7 @@ use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_auth::{AuthContext, ClientType};
 use epigraph_db::repos::instance_admin::InstanceAdminRepository;
 use epigraph_db::visibility::Viewer;
+use split_state::split_state_with_maintenance as split_state;
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
@@ -989,42 +991,6 @@ async fn the_lifecycle_is_not_served_without_a_maintenance_pool(pool: PgPool) {
 // ===========================================================================
 // Fixtures local to this file
 // ===========================================================================
-
-/// An `AppState` whose `scoped` pool is stamped-but-superuser and whose raw
-/// `db_pool` is filtered-but-unstamped.
-///
-/// The same shape `claims_query_scoped_read.rs`, `lineage_scoped_read.rs` and
-/// `search_voids_methods_scoped_read.rs` build, and for the same reason: it is
-/// the only `AppState` in the test suite on which `read_as` and
-/// `maintenance_viewer` do not refuse.
-///
-/// The superuser pool is ATTACHED as the maintenance pool: under operator
-/// decision D9 (batch W12a) a real `server` attaches none, and the lifecycle
-/// answers 501 MOVED (`the_lifecycle_is_not_served_without_a_maintenance_pool`
-/// below). The suites here exercise the handlers behind that gate.
-async fn split_state(pool: &PgPool) -> AppState {
-    let raw = downgraded_pool(pool, "epigraph_app").await;
-    let scoped = scoped_pool(pool).await.with_maintenance_pool(pool.clone());
-
-    let mut state = AppState::with_db(raw, ApiConfig::default());
-    state.scoped = Some(scoped);
-
-    assert!(
-        state.scoped.is_some(),
-        "CALIBRATION: AppState.scoped must be populated, or read_as refuses and every handler \
-         here returns 500"
-    );
-    let raw_user: String = sqlx::query_scalar("SELECT current_user")
-        .fetch_one(&state.db_pool)
-        .await
-        .expect("current_user on the raw pool");
-    assert_eq!(
-        raw_user, "epigraph_app",
-        "CALIBRATION: AppState.db_pool must be DOWNGRADED, or a handler reverted to it is \
-         invisible"
-    );
-    state
-}
 
 /// The seeded world: an instance admin who administers a mature target group
 /// with two other live admins.

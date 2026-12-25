@@ -11,13 +11,16 @@
 //! any dependency table (normal, dev, build, and each under
 //! `[target.<cfg>]`), and on a [`SHARED`] name that has no workspace entry.
 //!
-//! `reqwest` is deliberately NOT in [`SHARED`]. The workspace entry keeps
-//! reqwest's default features (native-tls), which the CLI, engine and MCP
-//! crates use, while the API, embeddings and jobs crates pin
-//! `default-features = false` with rustls. A `workspace = true` member cannot
-//! turn off defaults the workspace entry turns on, and turning them off in the
-//! workspace would drop native-tls from the crates that use it, so either
-//! move changes the build's feature graph. Those three literal pins stay.
+//! `reqwest` needs one more rule. The CLI, engine and MCP crates use its
+//! default features (native-tls); the API, embeddings, jobs and service crates
+//! use rustls only. A `workspace = true` member cannot turn off defaults the
+//! workspace entry turns on, so the entry must keep `default-features = false`
+//! and the first group lists the `"default"` feature itself. Turning the
+//! entry's defaults on would add native-tls to the second group without any
+//! member manifest changing, so [`reqwest_entry_keeps_defaults_off`] pins it.
+//!
+//! [`EXEMPT`] holds the one second-version declaration: the MCP crate names
+//! the reqwest 0.13 that rmcp's client transport is implemented for.
 //!
 //! `services/explorer` is not a member (it is its own workspace root and
 //! cannot inherit), so it is not read.
@@ -33,11 +36,16 @@ const SHARED: &[&str] = &[
     "dotenvy",
     "futures",
     "hex",
+    "reqwest",
     "sha2",
     "tower",
     "tower-http",
     "url",
 ];
+
+/// `(member, dependency key)` pairs that may pin a [`SHARED`] package
+/// themselves, because they need a different major than the workspace's.
+const EXEMPT: &[(&str, &str)] = &[("crates/epigraph-mcp", "reqwest_rmcp")];
 
 /// The dependency tables a manifest can hold, at the top level or under
 /// `[target.<cfg>]`.
@@ -87,7 +95,7 @@ fn literal_pins(member: &str, manifest_text: &str) -> Vec<String> {
     for (table, deps) in dependency_tables(&manifest) {
         for (key, spec) in deps {
             let package = package_of(key, spec);
-            if !SHARED.contains(&package) {
+            if !SHARED.contains(&package) || EXEMPT.contains(&(member, key.as_str())) {
                 continue;
             }
             let inherits = spec.get("workspace").and_then(Value::as_bool) == Some(true);
@@ -115,6 +123,17 @@ fn missing_workspace_entries(root_text: &str) -> Vec<&'static str> {
         .copied()
         .filter(|name| !deps.contains_key(*name))
         .collect()
+}
+
+/// Whether the root `reqwest` entry turns the default features off.
+fn reqwest_defaults_off(root_text: &str) -> bool {
+    parse(root_text)
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(|d| d.get("reqwest"))
+        .and_then(|r| r.get("default-features"))
+        .and_then(Value::as_bool)
+        == Some(false)
 }
 
 fn members(root_text: &str) -> Vec<String> {
@@ -154,6 +173,26 @@ fn shared_pins_live_in_workspace_dependencies() {
     );
 }
 
+/// See the module doc: with the defaults on here, every rustls-only member
+/// would link native-tls as well.
+#[test]
+fn reqwest_entry_keeps_defaults_off() {
+    let root_text =
+        std::fs::read_to_string(workspace_root().join("Cargo.toml")).expect("root Cargo.toml");
+    assert!(
+        reqwest_defaults_off(&root_text),
+        "[workspace.dependencies] reqwest must keep `default-features = false`; a member \
+         that needs the defaults lists the \"default\" feature"
+    );
+    for on in [
+        "[workspace.dependencies]\nreqwest = \"0.12\"\n",
+        "[workspace.dependencies]\nreqwest = { version = \"0.12\", features = [\"json\"] }\n",
+        "[workspace.dependencies]\nreqwest = { version = \"0.12\", default-features = true }\n",
+    ] {
+        assert!(!reqwest_defaults_off(on), "defaults are on in: {on}");
+    }
+}
+
 /// The scan catches each shape a literal pin can take, sees through a
 /// `package =` rename, and accepts an inheriting entry with extra features.
 #[test]
@@ -180,8 +219,20 @@ fn a_literal_shared_pin_fails() {
     );
     assert_eq!(
         caught("[dependencies]\nreqwest = { version = \"0.12\", default-features = false }\n"),
+        1,
+        "turning defaults off is no reason for a literal pin"
+    );
+    let rmcp_client =
+        "[dependencies]\nreqwest_rmcp = { package = \"reqwest\", version = \"0.13\" }\n";
+    assert_eq!(
+        literal_pins("crates/epigraph-mcp", rmcp_client).len(),
         0,
-        "reqwest is exempt (see the module doc)"
+        "the MCP crate's reqwest 0.13 is exempt (see EXEMPT)"
+    );
+    assert_eq!(
+        caught(rmcp_client),
+        1,
+        "the exemption is that one member's, not every second reqwest's"
     );
     assert_eq!(
         missing_workspace_entries("[workspace.dependencies]\ntower = \"0.5\"\n").len(),

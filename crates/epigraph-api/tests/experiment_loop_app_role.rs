@@ -829,6 +829,58 @@ async fn an_analysis_is_filed_under_the_claim_it_concludes_on(pool: PgPool) {
     }
 }
 
+/// The answer to `POST /api/v1/analyses` counts the evidence the analysis is
+/// linked to, not the ids the request lists: an id listed twice is one input
+/// (backlog 93184de6). The older array column is dropped first, so the route
+/// is shown to write and answer without it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_analysis_answers_with_the_inputs_it_is_linked_to(pool: PgPool) {
+    sqlx::query("ALTER TABLE analyses DROP COLUMN IF EXISTS input_evidence_ids")
+        .execute(&pool)
+        .await
+        .expect("drop the older record");
+    let (author, group) = viewer_fixture::seed_agent_with_group(&pool, "93184de6-author").await;
+    let (other, theirs) = viewer_fixture::seed_agent_with_group(&pool, "93184de6-other").await;
+    let claim = public_claim_in(&pool, author, group, "93184de6 conclusion").await;
+    let private = viewer_fixture::seed_group_claim(&pool, author, group, "93184de6 source").await;
+    let sealed = viewer_fixture::seed_group_claim(&pool, other, theirs, "93184de6 hidden").await;
+    let one = viewer_fixture::seed_evidence(&pool, claim, "document").await;
+    let two = viewer_fixture::seed_evidence(&pool, private, "document").await;
+    let unseen = viewer_fixture::seed_evidence(&pool, sealed, "document").await;
+    let (addr, _shutdown) = spawn_app_role(&pool).await;
+    let file = |inputs: Vec<Uuid>| {
+        post(
+            addr,
+            author,
+            "/api/v1/analyses",
+            json!({
+                "analysis_type": "statistical",
+                "method_description": "93184de6 method",
+                "inference_path": "a -> b",
+                "agent_id": author,
+                "input_evidence_ids": inputs,
+                "claim_ids": [claim],
+            }),
+        )
+    };
+    for (inputs, want) in [(vec![one, two, one], 2), (vec![], 0)] {
+        let (status, answer) = file(inputs).await;
+        assert_eq!(status, 201, "{answer}");
+        assert_eq!(answer["input_evidence_count"], json!(want), "{answer}");
+    }
+    // Evidence the caller cannot read is refused exactly as an id that names
+    // nothing, and leaves no analysis behind.
+    let hidden = file(vec![one, unseen]).await;
+    let missing = file(vec![one, Uuid::new_v4()]).await;
+    assert_ne!(hidden.0, 201, "{hidden:?}");
+    assert_eq!(hidden, missing, "the two refusals are the same");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM analyses")
+        .fetch_one(&pool)
+        .await
+        .expect("count analyses");
+    assert_eq!(kept, 2, "a refused analysis leaves no row");
+}
+
 /// Regression pin: the method catalog's write and search run on the caller's
 /// stamped connection on the application role. Not a defect proof (see the
 /// module doc).

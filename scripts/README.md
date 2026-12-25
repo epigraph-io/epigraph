@@ -148,6 +148,18 @@ never the canonical; as a duplicate it is skipped and reported as
 other member), unless it is already marked onto this cluster's canonical by an
 earlier run, which is passed over silently.
 
+A snapshot group is a connected component, so two of its members may be linked
+only through others. Each member's own embedding is therefore compared with the
+chosen canonical's, at the snapshot's `threshold`; one that is not that close,
+or cannot be compared, stays current and is reported as
+`duplicates_skipped_not_similar`.
+
+Right before each mark the script reads both claims again and marks only when
+both are public and current, whatever the snapshot says. A pair that is not
+public is left alone and reported as `duplicates_skipped_not_public`. The
+snapshot must be built by this version of `compute_semantic_dedup.py` before
+`--execute`.
+
 This is the **S3 fuzzy** layer. It is *not* the S2 content-hash-keyed
 backfill that gates migration 107 (`UNIQUE (content_hash, agent_id)`).
 Different problems, different keys; both are needed eventually.
@@ -173,56 +185,51 @@ embedding-similarity snapshot the GUI uses to collapse semantically
 equivalent claims at viz time, and that `fuzzy_dedup_claims.py`
 consumes for backend dedup.
 
-Walks every embedded claim, pulls its top-k nearest neighbours via the
-`idx_claims_embedding_hnsw_cosine` HNSW index, filters to cosine
+The snapshot holds public claims only.
+
+Walks every embedded public claim, pulls its top-k nearest public neighbours via the
+`idx_claims_embedding_hnsw` HNSW index (an iterative scan, which needs
+pgvector 0.8.0 or later), filters to cosine
 similarity ≥ threshold, builds connected components via union-find,
 and writes the snapshot atomically.
 
 ```bash
-# Full refresh (writes to GUI's public/ by default):
-python3 scripts/compute_semantic_dedup.py
+# Full refresh (--output is required):
+python3 scripts/compute_semantic_dedup.py --output semantic-dedup.json
 
 # Tighter threshold + larger k:
-python3 scripts/compute_semantic_dedup.py --threshold 0.92 --top-k 10
+python3 scripts/compute_semantic_dedup.py --threshold 0.92 --top-k 10 --output semantic-dedup.json
 
 # Smoke test on a slice, alternative output:
 python3 scripts/compute_semantic_dedup.py --limit 5000 --output /tmp/quick.json
 ```
 
-Reproduces the exact JSON shape (`threshold`, `top_k`, `computed_at`,
-`n_claims`, `n_groups_with_dupes`, `n_dup_claims`, `groups[]`) so
-nothing on the consumer side needs to change.
+Reproduces the JSON shape consumers read (`threshold`, `top_k`, `computed_at`,
+`n_claims`, `n_groups_with_dupes`, `n_dup_claims`, `groups[]`) and adds
+`n_short_walks`: the claims whose neighbour search ended at its bound. That
+count is a hint, not a measure of what was missed: most of those claims may have
+no duplicate, and a search that is not counted can still have passed over one.
 
 Throughput is ~20 claims/sec at HNSW defaults — full 389k corpus runs
 in 5–6 h. Read-only against the database.
 
 ## backfill_source_strength.py
 
-One-shot backfill for `mass_functions.source_strength` rows that
-predate the evidence-type-weighted writer. The discount path treats
-NULL as 1.0 (no discount); under undiscounted Dempster combination
-even mid-confidence supporters can drive a target's BetP toward 1.0.
-
-For each NULL row:
-- If the claim has ≥1 evidence row: take the **highest** evidence-type
-  weight from the calibration file (with the DB-vocab aliases applied —
-  and a hardcoded fallback if the alias section is absent). Best-evidence
-  wins. The file is `--calibration` if given, else `$CALIBRATION_PATH`
-  when set (the file the engine serves), else the repo-root
-  `calibration.toml`; the run prints which one it used.
-- Otherwise: fall back to the agent-only / `conversational` tier (0.3).
+A read-only report of the `mass_functions` rows whose `source_strength` is
+NULL. It used to fill them; it writes nothing now, because no NULL row can be
+shown to need a value. Retracted, `class_weight_baked` and typed rows are
+counted. The rest are `undecidable`: `submit_ds_evidence` stores NULL on
+purpose, and the evidence auto-wire's rows from before the column was filled
+already carry the evidence weight in their masses, so a strength written now
+would apply it twice.
 
 ```bash
-# Preview the resolved weight distribution:
+# Counts per class and per label, and the first undecidable rows:
 python3 scripts/backfill_source_strength.py
 
-# Commit:
-python3 scripts/backfill_source_strength.py --execute
+# All undecidable rows (id, claim, label) to a file:
+python3 scripts/backfill_source_strength.py --undecidable-out rows.tsv
 ```
-
-After --execute, run `reconcile_sheaf` (or wait for the next nightly
-graph-integrity task) so beliefs re-aggregate against the new
-discount weights. Idempotent — re-runs only touch rows still NULL.
 
 ## recall_route_ab.py
 

@@ -381,6 +381,13 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
         1,
         "Operator CLI on its maintenance connection. Definer answer: a revoked author is refused.",
     ),
+    (
+        "epigraph-cli/src/bin/tenancy_backfill.rs",
+        "epigraph_ensure_personal_group",
+        2,
+        "Not calls: the function's signature as text, in `verify`'s EXECUTE register and in that \
+         register's test. Both ask whether the application role may execute it; neither runs it.",
+    ),
 ];
 
 /// `(repo-relative file, occurrences, why)` of the revival statement shape

@@ -29,6 +29,17 @@
 //! published, different when it is not, and a resolver decides on its own
 //! recomputation, never on the echo.
 //!
+//! # A plan with no `plan_index` at all
+//!
+//! When no visible `executes` edge carries a `plan_index` (and at least one live
+//! target is readable), every live readable edge is counted unindexed and
+//! `items` is empty, as above. [`FrozenPlan::reconstructed`] then carries the
+//! order [`super::reconstructed_plan`] reads from the plan's structure edges.
+//! It is not a frozen plan: its entries have no `plan_index`, it never enters
+//! [`wfd1`], and `digest_echo` stays absent. It can differ from `chain_order`,
+//! which is what an outcome report's `step_index` counts. A plan with even one
+//! indexed edge has no such field.
+//!
 //! # `chain_order` is not digested
 //!
 //! [`FrozenPlan::chain_order`] carries the plan's steps in the `step_follows`
@@ -52,6 +63,9 @@ use uuid::Uuid;
 use crate::common::ids::content_hash;
 use crate::document::stored_content_hash_is_canonical_name_scoped;
 use crate::workflow::builder::canonical_name_scoped_hash_matches;
+use crate::workflow::reconstructed_plan::{
+    is_wholly_unindexed, reconstruct, ReconstructedPlan, StructureEdge,
+};
 
 /// The domain-separation prefix of [`wfd1`].
 pub const WFD1_DOMAIN: &[u8] = b"epigraph-wf-v1\n";
@@ -181,6 +195,9 @@ pub struct FrozenPlanInput {
     /// The level-2 steps in `step_follows` chain order, as read. Copied to
     /// [`FrozenPlan::chain_order`]; nothing here reads it.
     pub chain_order: Vec<Uuid>,
+    /// The structure edges among the live readable targets. Read, and used,
+    /// only for a plan [`is_wholly_unindexed`] accepts; empty otherwise.
+    pub structure: Vec<StructureEdge>,
 }
 
 /// One item of a [`FrozenPlan`] (SPEC §2.13).
@@ -279,18 +296,25 @@ pub struct FrozenPlan {
     /// a slot here can name a step those reports leave unresolved.
     #[serde(default)]
     pub chain_order: Vec<Uuid>,
+    /// Present only when no visible `executes` edge carries a `plan_index` and
+    /// at least one live target is readable: the order read from the plan's
+    /// structure edges, or why there is none.
+    /// Not a frozen plan, never digested, and never merged into `items` (see
+    /// the module docs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconstructed: Option<ReconstructedPlan>,
 }
 
 /// A JSON integer `>= 0` that fits `u32`. A string, a float (`1.0`), a
 /// negative or larger number, `null` or an absent key is `None`.
-fn json_u32(v: Option<&serde_json::Value>) -> Option<u32> {
+pub(super) fn json_u32(v: Option<&serde_json::Value>) -> Option<u32> {
     match v? {
         serde_json::Value::Number(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()),
         _ => None,
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes
         .iter()
@@ -307,6 +331,8 @@ pub fn assemble(input: FrozenPlanInput) -> FrozenPlan {
     let mut unindexed_edges = 0_u64;
     let mut retracted_edges = 0_u64;
     let mut items = Vec::with_capacity(input.edges.len());
+    let reconstructed = is_wholly_unindexed(&input.edges)
+        .then(|| reconstruct(&input.canonical_name, &input.edges, &input.structure));
 
     for edge in input.edges {
         if edge.retracted {
@@ -390,6 +416,7 @@ pub fn assemble(input: FrozenPlanInput) -> FrozenPlan {
         retracted_edges,
         digest_echo,
         chain_order: input.chain_order,
+        reconstructed,
     }
 }
 

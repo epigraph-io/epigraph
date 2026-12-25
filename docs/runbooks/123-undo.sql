@@ -7,7 +7,9 @@
 -- epigraph-operator (grant-role, end-role-assignment, list-role-assignments,
 -- custodial-supersede), epigraph-api (privatization records custodial acts
 -- and reads the assignment) and epigraph-tenancy-backfill (its verify lists
--- the 123 definers; presence-gated, so an older verify is fine). A new binary
+-- the 123 definers and fails for each one that is absent while 123's
+-- `_sqlx_migrations` row stays, and a build older than 123 does not list them,
+-- so an older verify is fine). A new binary
 -- left serving after this script fails every such call with 42883.
 --
 -- WHAT IT DOES

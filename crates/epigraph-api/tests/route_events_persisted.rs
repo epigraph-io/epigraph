@@ -78,6 +78,11 @@ async fn new_frame(state: &AppState, caller: Uuid, name: &str) -> Uuid {
     .expect("frame request");
     let (_, Json(frame)) = create_frame(
         RequireScopeWrite(auth(caller, "claims:write")),
+        ViewerExtractor(
+            Viewer::resolve(&state.db_pool, caller)
+                .await
+                .expect("resolve caller"),
+        ),
         State(state.clone()),
         Json(request),
     )

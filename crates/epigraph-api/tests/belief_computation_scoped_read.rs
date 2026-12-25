@@ -35,16 +35,12 @@
 //!
 //! # Coverage, stated as a fraction rather than implied
 //!
-//! Four arms drive 8 of the shard's 19 converted sites. That is not every site,
-//! and the reason is a fixture gap rather than a judgement about which sites
-//! matter: the remaining handlers read `mass_functions`, `ds_bayesian_divergence`
-//! and `ds_combined_beliefs`, and **no seeder exists for any of those relations
-//! in `epigraph-db/tests/viewer_fixture.rs`** — a grep for
-//! `mass_function|divergence|scoped_belief` there returns nothing. Writing four
-//! new seeders is a larger and separable piece of work than the conversion it
-//! would cover. The sizing consequence is stated in the PR body: for this series
-//! the unit that predicts test cost is *distinct relations needing a new
-//! fixture*, not site count.
+//! Four arms drive 8 of the shard's 19 converted sites. The remaining handlers
+//! read `mass_functions`, `ds_bayesian_divergence` and `ds_combined_beliefs`.
+//! `epigraph-db/tests/viewer_fixture.rs` had no seeder for them when this file
+//! was written; it has now, and the repo primitives behind those handlers are
+//! covered on the application role (see below), but no arm here drives the
+//! handlers themselves.
 //!
 //! | route | sites driven | arm |
 //! |---|---|---|
@@ -59,26 +55,12 @@
 //! superuser session and the assertions below observe the in-query `$V`
 //! predicate on the converted path, not migration 077's policies.
 //!
-//! **The policy half on the CONVERTED side is NOT pinned anywhere, and shard 4
-//! is the first shard in the series to ship without pinning it.** An earlier
-//! revision of this paragraph said it was "pinned on the repo primitives
-//! elsewhere in `epigraph-db/tests/`", which does not survive measurement and is
-//! corrected here rather than left to stop the next reader looking. What exists
-//! for `mass_functions`, `ds_combined_beliefs` and `ds_bayesian_divergence` is
-//! RELATION-level: membership in `rls_enforcement.rs`'s protected-relation list,
-//! which asserts the relation is RLS-enabled and FORCEd. That is not a read
-//! through these repo primitives on a downgraded stamped connection. Measured:
-//! the three files under `epigraph-db/tests/` that use `downgraded_pool` or
-//! `scoped_pool` name none of `MassFunctionRepository`, `DivergenceRepository`,
-//! `ScopedBeliefRepository` or `FrameRepository` — the intersection is EMPTY.
-//!
-//! Each of the three preceding shards shipped a `_policy` sibling under
-//! `epigraph-db/tests/` that does exactly this (`claims_query_scoped_read_policy`,
-//! `lineage_scoped_read_policy`, `search_voids_methods_scoped_read_policy`).
-//! Shard 4 shipped none, for the same fixture reason the coverage fraction above
-//! gives. The gap is registered as `F-SHARD4-A4` with an owner; the mutation
-//! proofs and the arms below stand regardless, because what they pin is the
-//! executor, not the policy.
+//! The policy half is pinned in
+//! `epigraph-db/tests/belief_computation_scoped_read_policy.rs`, on the repo
+//! primitives and as `epigraph_app`: a group member reads the group's private
+//! `mass_functions`, `ds_combined_beliefs` and `ds_bayesian_divergence` rows,
+//! and a non-member is refused by the policy and by the predicate, each
+//! measured alone.
 //!
 //! **The UNCONVERTED side is proven here, and more sharply than the template
 //! files this copies claim for themselves.** Reverting
@@ -92,6 +74,7 @@
 //! file: it is the FORCE differential itself, not a proxy for it.
 
 mod common;
+mod split_state;
 mod viewer_fixture;
 
 use axum::extract::{Path, Query, State};
@@ -101,64 +84,12 @@ use epigraph_api::routes::belief::{
     FrameClaimsQuery,
 };
 use epigraph_api::routes::computation::{belief_at_time, BeliefAtQuery};
-use epigraph_api::state::{ApiConfig, AppState};
+use split_state::split_state;
 use sqlx::PgPool;
 use uuid::Uuid;
-use viewer_fixture::{
-    downgraded_pool, public_viewer, scoped_pool, seed_agent_with_group, seed_group_claim,
-    seed_public_claim,
-};
+use viewer_fixture::{public_viewer, seed_agent_with_group, seed_group_claim, seed_public_claim};
 
 // ── The instrument ──
-
-/// An `AppState` whose `scoped` pool is stamped-but-superuser and whose raw
-/// `db_pool` is filtered-but-unstamped.
-///
-/// The asymmetry is the instrument: a converted site reads through `scoped` and
-/// works; the same site reverted to `&state.db_pool` reads through a session the
-/// RLS policies filter, with no `epigraph.group_ids` to admit the viewer's own
-/// group, and loses the rows.
-///
-/// This is the sixth hand-copy of this body in `crates/epigraph-api/tests/`.
-/// That duplication is real and is registered; it is copied here rather than
-/// canonicalised because promoting it is a change to the shared fixture whose
-/// reach is the subject of an open entry, and bundling that into a conversion
-/// shard would put two unrelated decisions in one diff.
-async fn split_state(pool: &PgPool) -> AppState {
-    let raw = downgraded_pool(pool, "epigraph_app").await;
-    let scoped = scoped_pool(pool).await;
-
-    let mut state = AppState::with_db(raw, ApiConfig::default());
-    state.scoped = Some(scoped);
-
-    // CALIBRATION: the two arms must really be different sessions, or every
-    // assertion below is about one pool wearing two names.
-    assert!(
-        state.scoped.is_some(),
-        "CALIBRATION: AppState.scoped must be populated, or read_as refuses and \
-         the handler cannot serve at all"
-    );
-    let raw_user: String = sqlx::query_scalar("SELECT current_user")
-        .fetch_one(&state.db_pool)
-        .await
-        .expect("current_user on the raw pool");
-    assert_eq!(
-        raw_user, "epigraph_app",
-        "CALIBRATION: AppState.db_pool must be DOWNGRADED, or reverting a converted \
-         site to it is invisible and the mutation proof is vacuous"
-    );
-    let scoped_user: String = sqlx::query_scalar("SELECT current_user")
-        .fetch_one(state.scoped.as_ref().expect("scoped").inner())
-        .await
-        .expect("current_user on the scoped pool");
-    assert_ne!(
-        scoped_user, raw_user,
-        "CALIBRATION: the scoped and raw arms must not be the same session — that \
-         sameness is exactly what makes with_scoped_pool useless as a conversion fixture"
-    );
-
-    state
-}
 
 /// Resolved on the SUPERUSER pool. A resolve on the downgraded pool would
 /// give the same viewer (`Viewer::resolve` reads memberships through a

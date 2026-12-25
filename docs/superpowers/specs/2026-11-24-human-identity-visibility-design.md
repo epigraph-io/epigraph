@@ -1009,7 +1009,7 @@ Registrations the PR must make (re-measure each list on HEAD):
   - `DEFERRED_DEFINER_FUNCTIONS`: the four disclosure functions at 309, the setter at 310.
   - `OPERATOR_FUNCTION_GRANTS`: the two wrappers at 309 (application EXECUTE), the core and
     the evidence helper with `false`, the setter at 310.
-  - `epigraph_provision_oauth_agent` is in `PRE_REGISTER_DEFINERS`. M3 does not re-own it,
+  - `epigraph_provision_oauth_agent` is in `DEFERRED_DEFINER_FUNCTIONS`. M3 does not re-own it,
     so no entry moves.
 - `epigraph-db/tests/definer_search_path_ratchet.rs`: new definers are on 172's form;
   `PUBLIC_PATH_REGISTER` and `HIGH_WATER` shrink by one for the provision function.

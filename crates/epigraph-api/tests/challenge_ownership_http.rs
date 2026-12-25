@@ -398,3 +398,180 @@ async fn listing_a_privatized_claims_challenges_is_no_existence_oracle(
         "a privatized claim's challenges answer a non-member exactly as a random id does"
     );
 }
+
+/// A challenge repeated word for word while the first is open is 409
+/// `duplicate_challenge`, naming the open one, with nothing written; two sent
+/// at once land one row. Another type, another wording and another challenger
+/// are challenges of their own, and once the first is withdrawn the same words
+/// may be filed again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_exact_duplicate_of_an_open_challenge_is_409(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let post = |agent: Uuid, body: Value| post_as(&w, agent, &["claims:write"], w.public, body);
+
+    let (a, b) = tokio::join!(
+        post(w.stranger, body_as(w.stranger)),
+        post(w.stranger, body_as(w.stranger))
+    );
+    let (landed, refused) = if a.0 == 201 { (a, b) } else { (b, a) };
+    assert_eq!((landed.0, refused.0), (201, 409), "{landed:?} {refused:?}");
+    let landed: Value = serde_json::from_str(&landed.1).expect("json");
+    let refused: Value = serde_json::from_str(&refused.1).expect("json");
+    assert_eq!(refused["error"], "duplicate_challenge", "{refused}");
+    assert_eq!(
+        refused["details"]["challenge_id"], landed["id"],
+        "{refused}"
+    );
+    assert_eq!(rows(&w, w.public).await.len(), 1, "one row");
+
+    let other_type = json!({
+        "challenge_type": "outdated_evidence",
+        "explanation": body_as(w.stranger)["explanation"],
+    });
+    let other_words = json!({
+        "challenge_type": "factual_error",
+        "explanation": "the cited figure contradicts its own source, twice",
+    });
+    for (agent, body, what) in [
+        (w.stranger, other_type, "another type"),
+        (w.stranger, other_words, "another wording"),
+        (w.owner, body_as(w.owner), "another challenger"),
+    ] {
+        let (status, text) = post(agent, body).await;
+        assert_eq!(status, 201, "{what}: {text}");
+    }
+
+    // Under review it is still open; settled or withdrawn it is not, and the
+    // same words land again. Each refile is then the open one, so it is the
+    // next to be moved.
+    let mut open: Uuid = landed["id"].as_str().expect("id").parse().expect("uuid");
+    for (state, expected) in [
+        ("under_review", 409),
+        ("accepted", 201),
+        ("rejected", 201),
+        ("withdrawn", 201),
+    ] {
+        sqlx::query("UPDATE challenges SET state = $2 WHERE id = $1")
+            .bind(open)
+            .bind(state)
+            .execute(&w.pool)
+            .await
+            .expect("set the state");
+        let (status, text) = post(w.stranger, body_as(w.stranger)).await;
+        assert_eq!(status, expected, "the open one is {state}: {text}");
+        if status == 201 {
+            let refiled: Value = serde_json::from_str(&text).expect("json");
+            open = refiled["id"].as_str().expect("id").parse().expect("uuid");
+        }
+    }
+}
+
+/// A NUL character in a request body is the caller's error on every router: a
+/// 400 that says so, with nothing written, not a database fault. The escaped
+/// backslash that only looks like one is ordinary text, and a refusal decided
+/// before the body is read still comes first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_nul_in_a_request_body_is_400(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) {
+    let w = world(pool_opts, conn_opts).await;
+    let body =
+        |explanation: &str| json!({"challenge_type": "factual_error", "explanation": explanation});
+
+    let (status, text) = post_as(
+        &w,
+        w.stranger,
+        &["claims:write"],
+        w.public,
+        body("cut\u{0}short"),
+    )
+    .await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("NUL character"), "{text}");
+    assert!(rows(&w, w.public).await.is_empty(), "nothing written");
+
+    let (status, text) = post_as(
+        &w,
+        w.stranger,
+        &["claims:write"],
+        w.public,
+        body("the text \\u0000 is six characters"),
+    )
+    .await;
+    assert_eq!(status, 201, "{text}");
+
+    let client = reqwest::Client::new();
+    let unauthenticated = client
+        .post(format!(
+            "http://{}/api/v1/claims/{}/challenge",
+            w.addr, w.public
+        ))
+        .json(&body("cut\u{0}short"))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(unauthenticated.status().as_u16(), 401);
+
+    // The OAuth router answers in its own error shape, with the headers its
+    // every response carries, for each spelling a form or JSON body has.
+    let form = Some("application/x-www-form-urlencoded");
+    let oauth: [(&str, Option<&str>, &[u8]); 8] = [
+        (
+            "token",
+            form,
+            b"grant_type=refresh_token&refresh_token=a%00b",
+        ),
+        (
+            "token",
+            form,
+            b"grant_type=client_credentials&client_id=a\0b",
+        ),
+        (
+            "token",
+            None,
+            b"grant_type=client_credentials&client_id=a%00b",
+        ),
+        (
+            "token",
+            Some("text/plain"),
+            b"grant_type=client_credentials&client_id=a%00b",
+        ),
+        ("revoke", form, b"token=a%00b"),
+        ("authorize/consent", form, b"ticket=a%00b&decision=allow"),
+        ("authorize/consent", form, b"ticket=a\0b&decision=allow"),
+        (
+            "register",
+            Some("application/json"),
+            br#"{"client_name":"a\u0000b","redirect_uris":["https://client.example/cb"]}"#,
+        ),
+    ];
+    for (path, content_type, body) in oauth {
+        let what = format!("{path} {content_type:?} {}", body.escape_ascii());
+        let mut request = client
+            .post(format!("http://{}/oauth/{path}", w.addr))
+            .body(body);
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        let response = request.send().await.expect("request");
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let text = response.text().await.expect("body");
+        assert_eq!(status, 400, "{what}: {text}");
+        let answer: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(answer["error"], "invalid_request", "{what}: {text}");
+        let description = answer["error_description"].as_str().unwrap_or_default();
+        assert!(description.contains("NUL character"), "{what}: {text}");
+        for (name, value) in [
+            ("content-security-policy", "frame-ancestors 'none'"),
+            ("x-frame-options", "DENY"),
+            ("cache-control", "no-store"),
+            ("pragma", "no-cache"),
+            ("referrer-policy", "no-referrer"),
+        ] {
+            let got = headers.get(name).and_then(|v| v.to_str().ok());
+            assert_eq!(got, Some(value), "{what}: {name}");
+        }
+    }
+}

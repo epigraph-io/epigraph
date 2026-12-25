@@ -25,7 +25,10 @@ use uuid::Uuid;
 use epigraph_db::StoredSpace;
 
 use crate::errors::ServiceError;
-use crate::recall::{write_recall_audit, RecallAuditNotWritten, RecallHost};
+use crate::recall::{
+    write_recall_audit, RecallAuditNotWritten, RecallCoverage, RecallHost, HYBRID_CANDIDATE_POOL,
+    RECALL_MATCH_MIN_SIMILARITY,
+};
 
 fn invalid_params(msg: impl Into<String>) -> ServiceError {
     ServiceError::InvalidParams(msg.into())
@@ -419,6 +422,27 @@ pub struct RecallWithContextResponse {
     /// `exclude_contested` or `diversity_radius` is not reported as
     /// insufficient confidence.
     pub insufficient_confidence: bool,
+    /// Well-matched candidates in the pool this search drew from, before the
+    /// cut to `limit` (backlog 8c511f13): embedded claims the viewer can read,
+    /// inside `paper_doi_filter` / `since`, with similarity at least
+    /// [`RECALL_MATCH_MIN_SIMILARITY`]. Dense only, unlike `recall`'s field of
+    /// the same name: this search has no lexical leg, so a text-only match can
+    /// never be returned and is not counted. The pool is the nearest
+    /// [`HYBRID_CANDIDATE_POOL`] claims, or the rerank pool when that is larger.
+    ///
+    /// The three coverage fields are present together, on the flat path only:
+    /// absent for every `diverse=true` request, its flat fallback included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n_total_candidates: Option<i64>,
+    /// The share of `n_total_candidates` this response returns, in [0, 1];
+    /// 1.0 when there are none. An upper bound when `candidate_pool_saturated`
+    /// is set, since the total is then a lower bound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_rate: Option<f64>,
+    /// The true total may be higher than `n_total_candidates`: every row of a
+    /// full pool cleared the floor, or the kNN's exact retry timed out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_pool_saturated: Option<bool>,
     /// Id the audit row for this retrieval is written under (backlog
     /// 8cbffa0e), so a caller can cite which recall fed a downstream decision.
     ///
@@ -780,6 +804,23 @@ async fn apply_graph_expansion(
     Ok(combined)
 }
 
+/// The flat kNN's candidate pool, kept for the response's coverage fields.
+struct CoveragePool {
+    candidates: epigraph_db::HybridCandidates,
+    /// The pool's well-matched claims.
+    matched: std::collections::HashSet<Uuid>,
+}
+
+impl CoveragePool {
+    fn coverage(&self, returned: &[RecallHit]) -> RecallCoverage {
+        let returned_matched = returned
+            .iter()
+            .filter(|h| self.matched.contains(&h.paragraph_id))
+            .count();
+        RecallCoverage::new(returned_matched, self.candidates)
+    }
+}
+
 /// Refuse `diverse=true` together with `paper_doi_filter`.
 ///
 /// The diverse pipeline draws its candidates from the selected themes
@@ -991,6 +1032,10 @@ pub async fn recall_with_context_core(
         want
     };
     let flat_limit = pool as i64;
+    // Set by the flat kNN arm alone, so a pinned read and every `diverse=true`
+    // request report no coverage: the first retrieves nothing, the second
+    // draws from themes (and its flat fallback keeps the same response shape).
+    let mut coverage_pool: Option<CoveragePool> = None;
     let mut raw_hits = if let Some(claim_id) = pinned {
         vec![epigraph_db::ClaimEmbeddingHit {
             claim_id,
@@ -1063,35 +1108,38 @@ pub async fn recall_with_context_core(
     } else {
         // Flat whole-corpus kNN (every embedded claim the viewer can see, at
         // any level; optional paper_doi pre-filter), in the space asked for.
-        match space {
-            None => {
-                epigraph_db::ClaimRepository::search_by_embedding_since_conn(
-                    &mut read,
-                    viewer,
-                    pgvec,
-                    centroid_dim,
-                    flat_limit,
-                    params.paper_doi_filter.as_deref(),
-                    params.since,
-                    epigraph_db::EmbeddingSeedScope::AllClaims,
-                )
-                .await
-            }
-            Some(space) => {
-                epigraph_db::ClaimRepository::search_by_embedding_in_space_since_conn(
-                    &mut read,
-                    viewer,
-                    space,
-                    pgvec,
-                    flat_limit,
-                    params.paper_doi_filter.as_deref(),
-                    params.since,
-                    epigraph_db::EmbeddingSeedScope::AllClaims,
-                )
-                .await
-            }
-        }
-        .map_err(|e| recall_fault("the kNN search failed", e))?
+        //
+        // Read at least `HYBRID_CANDIDATE_POOL` deep, the depth `recall`
+        // counts its dense leg at, so the coverage fields can say how many
+        // well-matched candidates lie past the cut (backlog 8c511f13).
+        let count_pool = flat_limit.max(HYBRID_CANDIDATE_POOL);
+        let mut page = epigraph_db::ClaimRepository::search_by_embedding_page_conn(
+            &mut read,
+            viewer,
+            space,
+            pgvec,
+            centroid_dim,
+            count_pool,
+            params.paper_doi_filter.as_deref(),
+            params.since,
+            epigraph_db::EmbeddingSeedScope::AllClaims,
+        )
+        .await
+        .map_err(|e| recall_fault("the kNN search failed", e))?;
+        coverage_pool = Some(CoveragePool {
+            candidates: page.candidates(count_pool, RECALL_MATCH_MIN_SIMILARITY),
+            matched: page
+                .hits
+                .iter()
+                .filter(|h| h.similarity >= RECALL_MATCH_MIN_SIMILARITY)
+                .map(|h| h.claim_id)
+                .collect(),
+        });
+        // Cut back to the retrieved set before anything else reads it: the
+        // rows past `flat_limit` are counted, never graph seeds, rerank
+        // candidates or back-fill for the belief floor.
+        page.hits.truncate(pool);
+        page.hits
     };
 
     if raw_hits.is_empty() {
@@ -1127,6 +1175,7 @@ pub async fn recall_with_context_core(
         // back from a partitioned request would look like the flag was ignored.
         let (results, epistemic_partition) =
             crate::recall::split_epistemic(Vec::<RecallHit>::new(), params.epistemic_partition);
+        let coverage = coverage_pool.map(|p| p.coverage(&[]));
         return Ok(RecallWithContextResponse {
             results,
             epistemic_partition,
@@ -1137,6 +1186,9 @@ pub async fn recall_with_context_core(
             // "nothing relevant" answer, not "insufficient confidence".
             below_confidence_floor: 0,
             insufficient_confidence: false,
+            n_total_candidates: coverage.map(|c| c.n_total_candidates),
+            coverage_rate: coverage.map(|c| c.coverage_rate),
+            candidate_pool_saturated: coverage.map(|c| c.candidate_pool_saturated),
             recall_event_id: Some(event_id.to_string()),
         });
     }
@@ -1748,6 +1800,11 @@ pub async fn recall_with_context_core(
         Some(event_id)
     };
 
+    // Candidate coverage (backlog 8c511f13), over the hits this response
+    // carries, after every filter. A hit graph expansion brought in from
+    // outside the counted pool is not in `matched` and never counts.
+    let coverage = coverage_pool.map(|p| p.coverage(&results));
+
     // Epistemic partitioning (backlog e7736ff6), in the same position as
     // `tools::memory::recall`'s: after the dispute post-pass (nothing is
     // `is_contested` before it, so bucketing earlier would leave
@@ -1771,6 +1828,9 @@ pub async fn recall_with_context_core(
         space: space.map(|s| s.name().to_string()),
         below_confidence_floor,
         insufficient_confidence,
+        n_total_candidates: coverage.map(|c| c.n_total_candidates),
+        coverage_rate: coverage.map(|c| c.coverage_rate),
+        candidate_pool_saturated: coverage.map(|c| c.candidate_pool_saturated),
         recall_event_id: event_id.map(|id| id.to_string()),
     })
 }

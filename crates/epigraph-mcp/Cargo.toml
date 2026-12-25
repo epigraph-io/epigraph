@@ -85,7 +85,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 # HTTP client (federation client; embedding goes through epigraph-embeddings)
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["default", "json"] }
 # The reqwest rmcp's streamable-HTTP client transport is implemented for
 # (0.13, not the workspace's 0.12), named so `federation::client::connect` can
 # hand rmcp its own client (no proxy) instead of rmcp's default one. Adds no
@@ -112,7 +112,7 @@ epigraph-service = { workspace = true, features = ["test-support"] }
 # (`tests/writer_owned_attach_app_role.rs`). Test builds only.
 epigraph-db = { workspace = true, features = ["test-support"] }
 epigraph-ingest = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["default", "json"] }
 blake3 = { workspace = true }
 tower = { workspace = true }
 # `tokio::time::pause` for the session keep-alive tests

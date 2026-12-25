@@ -65,7 +65,7 @@
 
 #![allow(dead_code)]
 
-use epigraph_db::visibility::{SystemReason, Viewer};
+use epigraph_db::visibility::{MaintenanceLease, SystemReason, Viewer};
 use epigraph_db::{ScopedPool, ScopedPoolOptions, SessionGucMode};
 use sqlx::{PgConnection, PgPool};
 use std::future::Future;
@@ -309,6 +309,20 @@ pub async fn downgraded_pool(pool: &PgPool, role: &str) -> PgPool {
         .expect("downgraded pool")
 }
 
+/// A bypass viewer a test can hold: the [`MaintenanceLease`] that owns it.
+///
+/// [`Viewer::system`] only lends the viewer, so a helper that returns one has
+/// to return the lease. Derefs to [`Viewer`], so `&viewer` is what a repo
+/// function takes.
+pub struct BypassViewer(MaintenanceLease);
+
+impl std::ops::Deref for BypassViewer {
+    type Target = Viewer;
+    fn deref(&self) -> &Viewer {
+        Viewer::system(&self.0)
+    }
+}
+
 /// A bypass viewer under [`SystemReason::SchemaContractTest`].
 ///
 /// The `MaintenanceConn` is dropped immediately, which is sound while no RLS
@@ -316,19 +330,19 @@ pub async fn downgraded_pool(pool: &PgPool, role: &str) -> PgPool {
 /// non-maintenance connection reads **zero** rows, and this helper has to
 /// return the connection alongside the viewer. `visibility.rs`'s module doc
 /// records that coupling; this comment is the test-side reminder.
-pub async fn bypass_viewer(scoped: &ScopedPool) -> Viewer {
+pub async fn bypass_viewer(scoped: &ScopedPool) -> BypassViewer {
     let (_conn, lease) = scoped
         .unscoped_for_maintenance(SystemReason::SchemaContractTest)
         .await
         .expect("maintenance lease");
-    Viewer::system(&lease, SystemReason::SchemaContractTest)
+    BypassViewer(lease)
 }
 
 /// [`scoped_pool`] + [`bypass_viewer`] in one call.
 ///
 /// Hold the `ScopedPool`: dropping it closes the pool the viewer was minted
 /// from.
-pub async fn bypass(pool: &PgPool) -> (ScopedPool, Viewer) {
+pub async fn bypass(pool: &PgPool) -> (ScopedPool, BypassViewer) {
     let scoped = scoped_pool(pool).await;
     let viewer = bypass_viewer(&scoped).await;
     (scoped, viewer)
@@ -893,6 +907,77 @@ pub async fn seed_evidence(pool: &PgPool, claim: Uuid, evidence_type: &str) -> U
     .fetch_one(pool)
     .await
     .expect("seed evidence")
+}
+
+/// A binary frame (`h0`, `h1`), left with the instance-wide tenancy
+/// (`('public', world)`) a frame has unless its writer declares another.
+/// `name` must be unique in the database.
+pub async fn seed_frame(pool: &PgPool, name: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ($1, ARRAY['h0','h1']::text[]) RETURNING id",
+    )
+    .bind(name)
+    .fetch_one(pool)
+    .await
+    .expect("seed frame")
+}
+
+/// `agent`'s mass function `{h0: 0.8, theta: 0.2}` on `(claim, frame)`.
+///
+/// No tenancy columns here or in the two seeders below, for the reason
+/// [`seed_reasoning_trace`] gives: all three tables are in migration 070's
+/// `inheritors` array, so a row takes its claim's `(visibility,
+/// owner_group_id)` whatever the INSERT says.
+pub async fn seed_mass_function(pool: &PgPool, claim: Uuid, frame: Uuid, agent: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses) \
+         VALUES ($1, $2, $3, '{\"0\": 0.8, \"0,1\": 0.2}'::jsonb) RETURNING id",
+    )
+    .bind(claim)
+    .bind(frame)
+    .bind(agent)
+    .fetch_one(pool)
+    .await
+    .expect("seed mass function")
+}
+
+/// A `ds_combined_beliefs` row of `(claim, frame)` in one scope: `scope_type`
+/// is `global` (with `scope_id` `None`), `perspective` or `community`.
+pub async fn seed_combined_belief(
+    pool: &PgPool,
+    claim: Uuid,
+    frame: Uuid,
+    scope_type: &str,
+    scope_id: Option<Uuid>,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO ds_combined_beliefs \
+                (frame_id, claim_id, scope_type, scope_id, belief, plausibility) \
+         VALUES ($1, $2, $3, $4, 0.8, 1.0) RETURNING id",
+    )
+    .bind(frame)
+    .bind(claim)
+    .bind(scope_type)
+    .bind(scope_id)
+    .fetch_one(pool)
+    .await
+    .expect("seed combined belief")
+}
+
+/// A `ds_bayesian_divergence` row of `(claim, frame)`, computed now, so it is
+/// inside the age limit the divergence readers apply.
+pub async fn seed_divergence(pool: &PgPool, claim: Uuid, frame: Uuid, kl: f64) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO ds_bayesian_divergence \
+                (claim_id, frame_id, pignistic_prob, bayesian_posterior, kl_divergence) \
+         VALUES ($1, $2, 0.9, 0.5, $3) RETURNING id",
+    )
+    .bind(claim)
+    .bind(frame)
+    .bind(kl)
+    .fetch_one(pool)
+    .await
+    .expect("seed divergence")
 }
 
 /// The seeded world group (migration 060/062).

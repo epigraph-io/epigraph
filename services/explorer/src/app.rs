@@ -47,7 +47,7 @@ pub const RESERVED_BASE_PATH_SEGMENTS: &[&str] = &[
     "static",
     "theme",
 ];
-/// Sessions older than the upstream refresh-token lifetime are dead.
+/// Sessions older than the upstream refresh-token lifetime are ended.
 pub const SESSION_MAX_AGE: chrono::Duration = chrono::Duration::days(30);
 /// Global bound on the per-viewer response cache, enforced by housekeeping.
 pub const RESPONSE_CACHE_MAX_ENTRIES: usize = 10_000;
@@ -207,30 +207,46 @@ fn top_level_segments() -> Vec<String> {
     segments
 }
 
-/// Purge expired sessions, pending logins, handoff codes and cache entries
-/// once a minute.
+/// Once a minute: end sessions past [`SESSION_MAX_AGE`], purge expired pending
+/// logins, handoff codes and cache entries, and settle the sessions that need
+/// an answer from upstream (`auth::settle_sessions`). The last runs beside
+/// the purges, which must not wait for a slow upstream.
 pub fn spawn_housekeeping(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
-        loop {
-            tick.tick().await;
-            let sessions = state.sessions.purge_older_than(SESSION_MAX_AGE);
-            let flow = state.auth_flow.purge_expired();
-            let unconfirmed = state.claim_writes.purge_expired();
-            let cached = state.cache.purge_expired();
-            let evicted = state.cache.evict_oldest_beyond(RESPONSE_CACHE_MAX_ENTRIES);
-            if sessions + flow + unconfirmed + cached + evicted > 0 {
-                tracing::debug!(
-                    sessions,
-                    flow,
-                    unconfirmed,
-                    cached,
-                    evicted,
-                    "housekeeping purged entries"
-                );
-            }
-        }
+        tokio::join!(purge_every_minute(&state), settle_every_minute(&state));
     })
+}
+
+async fn settle_every_minute(state: &AppState) {
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    // A round that waited on a slow upstream is not followed by a burst.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        auth::settle_sessions(state).await;
+    }
+}
+
+async fn purge_every_minute(state: &AppState) {
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        tick.tick().await;
+        let sessions = state.sessions.end_older_than(SESSION_MAX_AGE);
+        let flow = state.auth_flow.purge_expired();
+        let unconfirmed = state.claim_writes.purge_expired();
+        let cached = state.cache.purge_expired();
+        let evicted = state.cache.evict_oldest_beyond(RESPONSE_CACHE_MAX_ENTRIES);
+        if sessions + flow + unconfirmed + cached + evicted > 0 {
+            tracing::debug!(
+                sessions,
+                flow,
+                unconfirmed,
+                cached,
+                evicted,
+                "housekeeping purged entries"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

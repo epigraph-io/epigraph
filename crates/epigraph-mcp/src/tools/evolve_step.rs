@@ -89,6 +89,8 @@ fn parent_not_found(id: Uuid) -> McpError {
 /// outside the vocabulary), maps as `db_caller_error` maps it.
 fn evolve_caller_error(e: epigraph_db::DbError) -> McpError {
     match e {
+        // Gave way to another change of the same step: worth sending again.
+        e if e.is_deadlock() => crate::errors::deadlock_retry(),
         epigraph_db::DbError::Conflict { reason } => invalid_params(reason),
         // `supersedes` on a sealed step (SEAL01); the HTTP twin answers 409.
         epigraph_db::DbError::Refused { kind, message } => crate::errors::refused(kind, message),
@@ -289,19 +291,24 @@ pub async fn evolve_step(
 
 /// [`require_lineage_authority`] serialized against every concurrent
 /// `executes` edge into the parent's lineage (backlog bf2e9aa6), on the act's
-/// own transaction: AUTHORITY, THEN THE LOCK, THEN AUTHORITY AGAIN, as
+/// own transaction: AUTHORITY, THEN THE LOCKS, THEN AUTHORITY AGAIN, as
 /// `deprecate_workflow` orders it (the REST twin is the same three steps in
 /// `routes/workflows.rs::evolve_step`).
 ///
 /// 1. The unlocked pass refuses a caller with no authority before it takes,
 ///    or queues for, any lock.
-/// 2. `WorkflowRepository::lock_step_lineage_for_evolve` locks the parent's
+/// 2. `WorkflowRepository::lock_plans_for_evolve` takes the plan lock that
+///    `add_step` and `delete_step` take, for every plan the first pass
+///    admitted, so an evolve and an edit of one plan run one after the other.
+///    It comes before the lineage lock because those two take the plan first.
+/// 3. `WorkflowRepository::lock_step_lineage_for_evolve` locks the parent's
 ///    row and takes its lineage's advisory lock, which every writer of an
 ///    `executes` edge holds in share mode until it commits. Read before that
 ///    lock, the set could miss an edge in flight, and the evolve would change
 ///    what that workflow runs without authority over it.
-/// 3. The set is re-read under the lock and authority decided again; only
-///    these grants admit the act and drive [`record_lineage_writes`].
+/// 4. The set is re-read under the lock and authority decided again; only
+///    these grants admit the act and drive [`record_lineage_writes`]. A plan
+///    that attached since step 1 is locked too.
 async fn require_lineage_authority_locked(
     server: &EpiGraphMcpFull,
     conn: &mut sqlx::PgConnection,
@@ -310,16 +317,36 @@ async fn require_lineage_authority_locked(
     viewer: &epigraph_db::visibility::Viewer,
     parent: Uuid,
 ) -> Result<Vec<(Uuid, WorkflowGrant)>, McpError> {
-    require_lineage_authority(server, &mut *conn, auth, caller, viewer, parent).await?;
+    let first = require_lineage_authority(server, &mut *conn, auth, caller, viewer, parent).await?;
+    lock_plans(&mut *conn, &first).await?;
     epigraph_db::WorkflowRepository::lock_step_lineage_for_evolve(&mut *conn, parent)
         .await
-        .map_err(|e| {
-            crate::errors::internal_error_logged(
-                "evolve_step: could not lock the step's lineage",
-                e,
-            )
-        })?;
-    require_lineage_authority(server, &mut *conn, auth, caller, viewer, parent).await
+        .map_err(|e| lock_error("evolve_step: could not lock the step's lineage", e))?;
+    let grants =
+        require_lineage_authority(server, &mut *conn, auth, caller, viewer, parent).await?;
+    lock_plans(&mut *conn, &grants).await?;
+    Ok(grants)
+}
+
+/// `WorkflowRepository::lock_plans_for_evolve` over the plans of `grants`.
+async fn lock_plans(
+    conn: &mut sqlx::PgConnection,
+    grants: &[(Uuid, WorkflowGrant)],
+) -> Result<(), McpError> {
+    let plans: Vec<Uuid> = grants.iter().map(|(w, _)| *w).collect();
+    epigraph_db::WorkflowRepository::lock_plans_for_evolve(conn, &plans)
+        .await
+        .map_err(|e| lock_error("evolve_step: could not lock the step's plans", e))
+}
+
+/// A lock the evolve did not get: [`crate::errors::deadlock_retry`] when it
+/// gave way to another change of the same plan or step, else internal (logged,
+/// opaque).
+fn lock_error(context: &'static str, e: epigraph_db::DbError) -> McpError {
+    if e.is_deadlock() {
+        return crate::errors::deadlock_retry();
+    }
+    crate::errors::internal_error_logged(context, e)
 }
 
 /// Lineage-wide authority: refuse the caller unless it has workflow authority

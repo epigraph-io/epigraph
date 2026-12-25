@@ -3,7 +3,6 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-#[macro_use]
 mod common;
 
 use common::*;
@@ -36,9 +35,8 @@ async fn server_agent_uuid(pool: &PgPool, signer_seed: [u8; 32]) -> Uuid {
         .expect("server agent must exist (set by submit_claim's agent_id())")
 }
 
-#[tokio::test]
-async fn submit_claim_resubmit_creates_evidence_trace_via_edges() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn submit_claim_resubmit_creates_evidence_trace_via_edges(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
 
@@ -354,9 +352,8 @@ async fn assert_option_a_skip(pool: &PgPool, agent_id: Uuid, content_hash: &[u8]
 
 use epigraph_mcp::types::MemorizeParams;
 
-#[tokio::test]
-async fn memorize_resubmit_option_a_skip() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn memorize_resubmit_option_a_skip(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
 
@@ -398,9 +395,8 @@ use epigraph_mcp::types::StoreWorkflowParams;
 /// the legacy `assert_option_a_skip` checks. Two back-to-back calls with the
 /// same `goal` (which slugifies to the same `canonical_name`) must produce
 /// exactly one workflows row and a no-op on the second call.
-#[tokio::test]
-async fn store_workflow_resubmit_is_idempotent_at_workflow_row() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn store_workflow_resubmit_is_idempotent_at_workflow_row(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
 

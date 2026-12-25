@@ -78,10 +78,8 @@
 //! [`ApiError::EdgeNotOwned`]: crate::errors::ApiError::EdgeNotOwned
 //! [`AppState::write_as`]: crate::AppState::write_as
 //!
-//! `claim_provenance` carries an open finding, `F-SEC14-A`. Converting its
-//! executor does NOT discharge it — that entry's remedy is a different change to
-//! a different layer — and it stays open. Nothing further about it is recorded
-//! here; see `docs/tenancy/progress.json`.
+//! `get_evidence` and `claim_provenance` hold no inline `edges` query: both read
+//! their edges through `EvidenceRepository`, with the shared edge predicate.
 //!
 //! [`AppState::read_as`]: crate::AppState::read_as
 
@@ -2593,16 +2591,6 @@ pub struct EvidenceDetailResponse {
 // Row types for evidence and provenance queries
 #[cfg(feature = "db")]
 #[derive(sqlx::FromRow)]
-struct SourceIdRow {
-    source_id: Uuid,
-}
-#[cfg(feature = "db")]
-#[derive(sqlx::FromRow)]
-struct TargetIdRow {
-    target_id: Uuid,
-}
-#[cfg(feature = "db")]
-#[derive(sqlx::FromRow)]
 struct ClaimProvRow {
     id: Uuid,
     content: String,
@@ -2656,20 +2644,19 @@ pub async fn get_evidence(
 
     let props = &row.properties;
 
-    // The claim from the edge pointing to this evidence. The AGENT is the
+    // The claim is the one a stored edge links this evidence to, in either
+    // direction (`EvidenceRepository::linked_claim_id`). The AGENT is the
     // row's own record (its signer, stored with its signature by the writer),
     // never the source of an `agent -> evidence` edge: any edges:write caller
     // may post `supports` / `derived_from` / `uses_evidence` / `relates_to`
     // from any agent onto any evidence (none credits the agent), so an edge
     // would let a stranger name a person as the evidence's agent.
-    let claim_edge: Option<SourceIdRow> = sqlx::query_as(
-        "SELECT source_id FROM edges WHERE target_id = $1 AND target_type = 'evidence' AND source_type = 'claim' LIMIT 1"
-    )
-    .bind(evidence_id)
-    .fetch_optional(&mut *read)
-    .await
-    .ok()
-    .flatten();
+    let claim_id =
+        epigraph_db::EvidenceRepository::linked_claim_id(&mut *read, &viewer, evidence_id)
+            .await
+            .map_err(|e| ApiError::InternalError {
+                message: format!("DB error: {e}"),
+            })?;
 
     let ev_type = props
         .get("evidence_type")
@@ -2692,7 +2679,7 @@ pub async fn get_evidence(
 
     let response = EvidenceDetailResponse {
         id: row.id,
-        claim_id: claim_edge.map(|r| r.source_id),
+        claim_id,
         agent_id: row.signer_id,
         evidence_type: ev_type,
         content,
@@ -2828,14 +2815,12 @@ pub async fn claim_provenance(
         label: claim_label,
     };
 
-    let mut chains = Vec::new();
-
     // Helper: build evidence chains from target_ids
     //
     // The evidence read here is VIEWER-FILTERED, and that is not redundant with
-    // the claim check at the top of `claim_provenance`. These ids come from
-    // `DERIVED_FROM` edges off the claim's reasoning TRACE, and a trace may cite
-    // evidence belonging to other claims — so "the caller may read the claim
+    // the claim check at the top of `claim_provenance`. These ids come from the
+    // claim's edges to evidence, and a claim may cite evidence belonging to
+    // other claims — so "the caller may read the claim
     // this chain starts from" does not imply "the caller may read every piece
     // of evidence the chain passes through". The projected `properties` carries
     // a free-form `caption`, which is content.
@@ -2912,8 +2897,8 @@ pub async fn claim_provenance(
         Ok(chains)
     }
 
-    // 2. If claim has a trace, follow it
-    if let Some(trace_id) = claim_row.trace_id {
+    // 2. If the claim has a trace, read its step
+    let trace_step = if let Some(trace_id) = claim_row.trace_id {
         // READ THROUGH THE VIEWER, and not redundant with the claim check
         // above for the same reason the evidence read below is not: `claims`
         // and `reasoning_traces` carry their own tenancy, and `claims.trace_id`
@@ -2936,59 +2921,41 @@ pub async fn claim_provenance(
             message: format!("DB error: {e}"),
         })?;
 
-        if let Some(trace) = trace_row {
-            let trace_step = ProvenanceStep {
-                id: trace.id,
-                entity_type: "trace".to_string(),
-                label: format!("{} ({:.2})", trace.reasoning_type, trace.confidence),
-            };
+        trace_row.map(|trace| ProvenanceStep {
+            id: trace.id,
+            entity_type: "trace".to_string(),
+            label: format!("{} ({:.2})", trace.reasoning_type, trace.confidence),
+        })
+    } else {
+        None
+    };
 
-            // 3. Find evidence linked to this claim via edges
-            let evidence_edges: Vec<TargetIdRow> = sqlx::query_as(
-                "SELECT target_id FROM edges WHERE source_id = $1 AND source_type = 'claim' AND target_type = 'evidence'"
-            )
-            .bind(claim_id)
-            .fetch_all(&mut *read)
+    // 3. One chain per evidence row the claim's edges lead to, through the
+    // trace when there is one
+    let evidence_ids =
+        epigraph_db::EvidenceRepository::cited_evidence_ids(&mut *read, &viewer, claim_id)
             .await
-            .map_err(|e| ApiError::InternalError { message: format!("DB error: {e}") })?;
+            .map_err(|e| ApiError::InternalError {
+                message: format!("DB error: {e}"),
+            })?;
+    let mut chains = build_evidence_chains(
+        &mut read,
+        &viewer,
+        &claim_step,
+        trace_step.as_ref(),
+        evidence_ids,
+    )
+    .await?;
 
-            if evidence_edges.is_empty() {
-                chains.push(ProvenanceChain {
-                    path: vec![claim_step.clone(), trace_step],
-                    source_doi: None,
-                    source_url: None,
-                });
-            } else {
-                let target_ids: Vec<Uuid> =
-                    evidence_edges.into_iter().map(|e| e.target_id).collect();
-                chains.extend(
-                    build_evidence_chains(
-                        &mut read,
-                        &viewer,
-                        &claim_step,
-                        Some(&trace_step),
-                        target_ids,
-                    )
-                    .await?,
-                );
-            }
-        }
-    }
-
-    // If no chains were found via trace, try direct evidence edges
+    // 4. No evidence chain: the claim and its trace are the whole chain
     if chains.is_empty() {
-        let evidence_edges: Vec<TargetIdRow> = sqlx::query_as(
-            "SELECT target_id FROM edges WHERE source_id = $1 AND source_type = 'claim' AND target_type = 'evidence'"
-        )
-        .bind(claim_id)
-        .fetch_all(&mut *read)
-        .await
-        .map_err(|e| ApiError::InternalError { message: format!("DB error: {e}") })?;
-
-        let target_ids: Vec<Uuid> = evidence_edges.into_iter().map(|e| e.target_id).collect();
-        chains.extend(
-            build_evidence_chains(&mut read, &viewer, &claim_step, None, target_ids).await?,
-        );
+        if let Some(trace_step) = trace_step {
+            chains.push(ProvenanceChain {
+                path: vec![claim_step, trace_step],
+                source_doi: None,
+                source_url: None,
+            });
+        }
     }
 
     Ok(Json(ProvenanceResponse { claim_id, chains }))
@@ -3689,10 +3656,10 @@ mod db_tests {
     /// makes the sameness structural rather than incidental, so it is recorded
     /// here rather than left to be rediscovered.
     ///
-    /// `crates/epigraph-api/tests/shard6_routes_scoped_read.rs::split_state` is
+    /// `crates/epigraph-api/tests/split_state/mod.rs::split_state` is
     /// the instrument that DOES observe it — it deliberately gives `db_pool` a
-    /// separate downgraded pool — and is the only control on this handler's
-    /// conversion.
+    /// separate downgraded pool — and `shard6_routes_scoped_read.rs`, which
+    /// runs on it, is the only control on this handler's conversion.
     ///
     /// `DATABASE_URL` is read again rather than taken from `state.db_pool` on
     /// purpose: `no_unscoped_pool.rs`'s scanner does not cut `#[cfg(test)]` and
