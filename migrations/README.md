@@ -67,11 +67,11 @@ before its INSERT: the unconditional ones (`create_strict`, supersede,
 hypothesis creation use, and the ingest-executor's workflow `add_step`) and the
 policy-challenge route. A find made under the lock therefore sees their rows,
 also while they run. Those writers still have no find of the pair themselves:
-one that writes a pair which already has a row leaves a second row. Two kinds of
-INSERT do not take the lock: the database functions of the bug-report intake,
-and raw-SQL fixtures. A bulk writer with more than 256 new pairs of one agent
-takes one lock on the agent instead of one per pair
-(`lock_content_hash_agent`, "Two levels").
+one that writes a pair which already has a row leaves a second row. From 501 the
+bug-report intake's database function takes the lock too, on the same keys, and
+has no find either. Raw-SQL fixtures do not take it. A bulk writer with more
+than 256 new pairs of one agent takes one lock on the agent instead of one per
+pair (`lock_content_hash_agent`, "Two levels").
 
 **Do not re-add the full constraint.** A bare `ADD CONSTRAINT` fails on the
 duplicates (most are supersession history, which a full UNIQUE would force us
@@ -7895,6 +7895,17 @@ the commit that closes it. No block is open.
   (section 0 has the definitions; it then takes no lock on those tables), or run it at a quiet moment.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
+
+- **501**: `bug_report_dedup_lock` (backlog 5ff7a0c9, in part). `epigraph_submit_bug_report` (272's
+  body) takes the claim dedup lock of its `(content_hash, author)` pair, on the keys of
+  `ClaimRepository::lock_content_hash_agent` (the author's in shared mode, then the pair's), once
+  the input is checked and before the per-reporter lock; so a create of the same text by the same
+  agent that runs beside a report waits for it. The lock is all it adds: the signature, the answer (a repeated report is filed again), every check, the
+  owner, the grants and the `search_path` are unchanged. A change of the Rust helper's keys re-states
+  this function. Refuses (55000) over any body but 272's. Pinned by
+  `epigraph-db/tests/bug_report_takes_the_dedup_lock.rs`, which compares the locks both sides take.
+  Undo: `docs/runbooks/501-undo.sql` (md5-guarded, idempotent), BEFORE `272-undo.sql`. **Deploy
+  order:** after 272; none against the binaries. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

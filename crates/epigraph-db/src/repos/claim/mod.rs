@@ -7387,8 +7387,12 @@ impl ClaimRepository {
     /// look: a pair that already has a committed row gets a second one from
     /// any of them.
     ///
-    /// Database functions that insert a claim (the bug-report intake) and
-    /// raw-SQL fixtures do not take it.
+    /// The bug-report intake inserts its claim in a database function,
+    /// `epigraph_submit_bug_report`, which takes the lock from migration 501
+    /// and has no find. The function computes the key in SQL, so a change of
+    /// the key here needs a migration that re-states it there
+    /// (`bug_report_takes_the_dedup_lock.rs` compares the two). Raw-SQL
+    /// fixtures do not take the lock.
     ///
     /// # Deadlocks and lock-table use
     ///
