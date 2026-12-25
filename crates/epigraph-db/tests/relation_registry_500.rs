@@ -89,8 +89,8 @@ struct Seeded {
     edges: i64,
 }
 
-/// A database at the version before 500 that holds one edge of each relation
-/// between its own types, and relations 500 leaves alone.
+/// A database at the version before 500 that holds an edge of each relation
+/// between each pair of types it admits, and relations 500 leaves alone.
 async fn a_database_with_edges(pool: &PgPool) -> Seeded {
     migrate_to(pool, 499).await.expect("migrate to before 500");
     let (agent, _) = fixture::seed_agent_with_group(pool, "registry-500-agent").await;
@@ -104,10 +104,29 @@ async fn a_database_with_edges(pool: &PgPool) -> Seeded {
     .fetch_one(pool)
     .await
     .expect("seed activity");
+    let experiment: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'registry-test') RETURNING id",
+    )
+    .bind(claim)
+    .bind(agent)
+    .fetch_one(pool)
+    .await
+    .expect("seed experiment");
     for (source, target, rel) in [
         ((agent, "agent"), (person, "agent"), "OPERATED_BY"),
         ((agent, "agent"), (person, "agent"), "MANUFACTURED_BY"),
         ((activity, "activity"), (agent, "agent"), "associated_with"),
+        (
+            (experiment, "experiment"),
+            (agent, "agent"),
+            "associated_with",
+        ),
+        (
+            (experiment, "experiment"),
+            (claim, "claim"),
+            "tests_hypothesis",
+        ),
         ((claim, "claim"), (other, "claim"), "refines"),
         ((claim, "claim"), (other, "claim"), "supports"),
     ] {
@@ -185,6 +204,46 @@ async fn it_refuses_an_edge_with_other_ends_and_changes_nothing(pool: PgPool) {
     migrate_to(&pool, 500)
         .await
         .expect("500 applies once clean");
+    assert_eq!(rows_of_500(&pool).await, after());
+}
+
+/// 500 enforces the types 416 gave the two relations. Where a row holds other
+/// types it stops and changes nothing; with 416's types back it applies.
+#[sqlx::test(migrations = false)]
+async fn it_refuses_rows_whose_types_are_not_those_of_416(pool: PgPool) {
+    a_database_with_edges(&pool).await;
+    for (rel, altered, original) in [
+        ("associated_with", "{activity}", "{activity,experiment}"),
+        ("tests_hypothesis", "{experiment,claim}", "{experiment}"),
+    ] {
+        let set_domain = |types: &'static str| {
+            sqlx::query(
+                "UPDATE relation_registry SET domain_types = $2::text[] WHERE relationship = $1",
+            )
+            .bind(rel)
+            .bind(types)
+            .execute(&pool)
+        };
+        assert_eq!(
+            set_domain(altered)
+                .await
+                .expect("alter the row")
+                .rows_affected(),
+            1
+        );
+        let refused = format!(
+            "{:?}",
+            migrate_to(&pool, 500).await.expect_err("500 must refuse")
+        );
+        assert!(
+            refused.contains("with the types 416 gave them")
+                && refused.contains("nothing was changed"),
+            "{rel}: {refused}"
+        );
+        assert_eq!(rows_of_500(&pool).await, before(), "{rel}: changed rows");
+        set_domain(original).await.expect("restore the row");
+    }
+    migrate_to(&pool, 500).await.expect("500 applies on 416's");
     assert_eq!(rows_of_500(&pool).await, after());
 }
 
