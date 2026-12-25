@@ -36,9 +36,10 @@
 //! force (`shared_model_only`).
 //!
 //! Neither is a link's marginal effect. A claim's whole change is counted
-//! under one cause, and `shared_model_only` leaves the linking assessments out
-//! of every group, also where they share a model with another one: it is a
-//! lower bound of what shared models alone would change.
+//! under one cause. `shared_model_only` is the effect with the links cut, and
+//! it can be larger or smaller than the candidate's: where the candidate also
+//! groups the assessments against a claim, cutting a link can move the claim
+//! further from its served value.
 //!
 //! # Privacy
 //!
@@ -359,10 +360,10 @@ pub struct VariantReport {
     /// The same claims, each with its whole change under the one [`Cause`]
     /// that applies first.
     pub by_cause: BTreeMap<Cause, Effect>,
-    /// The candidate with neither link in force: an assessment of unknown
-    /// model, and a human whose agents run on several families, are grouped
-    /// with nobody, even where that human's agents do share a model with
-    /// another speaker. So it is a lower bound.
+    /// The effect with both links cut: an unknown model is a family of its own
+    /// for each agent, and so is a human whose agents run on several families,
+    /// even where one of them shares a model with another speaker. It can be
+    /// larger or smaller than `effect`, and it is no bound of it.
     pub shared_model_only: Effect,
     /// Claims with a group the cautious rule cannot reduce, folded as served.
     pub claims_with_undefined_group: u64,
