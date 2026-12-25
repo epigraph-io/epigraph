@@ -242,6 +242,19 @@ async fn link_as(scoped: &ScopedPool, who: &Viewer, task: Uuid, claim: Uuid) -> 
     }
 }
 
+/// A patch of one column that is not an endpoint, as an edge's owner sends it.
+const PATCH: &str = "UPDATE edges SET properties = '{\"note\": 1}'::jsonb \
+                     WHERE source_id = $1 AND source_type = 'task'";
+
+async fn patch_as(scoped: &ScopedPool, who: &Viewer, task: Uuid) -> Result<u64, String> {
+    let mut tx = scoped.begin_as(who).await.expect("stamped tx");
+    let r = sqlx::query(PATCH).bind(task).execute(&mut *tx).await;
+    match r {
+        Ok(done) => Ok(done.rows_affected()),
+        Err(e) => Err(sqlstate::<()>(Err(e))),
+    }
+}
+
 /// The migrations up to and including `version`.
 fn migrator_through(version: i64) -> sqlx::migrate::Migrator {
     sqlx::migrate::Migrator {
@@ -315,6 +328,23 @@ async fn sessions_opened_before_485_are_closed_by_it(pool: PgPool) {
         .rows_affected();
     assert_eq!(n, 1);
     assert_eq!(link_as(&scoped, &member, task, claim).await, Ok(()));
+    // An edge that exists before 485 (`link_as` rolls its own back).
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            owner_group_id, visibility) \
+         VALUES ($1, 'task', $2, 'claim', 'RELATES_TO', $3, 'group')",
+    )
+    .bind(task)
+    .bind(claim)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("an existing edge with a task end");
+    assert_eq!(
+        patch_as(&scoped, &member, task).await,
+        Ok(1),
+        "CALIBRATION: its owner patches it below 485"
+    );
 
     migrate(&pool, 485).await;
 
@@ -343,14 +373,27 @@ async fn sessions_opened_before_485_are_closed_by_it(pool: PgPool) {
             Err("23503".to_string())
         );
     }
+    // It runs on every UPDATE, so the owner of the existing edge is refused a
+    // patch that leaves both ends alone.
+    assert_eq!(
+        patch_as(&scoped, &member, task).await,
+        Err("23503".to_string())
+    );
     let kept: i64 = sqlx::query_scalar(COUNT)
         .fetch_one(&pool)
         .await
         .expect("rows");
     assert_eq!(kept, 2, "485 changes no row");
 
-    // A maintenance session still links a task.
+    // A maintenance session still patches that edge, and still links a task.
     let maintenance = fixture::downgraded_pool(&pool, "epigraph_maintenance").await;
+    let patched = sqlx::query(PATCH)
+        .bind(task)
+        .execute(&maintenance)
+        .await
+        .expect("maintenance patches the edge")
+        .rows_affected();
+    assert_eq!(patched, 1);
     sqlx::query(LINK)
         .bind(task)
         .bind(claim)
@@ -449,6 +492,25 @@ async fn the_485_undo_returns_the_catalog_below_485(pool: PgPool) {
     assert_eq!(kept, vec![task], "the row survives both ways");
 }
 
+/// The API binary refuses a database where a table of this list is not FORCEd,
+/// so the entry is what makes that binary require 485.
+#[test]
+fn the_boot_check_protects_tasks() {
+    let state = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-api/src/state.rs"),
+    )
+    .expect("state.rs");
+    let list = state
+        .split_once("pub const FORCE_PROTECTED_SET: &[&str] = &[")
+        .and_then(|(_, rest)| rest.split_once("];"))
+        .expect("FORCE_PROTECTED_SET in state.rs")
+        .0;
+    assert!(
+        list.lines().any(|l| l.trim() == "\"tasks\","),
+        "state.rs FORCE_PROTECTED_SET lacks tasks"
+    );
+}
+
 /// A permissive policy already on the table would widen 485's, and a tenancy
 /// column means another file classified it.
 #[sqlx::test(migrations = false)]
@@ -464,6 +526,11 @@ async fn it_refuses_over_another_classification(pool: PgPool) {
             "ALTER TABLE tasks ADD COLUMN owner_group_id uuid",
             "ALTER TABLE tasks DROP COLUMN owner_group_id",
             "column owner_group_id",
+        ),
+        (
+            "ALTER TABLE tasks ADD COLUMN visibility text",
+            "ALTER TABLE tasks DROP COLUMN visibility",
+            "column visibility",
         ),
     ] {
         sqlx::query(add).execute(&pool).await.expect(add);
