@@ -1,8 +1,10 @@
-//! Migration 482's plan link definer, `epigraph_add_plan_claim_link` (backlog
-//! 63018764): a workflow edit's link between two of a plan's own claims where
-//! the caller does not write the source claim's group. Called the way the
-//! workflow tools call it
-//! (`EdgeRepository::create_plan_claim_link_signed_conn`), or directly, on an
+//! Migration 482's plan link definers (backlog 63018764):
+//! `epigraph_add_plan_claim_link`, a workflow edit's link between two of a
+//! plan's own claims where the caller does not write the source claim's group,
+//! and `epigraph_remove_plan_step_link`, the `step_follows` link such an edit
+//! takes out. Called the way the workflow tools call them
+//! (`EdgeRepository::create_plan_claim_link_signed_conn`,
+//! `remove_plan_step_link_conn`), or directly, on an
 //! APPLICATION-ROLE transaction stamped from each principal, so the database's
 //! own checks are what is measured, not the Rust gate in front of them:
 //!
@@ -12,7 +14,10 @@
 //! * a pair outside the plan, and every other shape, is refused;
 //! * another team's claim named in a plan of one's own opens no link from it;
 //! * the link is written once, the generic writer still refuses it, and
-//!   retiring it stays its owner's act.
+//!   retiring it any other way stays its owner's act;
+//! * the removal takes the same admission and the same rule for the source,
+//!   only the step link the source's group owns, and never a pair another
+//!   workflow row executes.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -486,7 +491,13 @@ async fn a_pair_outside_the_plan_and_any_other_shape_is_refused(pool: PgPool) {
         ("a source with no team", from(ownerless)),
         ("one claim twice", to(w.one)),
         ("supersedes", named("supersedes")),
-        ("CORROBORATED", named(" CORROBORATED ")),
+        ("CORROBORATED", named("CORROBORATED")),
+        ("same_as", named("same_as")),
+        ("retracts", named("retracts")),
+        ("superseded_by", named("superseded_by")),
+        ("executes", named("executes")),
+        ("AUTHORED", named("AUTHORED")),
+        ("a spelling no writer stores", named("SUPPORTS")),
         ("no relationship", named(" ")),
         ("a foreign property", with(json!({"owner": "me"}))),
         ("properties that are no object", with(json!([]))),
@@ -506,6 +517,42 @@ async fn a_pair_outside_the_plan_and_any_other_shape_is_refused(pool: PgPool) {
         .await
         .expect("PREMISE: the plain call is admitted");
     assert_eq!(w.written().await, (1, 1));
+}
+
+/// A cross-reference of an extraction is written in each relationship of the
+/// closed list.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cross_reference_is_one_of_the_claim_to_claim_relationships(pool: PgPool) {
+    let w = world(pool).await;
+    for (i, relationship) in [
+        "supports",
+        "contradicts",
+        "refutes",
+        "corroborates",
+        "elaborates",
+        "generalizes",
+        "specializes",
+        "refines",
+        "qualifies",
+        "cites",
+        "relates_to",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        w.raw(Raw {
+            workflow: w.wf,
+            source: w.one,
+            target: w.two,
+            relationship,
+            properties: json!({"rationale": "stated", "strength": 0.5}),
+            digest: None,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("{relationship}: {e:?}"));
+        let n = i64::try_from(i + 1).expect("small");
+        assert_eq!(w.written().await, (n, n), "{relationship}");
+    }
 }
 
 /// Naming another team's claim in a plan of one's own opens no link from it:
@@ -598,4 +645,653 @@ async fn the_link_is_written_once_and_is_the_teams_to_retire(pool: PgPool) {
         .await
         .expect("a step edit writes it anew");
     assert!(created && again != edge);
+}
+
+/// Either definer, by name.
+#[derive(Clone, Copy, Debug)]
+enum Verb {
+    Add,
+    Remove,
+}
+
+const VERBS: [Verb; 2] = [Verb::Add, Verb::Remove];
+
+/// Call `verb` for `source -step_follows-> target` on `conn`: the links it
+/// removed, or 1 for an add.
+async fn verb_on(
+    conn: &mut PgConnection,
+    verb: Verb,
+    workflow: Uuid,
+    (source, target): (Uuid, Uuid),
+    client: Option<Uuid>,
+) -> Result<i64, (String, String)> {
+    let sql = match verb {
+        Verb::Add => {
+            "SELECT count(*) FROM public.epigraph_add_plan_claim_link($1, $2, $3, 'step_follows', \
+                 '{}'::jsonb, gen_random_uuid(), now(), NULL, NULL, NULL, $4, \
+                 gen_random_uuid(), false)"
+        }
+        Verb::Remove => {
+            "SELECT public.epigraph_remove_plan_step_link($1, $2, $3, $4, gen_random_uuid())"
+        }
+    };
+    sqlx::query_scalar(sql)
+        .bind(workflow)
+        .bind(source)
+        .bind(target)
+        .bind(client)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| code(DbError::from(e)))
+}
+
+impl World {
+    /// A link as a workflow edit or the harness leaves it: owned by the group
+    /// `edges_tenancy` stamps, or by `owner` as a row written before 482.
+    async fn seed_link(
+        &self,
+        source: Uuid,
+        target: Uuid,
+        relationship: &str,
+        owner: Option<Uuid>,
+    ) -> Uuid {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', $3) RETURNING id",
+        )
+        .bind(source)
+        .bind(target)
+        .bind(relationship)
+        .fetch_one(&self.pool)
+        .await
+        .expect("seed a link");
+        if let Some(owner) = owner {
+            sqlx::query("UPDATE edges SET owner_group_id = $2 WHERE id = $1")
+                .bind(id)
+                .bind(owner)
+                .execute(&self.pool)
+                .await
+                .expect("the owner it was written with");
+            let stored: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM edges WHERE id = $1")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await
+                .expect("the seeded link");
+            assert_eq!(stored, owner, "PREMISE: the seeded owner stands");
+        }
+        id
+    }
+
+    /// The workflow tools' removal, committed on success.
+    async fn unlink(
+        &self,
+        agent: Uuid,
+        workflow: Uuid,
+        (source, target): (Uuid, Uuid),
+        admin: Option<PlanMemberAdminAct>,
+    ) -> Result<u64, (String, String)> {
+        let viewer = Viewer::resolve(&self.pool, agent).await.expect("resolve");
+        let mut tx = self.scoped.begin_as(&viewer).await.expect("begin_as");
+        let n =
+            EdgeRepository::remove_plan_step_link_conn(&mut tx, workflow, source, target, admin)
+                .await
+                .map_err(code)?;
+        tx.commit().await.expect("commit");
+        Ok(n)
+    }
+
+    /// `(claim links, removal audit rows)`.
+    async fn removed(&self) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM edges \
+                      WHERE source_type = 'claim' AND target_type = 'claim'), \
+                    (SELECT count(*) FROM security_events \
+                      WHERE event_type = 'workflows.plan_step_link_remove')",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .expect("count")
+    }
+
+    /// `sql` on the harness's own connection.
+    async fn harness(&self, sql: &str) {
+        sqlx::raw_sql(sql)
+            .execute(&self.pool)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// Both arms take out the step link between two of the plan's own claims, a
+/// retracted one and one whose source another group owns included, and leave
+/// every other link of the pair. One audit row per link names the arm and the
+/// link's owner.
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_arm_of_the_plan_gate_removes_the_plans_own_step_link(pool: PgPool) {
+    let w = world(pool).await;
+    let kept = w.seed_link(w.one, w.two, "supports", None).await;
+    let back = w.seed_link(w.two, w.one, "step_follows", None).await;
+    for (arm, agent, admin, source, target, owner) in [
+        ("admin", w.z, act(w.z_client), w.one, w.two, w.g),
+        ("owner_group_writer", w.w, None, w.added, w.two, w.z_g),
+    ] {
+        let live = w.seed_link(source, target, "step_follows", None).await;
+        let retracted = w.seed_link(source, target, "step_follows", None).await;
+        sqlx::query("UPDATE edges SET valid_to = now() - interval '1 minute' WHERE id = $1")
+            .bind(retracted)
+            .execute(&w.pool)
+            .await
+            .expect("retract");
+        assert_eq!(
+            w.unlink(agent, w.wf, (source, target), admin).await,
+            Ok(2),
+            "{arm}"
+        );
+        let mut audit: Vec<(Uuid, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT (details->>'edge_id')::uuid, details->>'arm', details->>'acting_agent', \
+                    details->>'edge_owner', details->>'client_id' \
+               FROM security_events \
+              WHERE event_type = 'workflows.plan_step_link_remove' \
+                AND details->>'source_claim_id' = $1::text \
+                AND details->>'target_claim_id' = $2::text \
+                AND details->>'relationship' = 'step_follows' \
+                AND details->>'workflow_id' = $3::text",
+        )
+        .bind(source)
+        .bind(target)
+        .bind(w.wf)
+        .fetch_all(&w.pool)
+        .await
+        .expect("audit rows");
+        audit.sort();
+        let mut want = [live, retracted].map(|edge| {
+            (
+                edge,
+                arm.to_string(),
+                agent.to_string(),
+                owner.to_string(),
+                admin.map(|a| a.client_id.to_string()),
+            )
+        });
+        want.sort();
+        assert_eq!(audit, want, "{arm}");
+        assert_eq!(
+            w.unlink(agent, w.wf, (source, target), admin).await,
+            Ok(0),
+            "{arm}: nothing left to remove"
+        );
+    }
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_type = 'claim' AND target_type = 'claim' ORDER BY id",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .expect("the links left");
+    let mut want = vec![kept, back];
+    want.sort();
+    assert_eq!(
+        left, want,
+        "another relation, and the other direction, stay"
+    );
+}
+
+/// What the removal does not reach: a caller without workflow authority, a
+/// pair outside the plan, a source that is not the plan's own, a pair another
+/// workflow row executes, and a link its source claim's group does not own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_other_link_is_removed(pool: PgPool) {
+    let w = world(pool).await;
+    let other = plan(&w.pool, "m482-other", w.g, w.s).await;
+    let elsewhere = member(&w.pool, w.w, w.g, "public", STEP, &[other]).await;
+    let loose = member(&w.pool, w.w, w.g, "public", STEP, &[]).await;
+    let ownerless = member(&w.pool, w.w, WORLD, "public", STEP, &[w.wf]).await;
+    let next = plan(&w.pool, "m482-next", w.g, w.s).await;
+    let shared = [
+        member(&w.pool, w.w, w.g, "public", STEP, &[w.wf, next]).await,
+        member(&w.pool, w.w, w.g, "public", STEP, &[w.wf, next]).await,
+    ];
+    sqlx::query("UPDATE edges SET valid_to = now() - interval '1 minute' WHERE source_id = $1")
+        .bind(next)
+        .execute(&w.pool)
+        .await
+        .expect("the other row's memberships are out of force");
+    let mine = plan(&w.pool, "m482-mine", w.n_g, w.n).await;
+    let my_step = member(&w.pool, w.n, w.n_g, "public", STEP, &[mine]).await;
+    let foreign = member(&w.pool, w.w, w.g, "public", STEP, &[mine, other]).await;
+    let gone = [
+        member(&w.pool, w.w, w.g, "public", STEP, &[w.wf]).await,
+        member(&w.pool, w.w, w.g, "public", STEP, &[w.wf]).await,
+    ];
+    sqlx::query(
+        "UPDATE edges SET valid_to = now() - interval '1 minute' WHERE target_id = ANY($1)",
+    )
+    .bind(gone)
+    .execute(&w.pool)
+    .await
+    .expect("both steps left the plan");
+    let pairs = [
+        (w.one, w.two),
+        (elsewhere, w.two),
+        (w.one, loose),
+        (ownerless, w.two),
+        (shared[0], shared[1]),
+        (foreign, my_step),
+        (gone[0], gone[1]),
+    ];
+    for (source, target) in pairs {
+        w.seed_link(source, target, "step_follows", None).await;
+    }
+    let all = i64::try_from(pairs.len()).expect("small");
+
+    let z = act(w.z_client);
+    let shape = ("WFO08", "22023");
+    for (what, agent, workflow, pair, admin, want) in [
+        (
+            "the recorded submitter",
+            w.s,
+            w.wf,
+            pairs[0],
+            None,
+            ("WFO07", "42501"),
+        ),
+        ("an outsider", w.n, w.wf, pairs[0], None, ("WFO07", "42501")),
+        (
+            "an ungranted client",
+            w.z,
+            w.wf,
+            pairs[0],
+            act(w.z_bare),
+            ("WFO07", "42501"),
+        ),
+        (
+            "another person's client",
+            w.n,
+            w.wf,
+            pairs[0],
+            z,
+            ("WFO07", "42501"),
+        ),
+        ("a source of another plan", w.z, w.wf, pairs[1], z, shape),
+        ("a target in no plan", w.z, w.wf, pairs[2], z, shape),
+        ("a source with no team", w.z, w.wf, pairs[3], z, shape),
+        ("a pair another row executed", w.z, w.wf, pairs[4], z, shape),
+        (
+            "another team's step",
+            w.n,
+            mine,
+            pairs[5],
+            None,
+            ("LNK01", "42501"),
+        ),
+        (
+            "two steps no longer in the plan",
+            w.z,
+            w.wf,
+            pairs[6],
+            z,
+            shape,
+        ),
+        ("one claim twice", w.z, w.wf, (w.one, w.one), z, shape),
+    ] {
+        assert_eq!(
+            w.unlink(agent, workflow, pair, admin).await,
+            Err((want.0.into(), want.1.into())),
+            "{what}"
+        );
+        assert_eq!(w.removed().await, (all, 0), "{what}: nothing removed");
+    }
+
+    // A link another group owns (written before 482, or before its source
+    // moved) is not this function's: it stays, and the count says so.
+    let old = w.seed_link(w.two, w.one, "step_follows", Some(w.n_g)).await;
+    assert_eq!(w.unlink(w.z, w.wf, (w.two, w.one), z).await, Ok(0));
+    assert_eq!(w.removed().await, (all + 1, 0));
+    sqlx::query("DELETE FROM edges WHERE id = $1")
+        .bind(old)
+        .execute(&w.pool)
+        .await
+        .expect("clean up");
+
+    assert_eq!(
+        w.unlink(w.z, w.wf, pairs[0], z).await,
+        Ok(1),
+        "PREMISE: the plain pair is open to the granted admin"
+    );
+}
+
+/// A step put back after its removal: one end is out of the plan, the other in
+/// it, and the old link goes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_to_a_step_taken_out_of_the_plan_is_removed(pool: PgPool) {
+    let w = world(pool).await;
+    w.seed_link(w.one, w.two, "step_follows", None).await;
+    sqlx::query("UPDATE edges SET valid_to = now() - interval '1 minute' WHERE target_id = $1")
+        .bind(w.two)
+        .execute(&w.pool)
+        .await
+        .expect("the step left the plan");
+    let n = w.unlink(w.z, w.wf, (w.one, w.two), act(w.z_client)).await;
+    assert_eq!(n, Ok(1));
+    assert_eq!(w.removed().await, (0, 1));
+}
+
+/// The belief rows keyed on the link go as when its owner deletes it: the
+/// session's own with the act, any other writer's to the maintenance replay,
+/// named by one deferral.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_belief_rows_keyed_on_the_link_are_withdrawn_with_it(pool: PgPool) {
+    let w = world(pool).await;
+    let edge = w.seed_link(w.one, w.two, "step_follows", None).await;
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, description, hypotheses) \
+         VALUES ('m482-frame', 'm482', ARRAY['T', 'F']) RETURNING id",
+    )
+    .fetch_one(&w.pool)
+    .await
+    .expect("a frame");
+    for (agent, group) in [(w.z, w.z_g), (w.w, w.g)] {
+        sqlx::query(
+            "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, slot_kind, slot_id, \
+                                         masses, visibility, owner_group_id) \
+             VALUES ($1, $2, $3, 'edge', $4, '{\"0,1\": 1.0}'::jsonb, 'public', $5)",
+        )
+        .bind(w.two)
+        .bind(frame)
+        .bind(agent)
+        .bind(edge)
+        .bind(group)
+        .execute(&w.pool)
+        .await
+        .expect("a belief row keyed on the link");
+    }
+    // The harness session writes for no group; each row is its writer's.
+    sqlx::query(
+        "UPDATE mass_functions SET owner_group_id = $2 WHERE slot_id = $1 AND source_agent_id = $3",
+    )
+    .bind(edge)
+    .bind(w.z_g)
+    .bind(w.z)
+    .execute(&w.pool)
+    .await
+    .expect("the admin's own row");
+    let owners = || async {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT owner_group_id FROM mass_functions WHERE slot_kind = 'edge' AND slot_id = $1 \
+              ORDER BY owner_group_id",
+        )
+        .bind(edge)
+        .fetch_all(&w.pool)
+        .await
+        .expect("the belief rows")
+    };
+    let mut both = vec![w.z_g, w.g];
+    both.sort();
+    assert_eq!(owners().await, both, "PREMISE: one row of each writer");
+
+    assert_eq!(
+        w.unlink(w.z, w.wf, (w.one, w.two), act(w.z_client)).await,
+        Ok(1)
+    );
+    assert_eq!(owners().await, [w.g], "the other writer's is the replay's");
+    let deferred: Vec<(Option<Uuid>, bool, serde_json::Value)> = sqlx::query_as(
+        "SELECT agent_id, success, details->'trigger' FROM security_events \
+          WHERE event_type = 'cascade.deferred' AND details->>'cause' = 'edge_retract'",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .expect("deferrals");
+    assert_eq!(
+        deferred,
+        [(
+            Some(w.z),
+            false,
+            json!({"agent_id": w.z, "oauth": null, "subject_id": edge, "object_id": null,
+                   "sources": [w.two]})
+        )]
+    );
+}
+
+/// Both definers decide on what is live at the call, not on what the session
+/// was stamped with, and on nothing but it: each case below is the admitted
+/// call with one fact changed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn both_definers_decide_on_live_authority(pool: PgPool) {
+    let w = world(pool).await;
+    w.seed_link(w.one, w.two, "step_follows", None).await;
+    // The add's pair has no link yet, so an admitted add writes one.
+    let pair = |verb| match verb {
+        Verb::Add => (w.two, w.phase),
+        Verb::Remove => (w.one, w.two),
+    };
+    let writer = Viewer::resolve(&w.pool, w.w).await.expect("resolve");
+    let admin = Viewer::resolve(&w.pool, w.z).await.expect("resolve");
+    let refused = |c: &str| Err((c.to_string(), "42501".to_string()));
+    for verb in VERBS {
+        // PREMISE: each arm is admitted, rolled back.
+        for (viewer, client) in [(&writer, None), (&admin, Some(w.z_client))] {
+            let mut tx = w.scoped.begin_as(viewer).await.expect("begin_as");
+            assert_eq!(
+                verb_on(&mut tx, verb, w.wf, pair(verb), client).await,
+                Ok(1),
+                "PREMISE: {verb:?}"
+            );
+        }
+
+        let mut tx = w.scoped.begin_as(&writer).await.expect("begin_as");
+        sqlx::query("SELECT set_config('epigraph.writable_group_ids', '', true)")
+            .execute(&mut *tx)
+            .await
+            .expect("clear the stamp");
+        assert_eq!(
+            verb_on(&mut tx, verb, w.wf, pair(verb), None).await,
+            refused("WFO07"),
+            "{verb:?}: a session not stamped for the group"
+        );
+        drop(tx);
+
+        for status in ["pending", "suspended", "revoked"] {
+            sqlx::query("UPDATE oauth_clients SET status = $2 WHERE id = $1")
+                .bind(w.z_client)
+                .bind(status)
+                .execute(&w.pool)
+                .await
+                .expect("the client's status");
+            let mut tx = w.scoped.begin_as(&admin).await.expect("begin_as");
+            assert_eq!(
+                verb_on(&mut tx, verb, w.wf, pair(verb), Some(w.z_client)).await,
+                refused("WFO07"),
+                "{verb:?}: a {status} client"
+            );
+        }
+        sqlx::query("UPDATE oauth_clients SET status = 'active' WHERE id = $1")
+            .bind(w.z_client)
+            .execute(&w.pool)
+            .await
+            .expect("active again");
+    }
+
+    // A member revoked after the session was stamped.
+    for verb in VERBS {
+        let mut tx = w.scoped.begin_as(&writer).await.expect("begin_as");
+        sqlx::query(
+            "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+        )
+        .bind(w.g)
+        .bind(w.w)
+        .execute(&w.pool)
+        .await
+        .expect("revoke");
+        assert_eq!(
+            verb_on(&mut tx, verb, w.wf, pair(verb), None).await,
+            refused("WFO07"),
+            "{verb:?}: a member revoked after the stamp"
+        );
+        drop(tx);
+        sqlx::query(
+            "UPDATE group_memberships SET revoked_at = NULL WHERE group_id = $1 AND agent_id = $2",
+        )
+        .bind(w.g)
+        .bind(w.w)
+        .execute(&w.pool)
+        .await
+        .expect("restore");
+    }
+    assert_eq!(w.removed().await, (1, 0), "nothing written or removed");
+}
+
+/// An elevated session edits no plan (`WFO01`); with agent scopes armed an
+/// agent holding none is refused by the scope's own code (`AGS01`); and a row
+/// the database stored or kept otherwise than asked is refused (`WFO09`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn both_definers_keep_the_elevation_scope_and_stored_row_checks(pool: PgPool) {
+    let w = world(pool).await;
+    w.seed_link(w.one, w.two, "step_follows", None).await;
+    let pair = |verb| match verb {
+        Verb::Add => (w.two, w.phase),
+        Verb::Remove => (w.one, w.two),
+    };
+    // An operated agent seated in the team: a member, and no person.
+    let (operator, operator_g) = fixture::seed_human_operator(&w.pool, "m482-operator").await;
+    let (agent, _) = fixture::seed_agent_with_group(&w.pool, "m482-agent").await;
+    sqlx::query(
+        "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) VALUES ($1, $2, $3)",
+    )
+    .bind(agent)
+    .bind(operator)
+    .bind(operator_g)
+    .execute(&w.pool)
+    .await
+    .expect("link the agent to its operator");
+    fixture::verb_team_group_add(&w.pool, w.g, operator, "writer").await;
+    fixture::verb_team_group_add(&w.pool, w.g, agent, "writer").await;
+    let as_ = |a: Uuid| {
+        let w = &w;
+        async move {
+            let v = Viewer::resolve(&w.pool, a).await.expect("resolve");
+            w.scoped.begin_as(&v).await.expect("begin_as")
+        }
+    };
+    let elevated = "CREATE OR REPLACE FUNCTION public.epigraph_is_elevated() RETURNS boolean \
+                    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
+                    AS 'SELECT ";
+    let refused = |c: &str| Err((c.to_string(), "42501".to_string()));
+
+    for verb in VERBS {
+        w.harness(&format!("{elevated}true'")).await;
+        let mut tx = as_(w.w).await;
+        assert_eq!(
+            verb_on(&mut tx, verb, w.wf, pair(verb), None).await,
+            refused("WFO01"),
+            "{verb:?}: elevated"
+        );
+        drop(tx);
+        w.harness(&format!("{elevated}false'")).await;
+    }
+
+    for verb in VERBS {
+        w.harness(
+            "CREATE FUNCTION public.m482_other_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                 IF TG_OP = 'DELETE' THEN RETURN NULL; END IF; \
+                 NEW.owner_group_id := '00000000-0000-0000-0000-000000000000'; RETURN NEW; END $$; \
+             CREATE TRIGGER zzz_m482_other_row BEFORE INSERT OR DELETE ON public.edges \
+                 FOR EACH ROW EXECUTE FUNCTION public.m482_other_row();",
+        )
+        .await;
+        let mut tx = as_(w.z).await;
+        assert_eq!(
+            verb_on(&mut tx, verb, w.wf, pair(verb), Some(w.z_client)).await,
+            refused("WFO09"),
+            "{verb:?}: the database stored or kept another row"
+        );
+        drop(tx);
+        w.harness("DROP TRIGGER zzz_m482_other_row ON public.edges")
+            .await;
+        w.harness("DROP FUNCTION public.m482_other_row()").await;
+    }
+
+    for verb in VERBS {
+        let mut tx = as_(agent).await;
+        assert_eq!(
+            verb_on(&mut tx, verb, w.wf, pair(verb), None).await,
+            Ok(1),
+            "PREMISE: {verb:?}: the seated agent is admitted while scopes are off"
+        );
+    }
+    w.harness(
+        "UPDATE public.agent_scope_arming \
+            SET armed = true, changed_at = now(), changed_by = session_user, \
+                reason = 'plan link definer scope test'",
+    )
+    .await;
+    for verb in VERBS {
+        let mut tx = as_(agent).await;
+        assert_eq!(
+            verb_on(&mut tx, verb, w.wf, pair(verb), None).await,
+            refused("AGS01"),
+            "{verb:?}: an armed scope"
+        );
+    }
+    assert_eq!(w.removed().await, (1, 0), "nothing written or removed");
+}
+
+/// A public step no workflow has executed is not the plan's own because the
+/// caller has just named it there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_step_only_the_caller_put_in_the_plan_is_no_link_source(pool: PgPool) {
+    let w = world(pool).await;
+    let mine = plan(&w.pool, "m482-mine", w.n_g, w.n).await;
+    let my_step = member(&w.pool, w.n, w.n_g, "public", STEP, &[mine]).await;
+    let theirs = member(&w.pool, w.w, w.g, "public", STEP, &[]).await;
+    let viewer = Viewer::resolve(&w.pool, w.n).await.expect("resolve");
+    let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         VALUES ($1, 'workflow', $2, 'claim', 'executes', '{\"level\": 2}'::jsonb)",
+    )
+    .bind(mine)
+    .bind(theirs)
+    .execute(&mut *tx)
+    .await
+    .expect("PREMISE: a plan's writer may name a public claim in it");
+    tx.commit().await.expect("commit");
+    w.seed_link(theirs, my_step, "step_follows", None).await;
+    for verb in VERBS {
+        let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
+        assert_eq!(
+            verb_on(&mut tx, verb, mine, (theirs, my_step), None).await,
+            Err(("LNK01".into(), "42501".into())),
+            "{verb:?}"
+        );
+    }
+    assert_eq!(w.removed().await, (1, 0));
+}
+
+/// The two definers state one admission and one rule for the source claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_two_definers_share_their_admission_and_source_rule(pool: PgPool) {
+    let bodies: Vec<String> = sqlx::query_scalar(
+        "SELECT prosrc FROM pg_proc WHERE proname IN ('epigraph_add_plan_claim_link', \
+                                                      'epigraph_remove_plan_step_link')",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the bodies");
+    let [a, b] = bodies.as_slice() else {
+        panic!("two definers, one body each: {}", bodies.len())
+    };
+    let part = |body: &str, from: &str, to: &str| {
+        let start = body.find(from).unwrap_or_else(|| panic!("{from:?}"));
+        let end = body[start..].find(to).unwrap_or_else(|| panic!("{to:?}"));
+        body[start..start + end].to_string()
+    };
+    for (from, to) in [
+        ("IF public.epigraph_is_elevated()", "'edge_write');"),
+        (
+            "SELECT public.epigraph_edge_claim_source_owner(",
+            "IF v_group IS NULL",
+        ),
+    ] {
+        assert_eq!(part(a, from, to), part(b, from, to));
+    }
 }

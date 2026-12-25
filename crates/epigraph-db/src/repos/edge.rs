@@ -1014,6 +1014,40 @@ impl EdgeRepository {
         Ok(result)
     }
 
+    /// Remove the `step_follows` link(s) `source_id -> target_id` of plan
+    /// `workflow_id` that the source claim's group owns, through migration
+    /// 482's SECURITY DEFINER `epigraph_remove_plan_step_link`: the twin of
+    /// [`Self::create_plan_claim_link_signed_conn`], on the same live workflow
+    /// authority and the same rule for the source. It withdraws the edge-keyed
+    /// BBAs as [`Self::withdraw_edge_bbas_conn`] does and records the act.
+    /// Returns how many it removed; a link another group owns is not counted.
+    ///
+    /// For `add_step`'s rewire only, after the workflow gate and after the
+    /// links the session itself may delete are gone.
+    ///
+    /// # Errors
+    /// The definer's refusal (`WFO01` / `WFO07` / `LNK01` / `AGS01`, 42501;
+    /// `WFO08`, 22023: a claim outside the plan, a source with no team, or a
+    /// pair another workflow row executes), nothing removed.
+    pub async fn remove_plan_step_link_conn(
+        conn: &mut sqlx::PgConnection,
+        workflow_id: Uuid,
+        source_id: Uuid,
+        target_id: Uuid,
+        admin: Option<crate::repos::edge_signature::PlanMemberAdminAct>,
+    ) -> Result<u64, DbError> {
+        let removed: i64 =
+            sqlx::query_scalar("SELECT public.epigraph_remove_plan_step_link($1, $2, $3, $4, $5)")
+                .bind(workflow_id)
+                .bind(source_id)
+                .bind(target_id)
+                .bind(admin.map(|a| a.client_id))
+                .bind(admin.map(|a| a.token_jti))
+                .fetch_one(&mut *conn)
+                .await?;
+        Ok(u64::try_from(removed).unwrap_or(0))
+    }
+
     /// One link a workflow edit writes between two claims of plan `workflow_id`
     /// (`decomposes_to`, `step_follows`, `phase_follows`, or a cross-reference
     /// of a workflow extraction): the ordinary INSERT on the caller's stamp

@@ -2327,6 +2327,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // WITH CHECK for exactly the callers it exists for. The owner is
     // load-bearing.
     ("epigraph_add_plan_claim_link", 482),
+    // 482, its twin for the `step_follows` link a mid-chain `add_step` takes
+    // out. Under a non-member owner its DELETE matches nothing and it answers
+    // `WFO09`, so every such edit is refused. The owner is load-bearing.
+    ("epigraph_remove_plan_step_link", 482),
     // 268 (backlog bedd59b7 / 24a9f4fa), the content-free, paged prompt-history
     // read behind 161's gate, for the GET /api/v1/agents/:id/prompt-history
     // listing. It reads the FORCEd `agent_prompt_snapshots` and
@@ -4874,6 +4878,12 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_add_plan_claim_link",
         "public.epigraph_add_plan_claim_link(uuid, uuid, uuid, text, jsonb, uuid, \
          timestamp with time zone, bytea, bytea, uuid, uuid, uuid, boolean)",
+        true,
+    ),
+    // 482: and for the link such an edit takes out.
+    (
+        "epigraph_remove_plan_step_link",
+        "public.epigraph_remove_plan_step_link(uuid, uuid, uuid, uuid, uuid)",
         true,
     ),
     // 255: setting a paper's licence is a maintenance act; an app grant

@@ -95,15 +95,17 @@ pub enum StepOpError {
     },
     #[error("invalid input: {0}")]
     Invalid(String),
-    /// A mid-chain insert whose `prev -> next` `step_follows` edge this session
-    /// may not delete. Under row security the DELETE would match nothing and
-    /// report success, and the two INSERTs that follow would leave `prev` with
-    /// two successors: a forked chain. Nothing is written.
+    /// A mid-chain insert whose `prev -> next` `step_follows` edge neither this
+    /// session (row security) nor the plan gate's authority (migration 482's
+    /// `epigraph_remove_plan_step_link`) may delete. The two INSERTs that
+    /// follow would leave `prev` with two successors: a forked chain. Nothing
+    /// is written.
     #[error(
         "cannot insert a step between {prev} and {next}: this session may not remove the \
-         step_follows edge between them (row security matched {removable} of {existing}), so \
-         the insert would fork the chain; nothing was written. Append the step instead \
-         (omit position), or have the workflow's owner or an operator rewire it"
+         step_follows edge between them ({removable} of {existing} could be removed), so the \
+         insert would fork the chain; nothing was written. Append the step instead (omit \
+         position), or ask a writer of the group that owns that edge, or an operator, to \
+         remove it first"
     )]
     ChainRewireRefused {
         prev: Uuid,
@@ -480,11 +482,15 @@ async fn pair_executed_elsewhere(
     .await?)
 }
 
-/// Remove every `prev -> next` `step_follows` edge for a mid-chain insert, or
-/// refuse with [`StepOpError::ChainRewireRefused`] when row security let the
-/// session remove fewer of them than it can see.
+/// Remove every `prev -> next` `step_follows` edge for a mid-chain insert: the
+/// session's own under row security, then those the group of `prev` owns on
+/// the plan gate's authority (`plan`, as [`write_plan_link`] takes it;
+/// [`epigraph_db::EdgeRepository::remove_plan_step_link_conn`]). Refuse with
+/// [`StepOpError::ChainRewireRefused`] when fewer went than the session can
+/// see.
 async fn remove_follows_pair(
     conn: &mut sqlx::PgConnection,
+    (workflow_id, admin): (Uuid, Option<epigraph_db::repos::PlanMemberAdminAct>),
     prev: Uuid,
     next: Uuid,
 ) -> Result<(), StepOpError> {
@@ -505,7 +511,7 @@ async fn remove_follows_pair(
     // Their edge-keyed BBA cleanup (the session's own now, any other
     // writer's deferred to the maintenance replay) is recorded BEFORE the
     // DELETE, while the rows still exist. A row the session does not own is
-    // left to the refusal below, which rolls the whole act back.
+    // left to the definer below, which withdraws it the same way.
     for id in &existing_ids {
         epigraph_db::EdgeRepository::withdraw_edge_bbas_conn(
             &mut *conn,
@@ -516,7 +522,7 @@ async fn remove_follows_pair(
         )
         .await?;
     }
-    let removable = sqlx::query(
+    let mut removable = sqlx::query(
         "DELETE FROM edges \
          WHERE source_id = $1 AND target_id = $2 \
            AND relationship = 'step_follows'",
@@ -526,7 +532,24 @@ async fn remove_follows_pair(
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    if i64::try_from(removable).unwrap_or(i64::MAX) < existing {
+    let fewer = |n: u64| i64::try_from(n).unwrap_or(i64::MAX) < existing;
+    if fewer(removable) {
+        // Its refusal aborts the transaction, which the caller rolls back.
+        match epigraph_db::EdgeRepository::remove_plan_step_link_conn(
+            &mut *conn,
+            workflow_id,
+            prev,
+            next,
+            admin,
+        )
+        .await
+        {
+            Ok(n) => removable += n,
+            Err(e) if is_plan_link_refusal(&e) => {}
+            Err(e) => return Err(StepOpError::Repo(e)),
+        }
+    }
+    if fewer(removable) {
         return Err(StepOpError::ChainRewireRefused {
             prev,
             next,
@@ -535,6 +558,17 @@ async fn remove_follows_pair(
         });
     }
     Ok(())
+}
+
+/// 482's removal definer answered that this link is not the plan gate's to
+/// remove (`WFO..` or `LNK01`). An armed agent scope's `AGS01` is not this: it
+/// keeps its own code.
+fn is_plan_link_refusal(e: &epigraph_db::DbError) -> bool {
+    e.is_source_claim_link_refusal()
+        || matches!(e, epigraph_db::DbError::QueryFailed { source }
+            if source
+                .as_database_error()
+                .is_some_and(|d| d.message().starts_with("WFO")))
 }
 
 /// A plan definer's own 42501 (414's or 482's: `WFO07`, `WFO01`, `WFO09`): the
@@ -640,6 +674,11 @@ async fn write_plan_link(
 /// the caller's own write. A chain that runs through another team's claim which
 /// is no step of this workflow is refused there with `LNK01`.
 ///
+/// The `prev -> next` edge a mid-chain insert takes out goes the same way: the
+/// caller's own by its DELETE, one the group of `prev` owns through 482's
+/// `epigraph_remove_plan_step_link`, on the same authority. One some other
+/// group owns refuses the insert ([`StepOpError::ChainRewireRefused`]).
+///
 /// # Signed at INSERT
 ///
 /// Every edge it writes (`executes`, `decomposes_to`, the `step_follows`
@@ -741,7 +780,7 @@ pub async fn add_step_as(
     // executes both ends (that row's chain).
     for (u, v) in follows_with_chain(&mut *conn, step_claim_id, &chain).await? {
         if !pair_executed_elsewhere(&mut *conn, workflow_id, u, v).await? {
-            remove_follows_pair(&mut *conn, u, v).await?;
+            remove_follows_pair(&mut *conn, (workflow_id, admin), u, v).await?;
         }
     }
 
@@ -764,7 +803,7 @@ pub async fn add_step_as(
     let rewire = if !chain.is_empty() && position > 0 && position < chain.len() {
         let (prev, next) = (chain[position - 1], chain[position]);
         if !pair_executed_elsewhere(&mut *conn, workflow_id, prev, next).await? {
-            remove_follows_pair(&mut *conn, prev, next).await?;
+            remove_follows_pair(&mut *conn, (workflow_id, admin), prev, next).await?;
         }
         Some((prev, next))
     } else {

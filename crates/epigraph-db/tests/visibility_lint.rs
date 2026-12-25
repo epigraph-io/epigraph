@@ -3978,6 +3978,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "remove_plan_step_link_conn",
+        "WRITE through migration 482's SECURITY DEFINER `epigraph_remove_plan_step_link`: the `step_follows` link a mid-chain `add_step` takes out. The definer re-checks the session principal's live workflow authority; it returns only how many links it removed.",
+    ),
+    (
+        "edge.rs",
         "create_plan_claim_link_signed_conn",
         "WRITE PATH. A workflow edit's chain link: the ordinary signed INSERT, or 482's definer where the source claim's group is not the session's. Its one read asks only whether the target is public, to choose between them.",
     ),

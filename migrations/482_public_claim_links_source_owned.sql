@@ -51,9 +51,16 @@
 --      `claims:admin` arm), and it stamps the source claim's group. Both ends
 --      must be in the plan, and the source must be the plan's own: owned by
 --      the plan's group, or a workflow claim that only this workflow's
---      generations execute. Anything else is refused, nothing written; one
---      `workflows.plan_claim_link_write` audit row per edge. The generic link
---      tools never call it.
+--      generations execute. The relationships are a closed list. Anything else
+--      is refused, nothing written; one `workflows.plan_claim_link_write`
+--      audit row per edge. The generic link tools never call it.
+--   6. `epigraph_remove_plan_step_link`, its twin for the one link a workflow
+--      edit takes out: a step inserted between two others first removes the
+--      `step_follows` link between them, which is the group's of the first
+--      step. Same admission, same rule for the source, `step_follows` only,
+--      only a link its source claim's group owns, and never a pair another
+--      workflow row still executes; one `workflows.plan_step_link_remove`
+--      audit row per edge.
 --
 -- `writer_group_id` stays the author record and is no longer read for these
 -- edges, except in the case below.
@@ -80,8 +87,8 @@
 --     (120), so `epigraph-operator reown-workflow-edges` selects what it did.
 --   * Visibility: the rule decides only WHO owns a both-public edge. A group
 --     or co-owned meet and a declared edge (284, 450, 470) are untouched.
---   * Who may edit a workflow: the plan gate's arms are 435's, and taking a
---     link out of a plan stays the edge owner's act (115, 120).
+--   * Who may edit a workflow: the plan gate's arms are 435's. Outside item 6,
+--     retiring a link is its owner's act (115, 120).
 --   * A privileged (maintenance) session: it passes the guard as it passes the
 --     policy, and the edge it writes is still the source claim's team's.
 --
@@ -91,11 +98,13 @@
 --
 -- Order: migrate, then the binary. A binary built with 482 calls the new
 -- functions when it applies or reverts a privatization plan and when a workflow
--- edit links from a claim its caller does not write; those acts fail without
--- them (nothing is written). A binary built before 482 keeps working on
--- a 482 database, but answers `LNK01` with a generic error, and a document
--- ingest that links from another team's public claim fails as a whole instead
--- of leaving out that link and naming it.
+-- edit writes or removes a link from a claim its caller does not write; those
+-- acts fail without them (nothing is written). A binary built before 482 keeps
+-- working on a 482 database, but answers `LNK01` with a generic error; a
+-- document ingest that links from another team's public claim fails as a whole
+-- instead of leaving out that link and naming it; and a step edit that would
+-- use the new functions (a `claims:admin` one on a team's public plan) is
+-- refused until the binary is replaced.
 --
 -- Undo (roll the binary back first): `docs/runbooks/482-undo.sql`, before
 -- `455-undo.sql` and `413-undo.sql`.
@@ -602,20 +611,25 @@ BEGIN
     PERFORM public.epigraph_require_agent_scope(v_principal, v_owner, 'edge_write');
 
     -- SHAPE: what the workflow tools write, a chain link (no properties) or an
-    -- extraction's cross-reference (`rationale` / `strength`), which is never
-    -- one of the two relationships an ingest refuses.
+    -- extraction's cross-reference (`rationale` / `strength`) in one of the
+    -- claim -> claim relationships below, in the spelling a writer stores.
     IF p_source IS NULL OR p_target IS NULL OR p_source = p_target
        OR p_id IS NULL OR p_created_at IS NULL OR p_any_state IS NULL
-       OR COALESCE(pg_catalog.btrim(p_relationship), '') = ''
-       OR pg_catalog.lower(pg_catalog.btrim(p_relationship)) IN ('supersedes', 'corroborated')
+       OR p_relationship IS NULL
+       OR p_relationship NOT IN (
+              'decomposes_to', 'step_follows', 'phase_follows',
+              'supports', 'contradicts', 'refutes', 'corroborates', 'elaborates',
+              'generalizes', 'specializes', 'refines', 'qualifies', 'cites', 'relates_to')
        OR p_properties IS NULL
        OR pg_catalog.jsonb_typeof(p_properties) <> 'object'
        OR EXISTS (SELECT 1 FROM pg_catalog.jsonb_object_keys(p_properties) k
                    WHERE k NOT IN ('rationale', 'strength'))
        OR pg_catalog.num_nulls(p_digest, p_signature, p_signer) NOT IN (0, 3) THEN
         RAISE EXCEPTION 'WFO08: a link between two claims of a plan takes two different claims, a '
-                        'relationship an ingest may name, properties keyed only rationale and '
-                        'strength, an id, a creation time and the whole attestation or none; '
+                        'chain or claim-to-claim relationship (decomposes_to, step_follows, '
+                        'phase_follows, supports, contradicts, refutes, corroborates, elaborates, '
+                        'generalizes, specializes, refines, qualifies, cites, relates_to), '
+                        'properties keyed only rationale and strength, an id, a creation time and the whole attestation or none; '
                         'nothing was written'
             USING ERRCODE = '22023';
     END IF;
@@ -635,10 +649,11 @@ BEGIN
     END IF;
 
     -- THE PLAN'S OWN source claim: one the plan's group owns, or a step, phase
-    -- or thesis that only this workflow's generations execute (its id is
-    -- derived from the workflow's name, so an earlier generation, or an admin
-    -- who added it, may have left it in another group). Naming another team's
-    -- claim in a plan does not open links from it.
+    -- or thesis that only this workflow's generations execute, in or out of
+    -- force, by an edge this session did not write itself (its id is derived
+    -- from the workflow's name, so an earlier generation, or an admin who added
+    -- it, may have left it in another group). Naming another team's claim in a
+    -- plan does not open links from it.
     SELECT public.epigraph_edge_claim_source_owner('claim', 'claim', c.owner_group_id),
            c.owner_group_id = v_owner
            OR ((COALESCE(c.labels && ARRAY['workflow_step', 'workflow_thesis']::text[], false)
@@ -648,7 +663,12 @@ BEGIN
                                 WHERE x.target_id = c.id AND x.target_type = 'claim'
                                   AND x.source_type = 'workflow'
                                   AND x.relationship = 'executes'
-                                  AND xw.canonical_name IS DISTINCT FROM v_name))
+                                  AND xw.canonical_name IS DISTINCT FROM v_name)
+               AND EXISTS (SELECT 1 FROM public.edges x
+                            WHERE x.target_id = c.id AND x.target_type = 'claim'
+                              AND x.source_type = 'workflow' AND x.relationship = 'executes'
+                              AND x.writer_group_id
+                                  IS DISTINCT FROM public.epigraph_writer_group()))
       INTO v_group, v_own
       FROM public.claims c WHERE c.id = p_source;
     IF v_group IS NULL THEN
@@ -720,6 +740,197 @@ REVOKE EXECUTE ON FUNCTION public.epigraph_add_plan_claim_link(
     FROM PUBLIC;
 
 -- ===================================================================
+-- 5b. ITS TWIN: epigraph_remove_plan_step_link
+-- ===================================================================
+-- The step editor's removal of the `step_follows` link(s) `p_source ->
+-- p_target`, for a caller the plan gate admits who does not write the group
+-- that owns them. Returns how many it removed. A link some other group owns
+-- (written before 482, or before its source claim moved) is left where it is,
+-- and the caller reads that from the count.
+CREATE OR REPLACE FUNCTION public.epigraph_remove_plan_step_link(
+    p_workflow     uuid,
+    p_source       uuid,
+    p_target       uuid,
+    p_admin_client uuid,
+    p_admin_jti    uuid)
+RETURNS bigint
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_principal  uuid := public.epigraph_principal_id();
+    v_writable   uuid[] := COALESCE(public.epigraph_writable_groups(), ARRAY[]::uuid[]);
+    v_owner      uuid;
+    v_name       text;
+    v_arm        text;
+    v_ends       bigint;
+    v_live       bigint;
+    v_group      uuid;
+    v_own        boolean;
+    v_edge       uuid;
+    v_sources    uuid[];
+    v_removed    bigint := 0;
+BEGIN
+    IF public.epigraph_is_elevated() THEN
+        RAISE EXCEPTION 'WFO01: an elevated session writes no workflow row'
+            USING ERRCODE = '42501';
+    END IF;
+
+    -- ADMISSION FIRST: live workflow authority over the row, 435's two arms.
+    SELECT w.owner_group_id, w.canonical_name INTO v_owner, v_name
+      FROM public.workflows w WHERE w.id = p_workflow;
+    IF FOUND AND v_principal IS NOT NULL THEN
+        IF COALESCE(v_owner = ANY (public.epigraph_writable_groups()), false)
+           AND EXISTS (SELECT 1 FROM public.epigraph_live_memberships(v_principal) m
+                        WHERE m.group_id = v_owner AND m.role IN ('writer', 'admin')) THEN
+            v_arm := 'owner_group_writer';
+        ELSIF p_admin_client IS NOT NULL
+           AND EXISTS (SELECT 1 FROM public.oauth_clients c
+                        WHERE c.id = p_admin_client
+                          AND c.agent_id = v_principal
+                          AND c.status = 'active'
+                          AND 'claims:admin' = ANY (c.granted_scopes)) THEN
+            v_arm := 'admin';
+        END IF;
+    END IF;
+    IF v_arm IS NULL THEN
+        RAISE EXCEPTION 'WFO07: this session holds no live workflow authority over workflow % '
+                        '(a writer of its owner group, or a live claims:admin grant); '
+                        'nothing was written', p_workflow
+            USING ERRCODE = '42501';
+    END IF;
+    PERFORM public.epigraph_require_agent_scope(v_principal, v_owner, 'edge_write');
+
+    -- MEMBERSHIP: two public claims this plan executes, or did (a step put back
+    -- after its removal takes its old links out first), at least one of them now.
+    SELECT pg_catalog.count(DISTINCT c.id),
+           pg_catalog.count(DISTINCT c.id)
+               FILTER (WHERE e.valid_to IS NULL OR e.valid_to > pg_catalog.now())
+      INTO v_ends, v_live
+      FROM public.claims c
+      JOIN public.edges e ON e.target_id = c.id AND e.target_type = 'claim'
+                         AND e.source_id = p_workflow AND e.source_type = 'workflow'
+                         AND e.relationship = 'executes'
+     WHERE c.id IN (p_source, p_target) AND c.visibility::text = 'public';
+    IF v_ends <> 2 OR v_live = 0 THEN
+        RAISE EXCEPTION 'WFO08: a claim named is not a public claim in the plan of workflow %, so '
+                        'the link is not this function''s; nothing was removed', p_workflow
+            USING ERRCODE = '22023';
+    END IF;
+    -- A pair another workflow row executes, in or out of force, is that row's
+    -- chain too: its link stays.
+    IF EXISTS (SELECT 1 FROM public.edges a
+                 JOIN public.edges b ON b.source_id = a.source_id AND b.source_type = 'workflow'
+                                    AND b.relationship = 'executes' AND b.target_id = p_target
+                                    AND b.target_type = 'claim'
+                WHERE a.source_type = 'workflow' AND a.relationship = 'executes'
+                  AND a.target_id = p_source AND a.target_type = 'claim'
+                  AND a.source_id <> p_workflow) THEN
+        RAISE EXCEPTION 'WFO08: another workflow row executes both claims, so the link between '
+                        'them stays; nothing was removed'
+            USING ERRCODE = '22023';
+    END IF;
+
+    -- THE PLAN'S OWN source claim, by the rule of the function above.
+    SELECT public.epigraph_edge_claim_source_owner('claim', 'claim', c.owner_group_id),
+           c.owner_group_id = v_owner
+           OR ((COALESCE(c.labels && ARRAY['workflow_step', 'workflow_thesis']::text[], false)
+                OR COALESCE(c.properties->>'kind' IN ('workflow_step', 'workflow_thesis'), false))
+               AND NOT EXISTS (SELECT 1 FROM public.edges x
+                                 JOIN public.workflows xw ON xw.id = x.source_id
+                                WHERE x.target_id = c.id AND x.target_type = 'claim'
+                                  AND x.source_type = 'workflow'
+                                  AND x.relationship = 'executes'
+                                  AND xw.canonical_name IS DISTINCT FROM v_name)
+               AND EXISTS (SELECT 1 FROM public.edges x
+                            WHERE x.target_id = c.id AND x.target_type = 'claim'
+                              AND x.source_type = 'workflow' AND x.relationship = 'executes'
+                              AND x.writer_group_id
+                                  IS DISTINCT FROM public.epigraph_writer_group()))
+      INTO v_group, v_own
+      FROM public.claims c WHERE c.id = p_source;
+    IF v_group IS NULL THEN
+        RAISE EXCEPTION 'WFO08: the source claim has no team, so its link is its writer''s; '
+                        'nothing was removed'
+            USING ERRCODE = '22023';
+    END IF;
+    IF v_own IS NOT TRUE THEN
+        RAISE EXCEPTION 'LNK01: a link from a public claim is removed by the team or person that owns '
+                        'that claim, and this session does not write for the source claim''s owner; '
+                        'nothing was removed'
+            USING ERRCODE = '42501';
+    END IF;
+
+    FOR v_edge IN
+        SELECT e.id FROM public.edges e
+         WHERE e.source_id = p_source AND e.source_type = 'claim'
+           AND e.target_id = p_target AND e.target_type = 'claim'
+           AND e.relationship = 'step_follows' AND e.visibility::text = 'public'
+           AND e.owner_group_id = v_group
+         ORDER BY e.id FOR UPDATE
+    LOOP
+        -- The edge-keyed belief rows, as the edge's owner withdraws them
+        -- (120, 439's `epigraph_record_cascade_deferral`, which admits only
+        -- that owner): the session's own go now, every other writer's go to
+        -- the maintenance replay, named by one deferral recorded first.
+        IF EXISTS (SELECT 1 FROM public.mass_functions f
+                    WHERE f.slot_kind = 'edge' AND f.slot_id = v_edge) THEN
+            v_sources := ARRAY(SELECT DISTINCT f.claim_id FROM public.mass_functions f
+                                WHERE f.slot_kind = 'edge' AND f.slot_id = v_edge
+                                  AND f.owner_group_id = ANY (v_writable)
+                                ORDER BY f.claim_id);
+            INSERT INTO public.security_events (event_type, agent_id, success, details)
+            VALUES ('cascade.deferred', v_principal, false,
+                    pg_catalog.jsonb_build_object(
+                        'cause', 'edge_retract',
+                        'trigger', pg_catalog.jsonb_build_object(
+                                       'agent_id', v_principal, 'oauth', NULL,
+                                       'subject_id', v_edge, 'object_id', NULL)
+                                   || CASE WHEN pg_catalog.cardinality(v_sources) > 0
+                                           THEN pg_catalog.jsonb_build_object(
+                                                    'sources', pg_catalog.to_jsonb(v_sources))
+                                           ELSE '{}'::jsonb END,
+                        'migration', 117,
+                        'reason', 'a workflow edit removed the step link; any other writer''s BBAs '
+                                  'keyed on it are removed, and the affected beliefs re-derived, '
+                                  'by the maintenance replay (operator decision D1)',
+                        'session_user', session_user::text,
+                        'recorded_by', 'epigraph_remove_plan_step_link'));
+            DELETE FROM public.mass_functions f
+             WHERE f.slot_kind = 'edge' AND f.slot_id = v_edge
+               AND f.owner_group_id = ANY (v_writable) AND f.retracted_at IS NULL;
+        END IF;
+        DELETE FROM public.edges e WHERE e.id = v_edge;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'WFO09: the step link was not removed; nothing was changed. Is this '
+                            'function owned by epigraph_maintenance?'
+                USING ERRCODE = '42501';
+        END IF;
+        v_removed := v_removed + 1;
+        INSERT INTO public.security_events (event_type, agent_id, success, details, correlation_id)
+        VALUES (
+            'workflows.plan_step_link_remove',
+            v_principal,
+            true,
+            pg_catalog.jsonb_build_object(
+                'arm',             v_arm,
+                'acting_agent',    v_principal,
+                'workflow_id',     p_workflow,
+                'owner_group',     v_owner,
+                'edge_id',         v_edge,
+                'edge_owner',      v_group,
+                'source_claim_id', p_source,
+                'target_claim_id', p_target,
+                'relationship',    'step_follows',
+                'client_id',       CASE WHEN v_arm = 'admin' THEN p_admin_client END,
+                'token_jti',       CASE WHEN v_arm = 'admin' THEN p_admin_jti END),
+            CASE WHEN v_arm = 'admin' THEN pg_catalog.left(p_admin_jti::text, 64) END);
+    END LOOP;
+    RETURN v_removed;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_remove_plan_step_link(uuid, uuid, uuid, uuid, uuid)
+    FROM PUBLIC;
+
+-- ===================================================================
 -- 6. OWNERSHIP AND GRANTS (CREATE OR REPLACE keeps them; re-asserted)
 -- ===================================================================
 DO $$ BEGIN
@@ -734,6 +945,8 @@ DO $$ BEGIN
         EXECUTE 'ALTER FUNCTION public.epigraph_add_plan_claim_link(uuid, uuid, uuid, text, '
                 'jsonb, uuid, timestamptz, bytea, bytea, uuid, uuid, uuid, boolean) '
                 'OWNER TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_remove_plan_step_link(uuid, uuid, uuid, uuid, '
+                'uuid) OWNER TO epigraph_maintenance';
     ELSE
         RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 482 bodies stay '
                      'owned by the migration runner. Run `epigraph-tenancy-backfill verify` '
@@ -745,5 +958,7 @@ DO $$ BEGIN
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_add_plan_claim_link(uuid, uuid, uuid, '
                 'text, jsonb, uuid, timestamptz, bytea, bytea, uuid, uuid, uuid, boolean) '
                 'TO epigraph_app';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_remove_plan_step_link(uuid, uuid, uuid, '
+                'uuid, uuid) TO epigraph_app';
     END IF;
 END $$;

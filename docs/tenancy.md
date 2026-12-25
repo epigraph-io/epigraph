@@ -2291,7 +2291,8 @@ team, so there the writer's group owns the link, as below. Edges written before
 482 keep the owner they have, and so does a link whose source claim later moves
 to another owner. Batch writers report the refusal instead of failing: a document
 ingest writes everything else and lists the link under `refused_source_links`,
-and a promoted match candidate that is refused stays `pending`. 
+and a promoted match candidate that is refused stays `pending`.
+
 A workflow edit (`add_step`, a new generation) links the plan's own claims to
 each other, and who may edit a plan is the workflow gate's to say (435: a writer
 of the plan's owner group, or the audited `claims:admin` arm). Where that caller
@@ -2299,9 +2300,23 @@ does not write for the source claim, the link goes through 482's
 `epigraph_add_plan_claim_link`, as the `executes` edge goes through 414's
 definer: it re-checks the live authority, takes only two claims in force in that
 plan whose source is the plan's own (owned by the plan's group, or a step, phase
-or thesis no other workflow executes), stamps the source claim's group and
-records the act in `security_events` (`workflows.plan_claim_link_write`). No link
-tool or route calls it. Retiring such a link stays its owner's act.
+or thesis no other workflow executes and somebody besides the caller put in the
+plan), writes only a chain, hierarchy or claim-to-claim relationship from its
+list, stamps the source claim's group and records the act in `security_events`
+(`workflows.plan_claim_link_write`).
+
+A step inserted between two others also takes out the `step_follows` link it
+replaces. Where the caller does not write for that link's group, 482's
+`epigraph_remove_plan_step_link` removes it on the same authority and the same
+source rule: only `step_follows`, only between two claims that plan has executed
+of which one is in force, only while no other workflow (an older generation
+included) executes both, and only a link its source claim's group owns. It
+withdraws the belief rows keyed on the link and records
+`workflows.plan_step_link_remove`. A link another group owns, such as one written
+before 482 or before its source claim moved, is left: the insert is refused with
+nothing written, and the message says who can remove it. Appending the step still
+works. No link tool or route calls either function; retiring such a link any
+other way stays its owner's act.
 
 **An edge with a workflow end: its source end's group (413).**
 
