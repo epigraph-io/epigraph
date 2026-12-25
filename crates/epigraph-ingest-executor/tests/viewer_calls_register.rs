@@ -120,7 +120,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     //   boolean), viewed `ClaimRepository::tenancy_of_conn` (handed the
     //   caller's viewer through the `Some(viewer)` binding of `caller`), and
     //   write `create_plan_members_by_definer_signed_conn` (the definer
-    //   re-checks the caller's authority).
+    //   re-checks the caller's authority);
+    // * a link out of a reused claim (migration 482): authority
+    //   `link_sources_not_written` (which of the plan's claims the stamp does
+    //   not write for, ids only), and write `create_plan_claim_link_signed_conn`
+    //   (its definer re-checks the caller's authority).
     (
         "workflow.rs",
         "execute_plan",
@@ -134,7 +138,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
+            "EdgeRepository::create_plan_claim_link_signed_conn",
             "EdgeRepository::create_plan_members_by_definer_signed_conn",
+            "EdgeRepository::link_sources_not_written",
             "GroupMembershipRepository::session_admits_group_write_conn",
             "SystemAgentRepository::registered_agent_ids",
             "WorkflowRepository::find_root_by_canonical",
