@@ -65,8 +65,8 @@ pub struct ClaimIdPrefixRepository;
 
 /// The record kinds an id prefix resolves for (backlog `16f30831`, K9): the
 /// kinds stored today under a tenancy of their own. Questions, observations,
-/// requests and bundles join when their tables land, and source artifacts when
-/// theirs carries an owner group and row security.
+/// requests and bundles join when their tables land; source artifacts are out
+/// of scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdPrefixKind {
     Claim,
