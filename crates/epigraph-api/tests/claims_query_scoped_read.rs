@@ -106,6 +106,7 @@ fn base_params() -> ClaimQueryParams {
         evidence_type: None,
         theme_id: None,
         include_links: None,
+        links_across_pages: None,
         after: None,
     }
 }
@@ -610,6 +611,7 @@ async fn a_themes_claims_come_in_date_order_with_the_links_among_them(pool: PgPo
         ClaimQueryParams {
             theme_id: Some(theme),
             include_links: Some(true),
+            links_across_pages: None,
             sort_by: Some("created_at".to_string()),
             sort_order: Some("asc".to_string()),
             ..base_params()
@@ -652,6 +654,7 @@ async fn a_themes_claims_come_in_date_order_with_the_links_among_them(pool: PgPo
         ClaimQueryParams {
             theme_id: Some(theme),
             include_links: Some(true),
+            links_across_pages: None,
             sort_by: Some("created_at".to_string()),
             sort_order: Some("asc".to_string()),
             ..base_params()
@@ -696,6 +699,7 @@ async fn a_themes_claims_come_in_date_order_with_the_links_among_them(pool: PgPo
         ClaimQueryParams {
             theme_id: Some(Uuid::new_v4()),
             include_links: Some(true),
+            links_across_pages: None,
             ..base_params()
         },
     )
