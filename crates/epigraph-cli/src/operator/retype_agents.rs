@@ -31,11 +31,14 @@
 //!
 //! # What the type decides
 //!
-//! A registration accepts a non-human parent, and a `'human'` one only when it
-//! is a legacy fleet identity (migration 180). A retyped agent stays an
-//! accepted parent; what ends is recording a legacy succession FROM it, which
-//! asks for the `'human'` default itself. The dry run marks those agents
-//! `LEGACY-PARENT`: record their successions first.
+//! A registration accepts a parent typed `'human'` only when it is a legacy
+//! fleet identity (migration 180), and any other parent only when its key is
+//! derived or its properties name an `llm_model` (migration 459). A legacy
+//! fleet identity with no `llm_model` would therefore stop being an accepted
+//! parent, and is refused. One that has it stays accepted; what ends is
+//! recording a legacy succession FROM it, which asks for the `'human'` default
+//! itself. The dry run marks those agents `LEGACY-PARENT`: record their
+//! successions first.
 
 use super::client_scope::Operator;
 use super::manifest::Writer;
@@ -123,13 +126,23 @@ pub struct Agent {
     pub created_at: DateTime<Utc>,
     /// Migration 180's rule: a legacy succession may be recorded from it.
     pub legacy_parent: bool,
+    /// `properties` names the model: what a registration asks of a parent that
+    /// is not typed `'human'`.
+    pub has_llm_model: bool,
     /// What on record says this is a person.
     pub person: Option<String>,
+}
+
+impl Agent {
+    fn name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or("")
+    }
 }
 
 const COLUMNS: &str = "a.id, a.display_name::text AS display_name, \
      a.agent_type::text AS agent_type, a.key_kind::text AS key_kind, a.created_at, \
      public.epigraph_is_legacy_fleet_parent(a.id) AS legacy_parent, \
+     COALESCE(a.properties ? 'llm_model', false) AS has_llm_model, \
      CASE \
        WHEN EXISTS (SELECT 1 FROM public.human_operators h WHERE h.agent_id = a.id) \
          THEN 'a registered human operator' \
@@ -322,7 +335,16 @@ pub async fn run(
                 format!("typed {:?}; only a \"human\" row is retyped", a.agent_type),
             ));
         } else if let Some(why) = &a.person {
-            refused.push((*id, format!("{why}, so it stays \"human\"")));
+            refused.push((*id, format!("{:?}\t{why}, so it stays \"human\"", a.name())));
+        } else if a.legacy_parent && !a.has_llm_model {
+            refused.push((
+                *id,
+                format!(
+                    "{:?}\ta legacy fleet parent with no llm_model: once retyped, no \
+                     registration could name it as its parent",
+                    a.name()
+                ),
+            ));
         } else {
             changed.push(a);
         }
@@ -416,7 +438,7 @@ pub fn describe(o: &Outcome) -> Vec<String> {
         out.push(format!(
             "AGENT\t{}\t{:?}\tkey_kind={}\tcreated={}\ttype {HUMAN} -> {to}{}",
             a.id,
-            a.display_name.as_deref().unwrap_or(""),
+            a.name(),
             a.key_kind,
             a.created_at.to_rfc3339(),
             if a.legacy_parent {

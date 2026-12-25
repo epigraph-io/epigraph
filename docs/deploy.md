@@ -2540,7 +2540,8 @@ row written before they did, `retype-agents` stores it:
    typed anything but `human`; the run then writes nothing (exit 3). Read every
    `AGENT` line. For one marked `LEGACY-PARENT`, record its legacy successions
    first (`epigraph_record_legacy_succession`): that asks for the `human`
-   default.
+   default. A legacy parent whose properties name no `llm_model` is refused,
+   because no later registration could name it as its parent.
 3. `umask 077`, then the same with
    `--apply --confirm-count <N> --confirm-plan <digest> --manifest-out <new file>`,
    both values from the dry run. One transaction, one `agent.types_changed`

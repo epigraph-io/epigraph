@@ -419,6 +419,19 @@ async fn a_link_refuses_its_operator_and_marks_a_legacy_parent(pool: PgPool) {
         .expect("the rule");
     assert!(is_parent, "PREMISE: a legacy fleet parent");
 
+    // With no model on record it could not be named as a parent afterwards.
+    b.retype(&[fleet], "llm", &[]).expect(
+        3,
+        &[
+            &format!("REFUSED\t{fleet}\t\"fleet\"\t"),
+            "a legacy fleet parent with no llm_model",
+        ],
+    );
+    sqlx::query("UPDATE agents SET properties = '{\"llm_model\": \"m\"}' WHERE id = $1")
+        .bind(fleet)
+        .execute(&pool)
+        .await
+        .expect("name the model");
     b.retype(&[fleet], "llm", &[]).expect(
         0,
         &["(1 LEGACY-PARENT)", "\tLEGACY-PARENT", "record it first"],
