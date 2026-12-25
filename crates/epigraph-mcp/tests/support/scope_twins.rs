@@ -21,7 +21,7 @@ pub enum Http {
     /// these for its other acts.
     ForAct(&'static str, &'static [&'static str]),
     /// The route names no scope: any signed-in caller, whose own visibility
-    /// filters what it reads. The tool may then ask for a `:read` scope only.
+    /// filters what it reads. The tool then asks for `claims:read`.
     SignedIn,
 }
 
@@ -134,7 +134,7 @@ pub const TWINS: &[Twin] = &[
     same("countersign_authorship", "POST /api/v1/papers/:id/authors/countersign", WRITE),
     same("create_frame", "POST /api/v1/frames", WRITE),
     same("create_perspective", "POST /api/v1/perspectives", WRITE),
-    same("decide_match_candidate", "POST /api/v1/match_candidates/:id/decide", WRITE),
+    same("decide_match_candidate", "POST /api/v1/match_candidates/:id/decide", Http::ForAct("claims:write", &["claims:admin"])),
     same("delete_step", "POST /api/v1/workflows/steps/delete", WRITE),
     same("deprecate_workflow", "DELETE /api/v1/workflows/:id", WRITE),
     same("docket_put_dossier", "PUT /api/v1/rulings/docket/:item_id/dossier", WRITE),

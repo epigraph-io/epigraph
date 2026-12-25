@@ -44,7 +44,7 @@ fn agrees(twin: &Twin, scope: &str) -> bool {
         (Tool::Set(exactly, _), _) => scope == exactly,
         (Tool::AsRoute, Http::AnyOf(accepted)) => accepted.contains(&scope),
         (Tool::AsRoute, Http::ForAct(this, _)) => scope == this,
-        (Tool::AsRoute, Http::SignedIn) => scope.ends_with(":read"),
+        (Tool::AsRoute, Http::SignedIn) => scope == "claims:read",
     }
 }
 
@@ -216,6 +216,17 @@ fn agent(scopes: &[&str]) -> epigraph_auth::AuthContext {
 /// tools, which that set never covered.
 #[test]
 fn a_provisioned_agent_reaches_every_tool_it_reached_before() {
+    // A tool whose route asks for no scope stays at claims:read exactly.
+    for twin in TWINS.iter().filter(|t| t.http == Http::SignedIn) {
+        let wrong = violations(&damaged(twin.tool, Some("agents:read")));
+        assert!(
+            wrong
+                .iter()
+                .any(|w| w.starts_with(&format!("{} asks for agents:read", twin.tool))),
+            "{} at agents:read must be a violation: {wrong:?}",
+            twin.tool
+        );
+    }
     let provisioned = agent(epigraph_core::canonical_scopes::AGENT_PROVISION_SCOPES);
     let mut refused = BTreeSet::new();
     for (tool, scope) in SCOPE_MAP {
