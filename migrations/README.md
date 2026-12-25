@@ -7897,7 +7897,7 @@ the commit that closes it. No block is open.
 - **486**: `public_restatement_log` (backlog 8c1cd095, first step). NEW table
   `public_restatement_log`: one row per `decomposes_to` or `derived_from` link written between two
   claims of which exactly one is public (ids, owners, which end is the group's, the session
-  principal, the login role; never content). Filled by NEW definer
+  principal, the login role, the client's `application_name`; never content). Filled by NEW definer
   `epigraph_edges_record_public_restatement()` on two AFTER ROW triggers on `edges`,
   `edges_record_public_restatement` (INSERT) and `edges_record_public_restatement_repoint` (an
   UPDATE that moves an end or changes the type). It refuses nothing: a record that fails is dropped

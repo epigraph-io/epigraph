@@ -117,6 +117,10 @@ async fn link(pool: &PgPool, writer: Uuid, source: Uuid, relationship: &str, tar
     let relationship = relationship.to_string();
     fixture::as_role(pool, "epigraph_app", |mut conn| async move {
         stamp(&mut conn, &p, writer).await;
+        sqlx::query("SELECT set_config('application_name', 'writer-486', false)")
+            .execute(&mut *conn)
+            .await
+            .expect("name the client");
         let id = EdgeRepository::create(
             &mut *conn,
             source,
@@ -147,12 +151,14 @@ struct Row {
     public_owner_group_id: Uuid,
     writer_agent: Option<Uuid>,
     db_role: String,
+    application_name: Option<String>,
 }
 
 async fn log(pool: &PgPool) -> Vec<Row> {
     sqlx::query_as(
         "SELECT operation, edge_id, relationship, source_claim, target_claim, private_end, \
-                private_owner_group_id, public_owner_group_id, writer_agent, db_role \
+                private_owner_group_id, public_owner_group_id, writer_agent, db_role, \
+                application_name \
            FROM public_restatement_log ORDER BY recorded_at, id",
     )
     .fetch_all(pool)
@@ -232,6 +238,7 @@ async fn a_link_between_a_public_claim_and_a_groups_claim_is_recorded(pool: PgPo
             public_owner_group_id: w.public_owner,
             writer_agent: Some(w.a),
             db_role: "epigraph_app".into(),
+            application_name: Some("writer-486".into()),
         };
         assert_eq!(row, expected);
     }
@@ -279,6 +286,105 @@ async fn other_links_are_not_recorded(pool: PgPool) {
     // CALIBRATION: the same helper, on a pair that is recorded.
     insert(&pool, w.public, "derived_from", w.private).await;
     assert_eq!(log(&pool).await.len(), 1);
+}
+
+/// The claims' owners and their standing do not matter, only their audience: a
+/// public and a group claim of one owner, and two retired claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_owner_and_retired_claims_are_recorded_too(pool: PgPool) {
+    let w = world(&pool).await;
+    let public_of_g = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, 'g''s public one', $2, 0.8, $3, true, 'public', $4)",
+    )
+    .bind(public_of_g)
+    .bind(vec![7u8; 32])
+    .bind(w.a)
+    .bind(w.g)
+    .execute(&pool)
+    .await
+    .expect("a public claim of the group's");
+    insert(&pool, public_of_g, "derived_from", w.private).await;
+    let rows = log(&pool).await;
+    assert_eq!(rows.len(), 1, "one owner: {rows:?}");
+    assert_eq!(
+        (
+            rows[0].private_owner_group_id,
+            rows[0].public_owner_group_id
+        ),
+        (w.g, w.g)
+    );
+
+    let retired = sqlx::query("UPDATE claims SET is_current = false WHERE id = ANY($1)")
+        .bind(vec![w.public2, w.private2])
+        .execute(&pool)
+        .await
+        .expect("retire both");
+    assert_eq!(retired.rows_affected(), 2, "CALIBRATION");
+    insert(&pool, w.public2, "derived_from", w.private2).await;
+    assert_eq!(log(&pool).await.len(), 2, "retired claims");
+}
+
+/// Each way a re-point makes a mixed restatement link: the source moves, the
+/// type changes, and several edges move in one statement. Several links written
+/// in one statement leave a row each as well.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_repoint_and_every_row_of_a_statement_is_recorded(pool: PgPool) {
+    let w = world(&pool).await;
+    let ops = |rows: Vec<Row>| -> Vec<(String, Uuid, String)> {
+        let mut v: Vec<_> = rows
+            .into_iter()
+            .map(|r| (r.operation, r.edge_id, r.private_end))
+            .collect();
+        v.sort();
+        v
+    };
+
+    let source = insert(&pool, w.public, "derived_from", w.public2).await;
+    sqlx::query("UPDATE edges SET source_id = $2 WHERE id = $1")
+        .bind(source)
+        .bind(w.private)
+        .execute(&pool)
+        .await
+        .expect("move the source");
+    let mut expected = vec![("repoint".to_string(), source, "source".to_string())];
+    assert_eq!(ops(log(&pool).await), expected, "the source moved");
+
+    let typed = insert(&pool, w.public, "supports", w.private).await;
+    assert_eq!(log(&pool).await.len(), 1, "CALIBRATION: supports");
+    sqlx::query("UPDATE edges SET relationship = 'derived_from' WHERE id = $1")
+        .bind(typed)
+        .execute(&pool)
+        .await
+        .expect("change the type");
+    expected.push(("repoint".into(), typed, "target".into()));
+    expected.sort();
+    assert_eq!(ops(log(&pool).await), expected, "the type changed");
+
+    let pair: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         SELECT s, 'claim', $2, 'claim', 'derived_from' FROM unnest($1::uuid[]) s RETURNING id",
+    )
+    .bind(vec![w.public, w.public2])
+    .bind(w.private2)
+    .fetch_all(&pool)
+    .await
+    .expect("two links in one statement");
+    expected.extend(pair.iter().map(|e| ("insert".into(), *e, "target".into())));
+    expected.sort();
+    assert_eq!(ops(log(&pool).await), expected, "two inserted");
+
+    sqlx::query("UPDATE edges SET target_id = $2 WHERE id = ANY($1)")
+        .bind(&pair)
+        .bind(w.private)
+        .execute(&pool)
+        .await
+        .expect("two re-pointed in one statement");
+    expected.extend(pair.iter().map(|e| ("repoint".into(), *e, "target".into())));
+    expected.sort();
+    assert_eq!(ops(log(&pool).await), expected, "two re-pointed");
 }
 
 /// Moving an end writes a new link; anything else about an edge does not, and

@@ -5,7 +5,9 @@
 --   * `public_restatement_log`: one row per restatement link (`decomposes_to`
 --     or `derived_from`, in any letter case) written between two claims of
 --     which exactly one is public. It holds ids, the link's type, which end is
---     the group's, the two owners and who wrote it. Never content.
+--     the group's, the two owners, and who wrote it: the session principal, the
+--     login role and `application_name`, a free text the client sets. Never
+--     content.
 --   * `epigraph_edges_record_public_restatement()` and two AFTER ROW triggers
 --     on `edges` that fill it: one on INSERT, one on an UPDATE that moves an
 --     end or changes the type (a re-point writes a new link too).
@@ -100,6 +102,9 @@ COMMENT ON TABLE public.public_restatement_log IS
     'No foreign key: a row outlives its link.';
 COMMENT ON COLUMN public.public_restatement_log.writer_agent IS
     'The session principal (epigraph_principal_id()); NULL on an unstamped session.';
+COMMENT ON COLUMN public.public_restatement_log.application_name IS
+    'The session''s application_name: free text chosen by the client, so a hint, not an identity. '
+    'NULL when empty.';
 COMMENT ON COLUMN public.public_restatement_log.db_role IS
     'The login role (session_user), which tells the application''s writes from maintenance ones.';
 

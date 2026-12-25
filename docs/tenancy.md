@@ -2735,7 +2735,8 @@ follow-up plan is previewed. If the rescan **cannot complete**, the plan is stil
 **The restatement log.** Since migration 486 a `decomposes_to` or `derived_from`
 link written between two claims of which exactly one is public also leaves a row
 in `public_restatement_log`: ids, owners, which end is the group's, and who wrote
-it. It refuses nothing, and no route or tool reads it. It exists to measure which
+it (`writer_agent`, `db_role` and `application_name`, a free text the client
+sets). It refuses nothing, and no route or tool reads it. It exists to measure which
 writers make such links. Read it on the maintenance DSN:
 
 ```sql
