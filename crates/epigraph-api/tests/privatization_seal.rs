@@ -4977,6 +4977,112 @@ async fn a_seal_commit_does_not_count_another_groups_seal_as_done(pool: PgPool) 
             .expect_err("a claim sealed under another group's key is not done");
         assert_not_the_groups_seal(&err, foreign, kept, other_group);
         assert_eq!(ceremony_state(&pool).await, before, "something was written");
+
+        // What the answer says to do: a new plan without the claim.
+        if beside_an_open_claim {
+            let without = applied_seal_plan(&pool, &world, &[kept]).await;
+            seal_through_routes(&pool, &world, without, 1).await;
+            unseal_through_routes(&pool, &world, without, 1).await;
+        }
+    }
+}
+
+/// The other way out of that refusal: the group whose key holds the claim unseals it
+/// with its own plan, although it no longer owns it, and the owning group's plan then
+/// seals it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_its_former_group_unseals_can_be_sealed_by_its_new_one(pool: PgPool) {
+    let former = fx::World::seed(&pool).await;
+    let (old_plan, kept, moved) = two_sealed(&pool, &former).await;
+    let owner = fx::World::seed(&pool).await;
+    make_keyed(&pool, owner.target_group).await;
+    // The claim's author moves with it: a plan that costs an author their claim needs
+    // a second approver, which is not what this test is about.
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         SELECT $1, c.agent_id, ''::bytea, 0, 'writer' FROM claims c WHERE c.id = $2",
+    )
+    .bind(owner.target_group)
+    .bind(moved)
+    .execute(&pool)
+    .await
+    .expect("the author joins the owning group");
+    re_own(
+        &mut pool.acquire().await.expect("acquire"),
+        &[moved],
+        owner.target_group,
+    )
+    .await;
+    let plan = applied_seal_plan(&pool, &owner, &[moved]).await;
+    let manifest = fetch_seal_manifest(&pool, &owner, plan)
+        .await
+        .expect("seal manifest");
+    let err = post_seal_commit(&pool, &owner, plan, seal_body(&manifest).await)
+        .await
+        .map(|r| (r.committed, r.already_done))
+        .expect_err("still sealed under the former group's key");
+    assert_not_the_groups_seal(&err, moved, kept, former.target_group);
+
+    unseal_through_routes(&pool, &former, old_plan, 2).await;
+    seal_through_routes(&pool, &owner, plan, 1).await;
+    let holder: Uuid =
+        sqlx::query_scalar("SELECT group_id FROM claim_encryption WHERE claim_id = $1")
+            .bind(moved)
+            .fetch_one(&pool)
+            .await
+            .expect("sealed again");
+    assert_eq!(holder, owner.target_group);
+}
+
+/// Both commits look for another group's ciphertext after they hold the claims'
+/// locks: one that is being written when the commit arrives is waited for, and
+/// refuses it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_commit_sees_another_groups_seal_that_lands_while_it_waits(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "seals-meanwhile").await;
+    make_keyed(&pool, other_group).await;
+    for unseal in [false, true] {
+        let claim = seed_subject(&pool, &world, &format!("contended, unseal: {unseal}")).await;
+        let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+        let to_seal = fetch_seal_manifest(&pool, &world, plan)
+            .await
+            .expect("seal manifest");
+        if unseal {
+            seal_through_routes(&pool, &world, plan, 1).await;
+        }
+        let to_open = fetch_unseal_manifest(&pool, &world, plan).await;
+
+        let mut other = pool.begin().await.expect("begin");
+        for statement in [
+            "DELETE FROM claim_encryption WHERE claim_id = $1 AND group_id <> $2",
+            "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, \
+                                           encrypted_content) \
+             VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+        ] {
+            sqlx::query(statement)
+                .bind(claim)
+                .bind(other_group)
+                .execute(&mut *other)
+                .await
+                .expect("another group's seal, uncommitted");
+        }
+        let answer = if unseal {
+            let commit = post_unseal_commit(&pool, &world, plan, unseal_body(&to_open, false));
+            let commit = until_it_waits(&pool, commit).await;
+            other.commit().await.expect("the other seal commits first");
+            commit.await
+        } else {
+            let commit = post_seal_commit(&pool, &world, plan, seal_body(&to_seal).await);
+            let commit = until_it_waits(&pool, commit).await;
+            other.commit().await.expect("the other seal commits first");
+            commit.await
+        };
+        let err = answer
+            .map(|r| (r.committed, r.already_done))
+            .expect_err("sealed under another group's key by now");
+        assert_not_the_groups_seal(&err, claim, Uuid::nil(), other_group);
     }
 }
 

@@ -2856,7 +2856,15 @@ group; no more than one page is ever in that state.
 - **A claim under another group's key refuses the request.** A seal-commit and an
   unseal-commit that name one are a `409` that lists such claims and writes nothing.
   `already_done` therefore counts, for an unseal, only claims with no ciphertext, and
-  for a seal, only claims the target group had sealed.
+  for a seal, only claims the target group had sealed, at any epoch. The plan's
+  manifests keep serving such a claim and the client commits whole pages, so the plan
+  cannot be finished while it is there. Preview and apply a new seal plan for the same
+  group whose selection leaves the claim out, and run `seal` or `unseal` with that
+  plan: it takes over the claims of the old one. If the preview still lists the claim,
+  it was reached from another seed: a lower `closure.max_depth` drops one reached over
+  an edge, but a claim of the same revision lineage is always included. The other way out
+  is the group whose key holds the claim: a plain `unseal` with its own plan opens it, and
+  this plan can then seal it.
 - **A claim left open is reported.** The client exits non-zero and lists the claims,
   the unseal manifest names them in `left_open` until they are sealed, the plan is
   reverted or the claim changes owner, and the re-seal check does not clear

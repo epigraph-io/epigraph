@@ -959,8 +959,11 @@ pub struct CommitResponse {
     /// client learns it was re-delivered rather than inferring it from silence.
     ///
     /// For an unseal-commit: claims with no ciphertext. For a seal-commit:
-    /// claims the plan's target group had already sealed. A claim sealed under
-    /// another group's key is in neither count; it refuses the request (`409`).
+    /// claims the plan's target group had already sealed, at this commit's epoch
+    /// or an older one. The commit does not move an older seal to its epoch: that
+    /// takes a re-seal, and until then the group stays flagged for one. A claim
+    /// sealed under another group's key is in neither count; it refuses the
+    /// request (`409`).
     pub already_done: usize,
 }
 
@@ -3225,8 +3228,9 @@ async fn refuse_if_sealed_for_another_group(
     let ids: Vec<String> = foreign.iter().map(Uuid::to_string).collect();
     Err(ApiError::Conflict {
         reason: format!(
-            "{} claim(s) in this commit are not sealed under the plan's target group's key: {}. \
-             Nothing was {done}; leave them out and commit again",
+            "{} claim(s) in this commit are sealed under another group's key: {}. Nothing was \
+             {done}. This plan's manifest will keep serving them: preview and apply a new seal \
+             plan for the same group without them, and use that plan instead",
             ids.len(),
             ids.join(", ")
         ),
