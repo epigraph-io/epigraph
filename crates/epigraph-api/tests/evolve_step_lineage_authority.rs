@@ -1248,8 +1248,25 @@ async fn waits_in<T>(pool: &PgPool, statement: &str, task: &tokio::task::JoinHan
     false
 }
 
-/// The statement `WorkflowRepository::lock_for_plan_edit` runs.
+/// The statement that takes the plan's row in
+/// `WorkflowRepository::lock_for_plan_edit`.
 const PLAN_LOCK: &str = "epigraph_workflow_lock_readable";
+
+/// The statement that takes the parent's row in
+/// `WorkflowRepository::lock_step_lineage_for_evolve`.
+const PARENT_LOCK: &str = "COALESCE(c.step_lineage_id, c.id)";
+
+/// Whether no other transaction holds a lock on `table`'s row `id`.
+async fn is_free(pool: &PgPool, table: &str, id: Uuid) -> bool {
+    let row: Option<i32> = sqlx::query_scalar(&format!(
+        "SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .expect("probe the row's lock");
+    row.is_some()
+}
 
 /// The REST evolve takes the plan lock `delete_step` takes, in both orders
 /// against a delete of ANOTHER step of the plan on a second connection. The
@@ -1289,10 +1306,14 @@ async fn an_evolve_and_a_delete_in_one_plan_wait_for_each_other(pool: PgPool) {
         .expect("delete the second step");
     let task = evolve(steps[3], "the last step, revised");
     let waited = waits_in(&pool, PLAN_LOCK, &task).await;
+    // It waits there before it takes the step, not on the way back to a plan
+    // it had not locked.
+    let step_free = is_free(&pool, "claims", steps[3]).await;
     delete.commit().await.expect("commit the delete");
     let (status, body) = task.await.expect("the evolve task");
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(waited, "the evolve did not wait on the plan");
+    assert!(step_free, "the evolve locked the step before the plan");
 
     // The evolve first, stopped at the parent's row by a third connection: it
     // already holds the plan, so the delete waits.
@@ -1327,4 +1348,111 @@ async fn an_evolve_and_a_delete_in_one_plan_wait_for_each_other(pool: PgPool) {
         .await
         .expect("order");
     assert_eq!(left.len(), 2, "both deletes landed: {left:?}");
+}
+
+/// A plan that attaches to the lineage after the evolve read the set, and
+/// before the evolve holds the lineage, is locked too: the evolve waits for an
+/// edit of that plan before it writes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evolve_also_locks_a_plan_that_attached_while_it_waited(pool: PgPool) {
+    let (curator, g) = fixture::seed_agent_with_group(&pool, "evolve-late-plan").await;
+    let api = Api::prod_shaped(&pool).await;
+    let ingest = |name: &'static str| {
+        let (api, token) = (api.clone(), token(curator));
+        async move { api.ingest(&token, &public_in(extraction(name, 1), g)).await }
+    };
+    let wf = ingest("acme-evolve-late-plan-a").await;
+    let late = ingest("acme-evolve-late-plan-b").await;
+    let (step, _) = first_step(&pool, wf).await;
+
+    // The evolve holds its first plan and is stopped at the parent's row.
+    let mut hold = pool.begin().await.expect("the holder's transaction");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(step)
+        .execute(&mut *hold)
+        .await
+        .expect("hold the parent's row");
+    let (evolver, curator_token) = (api.clone(), token(curator));
+    let evolving = tokio::spawn(async move {
+        evolver
+            .evolve(&curator_token, step, "the shared step, revised", "revises")
+            .await
+    });
+    assert!(
+        waits_in(&pool, PARENT_LOCK, &evolving).await,
+        "the evolve never reached the parent's row"
+    );
+    // The second plan is being edited, and attaches to the step.
+    let mut edit = pool.begin().await.expect("the edit's transaction");
+    sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(late)
+        .execute(&mut *edit)
+        .await
+        .expect("hold the late plan");
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         VALUES (gen_random_uuid(), $1, 'workflow', $2, 'claim', 'executes', \
+                 '{\"level\": 2, \"plan_index\": 7}')",
+    )
+    .bind(late)
+    .bind(step)
+    .execute(&mut *hold)
+    .await
+    .expect("attach the late plan");
+    hold.commit().await.expect("commit the attachment");
+
+    let waited = waits_in(&pool, PLAN_LOCK, &evolving).await;
+    edit.commit().await.expect("end the edit");
+    let (status, body) = evolving.await.expect("the evolve task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(waited, "the evolve did not wait on the late plan");
+    assert_eq!(
+        evolve_rows(&pool, CALLER_WRITE).await.len(),
+        2,
+        "one record per plan"
+    );
+}
+
+/// The plans are taken in id order, whatever order the ids arrive in: while
+/// the smallest is held, a larger one named first is still free.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evolve_takes_its_plans_in_id_order(pool: PgPool) {
+    let (curator, g) = fixture::seed_agent_with_group(&pool, "evolve-plan-order").await;
+    let api = Api::prod_shaped(&pool).await;
+    let mut plans = Vec::new();
+    for name in ["acme-evolve-order-a", "acme-evolve-order-b"] {
+        plans.push(
+            api.ingest(&token(curator), &public_in(extraction(name, 1), g))
+                .await,
+        );
+    }
+    plans.sort();
+    let (small, large) = (plans[0], plans[1]);
+
+    let mut hold = pool.begin().await.expect("the holder's transaction");
+    sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+        .bind(small)
+        .execute(&mut *hold)
+        .await
+        .expect("hold the smaller plan");
+    let locker = pool.clone();
+    let locking = tokio::spawn(async move {
+        let mut tx = locker.begin().await.expect("the locker's transaction");
+        epigraph_db::WorkflowRepository::lock_plans_for_evolve(&mut tx, &[large, small])
+            .await
+            .expect("lock both plans");
+        let held = !is_free(&locker, "workflows", large).await;
+        tx.commit().await.expect("release both plans");
+        held
+    });
+    let waited = waits_in(&pool, PLAN_LOCK, &locking).await;
+    let large_free = is_free(&pool, "workflows", large).await;
+    hold.commit().await.expect("release the smaller plan");
+    assert!(
+        locking.await.expect("the locking task"),
+        "CALIBRATION: the larger plan is locked in the end"
+    );
+    assert!(waited, "nothing waited on the smaller plan");
+    assert!(large_free, "the larger plan was taken first");
 }

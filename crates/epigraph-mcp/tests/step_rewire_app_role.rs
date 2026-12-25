@@ -922,12 +922,21 @@ async fn an_evolve_waits_for_a_delete_in_the_same_plan(pool: PgPool) {
     };
     let commit = async {
         let waited = waits_in(&pool, PLAN_LOCK, &done).await;
+        // It waits there before it takes the step: an evolve that took the
+        // plan only after the step would hold this row here.
+        let step_free: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE SKIP LOCKED")
+                .bind(last)
+                .fetch_optional(&pool)
+                .await
+                .expect("probe the parent's row");
         delete.commit().await.expect("commit the delete");
-        waited
+        (waited, step_free.is_some())
     };
-    let (head, waited) = tokio::join!(evolved, commit);
+    let (head, (waited, step_free)) = tokio::join!(evolved, commit);
     let head = head.expect("evolve the last step");
     assert!(waited, "the evolve did not wait on the plan");
+    assert!(step_free, "the evolve locked the step before the plan");
     assert_both_landed(&pool, &wf, last, head).await;
 }
 
