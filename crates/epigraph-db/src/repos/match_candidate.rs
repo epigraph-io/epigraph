@@ -16,6 +16,14 @@ use crate::repos::edge_signature::EdgeSigningKey;
 /// [`MatchCandidateRepo::open_verdicts`] reads it.
 pub const VERDICT_BASIS_KEY: &str = "verdict_basis";
 
+/// The key of `match_candidates.features` under which the matcher keeps what it
+/// asked when the verifier, asked about the pair alone, gave no verdict on it.
+/// It is no verdict, and says nothing about the pair's status. Like
+/// [`VERDICT_BASIS_KEY`] it is the matcher's own note, read by
+/// [`MatchCandidateRepo::declined`]; a reader of the row sees
+/// [`MatchCandidateRow::verifier_declined`].
+pub const DECLINED_BASIS_KEY: &str = "declined_basis";
+
 /// The `features` column as stored.
 #[derive(sqlx::Type)]
 #[sqlx(transparent)]
@@ -25,8 +33,20 @@ impl From<StoredFeatures> for serde_json::Value {
     fn from(StoredFeatures(mut features): StoredFeatures) -> Self {
         if let Some(map) = features.as_object_mut() {
             map.remove(VERDICT_BASIS_KEY);
+            map.remove(DECLINED_BASIS_KEY);
         }
         features
+    }
+}
+
+/// Whether the `features` column carries [`DECLINED_BASIS_KEY`].
+#[derive(sqlx::Type)]
+#[sqlx(transparent)]
+struct DeclinedNote(serde_json::Value);
+
+impl From<DeclinedNote> for bool {
+    fn from(DeclinedNote(features): DeclinedNote) -> Self {
+        features.get(DECLINED_BASIS_KEY).is_some()
     }
 }
 
@@ -45,9 +65,16 @@ pub struct MatchCandidateRow {
     pub claim_a: Uuid,
     pub claim_b: Uuid,
     pub score: f32,
-    /// The scorer's features, without [`VERDICT_BASIS_KEY`].
+    /// The scorer's features, without [`VERDICT_BASIS_KEY`] and
+    /// [`DECLINED_BASIS_KEY`].
     #[sqlx(try_from = "StoredFeatures")]
     pub features: serde_json::Value,
+    /// The verifier was last asked about this pair and gave no verdict. Without
+    /// an earlier verdict nothing says how the two claims relate, and
+    /// [`MatchCandidateRepo::promote_if_pending`] refuses the candidate.
+    #[sqlx(rename = "features", try_from = "DeclinedNote")]
+    #[serde(default)]
+    pub verifier_declined: bool,
     pub verifier_verdict: Option<String>,
     pub verifier_rationale: Option<String>,
     pub status: String,
@@ -80,6 +107,11 @@ pub const STRUCTURAL_LEVELS: [&str; 3] = ["0", "1", "2"];
 /// `decide_match_candidate` carries it in `data.code` and opens its message
 /// with it; the HTTP decide route carries it in `details.code`.
 pub const STRUCTURAL_ENDPOINT: &str = "STRUCTURAL_ENDPOINT";
+
+/// The named code of the refusal to promote a candidate that the verifier
+/// declined and that has no verdict ([`DecideOutcome::VerifierDeclined`]),
+/// carried like [`STRUCTURAL_ENDPOINT`].
+pub const VERIFIER_DECLINED: &str = "VERIFIER_DECLINED";
 
 /// Result of [`MatchCandidateRepo::upsert`].
 #[derive(Debug, Clone)]
@@ -128,6 +160,12 @@ pub enum DecideOutcome {
     /// the remedy is to reject it. `claim_ids` are the structural endpoints,
     /// sorted.
     StructuralEndpoint { claim_ids: Vec<Uuid> },
+    /// Promote only: the verifier was asked about the pair and gave no verdict
+    /// ([`MatchCandidateRow::verifier_declined`]), and the row has none from
+    /// before, so no polarity is known for the edge. Nothing was written and the
+    /// row stays `pending`: it can be rejected, or promoted once it has a
+    /// verdict.
+    VerifierDeclined,
 }
 
 /// What [`MatchCandidateRepo::retire`] actually removed.
@@ -385,6 +423,75 @@ impl MatchCandidateRepo {
             .collect())
     }
 
+    /// Note on the candidate of `(claim_a, claim_b)` (in canonical order) that
+    /// the verifier gave no verdict when asked what `digest` stands for.
+    ///
+    /// A pair without a candidate gets a `pending` one without a verdict. On an
+    /// undecided candidate only the note is written: its status, verdict,
+    /// rationale and score stay. A decided candidate is left alone. The next
+    /// verdict on the pair ([`Self::upsert`]) removes the note.
+    ///
+    /// # Errors
+    /// The statement's error.
+    pub async fn note_declined(
+        &self,
+        (claim_a, claim_b): (Uuid, Uuid),
+        score: f32,
+        mut features: serde_json::Value,
+        run_id: Uuid,
+        digest: &str,
+    ) -> sqlx::Result<()> {
+        debug_assert!(claim_a < claim_b, "callers must pass canonical order");
+        features[DECLINED_BASIS_KEY] = digest.into();
+        sqlx::query(
+            "INSERT INTO match_candidates
+                (claim_a, claim_b, score, features, status, matcher_run_id)
+             VALUES ($1, $2, $3, $4, 'pending', $5)
+             ON CONFLICT (claim_a, claim_b) DO UPDATE SET
+                features = match_candidates.features
+                           || jsonb_build_object($6::text, EXCLUDED.features -> $6)
+             WHERE match_candidates.decided_at IS NULL",
+        )
+        .bind(claim_a)
+        .bind(claim_b)
+        .bind(score)
+        .bind(Json(features))
+        .bind(run_id)
+        .bind(DECLINED_BASIS_KEY)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The digests noted by [`Self::note_declined`] on the undecided candidates
+    /// of `pairs` (each `(least, greatest)`).
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn declined(
+        &self,
+        pairs: &[(Uuid, Uuid)],
+    ) -> sqlx::Result<std::collections::HashMap<(Uuid, Uuid), String>> {
+        let (a, b): (Vec<Uuid>, Vec<Uuid>) = pairs.iter().copied().unzip();
+        let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT m.claim_a, m.claim_b, m.features ->> $3
+             FROM match_candidates m
+             JOIN unnest($1::uuid[], $2::uuid[]) AS p(a, b)
+               ON m.claim_a = p.a AND m.claim_b = p.b
+             WHERE m.decided_at IS NULL
+               AND m.features ->> $3 IS NOT NULL",
+        )
+        .bind(&a)
+        .bind(&b)
+        .bind(DECLINED_BASIS_KEY)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(a, b, digest)| ((a, b), digest))
+            .collect())
+    }
+
     pub async fn get(&self, id: Uuid) -> sqlx::Result<MatchCandidateRow> {
         sqlx::query_as("SELECT * FROM match_candidates WHERE id = $1")
             .bind(id)
@@ -472,7 +579,7 @@ impl MatchCandidateRepo {
         if rejected == 1 {
             return Ok(DecideOutcome::Decided);
         }
-        let (status, _) = current_decision(&mut conn, id).await?;
+        let (status, ..) = current_decision(&mut conn, id).await?;
         Ok(DecideOutcome::AlreadyDecided { status })
     }
 
@@ -512,6 +619,10 @@ impl MatchCandidateRepo {
     ///   [`DecideOutcome::VerdictChanged`] instead of recording a polarity the
     ///   row no longer supports.
     ///
+    /// A candidate the verifier declined and that has no verdict is refused with
+    /// [`DecideOutcome::VerifierDeclined`], in the flip itself, so a note written
+    /// after the caller's read counts too.
+    ///
     /// The claim pair comes from the row the flip updated (`RETURNING`), not
     /// from the caller. The edge is written by
     /// [`EdgeRepository::create_symmetric_if_absent_signed_conn`], the same
@@ -519,7 +630,8 @@ impl MatchCandidateRepo {
     /// at INSERT by `key` (backlog `dae795f8`): the deciding transport's own
     /// key (the MCP server's, the API's), never the deciding agent's. With
     /// `key = None` the edge is written unsigned. On
-    /// `AlreadyDecided`, `VerdictChanged` or `StructuralEndpoint` nothing is
+    /// `AlreadyDecided`, `VerdictChanged`, `StructuralEndpoint` or
+    /// `VerifierDeclined` nothing is
     /// written (the transaction rolls back).
     ///
     /// # Errors
@@ -594,17 +706,23 @@ impl MatchCandidateRepo {
              SET status = 'promoted', decided_at = now(), decided_by = $2
              WHERE id = $1 AND status = 'pending'
                AND verifier_verdict IS NOT DISTINCT FROM $3
+               AND (verifier_verdict IS NOT NULL
+                    OR features ->> $4 IS NULL)
              RETURNING claim_a, claim_b",
         )
         .bind(id)
         .bind(by)
         .bind(read_verdict)
+        .bind(DECLINED_BASIS_KEY)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((claim_a, claim_b)) = pair else {
             drop(tx);
-            let (status, verdict) = current_decision(&mut *conn, id).await?;
+            let (status, verdict, declined) = current_decision(&mut *conn, id).await?;
             if status == "pending" {
+                if declined && verdict.is_none() {
+                    return Ok(DecideOutcome::VerifierDeclined);
+                }
                 return Ok(DecideOutcome::VerdictChanged { verdict });
             }
             return Ok(DecideOutcome::AlreadyDecided { status });
@@ -1019,17 +1137,22 @@ impl MatchCandidateRepo {
     }
 }
 
-/// The candidate's committed status and verdict, read after a conditional
+/// The candidate's committed status and verdict, and whether the verifier
+/// declined the pair, read after a conditional
 /// decide matched no row: for the refusal's message, and to tell a promote
 /// that lost to a decision from one that lost to a verdict re-score.
 async fn current_decision(
     conn: &mut sqlx::PgConnection,
     id: Uuid,
-) -> sqlx::Result<(String, Option<String>)> {
-    sqlx::query_as("SELECT status, verifier_verdict FROM match_candidates WHERE id = $1")
-        .bind(id)
-        .fetch_one(&mut *conn)
-        .await
+) -> sqlx::Result<(String, Option<String>, bool)> {
+    sqlx::query_as(
+        "SELECT status, verifier_verdict, features ->> $2 IS NOT NULL
+         FROM match_candidates WHERE id = $1",
+    )
+    .bind(id)
+    .bind(DECLINED_BASIS_KEY)
+    .fetch_one(&mut *conn)
+    .await
 }
 
 /// Refuse a non-privileged session (migration 114's

@@ -58,6 +58,8 @@ pub struct PendingCandidate {
     pub claim_b: String,
     pub score: f32,
     pub features: serde_json::Value,
+    /// The verifier was last asked about the pair and gave no verdict.
+    pub verifier_declined: bool,
     pub verifier_verdict: Option<String>,
     pub verifier_rationale: Option<String>,
     pub matcher_run_id: Option<String>,
@@ -172,6 +174,7 @@ pub async fn get_cross_source_matches(
             claim_b: r.claim_b.to_string(),
             score: r.score,
             features: r.features,
+            verifier_declined: r.verifier_declined,
             verifier_verdict: r.verifier_verdict,
             verifier_rationale: r.verifier_rationale,
             matcher_run_id: r.matcher_run_id.map(|u| u.to_string()),
@@ -212,6 +215,8 @@ pub struct PendingCandidateOut {
     pub claim_b: String,
     pub claim_b_excerpt: String,
     pub score: f32,
+    /// The verifier was last asked about the pair and gave no verdict.
+    pub verifier_declined: bool,
     pub verifier_verdict: Option<String>,
     pub verifier_rationale: Option<String>,
     pub created_at: String,
@@ -314,6 +319,7 @@ pub async fn list_candidates(
             claim_b_excerpt: excerpt(content_by_id.get(&r.claim_b)),
             claim_b: r.claim_b.to_string(),
             score: r.score,
+            verifier_declined: r.verifier_declined,
             verifier_verdict: r.verifier_verdict,
             verifier_rationale: r.verifier_rationale,
             created_at: r.created_at.to_rfc3339(),
@@ -345,7 +351,9 @@ pub struct DecideCandidateRequest {
 /// (backlog 642a3c93: a thesis, section or paragraph, never a cross-source
 /// match) is a 422 `StructuralEndpoint` whose `details` are `{"code":
 /// "STRUCTURAL_ENDPOINT", "claim_ids": [...]}`, the code MCP
-/// `decide_match_candidate` answers in its `data.code`.
+/// `decide_match_candidate` answers in its `data.code`. A promote of a
+/// candidate that the verifier declined and that has no verdict is a 422
+/// `VerifierDeclined`, `details` `{"code": "VERIFIER_DECLINED"}`.
 #[cfg(feature = "db")]
 fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<(), ApiError> {
     match outcome {
@@ -381,6 +389,18 @@ fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<
                 }),
             ))
         }
+        epigraph_db::DecideOutcome::VerifierDeclined => Err(ApiError::refused_with(
+            crate::errors::RefusalStatus::UnprocessableEntity,
+            "VerifierDeclined",
+            format!(
+                "cannot promote candidate {id}: the verifier was asked about this pair and gave no \
+                 verdict, so how the claims relate is not known; nothing was written. Reject it, \
+                 or promote it once it has a verdict."
+            ),
+            serde_json::json!({
+                "code": epigraph_db::repos::match_candidate::VERIFIER_DECLINED,
+            }),
+        )),
     }
 }
 
