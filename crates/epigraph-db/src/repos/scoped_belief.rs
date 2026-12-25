@@ -52,6 +52,35 @@ impl ScopedBeliefRepository {
         .rows_affected())
     }
 
+    /// Delete the stored fold of one `(frame, claim, scope)`; returns whether
+    /// there was one the session may delete. A community's mass override
+    /// (`strategy_used = 'override'`) is no fold and stays.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the statement fails.
+    #[instrument(skip(executor))]
+    pub async fn delete_fold<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        frame_id: Uuid,
+        claim_id: Uuid,
+        scope_type: &str,
+        scope_id: Uuid,
+    ) -> Result<bool, DbError> {
+        Ok(sqlx::query(
+            "DELETE FROM ds_combined_beliefs \
+              WHERE frame_id = $1 AND claim_id = $2 AND scope_type = $3 AND scope_id = $4 \
+                AND COALESCE(strategy_used, '') <> 'override'",
+        )
+        .bind(frame_id)
+        .bind(claim_id)
+        .bind(scope_type)
+        .bind(scope_id)
+        .execute(executor)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
     /// Upsert a scoped combined belief
     ///
     /// Uses ON CONFLICT on (frame_id, claim_id, scope_type, scope_id) to update.

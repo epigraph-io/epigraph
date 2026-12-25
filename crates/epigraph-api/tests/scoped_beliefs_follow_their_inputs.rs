@@ -176,6 +176,10 @@ async fn claim_with_the_leavers_bba(w: &World, tag: &str) -> Uuid {
 
 /// The submitter's evidence on `claim`, over HTTP, in a task; insists on 201.
 fn submit(w: &World, claim: Uuid) -> tokio::task::JoinHandle<()> {
+    submit_masses(w, claim, serde_json::json!({"0": 0.5, "0,1": 0.5}))
+}
+
+fn submit_masses(w: &World, claim: Uuid, masses: serde_json::Value) -> tokio::task::JoinHandle<()> {
     let request = reqwest::Client::new()
         .post(format!(
             "http://{}/api/v1/frames/{}/evidence",
@@ -185,7 +189,7 @@ fn submit(w: &World, claim: Uuid) -> tokio::task::JoinHandle<()> {
         .timeout(Duration::from_secs(90))
         .json(&serde_json::json!({
             "claim_id": claim, "agent_id": w.stays, "perspective_id": w.stays_view,
-            "reliability": 1.0, "masses": {"0": 0.5, "0,1": 0.5},
+            "reliability": 1.0, "masses": masses,
         }));
     tokio::spawn(async move {
         let resp = request.send().await.expect("the route answers");
@@ -471,4 +475,79 @@ async fn the_route_holds_no_membership_row_while_it_waits_for_the_community(
     a.commit().await.expect("commit A");
     finish(route, "the submission").await;
     assert!(stored(&w, claim, "community", w.community).await.is_some());
+}
+
+/// Every BBA of both scopes is narrowed to a group while the claim stays
+/// public, so neither scope has a row the stored beliefs may fold: the next
+/// submission takes the two stored rows away instead of leaving them as they
+/// were. A stored mass override folds no BBA and stays.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_submission_whose_scopes_have_nothing_to_fold_clears_their_rows(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let claim = claim_with_the_leavers_bba(&w, "narrowed").await;
+    let overridden = claim_with_the_leavers_bba(&w, "overridden").await;
+    for c in [claim, overridden] {
+        finish(submit(&w, c), "the first submission").await;
+        for (scope_type, scope) in [("perspective", w.stays_view), ("community", w.community)] {
+            assert!(
+                stored(&w, c, scope_type, scope).await.is_some(),
+                "CALIBRATION: the {scope_type} row is stored"
+            );
+        }
+        let narrowed =
+            sqlx::query("UPDATE mass_functions SET visibility = 'group' WHERE claim_id = $1")
+                .bind(c)
+                .execute(&w.pool)
+                .await
+                .expect("narrow the BBAs")
+                .rows_affected();
+        assert_eq!(narrowed, 2, "CALIBRATION: both members' BBAs");
+    }
+    sqlx::query(
+        "UPDATE ds_combined_beliefs SET strategy_used = 'override' \
+          WHERE claim_id = $1 AND scope_type = 'community'",
+    )
+    .bind(overridden)
+    .execute(&w.pool)
+    .await
+    .expect("make one community row an override");
+
+    for c in [claim, overridden] {
+        finish(
+            submit_masses(&w, c, serde_json::json!({"0": 0.1, "0,1": 0.9})),
+            "the second submission",
+        )
+        .await;
+        let live: Vec<String> = sqlx::query_scalar(
+            "SELECT visibility FROM mass_functions WHERE claim_id = $1 AND retracted_at IS NULL",
+        )
+        .bind(c)
+        .fetch_all(&w.pool)
+        .await
+        .expect("read the BBAs");
+        assert_eq!(
+            live,
+            ["group", "group"],
+            "CALIBRATION: the second submission stays in its narrowed slot"
+        );
+    }
+
+    assert_eq!(
+        stored(&w, claim, "perspective", w.stays_view).await,
+        None,
+        "the perspective's row outlived its last foldable BBA"
+    );
+    assert_eq!(
+        stored(&w, claim, "community", w.community).await,
+        None,
+        "the community's row outlived its last foldable BBA"
+    );
+    assert_eq!(
+        stored(&w, overridden, "community", w.community).await,
+        Some(0.8),
+        "an override is no fold and stays"
+    );
 }

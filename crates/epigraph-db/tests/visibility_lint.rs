@@ -5395,6 +5395,13 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          claim_visibility_cascade_app_role.rs`.",
     ),
     (
+        "scoped_belief.rs",
+        "delete_fold",
+        "DELETE of one `(frame, claim, scope)` fold in `ds_combined_beliefs`, never an override. \
+         Its control is the table's FORCE'd RLS, as for `delete_folds_of_claim`. The one caller \
+         is `submit_evidence`'s step 17, on its stamped transaction under the claim's lock.",
+    ),
+    (
         "divergence.rs",
         "delete_for_claim",
         "DELETE of one claim's `ds_bayesian_divergence` records, returning a count. The control \

@@ -401,11 +401,16 @@ async fn community_belief_write(
 
 /// `submit_evidence` step 17: fold and store the claim's belief in the scope
 /// of `perspective_id` and of each community it belongs to, on one stamped
-/// transaction that first LOCKS what the folds read: the claim (every writer
-/// of its BBAs takes that lock, a retraction included) and the communities'
-/// memberships. So a stored row never folds a BBA that was retracted, or a
-/// member that was removed, before the row was committed; and an act that
-/// comes after waits, then clears the row it finds.
+/// transaction that first LOCKS what the folds read: the claim (a submission
+/// through this route and the `retract_bba` / `unretract_bba` routes and tools
+/// take that lock before they write a BBA; a writer that does not is not held
+/// off) and the communities' memberships. So a row stored here never folds a
+/// BBA those acts had retracted, or a member that was removed, before the row
+/// was committed; and such an act that comes after waits, then clears the row
+/// it finds.
+///
+/// A scope with nothing left to fold loses its stored row, unless that row is
+/// a community's mass override.
 ///
 /// Best-effort, after the submission's commit: a refusal is logged, each scope
 /// has its own SAVEPOINT, and nothing here fails the request. Never on the raw
@@ -512,7 +517,20 @@ async fn write_scoped_beliefs(
                     .await?
                 }
             };
-            let Some(w) = write else { return Ok(()) };
+            let Some(w) = write else {
+                // Nothing left to fold: a row stored before folds BBAs that no
+                // longer count.
+                let (scope_type, scope_id) = match community {
+                    None => ("perspective", perspective_id),
+                    Some((community_id, _)) => ("community", *community_id),
+                };
+                return epigraph_db::ScopedBeliefRepository::delete_fold(
+                    &mut *sp, frame_id, claim_id, scope_type, scope_id,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            };
             epigraph_db::ScopedBeliefRepository::upsert(
                 &mut *sp,
                 frame_id,

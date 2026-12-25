@@ -461,12 +461,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // gated: the claim is locked through the viewer first, and every BBA and
     // community the folds read takes the viewer. The membership lock reads
     // `community_members` (no row security: ids only, none returned); the
-    // write is each scope's fold, on the stamped transaction.
+    // write is each scope's fold, or the delete of one that has nothing left to
+    // fold, on the stamped transaction.
     (
         "belief.rs",
         "write_scoped_beliefs",
         &[
             "CommunityRepository::lock_communities_of_perspective",
+            "ScopedBeliefRepository::delete_fold",
             "ScopedBeliefRepository::upsert",
         ],
     ),
