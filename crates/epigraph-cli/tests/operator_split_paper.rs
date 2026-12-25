@@ -434,6 +434,52 @@ async fn a_work_key_someone_already_holds_is_refused(pool: PgPool) {
     );
 }
 
+/// Where `papers` requires a title, a work without one is refused by name and
+/// nothing is written; with a title the same split applies.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_work_without_a_title_is_refused_where_titles_are_required(pool: PgPool) {
+    let fx = seed(&pool, "unknown").await;
+    sqlx::query("ALTER TABLE papers ALTER COLUMN title SET NOT NULL")
+        .execute(&pool)
+        .await
+        .expect("a papers table that requires a title");
+    let label = format!("url:{REPORT}");
+    let works = scratch("works.tsv");
+    let manifest = scratch("split.jsonl");
+    let merged = fx.merged.to_string();
+    let args = [
+        "split-paper",
+        "--paper",
+        &merged,
+        "--works",
+        p(&works),
+        "--apply",
+        "--confirm-count",
+        "4",
+        "--manifest-out",
+        p(&manifest),
+        "--reason",
+        "test",
+    ];
+
+    std::fs::write(&works, format!("{}\t{label}\n", fx.t3)).unwrap();
+    let r = apply_op(&pool, &args).await;
+    assert_eq!(r.code, 1, "{}", r.show());
+    assert!(
+        r.stderr.contains(&label) && r.stderr.contains("has no title"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(asserted(&pool, fx.merged).await, 8, "nothing moved");
+    assert!(!manifest.exists(), "a refused apply leaves no manifest");
+
+    std::fs::write(&works, format!("{}\t{label}\tA Report\n", fx.t3)).unwrap();
+    let r = apply_op(&pool, &args).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let key = work_key(fx.merged, &label, Some("A Report"));
+    assert!(paper_by_key(&pool, &key).await.is_some(), "{}", r.show());
+}
+
 /// A work holding a claim private to a group, out of a PUBLIC merged row:
 /// its new row (public, as the merged row) would carry the work's title to
 /// readers the claim is hidden from, so `--apply` refuses.
