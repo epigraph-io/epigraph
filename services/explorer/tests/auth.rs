@@ -1949,3 +1949,46 @@ async fn housekeeping_evicts_expired_sign_in_state() {
     assert_eq!(flow.pending.len(), 0);
     assert_eq!(flow.handoffs.len(), 1, "live entries stay");
 }
+
+// ---- request log ------------------------------------------------------------------
+
+/// Everything a `tracing_subscriber` writes, for a test to read.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// At the most verbose level the log names the callback's path and nothing of
+/// its query string.
+#[tokio::test]
+async fn the_request_log_has_the_callback_path_without_its_query() {
+    let app = spawn().await;
+    let log = Log::default();
+    let writer = log.clone();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    for base in ["", "/explorer"] {
+        app.get(&format!(
+            "{base}/auth/callback?code=marker-value&state=marker-value"
+        ))
+        .await;
+    }
+    drop(guard);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("path=/auth/callback"), "{text}");
+    assert!(text.contains("path=/explorer/auth/callback"), "{text}");
+    assert!(!text.contains("marker-value"), "{text}");
+}
