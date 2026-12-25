@@ -3565,6 +3565,12 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // non-superuser non-member owner the job insert is refused 42501 at COMMIT,
     // so the write that brought the claim back fails (loud).
     ("epigraph_enqueue_claim_embedding_on_return", 480),
+    // 488: when a community membership ends, deletes the community's stored
+    // scoped beliefs that counted the perspective. It reads the FORCEd
+    // `mass_functions` and deletes from the FORCEd `ds_combined_beliefs`: under
+    // a non-member owner it sees no other group's rows, deletes nothing and
+    // raises nothing (fails OPEN, silently: the stale community belief stays).
+    ("epigraph_community_member_clear_folds", 488),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -7806,6 +7812,8 @@ mod definer_register_tests {
         // 477: the guards on evidence under a sealed claim.
         "epigraph_evidence_under_seal_guard",
         "epigraph_sealed_claim_owner_guard",
+        // 488: the community-membership trigger that clears stale folds.
+        "epigraph_community_member_clear_folds",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each
