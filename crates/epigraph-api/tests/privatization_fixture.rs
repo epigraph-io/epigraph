@@ -11,11 +11,10 @@
 //! is a new build-graph edge from the schema crate to a consumer of it, for a
 //! test.
 //!
-//! `epigraph-api` already depends on both crates and already carries a copy of
-//! `viewer_fixture.rs`, so this is the placement that adds no build-graph edge
-//! and no SIXTH copy of that fixture —
-//! `F-PR28-viewer-fixture-duplication` is an open finding and a new copy would
-//! worsen it. The divergence from §8.6's file paths is recorded in
+//! `epigraph-api` already depends on both crates and already re-exports the one
+//! `viewer_fixture.rs`, so this is the placement that adds no build-graph edge.
+//! (`F-PR28-viewer-fixture-duplication`, the copies of that fixture, is closed,
+//! and `viewer_fixture_single_source.rs` keeps it so.) The divergence from §8.6's file paths is recorded in
 //! `docs/tenancy/progress.json`.
 //!
 //! # What every test here has to get right about the pool
@@ -31,8 +30,15 @@
 
 #![allow(dead_code)]
 
+#[path = "split_state/mod.rs"]
+mod split_state;
 #[path = "viewer_fixture.rs"]
 pub mod viewer_fixture;
+
+/// The lifecycle's state: the shared instrument with a maintenance pool.
+// Not every binary that includes this fixture builds a state.
+#[allow(unused_imports)]
+pub use split_state::split_state_with_maintenance as split_state;
 
 use std::sync::Arc;
 
@@ -383,34 +389,6 @@ pub async fn run_revert(
         .with_batch_size(batch)
         .handle(job)
         .await
-}
-
-/// An `AppState` whose `scoped` pool is stamped-but-superuser and whose raw
-/// `db_pool` is filtered-but-unstamped.
-///
-/// The same shape `privatization_routes.rs::split_state` builds, and for the
-/// same reason: it is the only `AppState` in the test suite on which `read_as`
-/// and `maintenance_viewer` do not refuse.
-///
-/// The superuser pool is ATTACHED as the maintenance pool. Under operator
-/// decision D9 (batch W12a) `bin/server.rs` attaches none, so on a real server
-/// every privatization lifecycle route answers 501 MOVED
-/// (`privatization_routes.rs::the_lifecycle_is_not_served_without_a_maintenance_pool`);
-/// these suites exercise the lifecycle's handlers behind that gate, for the
-/// design that brings it back.
-pub async fn split_state(pool: &PgPool) -> epigraph_api::AppState {
-    let raw = viewer_fixture::downgraded_pool(pool, "epigraph_app").await;
-    let scoped = viewer_fixture::scoped_pool(pool)
-        .await
-        .with_maintenance_pool(pool.clone());
-    let mut state = epigraph_api::AppState::with_db(raw, epigraph_api::ApiConfig::default());
-    state.scoped = Some(scoped);
-    assert!(
-        state.scoped.is_some(),
-        "CALIBRATION: AppState.scoped must be populated, or read_as refuses and every handler \
-         here returns 500"
-    );
-    state
 }
 
 /// An `AuthContext` carrying `instance:admin` for `agent`.

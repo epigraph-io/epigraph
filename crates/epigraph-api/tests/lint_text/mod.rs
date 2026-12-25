@@ -29,20 +29,21 @@
 //! `epigraph-mcp` needs the same function and has no stripper at all, so it
 //! carries one deliberate copy in `crates/epigraph-mcp/tests/lint_text/mod.rs`.
 //! Two crates, two module files, one implementation each — not a shared
-//! test-support crate, and not an `include!`. Consolidating test helpers ACROSS
-//! crates is a single decision that `F-PR28-viewer-fixture-duplication` owns and
-//! that a different batch is scheduled to make; this module is shaped so that
-//! decision can absorb it (one file, one public function, no dependencies)
-//! rather than having to unpick it.
+//! test-support crate, and not an `include!`. The one test helper shared ACROSS
+//! crates so far is `viewer_fixture.rs`: `F-PR28-viewer-fixture-duplication`,
+//! now closed, left one body in `epigraph-db/tests/` that the other crates
+//! `#[path]`-include. It did not cover the strippers. This module is shaped so
+//! that the same move can absorb it (one file, one public function, no
+//! dependencies).
 //!
-//! The inventory that decision inherits is every comment stripper under
+//! The inventory such a move would inherit is every comment stripper under
 //! `crates/*/tests`. It is not counted here, because a count written into a doc
 //! goes stale silently and earlier counts in this paragraph did; the authority
 //! is `grep -rnE 'fn strip_comments|fn strip_line_comments' crates/*/tests`.
 //! Beside those, the spend-marker pass `spend_views` exists twice —
 //! `epigraph-db/tests/lint_text/mod.rs` and
 //! `epigraph-mcp/tests/tool_viewer_is_spent.rs` — and belongs to the same
-//! decision. None is touched here beyond the lift.
+//! move. None is touched here beyond the lift.
 
 /// Remove `//` line comments and `/* */` block comments, respecting string
 /// literals so a `"//"` inside a SQL fragment does not truncate the line.
