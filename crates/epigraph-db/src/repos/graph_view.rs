@@ -1074,9 +1074,9 @@ impl GraphViewRepository {
     /// Claim-level nodes belonging to one precomputed neighborhood.
     ///
     /// `compound_id` is a projected identifier, so its subquery walks only a
-    /// `decomposes_to` edge the viewer can read; of several compounds it names
-    /// the one with the lowest id. `frame_id` is chosen
-    /// as in [`Self::neighborhood_compound_nodes`].
+    /// `decomposes_to` edge the viewer can read from a claim the viewer can
+    /// read; of several compounds it names the one with the lowest id.
+    /// `frame_id` is chosen as in [`Self::neighborhood_compound_nodes`].
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -1090,9 +1090,9 @@ impl GraphViewRepository {
             r#"
             SELECT c.id,
                    COALESCE(c.content, c.id::text) AS label,
-                   (SELECT e.source_id FROM edges e
+                   (SELECT e.source_id FROM edges e JOIN claims pc ON pc.id = e.source_id
                     WHERE e.target_id = c.id AND e.relationship = 'decomposes_to'
-                      /* {EDGE_VISIBILITY:e} */
+                      /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:pc} */
                     ORDER BY e.source_id LIMIT 1) AS compound_id,
                    c.pignistic_prob,
                    (SELECT cf.frame_id FROM claim_frames cf
@@ -1438,6 +1438,11 @@ impl GraphViewRepository {
     /// `LEFT JOIN edges d` carries it in the `ON`: an atom whose parent edge is
     /// hidden stands as itself rather than projecting onto that parent.
     ///
+    /// The claim at the other end of each of these edges must be readable too:
+    /// a child of the centre, a neighbouring atom, and the parent an atom
+    /// projects onto. A neighbour whose parent claim the viewer cannot read
+    /// stands as itself, and an atom the viewer cannot read counts for nothing.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer))]
@@ -1454,14 +1459,18 @@ impl GraphViewRepository {
             ),
             center_atoms AS (
                 SELECT e.target_id AS atom_id
-                FROM edges e, seed
-                WHERE e.source_id = seed.center AND e.relationship = 'decomposes_to'
-                  /* {EDGE_VISIBILITY:e} */
+                FROM seed
+                JOIN edges e ON e.source_id = seed.center
+                JOIN claims cc ON cc.id = e.target_id
+                WHERE e.relationship = 'decomposes_to'
+                  /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cc} */
                 UNION
                 SELECT seed.center FROM seed
                 WHERE NOT EXISTS (
-                    SELECT 1 FROM edges ce WHERE ce.source_id = (SELECT center FROM seed)
-                    AND ce.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ce} */
+                    SELECT 1 FROM edges ce JOIN claims cc ON cc.id = ce.target_id
+                    WHERE ce.source_id = (SELECT center FROM seed)
+                    AND ce.relationship = 'decomposes_to'
+                    /* {EDGE_VISIBILITY:ce} */ /* {VISIBILITY:cc} */
                 )
             ),
             epistemic_edges AS (
@@ -1481,10 +1490,14 @@ impl GraphViewRepository {
                     ee.relationship,
                     ee.forward_strength
                 FROM epistemic_edges ee
+                JOIN claims oc ON oc.id = ee.other_atom_id
                 LEFT JOIN edges d
                     ON d.target_id = ee.other_atom_id
                     AND d.relationship = 'decomposes_to'
                     /* {EDGE_VISIBILITY:d} */
+                    AND EXISTS (SELECT 1 FROM claims pc
+                                WHERE pc.id = d.source_id /* {VISIBILITY:pc} */)
+                WHERE true /* {VISIBILITY:oc} */
             )
             SELECT
                 c.id,
@@ -1512,13 +1525,14 @@ impl GraphViewRepository {
     }
 
     /// Whether `claim_id` has a `decomposes_to` child, and whether it has a
-    /// `decomposes_to` parent, counting only edges the viewer can read.
+    /// `decomposes_to` parent, counting only edges the viewer can read to
+    /// claims the viewer can read.
     ///
     /// Backs `center_kind` in `GET /api/v1/claims/:id/compound_neighborhood`.
     /// The handler ran these as two inline `COUNT(*)`s over unfiltered `edges`,
     /// so a hidden edge between two public claims turned a standalone centre
     /// into a `compound` or an `atom` (`F-aggregate-existence-oracles`). Two
-    /// `EXISTS` in one statement, each carrying the same edge predicate as
+    /// `EXISTS` in one statement, each carrying the same two predicates as
     /// [`Self::compound_neighbors`]' `center_atoms`, so the reported kind and
     /// the neighbour set describe one graph.
     ///
@@ -1532,10 +1546,12 @@ impl GraphViewRepository {
     ) -> Result<(bool, bool), DbError> {
         let sql = viewer.splice(
             "SELECT \
-               EXISTS (SELECT 1 FROM edges ch WHERE ch.source_id = $1 \
-                         AND ch.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ch} */), \
-               EXISTS (SELECT 1 FROM edges pa WHERE pa.target_id = $1 \
-                         AND pa.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:pa} */)",
+               EXISTS (SELECT 1 FROM edges ch JOIN claims cc ON cc.id = ch.target_id \
+                        WHERE ch.source_id = $1 AND ch.relationship = 'decomposes_to' \
+                          /* {EDGE_VISIBILITY:ch} */ /* {VISIBILITY:cc} */), \
+               EXISTS (SELECT 1 FROM edges pa JOIN claims pc ON pc.id = pa.source_id \
+                        WHERE pa.target_id = $1 AND pa.relationship = 'decomposes_to' \
+                          /* {EDGE_VISIBILITY:pa} */ /* {VISIBILITY:pc} */)",
             2,
         );
         let mut q = sqlx::query_as::<_, (bool, bool)>(&sql).bind(claim_id);
