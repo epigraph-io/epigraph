@@ -88,6 +88,7 @@ fn params(query: &str, exclude_contested: bool) -> RecallParams {
         agent_id: None,
         frame_id: None,
         perspective_id: None,
+        viewer_lens: None,
         include_workflows: false,
         exclude_contested,
         since: None,

@@ -150,6 +150,15 @@ pub struct RecallParams {
     pub perspective_id: Option<String>,
 
     #[schemars(
+        description = "Optional. true adds to each hit you can fold lensed_belief with kind \"viewer\": the claim's belief folded on read from every input YOU may read, \
+                       including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. \
+                       Absent on a compound or a claim with no input you may read. Never stored; ranking and min_truth stay on the shared belief. \
+                       Cannot be combined with frame_id or perspective_id."
+    )]
+    #[serde(default)]
+    pub viewer_lens: Option<bool>,
+
+    #[schemars(
         description = "When true, also search workflows.goal_embedding and RRF-merge workflow hits \
                        into the results (tagged result_type=\"workflow\"). Default false: recall \
                        searches claims only, byte-identical to pre-existing behavior."
@@ -432,8 +441,9 @@ pub struct RecallResult {
     /// appears only when `recall`'s `route` ran the theme leg (backlog
     /// a47df8ed) and that leg ranked this claim.
     pub matched_via: Vec<String>,
-    /// Per-claim belief under the requested `(frame, perspective)` lens.
-    /// Present only when a lens was supplied; omitted (not null) otherwise, so
+    /// Per-claim belief under the requested lens: `(frame, perspective)`, or
+    /// the caller's own (`viewer_lens`), which a compound or a claim with no
+    /// input the caller may read does not have. Present only when a lens was supplied; omitted (not null) otherwise, so
     /// a lens-free recall is byte-identical to today.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lensed_belief: Option<LensedBelief>,
@@ -1047,6 +1057,11 @@ pub async fn recall_post_embed(
         limit
     };
 
+    let viewer_lens = crate::lens::wants_viewer_lens(
+        params.viewer_lens,
+        params.frame_id.as_deref(),
+        params.perspective_id.as_deref(),
+    )?;
     let lens =
         crate::lens::resolve_lens(params.frame_id.as_deref(), params.perspective_id.as_deref())?;
     if let Some((frame_id, perspective_id)) = lens {
@@ -1594,6 +1609,27 @@ pub async fn recall_post_embed(
         }
     }
 
+    // The caller's own lens (backlog c08ba5fa), exclusive with the one above:
+    // one batch for the page, under the same rule (it annotates, it does not
+    // gate). Workflow hits are not claims and get none.
+    if viewer_lens {
+        let claim_ids: Vec<uuid::Uuid> = results
+            .iter()
+            .filter(|r| r.result_type.is_none())
+            .filter_map(|r| uuid::Uuid::parse_str(&r.claim_id).ok())
+            .collect();
+        let (mut by_claim, failed) =
+            crate::lens::viewer_lensed_page(&mut read, viewer, &claim_ids).await?;
+        for r in &mut results {
+            r.lensed_belief = uuid::Uuid::parse_str(&r.claim_id)
+                .ok()
+                .and_then(|id| by_claim.remove(&id));
+        }
+        if failed {
+            degraded.push("lens");
+        }
+    }
+
     // Bounded dispute post-pass (backlog 34d3400d): one batched follow-up query
     // over the ids this page already returned, NOT a join inside the ANN/RRF
     // SQL — the signal must not put the HNSW plan at risk. Same shape as the
@@ -2068,7 +2104,7 @@ const RECALL_QUERY_DIM: usize = 1536;
 /// which a failed statement would otherwise abort for every later read. The
 /// caller rolls it back whatever the read answered (it wrote nothing), and a
 /// savepoint that cannot be opened or rolled back fails the call.
-async fn optional_read(
+pub(crate) async fn optional_read(
     conn: &mut sqlx::PgConnection,
 ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, ServiceError> {
     sqlx::Connection::begin(conn).await.map_err(internal_error)
