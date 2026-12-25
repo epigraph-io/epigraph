@@ -864,7 +864,7 @@ fn spawn_ingest_embeds<H: IngestHost>(
 /// # Errors
 /// `Internal` for a failed stamp, or a savepoint that cannot be opened or
 /// rolled back (the transaction's state is then unknown).
-async fn stamp_privileged_ingest(
+pub async fn stamp_privileged_ingest(
     tx: &mut sqlx::PgConnection,
     agent_id: Uuid,
     tool_name: &'static str,
@@ -1078,11 +1078,12 @@ async fn belief_edges(
 
 /// A step of [`factor_order`]: indices into the edges it was given.
 #[derive(Debug, PartialEq, Eq)]
-struct FactorStep {
-    edges: Vec<usize>,
+pub struct FactorStep {
+    /// Indices into the edges, in wiring order.
+    pub edges: Vec<usize>,
     /// The edges lie on cycles through one another, so none of their sources
     /// is settled before all of them are wired.
-    cyclic: bool,
+    pub cyclic: bool,
 }
 
 /// The order to wire `edges` (`(source, target)`) in: every edge into a claim
@@ -1093,7 +1094,8 @@ struct FactorStep {
 ///
 /// The claims' strongly connected components in topological order (Kosaraju,
 /// iterative: a chain may be as long as the document).
-fn factor_order(edges: &[(Uuid, Uuid)]) -> Vec<FactorStep> {
+#[must_use]
+pub fn factor_order(edges: &[(Uuid, Uuid)]) -> Vec<FactorStep> {
     let mut index: HashMap<Uuid, usize> = HashMap::new();
     let ends: Vec<(usize, usize)> = edges
         .iter()
@@ -1187,7 +1189,7 @@ fn factor_order(edges: &[(Uuid, Uuid)]) -> Vec<FactorStep> {
 /// How many atoms, or edges, one transaction of the DS half wires at most.
 /// Each holds the claims it writes until it commits, so this bounds how long
 /// any other writer of one of them waits.
-const DS_BATCH: usize = 10;
+pub const DS_BATCH: usize = 10;
 
 /// How many of `claims` (the claims the next items write, in wiring order) the
 /// next batch takes: up to [`DS_BATCH`], and either only claims the session can
