@@ -97,6 +97,8 @@ class InScope(unittest.TestCase):
             "migrations/300_x.sql",
             "tests/engine-integration/src/lib.rs",
             ".sqlx/query-abc.json",
+            # EpiGraph's own record vocabulary.
+            "ns/rr/v0/context.jsonld",
             "Cargo.toml",
             "Cargo.lock",
             # epigraph-engine embeds it with include_str!: the kernel's
@@ -118,6 +120,7 @@ class InScope(unittest.TestCase):
             "services/explorer/src/x.ts",
             "tests/ci/x.py",
             "cratesx/a.rs",
+            "docs/ns/x.md",
         ):
             self.assertFalse(lint.in_scope(rel), rel)
 
@@ -147,6 +150,7 @@ class Scan(unittest.TestCase):
             "migrations/300_x.sql": "-- https://purl.org/mira-science/\n",
             "Cargo.toml": "[dependencies]\nmira-bridge = \"0.1\"\n",
             "calibration.toml": "[evidence_type_weights]\n\"mira:Evidence\" = 0.8\n",
+            "ns/rr/v0/context.jsonld": "{\n\"@vocab\": \"https://purl.org/mira-science/\"\n}\n",
         })
         self.assertEqual(
             [(rel, n, cls) for rel, n, cls, _ in lint.scan(root)],
@@ -155,6 +159,7 @@ class Scan(unittest.TestCase):
                 ("calibration.toml", 2, "M2"),
                 ("crates/epigraph-core/src/lib.rs", 2, "M2"),
                 ("migrations/300_x.sql", 1, "M1"),
+                ("ns/rr/v0/context.jsonld", 2, "M1"),
             ],
         )
         self.assertEqual(self.run_main(root), 1)
