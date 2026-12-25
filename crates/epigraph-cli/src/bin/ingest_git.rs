@@ -1591,6 +1591,121 @@ fn extract_references(text: &str) -> References {
     r
 }
 
+/// Response from GET /api/v1/agents/author-naming
+#[derive(Debug, Deserialize)]
+struct AuthorNaming {
+    agent_id: Option<Uuid>,
+    verdict: String,
+    caller_bound: bool,
+}
+
+/// Ask the server whether this token may write as one agent, given as the
+/// query parameter that names it (`public_key` or `agent_id`). The server
+/// writes nothing, and answers for a key it has not registered too.
+async fn ask_author_naming(
+    client: &reqwest::Client,
+    endpoint: &str,
+    param: (&str, String),
+) -> Result<AuthorNaming, String> {
+    let resp = client
+        .get(format!("{endpoint}/api/v1/agents/author-naming"))
+        .query(&[param])
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("author check failed, nothing was written: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!(
+            "author check {status}, nothing was written (the server must have \
+             GET /api/v1/agents/author-naming): {}",
+            resp.text().await.unwrap_or_default()
+        ));
+    }
+    resp.json()
+        .await
+        .map_err(|e| format!("decode author check, nothing was written: {e}"))
+}
+
+/// Check every agent a PR run writes as (the repository's system agent, the
+/// orchestrator and each git author of the range) before the run's first
+/// write, and refuse the run naming all of those the server would refuse
+/// (backlog 95e46610). Without it the run stopped at the first such commit,
+/// with the nodes before it already written.
+///
+/// Registers nobody: an author the server does not know is listed with the
+/// public key to register. A check that gets no answer refuses the run too,
+/// since the answer is what the run needs in order to start.
+async fn check_run_authors(
+    client: &reqwest::Client,
+    endpoint: &str,
+    keys: &GitAuthorKeys,
+    orchestrator_id: Uuid,
+    commits: &[ParsedCommit],
+) -> Result<(), String> {
+    let key_of = |signer: AgentSigner| ("public_key", hex::encode(signer.public_key()));
+    let mut agents = vec![
+        (
+            "the repository's system agent".to_string(),
+            key_of(keys.repo_root()),
+        ),
+        (
+            "the PR's orchestrator".to_string(),
+            ("agent_id", orchestrator_id.to_string()),
+        ),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for c in commits {
+        if seen.insert(c.author_email.trim().to_ascii_lowercase()) {
+            agents.push((
+                format!("git author {} <{}>", c.author_name, c.author_email),
+                key_of(keys.author(&c.author_email)),
+            ));
+        }
+    }
+
+    let mut refused = Vec::new();
+    for (who, (param, value)) in &agents {
+        let answer = ask_author_naming(client, endpoint, (param, value.clone())).await?;
+        // A git author or the system agent is registered by the run itself;
+        // the orchestrator never is, so an unknown one cannot author the PR.
+        let unknown_orchestrator = *param == "agent_id" && answer.agent_id.is_none();
+        if answer.verdict == "admitted" && !unknown_orchestrator {
+            continue;
+        }
+        if answer.verdict == "unbound" && !answer.caller_bound {
+            return Err(
+                "nothing was written: the agent this token acts as is bound to no human \
+                 operator, so it can write as no author. Set it up as the \"Non-interactive \
+                 service filer\" of docs/tenancy.md first"
+                    .to_string(),
+            );
+        }
+        let agent = match answer.agent_id {
+            Some(id) => format!("agent {id}"),
+            None => format!("not registered, {param} {value}"),
+        };
+        let why = match answer.verdict.as_str() {
+            "unbound" => "linked to no live human operator",
+            "other_human" => "belongs to another human than this token's agent",
+            "admitted" => "no such agent",
+            other => other,
+        };
+        refused.push(format!("  - {who}: {agent}: {why}"));
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "nothing was written: {} of the {} agents this run writes as would be refused:\n{}\n\
+         Link an agent only to the human who runs it, never an outside contributor's; the steps \
+         are in docs/intro/03-walkthroughs.md (\"Before the first live run\")",
+        refused.len(),
+        agents.len(),
+        refused.join("\n")
+    ))
+}
+
 /// Per-author agent state: each unique git author gets their own signer and agent ID
 struct AuthorAgent {
     signer: AgentSigner,
@@ -2654,6 +2769,16 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             k.agent_id
         );
     }
+
+    // Every agent the run writes as, checked before the first write.
+    check_run_authors(
+        &client,
+        &args.endpoint,
+        &author_keys,
+        orchestrator_id,
+        &commits,
+    )
+    .await?;
 
     // 2) Repo root node, attributed to a fixed system agent (NOT the per-PR
     //    orchestrator). Keying on the orchestrator made the repo node's

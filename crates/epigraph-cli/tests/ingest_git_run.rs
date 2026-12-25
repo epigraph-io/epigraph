@@ -117,8 +117,16 @@ fn restrict(path: &Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-/// The routes both modes write to, except the ones a test mounts itself.
+/// The author check, agent registration and activity routes; a test mounts
+/// the others itself.
 async fn stub_registration(api: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true
+        })))
+        .mount(api)
+        .await;
     Mock::given(method("POST"))
         .and(path("/agents"))
         .respond_with(
