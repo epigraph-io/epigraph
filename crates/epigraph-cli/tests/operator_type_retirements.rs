@@ -676,13 +676,23 @@ async fn apply_types_each_class_and_the_reversal_clears_it(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .expect("move one record's time");
+    // One whose record says an act wrote it is kept for that alone: its kind,
+    // pointer, time and actor are still the run's.
+    let n = sqlx::query("UPDATE claims SET retired_provenance = 'live' WHERE id = $1")
+        .bind(fx.deprecated)
+        .execute(&pool)
+        .await
+        .expect("a live record")
+        .rows_affected();
+    assert_eq!(n, 1);
+    assert_eq!(rec(&pool, fx.deprecated).await, expected[8].1);
     let dry = run_op(
         &pool,
         &["reverse-retirement-types", "--manifest", p(&manifest)],
     )
     .await;
     assert_eq!(dry.code, 3, "{}", dry.show());
-    assert!(dry.stdout.contains("cleared=11\tkept=1"), "{}", dry.show());
+    assert!(dry.stdout.contains("cleared=10\tkept=2"), "{}", dry.show());
     assert_eq!(rec(&pool, fx.unknown).await, expected[10].1);
     let rev = run_op(
         &pool,
@@ -696,11 +706,21 @@ async fn apply_types_each_class_and_the_reversal_clears_it(pool: PgPool) {
     .await;
     assert_eq!(rev.code, 3, "{}", rev.show());
     assert!(
-        rev.stdout.contains("REVERSED: cleared=11\tkept=1"),
+        rev.stdout.contains("REVERSED: cleared=10\tkept=2"),
         "{}",
         rev.show()
     );
-    for id in fx.selected().into_iter().filter(|id| *id != fx.legacy) {
+    assert_eq!(rec(&pool, fx.deprecated).await, expected[8].1);
+    assert_eq!(
+        extra(&pool, fx.deprecated).await,
+        (None, None, Some("live".to_string())),
+        "a live record is kept"
+    );
+    for id in fx
+        .selected()
+        .into_iter()
+        .filter(|id| ![fx.legacy, fx.deprecated].contains(id))
+    {
         assert_eq!(
             rec(&pool, id).await,
             UNTYPED,
