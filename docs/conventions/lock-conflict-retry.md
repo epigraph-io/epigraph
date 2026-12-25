@@ -49,6 +49,10 @@ entry: a refused entry has `code` and `retryable` beside its `error` and
 Compare the code, not the status, the message or the kind. On `lock_conflict`,
 send the same call again after a short pause, a bounded number of times.
 
+Preview a share again (`dry_run`) before sending it again: a revision of one
+of its claims may have been saved in between, and a share takes the saved
+revisions along unless `hull` is false.
+
 ## Who answers it
 
 - every REST route that attaches a row to a claim
